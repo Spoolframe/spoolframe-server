@@ -186,6 +186,12 @@ pub(super) struct Supervisor {
     pub(super) jail: Jail,
     /// The run decoding in software, while it has not run.
     pub(super) fallback: Option<Fallback>,
+    /// The file the run reads its video from and the stream it maps,
+    /// for [`Supervisor::found_a_frame`].
+    pub(super) video: Option<(PathBuf, u32)>,
+    /// Whether the run decodes or encodes on a GPU: only such a run's
+    /// failure from a seek is probed.
+    pub(super) uses_gpu: bool,
     /// The runs on other encoders of its codec, each with its ffmpeg,
     /// while they have not run.
     pub(super) others: VecDeque<(Tool, OtherEncoder)>,
@@ -286,14 +292,67 @@ pub(super) fn driver_fault(ended: &Ended) -> bool {
 }
 
 /// What VA-API's encoders say when opened at the end of the input, no
-/// frame having reached them. Said at `-loglevel error`.
+/// frame having reached them. Said at `-loglevel error`. NVENC and QSV
+/// say other things, so whether a run found no frame is the probe's to
+/// say ([`Supervisor::found_a_frame`]); this keeps a GPU run's failure
+/// from a seek that software then decodes from being remembered against
+/// the file.
 const NO_FRAMES: &str = "A hardware frames reference is required";
 
 /// What ffmpeg says of an allocation refused, wherever it was: mostly the
 /// run's `RLIMIT_DATA`, which says nothing of the GPU or of the film's end.
-/// A filter that fails so leaves the encoder with no frame, and
-/// [`NO_FRAMES`] said after it means only that.
+/// A filter that fails so leaves the encoder with no frame, as a run past
+/// the end does, so a run that said it is never the stream's end.
 const OUT_OF_MEMORY: &str = "Cannot allocate memory";
+
+/// How long [`Supervisor::found_a_frame`] waits: one frame decoded, or a
+/// seek to the end of the file, takes far less. Short in tests, which
+/// wait it out.
+const PROBE_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_secs(2)
+} else {
+    Duration::from_secs(30)
+};
+
+/// ffmpeg's arguments to decode one frame of `film`'s stream `stream`
+/// (the one the run maps) from `start_ms`, in software, to nothing,
+/// saying how many it decoded.
+pub(super) fn probe_args(film: &Path, stream: u32, start_ms: u64) -> Vec<String> {
+    let start = format!("{}.{:03}", start_ms / 1000, start_ms % 1000);
+    let mut args: Vec<String> = crate::encode::args::QUIET_ARGS
+        .iter()
+        .chain(&crate::encode::args::PROGRESS_ARGS)
+        .map(|a| (*a).to_owned())
+        .collect();
+    args.extend(
+        [
+            "-ss",
+            &start,
+            "-i",
+            &film.display().to_string(),
+            "-map",
+            &format!("0:{stream}"),
+            "-frames:v",
+            "1",
+            "-f",
+            "null",
+            "-",
+        ]
+        .map(str::to_owned),
+    );
+    args
+}
+
+/// The frames ffmpeg's `-progress` said it made last, from its stdout.
+pub(super) fn frames_probed(stdout: &str) -> Option<u64> {
+    stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix("frame="))
+        .next_back()?
+        .trim()
+        .parse()
+        .ok()
+}
 
 /// Whether a run that `ended` so could be one that found no frame: ffmpeg
 /// exited non-zero by itself.
@@ -319,10 +378,33 @@ impl Supervisor {
         // run started, never twice, whichever ffmpeg encoded it.
         let mut counted_ms = self.start_ms;
         let mut ended = self.watch(launched, &mut counted_ms).await;
-        if failed_for_no_frame(&ended) && !self.out_of_memory() && self.no_frame_said() > 0 {
-            ended = self.no_frame(ended, &mut counted_ms).await;
-            self.conclude(ended);
-            return;
+        // A run on the GPU from a seek that failed before writing anything
+        // may have found no frame, past the end of the stream. What ffmpeg
+        // says then is the encoder's own, if anything, so the film is
+        // asked: no frame there is the stream's end, whatever the encoder;
+        // a frame, or no answer, and the run is handled as any other, on
+        // to the next encoders. A run all in software or a copy is not
+        // asked: it would wait on the probe for a failure no other
+        // encoder mends.
+        if self.uses_gpu
+            && self.start_ms > 0
+            && failed_for_no_frame(&ended)
+            && !self.out_of_memory()
+            && self.nothing_written().await
+        {
+            let found = self.found_a_frame().await;
+            if found == Some(false) {
+                self.stream_ends();
+                self.conclude(Ended::NoFrames);
+                return;
+            }
+            if self.no_frame_said() > 0 {
+                ended = self.no_frame(ended, &mut counted_ms, found.is_none()).await;
+                if matches!(ended, Ended::NoFrames) {
+                    self.conclude(ended);
+                    return;
+                }
+            }
         }
         if decode_failed(&ended) && self.shared.hardware_decode.load(Ordering::Relaxed) {
             if let Some(fallback) = &self.fallback
@@ -385,9 +467,10 @@ impl Supervisor {
 
     /// How many times ffmpeg said a run from a seek found no frame: an
     /// encoder that takes its device from the frames was opened with none.
-    /// Not `Could not open encoder before EOF`, which a refused size says
-    /// too. None from the start: there it means the GPU decoded nothing,
-    /// which is the GPU's, and the file's to remember.
+    /// VA-API's alone: it decides nothing the probe has not
+    /// ([`Supervisor::found_a_frame`]). None from the start: there it
+    /// means the GPU decoded nothing, which is the GPU's, and the file's
+    /// to remember.
     fn no_frame_said(&self) -> usize {
         if self.start_ms == 0 {
             return 0;
@@ -402,13 +485,16 @@ impl Supervisor {
         kept.iter().any(|l| l.contains(OUT_OF_MEMORY))
     }
 
-    /// A run from a seek that `ended` having found no frame. Decoded on the
-    /// GPU, that may be the GPU's: it runs once more, decoding in software,
-    /// and one failure at one place is not remembered against the file.
-    /// The fallback keeps the GPU encoder, so with no frame there either
-    /// it fails the same way: the seek was past the end of the stream, and
-    /// that is its end, not a failure. No other encoder would do better.
-    async fn no_frame(&mut self, ended: Ended, counted_ms: &mut u64) -> Ended {
+    /// A run from a seek, VA-API having said it found no frame where the
+    /// probe found one, or could not tell. Decoded on the GPU, that may be
+    /// the GPU's: it runs once more, decoding in software, and one failure
+    /// at one place is not remembered against the file. The fallback
+    /// keeps the GPU encoder, so with no frame there either it fails the
+    /// same way. When the probe could not tell (`may_end`), that is the
+    /// stream's end, as before the probe. When it found a frame, it is a
+    /// failure (the encoder's, a filter's), and [`Supervisor::run`] goes
+    /// on to the next encoders, as for any other.
+    async fn no_frame(&mut self, ended: Ended, counted_ms: &mut u64, may_end: bool) -> Ended {
         let said = self.no_frame_said();
         let decoded_on_gpu = self.shared.hardware_decode.load(Ordering::Relaxed);
         let mut ended = ended;
@@ -426,12 +512,62 @@ impl Supervisor {
                 return ended;
             }
         }
+        if !may_end {
+            return ended;
+        }
+        self.stream_ends();
+        Ended::NoFrames
+    }
+
+    /// Say the run found no frame where it started: [`Ended::NoFrames`].
+    fn stream_ends(&self) {
         tracing::info!(
             pid = self.pid(),
             start_ms = self.start_ms,
             "a run found no frame where it started: the stream ends here"
         );
-        Ended::NoFrames
+    }
+
+    /// Whether the film has a frame where this run started: one frame of
+    /// the stream the run encodes, decoded in software, in the run's jail
+    /// but for the GPU, with no encoder. `None` when that cannot tell: no
+    /// video, or the probe failed, took too long or said no count.
+    ///
+    /// The run's own stderr cannot tell: past the end, and with an
+    /// encoder that will not open (a size it refuses, NVENC's session
+    /// limit), ffmpeg says the same, bar the encoder's own line (VA-API,
+    /// ffmpeg 8.1), or nothing of the encoder at all (NVENC, 9.0.2).
+    ///
+    /// Stopped with the job (a seek, the playback's end): the supervisor
+    /// is aborted at this await, and the probe killed as it is dropped.
+    async fn found_a_frame(&self) -> Option<bool> {
+        let (film, stream) = self.video.as_ref()?;
+        let args = probe_args(film, *stream, self.start_ms);
+        let probed = async {
+            let child = launch(&self.ffmpeg, &self.jail, &args).ok()?;
+            child.wait_with_output().await.ok()
+        };
+        let answer = match tokio::time::timeout(PROBE_TIMEOUT, probed).await {
+            Ok(Some(output)) if output.status.success() => {
+                frames_probed(&String::from_utf8_lossy(&output.stdout))
+                    .ok_or_else(|| format!("{}, no frame count", output.status))
+            }
+            Ok(Some(output)) => Err(output.status.to_string()),
+            Ok(None) => Err("not run".to_owned()),
+            Err(_) => Err(format!("no answer in {PROBE_TIMEOUT:?}")),
+        };
+        match answer {
+            Ok(frames) => Some(frames > 0),
+            Err(probe) => {
+                tracing::warn!(
+                    pid = self.pid(),
+                    start_ms = self.start_ms,
+                    %probe,
+                    "cannot tell whether a run from a seek had a frame there"
+                );
+                None
+            }
+        }
     }
 
     /// [`Supervisor::attempt`], then what a crash says of its card

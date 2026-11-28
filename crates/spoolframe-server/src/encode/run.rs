@@ -207,6 +207,7 @@ pub(super) fn spawn(
         Run {
             args,
             inputs: read,
+            video: args::video_source(&spec),
             reads: vec![dir.to_path_buf()],
             gpu,
             vulkan,

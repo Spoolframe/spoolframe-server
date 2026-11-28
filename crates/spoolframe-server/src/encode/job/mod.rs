@@ -599,6 +599,7 @@ impl Jobs {
             ffmpeg,
             aligned_until,
             span,
+            video,
         } = run;
         let ffmpeg = ffmpeg.unwrap_or_else(|| self.ffmpeg.clone());
         let other_encoders_none = other_encoders.is_empty();
@@ -641,6 +642,8 @@ impl Jobs {
             ffmpeg: ffmpeg.clone(),
             jail,
             fallback,
+            video,
+            uses_gpu: gpu != GpuUse::None,
             // Each on its own ffmpeg: its card's, or the jobs' own.
             others: other_encoders
                 .into_iter()
@@ -790,6 +793,10 @@ pub struct Run {
     /// Directories of the server's own it reads: the conversion's, with its
     /// links to the inputs.
     pub reads: Vec<PathBuf>,
+    /// The file it reads its video from, and the stream it maps there
+    /// (`args::video_source`): what a run from a seek that failed is
+    /// probed for a frame.
+    pub video: Option<(PathBuf, u32)>,
     /// The GPU it decodes or encodes on, if any.
     pub gpu: GpuUse,
     /// How it uses Vulkan, if it does (libplacebo, PGPU-04).

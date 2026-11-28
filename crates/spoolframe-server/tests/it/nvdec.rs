@@ -28,7 +28,7 @@ use spoolframe_media::sandbox::{self, GpuUse, Jail, Limits, Mode, Sandbox, Tool}
 use spoolframe_protocol::ConvertedVideo;
 use spoolframe_server::encode::Decoder;
 use spoolframe_server::encode::args::{
-    Decode, EncodeSpec, Inputs, Output, decode, ffmpeg_args, gpu_decoder, made,
+    Decode, EncodeSpec, Inputs, Output, decode, ffmpeg_args, gpu_decoder, made, video_source,
 };
 use spoolframe_types::VideoCodec;
 
@@ -287,4 +287,140 @@ async fn an_nvenc_encode_decodes_on_nvdec_and_scales_on_cuda() {
             "CUDA filters took no less CPU than NVDEC with CPU filters: {cpu:?}"
         );
     }
+}
+
+/// GH #1, on NVENC: a run started past the film's last frame, real ffmpeg
+/// on NVDEC, CUDA filters and NVENC, run as the server runs it. NVENC
+/// says nothing VA-API says with no frame (ffmpeg 9.0.2: `-22 (Invalid
+/// argument)`, no packets), and the probe finds none there: the job
+/// finishes, the stream's end, and
+/// the film is not remembered as undecodable on the GPU. Ignored as the
+/// test above is, and run the same way:
+///
+/// ```text
+/// CARGO_INCREMENTAL=0 devenv shell -- cargo test -p spoolframe-server --test it \
+///     nvdec::a_run_past -- --ignored --nocapture
+/// ```
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs an NVIDIA GPU: run by hand on one"]
+async fn a_run_past_the_last_frame_on_nvenc_finishes_and_is_not_held_against_the_film() {
+    use spoolframe_server::encode::job::{Fallback, Jobs, Run, Written};
+    use spoolframe_server::encode::{JobLimits, Load, Units};
+
+    let dir = fresh_dir("nvdec-past-end").await;
+    let sandbox = sandbox();
+    let settings = TranscodeSettings {
+        hardware: HardwarePolicy::Ordered(vec![Hardware::Nvenc]),
+        ..TranscodeSettings::default()
+    };
+    let ffmpeg = FfmpegCommand::new(Tool::new("ffmpeg", sandbox.clone()));
+    let found = encoders::detect(&ffmpeg, &settings, &dir.join("detect")).await;
+    assert_eq!(
+        found
+            .video_encoder(VideoCodec::H264)
+            .and_then(|e| e.hardware),
+        Some(Hardware::Nvenc),
+        "no NVENC: {}",
+        found.summary()
+    );
+    // 5 s long: 30 s is past its end.
+    let film = clip(&dir);
+    let prober = Prober::new(
+        Tool::new("ffprobe", sandbox.clone()),
+        Prober::DEFAULT_TIMEOUT,
+    );
+    let descriptor = prober.describe(&film).await.unwrap();
+    let jobs = Jobs::new(
+        JobLimits {
+            budget: Units::jobs(1),
+            max_remux: 1,
+            max_gpu_jobs: 1,
+            scratch_dir: dir.join("scratch"),
+            scratch_limit_bytes: 1 << 30,
+            read_ahead: Duration::from_secs(600),
+            copy_segment_secs: 2,
+            stalled_after: Duration::from_secs(60),
+            gpu_filters: found.cuda_scale,
+            tone_map: spoolframe_media::encoders::ToneMapSetting::Cpu,
+            video_codecs: spoolframe_server::config::DEFAULT_VIDEO_CODECS.to_vec(),
+        },
+        Tool::new("ffmpeg", sandbox.clone()),
+    )
+    .unwrap();
+    let job_dir = jobs.dir().join("h/0");
+    let out = job_dir.join("out.mkv");
+    let on_gpu = EncodeSpec {
+        inputs: Inputs::film(&film),
+        descriptor: &descriptor,
+        video: Some(ConvertedVideo::Encode {
+            codec: VideoCodec::H264,
+            height: 1080,
+            max_bitrate: Some(8_000_000),
+            tone_map: false,
+        }),
+        audio: None,
+        subtitle: None,
+        encoders: &found,
+        vaapi_device: &settings.vaapi_device,
+        hardware_decode: true,
+        gpu_filters: found.cuda_scale,
+        tone_map: spoolframe_media::encoders::ToneMapSetting::Cpu,
+        start: Some(Duration::from_secs(30)),
+        cue_from: None,
+        output: Output::Progressive { file: out.clone() },
+    };
+    assert_eq!(gpu_decoder(&on_gpu), Some(Hardware::Nvenc));
+    let args = ffmpeg_args(&on_gpu).unwrap();
+    let software = ffmpeg_args(&EncodeSpec {
+        hardware_decode: false,
+        ..on_gpu.clone()
+    })
+    .unwrap();
+    let job = jobs
+        .start(
+            job_dir,
+            Run {
+                args,
+                inputs: vec![film.clone()],
+                video: video_source(&on_gpu),
+                reads: Vec::new(),
+                gpu: GpuUse::Nvidia,
+                vulkan: None,
+                fallback: Some(Fallback {
+                    args: software,
+                    gpu: GpuUse::Nvidia,
+                    file: film.clone(),
+                    made: Some(made(&EncodeSpec {
+                        hardware_decode: false,
+                        ..on_gpu.clone()
+                    })),
+                }),
+                made: Some(made(&on_gpu)),
+                other_encoders: Vec::new(),
+                alone: false,
+                card: None,
+                ffmpeg: None,
+                aligned_until: None,
+                span: None,
+            },
+            Written::Progressive { file: out.clone() },
+            Load::Gpu,
+            0,
+            0,
+            30_000,
+            None,
+        )
+        .unwrap();
+    let mut progress = job.progress();
+    let ended = tokio::time::timeout(
+        Duration::from_secs(120),
+        progress.wait_for(|p| p.done.is_some()),
+    )
+    .await
+    .expect("the job never ended")
+    .unwrap()
+    .clone();
+    eprintln!("NVENC past the end said: {:?}", job.stderr());
+    assert_eq!(ended.done, Some(Ok(())), "{:?}", job.stderr());
+    assert!(!jobs.hardware_decode_failed(&film));
 }

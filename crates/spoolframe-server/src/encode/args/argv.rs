@@ -332,6 +332,15 @@ fn video_input(spec: &EncodeSpec<'_>) -> usize {
     input_index(spec, Input::Video).unwrap_or(0)
 }
 
+/// The file a run reads its video from, and the video's stream in that
+/// file: what it maps as `video_input:index`. `None` with no video.
+pub fn video_source(spec: &EncodeSpec<'_>) -> Option<(PathBuf, u32)> {
+    let stream = spec.descriptor.video.as_ref()?;
+    let inputs = ffmpeg_inputs(spec);
+    let input = inputs.get(video_input(spec))?;
+    Some((input.path.clone(), stream.index))
+}
+
 /// The rest, after [`input_video_args`]: the audio, a subtitle kept as a
 /// stream, the progress, and the output's muxer and files.
 fn output_args(spec: &EncodeSpec<'_>, args: &mut Vec<String>) -> Result<(), String> {

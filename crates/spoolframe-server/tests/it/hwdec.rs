@@ -11,7 +11,9 @@ use spoolframe_media::encoders::{self, Encoders, FfmpegCommand, Hardware, Transc
 use spoolframe_media::sandbox::{self, GpuUse, Jail, Limits, Mode, Sandbox, Tool};
 use spoolframe_media::{MediaDescriptor, Prober};
 use spoolframe_protocol::ConvertedVideo;
-use spoolframe_server::encode::args::{Decode, EncodeSpec, Inputs, Output, decode, ffmpeg_args};
+use spoolframe_server::encode::args::{
+    Decode, EncodeSpec, Inputs, Output, decode, ffmpeg_args, video_source,
+};
 use spoolframe_server::encode::job::{Fallback, Jobs, Run, Written};
 use spoolframe_server::encode::{JobLimits, Load, Units};
 use spoolframe_types::VideoCodec;
@@ -342,6 +344,7 @@ async fn a_gpu_decode_that_fails_at_once_finishes_in_software() {
             Run {
                 args,
                 inputs: vec![film.clone()],
+                video: video_source(&on_gpu),
                 reads: Vec::new(),
                 gpu: GpuUse::Vaapi,
                 vulkan: None,
@@ -384,8 +387,9 @@ async fn a_gpu_decode_that_fails_at_once_finishes_in_software() {
 
 /// A run started past a film's last frame, real ffmpeg on a real encoder,
 /// as a descriptor with no length lets it (the server's clamp saves the
-/// rest): no frame to open the encoder on, on the GPU or decoded in
-/// software, so the stream is over. It finishes, and the GPU isn't to
+/// rest): no frame to open the encoder on, and the probe, real ffmpeg in
+/// the run's jail, finds none there either, so the stream is over with
+/// no run in software. It finishes, and the GPU isn't to
 /// blame.
 #[tokio::test]
 async fn a_run_past_the_last_frame_finishes_and_is_not_held_against_the_film() {
@@ -429,6 +433,7 @@ async fn a_run_past_the_last_frame_finishes_and_is_not_held_against_the_film() {
             Run {
                 args,
                 inputs: vec![film.clone()],
+                video: video_source(&on_gpu),
                 reads: Vec::new(),
                 gpu: GpuUse::Vaapi,
                 vulkan: None,
@@ -465,7 +470,8 @@ async fn a_run_past_the_last_frame_finishes_and_is_not_held_against_the_film() {
     .clone();
     assert_eq!(ended.done, Some(Ok(())), "{:?}", job.stderr());
     assert!(!jobs.hardware_decode_failed(&film));
-    assert!(!job.command().iter().any(|a| a == "-hwaccel"));
+    // The GPU run's: the probe ended it, not a run in software.
+    assert!(job.command().iter().any(|a| a == "-hwaccel"));
     // A reader opens it, then finds the end of the stream at 0.
     assert_eq!(std::fs::metadata(&out).map(|m| m.len()).ok(), Some(0));
 }

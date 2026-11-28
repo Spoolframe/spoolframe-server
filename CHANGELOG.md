@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- Fixed, server: on NVENC and QSV, a conversion run that starts past the
+  last frame was reported as a GPU failure. The film was then decoded in
+  software from then on, and other encoders were tried. Such a run now
+  ends the stream, as it already did on VA-API, whatever the encoder
+  prints. When a run on the GPU from a seek fails before it writes
+  anything, and no allocation failed, the server now decodes one frame
+  of the stream the run encodes, at that point, in software, with no
+  encoder. If there is no frame, the stream ends there. If there is a frame, the run fails as before and moves to
+  the next encoder, as it does for a size the encoder refuses or NVENC's
+  session limit. A run from the start that decodes nothing is still the
+  GPU's failure (GitHub #1).
+
 ## 0.18.1
 
 - Added, SDK and FFI: `SignInOffer::takes_another_round()` (and

@@ -679,15 +679,41 @@ struct Failed {
     bytes: u64,
 }
 
-async fn run_at(test: &str, script: &str, run: impl Fn(&Path, &Path) -> Run, at: u64) -> Failed {
-    let (jobs, tmp) = jobs(test, script, 1, Duration::from_secs(60)).await;
+/// What the probe of a run from a seek says
+/// ([`Supervisor::found_a_frame`]): `frames` decoded where it started.
+/// Before the stand-in's `script`, which it is not.
+fn probed(frames: u32, script: &str) -> String {
+    format!(
+        "case \" $* \" in *' -frames:v 1 -f null '*) \
+           echo frame={frames}; echo progress=end; exit 0;; esac\n{script}"
+    )
+}
+
+/// `run`, its video `film`'s first stream, as `args::video_source`
+/// names it for a real run.
+fn reading(run: Run, film: &Path) -> Run {
+    Run {
+        video: Some((film.to_owned(), 0)),
+        ..run
+    }
+}
+
+async fn run_at(
+    test: &str,
+    script: &str,
+    run: impl Fn(&Path, &Path) -> Run,
+    at: u64,
+    frames: u32,
+) -> Failed {
+    let script = probed(frames, script);
+    let (jobs, tmp) = jobs(test, &script, 1, Duration::from_secs(60)).await;
     let film = tmp.as_ref().join("film.mkv");
     let dir = jobs.dir().join("h/0");
     let file = dir.join("out.mkv");
     let job = jobs
         .start(
             dir,
-            run(&file, &film),
+            reading(run(&file, &film), &film),
             Written::Progressive { file: file.clone() },
             Load::Gpu,
             0,
@@ -706,10 +732,11 @@ async fn run_at(test: &str, script: &str, run: impl Fn(&Path, &Path) -> Run, at:
 }
 
 /// A run from `start_ms` that said `said` on the GPU and exited 234, as
-/// `hevc_vaapi` does with no frame to open on.
+/// `hevc_vaapi` does with no frame to open on, where the probe finds a
+/// frame: software decodes there.
 async fn failing_at(test: &str, said: &str, start_ms: u64) -> Failed {
     let script = decoding(&format!("echo '{said}' >&2; exit 234"));
-    run_at(test, &script, gpu_run, start_ms).await
+    run_at(test, &script, gpu_run, start_ms, 1).await
 }
 
 /// A seek where the GPU decoded no frame, and software does: the viewer
@@ -733,8 +760,19 @@ async fn a_seek_the_gpu_found_no_frame_for_runs_once_more_in_software() {
 #[tokio::test]
 async fn a_run_software_finds_no_frame_for_either_ends_as_finished() {
     let script = format!("echo '{NO_FRAME}' >&2; exit 234");
-    let run = run_at("no-frames-at-all", &script, gpu_run, 30_000).await;
+    let run = run_at("no-frames-at-all", &script, gpu_run, 30_000, 0).await;
     assert_eq!((run.remembered, run.done, run.bytes), (false, Ok(()), 0));
+}
+
+/// VA-API's no-frame line on both runs, where the film has a frame: the
+/// encoder lost them on the way (a filter), which is no end of the
+/// stream.
+#[tokio::test]
+async fn no_frame_said_where_the_film_has_one_is_a_failure() {
+    let script = format!("echo '{NO_FRAME}' >&2; exit 234");
+    let run = run_at("no-frames-said-frame-there", &script, gpu_run, 30_000, 1).await;
+    assert!(run.done.is_err(), "ended as the stream's end");
+    assert!(!run.remembered);
 }
 
 /// Decoding in software from the first, there is no second try to make.
@@ -747,7 +785,7 @@ async fn a_software_decode_that_finds_no_frame_ends_as_finished() {
         made: Some(made_by(crate::encode::Decoder::Software)),
         ..Run::default()
     };
-    let run = run_at("no-frames-software", &script, software, 30_000).await;
+    let run = run_at("no-frames-software", &script, software, 30_000, 0).await;
     assert_eq!((run.done, run.command.len()), (Ok(()), 2));
 }
 
@@ -757,7 +795,7 @@ async fn a_run_that_finds_no_frame_tries_no_other_encoder() {
     let fails = format!("echo '{NO_FRAME}' >&2; exit 234");
     let script = aborting(&fails, "", "");
     let amd = |file: &Path, _: &Path| amd_run(file, None);
-    let run = run_at("no-frames-encoders", &script, amd, 30_000).await;
+    let run = run_at("no-frames-encoders", &script, amd, 30_000, 0).await;
     assert_eq!(
         (run.done, run.command.last().map(String::as_str)),
         (Ok(()), Some("amd"))
@@ -798,9 +836,304 @@ async fn a_run_out_of_memory_is_not_held_against_the_film() {
 #[tokio::test]
 async fn a_seek_out_of_memory_is_no_end_of_the_stream() {
     let script = format!("echo '{OUT_OF_MEMORY}' >&2; echo '{NO_FRAME}' >&2; exit 244");
-    let run = run_at("out-of-memory-at-all", &script, gpu_run, 30_000).await;
+    let run = run_at("out-of-memory-at-all", &script, gpu_run, 30_000, 0).await;
     assert!(run.done.is_err(), "ended as the stream's end");
     assert!(!run.remembered);
+}
+
+/// What NVENC says past the end, decoding to CUDA frames: ffmpeg 9.0.2
+/// on a real card. Nothing of VA-API's [`NO_FRAME`], nor of the encoder
+/// itself. Decoding in software it exits 0 with an empty file.
+const NVENC_NO_FRAME: &str = "[vost#0:0/h264_nvenc] Task finished with error code: -22 (Invalid \
+     argument)\n[vost#0:0/h264_nvenc] Terminating thread with return code -22 (Invalid \
+     argument)\n[out#0/mp4] Nothing was written into output file, because at least one of its \
+     streams received no packets.\nConversion failed!";
+
+/// What QSV may say opened with no frame: not seen on a real card, and
+/// what it says does not matter, which is the point.
+const QSV_NO_FRAME: &str = "[hevc_qsv @ 0x1] Error initializing the encoder: invalid video \
+     parameters (-15)\n[vost#0:0/hevc_qsv] Could not open encoder before EOF";
+
+/// A run from a seek past the end: `said`, nothing written, exit 234, on
+/// the GPU and decoded in software alike.
+async fn past_the_end(test: &str, said: &str) -> Failed {
+    let script = format!("printf '%s\\n' '{said}' >&2; exit 234");
+    run_at(test, &script, gpu_run, 30_000, 0).await
+}
+
+/// GH #1: past the last frame NVENC says nothing VA-API says, and the run
+/// in software finds none either: the stream's end, not the GPU's.
+#[tokio::test]
+async fn a_seek_past_the_end_on_nvenc_ends_as_finished() {
+    let run = past_the_end("nvenc-past-end", NVENC_NO_FRAME).await;
+    assert_eq!((run.remembered, run.done, run.bytes), (false, Ok(()), 0));
+}
+
+/// GH #1, on QSV.
+#[tokio::test]
+async fn a_seek_past_the_end_on_qsv_ends_as_finished() {
+    let run = past_the_end("qsv-past-end", QSV_NO_FRAME).await;
+    assert_eq!((run.remembered, run.done, run.bytes), (false, Ok(()), 0));
+}
+
+/// A run from a seek that wrote, then failed, found frames: it fails,
+/// and the GPU is to blame, whatever its encoder said.
+#[tokio::test]
+async fn a_seek_that_wrote_then_failed_is_held_against_the_film() {
+    let script = decoding(&format!(
+        "printf abc > \"$1\"; printf '%s\\n' '{NVENC_NO_FRAME}' >&2; exit 1"
+    ));
+    let run = run_at("nvenc-wrote-then-failed", &script, gpu_run, 30_000, 1).await;
+    assert!(run.done.is_err(), "ended as the stream's end");
+    assert!(run.remembered);
+}
+
+/// From the start, NVENC with no frame says the GPU decoded none.
+#[tokio::test]
+async fn an_nvenc_run_from_the_start_with_no_frame_is_held_against_the_film() {
+    assert!(
+        failing_at("nvenc-no-frames-start", NVENC_NO_FRAME, 0)
+            .await
+            .remembered
+    );
+}
+
+/// What VA-API says of a size it refuses, frames there or not.
+const REFUSED_SIZE: &str = "[hevc_vaapi @ 0x1] Hardware does not support encoding at size \
+     192x96 (constraints: width 130-8192 height 128-4352).\n[vost#0:0/hevc_vaapi] Could not \
+     open encoder before EOF";
+
+/// GH #1: an encoder that will not open from a seek fails as it would
+/// past the end, but the film has a frame there: it is no end of the
+/// stream, and the run moves to the next encoder, as one from the start
+/// does.
+#[tokio::test]
+async fn a_seek_whose_encoder_will_not_open_moves_to_the_next_encoder() {
+    let refused = format!("printf '%s\\n' '{REFUSED_SIZE}' >&2; exit 234");
+    let script = aborting(&refused, ":", ":");
+    let amd = |file: &Path, _: &Path| amd_run(file, None);
+    let run = run_at("refused-size-seek", &script, amd, 30_000, 1).await;
+    assert_eq!(
+        (run.done, run.command.last().map(String::as_str), run.bytes),
+        (Ok(()), Some("nvidia"), 3)
+    );
+}
+
+/// With no answer from the probe the run is handled as before it: here
+/// moved on, not ended.
+#[tokio::test]
+async fn a_seek_the_probe_cannot_tell_of_moves_to_the_next_encoder() {
+    let refused = format!("printf '%s\\n' '{REFUSED_SIZE}' >&2; exit 234");
+    let script = format!(
+        "case \" $* \" in *' -f null '*) exit 1;; esac\n{}",
+        aborting(&refused, ":", ":")
+    );
+    let amd = |file: &Path, _: &Path| amd_run(file, None);
+    let (jobs, _tmp) = jobs("probe-fails", &script, 1, Duration::from_secs(60)).await;
+    let film = jobs.dir().join("film.mkv");
+    let dir = jobs.dir().join("h/0");
+    let file = dir.join("out.mkv");
+    let job = jobs
+        .start(
+            dir,
+            reading(amd(&file, &film), &film),
+            Written::Progressive { file },
+            Load::Gpu,
+            0,
+            0,
+            30_000,
+            None,
+        )
+        .unwrap();
+    assert_eq!(done(&job).await, Ok(()));
+    assert_eq!(job.command().last().map(String::as_str), Some("nvidia"));
+}
+
+#[test]
+fn the_probe_decodes_one_frame_of_the_run_s_stream_from_the_start() {
+    let args = super::supervisor::probe_args(Path::new("/f.mkv"), 2, 30_250).join(" ");
+    assert_eq!(
+        args,
+        "-hide_banner -nostdin -y -loglevel error -progress pipe:1 -nostats -ss 30.250 \
+         -i /f.mkv -map 0:2 -frames:v 1 -f null -"
+    );
+    let said = |out: &str| super::supervisor::frames_probed(out);
+    assert_eq!(
+        (
+            said("frame=0\nfps=0.00\nprogress=end\n"),
+            said("frame=1\n"),
+            said("")
+        ),
+        (Some(0), Some(1), None)
+    );
+}
+
+/// A stand-in probe that answers a frame only for stream `stream` of
+/// the film: what the run maps, not its first stream (a cover picture
+/// before the video, say).
+fn probed_on_stream(stream: u32, script: &str) -> String {
+    format!(
+        "case \" $* \" in *' -map 0:{stream} -frames:v 1 -f null '*) \
+           echo frame=1; echo progress=end; exit 0;; \
+         *' -frames:v 1 -f null '*) echo frame=0; echo progress=end; exit 0;; esac\n{script}"
+    )
+}
+
+/// The GPU run, its video `film`'s stream 2, its encoder refusing from a
+/// seek, ending on the next encoder.
+async fn refused_on(
+    test: &str,
+    script: &str,
+) -> (Arc<EncodeJob>, Jobs, spoolframe_test_dir::TestDir) {
+    let (jobs, tmp) = jobs(test, script, 1, Duration::from_secs(60)).await;
+    let film = jobs.dir().join("film.mkv");
+    let dir = jobs.dir().join("h/0");
+    let file = dir.join("out.mkv");
+    let job = jobs
+        .start(
+            dir,
+            // Read as a real run reads it: the film its first input.
+            Run {
+                args: vec![
+                    file.display().to_string(),
+                    "-i".into(),
+                    film.display().to_string(),
+                    "amd".into(),
+                ],
+                video: Some((film, 2)),
+                ..amd_run(&file, None)
+            },
+            Written::Progressive { file },
+            Load::Gpu,
+            0,
+            0,
+            30_000,
+            None,
+        )
+        .unwrap();
+    (job, jobs, tmp)
+}
+
+/// The probe asks for the stream the run encodes: here the film's
+/// third, which has a frame where its first has none. The run moves on.
+#[tokio::test]
+async fn the_probe_asks_for_the_stream_the_run_maps() {
+    let refused = format!("printf '%s\\n' '{REFUSED_SIZE}' >&2; exit 234");
+    let script = probed_on_stream(2, &aborting(&refused, ":", ":"));
+    let (job, _jobs, _tmp) = refused_on("probe-stream", &script).await;
+    assert_eq!(done(&job).await, Ok(()));
+    assert_eq!(job.command().last().map(String::as_str), Some("nvidia"));
+}
+
+/// VA-API's no-frame line where the film has a frame, with another
+/// encoder queued: the run moves to it, as any failure of the GPU
+/// encoder does, instead of failing at once.
+#[tokio::test]
+async fn no_frame_said_where_the_film_has_one_moves_to_the_next_encoder() {
+    let fails = format!("echo '{NO_FRAME}' >&2; exit 234");
+    let script = probed(1, &aborting(&fails, ":", ":"));
+    let (job, _jobs, _tmp) = refused_on("no-frame-said-moves", &script).await;
+    assert_eq!(done(&job).await, Ok(()));
+    assert_eq!(job.command().last().map(String::as_str), Some("nvidia"));
+}
+
+/// A probe that never answers is given up on, killed, and the run is
+/// handled as with no probe: moved on.
+#[tokio::test]
+async fn a_probe_that_hangs_is_given_up_on_and_killed() {
+    let refused = format!("printf '%s\\n' '{REFUSED_SIZE}' >&2; exit 234");
+    let script = format!(
+        "case \" $* \" in *' -f null '*) echo $$ > \"$(dirname \"$0\")/probe.pid\"; \
+           exec sleep 60;; esac\n{}",
+        aborting(&refused, ":", ":")
+    );
+    let started = std::time::Instant::now();
+    let (job, jobs, _tmp) = refused_on("probe-hangs", &script).await;
+    assert_eq!(done(&job).await, Ok(()));
+    assert_eq!(job.command().last().map(String::as_str), Some("nvidia"));
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "waited the probe out"
+    );
+    let pid: u32 = std::fs::read_to_string(jobs.ffmpeg.program().with_file_name("probe.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    eventually(|| !alive(pid)).await;
+}
+
+/// A job stopped while its probe runs (a seek, the playback's end): the
+/// probe is killed with it, and no run in software follows.
+#[tokio::test]
+async fn a_job_stopped_during_its_probe_kills_it_and_runs_nothing_more() {
+    let script = probed_hanging(&decoding(&format!("echo '{NVENC_NO_FRAME}' >&2; exit 234")));
+    let (jobs, tmp) = jobs("probe-stopped", &script, 1, Duration::from_secs(60)).await;
+    let film = tmp.as_ref().join("film.mkv");
+    let dir = jobs.dir().join("h/0");
+    let file = dir.join("out.mkv");
+    let job = jobs
+        .start(
+            dir,
+            reading(gpu_run(&file, &film), &film),
+            Written::Progressive { file },
+            Load::Gpu,
+            0,
+            0,
+            30_000,
+            None,
+        )
+        .unwrap();
+    let pid_file = jobs.ffmpeg.program().with_file_name("probe.pid");
+    eventually(|| pid_file.exists()).await;
+    let pid: u32 = loop {
+        if let Ok(pid) = std::fs::read_to_string(&pid_file).unwrap().trim().parse() {
+            break pid;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    job.stop();
+    eventually(|| !alive(pid)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(job.command().last().map(String::as_str), Some("hw"));
+}
+
+/// A probe that writes its pid beside the stand-in, then hangs.
+fn probed_hanging(script: &str) -> String {
+    format!(
+        "case \" $* \" in *' -f null '*) echo $$ > \"$(dirname \"$0\")/probe.pid\"; \
+           exec sleep 60;; esac\n{script}"
+    )
+}
+
+/// A run all in software from a seek that fails is not probed: no wait
+/// for an answer no other encoder needs.
+#[tokio::test]
+async fn a_software_run_from_a_seek_is_not_probed() {
+    let script = probed_hanging("echo 'Invalid data found' >&2; exit 1");
+    let (jobs, tmp) = jobs("probe-not-software", &script, 1, Duration::from_secs(60)).await;
+    let film = tmp.as_ref().join("film.mkv");
+    let dir = jobs.dir().join("h/0");
+    let file = dir.join("out.mkv");
+    let run = Run {
+        args: vec![file.display().to_string()],
+        made: Some(made_by(crate::encode::Decoder::Software)),
+        ..Run::default()
+    };
+    let job = jobs
+        .start(
+            dir,
+            reading(run, &film),
+            Written::Progressive { file },
+            Load::Software,
+            0,
+            0,
+            30_000,
+            None,
+        )
+        .unwrap();
+    assert!(done(&job).await.is_err());
+    assert!(!jobs.ffmpeg.program().with_file_name("probe.pid").exists());
 }
 
 /// The stand-in: `on_gpu` when the last argument is `hw`, else writes
