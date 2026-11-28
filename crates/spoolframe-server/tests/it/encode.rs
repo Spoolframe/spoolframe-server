@@ -17,8 +17,8 @@ use spoolframe_protocol::{ManifestKind, MediaRead, Quality};
 use spoolframe_types::{ClientCapabilities, VideoLimits};
 
 use crate::support::{
-    PLAYBACK_IDLE, ServerOptions, TestClient, TestServer, fresh_dir, hls_capabilities, movie,
-    progressive_capabilities,
+    LogCapture, PLAYBACK_IDLE, ServerOptions, TestClient, TestServer, alone, fresh_dir,
+    hls_capabilities, movie, progressive_capabilities,
 };
 
 async fn ready(
@@ -3084,6 +3084,42 @@ async fn a_direct_play_on_a_link_found_slow_is_planned_again_as_an_encode() {
     // The encode runs: its output is read from the new epoch.
     let (bytes, _) = read_all(&client, &session, &handle, epoch).await;
     assert!(!bytes.is_empty());
+    client.close().await;
+    server.stop().await;
+}
+
+/// GH #5: a quality change to another plan is a restart, timed in one
+/// line: from direct play to an encode, its plan's time and its first
+/// bytes'; then back to direct play, with no first segment to wait for.
+#[tokio::test]
+async fn a_quality_change_s_restart_is_timed_in_one_line() {
+    if !alone("encode::a_quality_change_s_restart_is_timed_in_one_line") {
+        return;
+    }
+    let (server, client, session) = ready_for_range("restart-timed-quality").await;
+    let (handle, _) = start_for(&client, &session, Quality::default()).await;
+    let (capture, _guard) = LogCapture::start();
+    let (_, epoch) = change_quality(&client, &session, &handle, on_link(SLOW_LINK)).await;
+    let line = capture.once("playback restart timed").await;
+    let epoch = epoch.to_string();
+    assert_eq!(
+        ["why", "start_ms", "epoch"].map(|f| line.field(f).unwrap_or("missing")),
+        ["quality", "4000", epoch.as_str()],
+        "{line:#?}"
+    );
+    for field in ["plan_ms", "first_segment_ms"] {
+        let value = line.field(field).unwrap_or("missing");
+        assert!(value.parse::<u64>().is_ok(), "{field}: {line:#?}");
+    }
+    capture.clear();
+    let (plan, _) = change_quality(&client, &session, &handle, on_link(1_000_000_000)).await;
+    assert!(matches!(plan, PlaybackPlan::Direct { .. }), "{plan:?}");
+    let line = capture.once("playback restart timed").await;
+    assert_eq!(
+        ["why", "epoch", "first_segment_ms"].map(|f| line.field(f).unwrap_or("missing")),
+        ["quality", "0", "n/a"],
+        "{line:#?}"
+    );
     client.close().await;
     server.stop().await;
 }

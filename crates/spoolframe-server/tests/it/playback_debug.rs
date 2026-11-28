@@ -19,7 +19,7 @@ use spoolframe_server::admin::{self, Admin, Origins, SetupCode, TrustedProxies};
 
 use crate::admin::{CODE, admin, anonymous, code, creds, setup, with_token};
 use crate::support::{
-    ServerOptions, TestClient, TestServer, fresh_dir, hls_capabilities, movie,
+    LogCapture, ServerOptions, TestClient, TestServer, alone, fresh_dir, hls_capabilities, movie,
     progressive_capabilities,
 };
 
@@ -342,6 +342,88 @@ async fn a_copy_copy_hls_playback_is_a_remux_and_runs_nothing_on_the_video() {
         "{:?}",
         row.start
     );
+    client.close().await;
+    server.stop().await;
+}
+
+/// GH #5: a seek's new run is timed as a start is, from the request to its
+/// first bytes, in one line that says where it went and why. A seek keeps
+/// its plan and reads no keyframes.
+#[tokio::test]
+async fn a_seek_s_restart_is_timed_in_one_line() {
+    if !alone("playback_debug::a_seek_s_restart_is_timed_in_one_line") {
+        return;
+    }
+    let (server, _root, client, session, handle) =
+        converting("restart-timed", ServerOptions::default()).await;
+    let (capture, _guard) = LogCapture::start();
+    let seeked = client
+        .call(
+            Some(&session),
+            Request::SeekPlayback {
+                handle,
+                position_ms: 2_000,
+            },
+        )
+        .await;
+    let Response::Ok(Reply::PlaybackSeeked { epoch }) = seeked else {
+        panic!("not seeked: {seeked:?}");
+    };
+    let line = capture.once("playback restart timed").await;
+    let fields: Vec<_> = ["why", "start_ms", "epoch", "plan_ms", "keyframes"]
+        .into_iter()
+        .map(|f| line.field(f).unwrap_or("missing"))
+        .collect();
+    let epoch = epoch.to_string();
+    assert_eq!(
+        fields,
+        ["seek", "2000", epoch.as_str(), "none", "none"],
+        "{line:#?}"
+    );
+    let first = line.field("first_segment_ms").unwrap_or("missing");
+    assert!(first.parse::<u64>().is_ok(), "{line:#?}");
+    assert_eq!(capture.saying("playback restart timed").len(), 1);
+    client.close().await;
+    server.stop().await;
+}
+
+/// GH #5: a subtitle change plans again and starts a new run: timed
+/// as a restart, its plan's time with it.
+#[tokio::test]
+async fn a_subtitle_change_s_restart_is_timed_in_one_line() {
+    if !alone("playback_debug::a_subtitle_change_s_restart_is_timed_in_one_line") {
+        return;
+    }
+    let (server, _root, client, session, handle) =
+        converting("restart-timed-subtitle", ServerOptions::default()).await;
+    let (capture, _guard) = LogCapture::start();
+    let changed = client
+        .call(
+            Some(&session),
+            Request::ChangeSubtitle {
+                handle,
+                subtitle: None,
+                bitmap: Default::default(),
+                position_ms: 3_000,
+                display: None,
+                onward_share: None,
+            },
+        )
+        .await;
+    let Response::Ok(Reply::PlaybackChanged { epoch, .. }) = changed else {
+        panic!("not changed: {changed:?}");
+    };
+    let line = capture.once("playback restart timed").await;
+    let epoch = epoch.to_string();
+    assert_eq!(
+        ["why", "start_ms", "epoch", "keyframes"].map(|f| line.field(f).unwrap_or("missing")),
+        ["subtitle", "3000", epoch.as_str(), "none"],
+        "{line:#?}"
+    );
+    for field in ["plan_ms", "first_segment_ms"] {
+        let value = line.field(field).unwrap_or("missing");
+        assert!(value.parse::<u64>().is_ok(), "{field}: {line:#?}");
+    }
     client.close().await;
     server.stop().await;
 }

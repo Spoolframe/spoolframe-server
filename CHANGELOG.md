@@ -13,6 +13,17 @@
   the next encoder, as it does for a size the encoder refuses or NVENC's
   session limit. A run from the start that decodes nothing is still the
   GPU's failure (GitHub #1).
+- Changed, server: a seek, a quality change or a subtitle change that
+  starts a new conversion run logs "playback restart timed" at INFO,
+  with the same fields as "playback start timed" (`plan_ms`,
+  `keyframes_ms`, `keyframes`, `first_segment_ms`), and also `why`
+  (`seek`, `quality`, `subtitle`), `start_ms` and `epoch`. A seek keeps
+  its plan, so its `plan_ms` is `none`. When a restart is slow, the line
+  shows which phase took the time (GitHub #5).
+  An HLS player that seeks or changes rung by reading a segment the
+  running run does not have gets the same line, with `why` `segment` or
+  `rung`, in place of "hls run restarted" or "hls rung switch". Those two
+  lines remain for a switch served from what was already written.
 
 ## 0.18.1
 

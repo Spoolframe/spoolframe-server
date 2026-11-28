@@ -286,26 +286,36 @@ pub struct StartTimes {
     pub first_segment: FirstSegment,
 }
 
+/// `keyframes` as the timed lines log it: how long, and where from.
+fn keyframes_fields(keyframes: Option<(Duration, KeyframesFrom)>) -> (String, &'static str) {
+    match keyframes {
+        Some((took, from)) => (
+            took.as_millis().to_string(),
+            match from {
+                KeyframesFrom::Index => "index",
+                KeyframesFrom::Scan => "scan",
+                KeyframesFrom::Stored => "stored",
+            },
+        ),
+        None => ("none".to_owned(), "none"),
+    }
+}
+
+/// `first` as the timed lines log it.
+fn first_segment_field(first: FirstSegment) -> String {
+    match first {
+        FirstSegment::Ready(took) => took.as_millis().to_string(),
+        FirstSegment::Direct => "n/a".to_owned(),
+        FirstSegment::Waiting | FirstSegment::Never => "none".to_owned(),
+    }
+}
+
 impl StartTimes {
     /// Log the start's breakdown: once per start, when its first segment
     /// is ready, or at once for direct play.
     pub fn log(&self, id: &MediaId) {
-        let (keyframes_ms, keyframes) = match self.keyframes {
-            Some((took, from)) => (
-                took.as_millis().to_string(),
-                match from {
-                    KeyframesFrom::Index => "index",
-                    KeyframesFrom::Scan => "scan",
-                    KeyframesFrom::Stored => "stored",
-                },
-            ),
-            None => ("none".to_owned(), "none"),
-        };
-        let first_segment_ms = match self.first_segment {
-            FirstSegment::Ready(took) => took.as_millis().to_string(),
-            FirstSegment::Direct => "n/a".to_owned(),
-            FirstSegment::Waiting | FirstSegment::Never => "none".to_owned(),
-        };
+        let (keyframes_ms, keyframes) = keyframes_fields(self.keyframes);
+        let first_segment_ms = first_segment_field(self.first_segment);
         tracing::info!(
             %id,
             plan_ms = self.plan.as_millis() as u64,
@@ -317,17 +327,122 @@ impl StartTimes {
     }
 }
 
-/// Wait for the first segment of a conversion's first run, whose progress
-/// is `progress`, and say when it was ready in `times`, then log the
-/// start. HLS waits for a finished segment; a progressive file for its
-/// first bytes. `requested` is when the request came.
-pub async fn time_first_segment(
-    times: Arc<Mutex<StartTimes>>,
+/// Why a playback started its conversion again, or planned it again,
+/// within the playback: what the "playback restart timed" line says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Restart {
+    /// `SeekPlayback`: the same plan, a new run from the position.
+    Seek,
+    /// `ChangeQuality`, to another plan.
+    Quality,
+    /// `ChangeSubtitle`.
+    Subtitle,
+}
+
+impl Restart {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Restart::Seek => "seek",
+            Restart::Quality => "quality",
+            Restart::Subtitle => "subtitle",
+        }
+    }
+}
+
+/// How long a restart within a playback took (GH #5), from its request:
+/// the start's breakdown ([`StartTimes`]), for a seek or a change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestartTimes {
+    pub why: Restart,
+    /// Where the client asked it to go on from.
+    pub start_ms: u64,
+    /// The epoch of the run timed: the one [`time_restart`] took its
+    /// progress from. 0 with no conversion.
+    pub epoch: u32,
+    /// From the request to the plan made; `None` for a seek, which keeps
+    /// its plan.
+    pub plan: Option<Duration>,
+    /// As [`StartTimes::keyframes`].
+    pub keyframes: Option<(Duration, KeyframesFrom)>,
+    /// As [`StartTimes::first_segment`], from the restart's request.
+    pub first_segment: FirstSegment,
+}
+
+impl RestartTimes {
+    /// A restart for `why` from `start_ms`, its plan made in `plan` with
+    /// `keyframes` read, not yet timed.
+    pub fn new(
+        why: Restart,
+        start_ms: u64,
+        plan: Option<Duration>,
+        keyframes: Option<(Duration, KeyframesFrom)>,
+    ) -> Self {
+        Self {
+            why,
+            start_ms,
+            epoch: 0,
+            plan,
+            keyframes,
+            first_segment: FirstSegment::Waiting,
+        }
+    }
+
+    /// Log the restart's breakdown: once, when its run's first segment is
+    /// ready, or at once with no conversion.
+    pub fn log(&self, id: &MediaId) {
+        let plan_ms = self
+            .plan
+            .map_or_else(|| "none".to_owned(), |p| p.as_millis().to_string());
+        let (keyframes_ms, keyframes) = keyframes_fields(self.keyframes);
+        let first_segment_ms = first_segment_field(self.first_segment);
+        tracing::info!(
+            %id,
+            why = self.why.as_str(),
+            start_ms = self.start_ms,
+            epoch = self.epoch,
+            %plan_ms,
+            %keyframes_ms,
+            keyframes,
+            %first_segment_ms,
+            "playback restart timed"
+        );
+    }
+}
+
+/// Log `times` once the run `conversion` has now has written its first
+/// segment, timed from `requested`; at once with no conversion. Spawned:
+/// the request is answered before the run writes anything. The epoch
+/// logged and the progress waited on are one run's: a seek in between
+/// replaces the run, not what the line says of it.
+pub fn time_restart(
+    mut times: RestartTimes,
+    requested: Instant,
+    conversion: Option<&Conversion>,
+    id: MediaId,
+) {
+    let Some(conversion) = conversion else {
+        times.first_segment = FirstSegment::Direct;
+        return times.log(&id);
+    };
+    let job = conversion.job();
+    times.epoch = job.epoch;
+    let progress = job.progress();
+    drop(job);
+    let hls = conversion.delivery == Delivery::Hls;
+    tokio::spawn(async move {
+        times.first_segment = first_segment(requested, progress, hls).await;
+        times.log(&id);
+    });
+}
+
+/// When the run whose progress is `progress` wrote its first segment,
+/// from `requested`: HLS waits for a finished segment, a progressive file
+/// for its first bytes. [`FirstSegment::Never`] when it ended first.
+async fn first_segment(
     requested: Instant,
     mut progress: watch::Receiver<crate::encode::job::Progress>,
     hls: bool,
-    id: MediaId,
-) {
+) -> FirstSegment {
     let ready = |p: &crate::encode::job::Progress| {
         if hls {
             p.last_segment.is_some()
@@ -341,11 +456,24 @@ pub async fn time_first_segment(
         Ok(p) => ready(&p),
         Err(_) => false,
     } || ready(&progress.borrow());
-    let first = if wrote {
+    if wrote {
         FirstSegment::Ready(requested.elapsed())
     } else {
         FirstSegment::Never
-    };
+    }
+}
+
+/// Wait for the first segment of a conversion's first run, whose progress
+/// is `progress`, and say when it was ready in `times`, then log the
+/// start. `requested` is when the request came.
+pub async fn time_first_segment(
+    times: Arc<Mutex<StartTimes>>,
+    requested: Instant,
+    progress: watch::Receiver<crate::encode::job::Progress>,
+    hls: bool,
+    id: MediaId,
+) {
+    let first = first_segment(requested, progress, hls).await;
     let now = {
         let mut times = times.lock();
         times.first_segment = first;

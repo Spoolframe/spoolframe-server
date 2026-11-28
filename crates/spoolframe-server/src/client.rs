@@ -54,7 +54,7 @@ use crate::passkeys::{CeremonyError, SignInError};
 use crate::planner;
 use crate::playback::{
     Changed, CopyUse, FileId, FirstSegment, Holder, KeyframesFrom, Opened, Playback, Playbacks,
-    Refusal, Sidecar, Source, StartTimes, Using,
+    Refusal, Restart, RestartTimes, Sidecar, Source, StartTimes, Using,
 };
 use crate::plex_accounts::Link;
 use crate::previews::{self, PreviewState};
@@ -4527,6 +4527,8 @@ impl ClientProtocol {
                 display,
                 onward_share,
             } => {
+                // Its breakdown is timed from here, as a start's is (GH #5).
+                let requested = std::time::Instant::now();
                 let playback = self.use_playback(connection, &handle, &session).await?;
                 let display = playback.display_for(display);
                 let caps = PlayCaps::resolve(
@@ -4555,7 +4557,8 @@ impl ClientProtocol {
                     )
                     .await;
                 let plan = planned.plan.clone();
-                let (subtitle, (size, file), conversion, _) = self
+                let planned_in = requested.elapsed();
+                let (subtitle, (size, file), conversion, keyframes) = self
                     .prepare(
                         &handle,
                         &playback.item,
@@ -4568,6 +4571,12 @@ impl ClientProtocol {
                     )
                     .await?;
                 let epoch = conversion.as_ref().map_or(0, |c| c.job().epoch);
+                crate::playback::time_restart(
+                    RestartTimes::new(Restart::Subtitle, position_ms, Some(planned_in), keyframes),
+                    requested,
+                    conversion.as_deref(),
+                    playback.item.clone(),
+                );
                 let replaced = self.services.playbacks.change(
                     &handle,
                     Changed {
@@ -4599,6 +4608,8 @@ impl ClientProtocol {
                 display,
                 onward_share,
             } => {
+                // Its breakdown is timed from here, as a start's is (GH #5).
+                let requested = std::time::Instant::now();
                 let playback = self.use_playback(connection, &handle, &session).await?;
                 let display = playback.display_for(display);
                 // Its share now (PX-46): a re-plan after `PlaybackShare`
@@ -4642,9 +4653,10 @@ impl ClientProtocol {
                         wan: wan_verdict(state),
                     });
                 }
+                let planned_in = requested.elapsed();
                 // A plan nothing plays under is `CannotPlay` from here, and
                 // the playback goes on as it was, as slow as the link is.
-                let (subtitle, (size, file), conversion, _) = self
+                let (subtitle, (size, file), conversion, keyframes) = self
                     .prepare(
                         &handle,
                         &playback.item,
@@ -4657,6 +4669,12 @@ impl ClientProtocol {
                     )
                     .await?;
                 let epoch = conversion.as_ref().map_or(0, |c| c.job().epoch);
+                crate::playback::time_restart(
+                    RestartTimes::new(Restart::Quality, position_ms, Some(planned_in), keyframes),
+                    requested,
+                    conversion.as_deref(),
+                    playback.item.clone(),
+                );
                 let replaced = self.services.playbacks.change(
                     &handle,
                     Changed {
@@ -4715,6 +4733,8 @@ impl ClientProtocol {
                 handle,
                 position_ms,
             } => {
+                // Its breakdown is timed from here, as a start's is (GH #5).
+                let requested = std::time::Instant::now();
                 let playback = self.use_playback(connection, &handle, &session).await?;
                 let Some(conversion) = playback.conversion else {
                     // A direct-play client seeks by reading elsewhere.
@@ -4726,6 +4746,12 @@ impl ClientProtocol {
                     .seek(Duration::from_millis(position_ms))
                     .map_err(conversion_error)?;
                 tracing::debug!(epoch, position_ms, "conversion restarted at a seek");
+                crate::playback::time_restart(
+                    RestartTimes::new(Restart::Seek, position_ms, None, None),
+                    requested,
+                    Some(&conversion),
+                    playback.item.clone(),
+                );
                 self.services.playbacks.revised(&handle);
                 Ok(Reply::PlaybackSeeked { epoch })
             }

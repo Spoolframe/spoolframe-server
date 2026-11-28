@@ -154,6 +154,11 @@ impl EncodeJob {
         &self.dir
     }
 
+    /// Where in the film the run started, ms.
+    pub fn start_ms(&self) -> u64 {
+        self.start_ms
+    }
+
     pub fn pid(&self) -> u32 {
         self.shared.pid.load(Ordering::Relaxed)
     }

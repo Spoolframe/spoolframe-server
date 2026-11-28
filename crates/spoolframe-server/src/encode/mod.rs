@@ -200,29 +200,60 @@ struct Switch {
     asked: String,
     init: &'static str,
     run_from: Option<u32>,
+    /// Where in the film a new run started, ms.
+    start_ms: Option<u64>,
     epoch: Option<u32>,
     ready_ms: Option<u128>,
 }
 
 impl Switch {
+    /// The line it is logged as, and for a new run why it restarted
+    /// (GH #5): `segment` for a segment its rung's run did not have (a
+    /// seek by reading far), `rung` for another rung's.
+    fn said(&self) -> (&'static str, Option<&'static str>) {
+        match (self.init, self.from == self.to) {
+            ("new run", true) => ("playback restart timed", Some("segment")),
+            ("new run", false) => ("playback restart timed", Some("rung")),
+            (_, true) => ("hls run restarted", None),
+            (_, false) => ("hls rung switch", None),
+        }
+    }
+
+    /// One line: a new run's as a restart is timed within a playback,
+    /// "playback restart timed" with its fields (no plan made, no
+    /// keyframes read), so one query finds a slow restart however it was
+    /// asked for; the others as a switch.
     fn log(&self) {
-        let what = if self.from == self.to {
-            "hls run restarted"
-        } else {
-            "hls rung switch"
-        };
-        tracing::info!(
-            target: "spoolframe_server::playback",
-            playback = self.playback,
-            from = self.from,
-            to = self.to,
-            asked = self.asked,
-            init = self.init,
-            run_from = self.run_from,
-            epoch = self.epoch,
-            ready_ms = self.ready_ms,
-            "{what}"
-        );
+        let (what, why) = self.said();
+        match why {
+            Some(why) => tracing::info!(
+                target: "spoolframe_server::playback",
+                playback = self.playback,
+                why,
+                start_ms = self.start_ms,
+                epoch = self.epoch,
+                plan_ms = "none",
+                keyframes_ms = "none",
+                keyframes = "none",
+                first_segment_ms = %self
+                    .ready_ms
+                    .map_or_else(|| "none".to_owned(), |ms| ms.to_string()),
+                from = self.from,
+                to = self.to,
+                asked = self.asked,
+                run_from = self.run_from,
+                "{what}"
+            ),
+            None => tracing::info!(
+                target: "spoolframe_server::playback",
+                playback = self.playback,
+                from = self.from,
+                to = self.to,
+                asked = self.asked,
+                init = self.init,
+                "{what}"
+            ),
+        }
     }
 }
 
@@ -1202,6 +1233,7 @@ impl Conversion {
             asked,
             init: "new run",
             run_from: None,
+            start_ms: None,
             epoch: None,
             ready_ms: None,
         };
@@ -1228,6 +1260,7 @@ impl Conversion {
             Served::NewRun(job) => job,
         };
         switch.run_from = Some(job.first_segment);
+        switch.start_ms = Some(job.start_ms());
         switch.epoch = Some(job.epoch);
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return record(switch);
@@ -1944,6 +1977,38 @@ pub(crate) mod tests {
                 .iter()
                 .any(|s| (s.from, s.to) == (0, 3) && s.init == "kept"),
             "{switches:#?}"
+        );
+    }
+
+    /// GH #5: a new run a segment read starts, on its rung or another,
+    /// is a restart timed as one within a playback is, once; a switch
+    /// served from what was there is no restart.
+    #[test]
+    fn a_new_hls_run_is_logged_as_a_timed_restart() {
+        let switch = |from, to, init| Switch {
+            playback: "p".into(),
+            from,
+            to,
+            asked: "segment 40".into(),
+            init,
+            run_from: None,
+            start_ms: None,
+            epoch: None,
+            ready_ms: None,
+        };
+        assert_eq!(
+            [
+                switch(1, 1, "new run").said(),
+                switch(1, 2, "new run").said(),
+                switch(1, 1, "kept").said(),
+                switch(1, 2, "left run").said(),
+            ],
+            [
+                ("playback restart timed", Some("segment")),
+                ("playback restart timed", Some("rung")),
+                ("hls run restarted", None),
+                ("hls rung switch", None),
+            ]
         );
     }
 

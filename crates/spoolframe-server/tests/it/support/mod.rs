@@ -328,6 +328,21 @@ impl LogCapture {
     pub fn clear(&self) {
         self.0.lock().clear();
     }
+
+    /// The first event whose message is `message`, once there: within
+    /// 20 s, or the test fails.
+    pub async fn once(&self, message: &str) -> Logged {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(line) = self.saying(message).into_iter().next() {
+                    return line;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no {message:?} within 20 s"))
+    }
 }
 
 struct Fields<'a>(&'a mut std::collections::BTreeMap<String, String>);
