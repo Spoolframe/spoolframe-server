@@ -2838,10 +2838,11 @@ pub struct PlexLibraryConfig {
     pub server: String,
     /// The section's key in Plex, as `/library/sections` lists it.
     pub section: String,
-    /// Which way watch state syncs with each linked user's Plex account
-    /// (P3-12): `off`, `from_plex`, `to_plex` or `both`. Left out, `both`
-    /// for the first server's libraries while `plex.watch_sync.user` is
-    /// set, as PX-04 synced them, and `off` otherwise.
+    /// Whether its watch state syncs with linked users' Plex accounts:
+    /// `off` leaves it out of the sync ("Exclude from Plex sync"). Which
+    /// way is each person's own choice per Plex server (P9-12), so
+    /// `from_plex`, `to_plex` and `both`, still read, all mean it takes
+    /// part, as it does when left out.
     #[ucl(default)]
     pub sync: Option<String>,
 }
@@ -3044,16 +3045,12 @@ impl PlexConfig {
             .map_or(WatchSyncConfig::DEFAULT_INTERVAL, WatchSyncConfig::interval)
     }
 
-    /// Which way a library on `server` syncs when it does not say: `both`
-    /// for the first server's while an owner is set, which is everything
-    /// PX-04 synced, so a config written for it syncs as it did; `off`
-    /// otherwise, so a library syncs only once an admin says it should.
-    pub fn default_sync(&self, server: &str) -> SyncDirection {
-        if self.owner().is_some() && server == FIRST_PLEX_SERVER {
-            SyncDirection::Both
-        } else {
-            SyncDirection::Off
-        }
+    /// Whether a library on `server` takes part in the sync when it does
+    /// not say: it does (P9-12). Which way is each person's choice, Both
+    /// until they make one, and a library is only ever left out by an
+    /// admin.
+    pub fn default_sync(&self, _server: &str) -> SyncDirection {
+        SyncDirection::Both
     }
 
     /// Which way `library` syncs.
@@ -4387,10 +4384,11 @@ mod tests {
         );
     }
 
-    /// PX-04's config syncs what it synced: every library of the first
-    /// server, both ways; nothing else syncs until an admin says so.
+    /// P9-12: every library takes part in the sync unless the config
+    /// leaves it out (`off`), on every server, owner or not; which way is
+    /// each person's.
     #[test]
-    fn a_library_syncs_as_it_says_else_as_px_04_did() {
+    fn a_library_takes_part_unless_it_is_left_out() {
         let owner = r#"plex { url = "http://tower:32400"; watch_sync { user = "andoriyu"; }
             servers [ { id = "cabin"; url = "http://cabin:32400"; } ] }"#;
         let config = plex(owner).unwrap();
@@ -4401,19 +4399,15 @@ mod tests {
             sync: sync.map(Into::into),
         };
         assert_eq!(plex_config.sync(&on("plex", None)), SyncDirection::Both);
-        assert_eq!(plex_config.sync(&on("cabin", None)), SyncDirection::Off);
+        assert_eq!(plex_config.sync(&on("cabin", None)), SyncDirection::Both);
         assert_eq!(
-            plex_config.sync(&on("plex", Some("from_plex"))),
-            SyncDirection::FromPlex
-        );
-        assert_eq!(
-            plex_config.sync(&on("cabin", Some("to_plex"))),
-            SyncDirection::ToPlex
+            plex_config.sync(&on("cabin", Some("off"))),
+            SyncDirection::Off
         );
         let no_owner = plex(r#"plex { url = "http://tower:32400"; }"#).unwrap();
         assert_eq!(
             no_owner.plex.unwrap().sync(&on("plex", None)),
-            SyncDirection::Off
+            SyncDirection::Both
         );
         refused(
             r#"plex { url = "http://tower:32400"; }

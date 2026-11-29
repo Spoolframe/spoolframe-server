@@ -342,8 +342,11 @@ async fn two_linked_users_each_sync_their_own_plex_account_and_an_unlinked_one_i
     );
 }
 
+/// P9-12: which way is the person's, on each Plex server: From Plex
+/// never writes to Plex, To Plex never writes here; a library left out
+/// does neither, whichever way they chose.
 #[tokio::test]
-async fn from_plex_never_writes_to_plex_to_plex_never_writes_here_and_off_does_neither() {
+async fn a_person_s_direction_holds_on_every_library_but_one_left_out() {
     let pms = tower(&[(
         Some("alice-on-tower"),
         &[
@@ -359,7 +362,7 @@ async fn from_plex_never_writes_to_plex_to_plex_never_writes_here_and_off_does_n
     let file = format!(
         "plex {{ url = \"{}\"; }} libraries [ {}, {}, {} ]",
         pms.uri(),
-        library("Movies", "1", "from_plex"),
+        library("Movies", "1", "both"),
         library("Kids", "2", "to_plex"),
         library("Docs", "3", "off"),
     );
@@ -370,35 +373,104 @@ async fn from_plex_never_writes_to_plex_to_plex_never_writes_here_and_off_does_n
     for key in ["12", "22", "32"] {
         seen_here(&store, "alice", key, 2_000).await;
     }
+    let id = store.user_by_name("alice").await.unwrap().unwrap().id;
+    let set = async |way| {
+        store
+            .set_plex_sync_direction(Principal::LocalUser(id), "plex", way)
+            .await
+            .unwrap();
+    };
+    let run = async || {
+        root.plex_watch_sync(Some("alice".into()), false)
+            .await
+            .unwrap()
+            .remove(0)
+    };
 
+    set(SyncDirection::FromPlex).await;
+    let from = run().await;
+    let mut pulled = from.pulled.clone();
+    pulled.sort();
+    assert_eq!(pulled, ["Film 11: watched", "Film 21: watched"]);
+    assert!(from.pushed.is_empty(), "{from:?}");
+    assert!(writes(&pms).await.is_empty());
+    // Docs is left out: neither.
+    assert_eq!(state_here(&store, "alice", "31").await, None);
+    assert_eq!(from.skipped, 2);
+
+    set(SyncDirection::ToPlex).await;
+    let to = run().await;
+    assert!(to.pulled.is_empty(), "{to:?}");
+    let mut pushed = to.pushed.clone();
+    pushed.sort();
+    assert_eq!(pushed, ["plex:movie:12: watched", "plex:movie:22: watched"]);
+
+    set(SyncDirection::Off).await;
+    let off = run().await;
+    assert!(off.pulled.is_empty() && off.pushed.is_empty(), "{off:?}");
+}
+
+/// Review of P9-12: upgraded, a person linked before syncs as the config
+/// did. A library set to `from_plex` never writes to Plex, though the
+/// direction is now each person's and Both until they choose.
+#[tokio::test]
+async fn a_from_plex_library_never_writes_to_plex_after_the_upgrade() {
+    let pms = tower(&[(Some("alice-on-tower"), &[watched("11", 1_000)])]).await;
+    let tv = MockServer::start().await;
+    mount_pin(&tv, 77, "tok-alice", "alice").await;
+    mount_resources(&tv, &pms, &[("tok-alice", "alice-on-tower")]).await;
+    let file = format!(
+        "plex {{ url = \"{}\"; }} libraries [ {} ]",
+        pms.uri(),
+        library("Movies", "1", "from_plex"),
+    );
+    let dir = crate::admin::state_dir("sync-seeded").await;
+    let (addr, store) = serve_syncing(dir.as_ref(), &file, reaching(&tv), false).await;
+    let (root, alice) = root_and_alice(addr).await;
+    // Linked before the upgrade.
+    link(&alice).await;
+    seen_here(&store, "alice", "12", 2_000).await;
+    // The upgraded server's first start seeds the directions.
+    let config = spoolframe_server::config::ServerConfig::parse(&format!(
+        "schema = \"spoolframe.server.v1\";\n{file}"
+    ))
+    .unwrap();
+    let accounts = spoolframe_server::plex_accounts::PlexAccounts::new(
+        spoolframe_server::config::secrets::Secrets::new(dir.as_ref()),
+        store.clone(),
+        reaching(&tv).plex_site(),
+        None,
+    );
+    assert!(
+        spoolframe_server::plex_sync_seed::seed(&config, &accounts)
+            .await
+            .unwrap()
+    );
     let run = root
         .plex_watch_sync(Some("alice".into()), false)
         .await
         .unwrap()
         .remove(0);
-    // Movies, from Plex: 11 taken, 12 not sent.
     assert_eq!(run.pulled, ["Film 11: watched"]);
-    // Kids, to Plex: 22 sent, 21 not taken.
-    assert_eq!(run.pushed, ["plex:movie:22: watched"]);
-    assert_eq!(writes(&pms).await, [scrobble("22", Some("alice-on-tower"))]);
-    assert_eq!(state_here(&store, "alice", "21").await, None);
-    // Docs, off: neither.
-    assert_eq!(state_here(&store, "alice", "31").await, None);
-    assert_eq!(run.skipped, 2);
-
-    // Movies both ways: PX-04's rules, so 12 goes to Plex now.
-    root.library_set_sync("plex:1".into(), SyncDirection::Both)
+    assert!(run.pushed.is_empty(), "{run:?}");
+    assert!(writes(&pms).await.is_empty());
+    // Once: a choice made since is kept.
+    let id = store.user_by_name("alice").await.unwrap().unwrap().id;
+    store
+        .set_plex_sync_direction(Principal::LocalUser(id), "plex", SyncDirection::Both)
         .await
         .unwrap();
-    let run = root
-        .plex_watch_sync(Some("alice".into()), false)
-        .await
-        .unwrap()
-        .remove(0);
-    assert!(run.pulled.is_empty(), "{run:?}");
     assert!(
-        run.pushed.contains(&"plex:movie:12: watched".to_owned()),
-        "{run:?}"
+        !spoolframe_server::plex_sync_seed::seed(&config, &accounts)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .plex_sync_direction(Principal::LocalUser(id), "plex")
+            .await
+            .unwrap(),
+        SyncDirection::Both
     );
 }
 

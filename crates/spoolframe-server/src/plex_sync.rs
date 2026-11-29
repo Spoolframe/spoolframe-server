@@ -6,11 +6,14 @@
 //! plans per item; nothing is kept between runs but what is cheap to ask
 //! again, so a missed run or a Plex outage loses nothing.
 //!
-//! Each library says which way it syncs: `from Plex` only takes Plex's
-//! state, `to Plex` only sends Spoolframe's, `off` does neither, and
-//! `both` is PX-04's rules: the newer side wins, by Plex's `lastViewedAt`
-//! against the row's `updated_at`. A pull keeps Plex's timestamp, so the
-//! next run finds both sides equal and does nothing: no ping-pong.
+//! Each person says which way their state syncs on each Plex server
+//! (P9-12; Both until they choose): `from Plex` only takes Plex's state,
+//! `to Plex` only sends Spoolframe's, `off` does neither, and `both` is
+//! PX-04's rules: the newer side wins, by Plex's `lastViewedAt` against
+//! the row's `updated_at`. A pull keeps Plex's timestamp, so the next run
+//! finds both sides equal and does nothing: no ping-pong. A source only
+//! takes part or is left out ("Exclude from Plex sync", the config's
+//! `sync = "off"`).
 
 use futures_util::stream::{self, StreamExt};
 use parking_lot::Mutex;
@@ -489,15 +492,32 @@ impl WatchSync {
         refreshed: &mut bool,
         report: &mut Report,
     ) -> Option<OnServer> {
+        // Which way is the person's own, on this server (P9-12); a source
+        // only takes part or is left out.
+        let way = match self
+            .accounts
+            .store()
+            .plex_sync_direction(Principal::LocalUser(user), &server.id)
+            .await
+        {
+            Ok(way) => way,
+            Err(e) => {
+                report.notes.push(format!("{} skipped: {e}", server.name));
+                return None;
+            }
+        };
+        if way == SyncDirection::Off {
+            return None;
+        }
         let (mut sections, mut libraries) = (HashMap::new(), Vec::new());
         match composite.synced(&server.id) {
             Synced::Sections(chosen) => {
-                for (section, way, name) in chosen {
+                for (section, _, name) in chosen {
                     sections.insert(section, way);
                     libraries.push(name);
                 }
             }
-            Synced::Every(way) => match server.catalog.sections().await {
+            Synced::Every(_) => match server.catalog.sections().await {
                 Ok(all) => {
                     for s in all {
                         if matches!(s.kind, Some(LibraryKind::Movies | LibraryKind::Shows)) {
