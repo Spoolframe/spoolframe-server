@@ -2105,7 +2105,10 @@ ignored. Both fields are left out when empty, so an older peer sends
 and reads what it did before.
 
 The SDK names every feature it knows by default
-(`ClientOptions::features`), and `Session::has_feature(feature)` says
+(`ClientOptions::features`, `default_features()`) but
+`spoolframe:meta-libraries`, which changes what `Libraries` lists: an
+app opts in with `ClientOptions::meta_libraries()` (FFI:
+`DeviceSpec.meta_libraries`). `Session::has_feature(feature)` says
 whether one is on. A feature's calls are reached only through it being
 on: `Session::feature::<G>()` gives `On<G>`, and before a session
 `Client::invited::<G>(link)` gives `Invited<G>`, each `FeatureOff` when
@@ -2120,13 +2123,15 @@ it is off, with nothing sent. A request of a feature that went off since
 | `spoolframe:phone-sign-in` | `offer_device_sign_in` ([signing in with a phone](#signing-in-with-a-phone)) |
 | `spoolframe:rating-sources` | `rating_source` and `audience_rating_source` in `merge` ([rating sources](#rating-sources)) |
 | `spoolframe:recently-played-row` | `recently_played_row`, `recently_played_preferences` and `set_recently_played_preferences` ([the recently played row](#the-recently-played-row)) |
+| `spoolframe:meta-libraries` | `libraries` lists Movies, Shows and Music (`meta:movies`, `meta:shows`, `meta:music`), each with the `sources` the person may see, rather than each source as a library; `items`, `item_filter_values`, search and Home take a `meta:` id and merge its sources. Without it, a `meta:` id is `not_found`. The SDK names it only when the app opts in |
 
 The names are dated: a feature is what was added by its date. Later
-additions get a new dated name, and a name stays once added. Five are
+additions get a new dated name, and a name stays once added. Six are
 not: `spoolframe:download-addons`, `spoolframe:diagnostics`,
-`spoolframe:phone-sign-in`, `spoolframe:recently-played-row` and
-`spoolframe:rating-sources` are named for what they bring, by the
-user's choice, so an app can name each on its own.
+`spoolframe:phone-sign-in`, `spoolframe:recently-played-row`,
+`spoolframe:rating-sources` and `spoolframe:meta-libraries` are named
+for what they bring, by the user's choice, so an app can name each on
+its own.
 
 A new reply field needs neither. It is `serde(default)`, so a reply from
 an older server decodes. Where its absence means something other than

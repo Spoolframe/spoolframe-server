@@ -56,6 +56,7 @@ pub fn library(dir: &Directory) -> Result<Option<Library>, ConvertError> {
         title: dir.title.clone(),
         kind,
         server: None,
+        sources: Vec::new(),
     }))
 }
 
@@ -574,18 +575,21 @@ mod tests {
                     title: "Movies".into(),
                     kind: LibraryKind::Movies,
                     server: None,
+                    sources: Vec::new(),
                 },
                 Library {
                     id: LibraryId::new(Namespace::Plex, "1").unwrap(),
                     title: "TV Shows".into(),
                     kind: LibraryKind::Shows,
                     server: None,
+                    sources: Vec::new(),
                 },
                 Library {
                     id: LibraryId::new(Namespace::Plex, "12").unwrap(),
                     title: "Music".into(),
                     kind: LibraryKind::Music,
                     server: None,
+                    sources: Vec::new(),
                 },
             ]
         );

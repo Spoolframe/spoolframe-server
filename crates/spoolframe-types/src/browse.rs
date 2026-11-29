@@ -209,6 +209,9 @@ pub enum DynamicRange {
 /// Which items `Items` keeps. Every part is optional; an empty list or
 /// `None` keeps every item as far as that part goes. An item that has no
 /// value for a part a filter names (no year, no rating) is not kept.
+///
+/// `sources` is reserved (P9-12): a meta library filtered by its sources,
+/// later. No field has that name yet, and none other may take it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct ItemFilter {

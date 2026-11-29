@@ -104,6 +104,7 @@ impl Big {
             title: format!("Music {n}"),
             kind: LibraryKind::Music,
             server: None,
+            sources: Vec::new(),
         }
     }
 

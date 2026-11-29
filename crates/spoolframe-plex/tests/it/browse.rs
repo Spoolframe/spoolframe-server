@@ -480,6 +480,7 @@ fn movies() -> Library {
         title: "Movies".into(),
         kind: LibraryKind::Movies,
         server: None,
+        sources: Vec::new(),
     }
 }
 

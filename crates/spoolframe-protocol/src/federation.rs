@@ -932,6 +932,7 @@ mod tests {
             title: "Movies".into(),
             kind: LibraryKind::Movies,
             server: Some(server.clone()),
+            sources: Vec::new(),
         };
         round_trip(Response::Ok(Reply::Libraries {
             libraries: vec![shared],
@@ -973,6 +974,7 @@ mod tests {
             title: "Movies".into(),
             kind: LibraryKind::Movies,
             server: None,
+            sources: Vec::new(),
         };
         let json = serde_json::to_value(&own).unwrap();
         assert!(json.get("server").is_none(), "{json}");

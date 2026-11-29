@@ -64,6 +64,7 @@ impl Music {
             title: "Music".into(),
             kind: LibraryKind::Music,
             server: None,
+            sources: Vec::new(),
         }
     }
 

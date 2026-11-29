@@ -17,6 +17,8 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::model::LibraryKind;
+
 /// Why a string is not a valid identifier.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum IdError {
@@ -31,8 +33,9 @@ pub enum IdError {
     InvalidOrigin(String),
 }
 
-/// Which catalog an ID belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Which catalog an ID belongs to. Ordered only so ids go in sorted
+/// sets; the order means nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum Namespace {
     /// An item in the Plex library; the key is its Plex `ratingKey`.
@@ -48,6 +51,11 @@ pub enum Namespace {
     /// origin's server id and the id the origin knows it by
     /// (`fed:movie:<origin>:plex:12`, `fed:<origin>:plex:2`).
     Federated,
+    /// One of the three meta libraries (P9-12): `meta:movies`,
+    /// `meta:shows`, `meta:music`. Only ever a [`LibraryId`], and only to
+    /// a client that named `spoolframe:meta-libraries`; each one merges
+    /// the sources of its kind the person may see.
+    Meta,
 }
 
 impl Namespace {
@@ -57,6 +65,7 @@ impl Namespace {
             Namespace::Preview => "preview",
             Namespace::Image => "image",
             Namespace::Federated => "fed",
+            Namespace::Meta => "meta",
         }
     }
 }
@@ -84,6 +93,7 @@ impl FromStr for Namespace {
             "preview" => Ok(Namespace::Preview),
             "image" => Ok(Namespace::Image),
             "fed" => Ok(Namespace::Federated),
+            "meta" => Ok(Namespace::Meta),
             other => Err(IdError::UnknownNamespace(other.to_owned())),
         }
     }
@@ -264,7 +274,7 @@ impl FromStr for MediaId {
 macro_rules! namespaced_id {
     ($(#[$doc:meta])* $name:ident) => {
         $(#[$doc])*
-        #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
         #[serde(try_from = "String", into = "String")]
         pub struct $name {
             namespace: Namespace,
@@ -367,6 +377,36 @@ namespaced_id!(
     /// `<namespace>:<key>`.
     PersonId
 );
+
+impl LibraryId {
+    /// The meta library of `kind` (P9-12): `meta:movies`, `meta:shows` or
+    /// `meta:music`.
+    pub fn meta(kind: LibraryKind) -> Self {
+        let key = match kind {
+            LibraryKind::Movies => "movies",
+            LibraryKind::Shows => "shows",
+            LibraryKind::Music => "music",
+        };
+        Self {
+            namespace: Namespace::Meta,
+            key: key.to_owned(),
+        }
+    }
+
+    /// The kind of meta library this id names; `None` for a source's id,
+    /// a paired server's, or a `meta:` key that names none of the three.
+    pub fn meta_kind(&self) -> Option<LibraryKind> {
+        if self.namespace != Namespace::Meta {
+            return None;
+        }
+        match self.key.as_str() {
+            "movies" => Some(LibraryKind::Movies),
+            "shows" => Some(LibraryKind::Shows),
+            "music" => Some(LibraryKind::Music),
+            _ => None,
+        }
+    }
+}
 
 impl TryFrom<String> for MediaId {
     type Error = IdError;
@@ -562,6 +602,34 @@ mod tests {
         ] {
             let id: MediaId = text.parse().unwrap();
             assert_eq!(id.remote(), None, "{text}");
+        }
+    }
+
+    /// P9-12: each meta library's id names its kind, and reads back.
+    #[test]
+    fn a_meta_library_s_id_names_its_kind() {
+        for (kind, text) in [
+            (LibraryKind::Movies, "meta:movies"),
+            (LibraryKind::Shows, "meta:shows"),
+            (LibraryKind::Music, "meta:music"),
+        ] {
+            let id = LibraryId::meta(kind);
+            assert_eq!(id.to_string(), text);
+            let read: LibraryId = text.parse().unwrap();
+            assert_eq!(read, id);
+            assert_eq!(read.namespace(), Namespace::Meta);
+            assert_eq!(read.meta_kind(), Some(kind));
+            assert_eq!(read.remote(), None);
+        }
+    }
+
+    /// A source's id, and a `meta:` key that is none of the three, name
+    /// no meta library.
+    #[test]
+    fn only_the_three_meta_ids_name_a_kind() {
+        for text in ["plex:2", "plex:cabin:3", "meta:anime", "fed:mzxw:plex:2"] {
+            let id: LibraryId = text.parse().unwrap();
+            assert_eq!(id.meta_kind(), None, "{text}");
         }
     }
 

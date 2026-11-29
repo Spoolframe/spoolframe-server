@@ -535,6 +535,7 @@ pub fn library() -> Library {
         title: "Movies".into(),
         kind: LibraryKind::Movies,
         server: None,
+        sources: Vec::new(),
     }
 }
 
@@ -545,6 +546,7 @@ pub fn music_library() -> Library {
         title: "Music".into(),
         kind: LibraryKind::Music,
         server: None,
+        sources: Vec::new(),
     }
 }
 

@@ -762,6 +762,7 @@ impl Catalog for PeerCache {
                     title: l.title,
                     kind: library_kind(&l.kind)?,
                     server: None,
+                    sources: Vec::new(),
                 })
             })
             .collect())

@@ -23,6 +23,7 @@ pub mod invite_admin;
 pub mod lan;
 pub mod media;
 pub mod messages;
+pub mod meta_libraries;
 pub mod pairing;
 pub mod passkeys;
 pub mod phone_sign_in;

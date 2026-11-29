@@ -37,6 +37,27 @@ pub struct Library {
     /// own libraries, and left out then, as experimental fields are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<LibraryServer>,
+    /// A meta library's sources (P9-12, `spoolframe:meta-libraries`):
+    /// those the person may see, in the admin's order. Empty, and left
+    /// out, for any other library.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "uniffi", uniffi(default = []))]
+    pub sources: Vec<LibrarySource>,
+}
+
+/// One source of a meta library (P9-12): a library of one of this
+/// server's Plex servers, today. A client shows them, as where the items
+/// come from; it browses the meta library, never a source.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct LibrarySource {
+    /// The source's id: the library id an older client browses it by
+    /// (`plex:2`, `plex:cabin:3`).
+    pub id: LibraryId,
+    /// What the admin named it.
+    pub title: String,
+    /// The name of the Plex server it is on.
+    pub server: String,
 }
 
 /// The server a library of another server's is shared from, so a
@@ -1115,6 +1136,33 @@ mod tests {
         assert_eq!(years(None, Some((2019, 3, 2))), Some("2019".into()));
     }
 
+    /// P9-12: a library that is no meta library goes as it did, with no
+    /// `sources`; an older client reads a meta library's, skipping them.
+    #[test]
+    fn a_library_without_sources_goes_as_it_did() {
+        let plain = Library {
+            id: LibraryId::new(Namespace::Plex, "1").unwrap(),
+            title: "Movies".into(),
+            kind: LibraryKind::Movies,
+            server: None,
+            sources: Vec::new(),
+        };
+        let json = serde_json::to_value(&plain).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"id": "plex:1", "title": "Movies", "kind": "movies"})
+        );
+        let meta = serde_json::json!({
+            "id": "meta:music",
+            "title": "Music",
+            "kind": "music",
+            "sources": [{"id": "plex:4", "title": "Music", "server": "Tower"}],
+        });
+        let read: Library = serde_json::from_value(meta).unwrap();
+        assert_eq!(read.sources.len(), 1);
+        assert_eq!(read.sources[0].server, "Tower");
+    }
+
     #[test]
     fn every_model_type_round_trips() {
         round_trip(Library {
@@ -1122,6 +1170,18 @@ mod tests {
             title: "Movies".into(),
             kind: LibraryKind::Movies,
             server: None,
+            sources: Vec::new(),
+        });
+        round_trip(Library {
+            id: LibraryId::meta(LibraryKind::Movies),
+            title: "Movies".into(),
+            kind: LibraryKind::Movies,
+            server: None,
+            sources: vec![LibrarySource {
+                id: "plex:cabin:3".parse().unwrap(),
+                title: "Kids".into(),
+                server: "Cabin".into(),
+            }],
         });
         round_trip(Movie {
             merge: Default::default(),

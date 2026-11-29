@@ -285,6 +285,7 @@ fn movies() -> Library {
         title: "Movies".into(),
         kind: LibraryKind::Movies,
         server: None,
+        sources: Vec::new(),
     }
 }
 
@@ -294,6 +295,7 @@ fn shows() -> Library {
         title: "Shows".into(),
         kind: LibraryKind::Shows,
         server: None,
+        sources: Vec::new(),
     }
 }
 

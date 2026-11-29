@@ -75,6 +75,13 @@ pub enum Feature {
     /// Tomatoes with its verdict, IMDb, TMDB. A reply field, not a
     /// request: a server leaves them out for a connection without it.
     RatingSources,
+    /// `spoolframe:meta-libraries` (P9-12): `Libraries` lists the three
+    /// meta libraries (`meta:movies`, `meta:shows`, `meta:music`), each
+    /// with the sources the person may see, and `Items`,
+    /// `ItemFilterValues` and Home take and merge them
+    /// ([`crate::meta_libraries`]). A client without it gets each source
+    /// as a library, as before, and a `meta:` id from it is `NotFound`.
+    MetaLibraries,
 }
 
 /// A set of features: [`Features::all`] is every one this build knows,
@@ -92,6 +99,7 @@ impl Feature {
             Feature::PhoneSignIn => "spoolframe:phone-sign-in",
             Feature::RecentlyPlayedRow => "spoolframe:recently-played-row",
             Feature::RatingSources => "spoolframe:rating-sources",
+            Feature::MetaLibraries => "spoolframe:meta-libraries",
         }
     }
 
@@ -200,6 +208,15 @@ mod tests {
         assert_eq!(
             Feature::of("spoolframe:phone-sign-in"),
             Some(Feature::PhoneSignIn)
+        );
+    }
+
+    /// The meta libraries' name is fixed: an app names it as it is.
+    #[test]
+    fn meta_libraries_is_named_as_the_apps_name_it() {
+        assert_eq!(
+            Feature::of("spoolframe:meta-libraries"),
+            Some(Feature::MetaLibraries)
         );
     }
 

@@ -55,6 +55,12 @@ pub struct DeviceSpec {
     /// in track preferences stands for. It chooses nothing by itself.
     #[uniffi(default = None)]
     pub language: Option<String>,
+    /// Name `spoolframe:meta-libraries` (P9-12): `libraries()` lists
+    /// Movies, Shows and Music, each with the sources the person may see
+    /// (`Library.sources`), rather than each source as a library. Off by
+    /// default; every other feature the core knows is named either way.
+    #[uniffi(default = false)]
+    pub meta_libraries: bool,
 }
 
 /// The protocol version this core speaks, for Settings › About beside
@@ -73,7 +79,7 @@ pub fn catalog_cache_capacity() -> u32 {
 
 /// The SDK's options for `device`.
 fn options_of(device: &DeviceSpec) -> sdk::ClientOptions {
-    sdk::ClientOptions {
+    let mut options = sdk::ClientOptions {
         relays: device.relays,
         experimental: device.experimental,
         downloads_dir: device.downloads_dir.as_ref().map(std::path::PathBuf::from),
@@ -82,7 +88,11 @@ fn options_of(device: &DeviceSpec) -> sdk::ClientOptions {
         }),
         language: device.language.clone(),
         ..sdk::ClientOptions::default()
+    };
+    if device.meta_libraries {
+        options = options.meta_libraries();
     }
+    options
 }
 
 /// A profile that signs in as a portable identity.
@@ -942,6 +952,7 @@ mod tests {
             downloads_dir: None,
             catalog_cache,
             language: None,
+            meta_libraries: false,
         }
     }
 
@@ -986,6 +997,23 @@ mod tests {
             ..device(None)
         };
         assert_eq!(options_of(&spec).language.as_deref(), Some("en-US"));
+    }
+
+    /// P9-12: the meta libraries are named only when the app opts in;
+    /// every other feature the SDK knows is named either way.
+    #[test]
+    fn a_device_names_the_meta_libraries_only_when_it_opts_in() {
+        let opted = DeviceSpec {
+            meta_libraries: true,
+            ..device(None)
+        };
+        let default = options_of(&device(None)).features;
+        assert!(!default.contains(sdk::Feature::MetaLibraries));
+        assert_eq!(
+            options_of(&opted).features,
+            default | sdk::Feature::MetaLibraries
+        );
+        assert_eq!(default, sdk::Features::all() - sdk::Feature::MetaLibraries);
     }
 
     #[test]

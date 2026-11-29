@@ -208,6 +208,56 @@ async fn a_session_equals_another_of_the_same_user_and_server() {
     server.stop().await;
 }
 
+/// The libraries as an app that opted in to `spoolframe:meta-libraries`
+/// sees them (P9-12): each meta library's id, and its sources' ids.
+fn as_meta(libraries: Vec<spoolframe_types::Library>) -> Vec<(String, Vec<String>)> {
+    libraries
+        .into_iter()
+        .map(|l| {
+            let sources = l.sources.iter().map(|s| s.id.to_string()).collect();
+            (l.id.to_string(), sources)
+        })
+        .collect()
+}
+
+/// P9-12: the SDK leaves `spoolframe:meta-libraries` out of its Hello
+/// unless the app opts in, so an app gets each library as before.
+#[tokio::test]
+async fn an_app_gets_each_library_unless_it_opts_in_to_meta_libraries() {
+    let (server, client, _) = ready("meta-default").await;
+    let alice = alice(&server, &client).await;
+    assert!(!alice.has_feature(spoolframe_client_sdk::Feature::MetaLibraries));
+    assert_eq!(alice.libraries().await.unwrap(), [library()]);
+}
+
+/// P9-12: an app that opts in names `spoolframe:meta-libraries`, and
+/// gets the meta libraries.
+#[tokio::test]
+async fn an_app_that_opts_in_gets_the_meta_libraries() {
+    let (server, _, _) = ready("meta-opt-in").await;
+    let options = spoolframe_client_sdk::ClientOptions {
+        lan_discovery: false,
+        ..spoolframe_client_sdk::ClientOptions::default()
+    }
+    .meta_libraries();
+    let client = Client::open_with_options(
+        Arc::new(MemoryStorage::default()),
+        device(mkv_capabilities()),
+        options,
+    )
+    .await
+    .unwrap();
+    let addrs = server.server.addr().ip_addrs().copied().collect();
+    client.add_address(&id(&server), addrs).unwrap();
+    pin(&client, &server).await;
+    let alice = alice(&server, &client).await;
+    assert!(alice.has_feature(spoolframe_client_sdk::Feature::MetaLibraries));
+    assert_eq!(
+        as_meta(alice.libraries().await.unwrap()),
+        [("meta:movies".to_owned(), vec![library().id.to_string()])]
+    );
+}
+
 #[tokio::test]
 async fn sign_in_and_browse() {
     let (server, client, _) = ready("browse").await;

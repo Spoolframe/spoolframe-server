@@ -494,6 +494,7 @@ mod tests {
             title: title.into(),
             kind: LibraryKind::Movies,
             server: None,
+            sources: Vec::new(),
         }])
     }
 

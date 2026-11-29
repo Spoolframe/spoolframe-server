@@ -319,6 +319,7 @@ mod tests {
             title: key.into(),
             kind,
             server: None,
+            sources: Vec::new(),
         }
     }
 

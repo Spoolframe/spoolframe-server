@@ -14,8 +14,8 @@ use iroh_mdns_address_lookup::MdnsAddressLookup;
 use std::time::{Duration, SystemTime};
 
 use spoolframe_protocol::{
-    Features, FinishPasskeySignIn, LoginPassword, PasskeyRequest, Reply, Request, Response,
-    ServerId, SessionId, TrustedProfile, device_sign_in, fingerprint, lan,
+    Feature, Features, FinishPasskeySignIn, LoginPassword, PasskeyRequest, Reply, Request,
+    Response, ServerId, SessionId, TrustedProfile, device_sign_in, fingerprint, lan,
 };
 use spoolframe_types::{ClientCapabilities, Platform, serde_time};
 
@@ -141,9 +141,10 @@ pub struct ClientOptions {
     /// turned one on is [`crate::Session::experimental`].
     pub experimental: crate::Experimental,
     /// The regular features to name in each connection's `Hello`
-    /// ([`spoolframe_protocol::features`]): every one this SDK knows, by
-    /// default. A server answers a feature's requests and sends its events
-    /// only to a connection that named it; whether it is on is
+    /// ([`spoolframe_protocol::features`]): [`default_features`] by
+    /// default, every one this SDK knows but those an app opts in to. A
+    /// server answers a feature's requests and sends its events only to a
+    /// connection that named it; whether it is on is
     /// [`crate::Session::has_feature`].
     pub features: Features,
     /// Where downloads are kept ([`Client::downloads`]); none by
@@ -170,7 +171,7 @@ impl Default for ClientOptions {
             lan_discovery: true,
             relays: true,
             experimental: crate::Experimental::default(),
-            features: Features::all(),
+            features: default_features(),
             downloads_dir: None,
             catalog_cache: None,
             language: None,
@@ -184,6 +185,23 @@ impl ClientOptions {
         self.catalog_cache = Some(config);
         self
     }
+
+    /// These options naming `spoolframe:meta-libraries` (P9-12), which
+    /// [`default_features`] leaves out: `libraries()` lists Movies, Shows
+    /// and Music, each with the sources the person may see, rather than
+    /// each source as a library.
+    pub fn meta_libraries(mut self) -> Self {
+        self.features.insert(Feature::MetaLibraries);
+        self
+    }
+}
+
+/// The regular features an app names unless it chooses its own
+/// ([`ClientOptions::features`]): every one this SDK knows but
+/// `spoolframe:meta-libraries`, which changes what `libraries()` lists,
+/// so only an app drawn for it opts in ([`ClientOptions::meta_libraries`]).
+pub fn default_features() -> Features {
+    Features::all() - Feature::MetaLibraries
 }
 
 /// This device. Cheap to clone: every clone is the same device.

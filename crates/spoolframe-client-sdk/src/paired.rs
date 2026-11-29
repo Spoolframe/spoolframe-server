@@ -240,6 +240,7 @@ mod tests {
             title: key.into(),
             kind: LibraryKind::Movies,
             server,
+            sources: Vec::new(),
         }
     }
 

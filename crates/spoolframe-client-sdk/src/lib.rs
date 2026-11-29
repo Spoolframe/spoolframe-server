@@ -81,7 +81,7 @@ pub use catalog_view::{
 };
 pub use client::{
     Client, ClientOptions, Device, DeviceSignIn, ROUND_RETRY, STREAM_WINDOW, ServersWatch,
-    WeakClient,
+    WeakClient, default_features,
 };
 pub use connection::Timeouts;
 pub use profile_store::{ProfileStore, profile_hash};

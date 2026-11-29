@@ -566,6 +566,7 @@ fn every_reply_round_trips() {
                 title: "Movies".into(),
                 kind: LibraryKind::Movies,
                 server: None,
+                sources: Vec::new(),
             }],
         },
         Reply::Items {
