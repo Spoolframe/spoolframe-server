@@ -10,7 +10,7 @@
 //! the catalog's order ([`crate::Catalog::walk_items`]) and applies them.
 
 use spoolframe_types::{
-    Counted, DynamicRange, FilterPart, ItemFilter, ItemFilterValues, ItemSort, LibraryKind,
+    Counted, DynamicRange, FilterPart, Item, ItemFilter, ItemFilterValues, ItemSort, LibraryKind,
     MediaId, SortKey,
 };
 
@@ -204,12 +204,154 @@ impl Facts {
 pub struct Listed {
     pub id: MediaId,
     pub leaves: Option<u32>,
+    /// What it was sorted by in the walk, as [`sort_value`] reads it:
+    /// how walks of several libraries are merged into one (P9-12).
+    /// `None` where the catalog does not say.
+    pub sort: Option<SortValue>,
+}
+
+/// A value an item is sorted by, as [`sort_value`] reads it: what lists
+/// sorted alike, from several libraries, are merged by (P9-12).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SortValue {
+    Number(i64),
+    Text(String),
+}
+
+/// What `item` is sorted by under `key`: its sort title, case aside; its
+/// release (a movie's day, else its year); when it was added; its
+/// ratings, running time or size. `None` where it has none, and for the
+/// watch state's `last_played`, which only the server knows.
+pub fn sort_value(item: &Item, key: SortKey) -> Option<SortValue> {
+    use std::time::UNIX_EPOCH;
+    let number = |n: Option<i64>| n.map(SortValue::Number);
+    let merge = item.merge();
+    match key {
+        SortKey::Title => Some(SortValue::Text(
+            spoolframe_types::browse::sort_title(item.title()).to_lowercase(),
+        )),
+        SortKey::Released => {
+            let day =
+                |y: u16, m: u8, d: u8| i64::from(y) * 10_000 + i64::from(m) * 100 + i64::from(d);
+            let year = |y: Option<u16>| y.map(|y| day(y, 0, 0));
+            number(match item {
+                Item::Movie(m) => m
+                    .release_date
+                    .map(|d| day(d.year(), d.month(), d.day()))
+                    .or_else(|| year(m.year)),
+                Item::Show(s) => year(s.year),
+                Item::Album(a) => year(a.year),
+                _ => None,
+            })
+        }
+        SortKey::Added => number(
+            merge
+                .and_then(|m| m.added_at)
+                .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+                .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX)),
+        ),
+        SortKey::Rating => number(merge.and_then(|m| m.rating_tenths).map(i64::from)),
+        SortKey::AudienceRating => {
+            number(merge.and_then(|m| m.audience_rating_tenths).map(i64::from))
+        }
+        SortKey::Duration => number(
+            item.duration()
+                .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
+        ),
+        SortKey::Size => number(
+            merge
+                .and_then(|m| m.size)
+                .map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
+        ),
+        SortKey::LastPlayed | SortKey::Unknown => None,
+    }
+}
+
+/// `lists`, each already in `sort`'s order, as one list in it (P9-12):
+/// a k-way merge that trusts each list's own order and never reorders
+/// within one, so the first `n` merged depend only on each list's first
+/// `n`. A page cut from merged heads is then the same as one cut from
+/// the merged whole, even where a catalog's order (Plex's collation of
+/// `titleSort`) and the values read here disagree. At each step the head
+/// that sorts first is taken; ties go to the earlier list. An entry with
+/// no value comes after those with one, both ways, as each catalog puts
+/// it.
+pub fn merge_sorted<T>(
+    lists: Vec<Vec<T>>,
+    sort: ItemSort,
+    value: impl Fn(&T) -> Option<SortValue>,
+) -> Vec<T> {
+    let before = |a: &Option<SortValue>, b: &Option<SortValue>| match (a, b) {
+        (Some(a), Some(b)) if sort.descending => b < a,
+        (Some(a), Some(b)) => a < b,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    let total = lists.iter().map(Vec::len).sum();
+    let mut heads: Vec<std::collections::VecDeque<(Option<SortValue>, T)>> = lists
+        .into_iter()
+        .map(|list| {
+            list.into_iter()
+                .map(|entry| (value(&entry), entry))
+                .collect()
+        })
+        .collect();
+    let mut merged = Vec::with_capacity(total);
+    loop {
+        let mut best: Option<usize> = None;
+        for (i, list) in heads.iter().enumerate() {
+            let Some((candidate, _)) = list.front() else {
+                continue;
+            };
+            let take = best.is_none_or(|b| {
+                heads[b]
+                    .front()
+                    .is_some_and(|(current, _)| before(candidate, current))
+            });
+            if take {
+                best = Some(i);
+            }
+        }
+        let Some(i) = best else {
+            break;
+        };
+        if let Some((_, entry)) = heads[i].pop_front() {
+            merged.push(entry);
+        }
+    }
+    merged
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use spoolframe_types::{ItemFilter, WatchedState};
+
+    /// Review of P9-12: Plex orders a source by its `titleSort`, which
+    /// the values read here may disagree with ("Zebra" sorted as "aaa").
+    /// Pages cut from merged heads, as a meta library's are, then neither
+    /// repeat nor skip an entry, and match the merged whole.
+    #[test]
+    fn pages_cut_from_merged_heads_match_the_merged_whole() {
+        let text = |t: &str| Some(SortValue::Text(t.to_owned()));
+        let a = vec!["zebra", "b", "c", "d"];
+        let b = vec!["m", "n"];
+        let value = |t: &&str| text(t);
+        let whole = merge_sorted(vec![a.clone(), b.clone()], ItemSort::DEFAULT, value);
+        assert_eq!(whole, ["m", "n", "zebra", "b", "c", "d"]);
+        let limit = 2;
+        let mut paged = Vec::new();
+        for offset in (0..whole.len()).step_by(limit) {
+            let head = offset + limit;
+            let heads = vec![
+                a.iter().take(head).copied().collect(),
+                b.iter().take(head).copied().collect(),
+            ];
+            let merged = merge_sorted(heads, ItemSort::DEFAULT, value);
+            paged.extend(merged.into_iter().skip(offset).take(limit));
+        }
+        assert_eq!(paged, whole);
+    }
 
     #[test]
     fn without_the_watch_state_a_query_orders_by_title_and_keeps_its_other_parts() {

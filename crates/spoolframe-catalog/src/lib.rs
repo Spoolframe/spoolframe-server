@@ -10,7 +10,9 @@ pub mod browse;
 pub mod inspect;
 mod search;
 
-pub use browse::{Browsing, Facts, ItemQuery, Listed, Viewer, WatchParts};
+pub use browse::{
+    Browsing, Facts, ItemQuery, Listed, SortValue, Viewer, WatchParts, merge_sorted, sort_value,
+};
 pub use inspect::{
     Browse, FileCheck, Inspect, Inspected, LibraryCheck, MappingUsed, MissingFile, Row, RowFilter,
     RowPage, Version, VersionPart,
@@ -254,6 +256,7 @@ pub trait Catalog: Send + Sync {
                 .await?;
             let got = page.items.len();
             walked.extend(page.items.into_iter().map(|item| Listed {
+                sort: sort_value(&item, query.sort.key),
                 id: item.id().clone(),
                 leaves: None,
             }));

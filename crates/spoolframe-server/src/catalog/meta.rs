@@ -1,0 +1,337 @@
+//! The meta libraries (P9-12): Movies, Shows and Music, each the
+//! libraries of its kind served, merged.
+//!
+//! A meta library's listing is its sources' walks, each in its
+//! catalog's own order, k-way merged by the value each was sorted by
+//! (trusting each source's order), then cut to the page and those items
+//! asked for by id; the total is the merged walk's length. A walk for a
+//! filter or sort by watch state is the same merge, so the two agree.
+//! Filter values are their union, the sorts and filter parts those every
+//! source has, never size. An item in two sources is listed twice: one
+//! item per title across sources is P9-13's.
+//!
+//! A merged walk is kept a minute for the sources seen and the query
+//! (review of P9-12), so paging through a meta library walks each source
+//! once, not once a page.
+//!
+//! A source whose Plex server cannot be reached is left out, logged, as
+//! a server that is down is from search, and the walk is not kept, so it
+//! is asked again. Any other error from a source fails the request: a
+//! source is never dropped silently. When none answers, the first error
+//! is the answer. The composite these run on is the one the person may see, so
+//! a hidden source is not among the sources.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+
+use spoolframe_catalog::{Browsing, CatalogError, ItemQuery, Listed, WatchParts, merge_sorted};
+use spoolframe_types::{
+    Counted, ItemFilterValues, ItemSort, Library, LibraryId, LibraryKind, SortKey,
+};
+
+/// The name a meta library of `kind` goes by.
+pub fn title(kind: LibraryKind) -> &'static str {
+    match kind {
+        LibraryKind::Movies => "Movies",
+        LibraryKind::Shows => "Shows",
+        LibraryKind::Music => "Music",
+    }
+}
+
+/// The answers that came, a source's error left out and logged; the
+/// first error if every source failed.
+pub fn answered<T>(
+    what: &str,
+    answers: Vec<(LibraryId, Result<T, CatalogError>)>,
+) -> Result<Vec<T>, CatalogError> {
+    let mut ok = Vec::new();
+    let mut first_error = None;
+    for (source, answer) in answers {
+        match answer {
+            Ok(value) => ok.push(value),
+            Err(e) => {
+                tracing::warn!(%source, error = %e, "{what} of a meta library: left out");
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    match first_error {
+        Some(e) if ok.is_empty() => Err(e),
+        _ => Ok(ok),
+    }
+}
+
+/// How long a merged walk is kept.
+pub const WALK_KEPT_FOR: Duration = Duration::from_secs(60);
+
+/// How many merged walks are kept at most; the oldest goes first.
+const WALKS_KEPT: usize = 64;
+
+/// What a merged walk is kept by: the meta library, the sources the
+/// person may see in it (so one person's is never another's), and the
+/// query without the watch state.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WalkKey {
+    pub library: String,
+    pub sources: Vec<String>,
+    pub query: ItemQuery,
+}
+
+/// Merged walks kept for [`WALK_KEPT_FOR`].
+#[derive(Default)]
+pub struct Walks(Mutex<HashMap<WalkKey, Kept>>);
+
+/// A merged walk, and when it was made.
+type Kept = (Instant, Arc<Vec<Listed>>);
+
+impl Walks {
+    pub fn get(&self, key: &WalkKey) -> Option<Arc<Vec<Listed>>> {
+        let kept = self.0.lock();
+        let (at, walk) = kept.get(key)?;
+        (at.elapsed() < WALK_KEPT_FOR).then(|| walk.clone())
+    }
+
+    pub fn keep(&self, key: WalkKey, walk: Arc<Vec<Listed>>) {
+        let mut kept = self.0.lock();
+        kept.retain(|_, (at, _)| at.elapsed() < WALK_KEPT_FOR);
+        if kept.len() >= WALKS_KEPT
+            && let Some(oldest) = kept
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(k, _)| k.clone())
+        {
+            kept.remove(&oldest);
+        }
+        kept.insert(key, (Instant::now(), walk));
+    }
+}
+
+/// Each source's walk, in source order, and whether one was left out
+/// because its server cannot be reached. Any other error is the answer:
+/// a source is never dropped silently.
+pub fn walked(
+    answers: Vec<(LibraryId, Result<Vec<Listed>, CatalogError>)>,
+) -> Result<(Vec<Vec<Listed>>, bool), CatalogError> {
+    let mut walks = Vec::new();
+    let mut left_out = None;
+    for (source, answer) in answers {
+        match answer {
+            Ok(walk) => walks.push(walk),
+            Err(e @ CatalogError::Unreachable { .. }) => {
+                tracing::warn!(%source, error = %e, "a meta library's source cannot be reached: left out");
+                left_out.get_or_insert(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    match left_out {
+        Some(e) if walks.is_empty() => Err(e),
+        left_out => Ok((walks, left_out.is_some())),
+    }
+}
+
+/// Walks, each in `sort`'s order, as one.
+pub fn merge_walks(walks: Vec<Vec<Listed>>, sort: ItemSort) -> Vec<Listed> {
+    merge_sorted(walks, sort, |listed: &Listed| listed.sort.clone())
+}
+
+/// What every source can be sorted and filtered by: the sorts, parts and
+/// ranges each has; the watch state in the catalog only when every
+/// source keeps it there. Never by size (review of P9-12): a walk has no
+/// size to merge sources by, so a meta library would list them one
+/// after another.
+pub fn common_browsing(all: Vec<Browsing>) -> Browsing {
+    let mut all = all.into_iter();
+    let Some(first) = all.next() else {
+        return Browsing::plain();
+    };
+    let mut first = first;
+    first.sorts.retain(|s| *s != SortKey::Size);
+    all.fold(first, |mut common, next| {
+        common.sorts.retain(|s| next.sorts.contains(s));
+        common.filters.retain(|f| next.filters.contains(f));
+        common
+            .dynamic_ranges
+            .retain(|r| next.dynamic_ranges.contains(r));
+        if next.watch != WatchParts::InCatalog {
+            common.watch = next.watch;
+        }
+        common
+    })
+}
+
+/// The values every source's items have, each counted across them all;
+/// the sorts and parts every source has.
+pub fn union_values(all: Vec<ItemFilterValues>) -> ItemFilterValues {
+    fn add<K: Ord, T: Clone>(
+        into: &mut BTreeMap<K, Counted<T>>,
+        values: &[Counted<T>],
+        key: impl Fn(&T) -> K,
+    ) {
+        for value in values {
+            into.entry(key(&value.value))
+                .and_modify(|kept| {
+                    kept.count = match (kept.count, value.count) {
+                        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                        (a, b) => a.or(b),
+                    }
+                })
+                .or_insert_with(|| value.clone());
+        }
+    }
+    let mut genres = BTreeMap::new();
+    let mut years = BTreeMap::new();
+    let mut ratings = BTreeMap::new();
+    let mut resolutions = Vec::<Counted<_>>::new();
+    let mut ranges = Vec::<Counted<_>>::new();
+    let mut sorts: Option<Vec<SortKey>> = None;
+    let mut filters: Option<Vec<spoolframe_types::FilterPart>> = None;
+    for values in &all {
+        add(&mut genres, &values.genres, |g: &String| g.to_lowercase());
+        add(&mut years, &values.years, |y: &u16| std::cmp::Reverse(*y));
+        add(&mut ratings, &values.content_ratings, Clone::clone);
+        for value in &values.resolutions {
+            match resolutions
+                .iter_mut()
+                .find(|kept| kept.value == value.value)
+            {
+                Some(kept) => kept.count = sum(kept.count, value.count),
+                None => resolutions.push(value.clone()),
+            }
+        }
+        for value in &values.dynamic_ranges {
+            match ranges.iter_mut().find(|kept| kept.value == value.value) {
+                Some(kept) => kept.count = sum(kept.count, value.count),
+                None => ranges.push(value.clone()),
+            }
+        }
+        sorts = Some(match sorts {
+            None => values.sorts.clone(),
+            Some(mut kept) => {
+                kept.retain(|s| values.sorts.contains(s));
+                kept
+            }
+        });
+        filters = Some(match filters {
+            None => values.filters.clone(),
+            Some(mut kept) => {
+                kept.retain(|f| values.filters.contains(f));
+                kept
+            }
+        });
+    }
+    ItemFilterValues {
+        genres: genres.into_values().collect(),
+        years: years.into_values().collect(),
+        content_ratings: ratings.into_values().collect(),
+        resolutions,
+        dynamic_ranges: ranges,
+        // Never by size, as [`common_browsing`] says.
+        sorts: sorts
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| *s != SortKey::Size)
+            .collect(),
+        filters: filters.unwrap_or_default(),
+    }
+}
+
+fn sum(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The sources of the meta library of `kind` among `libraries`: this
+/// server's own of that kind, in order; never a paired server's.
+pub fn sources(libraries: &[Library], kind: LibraryKind) -> Vec<Library> {
+    libraries
+        .iter()
+        .filter(|l| l.kind == kind && l.id.remote().is_none())
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Walks merge by what each item was sorted by; one with no value
+    /// comes last, descending too.
+    #[test]
+    fn walks_merge_by_their_sort_values() {
+        use spoolframe_catalog::SortValue;
+        let listed = |key: &str, at: Option<i64>| Listed {
+            id: format!("plex:movie:{key}").parse().unwrap(),
+            leaves: None,
+            sort: at.map(SortValue::Number),
+        };
+        let newest = ItemSort {
+            key: SortKey::Added,
+            descending: true,
+        };
+        let merged = merge_walks(
+            vec![
+                vec![listed("a", Some(30)), listed("b", None)],
+                vec![listed("c", Some(40)), listed("d", Some(10))],
+            ],
+            newest,
+        );
+        let order: Vec<&str> = merged.iter().map(|l| l.id.key()).collect();
+        assert_eq!(order, ["c", "a", "d", "b"]);
+    }
+
+    #[test]
+    fn values_are_counted_across_sources_and_sorts_are_those_all_have() {
+        let one = ItemFilterValues {
+            genres: vec![Counted {
+                value: "Drama".into(),
+                count: Some(2),
+            }],
+            sorts: vec![SortKey::Title, SortKey::Added, SortKey::Rating],
+            ..Default::default()
+        };
+        let two = ItemFilterValues {
+            genres: vec![
+                Counted {
+                    value: "drama".into(),
+                    count: Some(3),
+                },
+                Counted {
+                    value: "Action".into(),
+                    count: Some(1),
+                },
+            ],
+            sorts: vec![SortKey::Title, SortKey::Added],
+            ..Default::default()
+        };
+        let all = union_values(vec![one, two]);
+        let genres: Vec<(&str, Option<u32>)> = all
+            .genres
+            .iter()
+            .map(|g| (g.value.as_str(), g.count))
+            .collect();
+        assert_eq!(genres, [("Action", Some(1)), ("Drama", Some(5))]);
+        assert_eq!(all.sorts, [SortKey::Title, SortKey::Added]);
+    }
+
+    /// Review of P9-12: a meta library is never sorted by size, which a
+    /// walk cannot merge its sources by.
+    #[test]
+    fn a_meta_library_is_not_sorted_by_size() {
+        let movies = Browsing::cached(LibraryKind::Movies);
+        assert!(movies.sorts.contains(&SortKey::Size));
+        let common = common_browsing(vec![movies.clone(), movies]);
+        assert!(!common.sorts.contains(&SortKey::Size), "{:?}", common.sorts);
+        assert!(common.sorts.contains(&SortKey::Title));
+        let values = ItemFilterValues {
+            sorts: vec![SortKey::Title, SortKey::Size],
+            ..ItemFilterValues::default()
+        };
+        assert_eq!(union_values(vec![values]).sorts, [SortKey::Title]);
+    }
+}

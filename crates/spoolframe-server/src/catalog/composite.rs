@@ -15,7 +15,7 @@
 //! that need it: its libraries stay listed, and opening one says it is
 //! unavailable, while search and Home go on with the others.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -27,12 +27,13 @@ use spoolframe_catalog::{
 };
 use spoolframe_plex::{Dated, PlexCatalog};
 use spoolframe_types::{
-    ArtworkId, Item, ItemFilterValues, Library, LibraryId, MediaId, MediaKind, Namespace, PersonId,
+    ArtworkId, Item, ItemFilterValues, Library, LibraryId, LibraryKind, MediaId, MediaKind,
+    Namespace, PersonId,
 };
 
 use spoolframe_admin_api::SyncDirection;
 
-use super::ids;
+use super::{ids, meta};
 use crate::config::FIRST_PLEX_SERVER;
 
 /// One Plex server the catalog reads from.
@@ -80,6 +81,10 @@ pub struct Composite {
     /// What paired servers share, cached here (P8-02): the backend of
     /// every `fed:` id. `None` with federation off.
     peers: Option<Arc<dyn Catalog>>,
+    /// Meta libraries' merged walks, kept a minute (review of P9-12):
+    /// shared by every view of this catalog, keyed by the sources each
+    /// view sees.
+    walks: Arc<meta::Walks>,
 }
 
 impl std::fmt::Debug for Composite {
@@ -106,6 +111,7 @@ impl Composite {
             libraries,
             default_sync: SyncDirection::Off,
             peers: None,
+            walks: Arc::default(),
         }
     }
 
@@ -171,6 +177,124 @@ impl Composite {
             }],
             None,
         )
+    }
+
+    /// The same servers and libraries, less the sources in `hidden`: what
+    /// a person who may not see them is served (P9-12). Each server serves
+    /// only its sections still listed, so an item, an image, a search hit
+    /// or a recently added item of a hidden source is not served either.
+    /// While libraries are not chosen (`configured` is `None`) every
+    /// library is everyone's, and this is the same catalog.
+    pub fn without(&self, hidden: &BTreeSet<LibraryId>) -> Self {
+        let Some(libraries) = &self.libraries else {
+            return self.clone();
+        };
+        let kept: Vec<Served> = libraries
+            .iter()
+            .filter(|l| !hidden.contains(&l.library.id))
+            .cloned()
+            .collect();
+        let servers = self
+            .servers
+            .iter()
+            .map(|source| PlexSource {
+                catalog: Arc::new(
+                    source.catalog.serving_only(
+                        kept.iter()
+                            .filter(|l| l.server == source.id)
+                            .map(|l| l.section.clone())
+                            .collect(),
+                    ),
+                ),
+                ..source.clone()
+            })
+            .collect();
+        Self {
+            servers,
+            libraries: Some(kept),
+            ..self.clone()
+        }
+    }
+
+    /// Each source of the meta library of `kind` (P9-12) asked `call` at
+    /// once; the answers in source order, one that failed left out.
+    async fn each_source<T, F, Fut>(
+        &self,
+        kind: LibraryKind,
+        what: &str,
+        call: F,
+    ) -> Result<Vec<T>, CatalogError>
+    where
+        F: Fn(Library) -> Fut,
+        Fut: Future<Output = Result<T, CatalogError>>,
+    {
+        let libraries = self.libraries().await?;
+        let asked = meta::sources(&libraries, kind).into_iter().map(|source| {
+            let id = source.id.clone();
+            let answer = call(source);
+            async move { (id, answer.await) }
+        });
+        meta::answered(what, futures_util::future::join_all(asked).await)
+    }
+
+    /// A page of meta library `library` as `query` asks (review of
+    /// P9-12): cut from its sources' walks merged, then those items asked
+    /// for by id. Each source's walk is in its catalog's own order (Plex's
+    /// `titleSort` collation), and the merge keeps it, so pages neither
+    /// repeat nor skip an item and agree with the walk a watch-state sort
+    /// pages through.
+    async fn meta_page(
+        &self,
+        library: &LibraryId,
+        query: &ItemQuery,
+        page: Page,
+    ) -> Result<ItemPage, CatalogError> {
+        let walked = self.meta_walk(library, query).await?;
+        let total = u32::try_from(walked.len()).unwrap_or(u32::MAX);
+        let ids: Vec<MediaId> = walked
+            .iter()
+            .skip(usize::try_from(page.offset).unwrap_or(usize::MAX))
+            .take(usize::try_from(page.limit).unwrap_or(usize::MAX))
+            .map(|listed| listed.id.clone())
+            .collect();
+        let items = if ids.is_empty() {
+            Vec::new()
+        } else {
+            self.items_by_id(&ids).await?
+        };
+        Ok(ItemPage { items, total })
+    }
+
+    /// Meta library `library`'s sources walked as `query` asks and
+    /// merged: kept a minute for the sources this view sees, unless one
+    /// was left out (it is asked again next time).
+    async fn meta_walk(
+        &self,
+        library: &LibraryId,
+        query: &ItemQuery,
+    ) -> Result<Arc<Vec<Listed>>, CatalogError> {
+        let Some(kind) = library.meta_kind() else {
+            return Err(CatalogError::NotFound(library.to_string()));
+        };
+        let sources = meta::sources(&self.libraries().await?, kind);
+        let key = meta::WalkKey {
+            library: library.to_string(),
+            sources: sources.iter().map(|s| s.id.to_string()).collect(),
+            query: query.clone(),
+        };
+        if let Some(walk) = self.walks.get(&key) {
+            return Ok(walk);
+        }
+        let asked = sources.into_iter().map(|source| async move {
+            let walk = self.walk_items(&source.id, query).await;
+            (source.id, walk)
+        });
+        let (walks, left_out) = meta::walked(futures_util::future::join_all(asked).await)?;
+        let merged = Arc::new(meta::merge_walks(walks, query.sort));
+        if !left_out {
+            self.walks.keep(key, merged.clone());
+        }
+        Ok(merged)
     }
 
     pub fn servers(&self) -> &[PlexSource] {
@@ -328,6 +452,9 @@ impl Catalog for Composite {
     }
 
     async fn items(&self, library: &LibraryId, page: Page) -> Result<ItemPage, CatalogError> {
+        if library.meta_kind().is_some() {
+            return self.meta_page(library, &ItemQuery::plain(), page).await;
+        }
         if let Some(peers) = self.federated(library.namespace(), library) {
             return peers?.items(library, page).await;
         }
@@ -389,6 +516,14 @@ impl Catalog for Composite {
     }
 
     async fn browsing(&self, library: &Library) -> Result<Browsing, CatalogError> {
+        if let Some(kind) = library.id.meta_kind() {
+            let all = self
+                .each_source(kind, "browsing", |source| async move {
+                    self.browsing(&source).await
+                })
+                .await?;
+            return Ok(meta::common_browsing(all));
+        }
         if let Some(peers) = self.federated(library.id.namespace(), &library.id) {
             return peers?.browsing(library).await;
         }
@@ -405,6 +540,14 @@ impl Catalog for Composite {
     }
 
     async fn filter_values(&self, library: &Library) -> Result<ItemFilterValues, CatalogError> {
+        if let Some(kind) = library.id.meta_kind() {
+            let all = self
+                .each_source(kind, "filter values", |source| async move {
+                    self.filter_values(&source).await
+                })
+                .await?;
+            return Ok(meta::union_values(all));
+        }
         if let Some(peers) = self.federated(library.id.namespace(), &library.id) {
             return peers?.filter_values(library).await;
         }
@@ -426,6 +569,9 @@ impl Catalog for Composite {
         query: &ItemQuery,
         page: Page,
     ) -> Result<ItemPage, CatalogError> {
+        if library.meta_kind().is_some() {
+            return self.meta_page(library, query, page).await;
+        }
         if let Some(peers) = self.federated(library.namespace(), library) {
             return peers?.query_items(library, query, page).await;
         }
@@ -451,6 +597,9 @@ impl Catalog for Composite {
         library: &LibraryId,
         query: &ItemQuery,
     ) -> Result<Vec<Listed>, CatalogError> {
+        if library.meta_kind().is_some() {
+            return Ok(self.meta_walk(library, query).await?.as_ref().clone());
+        }
         if let Some(peers) = self.federated(library.namespace(), library) {
             return peers?.walk_items(library, query).await;
         }
@@ -545,6 +694,14 @@ impl Catalog for Composite {
     }
 
     async fn tracks(&self, library: &LibraryId) -> Result<Vec<Item>, CatalogError> {
+        if let Some(kind) = library.meta_kind() {
+            let all = self
+                .each_source(kind, "tracks", |source| async move {
+                    self.tracks(&source.id).await
+                })
+                .await?;
+            return Ok(all.into_iter().flatten().collect());
+        }
         if let Some(peers) = self.federated(library.namespace(), library) {
             return peers?.tracks(library).await;
         }
@@ -634,6 +791,18 @@ impl Catalog for Composite {
 
     async fn search(&self, query: &SearchQuery) -> Result<Found, CatalogError> {
         if let Some(library) = &query.library {
+            if let Some(kind) = library.meta_kind() {
+                let answers = self
+                    .each_source(kind, "search", |source| async move {
+                        let asked = SearchQuery {
+                            library: Some(source.id),
+                            ..query.clone()
+                        };
+                        self.search(&asked).await
+                    })
+                    .await?;
+                return Ok(merge(query, answers));
+            }
             if let Some(peers) = self.federated(library.namespace(), library) {
                 return peers?.search(query).await;
             }
@@ -1024,6 +1193,70 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert_eq!(found[&first].item.id(), &first);
         assert_eq!(found[&second].item.id(), &second);
+    }
+
+    /// P9-12: a composite without a source lists the others only, and
+    /// does not serve that source's items, while it serves the rest.
+    #[tokio::test]
+    async fn a_hidden_source_is_neither_listed_nor_served() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        let server = MockServer::start().await;
+        for (key, section) in [("11", "1"), ("22", "2")] {
+            Mock::given(path(format!("/library/metadata/{key}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "MediaContainer": { "Metadata": [{
+                        "ratingKey": key,
+                        "key": format!("/library/metadata/{key}"),
+                        "type": "movie",
+                        "title": "A",
+                        "librarySectionID": section,
+                    }]}
+                })))
+                .mount(&server)
+                .await;
+        }
+        let served = |section: &str| Served {
+            library: Library {
+                id: format!("plex:{section}").parse().unwrap(),
+                title: section.into(),
+                kind: spoolframe_types::LibraryKind::Movies,
+                server: None,
+                sources: Vec::new(),
+            },
+            server: FIRST_PLEX_SERVER.into(),
+            section: section.into(),
+            sync: SyncDirection::Off,
+        };
+        let catalog = PlexCatalog::new(server.uri().parse().unwrap(), None)
+            .unwrap()
+            .serving(Some(["1".into(), "2".into()].into()));
+        let composite = Composite::new(
+            vec![PlexSource {
+                id: FIRST_PLEX_SERVER.into(),
+                name: "Tower".into(),
+                catalog: Arc::new(catalog),
+            }],
+            Some(vec![served("1"), served("2")]),
+        );
+        let hidden: BTreeSet<LibraryId> = ["plex:2".parse().unwrap()].into();
+        let narrowed = composite.without(&hidden);
+        let listed: Vec<String> = narrowed
+            .libraries()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|l| l.id.to_string())
+            .collect();
+        assert_eq!(listed, ["plex:1"]);
+        let shown: MediaId = "plex:movie:11".parse().unwrap();
+        let held: MediaId = "plex:movie:22".parse().unwrap();
+        assert!(narrowed.item(&shown).await.is_ok());
+        assert!(matches!(
+            narrowed.item(&held).await,
+            Err(CatalogError::NotServed(_))
+        ));
+        // The whole composite still serves both.
+        assert!(composite.item(&held).await.is_ok());
     }
 
     #[test]

@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use spoolframe_catalog::{
-    Browsing, CatalogError, Facts, ItemPage, ItemQuery, Listed, Page, WatchParts,
+    Browsing, CatalogError, Facts, ItemPage, ItemQuery, Listed, Page, SortValue, WatchParts,
 };
 use spoolframe_types::{
     Counted, DynamicRange, FilterPart, Item, ItemFilterValues, Library, LibraryId, LibraryKind,
@@ -601,6 +601,7 @@ impl PlexCatalog {
                 walked.push(Listed {
                     id,
                     leaves: m.leaf_count,
+                    sort: walk_sort(m, query.sort.key),
                 });
             }
             if got == 0 || start as usize + got >= total as usize {
@@ -730,6 +731,32 @@ impl PlexCatalog {
         }
         values.dynamic_ranges = ranges_counted;
         Ok(values)
+    }
+}
+
+/// What a walked item was sorted by, as [`spoolframe_catalog::sort_value`]
+/// reads an item: from the slim listing's fields, so a walk of several
+/// sections merges (P9-12). The size is not in a slim listing: `None`.
+fn walk_sort(m: &Metadata, key: SortKey) -> Option<SortValue> {
+    let number = |n: Option<i64>| n.map(SortValue::Number);
+    let tenths = |r: Option<f64>| r.and_then(spoolframe_catalog::Facts::tenths).map(i64::from);
+    match key {
+        SortKey::Title => Some(SortValue::Text(
+            spoolframe_types::browse::sort_title(m.title_sort.as_deref().unwrap_or(&m.title))
+                .to_lowercase(),
+        )),
+        SortKey::Released => number(
+            m.originally_available_at
+                .map(|d| {
+                    i64::from(d.year()) * 10_000 + i64::from(d.month()) * 100 + i64::from(d.day())
+                })
+                .or_else(|| m.year.map(|y| i64::from(y) * 10_000)),
+        ),
+        SortKey::Added => number(m.added_at),
+        SortKey::Rating => number(tenths(m.rating)),
+        SortKey::AudienceRating => number(tenths(m.audience_rating)),
+        SortKey::Duration => number(m.duration.map(|d| i64::try_from(d).unwrap_or(i64::MAX))),
+        _ => None,
     }
 }
 
