@@ -36,7 +36,7 @@ use spoolframe_protocol::playlists::{
     PlaylistRef, PlaylistShare, PlaylistSummary, ShareCandidatePage, Visibility,
 };
 use spoolframe_types::{
-    ArtworkId, ArtworkKind, Item, LibraryKind, Marker, MediaId, MediaKind, Namespace,
+    ArtworkId, ArtworkKind, Item, LibraryId, LibraryKind, Marker, MediaId, MediaKind, Namespace,
 };
 
 use crate::covers::{CoverError, Covers, Tile};
@@ -288,7 +288,31 @@ struct KeptTracks {
     // Tokio's clock, so a test moves it on rather than sleeping.
     at: tokio::time::Instant,
     generation: u64,
+    tracks: Listed,
+}
+
+/// Every track, each with the source it was listed from: listed from the
+/// whole catalog, so one list serves everyone, and each reader is handed
+/// only the tracks of the sources they may see (P9-12).
+#[derive(Clone)]
+struct Listed {
     tracks: Arc<[Item]>,
+    from: Arc<[LibraryId]>,
+}
+
+impl Listed {
+    /// The tracks the request this runs in may see.
+    fn seen(&self) -> Arc<[Item]> {
+        let Some(hidden) = crate::catalog::scope::hidden_now() else {
+            return self.tracks.clone();
+        };
+        self.tracks
+            .iter()
+            .zip(self.from.iter())
+            .filter(|(_, from)| !hidden.contains(*from))
+            .map(|(track, _)| track.clone())
+            .collect()
+    }
 }
 
 impl AllTracks {
@@ -310,19 +334,19 @@ impl AllTracks {
     /// and else listed now.
     async fn tracks(&self) -> Result<Arc<[Item]>, PlaylistsError> {
         if let Some(tracks) = self.usable() {
-            return Ok(tracks);
+            return Ok(tracks.seen());
         }
         let _listing = self.listing.lock().await;
         // Listed while this read waited its turn.
         if let Some(tracks) = self.usable() {
-            return Ok(tracks);
+            return Ok(tracks.seen());
         }
-        self.list().await
+        Ok(self.list().await?.seen())
     }
 
     /// The list kept under the catalog now, having it listed again behind
     /// the caller when it is old.
-    fn usable(&self) -> Option<Arc<[Item]>> {
+    fn usable(&self) -> Option<Listed> {
         let generation = self.generation();
         let kept = self.kept.lock();
         let kept = kept.as_ref().filter(|k| k.generation == generation)?;
@@ -354,12 +378,21 @@ impl AllTracks {
     }
 
     /// List the tracks and keep them. The caller holds `listing`.
-    async fn list(&self) -> Result<Arc<[Item]>, PlaylistsError> {
+    async fn list(&self) -> Result<Listed, PlaylistsError> {
         // Read before listing: a catalog replaced while listing makes
         // the list stale at once.
         let generation = self.generation();
         let at = tokio::time::Instant::now();
-        let tracks: Arc<[Item]> = self.listed().await?.into();
+        // From the whole catalog, whoever's read it is for.
+        let (tracks, from): (Vec<Item>, Vec<LibraryId>) =
+            crate::catalog::scope::whole(self.listed())
+                .await?
+                .into_iter()
+                .unzip();
+        let tracks = Listed {
+            tracks: tracks.into(),
+            from: from.into(),
+        };
         *self.kept.lock() = Some(KeptTracks {
             at,
             generation,
@@ -370,7 +403,7 @@ impl AllTracks {
 
     /// Every track from the catalog now, in All's order: the libraries a
     /// few at once.
-    async fn listed(&self) -> Result<Vec<Item>, PlaylistsError> {
+    async fn listed(&self) -> Result<Vec<(Item, LibraryId)>, PlaylistsError> {
         let music: Vec<_> = self
             .catalog
             .libraries()
@@ -379,10 +412,13 @@ impl AllTracks {
             .filter(|library| library.kind == LibraryKind::Music)
             .map(|library| library.id)
             .collect();
-        let listed: Vec<Vec<Item>> = stream::iter(music)
+        let listed: Vec<Vec<(Item, LibraryId)>> = stream::iter(music)
             .map(|library| async move {
                 match self.catalog.tracks(&library).await {
-                    Ok(found) => Ok(found),
+                    Ok(found) => Ok(found
+                        .into_iter()
+                        .map(|track| (track, library.clone()))
+                        .collect()),
                     // Taken out of the config since it was listed.
                     Err(CatalogError::NotServed(_)) => Ok(Vec::new()),
                     Err(e) => Err(PlaylistsError::from(e)),
@@ -393,11 +429,11 @@ impl AllTracks {
             .buffered(CATALOG_FETCHES)
             .try_collect()
             .await?;
-        let mut tracks: Vec<Item> = listed.into_iter().flatten().collect();
+        let mut tracks: Vec<(Item, LibraryId)> = listed.into_iter().flatten().collect();
         let mut seen = HashSet::new();
-        tracks.retain(|t| matches!(t, Item::Track(_)) && seen.insert(t.id().clone()));
+        tracks.retain(|(t, _)| matches!(t, Item::Track(_)) && seen.insert(t.id().clone()));
         // Stable: who may see what is filtered from this order after.
-        tracks.sort_by_cached_key(|item| match item {
+        tracks.sort_by_cached_key(|(item, _)| match item {
             Item::Track(t) => (
                 t.artist_name.as_deref().unwrap_or_default().to_lowercase(),
                 t.album_title.as_deref().unwrap_or_default().to_lowercase(),
@@ -778,9 +814,11 @@ impl Playlists {
             // What every row of a long playlist is costs seconds of a Plex
             // server at each page. A track on All's list needs no asking:
             // it is there, and its file is looked at if its page is read.
+            // Of those the reader may see only (P9-12).
             let all = (stored.len() > MAX_PAGE as usize)
                 .then(|| self.all.usable())
-                .flatten();
+                .flatten()
+                .map(|all| all.seen());
             let listed: HashMap<&MediaId, &Item> = all
                 .iter()
                 .flat_map(|all| all.iter())

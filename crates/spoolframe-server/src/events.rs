@@ -435,6 +435,28 @@ pub(crate) async fn tell_libraries_news(
     }
 }
 
+/// Tell the connections of whoever a source's sharing change touched
+/// (P9-12) that their libraries changed: `LibrariesChanged`, so they ask
+/// `Libraries` again. Every connection when it was shared with or taken
+/// from everyone; an admin's too, though they see it as before, as a
+/// connection acting for several people cannot be told for one alone.
+pub(crate) async fn tell_sharing_news(
+    mut news: tokio::sync::broadcast::Receiver<crate::sharing::Affected>,
+    users: ConnectionUsers,
+    streams: EventStreams,
+) {
+    use crate::sharing::Affected;
+    while let Some(affected) = next_news(&mut news, "sharing changes").await {
+        let ids: HashSet<usize> = match affected {
+            Affected::Everyone => users.all().into_iter().collect(),
+            Affected::Some(people) => people.iter().flat_map(|p| users.of(p)).collect(),
+        };
+        for id in ids {
+            streams.send(id, Event::LibrariesChanged);
+        }
+    }
+}
+
 /// The connections, by stable id, told when a download of a user they act
 /// as ([`ConnectionUsers`]) moves (PX-38). Only their own: a download is
 /// its user's business. The same are told of their user's likes (PX-51,

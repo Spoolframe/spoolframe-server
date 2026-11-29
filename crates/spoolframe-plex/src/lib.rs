@@ -242,6 +242,16 @@ impl PlexCatalog {
         self
     }
 
+    /// The same PMS, token and path mappings, serving only the sections
+    /// with these keys: a view of the served libraries narrowed to those a
+    /// person may see (P9-12). Requests are counted with this catalog's.
+    pub fn serving_only(&self, sections: HashSet<String>) -> Self {
+        Self {
+            sections: Some(Arc::new(sections)),
+            ..self.trying_paths(self.paths.clone())
+        }
+    }
+
     /// The same PMS with every section: what an admin chooses libraries
     /// from, and what the watch sync reads (PX-04 syncs the account's whole
     /// state).

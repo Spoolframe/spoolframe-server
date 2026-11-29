@@ -6,10 +6,12 @@
 
 pub mod composite;
 pub mod ids;
+pub mod meta;
 pub mod replies;
+pub mod scope;
 
-use parking_lot::RwLock;
-use std::collections::HashMap;
+use parking_lot::{Mutex, RwLock};
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
@@ -30,7 +32,20 @@ use replies::{Call, Reply};
 
 /// The libraries now, if there are any. Every call without them is
 /// [`CatalogError::NotSetUp`].
+///
+/// A view of it may be narrowed to the sources a person may see (P9-12,
+/// [`LiveCatalog::scoped`]): it serves a composite without the others,
+/// made once per set of hidden sources and kept until the catalog is
+/// replaced, and its replies are kept apart from every other scope's.
+/// Every view shares the one catalog now: a replace reaches them all.
 pub struct LiveCatalog {
+    shared: Arc<Shared>,
+    /// The sources this view does not serve; `None` serves every one, on
+    /// the path every catalog took before scopes. Never empty.
+    hidden: Option<Arc<BTreeSet<LibraryId>>>,
+}
+
+struct Shared {
     now: RwLock<Option<Arc<Composite>>>,
     /// The paired servers' cache (P8-02), given to each composite served.
     peers: OnceLock<Arc<dyn Catalog>>,
@@ -41,6 +56,10 @@ pub struct LiveCatalog {
     hook: OnceLock<Hook>,
     /// Replies kept for a short while; forgotten at each replace.
     replies: Replies,
+    /// The composite now without each set of hidden sources asked for so
+    /// far; cleared as `now` changes. Locked before `now` wherever both
+    /// are, so a scope is never made of a composite already replaced.
+    scoped: Mutex<HashMap<Arc<BTreeSet<LibraryId>>, Arc<Composite>>>,
 }
 
 type Hook = Box<dyn Fn(&Composite) + Send + Sync>;
@@ -48,8 +67,9 @@ type Hook = Box<dyn Fn(&Composite) + Send + Sync>;
 impl std::fmt::Debug for LiveCatalog {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LiveCatalog")
-            .field("now", &self.now)
-            .field("replies", &self.replies)
+            .field("now", &self.shared.now)
+            .field("hidden", &self.hidden)
+            .field("replies", &self.shared.replies)
             .finish_non_exhaustive()
     }
 }
@@ -63,29 +83,55 @@ impl Default for LiveCatalog {
 impl LiveCatalog {
     pub fn new(now: Option<Arc<Composite>>) -> Self {
         Self {
-            now: RwLock::new(now),
-            peers: OnceLock::new(),
-            replaced: tokio::sync::watch::Sender::new(0),
-            hook: OnceLock::new(),
-            replies: Replies::new(crate::config::CatalogConfig::DEFAULT_MEMORY_MB << 20),
+            shared: Arc::new(Shared {
+                now: RwLock::new(now),
+                peers: OnceLock::new(),
+                replaced: tokio::sync::watch::Sender::new(0),
+                hook: OnceLock::new(),
+                replies: Replies::new(crate::config::CatalogConfig::DEFAULT_MEMORY_MB << 20),
+                scoped: Mutex::default(),
+            }),
+            hidden: None,
         }
+    }
+
+    /// A view of this catalog without the sources in `hidden` (P9-12):
+    /// what a person who may not see them is served. With none hidden, the
+    /// whole catalog, as it is served to everyone else.
+    pub fn scoped(&self, hidden: BTreeSet<LibraryId>) -> Self {
+        Self {
+            shared: self.shared.clone(),
+            hidden: (!hidden.is_empty()).then(|| Arc::new(hidden)),
+        }
+    }
+
+    /// The sources this view does not serve; empty for the whole catalog.
+    pub fn hidden(&self) -> &BTreeSet<LibraryId> {
+        static NONE: BTreeSet<LibraryId> = BTreeSet::new();
+        self.hidden.as_deref().unwrap_or(&NONE)
+    }
+
+    /// How many narrowed views are kept now: one per set of hidden sources
+    /// asked for since the catalog was last replaced.
+    pub fn scopes(&self) -> usize {
+        self.shared.scoped.lock().len()
     }
 
     /// The replies kept: their memory, their limit, their counts.
     pub fn replies(&self) -> &Replies {
-        &self.replies
+        &self.shared.replies
     }
 
     /// Show `hook` the composite now, and each one that replaces it before
     /// it is served: how the metrics see every Plex request as it ends.
     /// Only the first hook is kept.
     pub fn on_replace(&self, hook: impl Fn(&Composite) + Send + Sync + 'static) {
-        if self.hook.set(Box::new(hook)).is_err() {
+        if self.shared.hook.set(Box::new(hook)).is_err() {
             return;
         }
         // After the hook is in place: a composite replacing this one now
         // is shown it by `replace`, and at worst twice.
-        if let (Some(now), Some(hook)) = (self.composite(), self.hook.get()) {
+        if let (Some(now), Some(hook)) = (self.composite(), self.shared.hook.get()) {
             hook(&now);
         }
     }
@@ -94,13 +140,14 @@ impl LiveCatalog {
     /// server was added, removed or changed, so an open playback's item
     /// may no longer be served.
     pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.replaced.subscribe()
+        self.shared.replaced.subscribe()
     }
 
-    /// The Plex servers and libraries now. A call in progress keeps the
-    /// ones it began with.
+    /// The Plex servers and libraries now, every one of them, whichever
+    /// view this is: for the admin, the watch sync and the metrics. A call
+    /// in progress keeps the ones it began with.
     pub fn composite(&self) -> Option<Arc<Composite>> {
-        self.now.read().clone()
+        self.shared.now.read().clone()
     }
 
     /// The first Plex server's catalog now: the one PX-04's watch sync and
@@ -113,22 +160,24 @@ impl LiveCatalog {
     /// in the composite now and each one that replaces it. Only the first
     /// is kept.
     pub fn set_peers(&self, peers: Arc<dyn Catalog>) {
-        if self.peers.set(peers).is_err() {
+        if self.shared.peers.set(peers).is_err() {
             return;
         }
         let now = self.composite();
-        let mut held = self.now.write();
+        let mut scoped = self.shared.scoped.lock();
+        let mut held = self.shared.now.write();
         // Unless it was replaced meanwhile, by one that has them already.
         if let Some(now) = now
             && held.as_ref().is_some_and(|h| Arc::ptr_eq(h, &now))
         {
             *held = Some(self.with_peers(now));
+            scoped.clear();
         }
     }
 
     /// `composite` with the paired servers' cache, if there is one.
     fn with_peers(&self, composite: Arc<Composite>) -> Arc<Composite> {
-        match self.peers.get() {
+        match self.shared.peers.get() {
             Some(peers) if !composite.has_peers() => {
                 Arc::new(Arc::unwrap_or_clone(composite).with_peers(peers.clone()))
             }
@@ -139,16 +188,55 @@ impl LiveCatalog {
     /// Serve from `now` from now on; `None` is not set up.
     pub fn replace(&self, now: Option<Arc<Composite>>) {
         let now = now.map(|c| self.with_peers(c));
-        if let (Some(now), Some(hook)) = (&now, self.hook.get()) {
+        if let (Some(now), Some(hook)) = (&now, self.shared.hook.get()) {
             hook(now);
         }
-        *self.now.write() = now;
-        self.replies.forget();
-        self.replaced.send_modify(|n| *n = n.wrapping_add(1));
+        {
+            let mut scoped = self.shared.scoped.lock();
+            *self.shared.now.write() = now;
+            scoped.clear();
+        }
+        self.shared.replies.forget();
+        self.shared.replaced.send_modify(|n| *n = n.wrapping_add(1));
     }
 
+    /// The sources this view hides: its own, else those of the request
+    /// it serves ([`scope`]).
+    /// Work that lost whose it is ([`scope::carry`]) hides every
+    /// configured source, so a reply kept for it is never the whole
+    /// catalog's, and is served none ([`Self::current`]).
+    fn view(&self) -> Option<Arc<BTreeSet<LibraryId>>> {
+        if self.hidden.is_none() && scope::serves_nothing() {
+            let every = self
+                .composite()
+                .and_then(|c| {
+                    c.configured()
+                        .map(|l| l.iter().map(|s| s.library.id.clone()).collect())
+                })
+                .unwrap_or_default();
+            return Some(Arc::new(every));
+        }
+        self.hidden.clone().or_else(scope::hidden_now)
+    }
+
+    /// The composite this view serves now: the whole one, or the one
+    /// without its hidden sources, made once per catalog. Nothing, to
+    /// work that lost whose it is.
     fn current(&self) -> Result<Arc<Composite>, CatalogError> {
-        self.composite().ok_or(CatalogError::NotSetUp)
+        if self.hidden.is_none() && scope::serves_nothing() {
+            return Err(CatalogError::NotSetUp);
+        }
+        let Some(hidden) = &self.view() else {
+            return self.composite().ok_or(CatalogError::NotSetUp);
+        };
+        let mut scoped = self.shared.scoped.lock();
+        if let Some(made) = scoped.get(hidden) {
+            return Ok(made.clone());
+        }
+        let now = self.composite().ok_or(CatalogError::NotSetUp)?;
+        let made = Arc::new(now.without(hidden));
+        scoped.insert(hidden.clone(), made.clone());
+        Ok(made)
     }
 }
 
@@ -157,8 +245,10 @@ impl LiveCatalog {
 #[async_trait]
 impl Catalog for LiveCatalog {
     async fn libraries(&self) -> Result<Vec<Library>, CatalogError> {
-        self.replies
+        self.shared
+            .replies
             .read(
+                self.view().as_ref(),
                 Call::Libraries,
                 |r| match r {
                     Reply::Libraries(l) => Some(l),
@@ -171,8 +261,10 @@ impl Catalog for LiveCatalog {
     }
 
     async fn items(&self, library: &LibraryId, page: Page) -> Result<ItemPage, CatalogError> {
-        self.replies
+        self.shared
+            .replies
             .read(
+                self.view().as_ref(),
                 Call::Items(library.to_string(), page.offset, page.limit),
                 |r| match r {
                     Reply::Page(p) => Some(p),
@@ -229,8 +321,10 @@ impl Catalog for LiveCatalog {
     }
 
     async fn item(&self, id: &MediaId) -> Result<ItemWithChildren, CatalogError> {
-        self.replies
+        self.shared
+            .replies
             .read(
+                self.view().as_ref(),
                 Call::Item(id.to_string()),
                 |r| match r {
                     Reply::Item(i) => Some(i.as_ref()),
@@ -243,10 +337,15 @@ impl Catalog for LiveCatalog {
     }
 
     async fn episodes(&self, show: &MediaId) -> Result<Vec<Item>, CatalogError> {
-        self.replies
-            .read(Call::Episodes(show.to_string()), list, Reply::List, async {
-                self.current()?.episodes(show).await
-            })
+        self.shared
+            .replies
+            .read(
+                self.view().as_ref(),
+                Call::Episodes(show.to_string()),
+                list,
+                Reply::List,
+                async { self.current()?.episodes(show).await },
+            )
             .await
     }
 
@@ -257,8 +356,10 @@ impl Catalog for LiveCatalog {
     }
 
     async fn external_ids(&self, id: &MediaId) -> Result<Vec<String>, CatalogError> {
-        self.replies
+        self.shared
+            .replies
             .read(
+                self.view().as_ref(),
                 Call::ExternalIds(id.to_string()),
                 |r| match r {
                     Reply::Ids(i) => Some(i),
@@ -295,8 +396,10 @@ impl Catalog for LiveCatalog {
     }
 
     async fn person_items(&self, id: &PersonId) -> Result<Vec<Item>, CatalogError> {
-        self.replies
+        self.shared
+            .replies
             .read(
+                self.view().as_ref(),
                 Call::PersonItems(id.to_string()),
                 list,
                 Reply::List,
@@ -318,10 +421,15 @@ impl Catalog for LiveCatalog {
     }
 
     async fn recently_added(&self, limit: u32) -> Result<Vec<Item>, CatalogError> {
-        self.replies
-            .read(Call::RecentlyAdded(limit), list, Reply::List, async {
-                self.current()?.recently_added(limit).await
-            })
+        self.shared
+            .replies
+            .read(
+                self.view().as_ref(),
+                Call::RecentlyAdded(limit),
+                list,
+                Reply::List,
+                async { self.current()?.recently_added(limit).await },
+            )
             .await
     }
 
@@ -444,6 +552,81 @@ mod tests {
             live.item(&plex).await,
             Err(CatalogError::Unreachable { .. })
         ));
+    }
+
+    /// A composite of two libraries of one unreachable Plex server.
+    fn two_libraries() -> Arc<Composite> {
+        let served = |section: &str| Served {
+            library: Library {
+                id: format!("plex:{section}").parse().unwrap(),
+                title: section.into(),
+                kind: spoolframe_types::LibraryKind::Movies,
+                server: None,
+                sources: Vec::new(),
+            },
+            server: crate::config::FIRST_PLEX_SERVER.into(),
+            section: section.into(),
+            sync: spoolframe_admin_api::SyncDirection::Off,
+        };
+        let plex = PlexCatalog::new("http://127.0.0.1:9".parse().unwrap(), None).unwrap();
+        Arc::new(Composite::new(
+            vec![PlexSource {
+                id: crate::config::FIRST_PLEX_SERVER.into(),
+                name: "Tower".into(),
+                catalog: Arc::new(plex),
+            }],
+            Some(vec![served("1"), served("2")]),
+        ))
+    }
+
+    async fn listed(catalog: &LiveCatalog) -> Vec<String> {
+        catalog
+            .libraries()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|l| l.id.to_string())
+            .collect()
+    }
+
+    /// P9-12: a view without a source lists the others; the whole catalog
+    /// still lists both, its kept reply apart. A scope is made once per
+    /// catalog, and a replace lets every one go.
+    #[tokio::test]
+    async fn a_scoped_view_serves_its_sources_and_is_made_once_per_catalog() {
+        let live = LiveCatalog::new(Some(two_libraries()));
+        let hidden: BTreeSet<LibraryId> = ["plex:2".parse().unwrap()].into();
+        assert_eq!(listed(&live).await, ["plex:1", "plex:2"]);
+        assert_eq!(listed(&live.scoped(hidden.clone())).await, ["plex:1"]);
+        assert_eq!(listed(&live.scoped(hidden.clone())).await, ["plex:1"]);
+        assert_eq!(listed(&live).await, ["plex:1", "plex:2"]);
+        assert_eq!(live.scopes(), 1);
+        // Nothing hidden is the whole catalog, with no scope made.
+        let whole = live.scoped(BTreeSet::new());
+        assert!(whole.hidden().is_empty());
+        assert_eq!(listed(&whole).await, ["plex:1", "plex:2"]);
+        assert_eq!(live.scopes(), 1);
+        live.replace(Some(two_libraries()));
+        assert_eq!(live.scopes(), 0);
+        assert_eq!(listed(&live.scoped(hidden.clone())).await, ["plex:1"]);
+        // A request's hidden sources narrow the catalog it calls.
+        let in_request = scope::within(hidden, listed(&live)).await;
+        assert_eq!(in_request, ["plex:1"]);
+    }
+
+    /// P9-12: work spawned on someone's behalf that lost whose it is is
+    /// served nothing, not the whole catalog's kept replies.
+    #[tokio::test]
+    async fn work_that_lost_its_request_is_served_nothing() {
+        let live = LiveCatalog::new(Some(two_libraries()));
+        assert_eq!(listed(&live).await, ["plex:1", "plex:2"]);
+        let lost = scope::carry_as(false, async { live.libraries().await }).await;
+        assert!(matches!(lost, Err(CatalogError::NotSetUp)), "{lost:?}");
+        let item = scope::carry_as(false, async {
+            live.item(&"plex:movie:1".parse().unwrap()).await
+        })
+        .await;
+        assert!(matches!(item, Err(CatalogError::NotSetUp)), "{item:?}");
     }
 
     #[tokio::test]

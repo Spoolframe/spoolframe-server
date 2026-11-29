@@ -1222,6 +1222,17 @@ impl Downloads {
 
     /// Download `id` as `principal` may know it, if it is theirs: its
     /// state, its class and the tracks it carries.
+    /// The source download `id`'s item was in when it was prepared
+    /// (P9-12); `None` for one from before that was kept.
+    pub async fn source(&self, id: &str) -> Result<Option<String>, DownloadError> {
+        Ok(self.inner.store.download_source(id).await?)
+    }
+
+    /// Record that download `id`'s item is in source `source` (P9-12).
+    pub async fn set_source(&self, id: &str, source: &str) -> Result<(), DownloadError> {
+        Ok(self.inner.store.set_download_source(id, source).await?)
+    }
+
     pub async fn status(
         &self,
         principal: &Principal,

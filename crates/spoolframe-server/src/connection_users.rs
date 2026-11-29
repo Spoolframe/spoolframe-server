@@ -96,6 +96,11 @@ impl ConnectionUsers {
         who.into_iter().collect()
     }
 
+    /// Every connection that acts as someone.
+    pub(crate) fn all(&self) -> Vec<usize> {
+        self.0.lock().sessions.keys().copied().collect()
+    }
+
     /// The connections that act as `principal`.
     pub(crate) fn of(&self, principal: &Principal) -> Vec<usize> {
         self.0

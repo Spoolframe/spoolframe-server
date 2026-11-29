@@ -1397,6 +1397,13 @@ impl Metrics {
             .as_ref()
             .map(|c| c.replies().invalidated())
             .unwrap_or_default();
+        families.push(Family::single(
+            "spoolframe_catalog_scopes",
+            "Narrowed views of the catalog kept now (P9-12): one per set of sources hidden \
+             from someone who asked since the catalog was last replaced.",
+            Kind::Gauge,
+            sources.catalog.as_ref().map_or(0, |c| c.scopes()) as f64,
+        ));
         families.push(Family {
             name: "spoolframe_plex_replies_invalidated_total",
             help: "Plex replies let go of: all of them as the catalog was replaced (once per replace), or one found past its minute.",

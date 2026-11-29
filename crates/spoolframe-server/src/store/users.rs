@@ -946,6 +946,8 @@ pub(super) async fn delete_principal_rows(
         "DELETE FROM playlist_pin_notes WHERE principal = ?1",
         "DELETE FROM playlist_places WHERE principal = ?1",
         "DELETE FROM liked_changes WHERE principal = ?1",
+        "DELETE FROM source_grants WHERE principal = ?1",
+        "DELETE FROM plex_sync_directions WHERE principal = ?1",
     ] {
         sqlx::query(delete)
             .bind(principal)

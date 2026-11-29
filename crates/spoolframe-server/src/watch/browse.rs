@@ -31,10 +31,12 @@ const WALK_FOR: Duration = Duration::from_secs(60);
 /// first; a walk larger than this alone is used once and not kept.
 const WALKS_HOLD: usize = 1_000_000;
 
-/// One walk's key: whose, which library, and what was asked.
+/// One walk's key: whose, under which sources hidden from them (P9-12:
+/// a sharing change walks again), which library, and what was asked.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct WalkKey {
     principal: Principal,
+    scope: String,
     library: String,
     sort: ItemSort,
     filter: ItemFilter,
@@ -205,6 +207,7 @@ impl Watch {
     ) -> Result<Arc<Vec<MediaId>>, WatchError> {
         let key = WalkKey {
             principal,
+            scope: crate::catalog::scope::key_now(),
             library: library.id.to_string(),
             sort: query.sort,
             filter: query.filter.clone(),

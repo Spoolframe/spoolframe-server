@@ -123,6 +123,13 @@ pub struct ArtworkCache {
     faces: Option<Arc<crate::faces::Faces>>,
 }
 
+/// What the catalog's word on `id` is kept under: the id, and the
+/// sources hidden from whoever asked (P9-12), so a word given for the
+/// whole catalog is never taken for someone it hides the image from.
+fn authorized_key(id: &ArtworkId) -> String {
+    format!("{}|{id}", crate::catalog::scope::key_now())
+}
+
 /// How long the catalog's word that an artwork is served is taken: a
 /// library unshared in Plex itself, which the server is not told of, is
 /// denied within this.
@@ -253,7 +260,7 @@ impl ArtworkCache {
         }
         authorized
             .at
-            .get(&id.to_string())
+            .get(&authorized_key(id))
             .is_some_and(|at| at.elapsed() < AUTHORIZED_FOR)
     }
 
@@ -264,7 +271,7 @@ impl ArtworkCache {
         }
         authorized
             .at
-            .insert(id.to_string(), std::time::Instant::now());
+            .insert(authorized_key(id), std::time::Instant::now());
     }
 
     /// What was asked for, and found (P3-14).

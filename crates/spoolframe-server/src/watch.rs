@@ -51,9 +51,10 @@ const NEXT_UP_SHOWS: u32 = 20;
 /// the order asked, so rows, errors and saves keep their order.
 const CATALOG_FETCHES: usize = 8;
 
-/// Whose Next up is cached, and whether a paired server's shows are in it
-/// (P8-02).
-type NextUpKey = (Principal, bool);
+/// Whose Next up is cached, whether a paired server's shows are in it
+/// (P8-02), and the sources hidden from them as it was made (P9-12,
+/// [`crate::catalog::scope::key_now`]).
+type NextUpKey = (Principal, bool, String);
 
 pub struct Watch {
     store: Store,
@@ -673,7 +674,7 @@ impl Watch {
         // state keeps.
         self.next_up
             .lock()
-            .retain(|(cached, _), _| *cached != principal);
+            .retain(|(cached, ..), _| *cached != principal);
         self.walks.forget(principal);
         let rules = self.rules();
         let seen = |state: PlaybackState| (state.position.is_some(), state.watched);
@@ -1152,7 +1153,8 @@ impl Watch {
         principal: Principal,
         federated: bool,
     ) -> Result<Vec<Item>, WatchError> {
-        if let Some((at, items)) = self.next_up.lock().get(&(principal, federated))
+        let key = (principal, federated, crate::catalog::scope::key_now());
+        if let Some((at, items)) = self.next_up.lock().get(&key)
             && self.since(*at) < self.rules().next_up_cache
         {
             return Ok(items.clone());
@@ -1182,9 +1184,7 @@ impl Watch {
                 Err(e) => return Err(e),
             }
         }
-        self.next_up
-            .lock()
-            .insert((principal, federated), (self.now(), next.clone()));
+        self.next_up.lock().insert(key, (self.now(), next.clone()));
         Ok(next)
     }
 

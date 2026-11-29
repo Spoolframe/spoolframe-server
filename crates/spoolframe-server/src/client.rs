@@ -4,7 +4,7 @@
 //! request must be `Hello`; after it the server opens the events stream.
 //! Only the pre-auth requests are served without a session.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -83,6 +83,7 @@ pub(crate) fn features() -> Features {
         | Feature::PhoneSignIn
         | Feature::RecentlyPlayedRow
         | Feature::RatingSources
+        | Feature::MetaLibraries
 }
 
 /// How long shutdown waits to deliver `ShuttingDown` to one client.
@@ -652,6 +653,11 @@ impl ClientProtocol {
                 addresses.streams.clone(),
             ));
         }
+        tokio::spawn(crate::events::tell_sharing_news(
+            services.sharing.changes(),
+            users.clone(),
+            addresses.streams.clone(),
+        ));
         tokio::spawn(crate::connection_users::forget_ended_sessions(
             services.auth.clone(),
             users.clone(),
@@ -723,6 +729,22 @@ impl ClientProtocol {
         federation: Option<&Arc<crate::federation::Federation>>,
         id: &spoolframe_types::LibraryId,
     ) -> Result<spoolframe_types::Library, Error> {
+        // P9-12: a meta library, while it has a source they may see.
+        if id.meta_kind().is_some() {
+            let own = self
+                .services
+                .catalog
+                .libraries()
+                .await
+                .map_err(catalog_error)?;
+            return self
+                .meta_libraries(&own)
+                .into_iter()
+                .find(|l| l.id == *id)
+                .ok_or_else(|| Error::NotFound {
+                    what: id.to_string(),
+                });
+        }
         let mut libraries = if id.namespace() == spoolframe_types::Namespace::Federated {
             match federation {
                 Some(federation) => federation.libraries().await.map_err(catalog_error)?,
@@ -742,6 +764,42 @@ impl ClientProtocol {
                 what: id.to_string(),
             })?;
         Ok(libraries.swap_remove(at))
+    }
+
+    /// The meta libraries of `own`, the libraries of this server's a
+    /// person may see (P9-12): Movies, Shows and Music, each listing its
+    /// sources, one with none left out.
+    fn meta_libraries(&self, own: &[spoolframe_types::Library]) -> Vec<spoolframe_types::Library> {
+        use spoolframe_types::{Library, LibraryId, LibraryKind, LibrarySource};
+        let names = self.services.sharing.server_names();
+        let first = self
+            .services
+            .sharing
+            .first_server_name()
+            .unwrap_or_default();
+        [LibraryKind::Movies, LibraryKind::Shows, LibraryKind::Music]
+            .into_iter()
+            .filter_map(|kind| {
+                let sources: Vec<LibrarySource> = crate::catalog::meta::sources(own, kind)
+                    .into_iter()
+                    .map(|source| LibrarySource {
+                        server: names
+                            .get(&source.id)
+                            .cloned()
+                            .unwrap_or_else(|| first.clone()),
+                        id: source.id,
+                        title: source.title,
+                    })
+                    .collect();
+                (!sources.is_empty()).then(|| Library {
+                    id: LibraryId::meta(kind),
+                    title: crate::catalog::meta::title(kind).to_owned(),
+                    kind,
+                    server: None,
+                    sources,
+                })
+            })
+            .collect()
     }
 
     /// Federation for `who`'s requests on a connection that said `hello`:
@@ -2075,6 +2133,14 @@ impl ClientProtocol {
                 None
             }
         };
+        // P9-12: a download of a source no longer shared with them is not
+        // read, so it is not renewed either: it goes a day after its last
+        // read, as any download does. Its source was recorded when it was
+        // prepared, so no read asks the catalog.
+        let hidden = self.services.sharing.hidden_from(&who.actor());
+        if !hidden.is_empty() && !self.download_shown(&who, id, &hidden).await {
+            return Err(no_such_download());
+        }
         let read = match self
             .services
             .downloads
@@ -2222,9 +2288,9 @@ impl ClientProtocol {
         if request.id.namespace() == Namespace::Preview {
             return self.preview_sheet(&request.id, request.size).await;
         }
-        self.services
-            .artwork
-            .get(&request.id, request.size)
+        // P9-12: a hidden source's image is not served to them.
+        let hidden = self.services.sharing.hidden_from(&who.actor());
+        crate::catalog::scope::within(hidden, self.services.artwork.get(&request.id, request.size))
             .await
             .map_err(|e| match e {
                 ArtworkError::Catalog(e) => catalog_error(e),
@@ -2667,12 +2733,138 @@ impl ClientProtocol {
             .map_err(watch_error)
     }
 
-    /// A request in a checked session.
+    /// Whether `who`'s download `id` is of a source not in `hidden`, by
+    /// the source recorded when it was prepared. One from before that was
+    /// kept is placed now and recorded; one that cannot be placed is held
+    /// hidden (fails closed). Not `who`'s, or gone: shown, for the read to
+    /// say so.
+    async fn download_shown(
+        &self,
+        who: &Who,
+        id: &str,
+        hidden: &std::collections::BTreeSet<spoolframe_types::LibraryId>,
+    ) -> bool {
+        let downloads = &self.services.downloads;
+        let source = match downloads.source(id).await {
+            Ok(Some(source)) => source,
+            Ok(None) => {
+                let Ok(Some(status)) = self.services.downloads.status(&who.principal(), id).await
+                else {
+                    return true;
+                };
+                match self.source_of_item(&status.media_id).await {
+                    Some(source) => {
+                        if let Err(e) = downloads.set_source(id, &source).await {
+                            tracing::warn!(error = %e, download = id, "cannot record a download's source");
+                        }
+                        source
+                    }
+                    None => return false,
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, download = id, "cannot read a download's source");
+                return false;
+            }
+        };
+        !hidden.iter().any(|h| h.to_string() == source)
+    }
+
+    /// The source item `media_id` (as written) is in, by the whole
+    /// catalog; `None` when it cannot be placed now.
+    async fn source_of_item(&self, media_id: &str) -> Option<String> {
+        let id: MediaId = media_id.parse().ok()?;
+        let catalog = &self.services.catalog;
+        match crate::catalog::scope::whole(async { catalog.library_of(&id).await }).await {
+            Ok(Some(library)) => Some(library.to_string()),
+            _ => None,
+        }
+    }
+
+    /// Record the source of a download just prepared (P9-12), for its
+    /// reads to check without the catalog.
+    async fn record_download_source(
+        &self,
+        prepared: &Result<crate::downloads::Prepared, crate::downloads::DownloadError>,
+        media_id: &str,
+    ) {
+        let Ok(prepared) = prepared else {
+            return;
+        };
+        if let Some(source) = self.source_of_item(media_id).await
+            && let Err(e) = self
+                .services
+                .downloads
+                .set_source(&prepared.id, &source)
+                .await
+        {
+            tracing::warn!(error = %e, download = prepared.id, "cannot record a download's source");
+        }
+    }
+
+    /// Of `items` (ids as written), those in a source hidden from the
+    /// person whose request this runs in (P9-12): each placed by the whole
+    /// catalog, a Plex request apiece, so only asked when one is hidden.
+    /// One that cannot be placed now is not held hidden.
+    async fn hidden_items<'a>(&self, items: impl Iterator<Item = &'a str>) -> HashSet<String> {
+        let Some(hidden) = crate::catalog::scope::hidden_now() else {
+            return HashSet::new();
+        };
+        let (catalog, hidden) = (&self.services.catalog, &hidden);
+        let placed = items.filter_map(|text| {
+            let id: MediaId = text.parse().ok()?;
+            Some(async move {
+                let library =
+                    crate::catalog::scope::whole(async { catalog.library_of(&id).await }).await;
+                matches!(library, Ok(Some(library)) if hidden.contains(&library))
+                    .then(|| text.to_owned())
+            })
+        });
+        futures_util::future::join_all(placed)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    /// A request in a checked session, served the catalog without the
+    /// sources hidden from its person (P9-12, [`crate::catalog::scope`]).
     #[expect(
         clippy::too_many_arguments,
         reason = "the call sites name each part; a struct would only repeat them"
     )]
     async fn serve(
+        &self,
+        connection: &Connection,
+        state: &ConnectionState,
+        hello: &spoolframe_protocol::Hello,
+        session: SessionId,
+        who: Who,
+        request: Request,
+        expected_revision: Option<u64>,
+    ) -> Result<Reply, Error> {
+        let hidden = self.services.sharing.hidden_from(&who.actor());
+        // Boxed: the requests' future is large, and the scope holds it.
+        crate::catalog::scope::within(
+            hidden,
+            Box::pin(self.serve_scoped(
+                connection,
+                state,
+                hello,
+                session,
+                who,
+                request,
+                expected_revision,
+            )),
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the call sites name each part; a struct would only repeat them"
+    )]
+    async fn serve_scoped(
         &self,
         connection: &Connection,
         state: &ConnectionState,
@@ -2695,6 +2887,17 @@ impl ClientProtocol {
         if federation.is_none() && spoolframe_protocol::federation::names_federated(&request) {
             return Err(Error::NotFound {
                 what: "a paired server's item".into(),
+            });
+        }
+        // P9-12: a meta library is only for a client that named the
+        // feature; to any other, a `meta:` id names nothing.
+        if !self
+            .features
+            .has(connection.stable_id(), Feature::MetaLibraries)
+            && spoolframe_protocol::meta_libraries::names_meta(&request)
+        {
+            return Err(Error::NotFound {
+                what: "a meta library".into(),
             });
         }
         // A paired server's token's session (P8-04, P8-07) reaches its one
@@ -3409,6 +3612,14 @@ impl ClientProtocol {
             }
             Request::Libraries => {
                 let mut libraries = catalog.libraries().await.map_err(catalog_error)?;
+                // P9-12: the meta libraries, each with its sources this
+                // person may see, for a client that names them.
+                if self
+                    .features
+                    .has(connection.stable_id(), Feature::MetaLibraries)
+                {
+                    libraries = self.meta_libraries(&libraries);
+                }
                 // Experimental (P8-02): what the paired servers share, from
                 // the cache, each with its server.
                 if let Some(federation) = federation {
@@ -3427,6 +3638,11 @@ impl ClientProtocol {
                     offset,
                     limit: limit.min(MAX_PAGE),
                 };
+                // A meta library none of whose sources they may see is
+                // not one (P9-12).
+                if library.meta_kind().is_some() {
+                    self.library_named(federation, &library).await?;
+                }
                 let mut page = if sort.is_none() && filter.is_none() {
                     catalog.items(&library, page).await.map_err(catalog_error)?
                 } else {
@@ -5306,6 +5522,9 @@ impl ClientProtocol {
                     .statuses(&principal, &ids)
                     .await
                     .map_err(downloads_error)?;
+                let hidden = self
+                    .hidden_items(statuses.values().map(|status| status.media_id.as_str()))
+                    .await;
                 // P8-07: those of a paired server's items, as it says.
                 let mut remote = match federation {
                     Some(federation) if !matches!(who, Who::Remote(_)) => federation
@@ -5327,13 +5546,20 @@ impl ClientProtocol {
                         _ => true,
                     });
                     match status {
-                        Some(status) => downloads.push(download_info(
-                            id,
-                            &status.state,
-                            status.class,
-                            status.carried,
-                            status.expected_size,
-                        )),
+                        Some(status) => {
+                            let mut info = download_info(
+                                id,
+                                &status.state,
+                                status.class,
+                                status.carried,
+                                status.expected_size,
+                            );
+                            // P9-12: of a source no longer shared with them.
+                            if hidden.contains(&status.media_id) {
+                                no_longer_shared(&mut info);
+                            }
+                            downloads.push(info);
+                        }
                         None => gone.push(id),
                     }
                 }
@@ -7104,6 +7330,7 @@ impl ClientProtocol {
                 default_subtitle,
             })
             .await;
+        self.record_download_source(&prepared, &media_id).await;
         prepared_info(prepared, class)
     }
 
@@ -7256,6 +7483,7 @@ impl ClientProtocol {
                 audio,
             })
             .await;
+        self.record_download_source(&prepared, &media_id).await;
         prepared_info(prepared, class)
     }
 
@@ -7298,6 +7526,7 @@ impl ClientProtocol {
                 quality,
             })
             .await;
+        self.record_download_source(&prepared, &media_id).await;
         prepared_info(prepared, class)
     }
 
@@ -8517,6 +8746,22 @@ fn download_info(
     }
 }
 
+/// A download of a source no longer shared with its user (P9-12), as a
+/// paired server's no longer shared is (P8-07): one made stays `Ready`,
+/// marked so, for the device to keep; one not made failed.
+fn no_longer_shared(info: &mut spoolframe_protocol::downloads::DownloadInfo) {
+    use spoolframe_protocol::downloads::{DownloadFailure, DownloadState};
+    match info.state {
+        DownloadState::Ready { .. } => info.no_longer_available = true,
+        _ => {
+            info.state = DownloadState::Failed {
+                reason: "it is no longer shared with you".into(),
+                cause: DownloadFailure::NoLongerAvailable,
+            }
+        }
+    }
+}
+
 /// A download's refusal on the wire (PX-38).
 fn downloads_error(e: crate::downloads::DownloadError) -> Error {
     use crate::downloads::DownloadError;
@@ -8922,20 +9167,33 @@ pub(crate) async fn use_playback_checked<T>(
             .endpoint_who(&session.0, endpoint)
             .await
             .map_err(internal)?;
-        if live.is_none() {
+        let Some(live) = live else {
             playbacks.end_session(session);
             return Err(Error::Unauthenticated);
-        }
+        };
         // Beside the read, not before it: a Plex that is slow or down
         // must not hold up a file this server reads on its own.
         let catalog = services.catalog.clone();
         let playbacks = playbacks.clone();
         let item = using.item;
+        // Looked up as its viewer is served the catalog (P9-12), named
+        // here: this read may come over the HTTP playback port, in no
+        // request's scope, and the task below would carry none anyway. An
+        // item hidden from them ends their playback alone; one nobody is
+        // served any more ends everyone's (B-10).
+        let hidden = services.sharing.hidden_from(&live.actor());
+        let handle = handle.clone();
         tokio::spawn(async move {
-            if let Err(e) = catalog.item(&item).await
-                && unserved(&e)
-            {
-                playbacks.end_item(&item, crate::playback::EndReason::AccessRemoved);
+            let narrowed = !hidden.is_empty();
+            let looked_up = crate::catalog::scope::within(hidden, catalog.item(&item)).await;
+            match looked_up {
+                Err(e) if unserved(&e) && narrowed => {
+                    playbacks.end(&handle, crate::playback::EndReason::AccessRemoved);
+                }
+                Err(e) if unserved(&e) => {
+                    playbacks.end_item(&item, crate::playback::EndReason::AccessRemoved);
+                }
+                _ => {}
             }
         });
     }

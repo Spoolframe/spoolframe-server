@@ -789,6 +789,68 @@ pub(crate) async fn end_unserved_playbacks(catalog: &dyn Catalog, playbacks: &Pl
     }
 }
 
+/// Each time a source's sharing changes (P9-12), end the playbacks of
+/// whoever it touched of items now hidden from them, as a library removed
+/// ends its items' (B-10). An admin's play on; an item that cannot be
+/// looked up now plays on, left to its read's recheck.
+async fn end_hidden_playbacks_on_sharing(
+    sharing: Arc<crate::sharing::Sharing>,
+    auth: Auth,
+    catalog: Arc<dyn Catalog>,
+    playbacks: Arc<Playbacks>,
+) {
+    use crate::principal::{Actor, Principal};
+    use crate::sharing::Affected;
+    let mut news = sharing.changes();
+    loop {
+        let affected = match news.recv().await {
+            Ok(affected) => affected,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Affected::Everyone,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+        };
+        for (user_id, item) in playbacks.viewed() {
+            let Ok(principal) = user_id.parse::<Principal>() else {
+                continue;
+            };
+            if let Affected::Some(people) = &affected
+                && !people.contains(&principal)
+            {
+                continue;
+            }
+            let admin = match principal {
+                Principal::LocalUser(id) => auth
+                    .store()
+                    .user_by_id(id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|u| u.role == spoolframe_types::Role::Admin),
+                _ => false,
+            };
+            let hidden = sharing.hidden_from(&Actor {
+                principal,
+                admin,
+                federated: false,
+            });
+            if hidden.is_empty() {
+                continue;
+            }
+            let checked = crate::catalog::scope::within(hidden, catalog.item(&item)).await;
+            match checked {
+                Err(e) if client::unserved(&e) => {
+                    playbacks.end_viewer_item(
+                        &user_id,
+                        &item,
+                        crate::playback::EndReason::AccessRemoved,
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(%item, error = %e, "cannot check a playing item"),
+            }
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum NetworkError {
     #[error("cannot bind the endpoint on port {port:?}: {message}")]
@@ -862,6 +924,9 @@ pub struct Services {
     /// Federation (P8-01), while `experimental.federation` is on; `None`
     /// closes `spoolframe/federation/1` at once.
     pub federation: Option<Arc<crate::federation::Federation>>,
+    /// Who may see each source (P9-12): every request is served the
+    /// catalog without the sources hidden from its person.
+    pub sharing: Arc<crate::sharing::Sharing>,
 }
 
 impl std::fmt::Debug for Services {
@@ -881,6 +946,9 @@ pub struct Server {
     /// Ends the playbacks of libraries no longer served; ends with the
     /// server.
     unserved: Option<tokio::task::JoinHandle<()>>,
+    /// Ends the playbacks of sources no longer shared with their viewers
+    /// (P9-12); ends with the server.
+    unshared: tokio::task::JoinHandle<()>,
     /// The HTTP playback port (PX-49), when it is on.
     http_playback: Option<Arc<crate::http_playback::HttpPlayback>>,
 }
@@ -1019,6 +1087,12 @@ impl Server {
                 services.federation.clone(),
             ))
         });
+        let unshared = tokio::spawn(end_hidden_playbacks_on_sharing(
+            services.sharing.clone(),
+            services.auth.clone(),
+            services.catalog.clone(),
+            services.playbacks.clone(),
+        ));
         // Unknown ALPNs never get this far: the TLS handshake refuses them.
         if let Some(wan) = &options.wan {
             crate::wan::start(&public, wan, &endpoint, &services.wan);
@@ -1084,6 +1158,7 @@ impl Server {
             connections,
             sign_outs,
             unserved,
+            unshared,
             http_playback,
         })
     }
@@ -1140,6 +1215,7 @@ impl Server {
         if let Some(unserved) = &self.unserved {
             unserved.abort();
         }
+        self.unshared.abort();
         if let Some(http_playback) = &self.http_playback {
             http_playback.stop();
         }

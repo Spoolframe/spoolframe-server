@@ -313,6 +313,27 @@ impl Store {
         Ok((row, displaced))
     }
 
+    /// Record that download `id`'s item is in source `source` (P9-12).
+    pub async fn set_download_source(&self, id: &str, source: &str) -> Result<(), StoreError> {
+        sqlx::query("UPDATE downloads SET source = ?2 WHERE id = ?1")
+            .bind(id)
+            .bind(source)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The source download `id`'s item was in when it was prepared;
+    /// `None` for one from before that was kept, or no such download.
+    pub async fn download_source(&self, id: &str) -> Result<Option<String>, StoreError> {
+        let source: Option<Option<String>> =
+            sqlx::query_scalar("SELECT source FROM downloads WHERE id = ?1")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(source.flatten())
+    }
+
     /// Download `id`, if there is one.
     pub async fn download(&self, id: &str) -> Result<Option<DownloadRow>, StoreError> {
         let found = sqlx::query(concat!(

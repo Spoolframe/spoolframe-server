@@ -199,7 +199,9 @@ pub fn spawn(
     }
     let pool: Weak<Pool> = Arc::downgrade(pool);
     let playbacks: Weak<Playbacks> = Arc::downgrade(playbacks);
-    tokio::spawn(async move {
+    // Served the catalog as the viewer's request is (P9-12): the next
+    // episode is looked up on their behalf. Called from the request.
+    tokio::spawn(crate::catalog::scope::carry(async move {
         let Some(mut watcher) = Watcher::new(catalog, viewer, &played).await else {
             return;
         };
@@ -232,7 +234,7 @@ pub fn spawn(
                 () = tokio::time::sleep(LOOK) => {}
             }
         }
-    });
+    }));
 }
 
 /// The video copy `id` was made with, if it is an `ahead` one.

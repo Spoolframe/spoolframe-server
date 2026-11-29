@@ -19,12 +19,13 @@
 //! Not kept: searches (each is typed once), files' paths (a playback
 //! checks the file), artwork and preview indexes (their own caches).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use spoolframe_catalog::{CatalogError, ItemPage, ItemWithChildren};
-use spoolframe_types::{Item, Library};
+use spoolframe_types::{Item, Library, LibraryId};
 
 use crate::metrics::Counter;
 use crate::metrics::caches::{CacheStats, Evictions};
@@ -60,6 +61,18 @@ impl Call {
     }
 }
 
+/// The sources a view does not serve (P9-12): `None` for the whole
+/// catalog. Part of each reply's key, so a reply made for one person is
+/// never served to another who may see less.
+pub type Scope = Option<Arc<BTreeSet<LibraryId>>>;
+
+/// A kept reply's key: the call, under the scope it was made for.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Key {
+    scope: Scope,
+    call: Call,
+}
+
 /// What a call answered.
 #[derive(Debug, Clone)]
 pub enum Reply {
@@ -88,7 +101,7 @@ pub struct Invalidated {
 }
 
 pub struct Replies {
-    cache: foyer::Cache<Call, Kept>,
+    cache: foyer::Cache<Key, Kept>,
     /// Bumped as the catalog is replaced: a reply of another is not used.
     generation: AtomicU64,
     /// [`KEPT_FOR`], but in tests.
@@ -121,7 +134,7 @@ impl Replies {
             .with_eviction_config(foyer::LruConfig {
                 high_priority_pool_ratio: 0.0,
             })
-            .with_weighter(|call: &Call, kept: &Kept| weigh(call, &kept.reply))
+            .with_weighter(|key: &Key, kept: &Kept| weigh(key, &kept.reply))
             .build();
         Self {
             cache,
@@ -179,12 +192,14 @@ impl Replies {
         }
     }
 
-    /// `call`'s reply, kept if it was asked for less than [`KEPT_FOR`] ago
-    /// under this catalog; otherwise `fetch`ed, and kept if it succeeds.
+    /// `call`'s reply in `scope`, kept if it was asked for less than
+    /// [`KEPT_FOR`] ago under this catalog and that scope; otherwise
+    /// `fetch`ed, and kept if it succeeds.
     /// `of` finds the reply's value, `into` makes one of it. A paired
     /// server's call is only `fetch`ed.
     pub async fn read<T: Clone>(
         &self,
+        scope: Option<&Arc<BTreeSet<LibraryId>>>,
         call: Call,
         of: fn(&Reply) -> Option<&T>,
         into: fn(T) -> Reply,
@@ -199,7 +214,11 @@ impl Replies {
         // Before `fetch` reads which catalog is served (it is not polled
         // yet): a reply of one replaced after this is never kept.
         let generation = self.generation.load(Ordering::SeqCst);
-        if let Some(entry) = self.cache.get(&call) {
+        let key = Key {
+            scope: scope.cloned(),
+            call,
+        };
+        if let Some(entry) = self.cache.get(&key) {
             let kept = entry.value();
             let fresh = kept.at.elapsed() < self.kept_for;
             if kept.generation == generation
@@ -220,7 +239,7 @@ impl Replies {
         let value = fetch.await?;
         if self.generation.load(Ordering::SeqCst) == generation {
             self.cache.insert(
-                call,
+                key,
                 Kept {
                     at,
                     generation,
@@ -233,7 +252,11 @@ impl Replies {
 }
 
 /// About how much memory `call` and its `reply` take: the items as JSON.
-fn weigh(call: &Call, reply: &Reply) -> usize {
+fn weigh(key: &Key, reply: &Reply) -> usize {
+    let call = &key.call;
+    let scope = key.scope.as_ref().map_or(0, |hidden| {
+        hidden.iter().map(|id| id.key().len() + 16).sum()
+    });
     let items = |items: &[Item]| -> usize {
         items
             .iter()
@@ -255,7 +278,7 @@ fn weigh(call: &Call, reply: &Reply) -> usize {
         | Call::ExternalIds(id)
         | Call::PersonItems(id) => id.len(),
     };
-    std::mem::size_of::<Call>() + std::mem::size_of::<Kept>() + call + reply
+    std::mem::size_of::<Key>() + std::mem::size_of::<Kept>() + scope + call + reply
 }
 
 #[cfg(test)]
@@ -274,6 +297,7 @@ mod tests {
     async fn ask(replies: &Replies, asked: &AtomicUsize) -> Result<Vec<String>, CatalogError> {
         replies
             .read(
+                None,
                 Call::ExternalIds("plex:movie:1".into()),
                 ids,
                 Reply::Ids,
@@ -319,7 +343,7 @@ mod tests {
         let replies = Replies::new(1 << 20);
         let call = || Call::ExternalIds("plex:movie:1".into());
         let failed = replies
-            .read(call(), ids, Reply::Ids, async {
+            .read(None, call(), ids, Reply::Ids, async {
                 Err(CatalogError::NotFound("plex:movie:1".into()))
             })
             .await;
@@ -327,6 +351,36 @@ mod tests {
         let asked = AtomicUsize::new(0);
         ask(&replies, &asked).await.unwrap();
         assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    /// P9-12: a reply made for one scope is not served to another: the
+    /// whole catalog's is not served to a person with a source hidden,
+    /// nor theirs to someone who may see it.
+    #[tokio::test]
+    async fn a_reply_is_kept_apart_for_each_scope() {
+        let replies = Replies::new(1 << 20);
+        let narrowed: Arc<BTreeSet<LibraryId>> = Arc::new(["plex:2".parse().unwrap()].into());
+        let asked = AtomicUsize::new(0);
+        let read = async |scope: Option<&Arc<BTreeSet<LibraryId>>>, answer: &str| {
+            replies
+                .read(
+                    scope,
+                    Call::Item("plex:movie:22".into()),
+                    ids,
+                    Reply::Ids,
+                    async {
+                        asked.fetch_add(1, Ordering::SeqCst);
+                        Ok(vec![answer.to_owned()])
+                    },
+                )
+                .await
+                .unwrap()
+        };
+        assert_eq!(read(None, "whole").await, ["whole"]);
+        assert_eq!(read(Some(&narrowed), "narrowed").await, ["narrowed"]);
+        assert_eq!(read(None, "again").await, ["whole"]);
+        assert_eq!(read(Some(&narrowed), "again").await, ["narrowed"]);
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
     }
 
     /// A replaced catalog forgets every reply, and one fetched from the
@@ -343,6 +397,7 @@ mod tests {
         // Replaced while the old catalog answers.
         let old = replies
             .read(
+                None,
                 Call::ExternalIds("plex:movie:2".into()),
                 ids,
                 Reply::Ids,
@@ -356,6 +411,7 @@ mod tests {
         assert_eq!(old, ["old"]);
         let again = replies
             .read(
+                None,
                 Call::ExternalIds("plex:movie:2".into()),
                 ids,
                 Reply::Ids,

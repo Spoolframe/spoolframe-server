@@ -68,6 +68,7 @@ fn movies() -> Library {
         title: "Movies".into(),
         kind: LibraryKind::Movies,
         server: None,
+        sources: Vec::new(),
     }
 }
 
@@ -77,6 +78,7 @@ fn tv() -> Library {
         title: "TV".into(),
         kind: LibraryKind::Shows,
         server: None,
+        sources: Vec::new(),
     }
 }
 
@@ -128,6 +130,7 @@ impl Shelf {
                 .map(|(key, _, leaves)| Listed {
                     id: show_id(key),
                     leaves: Some(*leaves),
+                    sort: None,
                 })
                 .collect();
         }
@@ -155,6 +158,7 @@ impl Shelf {
             .map(|(key, ..)| Listed {
                 id: movie_id(key),
                 leaves: None,
+                sort: None,
             })
             .collect()
     }
@@ -625,6 +629,31 @@ async fn pages_with_ties_never_repeat_or_skip_and_walk_once() {
     assert_eq!((past.len(), total), (0, 6));
 }
 
+/// P9-12: a walk kept for a person is kept under the sources hidden from
+/// them then: once a source's sharing changes, the next page walks again
+/// rather than serve ids from a walk made in the old scope.
+#[tokio::test]
+async fn a_walk_is_kept_apart_for_each_scope() {
+    let h = harness("walk-scope").await;
+    let order = sort(SortKey::LastPlayed, true);
+    let hidden: std::collections::BTreeSet<spoolframe_types::LibraryId> =
+        ["plex:2".parse().unwrap()].into();
+    crate::catalog::scope::within(hidden.clone(), h.all(h.alice, &movies(), order, None)).await;
+    let walks = h.shelf.walks.load(Ordering::SeqCst);
+    crate::catalog::scope::within(hidden, h.all(h.alice, &movies(), order, None)).await;
+    assert_eq!(
+        h.shelf.walks.load(Ordering::SeqCst),
+        walks,
+        "same scope, walk kept"
+    );
+    h.all(h.alice, &movies(), order, None).await;
+    assert_eq!(
+        h.shelf.walks.load(Ordering::SeqCst),
+        walks + 1,
+        "another scope walks again"
+    );
+}
+
 #[tokio::test]
 async fn a_change_of_the_user_s_state_is_seen_at_once() {
     let h = harness("forget").await;
@@ -730,6 +759,7 @@ fn the_walks_kept_hold_at_most_so_many_ids_the_oldest_going_first() {
     let principal = Principal::LocalUser(crate::store::users::LocalUserId::generate());
     let key = |n: &str| WalkKey {
         principal,
+        scope: String::new(),
         library: n.into(),
         sort: ItemSort::DEFAULT,
         filter: ItemFilter::default(),

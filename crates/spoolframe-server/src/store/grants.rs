@@ -395,6 +395,13 @@ async fn revoke_grant_in(
         .bind(portable.to_string())
         .execute(&mut *tx)
         .await?;
+    // Remove access drops what they can watch (P9-12): an invite that
+    // lets them back in gives them only what is shared with everyone.
+    // Their watch history stays.
+    sqlx::query("DELETE FROM source_grants WHERE principal = ?1")
+        .bind(crate::principal::Principal::PortableUser(portable).to_string())
+        .execute(&mut *tx)
+        .await?;
     let removed = sqlx::query(
         "UPDATE portable_grants SET revoked_at = ?2 \
          WHERE portable_user_id = ?1 AND revoked_at IS NULL",

@@ -1925,6 +1925,23 @@ impl Playbacks {
         items
     }
 
+    /// Who plays what now: each viewer's user id and item, once.
+    pub fn viewed(&self) -> Vec<(String, MediaId)> {
+        let mut viewed: Vec<(String, MediaId)> = self
+            .lock()
+            .values()
+            .map(|p| (p.viewer.user_id.clone(), p.item.clone()))
+            .collect();
+        viewed.sort_by(|a, b| (&a.0, a.1.to_string()).cmp(&(&b.0, b.1.to_string())));
+        viewed.dedup();
+        viewed
+    }
+
+    /// End every playback of `item` by `user_id`, `why`. Returns how many.
+    pub fn end_viewer_item(&self, user_id: &str, item: &MediaId, why: EndReason) -> usize {
+        self.end_where(|p| p.viewer.user_id == user_id && &p.item == item, why)
+    }
+
     /// End every playback of `item`, `why`. Returns how many.
     pub fn end_item(&self, item: &MediaId, why: EndReason) -> usize {
         self.end_where(|p| &p.item == item, why)

@@ -283,7 +283,12 @@ impl Plays {
             .source
             .clone()
             .filter(|_| matches!(played.item, Item::Track(_)));
-        runtime.spawn(async move {
+        // On the whole catalog, on purpose (P9-12): relink asks whether an
+        // earlier copy left the catalog, and a copy only hidden from this
+        // person has not left, so their state is not moved off it. The
+        // rest is the store's. A spawned task carries no request's scope;
+        // saying so here keeps it from reading as one that lost it.
+        runtime.spawn(crate::catalog::scope::whole(async move {
             let id = item.id();
             if let Err(e) = watch.relink(principal, id, &title).await {
                 tracing::warn!(%id, error = %e, "its state could not be re-linked");
@@ -320,7 +325,7 @@ impl Plays {
                 Ok(row) => *opening = Some(row),
                 Err(e) => tracing::warn!(%id, error = %e, "its play could not be opened"),
             }
-        });
+        }));
     }
 
     /// The play `handle` got to `position`: it moves on. Written at most

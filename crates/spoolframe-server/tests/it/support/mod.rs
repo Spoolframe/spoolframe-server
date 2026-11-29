@@ -919,6 +919,9 @@ pub struct TestServer {
     pub federation: Option<Arc<spoolframe_server::federation::Federation>>,
     /// Its subtitle timings: where a test holds a timing change (Y8-02).
     pub subtitle_timings: Arc<spoolframe_server::subtitle_sync::SubtitleTimings>,
+    /// Who may see each source (P9-12): what an admin API beside it
+    /// changes.
+    pub sharing: Arc<spoolframe_server::sharing::Sharing>,
 }
 
 impl TestServer {
@@ -1186,6 +1189,13 @@ impl TestServer {
         if let (Some(federation), Some(live)) = (&federation, &options.catalog) {
             live.set_peers(federation.peer_catalog());
         }
+        let sharing = spoolframe_server::sharing::Sharing::load(
+            auth.store().clone(),
+            options.catalog.clone(),
+        )
+        .await
+        .unwrap();
+        tokio::spawn(sharing.clone().follow_catalog());
         let services = Services {
             auth: auth.clone(),
             public_url: options.public_url.clone(),
@@ -1227,6 +1237,7 @@ impl TestServer {
             )),
             http_playback: options.http_playback.clone(),
             federation: federation.clone(),
+            sharing: sharing.clone(),
         };
         let debug = Arc::new(spoolframe_server::playback_debug::PlaybackDebug {
             playbacks: services.playbacks.clone(),
@@ -1276,6 +1287,7 @@ impl TestServer {
             downloads,
             federation,
             subtitle_timings,
+            sharing,
         })
     }
 
