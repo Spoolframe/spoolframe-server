@@ -1099,7 +1099,7 @@ async fn choose_libraries(chosen: Vec<String>) -> Result<(), ApiError> {
     let change = libraries::choice(&status.libraries, &chosen);
     for section in change.add {
         client
-            .library_add("plex".into(), section, None)
+            .library_add("plex".into(), section, None, None)
             .await
             .map_err(rpc::error)?;
     }

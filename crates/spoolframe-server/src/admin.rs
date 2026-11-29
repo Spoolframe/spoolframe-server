@@ -46,6 +46,7 @@ use spoolframe_admin_api::{
     NewPlaylist, PlaylistChanges, PlaylistDetail, PlaylistEditOp, PlaylistInfo, PlexPlaylistImport,
     ShareableUser,
 };
+use spoolframe_admin_api::{PlexServerDirection, SourceSharing, SourceSharingChange};
 use spoolframe_plex::PlexCatalog;
 use spoolframe_plex::check::Scope;
 
@@ -93,6 +94,8 @@ mod optimized;
 mod paired;
 #[path = "admin_playlists.rs"]
 mod playlists;
+#[path = "admin_sharing.rs"]
+mod sharing;
 
 pub use catalog::PathChecks;
 pub(crate) use catalog::kinds as library_kinds;
@@ -597,6 +600,9 @@ pub struct Admin {
     /// The downloads (PX-38): a user deleted lets go of theirs. `None` in
     /// tests without, where the store's rows go and nothing else.
     pub downloads: Option<Arc<crate::downloads::Downloads>>,
+    /// Who each source is shared with (P9-12); `None` in tests without,
+    /// where the sharing methods are `NOT_CONFIGURED`.
+    pub sharing: Option<Arc<crate::sharing::Sharing>>,
 }
 
 /// What the setup wizard reaches beyond the server (P3-10): plex.tv for
@@ -725,6 +731,7 @@ pub async fn serve(
         optimized: admin.optimized,
         federation: admin.federation,
         downloads: admin.downloads,
+        sharing: admin.sharing,
         optimized_titles: Arc::default(),
         checks,
         pins: Arc::default(),
@@ -769,6 +776,7 @@ pub(crate) struct AdminApi {
     optimized: Option<Arc<crate::optimized::Pool>>,
     federation: Option<Arc<crate::federation::Federation>>,
     downloads: Option<Arc<crate::downloads::Downloads>>,
+    sharing: Option<Arc<crate::sharing::Sharing>>,
     /// The optimized copies' items as the catalog named them, by media
     /// id: only those still in the pool (PX-37).
     optimized_titles: Arc<parking_lot::Mutex<optimized::Titles>>,
@@ -776,11 +784,12 @@ pub(crate) struct AdminApi {
     checks: Arc<PathChecks>,
     /// The plex.tv PINs this server began, so a check is only of those.
     pins: Arc<parking_lot::Mutex<std::collections::HashSet<u64>>>,
-    /// The account token the wizard's last Sign in with Plex got: whose
-    /// servers the wizard offers before anyone has linked an account. In
-    /// memory only; `plex.token` keeps it too, until the token of the
-    /// server chosen replaces it.
-    signed_in: Arc<parking_lot::Mutex<Option<String>>>,
+    /// The account token the last Sign in with Plex got, whose, and when:
+    /// whose servers the wizard offers before anyone has linked an
+    /// account, and what a token row's Sign in with Plex takes. In memory
+    /// only, for the admin who signed in alone, for [`SIGN_IN_KEPT`]
+    /// (review of P9-12): another admin never mints a token from it.
+    signed_in: Arc<parking_lot::Mutex<Option<SignedIn>>>,
     /// Where browsers reach the web UI (`admin.public_url`), if anywhere.
     public_url: Option<String>,
 }
@@ -1783,6 +1792,7 @@ impl AdminApi {
             link: link.map(|l| l.shown()),
             last_run,
             running,
+            directions: Vec::new(),
         }
     }
 
@@ -2679,6 +2689,28 @@ impl MeApiServer for AdminApi {
         Ok(())
     }
 
+    async fn plex_sync_directions(&self, ext: &Extensions) -> RpcResult<Vec<PlexServerDirection>> {
+        let me = self.me(ext).await?;
+        let servers = self.plex_server_names().await;
+        self.directions_of(crate::principal::Principal::LocalUser(me.id), &servers)
+            .await
+    }
+
+    async fn plex_sync_set_direction(
+        &self,
+        ext: &Extensions,
+        server: String,
+        direction: SyncDirection,
+    ) -> RpcResult<()> {
+        let me = self.me(ext).await?;
+        self.set_direction(
+            crate::principal::Principal::LocalUser(me.id),
+            &server,
+            direction,
+        )
+        .await
+    }
+
     async fn revoke_other_sessions(&self, ext: &Extensions) -> RpcResult<u64> {
         let (session, user) = self.caller(ext).await?;
         let revoked = self
@@ -3568,12 +3600,17 @@ impl AdminApiServer for AdminApi {
             .map_or(crate::config::WatchSyncConfig::DEFAULT_INTERVAL, |s| {
                 s.interval()
             });
+        let servers = self.plex_server_names().await;
+        let mut shown = Vec::with_capacity(users.len());
+        for (user, link) in users {
+            let principal = crate::principal::Principal::LocalUser(user.id);
+            let mut entry = self.plex_user(user, link);
+            entry.directions = self.directions_of(principal, &servers).await?;
+            shown.push(entry);
+        }
         Ok(PlexSyncOverview {
             interval_secs: interval.as_secs(),
-            users: users
-                .into_iter()
-                .map(|(user, link)| self.plex_user(user, link))
-                .collect(),
+            users: shown,
         })
     }
 
@@ -4032,6 +4069,7 @@ impl AdminApiServer for AdminApi {
         // before the PIN is, so an approved one waits for "Confirm it's
         // you" and is not used up.
         let (settings, by) = self.settings_as_recent_admin(ext, keep_token).await?;
+        let caller = self.admin(ext).await?.user;
         if !self.pins.lock().contains(&id) {
             return Err(error(
                 error_code::INVALID_INPUT,
@@ -4057,7 +4095,11 @@ impl AdminApiServer for AdminApi {
         if keep_token {
             settings.set(PLEX_TOKEN, &serde_json::Value::String(token.clone()), &by)?;
         }
-        *self.signed_in.lock() = Some(token.clone());
+        *self.signed_in.lock() = Some(SignedIn {
+            token: token.clone(),
+            user: caller,
+            at: self.auth.store().now(),
+        });
         // Only for the page to say who; the token is kept either way.
         let account = plex_tv.account(&token).await.unwrap_or_else(|e| {
             tracing::warn!(error = %e, "cannot ask plex.tv whose token it is");
@@ -4124,7 +4166,9 @@ impl AdminApiServer for AdminApi {
 
     async fn libraries(&self, ext: &Extensions) -> RpcResult<LibrariesOverview> {
         let (settings, _) = self.settings_as_admin(ext).await?;
-        Ok(settings.libraries_overview(&self.path_bases()).await?)
+        let mut overview = settings.libraries_overview(&self.path_bases()).await?;
+        self.with_sharing(&mut overview).await?;
+        Ok(overview)
     }
 
     async fn library_add(
@@ -4133,11 +4177,57 @@ impl AdminApiServer for AdminApi {
         server: String,
         section: String,
         name: Option<String>,
+        sharing: Option<SourceSharingChange>,
     ) -> RpcResult<String> {
-        let (settings, by) = self.settings_as_admin(ext).await?;
-        Ok(settings
-            .library_add(&server, &section, name.as_deref(), &by)
-            .await?)
+        // Shared with fewer than everyone narrows who sees it: a sharing
+        // change, which asks for a recent sign-in (P9-12).
+        let narrowed = sharing.as_ref().is_some_and(|s| !s.everyone);
+        let (settings, by) = self.settings_as_recent_admin(ext, narrowed).await?;
+        let change = match sharing {
+            Some(change) => change,
+            // Left out: everyone, and every paired server (owner's rule).
+            None => SourceSharingChange {
+                everyone: true,
+                people: Vec::new(),
+                pairs: self.live_pairs().await?,
+            },
+        };
+        self.add_shared(settings, &server, &section, name.as_deref(), change, &by)
+            .await
+    }
+
+    async fn source_sharing_set(
+        &self,
+        ext: &Extensions,
+        source: String,
+        change: SourceSharingChange,
+    ) -> RpcResult<SourceSharing> {
+        let user = self.recent_admin(ext).await?;
+        let by = self.account(user).await?.username;
+        // Libraries not chosen yet are chosen first, so each is a source.
+        if let Some(settings) = &self.settings
+            && settings.libraries_choose(&by).await?
+        {
+            self.wait_for_source(&source).await;
+        }
+        self.set_source_sharing(&source, change, &by).await
+    }
+
+    async fn user_plex_sync_set_direction(
+        &self,
+        ext: &Extensions,
+        username: String,
+        server: String,
+        direction: SyncDirection,
+    ) -> RpcResult<()> {
+        self.admin(ext).await?;
+        let user = self.record(&username).await?;
+        self.set_direction(
+            crate::principal::Principal::LocalUser(user.id),
+            &server,
+            direction,
+        )
+        .await
     }
 
     async fn library_rename(&self, ext: &Extensions, id: String, name: String) -> RpcResult<()> {
@@ -4163,7 +4253,7 @@ impl AdminApiServer for AdminApi {
     }
 
     async fn library_remove(&self, ext: &Extensions, id: String) -> RpcResult<()> {
-        let (settings, by) = self.settings_as_admin(ext).await?;
+        let (settings, by) = self.settings_as_recent_admin(ext, true).await?;
         Ok(settings.library_remove(&id, &by).await?)
     }
 
@@ -4204,6 +4294,50 @@ impl AdminApiServer for AdminApi {
         Ok(settings.plex_server_set_token(&id, &token, &by)?)
     }
 
+    async fn plex_server_token_from_account(&self, ext: &Extensions, id: String) -> RpcResult<()> {
+        let (settings, by) = self.settings_as_recent_admin(ext, true).await?;
+        let user = self.admin(ext).await?;
+        let Some(url) = self.plex.composite().and_then(|c| {
+            c.servers()
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| s.catalog.base_url().to_owned())
+        }) else {
+            return Err(error(
+                error_code::INVALID_INPUT,
+                format!("there is no Plex server {id}"),
+            ));
+        };
+        // The account just signed in with first: that is what the token
+        // row's Sign in with Plex asked for, even with another linked.
+        // Taken: one sign-in keeps one token.
+        let account = match self.take_sign_in(user.user) {
+            Some(token) => Some(token),
+            None => self.account_token(user.user)?,
+        };
+        let Some(account) = account else {
+            return Err(error(
+                error_code::NOT_CONFIGURED,
+                "sign in with Plex first: no Plex account lists this server",
+            ));
+        };
+        let resources = self.servers_of(&account).await?;
+        let Some(token) = crate::plex_accounts::token_for_url(&resources, &url) else {
+            return Err(error(
+                error_code::INVALID_INPUT,
+                format!("the Plex account does not reach {url}"),
+            ));
+        };
+        settings.plex_server_set_token(&id, &token, &by)?;
+        // Never the token itself.
+        tracing::info!(
+            by,
+            server = id,
+            "signed in with Plex: the account's token for this server is kept"
+        );
+        Ok(())
+    }
+
     async fn plex_server_set_paths(
         &self,
         ext: &Extensions,
@@ -4215,7 +4349,10 @@ impl AdminApiServer for AdminApi {
     }
 
     async fn plex_server_remove(&self, ext: &Extensions, id: String) -> RpcResult<()> {
-        let (settings, by) = self.settings_as_admin(ext).await?;
+        // A recent sign-in (P9-12): removing a server removes its
+        // sources, which the owner asks one for, though it sends no token
+        // anywhere new (finding 47).
+        let (settings, by) = self.settings_as_recent_admin(ext, true).await?;
         Ok(settings.plex_server_remove(&id, &by)?)
     }
 
@@ -4908,6 +5045,18 @@ fn revision(raw: Option<&str>) -> Option<String> {
 /// libraries overview, read: as many as the check at startup.
 pub const PATH_SAMPLE: u32 = 5;
 
+/// How long a Sign in with Plex's account token is kept, in seconds.
+const SIGN_IN_KEPT: i64 = 10 * 60;
+
+/// A Sign in with Plex's account token, the admin who signed in, and
+/// when (store seconds).
+#[derive(Clone)]
+struct SignedIn {
+    token: String,
+    user: crate::store::users::LocalUserId,
+    at: i64,
+}
+
 fn setup_state((done, finished): (Vec<String>, bool)) -> SetupState {
     SetupState { finished, done }
 }
@@ -4933,7 +5082,7 @@ impl AdminApi {
         };
         let token = match linked {
             Some(link) => link.token,
-            None => match self.wizard_sign_in() {
+            None => match self.wizard_sign_in(user.user) {
                 Some(token) => token,
                 None => return Ok(None),
             },
@@ -4947,9 +5096,27 @@ impl AdminApi {
         }
     }
 
-    /// The account token the wizard's last Sign in with Plex got.
-    fn wizard_sign_in(&self) -> Option<String> {
-        self.signed_in.lock().clone()
+    /// The account token `user`'s last Sign in with Plex got, while it is
+    /// kept; never another admin's.
+    fn wizard_sign_in(&self, user: crate::store::users::LocalUserId) -> Option<String> {
+        let now = self.auth.store().now();
+        let mut kept = self.signed_in.lock();
+        if kept
+            .as_ref()
+            .is_some_and(|s| now.saturating_sub(s.at) >= SIGN_IN_KEPT)
+        {
+            *kept = None;
+        }
+        kept.as_ref()
+            .filter(|s| s.user == user)
+            .map(|s| s.token.clone())
+    }
+
+    /// [`Self::wizard_sign_in`], let go once taken.
+    fn take_sign_in(&self, user: crate::store::users::LocalUserId) -> Option<String> {
+        let token = self.wizard_sign_in(user)?;
+        *self.signed_in.lock() = None;
+        Some(token)
     }
 
     /// The Plex servers `token`'s account reaches, asked of plex.tv.
@@ -4981,7 +5148,7 @@ impl AdminApi {
     ) -> RpcResult<Option<Vec<spoolframe_plex::account::PlexResource>>> {
         let token = match self.account_token(user)? {
             Some(token) => token,
-            None => match self.wizard_sign_in() {
+            None => match self.wizard_sign_in(user) {
                 Some(token) => token,
                 None => return Ok(None),
             },
@@ -5377,6 +5544,7 @@ mod tests {
             optimized: None,
             federation: None,
             downloads: None,
+            sharing: None,
             optimized_titles: Arc::default(),
             auth,
             setup_code: None,

@@ -2002,7 +2002,7 @@ pub(super) fn CopyButton(
 /// so "checking" is a spinner, not a count. The server keeps the last one,
 /// shown with how long ago it ran (P3-18).
 #[component]
-fn PathCheck() -> Element {
+pub(super) fn PathCheck() -> Element {
     let mut result = use_signal(|| None::<Result<PathCheckRun, ApiError>>);
     let mut busy = use_signal(|| false);
     // "checked N minutes ago" moves on while the page is open.

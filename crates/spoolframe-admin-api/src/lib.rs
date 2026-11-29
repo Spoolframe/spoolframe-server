@@ -1188,7 +1188,76 @@ pub struct LibraryEntry {
     /// Why it is unavailable: its server is down, or no longer has it.
     pub error: Option<String>,
     /// Which way its watch state syncs with linked Plex accounts (P3-12).
+    /// Since P9-12 only whether it takes part: `Off` is "Exclude from Plex
+    /// sync"; any other takes part, each person's own direction applying.
     pub sync: SyncDirection,
+    /// Who it is shared with (P9-12); `None` from a server that does not
+    /// say.
+    #[serde(default)]
+    pub sharing: Option<SourceSharing>,
+}
+
+/// Who a source is shared with (P9-12): everyone on the server, or the
+/// people it is narrowed to, and the paired servers that see it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceSharing {
+    /// Every account here, guests too, and people added later.
+    pub everyone: bool,
+    /// Who it is narrowed to. Kept while `everyone` is on, so turning it
+    /// off again narrows it as it was.
+    pub people: Vec<SharedPerson>,
+    /// The paired servers granted it (P8-03); empty while federation is
+    /// off.
+    pub pairs: Vec<SharedPair>,
+    /// Who last changed it, and when (Unix seconds); `None` until someone
+    /// did.
+    pub changed_by: Option<String>,
+    pub changed_at: Option<i64>,
+}
+
+/// A person a source is narrowed to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedPerson {
+    /// As principals are written: `local:<uuid>`, `portable:<identity>`.
+    pub principal: String,
+    /// Their username here; `None` for one no longer here.
+    pub username: Option<String>,
+    pub display_name: Option<String>,
+}
+
+/// A paired server a source is shared with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedPair {
+    /// Its `id`, as `federation.peerList` gives it.
+    pub peer: String,
+    pub name: String,
+}
+
+/// A source's sharing as an admin sets it (`sourceSharingSet`,
+/// `libraryAdd`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceSharingChange {
+    pub everyone: bool,
+    /// Principals (`local:<uuid>`) or usernames.
+    pub people: Vec<String>,
+    /// The paired servers to share it with, every other losing it;
+    /// `None` leaves its grants as they are.
+    pub pairs: Option<Vec<String>>,
+}
+
+/// One person's watch sync direction on one Plex server (P9-12): Both
+/// until they choose.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlexServerDirection {
+    /// The Plex server's id, as `libraries` gives it.
+    pub server: String,
+    pub server_name: String,
+    pub direction: SyncDirection,
 }
 
 /// Which way a library's watch state is synced with each linked user's
@@ -2134,6 +2203,9 @@ pub struct PlexUser {
     pub last_run: Option<PlexSyncRun>,
     /// A run of theirs is going on now.
     pub running: bool,
+    /// Their direction on each Plex server (P9-12).
+    #[serde(default)]
+    pub directions: Vec<PlexServerDirection>,
 }
 
 /// What one user's sync run did (P3-12).
@@ -4187,6 +4259,20 @@ pub trait MeApi {
     #[method(name = "plexUnlink", with_extensions)]
     async fn plex_unlink(&self) -> jsonrpsee::core::RpcResult<()>;
 
+    /// The caller's watch sync direction on each Plex server (P9-12):
+    /// Both until they choose.
+    #[method(name = "plexSyncDirections", with_extensions)]
+    async fn plex_sync_directions(&self) -> jsonrpsee::core::RpcResult<Vec<PlexServerDirection>>;
+
+    /// Sync the caller's watch state `direction` on Plex server `server`.
+    /// `INVALID_INPUT` for a server not configured.
+    #[method(name = "plexSyncSetDirection", with_extensions)]
+    async fn plex_sync_set_direction(
+        &self,
+        server: String,
+        direction: SyncDirection,
+    ) -> jsonrpsee::core::RpcResult<()>;
+
     /// Every playlist the caller sees (PX-40): their own, those shared with
     /// them, and the server-wide ones, by name. An admin manages every
     /// server-wide one; `NOT_CONFIGURED` on a server without a library.
@@ -4750,12 +4836,41 @@ pub trait AdminApi {
     /// or none of whose sample files is on this machine under the saved
     /// mappings ([`LibraryPathCheck::refusal`]'s words).
     #[method(name = "libraryAdd", with_extensions)]
+    ///
+    /// `sharing` (P9-12) shares it as the add-a-source review says; left
+    /// out, with everyone and every paired server. Sharing with fewer than
+    /// everyone needs a recent sign-in, as `sourceSharingSet` does.
     async fn library_add(
         &self,
         server: String,
         section: String,
         name: Option<String>,
+        sharing: Option<SourceSharingChange>,
     ) -> jsonrpsee::core::RpcResult<String>;
+
+    /// Share source `source` (a library's id) as `change` says (P9-12):
+    /// with everyone, or the people named; and with the paired servers
+    /// named, when it names them. The people who lose it stop seeing it at
+    /// once, and their playbacks of it end; nothing of theirs is deleted.
+    /// Needs a recent sign-in: `RECENT_SIGN_IN_REQUIRED` otherwise.
+    /// `INVALID_INPUT` for a source not configured or a person not here;
+    /// `NOT_CONFIGURED` for `pairs` while federation is off.
+    #[method(name = "sourceSharingSet", with_extensions)]
+    async fn source_sharing_set(
+        &self,
+        source: String,
+        change: SourceSharingChange,
+    ) -> jsonrpsee::core::RpcResult<SourceSharing>;
+
+    /// Sync `username`'s watch state `direction` on Plex server `server`
+    /// (P9-12). `INVALID_INPUT` for a server not configured.
+    #[method(name = "userPlexSyncSetDirection", with_extensions)]
+    async fn user_plex_sync_set_direction(
+        &self,
+        username: String,
+        server: String,
+        direction: SyncDirection,
+    ) -> jsonrpsee::core::RpcResult<()>;
 
     /// Call library `id` `name` in Spoolframe; Plex keeps its own name.
     #[method(name = "libraryRename", with_extensions)]
@@ -4776,7 +4891,8 @@ pub trait AdminApi {
     ) -> jsonrpsee::core::RpcResult<()>;
 
     /// Stop serving library `id`. Its watch state is kept: adding it back
-    /// restores it. Nothing changes in Plex.
+    /// restores it. Nothing changes in Plex. Needs a recent sign-in
+    /// (P9-12): `RECENT_SIGN_IN_REQUIRED` otherwise.
     #[method(name = "libraryRemove", with_extensions)]
     async fn library_remove(&self, id: String) -> jsonrpsee::core::RpcResult<()>;
 
@@ -4802,6 +4918,19 @@ pub trait AdminApi {
         token: String,
     ) -> jsonrpsee::core::RpcResult<()>;
 
+    /// Keep, as Plex server `id`'s token, the one plex.tv hands the Plex
+    /// account signed in with (Sign in with Plex: `plexPinCheck` without
+    /// `keepToken`), or else the caller's linked account, for that
+    /// server (P9-12): its token row's Sign in with Plex. The server is
+    /// found among the account's by its address. The token is a secret,
+    /// kept as `plexServerSetToken` keeps one, and never shown. Needs a
+    /// recent sign-in: `RECENT_SIGN_IN_REQUIRED` otherwise.
+    /// `NOT_CONFIGURED` without an account, `INVALID_INPUT` for no such
+    /// server or one the account does not reach, and `UNAVAILABLE` when
+    /// plex.tv cannot be reached.
+    #[method(name = "plexServerTokenFromAccount", with_extensions)]
+    async fn plex_server_token_from_account(&self, id: String) -> jsonrpsee::core::RpcResult<()>;
+
     /// Set Plex server `id`'s path mappings.
     #[method(name = "plexServerSetPaths", with_extensions)]
     async fn plex_server_set_paths(
@@ -4811,8 +4940,10 @@ pub trait AdminApi {
     ) -> jsonrpsee::core::RpcResult<()>;
 
     /// Remove Plex server `id`, its libraries and its token. Their watch
-    /// state is kept. The first server cannot be removed (`INVALID_INPUT`):
-    /// its address and token can be changed.
+    /// state is kept. The first server is removed only when it is the
+    /// only one (`INVALID_INPUT` otherwise), and the server is then not
+    /// set up. Needs a recent sign-in, as removing a source does (P9-12):
+    /// `RECENT_SIGN_IN_REQUIRED` otherwise.
     #[method(name = "plexServerRemove", with_extensions)]
     async fn plex_server_remove(&self, id: String) -> jsonrpsee::core::RpcResult<()>;
     /// Library `id` as an admin browses it (P3-16): its counts, and its

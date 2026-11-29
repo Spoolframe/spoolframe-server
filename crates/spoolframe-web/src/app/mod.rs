@@ -27,6 +27,7 @@ mod palette;
 mod playback;
 mod playlists;
 mod plex;
+mod plex_servers;
 mod portable;
 mod profile;
 mod remote;
@@ -36,6 +37,7 @@ mod settings;
 mod settings_area;
 mod settings_custom;
 mod settings_extras;
+mod sharing;
 mod sso;
 mod subtitle_search;
 mod subtitle_timing;
@@ -64,8 +66,10 @@ use paired::{PairedItem, PairedLibrary};
 use playback::{PlaybackDetail, PlaybackPage};
 use playlists::{MyPlaylists, PlaylistView, ServerPlaylists};
 use plex::PlexSignedIn;
+use plex_servers::{PlexServers, PlexWatchSync};
 use profile::Profile;
 use settings::{Settings, SettingsHome};
+use sharing::Sharing;
 use wizard::{Mode, Steps, WizardLayout};
 
 use crate::logic::{ApiError, Landing, avatar_class, landing, setup_without_passkeys};
@@ -130,6 +134,10 @@ mod route {
                 // Invites (P6-01): under Users and devices in the sidebar.
                 #[route("/invites")]
                 Invites {},
+                // Sharing (P9-12): the guests, and the sources picked for
+                // each. Under Users and devices in the sidebar.
+                #[route("/sharing")]
+                Sharing {},
                 // Federation (P8-01, experimental): a section of the sidebar
                 // of its own while the server has it on. Its URLs were
                 // top-level already, under Users and devices too.
@@ -171,6 +179,12 @@ mod route {
                 // the library routes, whose `:library` would take the name.
                 #[route("/libraries/playlists")]
                 ServerPlaylists {},
+                // Libraries › Plex servers (P9-12): the one place path
+                // mapping is edited, and watch sync per person.
+                #[route("/libraries/plex")]
+                PlexServers {},
+                #[route("/libraries/plex/sync")]
+                PlexWatchSync {},
                 #[route("/libraries/add?:back")]
                 AddLibrary { back: String },
                 // A library's items (P3-16): where the table is is in the
@@ -1503,6 +1517,7 @@ fn SignedIn(user: UserInfo) -> Element {
         Route::Profile {} => "My profile",
         Route::Server {} => "Server",
         Route::Invites {} => "Invites",
+        Route::Sharing {} => "Sharing",
         Route::Federation { .. } | Route::FederationPeer { .. } => "Federation",
         Route::ActivityPage {} => "Activity",
         Route::LogsPage {} => "Logs",
@@ -1515,7 +1530,7 @@ fn SignedIn(user: UserInfo) -> Element {
         | Route::CatalogItem { .. }
         | Route::PairedLibrary { .. }
         | Route::PairedItem { .. } => "Libraries",
-        Route::ServerPlaylists {} => "Libraries",
+        Route::ServerPlaylists {} | Route::PlexServers {} | Route::PlexWatchSync {} => "Libraries",
         Route::MyPlaylists {} | Route::PlaylistView { .. } => "Playlists",
         Route::LicensesPage { .. } => "Licenses",
         Route::Settings { .. } | Route::SettingsHome {} => "Settings",
@@ -1730,13 +1745,16 @@ fn SignedIn(user: UserInfo) -> Element {
 /// Users and devices' sub-page in the sidebar, one step in: Invites
 /// (P6-01). Federation is a section of its own ([`nav::sections`]).
 fn users_links(route: &Route) -> Element {
-    let class = if matches!(route, Route::Invites {}) {
-        "nav-link nav-link-here nav-sub"
-    } else {
-        "nav-link nav-sub"
+    let class = |here: bool| {
+        if here {
+            "nav-link nav-link-here nav-sub"
+        } else {
+            "nav-link nav-sub"
+        }
     };
     rsx! {
-        settings_area::GuardedLink { class, to: Route::Invites {}, "Invites" }
+        settings_area::GuardedLink { class: class(matches!(route, Route::Invites {})), to: Route::Invites {}, "Invites" }
+        settings_area::GuardedLink { class: class(matches!(route, Route::Sharing {})), to: Route::Sharing {}, "Sharing" }
     }
 }
 

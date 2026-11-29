@@ -175,6 +175,7 @@ mod tests {
             link,
             last_run: run,
             running: false,
+            directions: Vec::new(),
         }
     }
 

@@ -309,11 +309,19 @@ fn PlaylistRow(playlist: PlaylistInfo, people: Vec<ShareableUser>) -> Element {
 
 /// The tabs over Libraries and its Playlists (the admin's).
 #[component]
-pub fn LibrariesTabs(playlists: bool) -> Element {
+pub fn LibrariesTabs(here: &'static str) -> Element {
+    let tab = |name: &str| {
+        if here == name {
+            "cat-tab cat-tab-here"
+        } else {
+            "cat-tab"
+        }
+    };
     rsx! {
         nav { class: "cat-tabs", aria_label: "Libraries",
-            Link { class: if playlists { "cat-tab" } else { "cat-tab cat-tab-here" }, to: Route::Libraries {}, "Libraries" }
-            Link { class: if playlists { "cat-tab cat-tab-here" } else { "cat-tab" }, to: Route::ServerPlaylists {}, "Playlists" }
+            Link { class: tab("libraries"), to: Route::Libraries {}, "Libraries" }
+            Link { class: tab("plex"), to: Route::PlexServers {}, "Plex servers" }
+            Link { class: tab("playlists"), to: Route::ServerPlaylists {}, "Playlists" }
         }
     }
 }
@@ -335,7 +343,7 @@ pub fn ServerPlaylists() -> Element {
                     "New server-wide playlist"
                 }
             }
-            LibrariesTabs { playlists: true }
+            LibrariesTabs { here: "playlists" }
             p { class: "lede m-0 max-w-[760px]",
                 "Playlists every user of this server sees, guests too. Any admin can change them; everyone else plays them. Your own playlists are under My playlists."
             }

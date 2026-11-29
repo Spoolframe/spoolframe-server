@@ -430,6 +430,7 @@ mod tests {
             paths: None,
             error: error.map(str::to_owned),
             sync: SyncDirection::Off,
+            sharing: None,
         }
     }
 

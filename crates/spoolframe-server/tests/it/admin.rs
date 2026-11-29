@@ -67,6 +67,7 @@ pub(crate) fn admin(auth: Auth, setup_code: Option<SetupCode>) -> Admin {
         optimized: None,
         federation: None,
         downloads: None,
+        sharing: None,
     }
 }
 
@@ -292,7 +293,8 @@ async fn an_admin_sees_the_server_s_status_and_a_user_does_not() {
             "spoolframe:diagnostics",
             "spoolframe:phone-sign-in",
             "spoolframe:recently-played-row",
-            "spoolframe:rating-sources"
+            "spoolframe:rating-sources",
+            "spoolframe:meta-libraries"
         ]
     );
     assert_eq!(status.experimental_features, ["http-playback"]);

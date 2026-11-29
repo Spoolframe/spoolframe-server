@@ -28,7 +28,7 @@ use crate::support::{self, ServerOptions, TestClient, TestServer, mkv_capabiliti
 
 /// A movie on a stand-in Plex server.
 #[derive(Clone, Copy)]
-struct Film {
+pub(crate) struct Film {
     key: &'static str,
     section: u32,
     title: &'static str,
@@ -37,6 +37,8 @@ struct Film {
     guid: &'static str,
     /// Its part's id, when Plex has made a preview index of it (P3-13).
     indexed_part: Option<u64>,
+    /// What Plex sorts it by, when that is not its title.
+    title_sort: Option<&'static str>,
 }
 
 const fn film(key: &'static str, section: u32, title: &'static str, added_at: i64) -> Film {
@@ -47,6 +49,7 @@ const fn film(key: &'static str, section: u32, title: &'static str, added_at: i6
         added_at,
         guid: title,
         indexed_part: None,
+        title_sort: None,
     }
 }
 
@@ -56,6 +59,7 @@ impl Film {
             "ratingKey": self.key,
             "type": "movie",
             "title": self.title,
+            "titleSort": self.title_sort.unwrap_or(self.title),
             "addedAt": self.added_at,
             "librarySectionID": self.section,
             "guid": format!("plex://movie/{}", self.guid),
@@ -78,7 +82,7 @@ fn container(body: serde_json::Value) -> ResponseTemplate {
 
 /// A Plex server called `name` with these sections (key, Plex type,
 /// title) and films.
-async fn pms(name: &str, sections: &[(u32, &str, &str)], films: &[Film]) -> MockServer {
+pub(crate) async fn pms(name: &str, sections: &[(u32, &str, &str)], films: &[Film]) -> MockServer {
     pms_with(name, sections, films, None).await
 }
 
@@ -147,6 +151,54 @@ async fn pms_with(
         .mount(&pms)
         .await;
     }
+    // What a section sorts by and filters by, for a walk.
+    for (key, _, _) in sections {
+        for (what, directory) in [
+            (
+                "sorts",
+                json!([
+                    { "key": "titleSort", "title": "Title" },
+                    { "key": "addedAt", "title": "Date Added" },
+                ]),
+            ),
+            ("filters", json!([])),
+        ] {
+            get(
+                format!("/library/sections/{key}/{what}"),
+                json!({ "Directory": directory }),
+            )
+            .mount(&pms)
+            .await;
+        }
+    }
+    // Several films by id at once, as a page cut from a walk asks.
+    let by_key: Vec<(String, serde_json::Value)> = films
+        .iter()
+        .map(|f| (f.key.to_owned(), f.metadata()))
+        .collect();
+    let many = move |req: &wiremock::Request| {
+        let keys = req.url.path().trim_start_matches("/library/metadata/");
+        let found: Vec<serde_json::Value> = keys
+            .split(',')
+            .filter_map(|k| {
+                by_key
+                    .iter()
+                    .find(|(key, _)| key == k)
+                    .map(|(_, m)| m.clone())
+            })
+            .collect();
+        container(json!({ "Metadata": found }))
+    };
+    let mock = Mock::given(method("GET")).and(wiremock::matchers::path_regex(
+        r"^/library/metadata/[0-9a-z]+(,[0-9a-z]+)+$",
+    ));
+    match token {
+        Some(token) => mock.and(header("X-Plex-Token", token)),
+        None => mock,
+    }
+    .respond_with(many)
+    .mount(&pms)
+    .await;
     for f in films {
         get(
             format!("/library/metadata/{}", f.key),
@@ -339,18 +391,19 @@ fn library(id: &str, title: &str, kind: LibraryKind) -> Library {
         title: title.into(),
         kind,
         server: None,
+        sources: Vec::new(),
     }
 }
 
 /// Tower: four libraries, three of them of movies.
-const TOWER_SECTIONS: &[(u32, &str, &str)] = &[
+pub(crate) const TOWER_SECTIONS: &[(u32, &str, &str)] = &[
     (1, "movie", "Movies"),
     (2, "movie", "Kids"),
     (3, "artist", "Music"),
     (4, "movie", "Documentaries"),
 ];
 
-const TOWER_FILMS: &[Film] = &[
+pub(crate) const TOWER_FILMS: &[Film] = &[
     film("11", 1, "Alien", 100),
     film("21", 2, "Bambi", 400),
     film("41", 4, "Baraka", 300),
@@ -933,6 +986,7 @@ use spoolframe_admin_api::{AdminApiClient, error_code};
 
 use crate::admin::code;
 use crate::settings::served as admin_served;
+use jsonrpsee::ws_client::WsClient;
 
 fn ids_of(overview: &spoolframe_admin_api::LibrariesOverview) -> Vec<(String, String)> {
     overview
@@ -1013,11 +1067,13 @@ async fn an_admin_chooses_renames_orders_and_removes_libraries() {
         .await
         .unwrap();
     let id = root
-        .library_add("plex".into(), "2".into(), None)
+        .library_add("plex".into(), "2".into(), None, None)
         .await
         .unwrap();
     assert_eq!(id, "plex:2");
-    let again = root.library_add("plex".into(), "2".into(), None).await;
+    let again = root
+        .library_add("plex".into(), "2".into(), None, None)
+        .await;
     assert_eq!(code(again.unwrap_err()), error_code::INVALID_INPUT);
     let overview = root.libraries().await.unwrap();
     assert_eq!(overview.libraries.last().unwrap().name, "Kids");
@@ -1037,6 +1093,317 @@ async fn an_admin_chooses_renames_orders_and_removes_libraries() {
             Some("plex:4".into()),
         ]
     );
+}
+
+/// An account `name` added by root, with root's password.
+async fn add_consumer(root: &WsClient, name: &str) {
+    root.user_add(spoolframe_admin_api::NewUser {
+        username: name.into(),
+        display_name: None,
+        password: "correct horse".into(),
+        role: spoolframe_admin_api::Role::Consumer,
+    })
+    .await
+    .unwrap();
+}
+
+fn shared_with(
+    overview: &spoolframe_admin_api::LibrariesOverview,
+    id: &str,
+) -> (bool, Vec<String>) {
+    let sharing = overview
+        .libraries
+        .iter()
+        .find(|l| l.id == id)
+        .and_then(|l| l.sharing.clone())
+        .expect("every source says who it is shared with");
+    (
+        sharing.everyone,
+        sharing
+            .people
+            .iter()
+            .filter_map(|p| p.username.clone())
+            .collect(),
+    )
+}
+
+/// P9-12: every source is everyone's until an admin narrows it; the
+/// overview says who each one is shared with, by name, and who changed
+/// it.
+#[tokio::test]
+async fn a_source_is_everyone_s_until_an_admin_narrows_it() {
+    use spoolframe_admin_api::SourceSharingChange;
+    let tower = pms("Tower", TOWER_SECTIONS, TOWER_FILMS).await;
+    let file = format!(r#"plex {{ url = "{}"; }}"#, tower.uri());
+    let (_addr, root, _dir) = admin_served("source-sharing", &file).await;
+    add_consumer(&root, "carol").await;
+    let overview = root.libraries().await.unwrap();
+    assert_eq!(shared_with(&overview, "plex:2"), (true, vec![]));
+    let narrowed = root
+        .source_sharing_set(
+            "plex:2".into(),
+            SourceSharingChange {
+                everyone: false,
+                people: vec!["carol".into()],
+                pairs: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!narrowed.everyone);
+    assert_eq!(narrowed.changed_by.as_deref(), Some("root"));
+    let overview = root.libraries().await.unwrap();
+    assert_eq!(
+        shared_with(&overview, "plex:2"),
+        (false, vec!["carol".to_owned()])
+    );
+    assert_eq!(shared_with(&overview, "plex:1"), (true, vec![]));
+    // A person not here, or a source not served, is refused.
+    let nobody = SourceSharingChange {
+        everyone: false,
+        people: vec!["nobody".into()],
+        pairs: None,
+    };
+    let refused = root
+        .source_sharing_set("plex:2".into(), nobody)
+        .await
+        .unwrap_err();
+    assert_eq!(code(refused), error_code::INVALID_INPUT);
+    let refused = root
+        .source_sharing_set("plex:9".into(), SourceSharingChange::default())
+        .await
+        .unwrap_err();
+    assert_eq!(code(refused), error_code::INVALID_INPUT);
+    // Pairs named while federation is off: nothing to grant them to.
+    let paired = SourceSharingChange {
+        everyone: true,
+        people: vec![],
+        pairs: Some(vec!["p1".into()]),
+    };
+    let refused = root
+        .source_sharing_set("plex:2".into(), paired)
+        .await
+        .unwrap_err();
+    assert_eq!(code(refused), error_code::NOT_CONFIGURED);
+}
+
+/// P9-12: changing a source's sharing, removing a source and removing a
+/// Plex server (and its sources with it) need a recent sign-in; reading
+/// them does not.
+#[tokio::test]
+async fn sharing_and_removing_sources_need_a_recent_sign_in() {
+    use spoolframe_admin_api::SourceSharingChange;
+    let tower = pms("Tower", TOWER_SECTIONS, TOWER_FILMS).await;
+    let file = format!(r#"plex {{ url = "{}"; }}"#, tower.uri());
+    let (_addr, root, dir) = admin_served("source-sharing-recent", &file).await;
+    crate::recent_admin::age(dir.as_ref(), "root").await;
+    let refused = root
+        .source_sharing_set("plex:2".into(), SourceSharingChange::default())
+        .await
+        .unwrap_err();
+    assert_eq!(code(refused), error_code::RECENT_SIGN_IN_REQUIRED);
+    let refused = root.library_remove("plex:2".into()).await.unwrap_err();
+    assert_eq!(code(refused), error_code::RECENT_SIGN_IN_REQUIRED);
+    let refused = root.plex_server_remove("plex".into()).await.unwrap_err();
+    assert_eq!(code(refused), error_code::RECENT_SIGN_IN_REQUIRED);
+    root.libraries().await.unwrap();
+}
+
+/// P9-12: a source added with sharing narrowed to some people is theirs
+/// alone from the start; added without saying, it is everyone's.
+#[tokio::test]
+async fn a_source_is_added_shared_as_the_review_says() {
+    use spoolframe_admin_api::SourceSharingChange;
+    let tower = pms("Tower", TOWER_SECTIONS, TOWER_FILMS).await;
+    let file = format!(
+        r#"
+        plex {{ url = "{}"; }}
+        libraries [ {{ name = "Movies"; kind = "movies"; plex {{ server = "plex"; section = "1"; }} }} ]
+        "#,
+        tower.uri()
+    );
+    let (_addr, root, dir) = admin_served("source-add-sharing", &file).await;
+    add_consumer(&root, "carol").await;
+    root.plex_server_set_paths(
+        "plex".into(),
+        files_here(dir.as_ref(), &["Bambi", "Baraka"]),
+    )
+    .await
+    .unwrap();
+    let narrowed = SourceSharingChange {
+        everyone: false,
+        people: vec!["carol".into()],
+        pairs: None,
+    };
+    root.library_add("plex".into(), "2".into(), None, Some(narrowed))
+        .await
+        .unwrap();
+    root.library_add("plex".into(), "4".into(), None, None)
+        .await
+        .unwrap();
+    let overview = root.libraries().await.unwrap();
+    assert_eq!(
+        shared_with(&overview, "plex:2"),
+        (false, vec!["carol".to_owned()])
+    );
+    assert_eq!(shared_with(&overview, "plex:4"), (true, vec![]));
+}
+
+/// Review of P9-12: a source added narrowed to someone not here is not
+/// added at all; before, it was added shared with everyone.
+#[tokio::test]
+async fn a_source_narrowed_to_someone_not_here_is_not_added() {
+    use spoolframe_admin_api::SourceSharingChange;
+    let tower = pms("Tower", TOWER_SECTIONS, TOWER_FILMS).await;
+    let file = format!(
+        r#"
+        plex {{ url = "{}"; }}
+        libraries [ {{ name = "Movies"; kind = "movies"; plex {{ server = "plex"; section = "1"; }} }} ]
+        "#,
+        tower.uri()
+    );
+    let (_addr, root, dir) = admin_served("source-add-typo", &file).await;
+    root.plex_server_set_paths("plex".into(), files_here(dir.as_ref(), &["Bambi"]))
+        .await
+        .unwrap();
+    let typo = SourceSharingChange {
+        everyone: false,
+        people: vec!["carlo".into()],
+        pairs: None,
+    };
+    let refused = root
+        .library_add("plex".into(), "2".into(), None, Some(typo))
+        .await
+        .unwrap_err();
+    assert_eq!(code(refused), error_code::INVALID_INPUT);
+    let overview = root.libraries().await.unwrap();
+    assert!(
+        overview.libraries.iter().all(|l| l.id != "plex:2"),
+        "{:?}",
+        ids_of(&overview)
+    );
+}
+
+/// Review of P9-12: a source added narrowed is hidden from the others
+/// the moment the catalog first serves it, never shown to everyone
+/// until its sharing lands.
+#[tokio::test]
+async fn a_narrowed_source_is_hidden_from_the_moment_it_is_served() {
+    use spoolframe_admin_api::SourceSharingChange;
+    use spoolframe_server::principal::{Actor, Principal};
+    let tower = pms("Tower", TOWER_SECTIONS, TOWER_FILMS).await;
+    let file = format!(
+        r#"
+        plex {{ url = "{}"; }}
+        libraries [ {{ name = "Movies"; kind = "movies"; plex {{ server = "plex"; section = "1"; }} }} ]
+        "#,
+        tower.uri()
+    );
+    let (root, dir, catalog, sharing) =
+        crate::settings::served_watching("source-add-hidden", &file).await;
+    add_consumer(&root, "carol").await;
+    root.plex_server_set_paths("plex".into(), files_here(dir.as_ref(), &["Bambi"]))
+        .await
+        .unwrap();
+    let dave = Actor {
+        principal: Principal::LocalUser(spoolframe_server::store::users::LocalUserId::generate()),
+        admin: false,
+        federated: false,
+    };
+    let kids: spoolframe_types::LibraryId = "plex:2".parse().unwrap();
+    let mut changes = catalog.changes();
+    changes.mark_unchanged();
+    let watched = tokio::spawn(async move {
+        loop {
+            changes.changed().await.unwrap();
+            if sharing.sources().contains(&kids) {
+                return sharing.hidden_from(&dave).contains(&kids);
+            }
+        }
+    });
+    let narrowed = SourceSharingChange {
+        everyone: false,
+        people: vec!["carol".into()],
+        pairs: None,
+    };
+    root.library_add("plex".into(), "2".into(), None, Some(narrowed))
+        .await
+        .unwrap();
+    let hidden = tokio::time::timeout(std::time::Duration::from_secs(5), watched)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(hidden, "served to everyone before its sharing landed");
+}
+
+/// Review of P9-12: Watch sync names each Plex server as Libraries does:
+/// an unnamed first server by what it calls itself, not its host.
+#[tokio::test]
+async fn watch_sync_names_a_server_as_libraries_does() {
+    let tower = pms("Tower", TOWER_SECTIONS, TOWER_FILMS).await;
+    let file = format!(r#"plex {{ url = "{}"; }}"#, tower.uri());
+    let (_addr, root, _dir) = admin_served("sync-server-name", &file).await;
+    add_consumer(&root, "carol").await;
+    let named = root.libraries().await.unwrap().servers[0].name.clone();
+    assert_eq!(named, "Tower");
+    let overview = root.plex_sync_overview().await.unwrap();
+    let carol = overview
+        .users
+        .iter()
+        .find(|u| u.username == "carol")
+        .unwrap();
+    assert_eq!(carol.directions[0].server_name, named);
+}
+
+/// P9-12: each person syncs Both ways on every Plex server until they or
+/// an admin choose; the admin's overview and their own say the same.
+#[tokio::test]
+async fn each_person_s_sync_direction_is_shown_and_chosen_per_server() {
+    use spoolframe_admin_api::{MeApiClient, SyncDirection};
+    let tower = pms("Tower", TOWER_SECTIONS, TOWER_FILMS).await;
+    let file = format!(r#"plex {{ url = "{}"; }}"#, tower.uri());
+    let (_addr, root, _dir) = admin_served("sync-directions", &file).await;
+    add_consumer(&root, "carol").await;
+    let directions_of = async |name: &str| {
+        let overview = root.plex_sync_overview().await.unwrap();
+        let user = overview
+            .users
+            .into_iter()
+            .find(|u| u.username == name)
+            .unwrap();
+        user.directions
+            .into_iter()
+            .map(|d| (d.server, d.direction))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        directions_of("carol").await,
+        [("plex".to_owned(), SyncDirection::Both)]
+    );
+    root.user_plex_sync_set_direction("carol".into(), "plex".into(), SyncDirection::ToPlex)
+        .await
+        .unwrap();
+    assert_eq!(
+        directions_of("carol").await,
+        [("plex".to_owned(), SyncDirection::ToPlex)]
+    );
+    // Root's own, through My profile.
+    assert_eq!(
+        root.plex_sync_directions().await.unwrap()[0].direction,
+        SyncDirection::Both
+    );
+    root.plex_sync_set_direction("plex".into(), SyncDirection::Off)
+        .await
+        .unwrap();
+    assert_eq!(
+        directions_of("root").await,
+        [("plex".to_owned(), SyncDirection::Off)]
+    );
+    let refused = root
+        .plex_sync_set_direction("cabin".into(), SyncDirection::Off)
+        .await
+        .unwrap_err();
+    assert_eq!(code(refused), error_code::INVALID_INPUT);
 }
 
 /// Each library says which way it syncs (P3-12): PX-04's config syncs
@@ -1074,12 +1441,13 @@ async fn each_library_s_watch_sync_is_shown_and_chosen() {
     // Only the one chosen says so: the others keep following the default.
     assert_eq!(saved.matches("sync =").count(), 1, "{saved}");
 
-    // Without PX-04's owner, nothing syncs until chosen.
+    // P9-12: without PX-04's owner too, every library takes part until
+    // it is left out; which way is each person's.
     let plain = format!(r#"plex {{ url = "{}"; }}"#, tower.uri());
     let (_addr, root, _dir) = admin_served("library-sync-off", &plain).await;
     assert_eq!(
         syncs(&root.libraries().await.unwrap()),
-        [SyncDirection::Off; 4]
+        [SyncDirection::Both; 4]
     );
 }
 
@@ -1119,11 +1487,18 @@ async fn a_second_plex_server_is_added_with_its_own_token_and_removed_with_its_l
         .await
         .unwrap();
     let id = root
-        .library_add("cabin".into(), "1".into(), Some("Cabin movies".into()))
+        .library_add(
+            "cabin".into(),
+            "1".into(),
+            Some("Cabin movies".into()),
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(id, "plex:cabin:1");
-    let photos = root.library_add("cabin".into(), "2".into(), None).await;
+    let photos = root
+        .library_add("cabin".into(), "2".into(), None, None)
+        .await;
     assert_eq!(code(photos.unwrap_err()), error_code::INVALID_INPUT);
     let overview = root.libraries().await.unwrap();
     let library = overview.libraries.iter().find(|l| l.id == id).unwrap();
@@ -1369,7 +1744,7 @@ async fn a_library_whose_files_are_not_on_this_machine_is_not_added() {
 
     // Documentaries (4) is Baraka, at /data/Baraka.mkv: not here.
     let refused = root
-        .library_add("plex".into(), "4".into(), None)
+        .library_add("plex".into(), "4".into(), None, None)
         .await
         .unwrap_err();
     let jsonrpsee::core::ClientError::Call(e) = refused else {
@@ -1390,7 +1765,7 @@ async fn a_library_whose_files_are_not_on_this_machine_is_not_added() {
         .await
         .unwrap();
     let id = root
-        .library_add("plex".into(), "4".into(), None)
+        .library_add("plex".into(), "4".into(), None, None)
         .await
         .unwrap();
     assert_eq!(id, "plex:4");
@@ -1620,4 +1995,854 @@ async fn an_item_read_carries_its_cast_and_release_date() {
         .await;
     assert!(matches!(response, ArtworkResponse::Ok(_)), "{response:?}");
     assert_eq!(image::load_from_memory(&bytes).unwrap().width(), 1);
+}
+
+/// P9-12: Tower's Films (`plex:1`) and Kids (`plex:2`), with alice, bob
+/// and an admin, carol, signed in; Kids narrowed to alice.
+async fn kids_for_alice(test: &str) -> (Served, TestClient, SessionId, TestClient, SessionId) {
+    let (_tower, served, bob, bob_session, carol, carol_session) = kids_on_tower(test).await;
+    (served, bob, bob_session, carol, carol_session)
+}
+
+/// [`kids_for_alice`], with Tower's stand-in, kept for as long as the
+/// test asks it.
+async fn kids_on_tower(
+    test: &str,
+) -> (
+    MockServer,
+    Served,
+    TestClient,
+    SessionId,
+    TestClient,
+    SessionId,
+) {
+    kids_on_tower_with(test, ServerOptions::default()).await
+}
+
+/// [`kids_on_tower`], the server run as `options` say.
+async fn kids_on_tower_with(
+    test: &str,
+    options: ServerOptions,
+) -> (
+    MockServer,
+    Served,
+    TestClient,
+    SessionId,
+    TestClient,
+    SessionId,
+) {
+    let tower = pms("Tower", TOWER_SECTIONS, TOWER_FILMS).await;
+    let file = format!(
+        r#"
+        plex {{ url = "{}"; path_mapping [ {{ from = "/data"; to = "{{dir}}/tower"; }} ] }}
+        libraries [
+          {{ name = "Films"; kind = "movies"; plex {{ server = "plex"; section = "1"; }} }},
+          {{ name = "Kids"; kind = "movies"; plex {{ server = "plex"; section = "2"; }} }},
+        ]
+        "#,
+        tower.uri()
+    );
+    let served = Served::start_with(test, &file, options).await;
+    served.server.add_user("bob", "correct horse", None).await;
+    let phc = spoolframe_server::auth::hash_password("correct horse")
+        .await
+        .unwrap();
+    served
+        .server
+        .store
+        .add_user("carol", None, &phc, spoolframe_types::Role::Admin)
+        .await
+        .unwrap();
+    let alice = served
+        .server
+        .store
+        .user_by_name("alice")
+        .await
+        .unwrap()
+        .unwrap();
+    let people = [Principal::LocalUser(alice.id).to_string()].into();
+    served
+        .server
+        .sharing
+        .set(&"plex:2".parse().unwrap(), false, &people, "carol")
+        .await
+        .unwrap();
+    let signed_in = async |name: &str| {
+        let client = served.server.client().await;
+        client.hello_with(None, Some(mkv_capabilities())).await;
+        let session = client.login(name, "correct horse").await;
+        (client, session)
+    };
+    let (bob, bob_session) = signed_in("bob").await;
+    let (carol, carol_session) = signed_in("carol").await;
+    (tower, served, bob, bob_session, carol, carol_session)
+}
+
+async fn libraries_of(client: &TestClient, session: &SessionId) -> Vec<String> {
+    match client.call(Some(session), Request::Libraries).await {
+        Response::Ok(Reply::Libraries { libraries }) => {
+            libraries.iter().map(|l| l.id.to_string()).collect()
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// P9-12: a source narrowed to alice is listed to her and to an admin,
+/// and to nobody else; its items, search hits and Home rows are not
+/// served to them either.
+#[tokio::test]
+async fn a_narrowed_source_is_hidden_from_all_but_its_people() {
+    let (served, bob, bob_session, carol, carol_session) = kids_for_alice("sharing-hidden").await;
+    assert_eq!(served.libraries().await.len(), 2);
+    assert_eq!(
+        libraries_of(&carol, &carol_session).await,
+        ["plex:1", "plex:2"]
+    );
+    assert_eq!(libraries_of(&bob, &bob_session).await, ["plex:1"]);
+
+    let as_bob = async |request: Request| bob.call(Some(&bob_session), request).await;
+    let items = Request::Items {
+        library: "plex:2".parse().unwrap(),
+        offset: 0,
+        limit: 50,
+        sort: None,
+        filter: None,
+    };
+    assert!(matches!(as_bob(items).await, Response::Err(_)));
+    assert!(matches!(
+        as_bob(Request::Item {
+            id: media("plex:movie:21")
+        })
+        .await,
+        Response::Err(_)
+    ));
+    let search = SearchRequest {
+        kind: Some(SearchKind::Movies),
+        ..support::search("a")
+    };
+    let Response::Ok(Reply::Search(found)) = as_bob(Request::Search(search)).await else {
+        panic!("bob cannot search")
+    };
+    assert_eq!(ids(&found.groups[0].items), ["plex:movie:11"]);
+    let Response::Ok(Reply::Home(home)) = as_bob(Request::Home).await else {
+        panic!("bob has no Home")
+    };
+    let shown: Vec<String> = home
+        .recently_added
+        .iter()
+        .map(|item| item.id().to_string())
+        .collect();
+    assert!(!shown.contains(&"plex:movie:21".to_owned()), "{shown:?}");
+    // alice still has both.
+    assert_eq!(
+        ids(&[served.item("plex:movie:21").await.unwrap()]),
+        ["plex:movie:21"]
+    );
+}
+
+/// P9-12: a `meta:` id from a client that did not name
+/// `spoolframe:meta-libraries` names nothing.
+#[tokio::test]
+async fn a_meta_library_is_not_found_for_an_older_client() {
+    let tower = pms("Tower", TOWER_SECTIONS, TOWER_FILMS).await;
+    let file = format!(
+        r#"plex {{ url = "{}"; }} libraries [ {{ name = "Films"; kind = "movies"; plex {{ server = "plex"; section = "1"; }} }} ]"#,
+        tower.uri()
+    );
+    let served = Served::start("meta-older-client", &file).await;
+    assert!(matches!(
+        served.items("meta:movies").await,
+        Err(Error::NotFound { .. })
+    ));
+}
+
+/// P9-12: narrowing a source tells the connections of whoever lost it
+/// `LibrariesChanged`, and ends their open playbacks of its items; an
+/// admin's play on.
+#[tokio::test]
+async fn narrowing_a_source_tells_and_ends_the_playbacks_of_who_lost_it() {
+    use spoolframe_protocol::Event;
+    use spoolframe_protocol::codec::read_frame;
+    use spoolframe_protocol::streams::uni;
+    use tokio::io::AsyncReadExt;
+    let (served, _bob, _, carol, carol_session) = kids_for_alice("sharing-narrowed").await;
+    served.write_film("tower", "Bambi", 1000);
+    let mut events = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        served.client.conn.accept_uni(),
+    )
+    .await
+    .expect("no events stream within 5 s")
+    .unwrap();
+    assert_eq!(events.read_u8().await.unwrap(), uni::EVENTS);
+    served.play("plex:movie:21").await;
+    let start = Request::StartPlayback {
+        id: media("plex:movie:21"),
+        selection: None,
+        start_ms: None,
+        bitmap: Default::default(),
+        quality: Default::default(),
+        display: None,
+        capabilities: None,
+        onward_share: None,
+        source: None,
+    };
+    assert!(matches!(
+        carol.call(Some(&carol_session), start).await,
+        Response::Ok(Reply::PlaybackStarted { .. })
+    ));
+    // Kids is narrowed to nobody: alice loses it.
+    served
+        .server
+        .sharing
+        .set(
+            &"plex:2".parse().unwrap(),
+            false,
+            &Default::default(),
+            "carol",
+        )
+        .await
+        .unwrap();
+    let next = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let event = read_frame::<_, Event>(&mut events).await.unwrap();
+            if !matches!(event, Event::ServerAddresses { .. }) {
+                return event;
+            }
+        }
+    })
+    .await
+    .expect("no event within 10 s");
+    assert_eq!(next, Event::LibrariesChanged);
+    let playbacks = &served.server.debug.playbacks;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while playbacks.ended().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("alice's playback ends at once");
+    let ended = playbacks.ended();
+    assert_eq!(ended.len(), 1, "carol's plays on");
+    assert_eq!(ended[0].why, EndReason::AccessRemoved);
+    assert_eq!(served.libraries().await.len(), 1);
+}
+
+/// P9-12: Tower's Films and Cabin's movies, and a client that names
+/// `spoolframe:meta-libraries`, signed in as alice.
+async fn meta_client(test: &str) -> (Served, TestClient, SessionId) {
+    let tower = pms("Tower", TOWER_SECTIONS, TOWER_FILMS).await;
+    let cabin = pms(
+        "Cabin",
+        &[(1, "movie", "Movies")],
+        &[
+            film("21", 1, "Annie Hall", 300),
+            film("22", 1, "Brazil", 50),
+        ],
+    )
+    .await;
+    let file = two_servers(&cabin.uri(), FILMS_AND_CABIN).replace("{tower}", &tower.uri());
+    let served = Served::start(test, &file).await;
+    let client = served.server.client().await;
+    client
+        .hello_with_features(
+            spoolframe_types::Platform::Linux,
+            spoolframe_protocol::Feature::MetaLibraries.into(),
+        )
+        .await;
+    let session = client.login("alice", "correct horse").await;
+    // Kept alive by the mock servers' owners: leaked for the test's length.
+    std::mem::forget((tower, cabin));
+    (served, client, session)
+}
+
+async fn meta_items(
+    client: &TestClient,
+    session: &SessionId,
+    offset: u32,
+    limit: u32,
+    sort: Option<spoolframe_types::ItemSort>,
+) -> Result<(Vec<String>, u32), Error> {
+    let request = Request::Items {
+        library: "meta:movies".parse().unwrap(),
+        offset,
+        limit,
+        sort,
+        filter: None,
+    };
+    match client.call(Some(session), request).await {
+        Response::Ok(Reply::Items { items, total, .. }) => Ok((ids(&items), total)),
+        Response::Err(e) => Err(e),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// P9-12: a client that names the feature sees one Movies library made of
+/// both servers' movie libraries, each named with its server; an older
+/// client still sees each library.
+#[tokio::test]
+async fn a_meta_client_sees_movies_made_of_its_sources() {
+    let (served, client, session) = meta_client("meta-libraries").await;
+    let Response::Ok(Reply::Libraries { libraries }) =
+        client.call(Some(&session), Request::Libraries).await
+    else {
+        panic!("no libraries")
+    };
+    assert_eq!(libraries.len(), 1, "{libraries:?}");
+    let movies = &libraries[0];
+    assert_eq!(
+        (movies.id.to_string(), movies.title.as_str()),
+        ("meta:movies".to_owned(), "Movies")
+    );
+    let sources: Vec<(String, &str, &str)> = movies
+        .sources
+        .iter()
+        .map(|s| (s.id.to_string(), s.title.as_str(), s.server.as_str()))
+        .collect();
+    assert_eq!(
+        sources,
+        [
+            ("plex:1".to_owned(), "Films", "Tower"),
+            ("plex:cabin:1".to_owned(), "Cabin movies", "Cabin"),
+        ]
+    );
+    assert_eq!(served.libraries().await.len(), 2);
+}
+
+/// P9-12: a meta library's items are its sources' merged in title order,
+/// the total summed, and a page is cut from the merge.
+#[tokio::test]
+async fn a_meta_library_merges_its_sources_items() {
+    let (_served, client, session) = meta_client("meta-items").await;
+    let all = meta_items(&client, &session, 0, 50, None).await.unwrap();
+    assert_eq!(
+        all,
+        (
+            vec![
+                "plex:movie:11".to_owned(),
+                "plex:movie:cabin:21".to_owned(),
+                "plex:movie:cabin:22".to_owned(),
+            ],
+            3
+        )
+    );
+    let second = meta_items(&client, &session, 1, 1, None).await.unwrap();
+    assert_eq!(second.0, ["plex:movie:cabin:21"]);
+}
+
+/// Review of P9-12: Plex orders each source by its `titleSort`, which
+/// may disagree with its title ("Zebra", sorted as "aaa"). A meta
+/// library's pages then neither repeat nor skip an item, and match its
+/// walk: a sort by last played, never played, pages the same order.
+#[tokio::test]
+async fn a_meta_library_pages_in_each_source_s_own_order() {
+    let a = pms(
+        "Tower",
+        &[(1, "movie", "Films")],
+        &[
+            Film {
+                title_sort: Some("aaa"),
+                ..film("11", 1, "Zebra", 100)
+            },
+            film("12", 1, "B", 100),
+            film("13", 1, "C", 100),
+            film("14", 1, "D", 100),
+        ],
+    )
+    .await;
+    let b = pms(
+        "Cabin",
+        &[(1, "movie", "Movies")],
+        &[film("21", 1, "M", 100), film("22", 1, "N", 100)],
+    )
+    .await;
+    let file = two_servers(&b.uri(), FILMS_AND_CABIN).replace("{tower}", &a.uri());
+    let served = Served::start("meta-own-order", &file).await;
+    let client = served.server.client().await;
+    client
+        .hello_with_features(
+            spoolframe_types::Platform::Linux,
+            spoolframe_protocol::Feature::MetaLibraries.into(),
+        )
+        .await;
+    let session = client.login("alice", "correct horse").await;
+    let mut paged = Vec::new();
+    for offset in (0..6).step_by(2) {
+        let (page, total) = meta_items(&client, &session, offset, 2, None)
+            .await
+            .unwrap();
+        assert_eq!(total, 6);
+        paged.extend(page);
+    }
+    assert_eq!(
+        paged,
+        [
+            "plex:movie:11",
+            "plex:movie:12",
+            "plex:movie:13",
+            "plex:movie:14",
+            "plex:movie:cabin:21",
+            "plex:movie:cabin:22",
+        ]
+    );
+    let walked = meta_items(
+        &client,
+        &session,
+        0,
+        50,
+        Some(spoolframe_types::ItemSort {
+            key: spoolframe_types::SortKey::LastPlayed,
+            descending: true,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(walked.0, paged);
+    std::mem::forget((a, b));
+}
+
+/// Review of P9-12: paging through a meta library walks each source
+/// once, not once a page.
+#[tokio::test]
+async fn paging_a_meta_library_walks_each_source_once() {
+    let tower = pms("Tower", TOWER_SECTIONS, TOWER_FILMS).await;
+    let cabin = pms(
+        "Cabin",
+        &[(1, "movie", "Movies")],
+        &[
+            film("21", 1, "Annie Hall", 300),
+            film("22", 1, "Brazil", 50),
+        ],
+    )
+    .await;
+    let file = two_servers(&cabin.uri(), FILMS_AND_CABIN).replace("{tower}", &tower.uri());
+    let served = Served::start("meta-walk-kept", &file).await;
+    let client = served.server.client().await;
+    client
+        .hello_with_features(
+            spoolframe_types::Platform::Linux,
+            spoolframe_protocol::Feature::MetaLibraries.into(),
+        )
+        .await;
+    let session = client.login("alice", "correct horse").await;
+    let listings = || async {
+        tower
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/library/sections/1/all")
+            .count()
+    };
+    meta_items(&client, &session, 0, 1, None).await.unwrap();
+    let first = listings().await;
+    assert!(first > 0);
+    for offset in 1..3 {
+        meta_items(&client, &session, offset, 1, None)
+            .await
+            .unwrap();
+    }
+    assert_eq!(listings().await, first, "each page walked Tower again");
+}
+
+/// Review of P9-12: a source that answers with an error fails a meta
+/// library's page; it is never left out without a word.
+#[tokio::test]
+async fn a_source_that_fails_fails_its_meta_library_s_page() {
+    let tower = pms("Tower", TOWER_SECTIONS, TOWER_FILMS).await;
+    let cabin = pms(
+        "Cabin",
+        &[(1, "movie", "Movies")],
+        &[film("21", 1, "Annie Hall", 300)],
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/library/sections/1/all"))
+        .respond_with(ResponseTemplate::new(500))
+        .with_priority(1)
+        .mount(&cabin)
+        .await;
+    let file = two_servers(&cabin.uri(), FILMS_AND_CABIN).replace("{tower}", &tower.uri());
+    let served = Served::start("meta-source-fails", &file).await;
+    let client = served.server.client().await;
+    client
+        .hello_with_features(
+            spoolframe_types::Platform::Linux,
+            spoolframe_protocol::Feature::MetaLibraries.into(),
+        )
+        .await;
+    let session = client.login("alice", "correct horse").await;
+    let page = meta_items(&client, &session, 0, 50, None).await;
+    assert!(page.is_err(), "a failed source was left out: {page:?}");
+    std::mem::forget((tower, cabin));
+}
+
+/// P9-12: a meta library lists only the sources the person may see, and
+/// one with none is not theirs.
+#[tokio::test]
+async fn a_meta_library_holds_only_the_sources_they_may_see() {
+    let (served, client, session) = meta_client("meta-hidden").await;
+    served
+        .server
+        .sharing
+        .set(
+            &"plex:cabin:1".parse().unwrap(),
+            false,
+            &Default::default(),
+            "root",
+        )
+        .await
+        .unwrap();
+    let (items, total) = meta_items(&client, &session, 0, 50, None).await.unwrap();
+    assert_eq!((items, total), (vec!["plex:movie:11".to_owned()], 1));
+    served
+        .server
+        .sharing
+        .set(
+            &"plex:1".parse().unwrap(),
+            false,
+            &Default::default(),
+            "root",
+        )
+        .await
+        .unwrap();
+    let Response::Ok(Reply::Libraries { libraries }) =
+        client.call(Some(&session), Request::Libraries).await
+    else {
+        panic!("no libraries")
+    };
+    assert!(libraries.is_empty(), "{libraries:?}");
+    assert!(matches!(
+        meta_items(&client, &session, 0, 50, None).await,
+        Err(Error::NotFound { .. })
+    ));
+}
+
+/// Sets `kids` (`plex:2`) as shared with everyone (`true`) or with alice
+/// alone (`false`), as an admin does.
+async fn kids_shared(served: &Served, everyone: bool) {
+    let alice = served
+        .server
+        .store
+        .user_by_name("alice")
+        .await
+        .unwrap()
+        .unwrap();
+    let people = [Principal::LocalUser(alice.id).to_string()].into();
+    served
+        .server
+        .sharing
+        .set(&"plex:2".parse().unwrap(), everyone, &people, "carol")
+        .await
+        .unwrap();
+}
+
+fn start(id: &str) -> Request {
+    Request::StartPlayback {
+        id: media(id),
+        selection: None,
+        start_ms: None,
+        bitmap: Default::default(),
+        quality: Default::default(),
+        display: None,
+        capabilities: None,
+        onward_share: None,
+        source: None,
+    }
+}
+
+/// P9-12: a narrowed person can neither play nor download an item of a
+/// source hidden from them; the item's download job and playback (and
+/// what is prepared ahead of it) never begin for them.
+#[tokio::test]
+async fn a_hidden_item_neither_plays_nor_downloads() {
+    let (_tower, served, bob, bob_session, carol, carol_session) =
+        kids_on_tower("sharing-play-download").await;
+    served.write_film("tower", "Bambi", 1000);
+    let as_bob = async |request: Request| bob.call(Some(&bob_session), request).await;
+    let refused = as_bob(start("plex:movie:21")).await;
+    assert!(matches!(refused, Response::Err(_)), "{refused:?}");
+    let download = Request::PrepareDownload {
+        id: media("plex:movie:21"),
+        source: spoolframe_protocol::downloads::DownloadSource::Original,
+        tracks: spoolframe_protocol::downloads::DownloadTracks::All,
+        device: None,
+    };
+    let refused = as_bob(download.clone()).await;
+    assert!(matches!(refused, Response::Err(_)), "{refused:?}");
+    assert!(served.server.debug.playbacks.ended().is_empty());
+    // The admin may: what bob was refused is the scope, not the film.
+    let started = carol
+        .call(Some(&carol_session), start("plex:movie:21"))
+        .await;
+    assert!(
+        matches!(started, Response::Ok(Reply::PlaybackStarted { .. })),
+        "{started:?}"
+    );
+    let prepared = carol.call(Some(&carol_session), download).await;
+    assert!(
+        matches!(prepared, Response::Ok(Reply::Download(_))),
+        "{prepared:?}"
+    );
+}
+
+/// Review of P9-12: a download's source is recorded when it is
+/// prepared, so reading it asks Plex nothing; one whose source was never
+/// recorded and cannot be placed now is not read by someone with a
+/// hidden source (fails closed).
+#[tokio::test]
+async fn a_download_s_source_is_recorded_and_an_unplaced_one_fails_closed() {
+    let (tower, served, _, _, _, _) = kids_on_tower_with(
+        "sharing-download-source",
+        ServerOptions {
+            real_media: true,
+            ..ServerOptions::default()
+        },
+    )
+    .await;
+    let film = served.server.dir.join("tower").join("Alien.mkv");
+    std::fs::create_dir_all(film.parent().unwrap()).unwrap();
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25"])
+        .args(["-t", "1", "-pix_fmt", "yuv420p", "-c:v", "libx264"])
+        .arg(&film)
+        .status()
+        .expect("ffmpeg runs");
+    assert!(made.success());
+    // An app that keeps the original as it is.
+    let bob = served.server.client().await;
+    crate::downloads_wire::hello(&bob, spoolframe_types::Platform::Linux).await;
+    let bob_session = bob.login("bob", "correct horse").await;
+    let prepared = bob
+        .call(
+            Some(&bob_session),
+            Request::PrepareDownload {
+                id: media("plex:movie:11"),
+                source: spoolframe_protocol::downloads::DownloadSource::Original,
+                tracks: spoolframe_protocol::downloads::DownloadTracks::All,
+                device: None,
+            },
+        )
+        .await;
+    let Response::Ok(Reply::Download(info)) = prepared else {
+        panic!("not prepared: {prepared:?}");
+    };
+    crate::downloads_wire::ready(&bob, &bob_session, &info.id).await;
+    let asked = || async {
+        tower
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path().starts_with("/library/metadata/11"))
+            .count()
+    };
+    let before = asked().await;
+    for _ in 0..2 {
+        let (read, _) = crate::downloads_wire::read(&bob, &bob_session, &info.id, 0, 16).await;
+        assert!(
+            matches!(
+                read,
+                spoolframe_protocol::resource::ResourceResponse::Ready { .. }
+            ),
+            "{read:?}"
+        );
+    }
+    assert_eq!(asked().await, before, "a read asked Plex where the film is");
+
+    // A download from before sources were recorded, while Plex cannot
+    // say where its film is: not read.
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(served.server.dir.join("spoolframe.db")),
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE downloads SET source = NULL")
+        .execute(&pool)
+        .await
+        .unwrap();
+    Mock::given(method("GET"))
+        .and(path("/library/metadata/11"))
+        .respond_with(ResponseTemplate::new(500))
+        .with_priority(1)
+        .mount(&tower)
+        .await;
+    let (read, _) = crate::downloads_wire::read(&bob, &bob_session, &info.id, 0, 16).await;
+    assert!(
+        !matches!(
+            read,
+            spoolframe_protocol::resource::ResourceResponse::Ready { .. }
+        ),
+        "read though its source is unknown: {read:?}"
+    );
+}
+
+/// P9-12: Home's rows, and Next up's kept answers, follow a source's
+/// sharing as it changes: an item in progress shows while its source is
+/// shared with the person, and not once it is narrowed again.
+#[tokio::test]
+async fn home_follows_a_source_s_sharing_as_it_changes() {
+    let (_tower, served, bob, bob_session, _, _) = kids_on_tower("sharing-home").await;
+    let bob_id = served
+        .server
+        .store
+        .user_by_name("bob")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    for id in ["plex:movie:11", "plex:movie:21"] {
+        let update = WatchUpdate {
+            media_id: id,
+            show_id: None,
+            external_ids: &[],
+            position_ms: Some(600_000),
+            duration_ms: Some(2_644_000),
+            watched: false,
+            unhide: true,
+        };
+        served
+            .server
+            .store
+            .save_watch(Principal::LocalUser(bob_id), update)
+            .await
+            .unwrap();
+    }
+    let home = async || match bob.call(Some(&bob_session), Request::Home).await {
+        Response::Ok(Reply::Home(home)) => {
+            let mut shown = ids(&home.continue_watching);
+            shown.extend(ids(&home.recently_added));
+            shown
+        }
+        other => panic!("bob has no Home: {other:?}"),
+    };
+    let hidden = |shown: &[String]| !shown.iter().any(|id| id == "plex:movie:21");
+    let shown = home().await;
+    assert!(hidden(&shown), "{shown:?}");
+    kids_shared(&served, true).await;
+    let shown = home().await;
+    assert!(
+        !hidden(&shown),
+        "shared with everyone, bob sees it: {shown:?}"
+    );
+    kids_shared(&served, false).await;
+    let shown = home().await;
+    assert!(hidden(&shown), "narrowed again, it goes: {shown:?}");
+}
+
+/// P9-12: a poster the admin's read put in the artwork cache, and the
+/// catalog's word that it is served, are not bob's while its source is
+/// hidden from bob.
+#[tokio::test]
+async fn a_hidden_item_s_cached_artwork_is_refused() {
+    let (tower, _served, bob, bob_session, carol, carol_session) =
+        kids_on_tower("sharing-artwork").await;
+    let mut bambi = film("21", 2, "Bambi", 400).metadata();
+    bambi["thumb"] = json!("/library/metadata/21/thumb/1");
+    Mock::given(method("GET"))
+        .and(path("/library/metadata/21"))
+        .respond_with(container(
+            json!({ "librarySectionID": 2, "Metadata": [bambi] }),
+        ))
+        .with_priority(1)
+        .mount(&tower)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/library/metadata/21/thumb/1"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(png(), "image/png"))
+        .mount(&tower)
+        .await;
+    let item = carol
+        .call(
+            Some(&carol_session),
+            Request::Item {
+                id: media("plex:movie:21"),
+            },
+        )
+        .await;
+    let Response::Ok(Reply::Item {
+        item: Item::Movie(movie),
+        ..
+    }) = item
+    else {
+        panic!("carol cannot read Bambi: {item:?}");
+    };
+    let poster = movie.artwork[0].id.clone();
+    let (response, _) = carol
+        .artwork(&carol_session, poster.clone(), ArtworkSize::Original)
+        .await;
+    assert!(matches!(response, ArtworkResponse::Ok(_)), "{response:?}");
+    let (response, bytes) = bob
+        .artwork(&bob_session, poster, ArtworkSize::Original)
+        .await;
+    assert!(!matches!(response, ArtworkResponse::Ok(_)), "{response:?}");
+    assert!(bytes.is_empty());
+}
+
+/// P9-12, B-10's backstop: a playback whose item could not be looked up
+/// as its source was narrowed (Plex was not answering) plays on then, and
+/// ends at the next recheck of a read, looked up as its viewer sees the
+/// catalog, not as the whole catalog is.
+#[tokio::test]
+async fn a_playback_of_a_source_narrowed_since_ends_at_the_recheck() {
+    let (tower, served, _, _, _, _) = kids_on_tower("sharing-recheck").await;
+    served.write_film("tower", "Bambi", 1000);
+    let Response::Ok(Reply::PlaybackStarted { handle, .. }) =
+        served.call(start("plex:movie:21")).await
+    else {
+        panic!("alice cannot play Bambi");
+    };
+    let asked = async || tower.received_requests().await.unwrap_or_default().len();
+    let before = asked().await;
+    // Plex does not answer for Bambi while Kids is narrowed to nobody.
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let bambi = film("21", 2, "Bambi", 400).metadata();
+    let answering = down.clone();
+    Mock::given(method("GET"))
+        .and(path("/library/metadata/21"))
+        .respond_with(move |_: &wiremock::Request| {
+            if answering.load(std::sync::atomic::Ordering::SeqCst) {
+                ResponseTemplate::new(500)
+            } else {
+                container(json!({ "librarySectionID": 2, "Metadata": [bambi.clone()] }))
+            }
+        })
+        .with_priority(1)
+        .mount(&tower)
+        .await;
+    served
+        .server
+        .sharing
+        .set(
+            &"plex:2".parse().unwrap(),
+            false,
+            &Default::default(),
+            "carol",
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while asked().await == before {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the narrowing looks Bambi up");
+    // Once that lookup has surely been answered: it plays on.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let playbacks = &served.server.debug.playbacks;
+    assert!(playbacks.ended().is_empty());
+    down.store(false, std::sync::atomic::Ordering::SeqCst);
+    served.server.clock.advance(support::PLAYBACK_RECHECK);
+    // The read that rechecks is served: the item is looked up beside it.
+    served.client.read(&served.session, &handle, 0, 10).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while playbacks.ended().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("alice's playback ends at the recheck");
+    assert_eq!(playbacks.ended()[0].why, EndReason::AccessRemoved);
 }

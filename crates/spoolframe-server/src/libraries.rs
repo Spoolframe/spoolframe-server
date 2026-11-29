@@ -59,6 +59,15 @@ pub fn library_id(source: &PlexLibraryConfig) -> String {
     }
 }
 
+/// The id section `section` of Plex server `server` has as a source.
+pub fn source_id(server: &str, section: &str) -> String {
+    library_id(&PlexLibraryConfig {
+        server: server.to_owned(),
+        section: section.to_owned(),
+        sync: None,
+    })
+}
+
 fn string(s: &str) -> Value {
     Value::String(s.to_owned())
 }
@@ -541,6 +550,20 @@ impl RuntimeSettings {
         self.save_libraries(&base, &list, by)
     }
 
+    /// Choose every library served now, under Plex's names, while none
+    /// are chosen (P9-12): a source is narrowed only once it is chosen,
+    /// as any other change to the libraries chooses them first. Whether
+    /// it chose them now.
+    pub async fn libraries_choose(&self, by: &str) -> Result<bool, LibraryError> {
+        let (base, config) = self.config_now()?;
+        if config.libraries.is_some() {
+            return Ok(false);
+        }
+        let list = self.chosen(&config).await?;
+        self.save_libraries(&base, &list, by)?;
+        Ok(true)
+    }
+
     /// Put library `id` at `position`, or last if that is past the end.
     pub async fn library_move(
         &self,
@@ -969,6 +992,7 @@ impl RuntimeSettings {
                             paths: None,
                             error: Some("its Plex server is not configured".into()),
                             sync: plex.sync(&l.plex),
+                            sharing: None,
                         };
                     }
                 };
@@ -1013,6 +1037,7 @@ impl RuntimeSettings {
                     plex_title: title.or_else(kept_title),
                     error,
                     sync: plex.sync(&l.plex),
+                    sharing: None,
                 }
             })
             .collect();

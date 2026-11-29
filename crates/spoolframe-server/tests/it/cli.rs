@@ -44,7 +44,7 @@ async fn version_names_the_binary_and_its_version() {
         rest,
         [
             format!("client protocol: {}", spoolframe_protocol::PROTOCOL_VERSION).as_str(),
-            "features: spoolframe:october-2026, spoolframe:download-addons, spoolframe:diagnostics, spoolframe:phone-sign-in, spoolframe:recently-played-row, spoolframe:rating-sources",
+            "features: spoolframe:october-2026, spoolframe:download-addons, spoolframe:diagnostics, spoolframe:phone-sign-in, spoolframe:recently-played-row, spoolframe:rating-sources, spoolframe:meta-libraries",
             "experimental features (each on by its setting): http-playback, federation, smart-crop",
         ]
     );
@@ -1647,4 +1647,208 @@ async fn an_old_opensubtitles_key_in_the_runtime_layer_does_not_stop_the_server(
         shown.contains(r#"opensubtitles.languages = ["de"];"#),
         "{shown}"
     );
+}
+
+/// Logs in root on a fresh server at `config`, and the admin environment
+/// for later commands.
+fn set_up_root(config: &Path, log: &str) -> [(&'static str, &'static str); 2] {
+    let code = setup_code(log);
+    let out = cli(
+        config,
+        &[
+            "setup",
+            "--code",
+            &code,
+            "--username",
+            "root",
+            "--password-stdin",
+        ],
+        "correct horse\n",
+        &[],
+    );
+    assert!(out.status.success(), "{out:?}");
+    [
+        ("SPOOLFRAME_ADMIN_USER", "root"),
+        ("SPOOLFRAME_ADMIN_PASSWORD", "correct horse"),
+    ]
+}
+
+/// What a CLI command printed, which must have worked.
+fn ran(config: &Path, args: &[&str], admin: &[(&str, &str)]) -> String {
+    let out = cli(config, args, "", admin);
+    assert!(out.status.success(), "{args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// The line `source list` prints for source `id`.
+fn source_row(config: &Path, admin: &[(&str, &str)], id: &str) -> Option<String> {
+    ran(config, &["source", "list"], admin)
+        .lines()
+        .find(|l| l.trim_start().starts_with(&format!("{id} ")))
+        .map(str::to_owned)
+}
+
+/// `spoolframe-server source …` (P9-12): what Libraries does in the web
+/// UI, from the command line: sources listed under their library, shared
+/// with some people, excluded from Plex sync, renamed, moved, removed and
+/// added back narrowed.
+#[tokio::test]
+async fn sources_from_the_cli() {
+    use crate::libraries::{TOWER_FILMS, TOWER_SECTIONS, pms};
+    let tower = pms("Tower", TOWER_SECTIONS, TOWER_FILMS).await;
+    let (tmp, config) = config_with_state("cli-sources", &tower.uri()).await;
+    let (running, log) = Running::start(&config);
+    let admin = set_up_root(&config, &log);
+    let out = cli(
+        &config,
+        &["user", "add", "carol", "--password-stdin"],
+        "battery staple\n",
+        &admin,
+    );
+    assert!(out.status.success(), "{out:?}");
+
+    let listed = ran(&config, &["source", "list"], &admin);
+    assert!(listed.starts_with("Movies\n"), "{listed}");
+    assert!(listed.contains("Music\n  plex:3  Music"), "{listed}");
+    let kids = source_row(&config, &admin, "plex:2").unwrap();
+    assert!(kids.ends_with("shared with everyone"), "{kids}");
+
+    ran(
+        &config,
+        &["source", "share", "plex:2", "--person", "carol"],
+        &admin,
+    );
+    let kids = source_row(&config, &admin, "plex:2").unwrap();
+    assert!(kids.ends_with("shared with carol"), "{kids}");
+    // Someone not here is refused, and says why.
+    let out = cli(
+        &config,
+        &["source", "share", "plex:2", "--person", "nobody"],
+        "",
+        &admin,
+    );
+    assert!(!out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no user nobody"));
+
+    ran(&config, &["source", "exclude", "plex:2"], &admin);
+    let kids = source_row(&config, &admin, "plex:2").unwrap();
+    assert!(kids.ends_with("excluded from Plex sync"), "{kids}");
+    ran(&config, &["source", "exclude", "plex:2", "--off"], &admin);
+    let kids = source_row(&config, &admin, "plex:2").unwrap();
+    assert!(!kids.contains("excluded"), "{kids}");
+
+    ran(&config, &["source", "rename", "plex:4", "Docs"], &admin);
+    ran(&config, &["source", "move", "plex:4", "0"], &admin);
+    let listed = ran(&config, &["source", "list"], &admin);
+    assert!(
+        listed.starts_with("Movies\n  plex:4  Docs  Tower › Documentaries"),
+        "{listed}"
+    );
+
+    ran(&config, &["source", "remove", "plex:2"], &admin);
+    assert_eq!(source_row(&config, &admin, "plex:2"), None);
+
+    // Added back narrowed, once its files are here.
+    let media = tmp.as_ref().join("media");
+    std::fs::create_dir_all(&media).unwrap();
+    std::fs::write(media.join("Bambi.mkv"), b"film").unwrap();
+    let mapping = format!(r#"[{{"from": "/data", "to": "{}"}}]"#, media.display());
+    ran(
+        &config,
+        &["config", "set", "plex.path_mapping", &mapping],
+        &admin,
+    );
+    let added = ran(
+        &config,
+        &["source", "add", "plex", "2", "--person", "carol"],
+        &admin,
+    );
+    assert_eq!(added.trim(), "added plex:2");
+    let kids = source_row(&config, &admin, "plex:2").unwrap();
+    assert!(kids.ends_with("shared with carol"), "{kids}");
+
+    running.stop();
+}
+
+/// `spoolframe-server plex servers` and `plex sync-direction` (P9-12):
+/// the servers added, and a person's watch sync direction on each, shown
+/// and set.
+#[tokio::test]
+async fn plex_servers_and_sync_directions_from_the_cli() {
+    use crate::libraries::{TOWER_FILMS, TOWER_SECTIONS, pms};
+    let tower = pms("Tower", TOWER_SECTIONS, TOWER_FILMS).await;
+    let (_tmp, config) = config_with_state("cli-plex-servers", &tower.uri()).await;
+    let (running, log) = Running::start(&config);
+    let admin = set_up_root(&config, &log);
+    let out = cli(
+        &config,
+        &["user", "add", "carol", "--password-stdin"],
+        "battery staple\n",
+        &admin,
+    );
+    assert!(out.status.success(), "{out:?}");
+
+    let servers = ran(&config, &["plex", "servers"], &admin);
+    assert_eq!(servers.trim(), "plex  Tower  reachable  token not set");
+
+    let shown = ran(&config, &["plex", "sync-direction", "carol"], &admin);
+    assert_eq!(shown.trim(), "plex  Tower  both");
+    ran(
+        &config,
+        &["plex", "sync-direction", "carol", "plex", "to-plex"],
+        &admin,
+    );
+    let shown = ran(&config, &["plex", "sync-direction", "carol"], &admin);
+    assert_eq!(shown.trim(), "plex  Tower  to-plex");
+    let out = cli(
+        &config,
+        &["plex", "sync-direction", "carol", "plex", "sideways"],
+        "",
+        &admin,
+    );
+    assert!(!out.status.success(), "{out:?}");
+
+    running.stop();
+}
+
+/// `spoolframe-server plex sign-in` (P9-12): the address to allow
+/// Spoolframe at is printed, and once plex.tv says it is allowed, the
+/// token Plex gives the account for that server is kept as its own, in
+/// its secret file; it is never printed.
+#[tokio::test]
+async fn signing_in_with_plex_from_the_cli_keeps_the_server_s_own_token() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let tv = crate::wizard::plex_tv().await;
+    let tower = crate::wizard::pms_wanting("Tower", "tok-tower").await;
+    let port = tower.address().port();
+    Mock::given(method("GET"))
+        .and(path("/api/v2/resources"))
+        .and(header("X-Plex-Token", "tok-123"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            { "name": "Tower", "provides": "server", "clientIdentifier": "tower-machine",
+              "owned": true, "accessToken": "tok-tower",
+              "connections": [
+                { "uri": format!("https://127-0-0-1.abc.plex.direct:{port}"),
+                  "address": "127.0.0.1", "port": port, "local": true, "relay": false },
+              ] },
+        ])))
+        .mount(&tv)
+        .await;
+    let (_tmp, config) =
+        config_with_state("cli-plex-sign-in", &format!("http://127.0.0.1:{port}")).await;
+    let (running, log) = Running::start_with(&config, &[("SPOOLFRAME_PLEX_TV_URL", &tv.uri())]);
+    let admin = set_up_root(&config, &log);
+
+    let printed = ran(&config, &["plex", "sign-in", "plex"], &admin);
+    assert!(printed.contains("allow Spoolframe"), "{printed}");
+    assert!(!printed.contains("tok-tower"), "{printed}");
+    let kept =
+        std::fs::read_to_string(config.with_file_name("state").join("secrets/plex-token")).unwrap();
+    assert_eq!(kept, "tok-tower");
+    let servers = ran(&config, &["plex", "servers"], &admin);
+    assert_eq!(servers.trim(), "plex  Tower  reachable  token set");
+    assert!(!running.log().contains("tok-tower"), "the token was logged");
+
+    running.stop();
 }

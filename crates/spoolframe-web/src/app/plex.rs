@@ -6,15 +6,16 @@
 
 use dioxus::prelude::*;
 use spoolframe_admin_api::{
-    AdminApiClient, MeApiClient, PlexLinkState, PlexSyncOverview, PlexUser, error_code,
+    AdminApiClient, MeApiClient, PlexLinkState, PlexSyncOverview, PlexUser, SyncDirection,
+    error_code,
 };
 
 use super::admin::{Said, say, sleep};
 use super::{Alert, icons, now, rpc};
 use crate::logic::ApiError;
 use crate::plex_sync::{
-    DIRECTIONS, direction_meaning, direction_name, last_run_line, linked_as, panel_name,
-    profile_line, schedule_line, time_left, user_page_line,
+    DIRECTIONS, direction_meaning, direction_name, linked_as, profile_line, time_left,
+    user_page_line,
 };
 
 /// How often a page with sync runs on it asks again, so "last run" stays
@@ -257,6 +258,7 @@ pub fn PlexAccountCard() -> Element {
                     for note in user.last_run.iter().flat_map(|r| r.notes.clone()) {
                         span { class: "text-xs text-ctp-red", "{note}" }
                     }
+                    MyDirections {}
                     if l.by_config {
                         span { class: "text-xs text-ctp-subtext0",
                             "The server's config file links you, with each Plex server's own sign-in; only that file can unlink it. Link your own Plex account to list its servers when adding a library: it takes the config's place until you unlink it."
@@ -304,7 +306,7 @@ fn failed(e: ApiError) -> Linking {
 /// WebPlexAccountStates, 4: unlinking, asked first. `username` is the user
 /// an admin unlinks; `None` the caller's own.
 #[component]
-fn UnlinkDialog(
+pub(super) fn UnlinkDialog(
     title: String,
     text: String,
     username: Option<String>,
@@ -351,7 +353,7 @@ async fn overview() -> Result<PlexSyncOverview, ApiError> {
 }
 
 /// Sync `username` now, or with `None` everyone linked; what to say.
-async fn sync_now(username: Option<String>) -> (bool, String) {
+pub(super) async fn sync_now(username: Option<String>) -> (bool, String) {
     let synced = async {
         let client = rpc::client().await?;
         client
@@ -475,85 +477,6 @@ pub fn UserPlex(username: String, name: String, toast: Signal<Option<Said>>) -> 
     }
 }
 
-/// WebLibraries: the watch sync panel, under the libraries.
-#[component]
-pub fn SyncPanel(toast: Signal<Option<Said>>) -> Element {
-    let mut list = use_resource(overview);
-    let mut syncing = use_signal(|| None::<Option<String>>);
-    use_hook(move || {
-        spawn(async move {
-            loop {
-                sleep(REFRESH_MS).await;
-                list.restart();
-            }
-        });
-    });
-    let mut run = move |username: Option<String>| {
-        syncing.set(Some(username.clone()));
-        spawn(async move {
-            let (ok, text) = sync_now(username).await;
-            say(toast, ok, text);
-            syncing.set(None);
-            list.restart();
-        });
-    };
-    let current = list.read().clone();
-    rsx! {
-        section { class: "card",
-            div { class: "card-head flex-wrap",
-                h2 { "Watch sync" }
-                if let Some(Ok(o)) = &current {
-                    span { class: "text-xs text-ctp-subtext0", "{schedule_line(o.interval_secs)}" }
-                }
-                button { class: "btn", disabled: syncing().is_some(), onclick: move |_| run(None), icons::RotateCcw {} "Sync everyone" }
-            }
-            div { class: "card-body gap-0 py-1",
-                match current {
-                    None => rsx! { p { class: "m-0 py-3 text-sm text-ctp-subtext0", "Loading…" } },
-                    Some(Err(e)) => rsx! { Alert { text: e.explain() } },
-                    Some(Ok(o)) => rsx! {
-                        for user in o.users {
-                            div { key: "{user.username}", class: "sync-row",
-                                span { class: "row-what",
-                                    b { "{panel_name(&user)}" }
-                                    span { class: "row-sub", "{last_run_line(now(), &user)}" }
-                                    for note in user.last_run.iter().flat_map(|r| r.notes.clone()) {
-                                        span { class: "row-sub text-ctp-red", "{note}" }
-                                    }
-                                }
-                                for (n, label) in [
-                                    (user.last_run.as_ref().filter(|_| user.link.is_some()).map(|r| r.pulled), "pulled"),
-                                    (user.last_run.as_ref().filter(|_| user.link.is_some()).map(|r| r.pushed), "pushed"),
-                                    (user.last_run.as_ref().filter(|_| user.link.is_some()).map(|r| r.skipped), "skipped"),
-                                ] {
-                                    span { class: "sync-count",
-                                        b { {n.map_or("—".to_owned(), |n| crate::logic::thousands(u64::from(n)))} }
-                                        span { "{label}" }
-                                    }
-                                }
-                                span { class: "flex justify-end",
-                                    if user.link.is_some() {
-                                        button {
-                                            class: "btn",
-                                            disabled: syncing().is_some(),
-                                            onclick: {
-                                                let username = user.username.clone();
-                                                move |_| run(Some(username.clone()))
-                                            },
-                                            icons::RotateCcw {}
-                                            "Sync now"
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    },
-                }
-            }
-        }
-    }
-}
-
 /// WebLibrariesStates, 5: what each direction does.
 #[component]
 pub fn SyncExplained() -> Element {
@@ -569,6 +492,62 @@ pub fn SyncExplained() -> Element {
                 }
                 span { class: "text-xs text-ctp-subtext0", "Only for people who linked their Plex account in My profile." }
             }
+        }
+    }
+}
+
+/// My profile's Plex account, linked: which way the caller's watch state
+/// syncs on each Plex server (P9-12), Both until they choose.
+#[component]
+fn MyDirections() -> Element {
+    let mut mine = use_resource(|| async {
+        let client = rpc::client().await?;
+        client.plex_sync_directions().await.map_err(rpc::error)
+    });
+    let mut error = use_signal(|| None::<String>);
+    let choose = move |server: String, direction: SyncDirection| {
+        spawn(async move {
+            let set = async {
+                let client = rpc::client().await?;
+                client
+                    .plex_sync_set_direction(server, direction)
+                    .await
+                    .map_err(rpc::error)
+            };
+            match set.await {
+                Ok(()) => error.set(None),
+                Err(e) => error.set(Some(e.explain())),
+            }
+            mine.restart();
+        });
+    };
+    let Some(Ok(directions)) = mine.read().clone() else {
+        return rsx! {};
+    };
+    rsx! {
+        for d in directions {
+            div { key: "{d.server}", class: "flex flex-col gap-1.5",
+                b { class: "text-sm", "{d.server_name}" }
+                div { class: "seg", role: "radiogroup", aria_label: "Watch sync on {d.server_name}",
+                    for choice in DIRECTIONS {
+                        button {
+                            class: if choice == d.direction { "seg-item seg-item-on" } else { "seg-item" },
+                            r#type: "button",
+                            role: "radio",
+                            aria_checked: "{choice == d.direction}",
+                            onclick: {
+                                let server = d.server.clone();
+                                move |_| choose(server.clone(), choice)
+                            },
+                            "{direction_name(choice)}"
+                        }
+                    }
+                }
+                span { class: "text-xs text-ctp-subtext0", "{direction_meaning(d.direction)}" }
+            }
+        }
+        if let Some(text) = error() {
+            Alert { text }
         }
     }
 }

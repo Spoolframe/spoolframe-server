@@ -24,6 +24,60 @@
   running run does not have gets the same line, with `why` `segment` or
   `rung`, in place of "hls run restarted" or "hls rung switch". Those two
   lines remain for a switch served from what was already written.
+- Added, server: meta libraries (`spoolframe:meta-libraries`). A client
+  that names the feature gets three libraries, Movies, Shows and Music
+  (`meta:movies`, `meta:shows`, `meta:music`), each made of the Plex
+  libraries of its kind the person may see (`Library.sources`, each with
+  its server). Items, filter values and search over a meta library merge
+  its sources: in title order, or in the sort asked, totals summed. A
+  source that does not answer is left out. A client without the feature
+  gets each source as a library, as before, and a `meta:` id from it is
+  not found. Paired servers' libraries stay their own rows.
+- Added, server: each source (a Plex library) is shared with everyone,
+  or narrowed to chosen people. Everyone is the default, guests
+  included, and every library is everyone's after the upgrade. Admins
+  see every source; a paired server's user is governed by its pair's
+  grants, as before.
+- Changed, server: narrowing a source hides it and never deletes. The
+  people who lost it no longer see it in Libraries, its items, search,
+  Home or Next up, cannot play, download or fetch its artwork, and are
+  told `LibrariesChanged`; their open playbacks of it end. Their watch
+  state, plays, playlist entries and downloads stay: a download made
+  is marked no longer available, and goes a day after its last read.
+  Sharing it again brings it all back.
+- Changed, server: Plex watch sync goes each person's way, per Plex
+  server: Off, To Plex, From Plex or Both. A library's own `sync` now
+  only says whether it takes part: `off` leaves it out, and
+  `from_plex`, `to_plex` and `both` all mean it takes part.
+- Changed, server: the upgrade keeps syncing as the config did. At the
+  first start, each person already linked gets, on each Plex server,
+  the direction its libraries synced before: `from_plex` becomes From
+  Plex, `to_plex` To Plex, `both` Both. A library that synced by
+  default before (the first server's while `plex.watch_sync.user` is
+  set) counts as Both, and one that did not (any other) as Off. A
+  server whose libraries synced different ways keeps only what every
+  one of them did, so nothing starts writing to Plex. This runs once.
+  Someone who links later syncs Both ways until they choose, on every
+  library not set to `sync = "off"`.
+- Added, web and admin API: Libraries shows Movies, Shows and Music with
+  their sources, and who each is shared with: everyone or some people,
+  and which paired servers. A new source is shared with everyone and
+  with every paired server unless the add says otherwise. Users and
+  devices › Sharing lists each guest's sources. Federation grants are
+  per source. Changing a source's sharing, removing a source and
+  removing a Plex server need a recent sign-in.
+- Added, web and admin API: Libraries › Plex servers is the one place
+  path mapping is edited. Each server's token row can sign in with Plex
+  (`plexServerTokenFromAccount`), which keeps the token Plex gives the
+  account for that server, after a recent sign-in.
+- Added, CLI: `source list|add|share|rename|move|exclude|remove`, and
+  `plex servers|sign-in|sync-direction|remove`, the same operations as
+  the web's Libraries and Plex servers pages.
+- Added, SDK and FFI: apps opt in to meta libraries with
+  `ClientOptions::meta_libraries()` (FFI: `DeviceSpec.meta_libraries`,
+  off by default). The SDK names every other feature it knows by
+  default, as before (`default_features()`), so an app on the new SDK
+  lists each library as it did until it opts in.
 
 ## 0.18.1
 

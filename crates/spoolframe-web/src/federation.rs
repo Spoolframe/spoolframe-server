@@ -7,8 +7,8 @@
 
 use serde_json::Value;
 use spoolframe_admin_api::{
-    ExpectedKey, LibraryKind, PairLookup, PeerDetail, PeerEntry, PeerKey, PlayDay, ReceivedLibrary,
-    error_code,
+    ExpectedKey, GrantEntry, LibraryKind, PairLookup, PeerDetail, PeerEntry, PeerKey, PlayDay,
+    ReceivedLibrary, error_code,
 };
 
 use crate::catalog::bytes;
@@ -114,6 +114,15 @@ pub fn shared(peer: &PeerEntry, library: &str, now_shared: bool) -> String {
         format!("{library} is shared with {}", peer.name)
     } else {
         format!("{library} is no longer shared with {}", peer.name)
+    }
+}
+
+/// Under a source shared with a pair: who shared it, and when
+/// ("Shared by andrey · 3 days ago"); "Not shared" for one that is not.
+pub fn grant_line(now: i64, grant: Option<&GrantEntry>) -> String {
+    match grant {
+        Some(g) => format!("Shared by {} · {}", g.granted_by, ago(now, g.granted_at)),
+        None => "Not shared".to_owned(),
     }
 }
 
@@ -1045,5 +1054,20 @@ mod tests {
             text.contains("stays on Home Media, marked no longer available"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_shared_source_says_who_shared_it_and_when() {
+        let grant = GrantEntry {
+            peer: "id".into(),
+            library: "plex:1".into(),
+            granted_by: "andrey".into(),
+            granted_at: NOW - 3 * DAY,
+        };
+        assert_eq!(
+            grant_line(NOW, Some(&grant)),
+            "Shared by andrey · 3 days ago"
+        );
+        assert_eq!(grant_line(NOW, None), "Not shared");
     }
 }

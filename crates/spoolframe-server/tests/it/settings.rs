@@ -83,6 +83,46 @@ pub(crate) async fn serve_syncing_with(
     start: bool,
     library: bool,
 ) -> (SocketAddr, Store) {
+    let (addr, store, _, _) = serve_parts(dir, file, wizard, start, library).await;
+    (addr, store)
+}
+
+/// [`served`], with the catalog it serves and who sees each source: for
+/// a test that watches what the catalog serves as the admin API changes
+/// it.
+pub(crate) async fn served_watching(
+    test: &str,
+    file: &str,
+) -> (
+    WsClient,
+    spoolframe_test_dir::TestDir,
+    Arc<LiveCatalog>,
+    Arc<spoolframe_server::sharing::Sharing>,
+) {
+    let dir = state_dir(test).await;
+    let (addr, _, catalog, sharing) =
+        serve_parts(dir.as_ref(), file, Wizard::default(), false, false).await;
+    let token = anonymous(addr)
+        .await
+        .setup(setup(CODE, "root", "correct horse"))
+        .await
+        .unwrap()
+        .token;
+    (with_token(addr, &token).await, dir, catalog, sharing)
+}
+
+async fn serve_parts(
+    dir: &std::path::Path,
+    file: &str,
+    wizard: Wizard,
+    start: bool,
+    library: bool,
+) -> (
+    SocketAddr,
+    Store,
+    Arc<LiveCatalog>,
+    Arc<spoolframe_server::sharing::Sharing>,
+) {
     let file_path = dir.join("server.ucl");
     std::fs::write(&file_path, file).unwrap();
     let layers = Layers::load(&Locations {
@@ -166,10 +206,17 @@ pub(crate) async fn serve_syncing_with(
             watch,
         }
     });
+    // Who each source is shared with (P9-12), rows following the catalog.
+    let sharing = spoolframe_server::sharing::Sharing::load(store.clone(), Some(catalog.clone()))
+        .await
+        .unwrap();
+    tokio::spawn(sharing.clone().follow_catalog());
+    let kept = (catalog.clone(), sharing.clone());
     let (addr, handle) = admin::serve(
         "127.0.0.1:0".parse().unwrap(),
         Admin {
             library,
+            sharing: Some(sharing),
             plex: catalog,
             cookies,
             settings: Some(Arc::new(settings)),
@@ -185,7 +232,7 @@ pub(crate) async fn serve_syncing_with(
     .await
     .unwrap();
     std::mem::forget(handle);
-    (addr, store)
+    (addr, store, kept.0, kept.1)
 }
 
 /// A PMS with one movie, whose file Plex has at `/data/movies/a.mkv`.

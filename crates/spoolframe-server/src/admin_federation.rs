@@ -25,7 +25,7 @@ impl AdminApi {
     /// in, and its callers are this server's own web UI and CLI, built
     /// with it. The client protocol also asks that the app named the
     /// feature (`federation_for`), as apps of other builds connect there.
-    fn federation(&self) -> RpcResult<&Federation> {
+    pub(super) fn federation(&self) -> RpcResult<&Federation> {
         self.federation.as_deref().ok_or_else(|| {
             error(
                 error_code::NOT_CONFIGURED,
@@ -170,7 +170,7 @@ fn grant_entry(grant: GrantRecord) -> GrantEntry {
     }
 }
 
-fn share_error(e: ShareError) -> ErrorObjectOwned {
+pub(super) fn share_error(e: ShareError) -> ErrorObjectOwned {
     match e {
         ShareError::NoSuchPeer(_) => error(error_code::NO_SUCH_PEER, e.to_string()),
         ShareError::NoSuchLibrary(_) => error(error_code::INVALID_INPUT, e.to_string()),

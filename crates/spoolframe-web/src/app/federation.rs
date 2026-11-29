@@ -28,12 +28,13 @@ use super::profile::{ConfirmItsYou, asks_to_confirm};
 use super::{Alert, Field, Route, icons, now, rpc};
 use crate::federation::{
     CONFIRM_ABOUT, CONFIRM_EXPECT, CONFIRM_SHARE, INVITE_SPENT, ask_to_compare, calls_itself,
-    expected_line, freshness, from_line, home_row_turned, is_spent, key_change_error, new_key_line,
-    paired_line, pairing_means, peer_line, presence, received_line, refusal, renamed,
+    expected_line, freshness, from_line, grant_line, home_row_turned, is_spent, key_change_error,
+    new_key_line, paired_line, pairing_means, peer_line, presence, received_line, refusal, renamed,
     revoke_question, shared, state_line, states, unpair_means, unpair_question, unpaired, week,
 };
-use crate::libraries::items_line;
+use crate::libraries::{items_line, kind_title};
 use crate::logic::ApiError;
+use crate::sources::{KINDS, of_kind};
 
 async fn peers() -> Result<Vec<PeerEntry>, ApiError> {
     let client = rpc::client().await?;
@@ -439,9 +440,9 @@ fn Shares(peer: PeerEntry, toast: Signal<Option<Said>>) -> Element {
                             span { class: "flex flex-wrap items-center gap-2",
                                 select {
                                     class: "pref-select",
-                                    aria_label: "Library to share with {peer.name}",
+                                    aria_label: "Source to share with {peer.name}",
                                     onchange: move |e| chosen.set(e.value()),
-                                    option { value: "", selected: chosen().is_empty(), "Choose a library…" }
+                                    option { value: "", selected: chosen().is_empty(), "Choose a source…" }
                                     for library in unshared {
                                         option {
                                             key: "{library.id}",
@@ -664,9 +665,9 @@ fn PairDialog(on_done: EventHandler<Option<PeerEntry>>) -> Element {
     }
 }
 
-/// Just paired with `peer`: which of this server's libraries to share
-/// with it (WebFederationPair step 4). Save shares those ticked; Skip
-/// shares nothing, as the page's Share does later.
+/// Just paired with `peer`: which of this server's sources to share with
+/// it (WebFederationPair step 4), every one ticked to start with (owner's
+/// rule), each untickable. Save shares those ticked; Skip shares nothing.
 #[component]
 fn FirstShares(peer: PeerEntry, on_done: EventHandler<PeerEntry>) -> Element {
     let libraries = use_resource(|| async {
@@ -678,6 +679,16 @@ fn FirstShares(peer: PeerEntry, on_done: EventHandler<PeerEntry>) -> Element {
             .map_err(rpc::error)
     });
     let mut ticked = use_signal(Vec::<String>::new);
+    // Ticked once, when the sources arrive: after that, the admin's.
+    let mut filled = use_signal(|| false);
+    use_effect(move || {
+        if let Some(Ok(all)) = &*libraries.read()
+            && !filled()
+        {
+            filled.set(true);
+            ticked.set(all.iter().map(|l| l.id.clone()).collect());
+        }
+    });
     let mut busy = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
     let confirming = use_signal(|| None::<String>);
@@ -717,7 +728,7 @@ fn FirstShares(peer: PeerEntry, on_done: EventHandler<PeerEntry>) -> Element {
                     icons::Check { size: 22 }
                     h1 { "Paired with {peer.name}" }
                 }
-                p { "Choose what to share with them. Their libraries appear in your users' apps once {peer.name}'s admin shares some." }
+                p { "Choose the sources to share with them: every one is ticked. Their own appear in your users' apps once {peer.name}'s admin shares some." }
                 match listed {
                     None => rsx! { p { class: "text-ctp-subtext0", "Loading…" } },
                     Some(Err(e)) => rsx! { Alert { text: e.explain() } },
@@ -735,6 +746,7 @@ fn FirstShares(peer: PeerEntry, on_done: EventHandler<PeerEntry>) -> Element {
                                                 role: "checkbox",
                                                 aria_checked: "{on}",
                                                 aria_label: "Share {library.name}",
+                                                title: "{kind_title(library.kind)}",
                                                 onclick: move |_| {
                                                     let id = id.clone();
                                                     ticked.with_mut(|t| {
@@ -748,8 +760,8 @@ fn FirstShares(peer: PeerEntry, on_done: EventHandler<PeerEntry>) -> Element {
                                                 if on { icons::Check {} }
                                             }
                                             span { class: "flex flex-col gap-0.5",
-                                                b { "{library.name}" }
-                                                span { class: "remember-line", {items_line(library.kind, library.items)} }
+                                                b { "{kind_title(library.kind)} › {library.name}" }
+                                                span { class: "remember-line", "Plex · {library.server_name} · {items_line(library.kind, library.items)}" }
                                             }
                                         }
                                     }
@@ -1138,26 +1150,41 @@ fn PeerView(page: PeerPage, toast: Signal<Option<Said>>, on_changed: EventHandle
             section { class: "flex flex-col gap-2.5",
                 div { class: "section-head",
                     h2 { "What you share with {peer.name}" }
-                    span { "One switch per library: shared means they can browse it and watch it. {peer.name} decides which of its users get it." }
+                    span { "One switch per source: shared means they can browse it and watch it. {peer.name} decides which of its users get it. A source's Sharing, in Libraries, sets the same." }
                 }
                 div { class: "table-card",
                     table { class: "table",
                         thead {
                             tr {
-                                th { "Library" }
+                                th { "Source" }
                                 th { "Items" }
-                                th { class: "text-right", "Shared" }
+                                th { "Shared" }
+                                th {}
                             }
                         }
                         tbody {
-                            for library in libraries.clone() {
+                            for kind in KINDS {
+                                if !of_kind(&libraries, kind).is_empty() {
+                                    tr { key: "{kind_title(kind)}",
+                                        td { colspan: "4", class: "text-xs font-bold uppercase tracking-[0.05em] text-ctp-subtext0", "{kind_title(kind)}" }
+                                    }
+                                }
+                                for (_, library) in of_kind(&libraries, kind) {
                                 {
-                                    let on = grants.iter().any(|g| g.library == library.id);
+                                    let grant = grants.iter().find(|g| g.library == library.id);
+                                    let on = grant.is_some();
+                                    let line = grant_line(now, grant);
                                     let named = (library.id.clone(), library.name.clone());
                                     rsx! {
                                         tr { key: "{library.id}",
-                                            td { b { "{library.name}" } }
+                                            td {
+                                                span { class: "flex flex-col",
+                                                    b { "{library.name}" }
+                                                    span { class: "text-xs text-ctp-subtext0", "Plex · {library.server_name}" }
+                                                }
+                                            }
                                             td { class: "quiet", {items_line(library.kind, library.items)} }
+                                            td { class: "quiet", "{line}" }
                                             td { class: "end",
                                                 button {
                                                     class: "switch",
@@ -1178,6 +1205,7 @@ fn PeerView(page: PeerPage, toast: Signal<Option<Said>>, on_changed: EventHandle
                                             }
                                         }
                                     }
+                                }
                                 }
                             }
                         }

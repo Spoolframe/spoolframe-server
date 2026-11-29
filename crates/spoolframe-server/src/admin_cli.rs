@@ -14,8 +14,9 @@ use clap::Subcommand;
 use jsonrpsee::core::ClientError;
 use jsonrpsee::ws_client::{HeaderMap, WsClient, WsClientBuilder};
 use spoolframe_admin_api::{
-    AdminApiClient, Credentials, InviteKind, MeApiClient, NewInvite, NewUser, Role, SetupRequest,
-    error_code,
+    AdminApiClient, Credentials, FederationApiClient, InviteKind, LibraryEntry, MeApiClient,
+    NewInvite, NewUser, PlexPinState, Role, SetupRequest, SourceSharing, SourceSharingChange,
+    SyncDirection, error_code,
 };
 
 #[derive(Subcommand)]
@@ -143,6 +144,376 @@ pub enum GrantCommand {
     /// Take a portable user's grant away, by the id `grant list` shows:
     /// their sessions end at once.
     Revoke { id: String },
+}
+
+/// Sources (P9-12): the Plex libraries that make up Movies, Shows and
+/// Music, and who each is shared with. What Libraries does in the web UI.
+#[derive(Subcommand)]
+pub enum SourceCommand {
+    /// Every source under its library, with who it is shared with.
+    List,
+    /// Make a Plex server's section a source, last in its library. Shared
+    /// with everyone and every paired server unless `--person`, `--pair`
+    /// or `--no-pairs` says otherwise.
+    Add {
+        /// The Plex server's id, as `plex servers` lists it.
+        server: String,
+        /// The section's key in Plex.
+        section: String,
+        /// Its name here; Plex's if left out.
+        #[arg(long)]
+        name: Option<String>,
+        /// Share it with this person only (a username); repeat for more.
+        #[arg(long = "person")]
+        people: Vec<String>,
+        /// Share it with this paired server (its id); repeat for more.
+        #[arg(long = "pair")]
+        pairs: Vec<String>,
+        /// Share it with no paired server.
+        #[arg(long, conflicts_with = "pairs")]
+        no_pairs: bool,
+    },
+    /// Who a source is shared with: everyone, unless `--person` names
+    /// people; its paired servers stay as they are unless `--pair` or
+    /// `--no-pairs` says.
+    Share {
+        /// The source's id, as `source list` shows it.
+        id: String,
+        #[arg(long = "person")]
+        people: Vec<String>,
+        #[arg(long = "pair")]
+        pairs: Vec<String>,
+        #[arg(long, conflicts_with = "pairs")]
+        no_pairs: bool,
+    },
+    /// Call a source something else here; Plex keeps its own name.
+    Rename { id: String, name: String },
+    /// Put a source at `position` (0 is first).
+    Move { id: String, position: u32 },
+    /// Leave a source out of everyone's Plex watch sync (`--off`: put it
+    /// back in).
+    Exclude {
+        id: String,
+        #[arg(long)]
+        off: bool,
+    },
+    /// Stop serving a source. Its watch state is kept; nothing changes in
+    /// Plex.
+    Remove { id: String },
+}
+
+/// The Plex commands that go through the running server's admin API.
+pub enum PlexAdmin {
+    Servers,
+    SignIn {
+        server: String,
+    },
+    SyncDirection {
+        username: String,
+        server: Option<String>,
+        direction: Option<SyncDirection>,
+    },
+    Remove {
+        server: String,
+    },
+}
+
+/// `off`, `to-plex`, `from-plex` or `both`.
+pub fn sync_direction(text: &str) -> Result<SyncDirection, String> {
+    match text {
+        "off" => Ok(SyncDirection::Off),
+        "to-plex" => Ok(SyncDirection::ToPlex),
+        "from-plex" => Ok(SyncDirection::FromPlex),
+        "both" => Ok(SyncDirection::Both),
+        other => Err(format!(
+            "{other:?} is not a direction: use off, to-plex, from-plex or both"
+        )),
+    }
+}
+
+fn direction_name(direction: SyncDirection) -> &'static str {
+    match direction {
+        SyncDirection::Off => "off",
+        SyncDirection::ToPlex => "to-plex",
+        SyncDirection::FromPlex => "from-plex",
+        SyncDirection::Both => "both",
+    }
+}
+
+/// Logged in as an admin, for one command.
+async fn as_admin(listen: SocketAddr) -> Result<WsClient> {
+    let credentials = admin_credentials()?;
+    let login = connect(listen, None)
+        .await?
+        .login(credentials)
+        .await
+        .map_err(api_error)?;
+    connect(listen, Some(&login.token)).await
+}
+
+async fn log_out(api: &WsClient) {
+    if let Err(e) = api.logout().await {
+        tracing::debug!(error = %e, "logout");
+    }
+}
+
+pub async fn source(listen: SocketAddr, command: SourceCommand) -> Result<()> {
+    let api = as_admin(listen).await?;
+    let result = run_source(&api, command).await;
+    log_out(&api).await;
+    result
+}
+
+/// Who `sharing` is with: "everyone", or the people, then the pairs.
+fn shared_line(sharing: Option<&SourceSharing>) -> String {
+    let Some(sharing) = sharing else {
+        return "everyone".to_owned();
+    };
+    let mut line = if sharing.everyone {
+        "everyone".to_owned()
+    } else if sharing.people.is_empty() {
+        "nobody but admins".to_owned()
+    } else {
+        sharing
+            .people
+            .iter()
+            .map(|p| p.username.clone().unwrap_or_else(|| p.principal.clone()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if !sharing.pairs.is_empty() {
+        let pairs: Vec<&str> = sharing.pairs.iter().map(|p| p.name.as_str()).collect();
+        line.push_str(&format!("; paired: {}", pairs.join(", ")));
+    }
+    line
+}
+
+fn library_source_line(library: &LibraryEntry) -> String {
+    let mut line = format!(
+        "  {}  {}  {} › {}  shared with {}",
+        library.id,
+        library.name,
+        library.server_name,
+        library.plex_title.as_deref().unwrap_or(&library.name),
+        shared_line(library.sharing.as_ref()),
+    );
+    if library.sync == SyncDirection::Off {
+        line.push_str("  excluded from Plex sync");
+    }
+    line
+}
+
+/// The pairs a source is to be shared with: those named, none, or (left
+/// unsaid) `unsaid`.
+fn pairs_of(
+    pairs: Vec<String>,
+    no_pairs: bool,
+    unsaid: Option<Vec<String>>,
+) -> Option<Vec<String>> {
+    if no_pairs {
+        Some(Vec::new())
+    } else if !pairs.is_empty() {
+        Some(pairs)
+    } else {
+        unsaid
+    }
+}
+
+async fn run_source(api: &WsClient, command: SourceCommand) -> Result<()> {
+    match command {
+        SourceCommand::List => {
+            let overview = api.libraries().await.map_err(api_error)?;
+            for (kind, title) in [
+                (spoolframe_types::LibraryKind::Movies, "Movies"),
+                (spoolframe_types::LibraryKind::Shows, "Shows"),
+                (spoolframe_types::LibraryKind::Music, "Music"),
+            ] {
+                println!("{title}");
+                let sources: Vec<&LibraryEntry> = overview
+                    .libraries
+                    .iter()
+                    .filter(|l| l.kind == kind)
+                    .collect();
+                if sources.is_empty() {
+                    println!("  no sources");
+                }
+                for library in sources {
+                    println!("{}", library_source_line(library));
+                }
+            }
+        }
+        SourceCommand::Add {
+            server,
+            section,
+            name,
+            people,
+            pairs,
+            no_pairs,
+        } => {
+            let sharing = if people.is_empty() && pairs.is_empty() && !no_pairs {
+                None
+            } else {
+                // Unsaid, every live pair, as the web's review ticks them.
+                let live = match api.peer_list().await {
+                    Ok(peers) => Some(
+                        peers
+                            .into_iter()
+                            .filter(|p| p.revoked_at.is_none())
+                            .map(|p| p.id)
+                            .collect(),
+                    ),
+                    Err(_) => None,
+                };
+                Some(SourceSharingChange {
+                    everyone: people.is_empty(),
+                    people,
+                    pairs: pairs_of(pairs, no_pairs, live),
+                })
+            };
+            let id = api
+                .library_add(server, section, name, sharing)
+                .await
+                .map_err(api_error)?;
+            println!("added {id}");
+        }
+        SourceCommand::Share {
+            id,
+            people,
+            pairs,
+            no_pairs,
+        } => {
+            let change = SourceSharingChange {
+                everyone: people.is_empty(),
+                people,
+                pairs: pairs_of(pairs, no_pairs, None),
+            };
+            let shared = api
+                .source_sharing_set(id.clone(), change)
+                .await
+                .map_err(api_error)?;
+            println!("{id} is shared with {}", shared_line(Some(&shared)));
+        }
+        SourceCommand::Rename { id, name } => {
+            api.library_rename(id.clone(), name.clone())
+                .await
+                .map_err(api_error)?;
+            println!("{id} is called {name}");
+        }
+        SourceCommand::Move { id, position } => {
+            api.library_move(id.clone(), position)
+                .await
+                .map_err(api_error)?;
+            println!("{id} is at {position}");
+        }
+        SourceCommand::Exclude { id, off } => {
+            let sync = if off {
+                SyncDirection::Both
+            } else {
+                SyncDirection::Off
+            };
+            api.library_set_sync(id.clone(), sync)
+                .await
+                .map_err(api_error)?;
+            if off {
+                println!("{id} syncs with Plex again");
+            } else {
+                println!("{id} is excluded from Plex sync");
+            }
+        }
+        SourceCommand::Remove { id } => {
+            api.library_remove(id.clone()).await.map_err(api_error)?;
+            println!("removed {id}; its watch state is kept");
+        }
+    }
+    Ok(())
+}
+
+pub async fn plex_admin(listen: SocketAddr, command: PlexAdmin) -> Result<()> {
+    let api = as_admin(listen).await?;
+    let result = run_plex_admin(&api, command).await;
+    log_out(&api).await;
+    result
+}
+
+async fn run_plex_admin(api: &WsClient, command: PlexAdmin) -> Result<()> {
+    match command {
+        PlexAdmin::Servers => {
+            let overview = api.libraries().await.map_err(api_error)?;
+            if overview.servers.is_empty() {
+                println!("no Plex server is added");
+            }
+            for server in &overview.servers {
+                let status = if server.status.reachable {
+                    "reachable".to_owned()
+                } else {
+                    format!(
+                        "can't be reached ({})",
+                        server.status.error.as_deref().unwrap_or("no answer")
+                    )
+                };
+                println!(
+                    "{}  {}  {}  token {}",
+                    server.id,
+                    server.name,
+                    status,
+                    if server.token_set { "set" } else { "not set" }
+                );
+            }
+        }
+        PlexAdmin::SignIn { server } => {
+            let pin = api.plex_pin_begin().await.map_err(api_error)?;
+            println!("Open this address, sign in to Plex and allow Spoolframe:");
+            println!("{}", pin.auth_url);
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                match api.plex_pin_check(pin.id, false).await.map_err(api_error)? {
+                    PlexPinState::Waiting => {}
+                    PlexPinState::Expired => bail!("the sign-in expired before it was allowed"),
+                    PlexPinState::Linked { account } => {
+                        if let Some(account) = account {
+                            println!("signed in as {account}");
+                        }
+                        break;
+                    }
+                }
+            }
+            api.plex_server_token_from_account(server.clone())
+                .await
+                .map_err(api_error)?;
+            println!("{server}'s token is the one Plex gave the account");
+        }
+        PlexAdmin::SyncDirection {
+            username,
+            server: Some(server),
+            direction: Some(direction),
+        } => {
+            api.user_plex_sync_set_direction(username.clone(), server.clone(), direction)
+                .await
+                .map_err(api_error)?;
+            println!("{username} syncs {} on {server}", direction_name(direction));
+        }
+        PlexAdmin::SyncDirection { username, .. } => {
+            let overview = api.plex_sync_overview().await.map_err(api_error)?;
+            let Some(user) = overview.users.iter().find(|u| u.username == username) else {
+                bail!("no user {username}");
+            };
+            for d in &user.directions {
+                println!(
+                    "{}  {}  {}",
+                    d.server,
+                    d.server_name,
+                    direction_name(d.direction)
+                );
+            }
+        }
+        PlexAdmin::Remove { server } => {
+            api.plex_server_remove(server.clone())
+                .await
+                .map_err(api_error)?;
+            println!("removed {server} and its sources; watch state is kept");
+        }
+    }
+    Ok(())
 }
 
 /// Playlists (PX-40), as the user who logs in sees them: their own,

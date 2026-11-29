@@ -162,6 +162,10 @@ async fn sensitive(root: &WsClient) -> Vec<(&'static str, Option<i32>)> {
             outcome(root.setting_unset("plex.token".into()).await),
         ),
         (
+            "plexServerTokenFromAccount",
+            outcome(root.plex_server_token_from_account("plex".into()).await),
+        ),
+        (
             "plexAccountTokenUse",
             outcome(
                 root.plex_account_token_use("http://10.9.9.9:32400".into())
@@ -413,9 +417,10 @@ async fn an_old_admin_session_still_makes_the_other_changes() {
         signed_in.err().map(code),
         Some(error_code::RECENT_SIGN_IN_REQUIRED)
     );
-    // A name sends nothing anywhere, and paths and removal send no token
-    // to a new place (finding 47). No Plex is set up here, so each fails
-    // on its own checks, not on the sign-in's age.
+    // A name sends nothing anywhere, and paths send no token to a new
+    // place (finding 47). No Plex is set up here, so each fails on its own
+    // checks, not on the sign-in's age. Removing a server removes its
+    // sources, and asks for a recent sign-in (P9-12).
     for (call, outcome) in [
         (
             "settingSet(plex.name)",
@@ -428,10 +433,6 @@ async fn an_old_admin_session_still_makes_the_other_changes() {
             root.plex_server_set_paths("nas".into(), Vec::new())
                 .await
                 .err(),
-        ),
-        (
-            "plexServerRemove",
-            root.plex_server_remove("nas".into()).await.err(),
         ),
     ] {
         assert_ne!(

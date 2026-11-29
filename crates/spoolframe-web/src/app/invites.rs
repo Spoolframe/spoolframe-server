@@ -2,8 +2,8 @@
 //! WebInviteReauth, WebInviteCreate, WebInviteResult and WebInvitesPhone
 //! boards lay it out: the invites that can still make an account, making
 //! one (its code shown once, with its QR code and link), revoking one, and
-//! the server's own link without a code. Below them, the guests: portable
-//! users granted access here (P7-06), who are no users of this server.
+//! the server's own link without a code. The guests they let in are on
+//! Sharing (P9-12).
 
 use dioxus::prelude::*;
 use spoolframe_admin_api::{
@@ -27,11 +27,6 @@ const CONFIRMING: &str = "making an invite: its code lets someone create an acco
 async fn invites() -> Result<Vec<InviteEntry>, ApiError> {
     let client = rpc::client().await?;
     client.invite_list().await.map_err(rpc::error)
-}
-
-async fn grants() -> Result<Vec<PortableGrant>, ApiError> {
-    let client = rpc::client().await?;
-    client.grant_list().await.map_err(rpc::error)
 }
 
 async fn server_link() -> Result<ServerLink, ApiError> {
@@ -131,7 +126,6 @@ pub fn Invites() -> Element {
                 "Used-up and expired invites drop off this list. Revoking stops the unused codes; accounts already made stay."
             }
             ShareServer { on_show: move |link: ServerLink| showing.set(Some(link)) }
-            Guests { toast }
         }
         if creating() {
             CreateInvite {
@@ -336,80 +330,9 @@ fn ShareServer(on_show: EventHandler<ServerLink>) -> Element {
 /// with their own identity, from their phone, and are not users of this
 /// server: they never show in Users and devices. Revoking ends their
 /// sessions at once.
-#[component]
-fn Guests(toast: Signal<Option<Said>>) -> Element {
-    let mut list = use_resource(grants);
-    let mut revoking = use_signal(|| None::<PortableGrant>);
-    let current = list.read().clone();
-    let Some(Ok(guests)) = current else {
-        return rsx! {};
-    };
-    if guests.is_empty() {
-        return rsx! {};
-    }
-    rsx! {
-        section { class: "table-card",
-            div { class: "flex flex-col gap-1 p-4",
-                b { class: "text-[15px]", "Guests with their own identity" }
-                span { class: "text-[13px] leading-normal text-ctp-subtext0",
-                    "They watch here as themselves, signed in from their own phone. This server keeps only their public id."
-                }
-            }
-            table { class: "table",
-                thead {
-                    tr {
-                        th { "Name" }
-                        th { "Fingerprint" }
-                        th { "Granted" }
-                        th { "Signed in" }
-                        th {}
-                    }
-                }
-                tbody {
-                    for guest in guests {
-                        tr { key: "{guest.id}",
-                            td {
-                                div { class: "invite-name",
-                                    span { class: "invite-icon", icons::User {} }
-                                    b { "{guest_name(&guest)}" }
-                                }
-                            }
-                            td { class: "quiet", "{guest.fingerprint}" }
-                            td { "{day_month(local(guest.granted_at))}" }
-                            td { "{guest.live_sessions}" }
-                            td { class: "end",
-                                button {
-                                    class: "btn-revoke",
-                                    onclick: {
-                                        let guest = guest.clone();
-                                        move |_| revoking.set(Some(guest.clone()))
-                                    },
-                                    "Revoke"
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(guest) = revoking() {
-            RevokeGrant {
-                guest,
-                on_done: move |said: Option<(bool, String)>| {
-                    revoking.set(None);
-                    if let Some((ok, text)) = said {
-                        say(toast, ok, text);
-                        list.restart();
-                    }
-                },
-            }
-        }
-    }
-}
-
 /// What a guest is called: the name they asked for, else their
 /// fingerprint.
-fn guest_name(guest: &PortableGrant) -> String {
+pub(super) fn guest_name(guest: &PortableGrant) -> String {
     guest
         .display_name
         .clone()
@@ -419,7 +342,10 @@ fn guest_name(guest: &PortableGrant) -> String {
 /// "Revoke Sam's access?". From a session signed in long ago, "Confirm
 /// it's you" first.
 #[component]
-fn RevokeGrant(guest: PortableGrant, on_done: EventHandler<Option<(bool, String)>>) -> Element {
+pub(super) fn RevokeGrant(
+    guest: PortableGrant,
+    on_done: EventHandler<Option<(bool, String)>>,
+) -> Element {
     let mut error = use_signal(|| None::<String>);
     let mut busy = use_signal(|| false);
     let confirming = use_signal(|| None::<String>);

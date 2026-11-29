@@ -2439,7 +2439,7 @@
   .lib-head,
   .lib-row {
     display: grid;
-    grid-template-columns: 20px 26px 36px minmax(0, 1fr) 120px 190px 130px 40px;
+    grid-template-columns: 20px 26px 36px minmax(0, 1fr) 110px 170px 200px 40px;
     gap: 12px;
     align-items: center;
     padding: 12px 16px;
@@ -2458,6 +2458,19 @@
   /* The board's 96px watch sync choice, and its 61px rows. */
   .lib-row .sync-select {
     width: 96px;
+  }
+  /* Who a source is shared with, and its Change link under it. */
+  .lib-shared {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  /* A meta library's sources: inside its card, no frame of their own. */
+  .lib-table-flat {
+    border: 0;
+    border-radius: 0;
+    background: transparent;
   }
   .lib-row .lib-what {
     line-height: 1.3;

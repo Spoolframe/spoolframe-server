@@ -47,6 +47,8 @@ mod playback;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod playlists;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod plex_servers;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod plex_sync;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod portable;
@@ -64,6 +66,8 @@ mod settings_layout;
 mod settings_marks;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod setup;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod sources;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod sso;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]

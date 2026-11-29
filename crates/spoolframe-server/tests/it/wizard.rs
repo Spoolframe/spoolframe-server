@@ -147,7 +147,7 @@ async fn a_wizard_stopped_after_the_plex_step_resumes_there_after_a_restart() {
 
 /// A stand-in plex.tv: PIN 77, approved at the second check, for the
 /// token `tok-123` of account `andrey`.
-async fn plex_tv() -> MockServer {
+pub(crate) async fn plex_tv() -> MockServer {
     let tv = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/api/v2/pins"))
@@ -402,7 +402,7 @@ async fn discovery_searches_from_the_port_the_setting_names_as_soon_as_it_change
 }
 
 /// A PMS that answers only with `token`, as `name`.
-async fn pms_wanting(name: &str, token: &str) -> MockServer {
+pub(crate) async fn pms_wanting(name: &str, token: &str) -> MockServer {
     let pms = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/"))
@@ -574,6 +574,103 @@ async fn signing_in_with_plex_to_add_another_server_takes_its_own_token_and_keep
     assert_eq!(kept, "tok-cabin");
     let first = std::fs::read_to_string(dir.as_ref().join("secrets/plex-token")).unwrap();
     assert_eq!(first, "tok-first");
+}
+
+/// A Plex server's token row's Sign in with Plex (P9-12): the token
+/// plex.tv hands the account for that server replaces a stale one, kept
+/// as a secret; before anyone signs in there is no account to take it
+/// from.
+#[tokio::test]
+async fn signing_in_with_plex_on_a_server_s_token_row_keeps_its_own_token() {
+    let tv = plex_tv().await;
+    let tower = pms_wanting("Tower", "tok-tower").await;
+    let port = tower.address().port();
+    Mock::given(method("GET"))
+        .and(path("/api/v2/resources"))
+        .and(header("X-Plex-Token", "tok-123"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "name": "Tower", "provides": "server", "clientIdentifier": "tower-machine",
+              "owned": true, "accessToken": "tok-tower",
+              "connections": [
+                { "uri": format!("https://127-0-0-1.abc.plex.direct:{port}"),
+                  "address": "127.0.0.1", "port": port, "local": true, "relay": false },
+              ] },
+        ])))
+        .mount(&tv)
+        .await;
+    let wizard = Wizard {
+        plex_tv: tv.uri().parse().unwrap(),
+        plex_app: "https://app.example".parse().unwrap(),
+        ..Wizard::default()
+    };
+    let (addr, dir) = served_with(
+        "plex-token-row",
+        &format!(r#"plex {{ url = "http://127.0.0.1:{port}"; }}"#),
+        wizard,
+    )
+    .await;
+    let root = root(addr).await;
+    root.setting_set("plex.token".into(), json!("tok-stale"))
+        .await
+        .unwrap();
+    assert!(!root.plex_status().await.unwrap().reachable);
+    assert_eq!(
+        code(
+            root.plex_server_token_from_account("plex".into())
+                .await
+                .unwrap_err()
+        ),
+        error_code::NOT_CONFIGURED
+    );
+
+    // Another admin cannot mint a token from root's sign-in (review of
+    // P9-12): theirs is their own, and lasts minutes.
+    root.user_add(spoolframe_admin_api::NewUser {
+        username: "carol".into(),
+        display_name: None,
+        password: "correct horse".into(),
+        role: spoolframe_admin_api::Role::Admin,
+    })
+    .await
+    .unwrap();
+    let carol = crate::plex_link::signed_in(addr, "carol", "correct horse").await;
+    let pin = root.plex_pin_begin().await.unwrap();
+    root.plex_pin_check(pin.id, false).await.unwrap();
+    root.plex_pin_check(pin.id, false).await.unwrap();
+    assert_eq!(
+        code(
+            carol
+                .plex_server_token_from_account("plex".into())
+                .await
+                .unwrap_err()
+        ),
+        error_code::NOT_CONFIGURED
+    );
+    root.plex_server_token_from_account("plex".into())
+        .await
+        .unwrap();
+    // One sign-in keeps one token: it is let go once used.
+    assert_eq!(
+        code(
+            root.plex_server_token_from_account("plex".into())
+                .await
+                .unwrap_err()
+        ),
+        error_code::NOT_CONFIGURED
+    );
+    let kept = std::fs::read_to_string(dir.as_ref().join("secrets/plex-token")).unwrap();
+    assert_eq!(kept, "tok-tower");
+    assert!(root.plex_status().await.unwrap().reachable);
+    let shown = serde_json::to_string(&root.libraries().await.unwrap()).unwrap();
+    assert!(!shown.contains("tok-tower"), "{shown}");
+    assert_eq!(
+        code(
+            root.plex_server_token_from_account("nas".into())
+                .await
+                .unwrap_err()
+        ),
+        error_code::INVALID_INPUT
+    );
 }
 
 /// A stand-in PMS that answers anyone, token or not, and keeps what it

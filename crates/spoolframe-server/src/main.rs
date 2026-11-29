@@ -157,7 +157,10 @@ unsafe impl std::alloc::GlobalAlloc for Allocator {
     }
 }
 
-use admin_cli::{GrantCommand, InviteCommand, PlaylistCommand, SubtitleCommand, UserCommand};
+use admin_cli::{
+    GrantCommand, InviteCommand, PlaylistCommand, PlexAdmin, SourceCommand, SubtitleCommand,
+    UserCommand,
+};
 
 /// How many items per library the startup check samples.
 const STARTUP_SAMPLE: u32 = 5;
@@ -259,6 +262,13 @@ enum Command {
         #[command(subcommand)]
         command: GrantCommand,
     },
+    /// The sources of Movies, Shows and Music, and who each is shared with
+    /// (P9-12), through the running server's admin API, logged in as an
+    /// admin.
+    Source {
+        #[command(subcommand)]
+        command: SourceCommand,
+    },
     /// List playlists, and set or remove one's cover (PX-53), through the
     /// running server's admin API, logged in as the user whose they are.
     Playlist {
@@ -358,6 +368,29 @@ enum PlexCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// The Plex servers added, whether each answers and has a token,
+    /// through the running server.
+    Servers,
+    /// Sign in with Plex and keep the token Plex gives the account for a
+    /// server as that server's (P9-12): prints an address to open, and
+    /// waits until the sign-in is allowed there.
+    SignIn {
+        /// The server's id, as `plex servers` lists it.
+        server: String,
+    },
+    /// A person's watch sync direction on each Plex server; with a server
+    /// and a direction (`off`, `to-plex`, `from-plex` or `both`), sets it
+    /// there.
+    SyncDirection {
+        username: String,
+        #[arg(requires = "direction")]
+        server: Option<String>,
+        #[arg(value_parser = admin_cli::sync_direction)]
+        direction: Option<spoolframe_admin_api::SyncDirection>,
+    },
+    /// Remove a Plex server and its sources. Watch state is kept, and
+    /// nothing changes in Plex.
+    Remove { server: String },
 }
 
 fn main() -> Result<()> {
@@ -670,6 +703,9 @@ async fn serve(cli: Cli, hardened: harden::Filter) -> Result<Option<RestartMode>
             admin_cli::invite(config.admin.listen()?, command).await
         }
         Some(Command::Grant { command }) => admin_cli::grant(config.admin.listen()?, command).await,
+        Some(Command::Source { command }) => {
+            admin_cli::source(config.admin.listen()?, command).await
+        }
         Some(Command::Playlist { command }) => {
             admin_cli::playlist(config.admin.listen()?, command).await
         }
@@ -697,6 +733,26 @@ async fn serve(cli: Cli, hardened: harden::Filter) -> Result<Option<RestartMode>
         Some(Command::Plex {
             command: PlexCommand::SyncWatch { user, dry_run },
         }) => admin_cli::plex_sync(config.admin.listen()?, user, dry_run).await,
+        Some(Command::Plex { command }) => {
+            let admin = match command {
+                PlexCommand::Servers => PlexAdmin::Servers,
+                PlexCommand::SignIn { server } => PlexAdmin::SignIn { server },
+                PlexCommand::SyncDirection {
+                    username,
+                    server,
+                    direction,
+                } => PlexAdmin::SyncDirection {
+                    username,
+                    server,
+                    direction,
+                },
+                PlexCommand::Remove { server } => PlexAdmin::Remove { server },
+                PlexCommand::CheckPaths { .. } | PlexCommand::SyncWatch { .. } => {
+                    unreachable!("matched above")
+                }
+            };
+            admin_cli::plex_admin(config.admin.listen()?, admin).await
+        }
         Some(Command::Media {
             command: MediaCommand::Probe { id },
         }) => {
@@ -982,6 +1038,11 @@ async fn run(
     let store = Store::open(state_dir).await?;
     // Closed last, as the server stops.
     let database = store.clone();
+    // P9-12: who may see each source, and rows for new ones as the
+    // catalog changes.
+    let sharing =
+        spoolframe_server::sharing::Sharing::load(store.clone(), Some(live.clone())).await?;
+    tokio::spawn(sharing.clone().follow_catalog());
     let artwork_dir = state_dir.join("cache").join("artwork");
     let mut artwork = ArtworkCache::open(&artwork_dir, config.artwork.tiers(), catalog.clone())
         .await
@@ -1132,6 +1193,9 @@ async fn run(
         wizard.plex_site(),
         configured_owner(config, auth.store()).await?,
     ));
+    // Before the first sync after the upgrade to per-person directions:
+    // each linked person syncs as the config did (review of P9-12).
+    spoolframe_server::plex_sync_seed::seed(config, &accounts).await?;
     // Always: a server set up in the wizard, or a user who links, syncs
     // without a restart.
     let plex_sync = Arc::new(WatchSync::new(
@@ -1367,6 +1431,7 @@ async fn run(
             optimized: Some(pool.clone()),
             federation: federation.clone(),
             downloads: Some(downloads.clone()),
+            sharing: Some(sharing.clone()),
         },
         admin_origins,
         admin_proxies,
@@ -1418,6 +1483,7 @@ async fn run(
             uplink: uplink.clone(),
             http_playback,
             federation,
+            sharing: sharing.clone(),
         },
     )
     .await?;

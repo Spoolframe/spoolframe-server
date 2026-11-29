@@ -6,8 +6,9 @@ use std::cell::RefCell;
 
 use dioxus::prelude::*;
 use spoolframe_admin_api::{
-    AdminApiClient, LibrariesOverview, LibraryEntry, LibraryKind, LibraryPathCheck, MeApiClient,
-    PathMappingEntry, PlexServerEntry, PlexStatus, SyncDirection,
+    AdminApiClient, FederationApiClient, LibrariesOverview, LibraryEntry, LibraryKind,
+    LibraryPathCheck, MeApiClient, PathMappingEntry, PeerEntry, PlexServerEntry, PlexStatus, Role,
+    SourceSharingChange, SyncDirection,
 };
 
 use super::admin::{Said, Toast, say, sleep};
@@ -16,12 +17,14 @@ use super::wizard::{Account, AccountPanel, sign_in_with_plex};
 use super::{Alert, Field, Route, icons, rpc};
 use crate::libraries::{
     DropLine, FILES_HERE, PathCell, REMOTE_NOTE, add_label, added_text, down, down_text, drop_line,
-    dropped_at, items_line, local_path, path_cell, refusals, remote, sample_line, section_line,
-    source_line, with_path,
+    dropped_at, items_line, kind_title, local_path, path_cell, refusals, remote, sample_line,
+    section_line, with_path,
 };
 use crate::logic::{ApiError, host_port};
-use crate::plex_sync::{
-    DIRECTIONS, direction_changed, direction_name, direction_of, direction_value,
+use crate::plex_sync::direction_changed;
+use crate::sources::{
+    KINDS, excluded, moved_within, of_kind, shared_with, sheet_summary, source_line, sources_line,
+    tick_of,
 };
 
 thread_local! {
@@ -55,10 +58,13 @@ fn KindIcon(kind: LibraryKind) -> Element {
 #[component]
 pub fn Libraries() -> Element {
     let mut list = use_resource(overview);
+    // The live pairs, while federation is on: what a source's sharing
+    // names. `None` with it off.
+    let pairs = use_resource(live_pairs);
     let toast = use_signal(|| None::<Said>);
     let mut renaming = use_signal(|| None::<LibraryEntry>);
     let mut removing = use_signal(|| None::<LibraryEntry>);
-    let mut mapping = use_signal(|| None::<LibraryEntry>);
+    let mut sharing = use_signal(|| None::<LibraryEntry>);
     let mut menu = use_signal(|| None::<String>);
     // The row being dragged to a new place, and the row it is over.
     let mut dragged = use_signal(|| None::<usize>);
@@ -113,7 +119,13 @@ pub fn Libraries() -> Element {
         });
     });
     let current = list.read().clone();
-    let synced = move |library: LibraryEntry, sync: SyncDirection| {
+    let federation = matches!(&*pairs.read(), Some(Some(_)));
+    let excluded = move |(library, out): (LibraryEntry, bool)| {
+        let sync = if out {
+            SyncDirection::Off
+        } else {
+            SyncDirection::Both
+        };
         spawn(async move {
             let done = async {
                 let client = rpc::client().await?;
@@ -130,7 +142,7 @@ pub fn Libraries() -> Element {
             list.restart();
         });
     };
-    let moved = move |id: String, position: u32| {
+    let moved = move |(id, position): (String, u32)| {
         spawn(async move {
             let done = async {
                 let client = rpc::client().await?;
@@ -147,16 +159,10 @@ pub fn Libraries() -> Element {
         div { class: "flex flex-col gap-[22px]",
             div { class: "page-head",
                 h1 { class: "page-title page-title-admin", "Libraries" }
-                if current.as_ref().is_some_and(|c| c.as_ref().is_ok_and(|o| !o.locked)) {
-                    Link { class: "btn-add", to: Route::AddLibrary { back: String::new() },
-                        icons::Plus { size: 16 }
-                        "Add a library"
-                    }
-                }
             }
-            super::playlists::LibrariesTabs { playlists: false }
+            super::playlists::LibrariesTabs { here: "libraries" }
             p { class: "lede m-0 max-w-[760px]",
-                "What apps show, in this order. Each library comes from a source; today that's one library of a Plex server. Watch sync keeps each linked person's watched state in step with their own Plex account."
+                "Apps see three libraries: Movies, Shows and Music. Each one merges its sources, libraries of a Plex server. A new source is shared with everyone and with paired servers; you can narrow any source to some people."
             }
             match current {
                 None => rsx! { p { class: "text-ctp-subtext0", "Loading…" } },
@@ -164,13 +170,12 @@ pub fn Libraries() -> Element {
                     Alert { text: format!("Couldn't load the libraries: {}", error.explain()) }
                 },
                 Some(Ok(o)) => {
-                    // By row, for a drop: the dragged row's library.
-                    let order: Vec<String> = o.libraries.iter().map(|l| l.id.clone()).collect();
+                    let all = o.libraries.clone();
                     rsx! {
                     if o.locked {
                         div { class: "alert alert-info", role: "note",
                             icons::Lock { size: 16 }
-                            span { "The server's config file sets the libraries, and is locked: change them there." }
+                            span { "Sources and their order are set in the server's config file, which is locked: change them there." }
                         }
                     }
                     for (name, libraries) in down(&o) {
@@ -181,144 +186,140 @@ pub fn Libraries() -> Element {
                             on_check: move |_| list.restart(),
                         }
                     }
-                    if o.libraries.is_empty() {
-                        section { class: "card empty",
-                            icons::Film { size: 40 }
-                            b { "No libraries yet" }
-                            span { "Apps have nothing to show until you add one." }
-                            if !o.locked {
-                                Link { class: "btn-dialog btn-dialog-primary", to: Route::AddLibrary { back: String::new() },
-                                    icons::Plus { size: 16 }
-                                    "Add a library"
+                    // Where search and commands takes `libraries` and
+                    // `plex.servers`: their sources are these.
+                    span { id: "setting-libraries", class: "hidden" }
+                    span { id: "setting-plex-servers", class: "hidden" }
+                    for kind in KINDS {
+                        section { key: "{kind_title(kind)}", class: "card", aria_label: "{kind_title(kind)}",
+                            div { class: "card-head flex-wrap",
+                                span { class: "flex flex-col gap-0.5",
+                                    h2 { "{kind_title(kind)}" }
+                                    span { class: "text-xs text-ctp-subtext0", "{sources_line(of_kind(&all, kind).len())}" }
                                 }
-                            }
-                        }
-                    } else {
-                        section { class: "lib-table",
-                            // Where search and commands takes `libraries`
-                            // and `plex.servers`: their libraries are these.
-                            span { id: "setting-libraries", class: "hidden" }
-                            span { id: "setting-plex-servers", class: "hidden" }
-                            div { class: "lib-head",
-                                span {}
-                                span {}
-                                span {}
-                                span { "Library" }
-                                span { "Items" }
-                                span { "Paths" }
-                                span { "Watch sync" }
-                                span {}
-                            }
-                            for (i, library) in o.libraries.iter().cloned().enumerate() {
-                                LibraryRow {
-                                    key: "{library.id}",
-                                    reachable: o.servers.iter().any(|s| s.id == library.server && s.status.reachable),
-                                    first: i == 0,
-                                    last: i + 1 == o.libraries.len(),
-                                    locked: o.locked,
-                                    dragging: dragged().is_some(),
-                                    dragged: dragged() == Some(i),
-                                    line: match (dragged(), over()) {
-                                        (Some(from), Some(at)) if at == i => drop_line(from, i),
-                                        _ => None,
-                                    },
-                                    on_drag_start: move |_| {
-                                        menu.set(None);
-                                        dragged.set(Some(i));
-                                    },
-                                    on_drag_over: move |_| {
-                                        if over() != Some(i) {
-                                            over.set(Some(i));
-                                        }
-                                    },
-                                    on_drop: {
-                                        let order = order.clone();
-                                        move |_| {
-                                            if let Some(from) = dragged.take()
-                                                && let (Some(position), Some(id)) = (dropped_at(from, i), order.get(from))
-                                            {
-                                                moved(id.clone(), position);
-                                            }
-                                            over.set(None);
-                                        }
-                                    },
-                                    on_drag_end: move |_| {
-                                        dragged.set(None);
-                                        over.set(None);
-                                    },
-                                    menu_open: menu() == Some(library.id.clone()),
-                                    on_menu: {
-                                        let id = library.id.clone();
-                                        move |_| {
-                                            let open = menu() == Some(id.clone());
-                                            menu.set((!open).then(|| id.clone()));
-                                        }
-                                    },
-                                    on_up: {
-                                        let id = library.id.clone();
-                                        move |_| moved(id.clone(), (i as u32).saturating_sub(1))
-                                    },
-                                    on_down: {
-                                        let id = library.id.clone();
-                                        move |_| moved(id.clone(), i as u32 + 1)
-                                    },
-                                    on_rename: {
-                                        let library = library.clone();
-                                        move |_| {
-                                            menu.set(None);
-                                            renaming.set(Some(library.clone()));
-                                        }
-                                    },
-                                    on_paths: {
-                                        let library = library.clone();
-                                        move |_| {
-                                            menu.set(None);
-                                            mapping.set(Some(library.clone()));
-                                        }
-                                    },
-                                    on_remove: {
-                                        let library = library.clone();
-                                        move |_| {
-                                            menu.set(None);
-                                            removing.set(Some(library.clone()));
-                                        }
-                                    },
-                                    on_sync: {
-                                        let library = library.clone();
-                                        move |sync| synced(library.clone(), sync)
-                                    },
-                                    library,
-                                }
-                            }
-                        }
-                        if !o.chosen {
-                            span { class: "hint",
-                                "For now, every library of the first Plex server is served, under Plex's names. Your first change here keeps them all as your list of libraries, then makes the change."
-                            }
-                        }
-                        div { class: "sync-grid",
-                            super::plex::SyncPanel { toast }
-                            super::plex::SyncExplained {}
-                        }
-                        // What paired servers share (P8-02): nothing with
-                        // federation off.
-                        super::paired::PairedServers {}
-                    }
-                    if let Some(library) = mapping() {
-                        if let Some(server) = o.servers.iter().find(|s| s.id == library.server).cloned() {
-                            PathMapping {
-                                library,
-                                server,
-                                on_done: move |said: Option<(bool, String)>| {
-                                    mapping.set(None);
-                                    if let Some((ok, text)) = said {
-                                        say(toast, ok, text);
-                                        list.restart();
+                                if !o.locked {
+                                    Link { class: "btn", to: Route::AddLibrary { back: String::new() },
+                                        icons::Plus { size: 15 }
+                                        "Add a source"
                                     }
-                                },
+                                }
+                            }
+                            if !of_kind(&all, kind).is_empty() {
+                                div { class: "lib-table lib-table-flat",
+                                    div { class: "lib-head",
+                                        span {}
+                                        span {}
+                                        span {}
+                                        span { "Source" }
+                                        span { "On disk" }
+                                        span { "Status" }
+                                        span { "Shared with" }
+                                        span {}
+                                    }
+                                    for (i, library) in of_kind(&all, kind) {
+                                        SourceRow {
+                                            key: "{library.id}",
+                                            reachable: o.servers.iter().any(|s| s.id == library.server && s.status.reachable),
+                                            up: moved_within(&all, i, true),
+                                            down: moved_within(&all, i, false),
+                                            locked: o.locked,
+                                            federation,
+                                            dragging: dragged().is_some(),
+                                            dragged: dragged() == Some(i),
+                                            line: match (dragged(), over()) {
+                                                (Some(from), Some(at)) if at == i => drop_line(from, i),
+                                                _ => None,
+                                            },
+                                            on_drag_start: move |_| {
+                                                menu.set(None);
+                                                dragged.set(Some(i));
+                                            },
+                                            on_drag_over: move |_| {
+                                                if over() != Some(i) {
+                                                    over.set(Some(i));
+                                                }
+                                            },
+                                            on_drop: {
+                                                let all = all.clone();
+                                                move |_| {
+                                                    // Only among the sources of one library.
+                                                    if let Some(from) = dragged.take()
+                                                        && all.get(from).is_some_and(|l| l.kind == kind)
+                                                        && let (Some(position), Some(source)) = (dropped_at(from, i), all.get(from))
+                                                    {
+                                                        moved((source.id.clone(), position));
+                                                    }
+                                                    over.set(None);
+                                                }
+                                            },
+                                            on_drag_end: move |_| {
+                                                dragged.set(None);
+                                                over.set(None);
+                                            },
+                                            menu_open: menu() == Some(library.id.clone()),
+                                            on_menu: {
+                                                let id = library.id.clone();
+                                                move |_| {
+                                                    let open = menu() == Some(id.clone());
+                                                    menu.set((!open).then(|| id.clone()));
+                                                }
+                                            },
+                                            on_move: {
+                                                let id = library.id.clone();
+                                                move |position: u32| moved((id.clone(), position))
+                                            },
+                                            on_rename: {
+                                                let library = library.clone();
+                                                move |_| {
+                                                    menu.set(None);
+                                                    renaming.set(Some(library.clone()));
+                                                }
+                                            },
+                                            on_share: {
+                                                let library = library.clone();
+                                                move |_| {
+                                                    menu.set(None);
+                                                    sharing.set(Some(library.clone()));
+                                                }
+                                            },
+                                            on_remove: {
+                                                let library = library.clone();
+                                                move |_| {
+                                                    menu.set(None);
+                                                    removing.set(Some(library.clone()));
+                                                }
+                                            },
+                                            on_exclude: {
+                                                let library = library.clone();
+                                                move |out: bool| excluded((library.clone(), out))
+                                            },
+                                            library,
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
+                    if !o.chosen {
+                        span { class: "hint",
+                            "For now, every library of the first Plex server is a source, under Plex's name. Your first change here keeps them all as your sources, then makes the change."
+                        }
+                    }
+                    section { class: "card",
+                        div { class: "card-body",
+                            span { class: "text-sm",
+                                "Which Plex libraries are sources, and where their files are on this server (path mapping), are set on each Plex server's page."
+                            }
+                            Link { class: "lib-name inline-flex items-center gap-1", to: Route::PlexServers {},
+                                "Plex servers"
+                                icons::ChevronRight { size: 15 }
+                            }
+                        }
+                    }
+                    // What paired servers share (P8-02), their own rows,
+                    // never merged into these (owner's rule): nothing with
+                    // federation off.
+                    super::paired::PairedServers {}
                     }
                 }
             }
@@ -347,20 +348,34 @@ pub fn Libraries() -> Element {
                 },
             }
         }
-        // The first Plex server's path mapping, moved here from Settings ›
-        // Paths: where each Plex library's files are on this server. It
-        // keeps its own Save, as it checks the files after it.
-        section { class: "card mt-6", aria_label: "Path mapping",
-            div { class: "card-body form gap-[18px]",
-                div { class: "flex flex-col gap-1",
-                    h2 { class: "m-0 text-lg font-semibold", "Path mapping" }
-                    p { class: "m-0 text-sm text-ctp-subtext0", "Where each Plex library’s files are on this server." }
-                }
-                super::wizard::PathsForm { mode: super::wizard::Mode::Settings, on_done: move |_| list.restart() }
+        if let Some(library) = sharing() {
+            ShareSource {
+                library,
+                pairs: pairs.read().clone().flatten(),
+                on_done: move |said: Option<(bool, String)>| {
+                    sharing.set(None);
+                    if let Some((ok, text)) = said {
+                        say(toast, ok, text);
+                        list.restart();
+                    }
+                },
             }
         }
         Toast { said: toast }
     }
+}
+
+/// The live paired servers, while federation is on; `None` with it off
+/// (or not answering), when a source's sharing names no pairs.
+async fn live_pairs() -> Option<Vec<PeerEntry>> {
+    let client = rpc::client().await.ok()?;
+    let peers = client.peer_list().await.ok()?;
+    Some(
+        peers
+            .into_iter()
+            .filter(|p| p.revoked_at.is_none())
+            .collect(),
+    )
 }
 
 /// WebLibrariesStates, 4: a Plex server that is down, and its libraries.
@@ -385,14 +400,18 @@ fn DownCard(name: String, text: String, on_check: EventHandler<()>) -> Element {
     }
 }
 
+/// One source in its library's card (WebMetaLibraries), with its menu
+/// (WebSourceStates 1).
 #[component]
 #[allow(clippy::too_many_arguments)]
-fn LibraryRow(
+fn SourceRow(
     library: LibraryEntry,
     reachable: bool,
-    first: bool,
-    last: bool,
+    /// Where moving it up or down among its library's sources puts it.
+    up: Option<u32>,
+    down: Option<u32>,
     locked: bool,
+    federation: bool,
     /// A row, any of them, is being dragged; this one, and the line a
     /// drop on this one would land on.
     dragging: bool,
@@ -404,18 +423,16 @@ fn LibraryRow(
     on_drop: EventHandler<()>,
     on_drag_end: EventHandler<()>,
     on_menu: EventHandler<()>,
-    on_up: EventHandler<()>,
-    on_down: EventHandler<()>,
+    on_move: EventHandler<u32>,
     on_rename: EventHandler<()>,
-    on_paths: EventHandler<()>,
+    on_share: EventHandler<()>,
     on_remove: EventHandler<()>,
-    on_sync: EventHandler<SyncDirection>,
+    on_exclude: EventHandler<bool>,
 ) -> Element {
     let cell = path_cell(&library, reachable);
     let off = matches!(cell, PathCell::Unavailable(_));
     // Draggable only from the grip: a row that always were would take
-    // the drag from its link and its select. The arrows stay for the
-    // keyboard.
+    // the drag from its link. The arrows stay for the keyboard.
     let mut armed = use_signal(|| false);
     let class = [
         Some("lib-row"),
@@ -432,6 +449,7 @@ fn LibraryRow(
     .collect::<Vec<_>>()
     .join(" ");
     let name = library.name.clone();
+    let out = excluded(&library);
     rsx! {
         div {
             class: "{class}",
@@ -472,14 +490,22 @@ fn LibraryRow(
             span { class: "lib-move",
                 button {
                     aria_label: "Move {library.name} up",
-                    disabled: first || locked,
-                    onclick: move |_| on_up.call(()),
+                    disabled: up.is_none() || locked,
+                    onclick: move |_| {
+                        if let Some(at) = up {
+                            on_move.call(at);
+                        }
+                    },
                     icons::ChevronUp {}
                 }
                 button {
                     aria_label: "Move {library.name} down",
-                    disabled: last || locked,
-                    onclick: move |_| on_down.call(()),
+                    disabled: down.is_none() || locked,
+                    onclick: move |_| {
+                        if let Some(at) = down {
+                            on_move.call(at);
+                        }
+                    },
                     icons::ChevronDown {}
                 }
             }
@@ -515,20 +541,10 @@ fn LibraryRow(
                     PathCell::Unknown => rsx! { span { class: "text-ctp-subtext0", "—" } },
                 }
             }
-            span { class: "lib-sync",
-                select {
-                    class: "sync-select",
-                    aria_label: "Watch sync of {library.name}",
-                    disabled: locked,
-                    value: "{direction_value(library.sync)}",
-                    onchange: move |e| {
-                        if let Some(sync) = direction_of(&e.value()) {
-                            on_sync.call(sync);
-                        }
-                    },
-                    for d in DIRECTIONS {
-                        option { value: "{direction_value(d)}", selected: d == library.sync, "{direction_name(d)}" }
-                    }
+            span { class: "lib-sync lib-shared",
+                span { class: "text-[13px]", "{shared_with(library.sharing.as_ref(), federation)}" }
+                if !locked && library.sharing.is_some() {
+                    button { class: "lib-name text-xs text-left", onclick: move |_| on_share.call(()), "Change" }
                 }
             }
             span { class: "relative",
@@ -544,8 +560,18 @@ fn LibraryRow(
                 if menu_open {
                     div { class: "row-menu", role: "menu",
                         button { role: "menuitem", onclick: move |_| on_rename.call(()), icons::Pencil {} "Rename" }
-                        button { role: "menuitem", disabled: !reachable, onclick: move |_| on_paths.call(()), icons::Link {} "Path mapping" }
-                        button { role: "menuitem", class: "danger", onclick: move |_| on_remove.call(()), icons::CircleX { size: 15 } "Remove" }
+                        button {
+                            role: "menuitemcheckbox",
+                            aria_checked: "{out}",
+                            onclick: move |_| on_exclude.call(!out),
+                            icons::RotateCcw { size: 15 }
+                            "Exclude from Plex sync"
+                            span { class: "switch ml-auto", aria_hidden: "true", aria_checked: "{out}" }
+                        }
+                        if library.sharing.is_some() {
+                            button { role: "menuitem", onclick: move |_| on_share.call(()), icons::Users { size: 15 } "Sharing" }
+                        }
+                        button { role: "menuitem", class: "danger", onclick: move |_| on_remove.call(()), icons::Trash { size: 15 } "Remove" }
                     }
                 }
             }
@@ -553,7 +579,7 @@ fn LibraryRow(
     }
 }
 
-/// WebLibrariesStates, 1.
+/// WebSourceStates, 3.
 #[component]
 fn RenameLibrary(library: LibraryEntry, on_done: EventHandler<Option<(bool, String)>>) -> Element {
     let name = use_signal(|| library.name.clone());
@@ -588,10 +614,10 @@ fn RenameLibrary(library: LibraryEntry, on_done: EventHandler<Option<(bool, Stri
             form { class: "dialog w-[440px]", role: "dialog", onsubmit: submit,
                 div { class: "dialog-head",
                     icons::Pencil { size: 22 }
-                    h1 { "Rename library" }
+                    h1 { "Rename source" }
                 }
-                Field { label: "Name in Spoolframe", value: name }
                 span { class: "hint", "Only Spoolframe's name changes. Plex keeps calling it {plex}." }
+                Field { label: "Name in Spoolframe", value: name }
                 if let Some(text) = error() {
                     Alert { text }
                 }
@@ -604,47 +630,252 @@ fn RenameLibrary(library: LibraryEntry, on_done: EventHandler<Option<(bool, Stri
     }
 }
 
-/// WebLibrariesStates, 2.
+/// WebSourceStates, 5: removing a Plex source, after a recent sign-in.
 #[component]
 fn RemoveLibrary(library: LibraryEntry, on_done: EventHandler<Option<(bool, String)>>) -> Element {
     let mut error = use_signal(|| None::<String>);
     let mut busy = use_signal(|| false);
-    let id = library.id.clone();
-    let name = library.name.clone();
-    let remove = move |_| {
-        busy.set(true);
-        let (id, name) = (id.clone(), name.clone());
-        spawn(async move {
-            let removed = async {
-                let client = rpc::client().await?;
-                client.library_remove(id).await.map_err(rpc::error)
-            };
-            match removed.await {
-                Ok(()) => on_done.call(Some((true, format!("{name} removed · watch state kept")))),
-                Err(e) => error.set(Some(e.explain())),
-            }
-            busy.set(false);
-        });
+    let confirming = use_signal(|| None::<String>);
+    let attempt = {
+        let (id, name) = (library.id.clone(), library.name.clone());
+        use_callback(move |()| {
+            busy.set(true);
+            let (id, name) = (id.clone(), name.clone());
+            spawn(async move {
+                let removed = async {
+                    let client = rpc::client().await?;
+                    client.library_remove(id).await.map_err(rpc::error)
+                };
+                match removed.await {
+                    Ok(()) => {
+                        on_done.call(Some((true, format!("{name} removed · watch state kept"))))
+                    }
+                    Err(e) => {
+                        if !asks_to_confirm(&e, confirming, &format!("removing {name}")) {
+                            error.set(Some(e.explain()));
+                        }
+                    }
+                }
+                busy.set(false);
+            });
+        })
     };
+    let kind = kind_title(library.kind);
     rsx! {
         div { class: "scrim",
             section { class: "dialog w-[440px]", role: "dialog",
                 div { class: "dialog-head dialog-head-danger",
-                    icons::CircleX { size: 22 }
+                    icons::Trash { size: 22 }
                     h1 { "Remove {library.name}?" }
                 }
                 p {
-                    "Apps stop showing it. Watched state and progress are kept, so adding it back later picks up where everyone left off. Nothing changes in Plex."
+                    "{kind} stops showing what only this source has. Watch state is kept, so adding it back later picks up where everyone left off. Nothing changes in Plex."
                 }
                 if let Some(text) = error() {
                     Alert { text }
                 }
                 div { class: "dialog-actions",
                     button { class: "btn-dialog btn-dialog-grey", onclick: move |_| on_done.call(None), "Cancel" }
-                    button { class: "btn-dialog btn-dialog-outline text-ctp-red", disabled: busy(), onclick: remove, "Remove" }
+                    button { class: "btn-dialog btn-dialog-outline text-ctp-red", disabled: busy(), onclick: move |_| attempt.call(()), "Remove" }
                 }
             }
         }
+        ConfirmItsYou { asking: confirming, on_confirmed: move |_| attempt.call(()) }
+    }
+}
+
+/// WebSourceStates, 7: who a source is shared with, on this server and
+/// among the paired servers, saved after a recent sign-in.
+#[component]
+fn ShareSource(
+    library: LibraryEntry,
+    /// The live pairs; `None` with federation off.
+    pairs: Option<Vec<PeerEntry>>,
+    on_done: EventHandler<Option<(bool, String)>>,
+) -> Element {
+    let shared = library.sharing.clone().unwrap_or_default();
+    let users = use_resource(|| async {
+        let client = rpc::client().await?;
+        client.user_list().await.map_err(rpc::error)
+    });
+    let mut everyone = use_signal(|| shared.everyone);
+    // Accounts by username, guests by principal: someone the sheet does
+    // not list (an account gone) stays as they were.
+    let mut people = use_signal(|| shared.people.iter().map(tick_of).collect::<Vec<_>>());
+    let guests = use_resource(|| async {
+        let client = rpc::client().await?;
+        client.grant_list().await.map_err(rpc::error)
+    });
+    let mut paired = use_signal(|| {
+        shared
+            .pairs
+            .iter()
+            .map(|p| p.peer.clone())
+            .collect::<Vec<_>>()
+    });
+    let mut error = use_signal(|| None::<String>);
+    let mut busy = use_signal(|| false);
+    let confirming = use_signal(|| None::<String>);
+    let federation = pairs.is_some();
+    let attempt = {
+        let (id, name) = (library.id.clone(), library.name.clone());
+        use_callback(move |()| {
+            busy.set(true);
+            let (id, name) = (id.clone(), name.clone());
+            let change = SourceSharingChange {
+                everyone: everyone(),
+                people: people(),
+                pairs: if federation { Some(paired()) } else { None },
+            };
+            spawn(async move {
+                let set = async {
+                    let client = rpc::client().await?;
+                    client
+                        .source_sharing_set(id, change)
+                        .await
+                        .map_err(rpc::error)
+                };
+                match set.await {
+                    Ok(_) => on_done.call(Some((true, format!("{name}'s sharing saved")))),
+                    Err(e) => {
+                        if !asks_to_confirm(&e, confirming, &format!("changing who sees {name}")) {
+                            error.set(Some(e.explain()));
+                        }
+                    }
+                }
+                busy.set(false);
+            });
+        })
+    };
+    let names_of = |ids: &[String], all: &[PeerEntry]| -> Vec<String> {
+        all.iter()
+            .filter(|p| ids.contains(&p.id))
+            .map(|p| p.name.clone())
+            .collect()
+    };
+    let summary = sheet_summary(
+        &library.name,
+        library.kind,
+        everyone(),
+        &people(),
+        &names_of(&paired(), pairs.as_deref().unwrap_or_default()),
+    );
+    rsx! {
+        div { class: "scrim",
+            section { class: "dialog w-[520px]", role: "dialog",
+                div { class: "dialog-head",
+                    icons::Users { size: 22 }
+                    h1 { "Share {library.name}" }
+                }
+                div { class: "row",
+                    span { class: "row-what",
+                        b { "Everyone" }
+                        span { class: "row-sub", "On: every user and guest, also people added later. Off: only the people ticked below." }
+                    }
+                    button {
+                        class: "switch",
+                        r#type: "button",
+                        role: "switch",
+                        aria_checked: "{everyone()}",
+                        aria_label: "Share {library.name} with everyone",
+                        onclick: move |_| everyone.set(!everyone()),
+                    }
+                }
+                if !everyone() {
+                    span { class: "text-xs font-bold uppercase tracking-[0.05em] text-ctp-subtext0", "People" }
+                    match &*users.read() {
+                        None => rsx! { span { class: "hint", "Loading…" } },
+                        Some(Err(e)) => rsx! { Alert { text: e.explain() } },
+                        Some(Ok(all)) => rsx! {
+                            div { class: "flex flex-wrap gap-x-4 gap-y-2",
+                                // Admins see every source: none to tick.
+                                for user in all.iter().filter(|u| u.role != Role::Admin && !u.disabled).cloned() {
+                                    label { key: "{user.username}", class: "flex items-center gap-2 text-sm",
+                                        input {
+                                            r#type: "checkbox",
+                                            checked: people().contains(&user.username),
+                                            onchange: {
+                                                let username = user.username.clone();
+                                                move |e: FormEvent| {
+                                                    let mut now = people();
+                                                    now.retain(|u| u != &username);
+                                                    if e.checked() {
+                                                        now.push(username.clone());
+                                                    }
+                                                    people.set(now);
+                                                }
+                                            },
+                                        }
+                                        "{user.display_name.clone().unwrap_or(user.username.clone())}"
+                                    }
+                                }
+                                // Guests with their own identity (P7-06).
+                                if let Some(Ok(guests)) = &*guests.read() {
+                                    for guest in guests.clone() {
+                                        label { key: "{guest.id}", class: "flex items-center gap-2 text-sm",
+                                            input {
+                                                r#type: "checkbox",
+                                                checked: people().contains(&format!("portable:{}", guest.id)),
+                                                onchange: {
+                                                    let tick = format!("portable:{}", guest.id);
+                                                    move |e: FormEvent| {
+                                                        let mut now = people();
+                                                        now.retain(|u| u != &tick);
+                                                        if e.checked() {
+                                                            now.push(tick.clone());
+                                                        }
+                                                        people.set(now);
+                                                    }
+                                                },
+                                            }
+                                            "{guest.display_name.clone().unwrap_or(guest.fingerprint.clone())}"
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    }
+                }
+                if let Some(all) = pairs.clone() {
+                    span { class: "text-xs font-bold uppercase tracking-[0.05em] text-ctp-subtext0", "Paired servers" }
+                    if all.is_empty() {
+                        span { class: "hint", "No paired servers." }
+                    }
+                    div { class: "flex flex-wrap gap-x-4 gap-y-2",
+                        for peer in all {
+                            label { key: "{peer.id}", class: "flex items-center gap-2 text-sm",
+                                input {
+                                    r#type: "checkbox",
+                                    checked: paired().contains(&peer.id),
+                                    onchange: {
+                                        let id = peer.id.clone();
+                                        move |e: FormEvent| {
+                                            let mut now = paired();
+                                            now.retain(|p| p != &id);
+                                            if e.checked() {
+                                                now.push(id.clone());
+                                            }
+                                            paired.set(now);
+                                        }
+                                    },
+                                }
+                                "{peer.name}"
+                            }
+                        }
+                    }
+                }
+                span { class: "hint", "{summary}" }
+                if let Some(text) = error() {
+                    Alert { text }
+                }
+                div { class: "dialog-actions",
+                    Link { class: "lib-name mr-auto self-center text-sm", to: Route::Sharing {}, "Everyone's sources in Sharing" }
+                    button { class: "btn-dialog btn-dialog-grey", onclick: move |_| on_done.call(None), "Cancel" }
+                    button { class: "btn-dialog btn-dialog-primary", disabled: busy(), onclick: move |_| attempt.call(()), "Save" }
+                }
+            }
+        }
+        ConfirmItsYou { asking: confirming, on_confirmed: move |_| attempt.call(()) }
     }
 }
 
@@ -663,7 +894,7 @@ async fn path_check(
 /// The row menu's "Path mapping": where the library's folder is here,
 /// checked on a few files as it is typed.
 #[component]
-fn PathMapping(
+pub(super) fn PathMapping(
     library: LibraryEntry,
     server: PlexServerEntry,
     on_done: EventHandler<Option<(bool, String)>>,
@@ -835,6 +1066,7 @@ fn back_to(back: &str) -> Route {
             step: "plex".into(),
         },
         "settings" => Route::Settings { tab: "plex".into() },
+        "plex" => Route::PlexServers {},
         _ => Route::Libraries {},
     }
 }
@@ -920,6 +1152,20 @@ pub fn AddLibrary(back: String) -> Element {
     let mut error = use_signal(|| None::<String>);
     let toast = use_signal(|| None::<Said>);
     let mut busy = use_signal(|| false);
+    // The review's choices (WebSourceWizardStates 1): each new source is
+    // in everyone's Plex sync unless excluded, and shared with everyone
+    // and with every paired server unless narrowed (owner's rule).
+    let exclude = use_signal(|| false);
+    let everyone = use_signal(|| true);
+    let people = use_signal(Vec::<String>::new);
+    let pairs = use_resource(live_pairs);
+    let to_pairs = use_signal(|| true);
+    let unticked = use_signal(Vec::<String>::new);
+    let users = use_resource(|| async {
+        let client = rpc::client().await?;
+        client.user_list().await.map_err(rpc::error)
+    });
+    let confirming_add = use_signal(|| None::<String>);
 
     let current = known.read().clone();
 
@@ -1069,12 +1315,35 @@ pub fn AddLibrary(back: String) -> Element {
     let refused = refusals(chosen.iter().map(|r| r.check.as_ref()));
     let add = {
         let back_route = back_route.clone();
-        let chosen = chosen.clone();
-        move |_| {
+        use_callback(move |()| {
             let Some((id, name, saved)) = server() else {
                 return;
             };
-            let chosen = chosen.clone();
+            let chosen: Vec<AddRow> = rows
+                .peek()
+                .iter()
+                .filter(|r| r.checked && r.library.is_none())
+                .cloned()
+                .collect();
+            let live: Option<Vec<String>> = pairs
+                .peek()
+                .clone()
+                .flatten()
+                .map(|all| all.into_iter().map(|p| p.id).collect());
+            let sharing = SourceSharingChange {
+                everyone: everyone(),
+                people: people(),
+                pairs: live.map(|all| {
+                    if to_pairs() {
+                        all.into_iter()
+                            .filter(|p| !unticked().contains(p))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                }),
+            };
+            let out = exclude();
             let back_route = back_route.clone();
             busy.set(true);
             spawn(async move {
@@ -1099,15 +1368,41 @@ pub fn AddLibrary(back: String) -> Element {
                 for r in &chosen {
                     let named = (r.name.trim() != r.title).then(|| r.name.trim().to_owned());
                     match client
-                        .library_add(id.clone(), r.section.clone(), named)
+                        .library_add(id.clone(), r.section.clone(), named, Some(sharing.clone()))
                         .await
+                        .map_err(rpc::error)
                     {
-                        Ok(_) => added += 1,
+                        Ok(source) => {
+                            added += 1;
+                            if out
+                                && let Err(e) =
+                                    client.library_set_sync(source, SyncDirection::Off).await
+                            {
+                                failed.get_or_insert(format!(
+                                    "{} was added, but not excluded from Plex sync: {}",
+                                    r.title,
+                                    rpc::error(e).explain()
+                                ));
+                            }
+                        }
+                        // Narrowed from the start: a sharing change, after
+                        // a recent sign-in. Asked before any is added.
+                        Err(e)
+                            if added == 0
+                                && asks_to_confirm(
+                                    &e,
+                                    confirming_add,
+                                    "sharing new sources with only some people",
+                                ) =>
+                        {
+                            busy.set(false);
+                            return;
+                        }
                         Err(e) => {
                             failed.get_or_insert(format!(
                                 "Couldn't add {}: {}",
                                 r.title,
-                                rpc::error(e).explain()
+                                e.explain()
                             ));
                         }
                     }
@@ -1125,7 +1420,7 @@ pub fn AddLibrary(back: String) -> Element {
                     }
                 }
             });
-        }
+        })
     };
 
     let Some(Ok(o)) = current else {
@@ -1235,10 +1530,10 @@ pub fn AddLibrary(back: String) -> Element {
             }
             Link { class: "back-link", to: back_route.clone(),
                 icons::ChevronLeft {}
-                if back == "wizard" { "Setup" } else if back == "settings" { "Settings" } else { "Libraries" }
+                if back == "wizard" { "Setup" } else if back == "settings" { "Settings" } else if back == "plex" { "Plex servers" } else { "Libraries" }
             }
             div { class: "page-head",
-                h1 { class: "page-title page-title-admin", "Add a library" }
+                h1 { class: "page-title page-title-admin", "Add a source" }
             }
             div { class: "step-chips",
                 for (i, (label, done)) in steps.iter().enumerate() {
@@ -1483,7 +1778,7 @@ pub fn AddLibrary(back: String) -> Element {
                     section { class: "add-panel",
                         div { class: "flex items-baseline justify-between gap-3",
                             h2 { class: "m-0 text-base font-bold", "Libraries on {server_name}" }
-                            span { class: "text-xs text-ctp-subtext0", "Name and path can be changed later" }
+                            span { class: "text-xs text-ctp-subtext0", "Name, sharing and Plex sync can be changed later" }
                         }
                         div { class: "add-head",
                             span {}
@@ -1524,17 +1819,11 @@ pub fn AddLibrary(back: String) -> Element {
                                         value: "{r.name}",
                                         oninput: move |e| rows.with_mut(|rs| rs[i].name = e.value()),
                                     }
-                                    input {
-                                        class: "font-mono",
-                                        aria_label: "Path on this server",
-                                        value: "{r.path}",
-                                        oninput: {
-                                            let section = r.section.clone();
-                                            move |e: FormEvent| {
-                                                rows.with_mut(|rs| rs[i].path = e.value());
-                                                check_rows(Some(section.clone()));
-                                            }
-                                        },
+                                    // Read-only (P9-12): a server's page is the one
+                                    // place its path mapping is edited.
+                                    span { class: "flex min-w-0 flex-col gap-0.5",
+                                        span { class: "plex-path truncate", title: "{r.path}", "{r.path}" }
+                                        Link { class: "lib-name text-xs", to: Route::PlexServers {}, "Path mapping on {server_name}'s page" }
                                     }
                                     match r.check.clone() {
                                         None => rsx! { CheckingState {} },
@@ -1555,6 +1844,25 @@ pub fn AddLibrary(back: String) -> Element {
                                 span { class: "add-wide" }
                             }
                         }
+                        if !chosen.is_empty() {
+                            AddReview {
+                                server: server_name.clone(),
+                                exclude,
+                                everyone,
+                                people,
+                                to_pairs,
+                                unticked,
+                                pairs: pairs.read().clone().flatten(),
+                                users: match &*users.read() {
+                                    Some(Ok(all)) => all
+                                        .iter()
+                                        .filter(|u| u.role != Role::Admin && !u.disabled)
+                                        .map(|u| (u.username.clone(), u.display_name.clone().unwrap_or(u.username.clone())))
+                                        .collect(),
+                                    _ => Vec::new(),
+                                },
+                            }
+                        }
                         for text in refused.clone() {
                             Alert { key: "{text}", text }
                         }
@@ -1567,7 +1875,7 @@ pub fn AddLibrary(back: String) -> Element {
                                 class: "btn-dialog btn-dialog-primary",
                                 r#type: "button",
                                 disabled: busy() || chosen.is_empty() || !refused.is_empty(),
-                                onclick: add,
+                                onclick: move |_| add.call(()),
                                 "{add_label(chosen.len())}"
                             }
                         }
@@ -1577,7 +1885,129 @@ pub fn AddLibrary(back: String) -> Element {
                 }
             }
         }
+        ConfirmItsYou { asking: confirming_add, on_confirmed: move |_| add.call(()) }
         Toast { said: toast }
+    }
+}
+
+/// The add flow's review (WebSourceWizardStates 1, WebSourceWizardReview's
+/// Sharing): Exclude from Plex sync, and who the new sources are shared
+/// with, everyone and every paired server unless changed.
+#[component]
+fn AddReview(
+    server: String,
+    exclude: Signal<bool>,
+    everyone: Signal<bool>,
+    people: Signal<Vec<String>>,
+    to_pairs: Signal<bool>,
+    unticked: Signal<Vec<String>>,
+    /// The live pairs; `None` with federation off.
+    pairs: Option<Vec<PeerEntry>>,
+    /// The people a source can be narrowed to: username, name.
+    users: Vec<(String, String)>,
+) -> Element {
+    let (mut exclude, mut everyone, mut people, mut to_pairs, mut unticked) =
+        (exclude, everyone, people, to_pairs, unticked);
+    rsx! {
+        div { class: "flex flex-col gap-3 border-t border-ctp-surface0 pt-3.5",
+            div { class: "row",
+                span { class: "row-what",
+                    b { "Exclude from Plex sync" }
+                    span { class: "row-sub", "Off: these sources sync watch state the way each person chose for {server}." }
+                }
+                button {
+                    class: "switch",
+                    r#type: "button",
+                    role: "switch",
+                    aria_checked: "{exclude()}",
+                    aria_label: "Exclude from Plex sync",
+                    onclick: move |_| exclude.set(!exclude()),
+                }
+            }
+            b { class: "text-sm", "Sharing" }
+            div { class: "row",
+                span { class: "row-what",
+                    b { "Share with everyone on this server" }
+                    span { class: "row-sub", "Every user and guest can watch it. Switch off to pick people." }
+                }
+                button {
+                    class: "switch",
+                    r#type: "button",
+                    role: "switch",
+                    aria_checked: "{everyone()}",
+                    aria_label: "Share with everyone on this server",
+                    onclick: move |_| everyone.set(!everyone()),
+                }
+            }
+            if !everyone() {
+                div { class: "flex flex-wrap gap-x-4 gap-y-2",
+                    if users.is_empty() {
+                        span { class: "hint", "No one but admins yet: admins see every source." }
+                    }
+                    for (username, name) in users {
+                        label { key: "{username}", class: "flex items-center gap-2 text-sm",
+                            input {
+                                r#type: "checkbox",
+                                checked: people().contains(&username),
+                                onchange: {
+                                    let username = username.clone();
+                                    move |e: FormEvent| {
+                                        let mut now = people();
+                                        now.retain(|u| u != &username);
+                                        if e.checked() {
+                                            now.push(username.clone());
+                                        }
+                                        people.set(now);
+                                    }
+                                },
+                            }
+                            "{name}"
+                        }
+                    }
+                }
+            }
+            if let Some(all) = pairs {
+                div { class: "row",
+                    span { class: "row-what",
+                        b { "Share with paired servers" }
+                        span { class: "row-sub", "Their users can browse and watch it." }
+                    }
+                    button {
+                        class: "switch",
+                        r#type: "button",
+                        role: "switch",
+                        aria_checked: "{to_pairs()}",
+                        aria_label: "Share with paired servers",
+                        onclick: move |_| to_pairs.set(!to_pairs()),
+                    }
+                }
+                if to_pairs() {
+                    div { class: "flex flex-wrap gap-x-4 gap-y-2",
+                        for peer in all {
+                            label { key: "{peer.id}", class: "flex items-center gap-2 text-sm",
+                                input {
+                                    r#type: "checkbox",
+                                    checked: !unticked().contains(&peer.id),
+                                    onchange: {
+                                        let id = peer.id.clone();
+                                        move |e: FormEvent| {
+                                            let mut now = unticked();
+                                            now.retain(|p| p != &id);
+                                            if !e.checked() {
+                                                now.push(id.clone());
+                                            }
+                                            unticked.set(now);
+                                        }
+                                    },
+                                }
+                                "{peer.name}"
+                            }
+                        }
+                    }
+                }
+            }
+            span { class: "hint", "You can change this later on the source's row in Libraries." }
+        }
     }
 }
 

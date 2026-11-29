@@ -1039,11 +1039,24 @@ mod admin {
 
     impl Site {
         async fn start(test: &str, name: &str, admin: &str, federation: bool) -> Self {
+            Self::start_on(test, name, admin, federation, None).await
+        }
+
+        /// [`Site::start`], serving `catalog`'s sources, with each one's
+        /// sharing (P9-12), when given.
+        async fn start_on(
+            test: &str,
+            name: &str,
+            admin: &str,
+            federation: bool,
+            catalog: Option<std::sync::Arc<spoolframe_server::catalog::LiveCatalog>>,
+        ) -> Self {
             let server = TestServer::start_with(
                 fresh_dir(test).await,
                 ServerOptions {
                     name: name.into(),
                     federation,
+                    catalog: catalog.clone(),
                     ..ServerOptions::default()
                 },
             )
@@ -1071,6 +1084,8 @@ mod admin {
                 Admin {
                     status: std::sync::Arc::new(status),
                     federation: server.federation.clone(),
+                    sharing: catalog.is_some().then(|| server.sharing.clone()),
+                    plex: catalog.unwrap_or_default(),
                     ..crate::admin::admin(server.auth.clone(), None)
                 },
                 Origins::Exactly(PUBLIC_URL.to_owned()),
@@ -1860,6 +1875,107 @@ mod admin {
             code(sa.admin.peer_grant_list(peer).await.unwrap_err()),
             error_code::NO_SUCH_PEER
         );
+        sa.server.stop().await;
+        sb.server.stop().await;
+    }
+
+    /// A live catalog of one Plex server, `settings::pms`, whose Movies
+    /// (`plex:1`) is a source.
+    async fn one_source(
+        test: &str,
+    ) -> (
+        std::sync::Arc<spoolframe_server::catalog::LiveCatalog>,
+        wiremock::MockServer,
+    ) {
+        let pms = crate::settings::pms().await;
+        let dir = fresh_dir(test).await;
+        let file = dir.join("server.ucl");
+        std::fs::write(
+            &file,
+            format!(
+                r#"plex {{ url = "{}"; }} libraries [ {{ name = "Movies"; kind = "movies"; plex {{ server = "plex"; section = "1"; }} }} ]"#,
+                pms.uri()
+            ),
+        )
+        .unwrap();
+        let layers = spoolframe_server::config::layers::Layers::load(
+            &spoolframe_server::config::layers::Locations {
+                state_dir: dir.to_path_buf(),
+                config: Some(file),
+            },
+        )
+        .unwrap();
+        let plex = spoolframe_server::runtime::plex_catalog(
+            &layers.config().unwrap(),
+            &layers,
+            &spoolframe_server::config::secrets::Secrets::new(&dir),
+        )
+        .unwrap();
+        std::mem::forget(dir);
+        (
+            std::sync::Arc::new(spoolframe_server::catalog::LiveCatalog::new(
+                plex.map(std::sync::Arc::new),
+            )),
+            pms,
+        )
+    }
+
+    /// P9-12: a source's sharing names the paired servers that see it, and
+    /// setting it grants and revokes them, as the source's Sharing sheet
+    /// does; a pair it does not name loses it.
+    #[tokio::test]
+    async fn a_source_s_sharing_grants_and_revokes_its_paired_servers() {
+        use spoolframe_admin_api::SourceSharingChange;
+        let (live, _pms) = one_source("fed-source-sharing-catalog").await;
+        let sa = Site::start_on(
+            "fed-source-sharing-sa",
+            "Alice's server",
+            "alice",
+            true,
+            Some(live),
+        )
+        .await;
+        let sb = Site::start("fed-source-sharing-sb", "Bob's server", "bob", true).await;
+        pair(&sa, &sb).await;
+        let peer = sa.peers().await.remove(0).id;
+        let shared = sa
+            .admin
+            .source_sharing_set(
+                "plex:1".into(),
+                SourceSharingChange {
+                    everyone: true,
+                    people: vec![],
+                    pairs: Some(vec![peer.clone()]),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            shared
+                .pairs
+                .iter()
+                .map(|p| p.peer.clone())
+                .collect::<Vec<_>>(),
+            std::slice::from_ref(&peer)
+        );
+        assert_eq!(
+            sa.admin.peer_grant_list(peer.clone()).await.unwrap()[0].library,
+            "plex:1"
+        );
+        let unshared = sa
+            .admin
+            .source_sharing_set(
+                "plex:1".into(),
+                SourceSharingChange {
+                    everyone: true,
+                    people: vec![],
+                    pairs: Some(vec![]),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(unshared.pairs.is_empty());
+        assert!(sa.admin.peer_grant_list(peer).await.unwrap().is_empty());
         sa.server.stop().await;
         sb.server.stop().await;
     }
