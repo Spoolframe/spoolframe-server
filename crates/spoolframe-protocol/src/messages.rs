@@ -2006,6 +2006,12 @@ pub enum Reply {
         /// when empty, as experimental fields are.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         unavailable: Vec<MediaId>,
+        /// `spoolframe:meta-libraries`: a meta library's sources left
+        /// out of this page because their server cannot be reached, so
+        /// its items are missing ("Kids (Cabin) is offline"). Left out
+        /// when empty.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unavailable_sources: Vec<spoolframe_types::LibrarySource>,
     },
     Item {
         item: Item,

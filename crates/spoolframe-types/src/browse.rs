@@ -209,9 +209,6 @@ pub enum DynamicRange {
 /// Which items `Items` keeps. Every part is optional; an empty list or
 /// `None` keeps every item as far as that part goes. An item that has no
 /// value for a part a filter names (no year, no rating) is not kept.
-///
-/// `sources` is reserved (P9-12): a meta library filtered by its sources,
-/// later. No field has that name yet, and none other may take it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct ItemFilter {
@@ -243,6 +240,13 @@ pub struct ItemFilter {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "uniffi", uniffi(default = []))]
     pub content_ratings: Vec<String>,
+    /// A meta library's items from any of these sources
+    /// (`spoolframe:meta-libraries`), as [`ItemFilterValues::sources`]
+    /// lists them: OR'd, as genres are. A source the person may not see,
+    /// or one not in the library, keeps nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "uniffi", uniffi(default = []))]
+    pub sources: Vec<crate::LibraryId>,
 }
 
 /// Why a sort or filter cannot be used.
@@ -304,6 +308,7 @@ impl ItemFilter {
             return Err(BrowseError::UnknownValue("resolution"));
         }
         list("dynamic_ranges", &self.dynamic_ranges)?;
+        list("sources", &self.sources)?;
         if self.dynamic_ranges.contains(&DynamicRange::Unknown) {
             return Err(BrowseError::UnknownValue("dynamic range"));
         }
@@ -337,6 +342,8 @@ pub enum FilterPart {
     ContentRatings,
     Resolutions,
     DynamicRanges,
+    /// A meta library's sources (`spoolframe:meta-libraries`).
+    Sources,
     /// A part this build does not know.
     #[serde(other)]
     Unknown,
@@ -352,6 +359,7 @@ impl FilterPart {
             FilterPart::ContentRatings => "content_ratings",
             FilterPart::Resolutions => "resolutions",
             FilterPart::DynamicRanges => "dynamic_ranges",
+            FilterPart::Sources => "sources",
             FilterPart::Unknown => "unknown",
         }
     }
@@ -378,6 +386,9 @@ impl ItemFilter {
         }
         if !self.dynamic_ranges.is_empty() {
             parts.push(FilterPart::DynamicRanges);
+        }
+        if !self.sources.is_empty() {
+            parts.push(FilterPart::Sources);
         }
         parts
     }
@@ -416,6 +427,11 @@ pub struct ItemFilterValues {
     /// state, a TV library no resolution.
     #[serde(default)]
     pub filters: Vec<FilterPart>,
+    /// A meta library's sources the person may see, to filter by
+    /// (`spoolframe:meta-libraries`), in the library's order. Left out
+    /// for any other library.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<crate::LibrarySource>,
 }
 
 impl ItemFilterValues {
@@ -529,6 +545,13 @@ impl ItemFilterValues {
         } else {
             filter.dynamic_ranges.clear();
         }
+        if offers(FilterPart::Sources) {
+            filter
+                .sources
+                .retain(|id| self.sources.iter().any(|s| s.id == *id));
+        } else {
+            filter.sources.clear();
+        }
         ItemQuery { sort, filter }
     }
 }
@@ -541,6 +564,8 @@ pub enum FilterValue {
     ContentRating(String),
     Resolution(Resolution),
     DynamicRange(DynamicRange),
+    /// A meta library's source, by its id.
+    Source(crate::LibraryId),
 }
 
 /// What the user chose for one library: its order and what it keeps.
@@ -605,6 +630,7 @@ impl ItemQuery {
             FilterValue::ContentRating(name) => named(&filter.content_ratings, name),
             FilterValue::Resolution(r) => filter.resolutions.contains(r),
             FilterValue::DynamicRange(r) => filter.dynamic_ranges.contains(r),
+            FilterValue::Source(id) => filter.sources.contains(id),
         }
     }
 
@@ -625,6 +651,7 @@ impl ItemQuery {
             FilterValue::ContentRating(name) => flip(&mut filter.content_ratings, name, names),
             FilterValue::Resolution(r) => flip(&mut filter.resolutions, r, PartialEq::eq),
             FilterValue::DynamicRange(r) => flip(&mut filter.dynamic_ranges, r, PartialEq::eq),
+            FilterValue::Source(id) => flip(&mut filter.sources, id, PartialEq::eq),
         }
     }
 
@@ -652,6 +679,7 @@ impl ItemQuery {
             FilterPart::ContentRatings => filter.content_ratings.clear(),
             FilterPart::Resolutions => filter.resolutions.clear(),
             FilterPart::DynamicRanges => filter.dynamic_ranges.clear(),
+            FilterPart::Sources => filter.sources.clear(),
             FilterPart::Unknown => {}
         }
     }
@@ -970,5 +998,36 @@ mod tests {
         assert_eq!(Resolution::of_plex("sd"), Some(Resolution::Sd));
         assert_eq!(Resolution::of_plex(""), None);
         assert_eq!(Resolution::parse("1080p"), Some(Resolution::FullHd));
+    }
+
+    /// A meta library's Source part: a source the library no longer lists
+    /// is dropped from a saved filter, and the part goes where it is not
+    /// offered.
+    #[test]
+    fn a_saved_source_filter_keeps_the_sources_listed() {
+        let kids: crate::LibraryId = "plex:2".parse().unwrap();
+        let gone: crate::LibraryId = "plex:9".parse().unwrap();
+        let mut query = ItemQuery::default();
+        query.toggle(&FilterValue::Source(kids.clone()));
+        query.toggle(&FilterValue::Source(gone.clone()));
+        assert!(query.has(&FilterValue::Source(kids.clone())));
+        assert_eq!(query.filter.parts(), [FilterPart::Sources]);
+        let values = ItemFilterValues {
+            filters: vec![FilterPart::Sources],
+            sources: vec![crate::LibrarySource {
+                id: kids.clone(),
+                title: "Kids".into(),
+                server: "Cabin".into(),
+            }],
+            ..ItemFilterValues::default()
+        };
+        let kept = values.sanitize(query.sort, query.filter.clone());
+        assert_eq!(kept.filter.sources, [kids]);
+        let plain = ItemFilterValues::default().sanitize(query.sort, query.filter);
+        assert!(plain.filter.sources.is_empty());
+        assert_eq!(
+            serde_json::to_value(FilterPart::Sources).unwrap(),
+            serde_json::json!("sources")
+        );
     }
 }

@@ -368,6 +368,7 @@ mod tests {
                     .take(page.limit as usize)
                     .collect(),
                 total,
+                left_out: Vec::new(),
             })
         }
         async fn item(&self, of: &MediaId) -> Result<ItemWithChildren, CatalogError> {

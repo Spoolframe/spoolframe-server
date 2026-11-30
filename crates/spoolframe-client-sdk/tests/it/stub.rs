@@ -656,6 +656,17 @@ fn answer(
         Request::ApproveDeviceSignIn { .. } => Reply::Done,
         Request::Search(_) => Reply::Search(spoolframe_protocol::SearchResults::default()),
         Request::Home => Reply::Home(spoolframe_protocol::HomeScreen::default()),
+        // A meta library whose Kids source, on Cabin, is offline.
+        Request::Items { .. } => Reply::Items {
+            items: Vec::new(),
+            total: 0,
+            unavailable: Vec::new(),
+            unavailable_sources: vec![spoolframe_types::LibrarySource {
+                id: "plex:cabin:2".parse().unwrap(),
+                title: "Kids".into(),
+                server: "Cabin".into(),
+            }],
+        },
         _ => {
             return Response::Err(Error::Unsupported {
                 request: "not in the stub".into(),

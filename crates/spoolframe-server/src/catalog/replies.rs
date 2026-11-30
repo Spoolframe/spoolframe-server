@@ -83,6 +83,17 @@ pub enum Reply {
     Ids(Vec<String>),
 }
 
+impl Reply {
+    /// Whether nothing was left out of it: only a meta library's page can
+    /// be partial.
+    fn is_whole(&self) -> bool {
+        match self {
+            Reply::Page(page) => page.left_out.is_empty(),
+            _ => true,
+        }
+    }
+}
+
 /// A reply, when it was asked for, and under which catalog.
 #[derive(Debug)]
 struct Kept {
@@ -194,7 +205,9 @@ impl Replies {
 
     /// `call`'s reply in `scope`, kept if it was asked for less than
     /// [`KEPT_FOR`] ago under this catalog and that scope; otherwise
-    /// `fetch`ed, and kept if it succeeds.
+    /// `fetch`ed, and kept if it succeeds whole: a meta library's page
+    /// that left a source out is not kept (review of PR #80), its walk
+    /// being kept a moment by the composite with what was left out.
     /// `of` finds the reply's value, `into` makes one of it. A paired
     /// server's call is only `fetch`ed.
     pub async fn read<T: Clone>(
@@ -237,13 +250,14 @@ impl Replies {
         crate::metrics::caches::record_hit(false);
         let at = Instant::now();
         let value = fetch.await?;
-        if self.generation.load(Ordering::SeqCst) == generation {
+        let reply = into(value.clone());
+        if self.generation.load(Ordering::SeqCst) == generation && reply.is_whole() {
             self.cache.insert(
                 key,
                 Kept {
                     at,
                     generation,
-                    reply: into(value.clone()),
+                    reply,
                 },
             );
         }

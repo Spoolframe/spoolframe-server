@@ -583,7 +583,7 @@ impl Catalog for FakeCatalog {
         } else {
             Vec::new()
         };
-        Ok(ItemPage { items, total })
+        Ok(ItemPage::whole(items, total))
     }
 
     /// Movies is sorted by title or by when the user last watched it, and

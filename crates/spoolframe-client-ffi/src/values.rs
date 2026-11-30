@@ -223,6 +223,9 @@ pub struct FilterValues {
     /// The decades the years fall in, newest first: 1990 for 1990 to
     /// 1999.
     pub decades: Vec<u16>,
+    /// A meta library's sources to filter by, each with its server;
+    /// empty for any other library.
+    pub sources: Vec<types::LibrarySource>,
 }
 
 macro_rules! counted {
@@ -249,6 +252,7 @@ impl From<types::ItemFilterValues> for FilterValues {
             sorts: v.sorts,
             filters: v.filters,
             decades,
+            sources: v.sources,
         }
     }
 }

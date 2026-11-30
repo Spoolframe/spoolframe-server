@@ -573,6 +573,7 @@ fn every_reply_round_trips() {
             items: vec![movie()],
             total: 770,
             unavailable: Vec::new(),
+            unavailable_sources: Vec::new(),
         },
         Reply::Item {
             item: movie(),
@@ -3688,6 +3689,7 @@ mod play_history {
             items: vec![played],
             total: 1,
             unavailable: Vec::new(),
+            unavailable_sources: Vec::new(),
         }));
         let mut json = serde_json::to_value(movie()).unwrap();
         assert_eq!(json["playback"]["play_count"], 0, "{json}");
@@ -4590,9 +4592,11 @@ mod item_sort_filter {
                 resolutions: vec![Resolution::Uhd],
                 dynamic_ranges: vec![DynamicRange::Hdr],
                 content_ratings: vec!["PG-13".into()],
+                sources: vec!["plex:2".parse().unwrap()],
             }),
         };
         let json = serde_json::to_value(&sorted).unwrap();
+        assert_eq!(json["filter"]["sources"], serde_json::json!(["plex:2"]));
         assert_eq!(
             json["sort"],
             serde_json::json!({"key": "added", "descending": true})
@@ -4641,6 +4645,7 @@ mod item_sort_filter {
             }],
             sorts: vec![SortKey::Title, SortKey::LastPlayed],
             filters: vec![FilterPart::Watched, FilterPart::Genres],
+            sources: Vec::new(),
         };
         let reply = Reply::ItemFilterValues {
             values: values.clone(),

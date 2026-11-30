@@ -159,6 +159,7 @@ impl Catalog for Big {
         Ok(ItemPage {
             items: Vec::new(),
             total: 0,
+            left_out: Vec::new(),
         })
     }
 

@@ -368,6 +368,7 @@ mod tests {
             resolutions: vec![Resolution::Uhd],
             dynamic_ranges: vec![DynamicRange::Hdr, DynamicRange::DolbyVision],
             content_ratings: vec!["PG-13".into(), "gb/15".into(), "100%;=".into()],
+            sources: Vec::new(),
         };
         let param = filter_param(&filter);
         assert_eq!(

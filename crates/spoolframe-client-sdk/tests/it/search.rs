@@ -111,3 +111,23 @@ async fn with_the_cache_off_every_read_asks_the_server() {
     client.close().await;
     stub.stop().await;
 }
+
+/// A meta library's page names the sources left out because their
+/// server is offline, for the notice above the grid.
+#[tokio::test]
+async fn a_page_names_the_sources_that_are_offline() {
+    let stub = Stub::start().await;
+    let (client, session) = signed_in(&stub, None).await;
+    let page = session
+        .items(&"meta:movies".parse().unwrap(), 0, 50)
+        .await
+        .unwrap();
+    let named: Vec<(String, String)> = page
+        .unavailable_sources
+        .into_iter()
+        .map(|s| (s.title, s.server))
+        .collect();
+    assert_eq!(named, [("Kids".to_owned(), "Cabin".to_owned())]);
+    client.close().await;
+    stub.stop().await;
+}

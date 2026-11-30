@@ -190,6 +190,7 @@ pub fn plex_catalog(
         })?;
         sources.push(PlexSource {
             name: server.display_name(),
+            named: server.name.is_some(),
             catalog: Arc::new(catalog.with_paths(server.path_map()?).serving(sections)),
             id: server.id,
         });

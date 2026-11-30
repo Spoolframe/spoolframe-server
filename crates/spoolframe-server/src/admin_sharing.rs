@@ -312,44 +312,12 @@ impl AdminApi {
     }
 
     /// The Plex servers configured now: each one's id, and its name as
-    /// Libraries shows it (review of P9-12): as configured, else what it
-    /// calls itself, else its address's host. Asked of each at once, a
-    /// few seconds at most.
+    /// everywhere else ([`crate::catalog::Composite::server_name`]).
     pub(super) async fn plex_server_names(&self) -> Vec<(String, String)> {
-        let Some(composite) = self.plex.composite() else {
-            return Vec::new();
-        };
-        let configured: HashMap<String, String> = self
-            .settings
-            .as_ref()
-            .and_then(|s| s.layers().config().ok())
-            .and_then(|c| c.plex)
-            .map(|p| {
-                p.all_servers()
-                    .into_iter()
-                    .filter_map(|s| Some((s.id, s.name?)))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let named = composite.servers().iter().map(|source| {
-            let configured = configured.get(&source.id).cloned();
-            async move {
-                let name = match configured {
-                    Some(name) => name,
-                    None => tokio::time::timeout(
-                        std::time::Duration::from_secs(3),
-                        source.catalog.server_name(),
-                    )
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .flatten()
-                    .unwrap_or_else(|| source.name.clone()),
-                };
-                (source.id.clone(), name)
-            }
-        });
-        futures_util::future::join_all(named).await
+        match self.plex.composite() {
+            Some(composite) => composite.server_names().await,
+            None => Vec::new(),
+        }
     }
 
     /// `principal`'s direction on each of `servers` (id, name).

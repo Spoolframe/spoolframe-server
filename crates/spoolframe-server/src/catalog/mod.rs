@@ -18,7 +18,7 @@ use std::sync::{Arc, OnceLock};
 use async_trait::async_trait;
 use spoolframe_catalog::{
     Browsing, Catalog, CatalogError, Facts, Found, Image, ItemFile, ItemPage, ItemQuery,
-    ItemWithChildren, Listed, Page, PreviewFrames, Reach, SearchQuery,
+    ItemWithChildren, Page, PreviewFrames, Reach, SearchQuery,
 };
 use spoolframe_plex::PlexCatalog;
 use spoolframe_types::{
@@ -312,7 +312,7 @@ impl Catalog for LiveCatalog {
         &self,
         library: &LibraryId,
         query: &ItemQuery,
-    ) -> Result<Vec<Listed>, CatalogError> {
+    ) -> Result<spoolframe_catalog::Walk, CatalogError> {
         self.current()?.walk_items(library, query).await
     }
 
@@ -574,6 +574,7 @@ mod tests {
                 id: crate::config::FIRST_PLEX_SERVER.into(),
                 name: "Tower".into(),
                 catalog: Arc::new(plex),
+                named: true,
             }],
             Some(vec![served("1"), served("2")]),
         ))

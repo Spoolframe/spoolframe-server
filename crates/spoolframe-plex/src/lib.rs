@@ -34,7 +34,7 @@ use futures_util::{StreamExt, stream};
 use reqwest::StatusCode;
 use spoolframe_catalog::{
     Browsing, Catalog, CatalogError, Facts, Found, Image, ItemFile, ItemPage, ItemQuery,
-    ItemWithChildren, Listed, Page, PreviewFrames, SearchQuery, UnavailableFile,
+    ItemWithChildren, Page, PreviewFrames, SearchQuery, UnavailableFile, Walk,
 };
 use spoolframe_types::{
     ArtworkId, CalendarDate, Item, ItemFilterValues, Library, LibraryId, LibraryKind, MediaId,
@@ -946,7 +946,7 @@ impl Catalog for PlexCatalog {
             .ok_or_else(|| self.backend(&call, None, "listing has no totalSize".into()))?;
         let items = self.items_of(&call, &container.metadata)?;
         let facts = container.metadata.iter().map(browse::facts).collect();
-        Ok((ItemPage { items, total }, facts))
+        Ok((ItemPage::whole(items, total), facts))
     }
 
     /// From the item's own record, as [`Catalog::external_ids`]: one
@@ -993,8 +993,8 @@ impl Catalog for PlexCatalog {
         &self,
         library: &LibraryId,
         query: &ItemQuery,
-    ) -> Result<Vec<Listed>, CatalogError> {
-        self.walk(library, query).await
+    ) -> Result<Walk, CatalogError> {
+        Ok(Walk::whole(self.walk(library, query).await?))
     }
 
     async fn items_by_id(&self, ids: &[MediaId]) -> Result<Vec<Item>, CatalogError> {

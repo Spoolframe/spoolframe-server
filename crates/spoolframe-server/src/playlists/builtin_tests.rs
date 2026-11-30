@@ -140,7 +140,7 @@ impl Catalog for Music {
         } else {
             Vec::new()
         };
-        Ok(ItemPage { items, total: 1 })
+        Ok(ItemPage::whole(items, 1))
     }
 
     async fn item(&self, id: &MediaId) -> Result<ItemWithChildren, CatalogError> {

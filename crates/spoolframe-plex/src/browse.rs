@@ -530,6 +530,7 @@ impl PlexCatalog {
             return Ok(ItemPage {
                 items: Vec::new(),
                 total: 0,
+                left_out: Vec::new(),
             });
         };
         let Some(valued) = valued else {
@@ -539,6 +540,7 @@ impl PlexCatalog {
             return Ok(ItemPage {
                 items: self.items_of(&call, &metadata)?,
                 total,
+                left_out: Vec::new(),
             });
         };
         // Those with a value, in order, then those without: the first
@@ -570,7 +572,7 @@ impl PlexCatalog {
                 .await?;
             items.extend(self.items_of(&call, &metadata)?);
         }
-        Ok(ItemPage { items, total })
+        Ok(ItemPage::whole(items, total))
     }
 
     /// Every item `query` keeps, in its order, as ids: read

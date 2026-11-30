@@ -37,10 +37,12 @@ impl Session {
                 items,
                 total,
                 unavailable,
+                ..
             } => Ok(ItemsPage {
                 items,
                 total,
                 unavailable,
+                unavailable_sources: Vec::new(),
             }),
             other => Err(crate::session::unexpected(other)),
         }

@@ -492,6 +492,7 @@ mod tests {
                 items: (offset..end).map(|i| movie(&i.to_string())).collect(),
                 total: self.n,
                 unavailable: Vec::new(),
+                unavailable_sources: Vec::new(),
             })
         }
     }
@@ -545,6 +546,7 @@ mod tests {
                     .collect(),
                 total: 100,
                 unavailable: Vec::new(),
+                unavailable_sources: Vec::new(),
             })
         }
     }

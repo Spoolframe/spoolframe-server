@@ -961,14 +961,17 @@ mod tests {
             items: Vec::new(),
             total: 1,
             unavailable: vec![alien],
+            unavailable_sources: Vec::new(),
         }));
         let items = serde_json::to_value(Reply::Items {
             items: Vec::new(),
             total: 0,
             unavailable: Vec::new(),
+            unavailable_sources: Vec::new(),
         })
         .unwrap();
         assert!(items.get("unavailable").is_none(), "{items}");
+        assert!(items.get("unavailable_sources").is_none(), "{items}");
         let own = Library {
             id: "plex:1".parse().unwrap(),
             title: "Movies".into(),

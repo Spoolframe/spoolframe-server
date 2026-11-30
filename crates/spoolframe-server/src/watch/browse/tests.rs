@@ -186,6 +186,7 @@ impl Catalog for Shelf {
                 .take(page.limit as usize)
                 .collect(),
             total,
+            left_out: Vec::new(),
         })
     }
 
@@ -219,6 +220,7 @@ impl Catalog for Shelf {
         Ok(ItemPage {
             items: self.items_by_id(&ids).await?,
             total,
+            left_out: Vec::new(),
         })
     }
 
@@ -226,9 +228,9 @@ impl Catalog for Shelf {
         &self,
         library: &LibraryId,
         query: &ItemQuery,
-    ) -> Result<Vec<Listed>, CatalogError> {
+    ) -> Result<spoolframe_catalog::Walk, CatalogError> {
         self.walks.fetch_add(1, Ordering::SeqCst);
-        Ok(self.listed(library, query))
+        Ok(spoolframe_catalog::Walk::whole(self.listed(library, query)))
     }
 
     async fn items_by_id(&self, ids: &[MediaId]) -> Result<Vec<Item>, CatalogError> {
@@ -764,7 +766,12 @@ fn the_walks_kept_hold_at_most_so_many_ids_the_oldest_going_first() {
         sort: ItemSort::DEFAULT,
         filter: ItemFilter::default(),
     };
-    let ids = |n: usize| Arc::new((1..=n).map(|k| movie_id(&k.to_string())).collect());
+    let ids = |n: usize| {
+        Arc::new(Watched {
+            ids: (1..=n).map(|k| movie_id(&k.to_string())).collect(),
+            left_out: Vec::new(),
+        })
+    };
     walks.keep(key("a"), ids(2));
     walks.keep(key("b"), ids(2));
     assert_eq!(walks.len(), 2);

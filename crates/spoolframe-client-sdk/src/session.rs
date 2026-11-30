@@ -200,6 +200,10 @@ pub struct ItemsPage {
     /// no longer shared ([`Session::recently_played`]): shown as such, and
     /// not played. Empty elsewhere.
     pub unavailable: Vec<MediaId>,
+    /// A meta library's sources left out of this page because their
+    /// server cannot be reached, each with its server: "Kids (Cabin) is
+    /// offline. Some items are missing." Empty elsewhere.
+    pub unavailable_sources: Vec<crate::types::LibrarySource>,
 }
 
 /// An item and what is under it: a show's seasons, a season's episodes.
@@ -1186,10 +1190,16 @@ impl Session {
             filter,
         };
         match self.call(request).await? {
-            Reply::Items { items, total, .. } => Ok(ItemsPage {
+            Reply::Items {
+                items,
+                total,
+                unavailable_sources,
+                ..
+            } => Ok(ItemsPage {
                 items,
                 total,
                 unavailable: Vec::new(),
+                unavailable_sources,
             }),
             other => Err(unexpected(other)),
         }
@@ -1309,6 +1319,7 @@ impl Session {
                 items,
                 total,
                 unavailable: Vec::new(),
+                unavailable_sources: Vec::new(),
             }),
             other => Err(unexpected(other)),
         }

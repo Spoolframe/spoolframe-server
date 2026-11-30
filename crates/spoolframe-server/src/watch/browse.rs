@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use spoolframe_catalog::{CatalogError, ItemPage, ItemQuery, Listed, Page, Viewer, WatchParts};
 use spoolframe_types::{
-    ItemFilter, ItemFilterValues, ItemSort, Library, MediaId, MediaKind, SortKey,
+    ItemFilter, ItemFilterValues, ItemSort, Library, LibraryId, MediaId, MediaKind, SortKey,
 };
 
 use super::{Watch, WatchError};
@@ -42,8 +42,27 @@ struct WalkKey {
     filter: ItemFilter,
 }
 
-/// One walk kept: what was asked, when, and the ids in order.
-type Kept = (WalkKey, Instant, Arc<Vec<MediaId>>);
+/// A library walked by watch state: the ids in order, and the sources
+/// left out of it (a meta library's whose server is down).
+#[derive(Debug, Default)]
+pub(super) struct Watched {
+    ids: Vec<MediaId>,
+    left_out: Vec<LibraryId>,
+}
+
+impl Watched {
+    /// How long it is kept: a minute, a partial one a moment.
+    fn kept_for(&self) -> Duration {
+        if self.left_out.is_empty() {
+            WALK_FOR
+        } else {
+            WALK_FOR.min(spoolframe_catalog::PARTIAL_KEPT_FOR)
+        }
+    }
+}
+
+/// One walk kept: what was asked, when, and what it found.
+type Kept = (WalkKey, Instant, Arc<Watched>);
 
 /// Walks kept, oldest first, at most `hold` ids together.
 #[derive(Debug)]
@@ -62,28 +81,28 @@ impl Default for Walks {
 }
 
 impl Walks {
-    fn get(&self, key: &WalkKey) -> Option<Arc<Vec<MediaId>>> {
+    fn get(&self, key: &WalkKey) -> Option<Arc<Watched>> {
         let mut kept = self.kept.lock();
-        kept.retain(|(_, at, _)| at.elapsed() < WALK_FOR);
+        kept.retain(|(_, at, walk)| at.elapsed() < walk.kept_for());
         kept.iter()
             .find(|(k, _, _)| k == key)
-            .map(|(_, _, ids)| ids.clone())
+            .map(|(_, _, walk)| walk.clone())
     }
 
-    fn keep(&self, key: WalkKey, ids: Arc<Vec<MediaId>>) {
-        if ids.len() > self.hold {
+    fn keep(&self, key: WalkKey, walk: Arc<Watched>) {
+        if walk.ids.len() > self.hold {
             return;
         }
         let mut kept = self.kept.lock();
         kept.retain(|(k, _, _)| *k != key);
-        let mut held: usize = kept.iter().map(|(_, _, ids)| ids.len()).sum();
-        while held + ids.len() > self.hold {
+        let mut held: usize = kept.iter().map(|(_, _, w)| w.ids.len()).sum();
+        while held + walk.ids.len() > self.hold {
             let Some((_, _, gone)) = kept.pop_front() else {
                 break;
             };
-            held -= gone.len();
+            held -= gone.ids.len();
         }
-        kept.push_back((key, Instant::now(), ids));
+        kept.push_back((key, Instant::now(), walk));
     }
 
     /// Forget `principal`'s walks: their watch state changed.
@@ -184,7 +203,8 @@ impl Watch {
             });
             return Ok(self.catalog.query_items(&library.id, &query, page).await?);
         }
-        let ids = self.walked(principal, library, &query).await?;
+        let walk = self.walked(principal, library, &query).await?;
+        let ids = &walk.ids;
         let total = u32::try_from(ids.len()).unwrap_or(u32::MAX);
         let start = usize::try_from(page.offset).unwrap_or(usize::MAX);
         let end = start
@@ -194,7 +214,11 @@ impl Watch {
             Some(slice) if !slice.is_empty() => self.catalog.items_by_id(slice).await?,
             _ => Vec::new(),
         };
-        Ok(ItemPage { items, total })
+        Ok(ItemPage {
+            items,
+            total,
+            left_out: walk.left_out.clone(),
+        })
     }
 
     /// `library` in `query`'s order and kept by it, the watch state
@@ -204,7 +228,7 @@ impl Watch {
         principal: Principal,
         library: &Library,
         query: &ItemQuery,
-    ) -> Result<Arc<Vec<MediaId>>, WatchError> {
+    ) -> Result<Arc<Watched>, WatchError> {
         let key = WalkKey {
             principal,
             scope: crate::catalog::scope::key_now(),
@@ -212,8 +236,8 @@ impl Watch {
             sort: query.sort,
             filter: query.filter.clone(),
         };
-        if let Some(ids) = self.walks.get(&key) {
-            return Ok(ids);
+        if let Some(walk) = self.walks.get(&key) {
+            return Ok(walk);
         }
         let started = Instant::now();
         let (walked, rows) = futures_util::future::try_join(
@@ -231,19 +255,24 @@ impl Watch {
             },
         )
         .await?;
-        let read = walked.len();
+        let read = walked.items.len();
         let started_ms = i64::try_from(self.rules().started_after.as_millis()).unwrap_or(i64::MAX);
         let seen = Seen::of_rows(&rows, started_ms);
-        let ids = Arc::new(by_watch_state(walked, &seen, query.sort, &query.filter));
+        let walk = Arc::new(Watched {
+            ids: by_watch_state(walked.items, &seen, query.sort, &query.filter),
+            left_out: walked.left_out,
+        });
         tracing::debug!(
             library = %library.id,
             read,
-            kept = ids.len(),
+            kept = walk.ids.len(),
             took = ?started.elapsed(),
             "library walked for the watch state"
         );
-        self.walks.keep(key, ids.clone());
-        Ok(ids)
+        // A partial walk (a source left out) is kept only a moment, with
+        // what was left out, so each page still names it.
+        self.walks.keep(key, walk.clone());
+        Ok(walk)
     }
 }
 

@@ -2711,6 +2711,7 @@ mod replica {
                 id: spoolframe_server::config::FIRST_PLEX_SERVER.to_owned(),
                 name: "Bob's Plex".into(),
                 catalog: Arc::new(plex),
+                named: true,
             }],
             Some(Vec::new()),
         );
@@ -4542,6 +4543,7 @@ mod replica {
             items,
             total,
             unavailable,
+            ..
         }) = played
         else {
             panic!("{played:?}");

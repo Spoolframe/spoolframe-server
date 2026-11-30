@@ -643,6 +643,7 @@ async fn a_walk_is_the_listing_in_order() {
                 .walk_items(&movies().id, &asked)
                 .await
                 .unwrap()
+                .items
                 .into_iter()
                 .map(|l| l.id.key().parse().unwrap())
                 .collect();

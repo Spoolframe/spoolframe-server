@@ -53,6 +53,54 @@ pub struct ItemPage {
     pub items: Vec<Item>,
     /// How many items the whole library has.
     pub total: u32,
+    /// The sources left out of it because their server could not be
+    /// reached: a meta library's, whose page is then partial. Empty for
+    /// any other.
+    pub left_out: Vec<LibraryId>,
+}
+
+impl ItemPage {
+    /// A page nothing was left out of.
+    pub fn whole(items: Vec<Item>, total: u32) -> Self {
+        Self {
+            items,
+            total,
+            left_out: Vec::new(),
+        }
+    }
+}
+
+/// A library walked ([`Catalog::walk_items`]): its items in order, and
+/// the sources left out because their server could not be reached (a
+/// meta library's), so the walk is partial. Empty for any other.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Walk {
+    pub items: Vec<Listed>,
+    pub left_out: Vec<LibraryId>,
+}
+
+/// How long a partial walk or page is kept: long enough that the pages
+/// after the first do not each wait out a down server, short enough that
+/// one back up is soon asked again.
+pub const PARTIAL_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(5);
+
+impl Walk {
+    /// A walk nothing was left out of.
+    pub fn whole(items: Vec<Listed>) -> Self {
+        Self {
+            items,
+            left_out: Vec::new(),
+        }
+    }
+
+    /// How long a cache that keeps whole walks for `whole` keeps this one.
+    pub fn kept_for(&self, whole: std::time::Duration) -> std::time::Duration {
+        if self.left_out.is_empty() {
+            whole
+        } else {
+            whole.min(PARTIAL_KEPT_FOR)
+        }
+    }
 }
 
 /// An item and its direct children: a show's seasons, a season's
@@ -240,7 +288,7 @@ pub trait Catalog: Send + Sync {
         &self,
         library: &LibraryId,
         query: &ItemQuery,
-    ) -> Result<Vec<Listed>, CatalogError> {
+    ) -> Result<Walk, CatalogError> {
         const PAGE: u32 = 500;
         let mut walked = Vec::new();
         loop {
@@ -261,7 +309,7 @@ pub trait Catalog: Send + Sync {
                 leaves: None,
             }));
             if got == 0 || walked.len() >= page.total as usize {
-                return Ok(walked);
+                return Ok(Walk::whole(walked));
             }
         }
     }

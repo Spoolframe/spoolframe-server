@@ -15,8 +15,11 @@
 //! once, not once a page.
 //!
 //! A source whose Plex server cannot be reached is left out, logged, as
-//! a server that is down is from search, and the walk is not kept, so it
-//! is asked again. Any other error from a source fails the request: a
+//! a server that is down is from search, and named in the walk
+//! ([`Walk::left_out`]) and so in the reply. A partial walk is kept only
+//! [`spoolframe_catalog::PARTIAL_KEPT_FOR`], so the pages after the
+//! first do not each wait out the server, and one back up is soon asked
+//! again. Any other error from a source fails the request: a
 //! source is never dropped silently. When none answers, the first error
 //! is the answer. The composite these run on is the one the person may see, so
 //! a hidden source is not among the sources.
@@ -27,7 +30,9 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-use spoolframe_catalog::{Browsing, CatalogError, ItemQuery, Listed, WatchParts, merge_sorted};
+use spoolframe_catalog::{
+    Browsing, CatalogError, ItemQuery, Listed, Walk, WatchParts, merge_sorted,
+};
 use spoolframe_types::{
     Counted, ItemFilterValues, ItemSort, Library, LibraryId, LibraryKind, SortKey,
 };
@@ -80,23 +85,28 @@ pub struct WalkKey {
     pub query: ItemQuery,
 }
 
-/// Merged walks kept for [`WALK_KEPT_FOR`].
+/// Merged walks kept for [`WALK_KEPT_FOR`], a partial one less
+/// ([`Walk::kept_for`]).
 #[derive(Default)]
 pub struct Walks(Mutex<HashMap<WalkKey, Kept>>);
 
 /// A merged walk, and when it was made.
-type Kept = (Instant, Arc<Vec<Listed>>);
+type Kept = (Instant, Arc<Walk>);
+
+fn fresh((at, walk): &Kept) -> bool {
+    at.elapsed() < walk.kept_for(WALK_KEPT_FOR)
+}
 
 impl Walks {
-    pub fn get(&self, key: &WalkKey) -> Option<Arc<Vec<Listed>>> {
+    pub fn get(&self, key: &WalkKey) -> Option<Arc<Walk>> {
         let kept = self.0.lock();
-        let (at, walk) = kept.get(key)?;
-        (at.elapsed() < WALK_KEPT_FOR).then(|| walk.clone())
+        let found = kept.get(key)?;
+        fresh(found).then(|| found.1.clone())
     }
 
-    pub fn keep(&self, key: WalkKey, walk: Arc<Vec<Listed>>) {
+    pub fn keep(&self, key: WalkKey, walk: Arc<Walk>) {
         let mut kept = self.0.lock();
-        kept.retain(|_, (at, _)| at.elapsed() < WALK_KEPT_FOR);
+        kept.retain(|_, k| fresh(k));
         if kept.len() >= WALKS_KEPT
             && let Some(oldest) = kept
                 .iter()
@@ -109,27 +119,30 @@ impl Walks {
     }
 }
 
-/// Each source's walk, in source order, and whether one was left out
-/// because its server cannot be reached. Any other error is the answer:
-/// a source is never dropped silently.
+/// Each source's walk, in source order, and the sources left out
+/// because their server cannot be reached. Any other error is the
+/// answer: a source is never dropped silently. When none answers, the
+/// first error is.
 pub fn walked(
-    answers: Vec<(LibraryId, Result<Vec<Listed>, CatalogError>)>,
-) -> Result<(Vec<Vec<Listed>>, bool), CatalogError> {
+    answers: Vec<(LibraryId, Result<Walk, CatalogError>)>,
+) -> Result<(Vec<Vec<Listed>>, Vec<LibraryId>), CatalogError> {
     let mut walks = Vec::new();
-    let mut left_out = None;
+    let mut left_out = Vec::new();
+    let mut first = None;
     for (source, answer) in answers {
         match answer {
-            Ok(walk) => walks.push(walk),
+            Ok(walk) => walks.push(walk.items),
             Err(e @ CatalogError::Unreachable { .. }) => {
                 tracing::warn!(%source, error = %e, "a meta library's source cannot be reached: left out");
-                left_out.get_or_insert(e);
+                left_out.push(source);
+                first.get_or_insert(e);
             }
             Err(e) => return Err(e),
         }
     }
-    match left_out {
+    match first {
         Some(e) if walks.is_empty() => Err(e),
-        left_out => Ok((walks, left_out.is_some())),
+        _ => Ok((walks, left_out)),
     }
 }
 
@@ -236,6 +249,7 @@ pub fn union_values(all: Vec<ItemFilterValues>) -> ItemFilterValues {
             .filter(|s| *s != SortKey::Size)
             .collect(),
         filters: filters.unwrap_or_default(),
+        sources: Vec::new(),
     }
 }
 
@@ -254,6 +268,44 @@ pub fn sources(libraries: &[Library], kind: LibraryKind) -> Vec<Library> {
         .filter(|l| l.kind == kind && l.id.remote().is_none())
         .cloned()
         .collect()
+}
+
+/// Which of a meta library's sources a call takes in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceSel {
+    /// This server's own the view sees: Home, with no Source filter.
+    All,
+    /// These, in the order given; none at all is an empty library.
+    Only(Vec<LibraryId>),
+}
+
+impl SourceSel {
+    /// As a filter's `sources` carry it to the catalog: none named is
+    /// [`SourceSel::All`]. A selection of none never gets this far: the
+    /// client handler answers it with an empty page
+    /// ([`resolve_sources`]).
+    pub fn of(named: &[LibraryId]) -> Self {
+        if named.is_empty() {
+            SourceSel::All
+        } else {
+            SourceSel::Only(named.to_vec())
+        }
+    }
+}
+
+/// The sources a person's request takes in, resolved once: of `listed`
+/// (the meta library's sources as listed to them), those `named`; else
+/// every one of them, [`SourceSel::All`]. A name not listed (unknown, or
+/// hidden from them) keeps nothing.
+pub fn resolve_sources(
+    listed: &[spoolframe_types::LibrarySource],
+    named: &[LibraryId],
+) -> SourceSel {
+    let is_listed = |id: &LibraryId| listed.iter().any(|s| s.id == *id);
+    if !named.is_empty() {
+        return SourceSel::Only(named.iter().filter(|id| is_listed(id)).cloned().collect());
+    }
+    SourceSel::All
 }
 
 #[cfg(test)]
@@ -333,5 +385,32 @@ mod tests {
             ..ItemFilterValues::default()
         };
         assert_eq!(union_values(vec![values]).sorts, [SortKey::Title]);
+    }
+
+    /// A request's sources, resolved once: what it names of those listed,
+    /// all of them when it names none; a name not listed keeps nothing.
+    #[test]
+    fn a_request_s_sources_are_resolved_against_those_listed() {
+        let listed = |ids: &[&str]| -> Vec<spoolframe_types::LibrarySource> {
+            ids.iter()
+                .map(|id| spoolframe_types::LibrarySource {
+                    id: id.parse().unwrap(),
+                    title: String::new(),
+                    server: String::new(),
+                })
+                .collect()
+        };
+        let ids =
+            |ids: &[&str]| -> Vec<LibraryId> { ids.iter().map(|i| i.parse().unwrap()).collect() };
+        let ours = listed(&["plex:1", "plex:2"]);
+        assert_eq!(resolve_sources(&ours, &[]), SourceSel::All);
+        assert_eq!(
+            resolve_sources(&ours, &ids(&["plex:2", "plex:9"])),
+            SourceSel::Only(ids(&["plex:2"]))
+        );
+        assert_eq!(
+            resolve_sources(&ours, &ids(&["plex:9"])),
+            SourceSel::Only(Vec::new())
+        );
     }
 }

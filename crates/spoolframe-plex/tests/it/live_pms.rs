@@ -174,7 +174,8 @@ async fn every_sort_and_filter_is_the_pms_s_own() {
                 &asked(SortKey::Title, false, ItemFilter::default()),
             )
             .await
-            .unwrap();
+            .unwrap()
+            .items;
         eprintln!(
             "{} ({:?}): {} items walked in {:?}; sorts {:?}, filters {:?}",
             library.title,
@@ -210,6 +211,7 @@ async fn every_sort_and_filter_is_the_pms_s_own() {
                     .walk_items(&library.id, &query)
                     .await
                     .unwrap()
+                    .items
                     .into_iter()
                     .map(|l| l.id)
                     .take(ids.len())

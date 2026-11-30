@@ -73,6 +73,17 @@
 - Added, CLI: `source list|add|share|rename|move|exclude|remove`, and
   `plex servers|sign-in|sync-direction|remove`, the same operations as
   the web's Libraries and Plex servers pages.
+- Added, server: a meta library is filtered by its sources
+  (`ItemFilter.sources`), OR'd as genres are; its filter values list
+  the sources to choose from. A source unknown or hidden from the person
+  keeps nothing.
+- Added, server: a meta library's page names the sources it left out
+  because their server is down (`Items.unavailable_sources`), for "Kids
+  (Cabin) is offline. Some items are missing." A walk with a source
+  left out is kept only about 5 seconds, so a down server neither slows
+  every page nor goes unnamed on the next.
+- Added, SDK and FFI: `ItemsPage.unavailable_sources` and
+  `FilterValues.sources`.
 - Added, SDK and FFI: apps opt in to meta libraries with
   `ClientOptions::meta_libraries()` (FFI: `DeviceSpec.meta_libraries`,
   off by default). The SDK names every other feature it knows by

@@ -739,6 +739,7 @@ impl ClientProtocol {
                 .map_err(catalog_error)?;
             return self
                 .meta_libraries(&own)
+                .await
                 .into_iter()
                 .find(|l| l.id == *id)
                 .ok_or_else(|| Error::NotFound {
@@ -769,26 +770,26 @@ impl ClientProtocol {
     /// The meta libraries of `own`, the libraries of this server's a
     /// person may see (P9-12): Movies, Shows and Music, each listing its
     /// sources, one with none left out.
-    fn meta_libraries(&self, own: &[spoolframe_types::Library]) -> Vec<spoolframe_types::Library> {
+    async fn meta_libraries(
+        &self,
+        own: &[spoolframe_types::Library],
+    ) -> Vec<spoolframe_types::Library> {
         use spoolframe_types::{Library, LibraryId, LibraryKind, LibrarySource};
-        let names = self.services.sharing.server_names();
-        let first = self
-            .services
-            .sharing
-            .first_server_name()
-            .unwrap_or_default();
+        let sharing = &self.services.sharing;
+        let (names, first) =
+            futures_util::future::join(sharing.server_names(), sharing.first_server_name()).await;
+        let first = first.unwrap_or_default();
         [LibraryKind::Movies, LibraryKind::Shows, LibraryKind::Music]
             .into_iter()
             .filter_map(|kind| {
                 let sources: Vec<LibrarySource> = crate::catalog::meta::sources(own, kind)
                     .into_iter()
-                    .map(|source| LibrarySource {
-                        server: names
+                    .map(|source| {
+                        let server = names
                             .get(&source.id)
                             .cloned()
-                            .unwrap_or_else(|| first.clone()),
-                        id: source.id,
-                        title: source.title,
+                            .unwrap_or_else(|| first.clone());
+                        LibrarySource::of(source, server)
                     })
                     .collect();
                 (!sources.is_empty()).then(|| Library {
@@ -800,6 +801,35 @@ impl ClientProtocol {
                 })
             })
             .collect()
+    }
+
+    /// `Items` on meta library `library` as the catalog takes it
+    /// (follow-up to P9-12): the person's library, and `filter` with its
+    /// sources resolved once ([`crate::catalog::meta::resolve_sources`]);
+    /// an empty filter is none. `None` when it keeps no source: an empty
+    /// page.
+    async fn scope_meta_request(
+        &self,
+        library: &spoolframe_types::LibraryId,
+        mut filter: Option<spoolframe_types::ItemFilter>,
+        federation: Option<&Arc<crate::federation::Federation>>,
+    ) -> Result<
+        Option<(
+            spoolframe_types::Library,
+            Option<spoolframe_types::ItemFilter>,
+        )>,
+        Error,
+    > {
+        use crate::catalog::meta::{SourceSel, resolve_sources};
+        let meta = self.library_named(federation, library).await?;
+        if let Some(f) = filter.as_mut() {
+            match resolve_sources(&meta.sources, &f.sources) {
+                SourceSel::All => {}
+                SourceSel::Only(ids) if ids.is_empty() => return Ok(None),
+                SourceSel::Only(ids) => f.sources = ids,
+            }
+        }
+        Ok(Some((meta, filter.filter(|f| !f.is_empty()))))
     }
 
     /// Federation for `who`'s requests on a connection that said `hello`:
@@ -3618,7 +3648,7 @@ impl ClientProtocol {
                     .features
                     .has(connection.stable_id(), Feature::MetaLibraries)
                 {
-                    libraries = self.meta_libraries(&libraries);
+                    libraries = self.meta_libraries(&libraries).await;
                 }
                 // Experimental (P8-02): what the paired servers share, from
                 // the cache, each with its server.
@@ -3632,7 +3662,7 @@ impl ClientProtocol {
                 offset,
                 limit,
                 sort,
-                filter,
+                mut filter,
             } => {
                 let page = Page {
                     offset,
@@ -3640,34 +3670,71 @@ impl ClientProtocol {
                 };
                 // A meta library none of whose sources they may see is
                 // not one (P9-12).
-                if library.meta_kind().is_some() {
-                    self.library_named(federation, &library).await?;
-                }
+                let meta = match library.meta_kind() {
+                    Some(_) => match self
+                        .scope_meta_request(&library, filter, federation)
+                        .await?
+                    {
+                        Some((meta, scoped)) => {
+                            filter = scoped;
+                            Some(meta)
+                        }
+                        // It keeps no source: an empty page.
+                        None => {
+                            return Ok(Reply::Items {
+                                items: Vec::new(),
+                                total: 0,
+                                unavailable: Vec::new(),
+                                unavailable_sources: Vec::new(),
+                            });
+                        }
+                    },
+                    None => None,
+                };
                 let mut page = if sort.is_none() && filter.is_none() {
                     catalog.items(&library, page).await.map_err(catalog_error)?
                 } else {
-                    let library = self.library_named(federation, &library).await?;
+                    let named;
+                    let library = match &meta {
+                        Some(meta) => meta,
+                        None => {
+                            named = self.library_named(federation, &library).await?;
+                            &named
+                        }
+                    };
                     self.services
                         .watch
-                        .browse(principal, &library, sort, filter, page)
+                        .browse(principal, library, sort, filter, page)
                         .await
                         .map_err(watch_error)?
                 };
                 self.fill(principal, page.items.iter_mut()).await?;
+                // The sources left out because their server is down, as
+                // the meta library lists them to this person.
+                let unavailable_sources = meta
+                    .map(|meta| meta.sources)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|source| page.left_out.contains(&source.id))
+                    .collect();
                 Ok(Reply::Items {
                     items: page.items,
                     total: page.total,
                     unavailable: Vec::new(),
+                    unavailable_sources,
                 })
             }
             Request::ItemFilterValues { library } => {
                 let library = self.library_named(federation, &library).await?;
-                let values = self
+                let mut values = self
                     .services
                     .watch
                     .filter_values(&library)
                     .await
                     .map_err(watch_error)?;
+                // A meta library's Source part: the sources it lists to
+                // them, so only those they may see.
+                values.sources = library.sources;
                 Ok(Reply::ItemFilterValues { values })
             }
             Request::NextEpisode {
@@ -4069,6 +4136,7 @@ impl ClientProtocol {
                     items,
                     total,
                     unavailable,
+                    unavailable_sources: Vec::new(),
                 })
             }
             Request::PersonItems {
@@ -4090,6 +4158,7 @@ impl ClientProtocol {
                     items,
                     total,
                     unavailable: Vec::new(),
+                    unavailable_sources: Vec::new(),
                 })
             }
             Request::UpdatePlaybackProgress {

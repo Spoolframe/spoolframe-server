@@ -79,6 +79,22 @@ fn a_librarys_filter_values_carry_its_decades_newest_first() {
     assert_eq!(FilterValues::from(values).decades, [2020, 2000, 1990]);
 }
 
+/// A meta library's Source part crosses with its sources, each named
+/// with its server, for the check list and its chips.
+#[test]
+fn a_meta_librarys_filter_values_carry_its_sources() {
+    let kids = spoolframe_client_sdk::types::LibrarySource {
+        id: "plex:cabin:2".parse().unwrap(),
+        title: "Kids".into(),
+        server: "Cabin".into(),
+    };
+    let values = ItemFilterValues {
+        sources: vec![kids.clone()],
+        ..ItemFilterValues::default()
+    };
+    assert_eq!(FilterValues::from(values).sources, [kids]);
+}
+
 /// An item read through Swift's and Kotlin's accessors, whatever kind it
 /// is: what a list keys its rows by and shows.
 #[test]

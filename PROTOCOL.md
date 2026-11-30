@@ -50,6 +50,7 @@ be updated together. The changes per revision are in
   [playlist covers](#playlist-covers) and
   [up next in a playlist](#up-next-in-a-playlist)
 - [Sorting and filtering a library](#sorting-and-filtering-a-library)
+- [Meta libraries](#meta-libraries): sources and offline sources
 - [Search groups](#search-groups)
 - [Downloads](#downloads) and [download add-ons](#download-add-ons)
 - [Sending diagnostics](#sending-diagnostics)
@@ -2123,7 +2124,7 @@ it is off, with nothing sent. A request of a feature that went off since
 | `spoolframe:phone-sign-in` | `offer_device_sign_in` ([signing in with a phone](#signing-in-with-a-phone)) |
 | `spoolframe:rating-sources` | `rating_source` and `audience_rating_source` in `merge` ([rating sources](#rating-sources)) |
 | `spoolframe:recently-played-row` | `recently_played_row`, `recently_played_preferences` and `set_recently_played_preferences` ([the recently played row](#the-recently-played-row)) |
-| `spoolframe:meta-libraries` | `libraries` lists Movies, Shows and Music (`meta:movies`, `meta:shows`, `meta:music`), each with the `sources` the person may see, rather than each source as a library; `items`, `item_filter_values`, search and Home take a `meta:` id and merge its sources. Without it, a `meta:` id is `not_found`. The SDK names it only when the app opts in |
+| `spoolframe:meta-libraries` | `libraries` lists Movies, Shows and Music (`meta:movies`, `meta:shows`, `meta:music`), each with the `sources` the person may see, rather than each source as a library; `items`, `item_filter_values`, search and Home take a `meta:` id and merge its sources ([meta libraries](#meta-libraries)). Without it, a `meta:` id is `not_found`. The SDK names it only when the app opts in |
 
 The names are dated: a feature is what was added by its date. Later
 additions get a new dated name, and a name stays once added. Six are
@@ -2820,6 +2821,56 @@ SDK: the types are re-exported (`RatingSource`, `RatingProvider`,
 "92%" or "7.9", and `scale()` says which. FFI: the same records and
 enums; Swift and Kotlin call `ratingDisplay(tenths:)` and
 `ratingScale()` on a `RatingSource`.
+
+## Meta libraries
+
+With feature `spoolframe:meta-libraries`, `libraries` lists Movies,
+Shows and Music (`meta:movies`, `meta:shows`, `meta:music`), each with
+its `sources`: the libraries of its kind on this server the person may
+see, each with its `title` and the `server` (Plex server) it is on.
+`items`, `item_filter_values` and a search scoped to one take the
+`meta:` id and merge its sources. Paired servers' libraries are still
+their own rows in `libraries`.
+
+### Filtering by source
+
+`ItemFilter.sources` keeps a meta library's items from any of the
+sources it names, OR'd as `genres` are. A meta library's
+`item_filter_values` offers the `sources` part and lists the
+`sources` to choose from, each as `Library.sources` has it:
+
+```json
+{"type": "items", "library": "meta:movies", "offset": 0, "limit": 50,
+ "filter": {"sources": ["plex:2", "plex:cabin:2"]}}
+```
+
+A source not in the library, or one the person may not see, keeps
+nothing: the page is empty, not an error. Any other library does not
+offer the part, and a filter naming it there is `invalid_input`. A
+request whose filter names `sources` needs the feature, as a `meta:` id
+does.
+
+### Offline sources
+
+A page of a meta library that leaves out a source because its server
+cannot be reached names it in `unavailable_sources`, as
+`Library.sources` has it, for "Kids (Cabin) is offline. Some items are
+missing.":
+
+```json
+{"type": "items", "items": […], "total": 374,
+ "unavailable_sources": [{"id": "plex:cabin:2", "title": "Kids", "server": "Cabin"}]}
+```
+
+It is left out when empty. Only sources the page asked are named: a
+Source filter that leaves the offline one out names nothing. Any other
+error from a source fails the page. A walk that left a source out is
+kept only about 5 seconds, with what it left out, so the pages after
+the first neither wait out the server nor stop naming it, and one back
+up is soon asked again.
+
+SDK: `ItemsPage.unavailable_sources` and `FilterValues.sources` (FFI
+too).
 
 ## Search groups
 

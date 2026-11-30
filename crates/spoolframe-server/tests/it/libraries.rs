@@ -2309,6 +2309,56 @@ async fn a_meta_client_sees_movies_made_of_its_sources() {
     assert_eq!(served.libraries().await.len(), 2);
 }
 
+/// Review of PR #80 (sf-linux on Nimble): a source of a Plex server the
+/// config does not name is labelled with what the server calls itself,
+/// as Libraries and Watch sync label it, never its address's host; in
+/// the meta library's sources and in its filter values alike.
+#[tokio::test]
+async fn an_unnamed_server_s_source_is_labelled_by_its_own_name() {
+    let tower = pms("fulcrum-ng", TOWER_SECTIONS, TOWER_FILMS).await;
+    let file = format!(
+        r#"
+        plex {{ url = "{}"; path_mapping [ {{ from = "/data"; to = "{{dir}}/tower"; }} ] }}
+        libraries [
+          {{ name = "Films"; kind = "movies"; plex {{ server = "plex"; section = "1"; }} }},
+        ]
+        "#,
+        tower.uri()
+    );
+    let served = Served::start("meta-friendly-name", &file).await;
+    let client = served.server.client().await;
+    client
+        .hello_with_features(
+            spoolframe_types::Platform::Linux,
+            spoolframe_protocol::Feature::MetaLibraries.into(),
+        )
+        .await;
+    let session = client.login("alice", "correct horse").await;
+    let Response::Ok(Reply::Libraries { libraries }) =
+        client.call(Some(&session), Request::Libraries).await
+    else {
+        panic!("no libraries")
+    };
+    let servers: Vec<&str> = libraries[0]
+        .sources
+        .iter()
+        .map(|s| s.server.as_str())
+        .collect();
+    assert_eq!(servers, ["fulcrum-ng"]);
+    let Response::Ok(Reply::ItemFilterValues { values }) = client
+        .call(
+            Some(&session),
+            Request::ItemFilterValues {
+                library: "meta:movies".parse().unwrap(),
+            },
+        )
+        .await
+    else {
+        panic!("no filter values")
+    };
+    assert_eq!(values.sources[0].server, "fulcrum-ng");
+}
+
 /// P9-12: a meta library's items are its sources' merged in title order,
 /// the total summed, and a page is cut from the merge.
 #[tokio::test]
@@ -2516,6 +2566,220 @@ async fn a_meta_library_holds_only_the_sources_they_may_see() {
         meta_items(&client, &session, 0, 50, None).await,
         Err(Error::NotFound { .. })
     ));
+}
+
+/// A meta library's `Items`, kept by `filter`.
+async fn meta_filtered(
+    client: &TestClient,
+    session: &SessionId,
+    filter: spoolframe_types::ItemFilter,
+) -> Result<(Vec<String>, u32), Error> {
+    let request = Request::Items {
+        library: "meta:movies".parse().unwrap(),
+        offset: 0,
+        limit: 50,
+        sort: None,
+        filter: Some(filter),
+    };
+    match client.call(Some(session), request).await {
+        Response::Ok(Reply::Items { items, total, .. }) => Ok((ids(&items), total)),
+        Response::Err(e) => Err(e),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn by_sources(sources: &[&str]) -> spoolframe_types::ItemFilter {
+    spoolframe_types::ItemFilter {
+        sources: sources.iter().map(|s| s.parse().unwrap()).collect(),
+        ..Default::default()
+    }
+}
+
+/// Follow-up to P9-12: a meta library is filtered by its sources, OR'd
+/// as genres are, its watch-state walk too; its filter values list the
+/// sources to choose from. A source unknown, or hidden from the person,
+/// keeps nothing, never an error; another library cannot be filtered by
+/// sources at all.
+#[tokio::test]
+async fn a_meta_library_is_filtered_by_its_sources() {
+    let (served, client, session) = meta_client("meta-source-filter").await;
+    let cabin = meta_filtered(&client, &session, by_sources(&["plex:cabin:1"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        cabin,
+        (
+            vec![
+                "plex:movie:cabin:21".to_owned(),
+                "plex:movie:cabin:22".to_owned()
+            ],
+            2
+        )
+    );
+    let both = meta_filtered(&client, &session, by_sources(&["plex:1", "plex:cabin:1"]))
+        .await
+        .unwrap();
+    assert_eq!(both.1, 3);
+    let unwatched = meta_filtered(
+        &client,
+        &session,
+        spoolframe_types::ItemFilter {
+            watched: vec![spoolframe_types::WatchedState::Unwatched],
+            ..by_sources(&["plex:1"])
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(unwatched, (vec!["plex:movie:11".to_owned()], 1));
+    let unknown = meta_filtered(&client, &session, by_sources(&["plex:9"]))
+        .await
+        .unwrap();
+    assert_eq!(unknown, (Vec::new(), 0));
+
+    let Response::Ok(Reply::ItemFilterValues { values }) = client
+        .call(
+            Some(&session),
+            Request::ItemFilterValues {
+                library: "meta:movies".parse().unwrap(),
+            },
+        )
+        .await
+    else {
+        panic!("no filter values")
+    };
+    assert!(
+        values
+            .filters
+            .contains(&spoolframe_types::FilterPart::Sources)
+    );
+    let listed: Vec<(String, &str, &str)> = values
+        .sources
+        .iter()
+        .map(|s| (s.id.to_string(), s.title.as_str(), s.server.as_str()))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("plex:1".to_owned(), "Films", "Tower"),
+            ("plex:cabin:1".to_owned(), "Cabin movies", "Cabin"),
+        ]
+    );
+
+    let plain = client
+        .call(
+            Some(&session),
+            Request::Items {
+                library: "plex:1".parse().unwrap(),
+                offset: 0,
+                limit: 50,
+                sort: None,
+                filter: Some(by_sources(&["plex:1"])),
+            },
+        )
+        .await;
+    assert!(
+        matches!(plain, Response::Err(Error::InvalidInput { .. })),
+        "{plain:?}"
+    );
+
+    served
+        .server
+        .sharing
+        .set(
+            &"plex:cabin:1".parse().unwrap(),
+            false,
+            &Default::default(),
+            "root",
+        )
+        .await
+        .unwrap();
+    let hidden = meta_filtered(&client, &session, by_sources(&["plex:cabin:1"]))
+        .await
+        .unwrap();
+    assert_eq!(hidden, (Vec::new(), 0));
+}
+
+/// Follow-up to P9-12: a meta library's page that leaves out a source
+/// whose Plex server is down names it, with its server, as a walk by
+/// watch state does; that walk is not kept, so the next page asks again.
+#[tokio::test]
+async fn an_offline_source_is_named_on_its_meta_library_s_page() {
+    let tower = pms("Tower", TOWER_SECTIONS, TOWER_FILMS).await;
+    // Nothing listens there: a Plex server that is stopped.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let cabin = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let file = two_servers(&cabin, FILMS_AND_CABIN).replace("{tower}", &tower.uri());
+    let served = Served::start("meta-offline-named", &file).await;
+    let client = served.server.client().await;
+    client
+        .hello_with_features(
+            spoolframe_types::Platform::Linux,
+            spoolframe_protocol::Feature::MetaLibraries.into(),
+        )
+        .await;
+    let session = client.login("alice", "correct horse").await;
+    let page = async |filter: Option<spoolframe_types::ItemFilter>| {
+        let request = Request::Items {
+            library: "meta:movies".parse().unwrap(),
+            offset: 0,
+            limit: 50,
+            sort: None,
+            filter,
+        };
+        match client.call(Some(&session), request).await {
+            Response::Ok(Reply::Items {
+                items,
+                unavailable_sources,
+                ..
+            }) => (
+                ids(&items),
+                unavailable_sources
+                    .iter()
+                    .map(|s| format!("{} ({}) {}", s.title, s.server, s.id))
+                    .collect::<Vec<_>>(),
+            ),
+            other => panic!("{other:?}"),
+        }
+    };
+    let offline = vec!["Cabin movies (Cabin) plex:cabin:1".to_owned()];
+    let walks_of_tower = || async {
+        tower
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/library/sections/1/all")
+            .count()
+    };
+    // Twice in quick succession: the partial walk is kept a moment with
+    // what it left out, so the second page walks nothing again (and does
+    // not wait out Cabin) and still names it (review of PR #80).
+    let mut walked = Vec::new();
+    for _ in 0..2 {
+        assert_eq!(
+            page(None).await,
+            (vec!["plex:movie:11".to_owned()], offline.clone())
+        );
+        walked.push(walks_of_tower().await);
+    }
+    assert!(walked[0] > 0);
+    assert_eq!(walked[1], walked[0], "the second page walked Tower again");
+    let unwatched = spoolframe_types::ItemFilter {
+        watched: vec![spoolframe_types::WatchedState::Unwatched],
+        ..Default::default()
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            page(Some(unwatched.clone())).await,
+            (vec!["plex:movie:11".to_owned()], offline.clone())
+        );
+    }
+    // Only the sources the page asked.
+    assert_eq!(
+        page(Some(by_sources(&["plex:1"]))).await,
+        (vec!["plex:movie:11".to_owned()], Vec::new())
+    );
 }
 
 /// Sets `kids` (`plex:2`) as shared with everyone (`true`) or with alice

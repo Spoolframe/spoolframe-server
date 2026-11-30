@@ -158,27 +158,25 @@ impl Sharing {
     /// The name of the Plex server each source configured now is on: what
     /// a meta library's sources are shown with. While libraries are not
     /// chosen, every library is the first server's.
-    pub fn server_names(&self) -> HashMap<LibraryId, String> {
+    pub async fn server_names(&self) -> HashMap<LibraryId, String> {
         let Some(composite) = self.catalog.as_ref().and_then(|c| c.composite()) else {
             return HashMap::new();
         };
-        match composite.configured() {
-            Some(served) => served
-                .iter()
-                .filter_map(|s| {
-                    let server = composite.server(&s.server)?;
-                    Some((s.library.id.clone(), server.name.clone()))
-                })
-                .collect(),
-            None => HashMap::new(),
-        }
+        let Some(served) = composite.configured() else {
+            return HashMap::new();
+        };
+        let servers: HashMap<String, String> = composite.server_names().await.into_iter().collect();
+        served
+            .iter()
+            .filter_map(|s| Some((s.library.id.clone(), servers.get(&s.server)?.clone())))
+            .collect()
     }
 
     /// The name of the first Plex server, for a library of a server whose
-    /// libraries are not chosen.
-    pub fn first_server_name(&self) -> Option<String> {
+    /// libraries are not chosen; named as [`Self::server_names`] are.
+    pub async fn first_server_name(&self) -> Option<String> {
         let composite = self.catalog.as_ref()?.composite()?;
-        Some(composite.first().name.clone())
+        Some(composite.server_name(composite.first()).await)
     }
 
     /// The sources hidden from `actor` now.

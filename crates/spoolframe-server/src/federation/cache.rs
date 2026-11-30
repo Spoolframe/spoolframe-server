@@ -784,6 +784,7 @@ impl Catalog for PeerCache {
         Ok(ItemPage {
             items: locals(origin, &items),
             total,
+            left_out: Vec::new(),
         })
     }
 
@@ -850,6 +851,7 @@ impl Catalog for PeerCache {
         Ok(ItemPage {
             items: locals(origin, &items),
             total,
+            left_out: Vec::new(),
         })
     }
 

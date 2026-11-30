@@ -60,6 +60,17 @@ pub struct LibrarySource {
     pub server: String,
 }
 
+impl LibrarySource {
+    /// `library` as a meta library's source, on the server named `server`.
+    pub fn of(library: Library, server: String) -> Self {
+        Self {
+            id: library.id,
+            title: library.title,
+            server,
+        }
+    }
+}
+
 /// The server a library of another server's is shared from, so a
 /// client groups libraries by server, an offline one last and greyed.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

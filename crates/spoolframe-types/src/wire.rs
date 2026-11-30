@@ -117,7 +117,7 @@ wire_names! {
     DynamicRange (serde), dynamic_range_from_wire_name, all_dynamic_ranges,
         [Sdr, Hdr, DolbyVision], Unknown;
     FilterPart (as_str), filter_part_from_wire_name, all_filter_parts,
-        [Watched, Genres, Years, ContentRatings, Resolutions, DynamicRanges], Unknown;
+        [Watched, Genres, Years, ContentRatings, Resolutions, DynamicRanges, Sources], Unknown;
     SearchScope (serde), search_scope_from_wire_name, all_search_scopes,
         [All, Movies, Shows, Episodes, Music];
     SearchKind (serde), search_kind_from_wire_name, all_search_kinds,

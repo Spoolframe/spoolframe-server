@@ -29,7 +29,10 @@ use crate::Request;
 pub fn names_meta(request: &Request) -> bool {
     let meta = |id: &LibraryId| id.namespace() == Namespace::Meta;
     match request {
-        Request::Items { library, .. } | Request::ItemFilterValues { library } => meta(library),
+        Request::Items {
+            library, filter, ..
+        } => meta(library) || filter.as_ref().is_some_and(|f| !f.sources.is_empty()),
+        Request::ItemFilterValues { library } => meta(library),
         Request::Search(search) => search.library.as_ref().is_some_and(meta),
         Request::ShareLibraries(share) => share.libraries.iter().any(meta),
         _ => false,
@@ -59,6 +62,22 @@ mod tests {
             limit: 10,
             sort: None,
             filter: None,
+        };
+        assert!(names_meta(&request));
+    }
+
+    /// A Source filter is a meta library's, whatever library it names.
+    #[test]
+    fn a_source_filter_names_one() {
+        let request = Request::Items {
+            library: "plex:2".parse().unwrap(),
+            offset: 0,
+            limit: 10,
+            sort: None,
+            filter: Some(spoolframe_types::ItemFilter {
+                sources: vec!["plex:2".parse().unwrap()],
+                ..Default::default()
+            }),
         };
         assert!(names_meta(&request));
     }
@@ -103,5 +122,30 @@ mod tests {
         assert!(!meta_id("metadata"));
         assert!(!meta_id("plex:meta:1"));
         assert!(!meta_id("meta:"));
+    }
+
+    /// A page that left a source out names it, with its server; a page
+    /// that left none out says nothing, so an older client reads it as
+    /// ever.
+    #[test]
+    fn an_offline_source_is_named_on_its_page() {
+        let kids = spoolframe_types::LibrarySource {
+            id: "plex:cabin:2".parse().unwrap(),
+            title: "Kids".into(),
+            server: "Cabin".into(),
+        };
+        let page = crate::Reply::Items {
+            items: Vec::new(),
+            total: 0,
+            unavailable: Vec::new(),
+            unavailable_sources: vec![kids.clone()],
+        };
+        let json = serde_json::to_value(&page).unwrap();
+        assert_eq!(
+            json["unavailable_sources"],
+            serde_json::json!([{"id": "plex:cabin:2", "title": "Kids", "server": "Cabin"}])
+        );
+        let read: crate::Reply = serde_json::from_value(json).unwrap();
+        assert_eq!(read, page);
     }
 }
