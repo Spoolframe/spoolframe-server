@@ -131,3 +131,24 @@ async fn a_page_names_the_sources_that_are_offline() {
     client.close().await;
     stub.stop().await;
 }
+
+/// A meta library's filter values are asked in a scope when one is
+/// given, and in Home otherwise.
+#[tokio::test]
+async fn filter_values_are_asked_in_the_scope_given() {
+    let stub = Stub::start().await;
+    let (client, session) = signed_in(&stub, None).await;
+    let movies = "meta:movies".parse().unwrap();
+    let home = session.item_filter_values(&movies).await.unwrap();
+    assert!(home.filters.is_empty());
+    let all = session
+        .item_filter_values_in(&movies, Some(spoolframe_client_sdk::types::MetaScope::All))
+        .await
+        .unwrap();
+    assert_eq!(
+        all.filters,
+        [spoolframe_client_sdk::types::FilterPart::Scope]
+    );
+    client.close().await;
+    stub.stop().await;
+}

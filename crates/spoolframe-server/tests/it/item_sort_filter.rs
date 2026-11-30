@@ -89,7 +89,10 @@ async fn a_library_says_what_it_offers_and_refuses_the_rest() {
     let values = match tv
         .call(
             Some(&alice),
-            Request::ItemFilterValues { library: movies() },
+            Request::ItemFilterValues {
+                library: movies(),
+                scope: None,
+            },
         )
         .await
     {
@@ -123,8 +126,14 @@ async fn a_library_says_what_it_offers_and_refuses_the_rest() {
     // A library not served is not found, as its `Items` is.
     let gone = LibraryId::new(spoolframe_types::Namespace::Plex, "99").unwrap();
     assert!(matches!(
-        tv.call(Some(&alice), Request::ItemFilterValues { library: gone })
-            .await,
+        tv.call(
+            Some(&alice),
+            Request::ItemFilterValues {
+                library: gone,
+                scope: None,
+            }
+        )
+        .await,
         Response::Err(Error::NotFound { .. })
     ));
     tv.close().await;

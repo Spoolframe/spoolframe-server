@@ -82,8 +82,12 @@
   (Cabin) is offline. Some items are missing." A walk with a source
   left out is kept only about 5 seconds, so a down server neither slows
   every page nor goes unnamed on the next.
-- Added, SDK and FFI: `ItemsPage.unavailable_sources` and
-  `FilterValues.sources`.
+- Added, server: Home, Federated and All on a meta library
+  (`ItemFilter.scope`, with `federation` named too): this server's
+  sources, the paired servers' libraries of its kind, or both. Paired
+  servers' libraries stay their own rows in `Libraries`.
+- Added, SDK and FFI: `ItemsPage.unavailable_sources`,
+  `FilterValues.sources`, and `item_filter_values_in(library, scope)`.
 - Added, SDK and FFI: apps opt in to meta libraries with
   `ClientOptions::meta_libraries()` (FFI: `DeviceSpec.meta_libraries`,
   off by default). The SDK names every other feature it knows by

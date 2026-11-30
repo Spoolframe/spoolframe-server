@@ -289,7 +289,11 @@ impl Composite {
 
     /// The sources of the meta library of `kind` `sel` takes in: this
     /// server's own the view sees, in their order; or those named, of
-    /// them (follow-up to P9-12).
+    /// them and of the paired servers' libraries. A paired server's
+    /// library is named only by the client handler, which takes it from
+    /// the paired servers' libraries of that kind the person's scope
+    /// takes in ([`meta::resolve_sources`]); so it is not listed again
+    /// here, only served by its id from the cache (follow-up to P9-12).
     async fn meta_sources(
         &self,
         kind: LibraryKind,
@@ -301,7 +305,18 @@ impl Composite {
         };
         Ok(named
             .iter()
-            .filter_map(|id| own.iter().find(|s| s.id == *id).cloned())
+            .filter_map(|id| {
+                if let Some(source) = own.iter().find(|s| s.id == *id) {
+                    return Some(source.clone());
+                }
+                (id.namespace() == Namespace::Federated && self.peers.is_some()).then(|| Library {
+                    id: id.clone(),
+                    title: String::new(),
+                    kind,
+                    server: None,
+                    sources: Vec::new(),
+                })
+            })
             .collect())
     }
 
@@ -1059,8 +1074,10 @@ impl Catalog for Composite {
     }
 }
 
-/// The sources meta library `library` lists to the person: what its
-/// browsing and filter values are made of.
+/// The sources meta library `library` lists, as the client handler
+/// scoped it: what its browsing and filter values are made of. None is
+/// no source, so no values (Federated with no paired library of its
+/// kind), never Home's.
 fn listed(library: &Library) -> meta::SourceSel {
     meta::SourceSel::Only(library.sources.iter().map(|s| s.id.clone()).collect())
 }

@@ -280,6 +280,10 @@ pub enum Request {
     /// applies.
     ItemFilterValues {
         library: LibraryId,
+        /// A meta library's scope, whose sources' values these are
+        /// (`spoolframe:meta-libraries` and `federation`): `None` is Home.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<spoolframe_types::MetaScope>,
     },
     Item {
         id: MediaId,

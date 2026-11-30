@@ -294,16 +294,22 @@ impl SourceSel {
 }
 
 /// The sources a person's request takes in, resolved once: of `listed`
-/// (the meta library's sources as listed to them), those `named`; else
-/// every one of them, [`SourceSel::All`]. A name not listed (unknown, or
-/// hidden from them) keeps nothing.
+/// (the meta library's sources in their scope, as listed to them), those
+/// `named`; every one of them when none is named and the scope is not
+/// Home (`scoped`); else Home's, [`SourceSel::All`]. A name not listed
+/// (unknown, hidden from them, or a paired library outside the scope)
+/// keeps nothing.
 pub fn resolve_sources(
     listed: &[spoolframe_types::LibrarySource],
+    scoped: bool,
     named: &[LibraryId],
 ) -> SourceSel {
     let is_listed = |id: &LibraryId| listed.iter().any(|s| s.id == *id);
     if !named.is_empty() {
         return SourceSel::Only(named.iter().filter(|id| is_listed(id)).cloned().collect());
+    }
+    if scoped {
+        return SourceSel::Only(listed.iter().map(|s| s.id.clone()).collect());
     }
     SourceSel::All
 }
@@ -388,7 +394,8 @@ mod tests {
     }
 
     /// A request's sources, resolved once: what it names of those listed,
-    /// all of them when it names none; a name not listed keeps nothing.
+    /// all of a scope's when it names none, Home's otherwise; a name not
+    /// listed keeps nothing.
     #[test]
     fn a_request_s_sources_are_resolved_against_those_listed() {
         let listed = |ids: &[&str]| -> Vec<spoolframe_types::LibrarySource> {
@@ -403,14 +410,19 @@ mod tests {
         let ids =
             |ids: &[&str]| -> Vec<LibraryId> { ids.iter().map(|i| i.parse().unwrap()).collect() };
         let ours = listed(&["plex:1", "plex:2"]);
-        assert_eq!(resolve_sources(&ours, &[]), SourceSel::All);
+        assert_eq!(resolve_sources(&ours, false, &[]), SourceSel::All);
         assert_eq!(
-            resolve_sources(&ours, &ids(&["plex:2", "plex:9"])),
+            resolve_sources(&ours, true, &[]),
+            SourceSel::Only(ids(&["plex:1", "plex:2"]))
+        );
+        assert_eq!(
+            resolve_sources(&ours, false, &ids(&["plex:2", "plex:9"])),
             SourceSel::Only(ids(&["plex:2"]))
         );
         assert_eq!(
-            resolve_sources(&ours, &ids(&["plex:9"])),
+            resolve_sources(&ours, false, &ids(&["plex:9"])),
             SourceSel::Only(Vec::new())
         );
+        assert_eq!(resolve_sources(&[], true, &[]), SourceSel::Only(Vec::new()));
     }
 }

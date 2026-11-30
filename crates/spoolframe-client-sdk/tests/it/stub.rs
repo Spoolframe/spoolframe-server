@@ -656,6 +656,15 @@ fn answer(
         Request::ApproveDeviceSignIn { .. } => Reply::Done,
         Request::Search(_) => Reply::Search(spoolframe_protocol::SearchResults::default()),
         Request::Home => Reply::Home(spoolframe_protocol::HomeScreen::default()),
+        // The Scope part, for a request in a scope only.
+        Request::ItemFilterValues { scope, .. } => Reply::ItemFilterValues {
+            values: spoolframe_types::ItemFilterValues {
+                filters: scope
+                    .map(|_| vec![spoolframe_types::FilterPart::Scope])
+                    .unwrap_or_default(),
+                ..Default::default()
+            },
+        },
         // A meta library whose Kids source, on Cabin, is offline.
         Request::Items { .. } => Reply::Items {
             items: Vec::new(),

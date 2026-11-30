@@ -1213,8 +1213,20 @@ impl Session {
         &self,
         library: &LibraryId,
     ) -> Result<ItemFilterValues, SdkError> {
+        self.item_filter_values_in(library, None).await
+    }
+
+    /// [`Session::item_filter_values`] of a meta library in `scope`: the
+    /// values of the sources it takes in, paired servers' among them in
+    /// Federated and All. `None` is Home.
+    pub async fn item_filter_values_in(
+        &self,
+        library: &LibraryId,
+        scope: Option<crate::types::MetaScope>,
+    ) -> Result<ItemFilterValues, SdkError> {
         let request = Request::ItemFilterValues {
             library: library.clone(),
+            scope,
         };
         match self.call(request).await? {
             Reply::ItemFilterValues { values } => Ok(values.known()),

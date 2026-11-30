@@ -803,11 +803,54 @@ impl ClientProtocol {
             .collect()
     }
 
+    /// Meta library `meta` as `scope` takes it in (follow-up to P9-12):
+    /// its own sources in Home (or `None`), the paired servers' libraries
+    /// of its kind in Federated, both in All, each named with its
+    /// server. Federated and All need the client to have named
+    /// federation, and to be one of this server's own accounts.
+    async fn meta_in_scope(
+        &self,
+        mut meta: spoolframe_types::Library,
+        scope: Option<spoolframe_types::MetaScope>,
+        federation: Option<&Arc<crate::federation::Federation>>,
+    ) -> Result<spoolframe_types::Library, Error> {
+        use spoolframe_types::{LibrarySource, MetaScope};
+        let scope = scope.unwrap_or_default();
+        if scope == MetaScope::Home {
+            return Ok(meta);
+        }
+        if scope == MetaScope::Unknown {
+            return Err(Error::InvalidInput {
+                message: "unknown scope in the filter".into(),
+            });
+        }
+        let Some(federation) = federation else {
+            return Err(Error::InvalidInput {
+                message: "a meta library's Federated and All scopes need federation".into(),
+            });
+        };
+        let theirs = federation
+            .libraries()
+            .await
+            .map_err(catalog_error)?
+            .into_iter()
+            .filter(|l| l.kind == meta.kind)
+            .map(|mut l| {
+                let server = l.server.take().map(|s| s.name).unwrap_or_default();
+                LibrarySource::of(l, server)
+            });
+        if scope == MetaScope::Federated {
+            meta.sources.clear();
+        }
+        meta.sources.extend(theirs);
+        Ok(meta)
+    }
+
     /// `Items` on meta library `library` as the catalog takes it
-    /// (follow-up to P9-12): the person's library, and `filter` with its
-    /// sources resolved once ([`crate::catalog::meta::resolve_sources`]);
-    /// an empty filter is none. `None` when it keeps no source: an empty
-    /// page.
+    /// (follow-up to P9-12): the person's library in `filter`'s scope,
+    /// and `filter` with its scope gone and its sources resolved once
+    /// ([`crate::catalog::meta::resolve_sources`]); an empty filter is
+    /// none. `None` when it keeps no source: an empty page.
     async fn scope_meta_request(
         &self,
         library: &spoolframe_types::LibraryId,
@@ -822,8 +865,14 @@ impl ClientProtocol {
     > {
         use crate::catalog::meta::{SourceSel, resolve_sources};
         let meta = self.library_named(federation, library).await?;
+        let scope = filter.as_ref().and_then(|f| f.scope);
+        let meta = self.meta_in_scope(meta, scope, federation).await?;
         if let Some(f) = filter.as_mut() {
-            match resolve_sources(&meta.sources, &f.sources) {
+            let scoped = f
+                .scope
+                .take()
+                .is_some_and(|s| s != spoolframe_types::MetaScope::Home);
+            match resolve_sources(&meta.sources, scoped, &f.sources) {
                 SourceSel::All => {}
                 SourceSel::Only(ids) if ids.is_empty() => return Ok(None),
                 SourceSel::Only(ids) => f.sources = ids,
@@ -3662,7 +3711,7 @@ impl ClientProtocol {
                 offset,
                 limit,
                 sort,
-                mut filter,
+                filter,
             } => {
                 let page = Page {
                     offset,
@@ -3670,6 +3719,18 @@ impl ClientProtocol {
                 };
                 // A meta library none of whose sources they may see is
                 // not one (P9-12).
+                let mut filter = filter;
+                // The sources a request names, limited as any other part
+                // of a filter; a scope fills in more on the server.
+                if filter
+                    .as_ref()
+                    .is_some_and(|f| f.sources.len() > spoolframe_types::browse::MAX_FILTER_VALUES)
+                {
+                    return Err(Error::InvalidInput {
+                        message: spoolframe_types::browse::BrowseError::TooMany("sources")
+                            .to_string(),
+                    });
+                }
                 let meta = match library.meta_kind() {
                     Some(_) => match self
                         .scope_meta_request(&library, filter, federation)
@@ -3724,8 +3785,20 @@ impl ClientProtocol {
                     unavailable_sources,
                 })
             }
-            Request::ItemFilterValues { library } => {
-                let library = self.library_named(federation, &library).await?;
+            Request::ItemFilterValues { library, scope } => {
+                let mut library = self.library_named(federation, &library).await?;
+                let meta = library.id.meta_kind().is_some();
+                if meta {
+                    library = self.meta_in_scope(library, scope, federation).await?;
+                } else if scope.is_some() {
+                    return Err(Error::InvalidInput {
+                        message: "only a meta library has a scope".into(),
+                    });
+                }
+                // A scope that takes in no source (Federated with no
+                // paired library of its kind) has no values, as its page
+                // has no items: the catalog gives none for a meta library
+                // listing no source.
                 let mut values = self
                     .services
                     .watch
@@ -3735,6 +3808,11 @@ impl ClientProtocol {
                 // A meta library's Source part: the sources it lists to
                 // them, so only those they may see.
                 values.sources = library.sources;
+                // Home, Federated and All, where there are pairs to take
+                // in (follow-up to P9-12).
+                if meta && federation.is_some() {
+                    values.filters.push(spoolframe_types::FilterPart::Scope);
+                }
                 Ok(Reply::ItemFilterValues { values })
             }
             Request::NextEpisode {

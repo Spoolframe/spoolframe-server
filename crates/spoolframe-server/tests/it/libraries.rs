@@ -41,7 +41,12 @@ pub(crate) struct Film {
     title_sort: Option<&'static str>,
 }
 
-const fn film(key: &'static str, section: u32, title: &'static str, added_at: i64) -> Film {
+pub(crate) const fn film(
+    key: &'static str,
+    section: u32,
+    title: &'static str,
+    added_at: i64,
+) -> Film {
     Film {
         key,
         section,
@@ -2350,6 +2355,7 @@ async fn an_unnamed_server_s_source_is_labelled_by_its_own_name() {
             Some(&session),
             Request::ItemFilterValues {
                 library: "meta:movies".parse().unwrap(),
+                scope: None,
             },
         )
         .await
@@ -2635,12 +2641,19 @@ async fn a_meta_library_is_filtered_by_its_sources() {
         .await
         .unwrap();
     assert_eq!(unknown, (Vec::new(), 0));
+    let named: Vec<String> = (0..65).map(|n| format!("plex:{n}")).collect();
+    let named: Vec<&str> = named.iter().map(String::as_str).collect();
+    assert!(matches!(
+        meta_filtered(&client, &session, by_sources(&named)).await,
+        Err(Error::InvalidInput { .. })
+    ));
 
     let Response::Ok(Reply::ItemFilterValues { values }) = client
         .call(
             Some(&session),
             Request::ItemFilterValues {
                 library: "meta:movies".parse().unwrap(),
+                scope: None,
             },
         )
         .await

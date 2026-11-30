@@ -31,8 +31,13 @@ pub fn names_meta(request: &Request) -> bool {
     match request {
         Request::Items {
             library, filter, ..
-        } => meta(library) || filter.as_ref().is_some_and(|f| !f.sources.is_empty()),
-        Request::ItemFilterValues { library } => meta(library),
+        } => {
+            meta(library)
+                || filter
+                    .as_ref()
+                    .is_some_and(|f| !f.sources.is_empty() || f.scope.is_some())
+        }
+        Request::ItemFilterValues { library, scope } => meta(library) || scope.is_some(),
         Request::Search(search) => search.library.as_ref().is_some_and(meta),
         Request::ShareLibraries(share) => share.libraries.iter().any(meta),
         _ => false,

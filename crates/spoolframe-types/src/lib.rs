@@ -36,7 +36,7 @@ uniffi::setup_scaffolding!();
 
 pub use browse::{
     Counted, DynamicRange, FilterPart, FilterValue, ItemFilter, ItemFilterValues, ItemQuery,
-    ItemSort, Resolution, SortKey, WatchedState,
+    ItemSort, MetaScope, Resolution, SortKey, WatchedState,
 };
 pub use capabilities::{CodecProbe, Decoders, candidate_codec_strings};
 pub use codec::{

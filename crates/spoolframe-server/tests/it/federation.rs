@@ -2705,6 +2705,17 @@ mod replica {
         options: ServerOptions,
         plex: String,
     ) -> (TestServer, Arc<LiveCatalog>) {
+        sb_serving(dir, options, plex, Some(Vec::new())).await
+    }
+
+    /// As [`sb_on`], serving `libraries` of its Plex server's (all of
+    /// them with `None`).
+    async fn sb_serving(
+        dir: crate::support::StateDir,
+        options: ServerOptions,
+        plex: String,
+        libraries: Option<Vec<spoolframe_server::catalog::composite::Served>>,
+    ) -> (TestServer, Arc<LiveCatalog>) {
         let plex = PlexCatalog::new(plex.parse().unwrap(), None).unwrap();
         let composite = Composite::new(
             vec![PlexSource {
@@ -2713,7 +2724,7 @@ mod replica {
                 catalog: Arc::new(plex),
                 named: true,
             }],
-            Some(Vec::new()),
+            libraries,
         );
         let live = Arc::new(LiveCatalog::new(Some(Arc::new(composite))));
         let sb = TestServer::start_with(
@@ -2782,6 +2793,21 @@ mod replica {
             Self::with_sa_on(test, sa, ServerOptions::default(), plex).await
         }
 
+        /// SA and an SB serving every library of its own Plex server
+        /// `plex`.
+        async fn with_own_plex(test: &str, plex: String) -> Self {
+            let sa = TestServer::start_with(
+                fresh_dir(&format!("{test}-sa")).await,
+                ServerOptions {
+                    name: "Alice's server".into(),
+                    federation: true,
+                    ..ServerOptions::default()
+                },
+            )
+            .await;
+            Self::with_sa_serving(test, sa, ServerOptions::default(), plex, None).await
+        }
+
         /// `sa` paired with an SB run as `options` say, on Plex `plex`.
         async fn with_sa_on(
             test: &str,
@@ -2789,8 +2815,25 @@ mod replica {
             options: ServerOptions,
             plex: String,
         ) -> Self {
+            Self::with_sa_serving(test, sa, options, plex, Some(Vec::new())).await
+        }
+
+        /// [`Pair::with_sa_on`], SB serving `libraries` of `plex`'s.
+        async fn with_sa_serving(
+            test: &str,
+            sa: TestServer,
+            options: ServerOptions,
+            plex: String,
+            libraries: Option<Vec<spoolframe_server::catalog::composite::Served>>,
+        ) -> Self {
             no_walk_reuse(&sa);
-            let (sb, cache) = sb_on(fresh_dir(&format!("{test}-sb")).await, options, plex).await;
+            let (sb, cache) = sb_serving(
+                fresh_dir(&format!("{test}-sb")).await,
+                options,
+                plex,
+                libraries,
+            )
+            .await;
             let sa_on_sb = federation(&sb)
                 .redeem_link(&pairing_link(&sa, None).await, "bob")
                 .await
@@ -2975,6 +3018,7 @@ mod replica {
                 Some(&bob),
                 Request::ItemFilterValues {
                     library: library.clone(),
+                    scope: None,
                 },
             )
             .await;
@@ -3027,6 +3071,209 @@ mod replica {
             panic!("{comedy:?}");
         };
         assert_eq!((items.len(), total), (0, 0));
+        pair.stop().await;
+    }
+
+    /// Follow-up to P9-12: a meta library opens in Home, this server's
+    /// own sources; Federated takes in the paired servers' libraries of
+    /// its kind instead, All both, and the total follows. A paired
+    /// server's library is among the Source part's choices only there.
+    /// A client that did not name federation gets none of it.
+    #[tokio::test]
+    async fn a_meta_library_takes_in_paired_servers_by_its_scope() {
+        use spoolframe_types::{FilterPart, ItemFilter, MetaScope};
+        let plex = crate::libraries::pms(
+            "Bob's Plex",
+            &[(1, "movie", "Films")],
+            &[crate::libraries::film("11", 1, "Brazil", 100)],
+        )
+        .await;
+        let pair = Pair::with_own_plex("fed-meta-scope", plex.uri()).await;
+        std::mem::forget(plex);
+        pair.share("plex:1").await;
+        pair.refresh().await;
+        pair.sb.add_user("bob", "correct horse", None).await;
+        let app = pair.sb.client().await;
+        let hello = |experimental: Vec<String>| spoolframe_protocol::Hello {
+            protocol_version: spoolframe_protocol::PROTOCOL_VERSION,
+            client_name: "test".into(),
+            client_version: "0".into(),
+            platform: spoolframe_types::Platform::Linux,
+            device_name: None,
+            capabilities: None,
+            experimental,
+            features: spoolframe_protocol::Feature::MetaLibraries.into(),
+            language: None,
+        };
+        app.call(
+            None,
+            Request::Hello(hello(vec![
+                spoolframe_protocol::experimental::FEDERATION.into(),
+            ])),
+        )
+        .await;
+        let bob = app.login("bob", "correct horse").await;
+        let alien = pair.fed(movie().id()).to_string();
+        let theirs = pair.fed_library("plex:1");
+        let page = async |app: &crate::support::TestClient,
+                          session: &SessionId,
+                          scope: Option<MetaScope>,
+                          sources: Vec<LibraryId>| {
+            let request = Request::Items {
+                library: "meta:movies".parse().unwrap(),
+                offset: 0,
+                limit: 50,
+                sort: None,
+                filter: Some(ItemFilter {
+                    scope,
+                    sources,
+                    ..ItemFilter::default()
+                }),
+            };
+            match app.call(Some(session), request).await {
+                Response::Ok(Reply::Items { items, total, .. }) => Ok((
+                    items.iter().map(|i| i.id().to_string()).collect::<Vec<_>>(),
+                    total,
+                )),
+                Response::Err(e) => Err(e),
+                other => panic!("{other:?}"),
+            }
+        };
+        let ours = "plex:movie:11".to_owned();
+        assert_eq!(
+            page(&app, &bob, None, Vec::new()).await.unwrap(),
+            (vec![ours.clone()], 1)
+        );
+        assert_eq!(
+            page(&app, &bob, Some(MetaScope::Federated), Vec::new())
+                .await
+                .unwrap(),
+            (vec![alien.clone()], 1)
+        );
+        let all = page(&app, &bob, Some(MetaScope::All), Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(all.1, 2);
+        assert!(all.0.contains(&ours) && all.0.contains(&alien), "{all:?}");
+        assert_eq!(
+            page(&app, &bob, Some(MetaScope::All), vec![theirs.clone()])
+                .await
+                .unwrap(),
+            (vec![alien.clone()], 1)
+        );
+        assert_eq!(
+            page(&app, &bob, None, vec![theirs.clone()]).await.unwrap(),
+            (Vec::new(), 0),
+            "a paired server's library is not Home's"
+        );
+
+        let values = app
+            .call(
+                Some(&bob),
+                Request::ItemFilterValues {
+                    library: "meta:movies".parse().unwrap(),
+                    scope: Some(MetaScope::All),
+                },
+            )
+            .await;
+        let Response::Ok(Reply::ItemFilterValues { values }) = values else {
+            panic!("{values:?}");
+        };
+        assert!(values.filters.contains(&FilterPart::Scope));
+        let choices: Vec<(String, &str)> = values
+            .sources
+            .iter()
+            .map(|s| (s.id.to_string(), s.server.as_str()))
+            .collect();
+        assert_eq!(
+            choices,
+            [
+                ("plex:1".to_owned(), "Bob's Plex"),
+                (theirs.to_string(), "Alice's server"),
+            ]
+        );
+
+        // Without federation named: Home alone, and no Scope part.
+        let old = pair.sb.client().await;
+        old.call(None, Request::Hello(hello(Vec::new()))).await;
+        let session = old.login("bob", "correct horse").await;
+        assert!(matches!(
+            page(&old, &session, Some(MetaScope::All), Vec::new()).await,
+            Err(Error::InvalidInput { .. })
+        ));
+        let values = old
+            .call(
+                Some(&session),
+                Request::ItemFilterValues {
+                    library: "meta:movies".parse().unwrap(),
+                    scope: None,
+                },
+            )
+            .await;
+        let Response::Ok(Reply::ItemFilterValues { values }) = values else {
+            panic!("{values:?}");
+        };
+        assert!(!values.filters.contains(&FilterPart::Scope));
+        pair.stop().await;
+    }
+
+    /// Review of PR #80: Federated with no paired library of the meta
+    /// library's kind takes in no source, so its filter values are empty
+    /// as its page is, never Home's.
+    #[tokio::test]
+    async fn federated_values_with_nothing_paired_are_empty() {
+        use spoolframe_types::{FilterPart, MetaScope};
+        let plex = crate::libraries::pms(
+            "Bob's Plex",
+            &[(1, "movie", "Films")],
+            &[crate::libraries::film("11", 1, "Brazil", 100)],
+        )
+        .await;
+        let pair = Pair::with_own_plex("fed-meta-scope-empty", plex.uri()).await;
+        std::mem::forget(plex);
+        pair.sb.add_user("bob", "correct horse", None).await;
+        let app = pair.sb.client().await;
+        app.call(
+            None,
+            Request::Hello(spoolframe_protocol::Hello {
+                protocol_version: spoolframe_protocol::PROTOCOL_VERSION,
+                client_name: "test".into(),
+                client_version: "0".into(),
+                platform: spoolframe_types::Platform::Linux,
+                device_name: None,
+                capabilities: None,
+                experimental: vec![spoolframe_protocol::experimental::FEDERATION.into()],
+                features: spoolframe_protocol::Feature::MetaLibraries.into(),
+                language: None,
+            }),
+        )
+        .await;
+        let bob = app.login("bob", "correct horse").await;
+        let values = |scope| {
+            let app = &app;
+            let bob = &bob;
+            async move {
+                match app
+                    .call(
+                        Some(bob),
+                        Request::ItemFilterValues {
+                            library: "meta:movies".parse().unwrap(),
+                            scope,
+                        },
+                    )
+                    .await
+                {
+                    Response::Ok(Reply::ItemFilterValues { values }) => values,
+                    other => panic!("{other:?}"),
+                }
+            }
+        };
+        let home = values(None).await;
+        assert!(!home.sorts.is_empty(), "{home:?}");
+        let federated = values(Some(MetaScope::Federated)).await;
+        assert!(federated.sorts.is_empty(), "{federated:?}");
+        assert!(federated.sources.is_empty(), "{federated:?}");
+        assert_eq!(federated.filters, [FilterPart::Sources, FilterPart::Scope]);
         pair.stop().await;
     }
 

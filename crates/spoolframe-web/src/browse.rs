@@ -369,6 +369,7 @@ mod tests {
             dynamic_ranges: vec![DynamicRange::Hdr, DynamicRange::DolbyVision],
             content_ratings: vec!["PG-13".into(), "gb/15".into(), "100%;=".into()],
             sources: Vec::new(),
+            scope: None,
         };
         let param = filter_param(&filter);
         assert_eq!(

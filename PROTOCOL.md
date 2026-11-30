@@ -50,7 +50,7 @@ be updated together. The changes per revision are in
   [playlist covers](#playlist-covers) and
   [up next in a playlist](#up-next-in-a-playlist)
 - [Sorting and filtering a library](#sorting-and-filtering-a-library)
-- [Meta libraries](#meta-libraries): sources and offline sources
+- [Meta libraries](#meta-libraries): sources, scope and offline sources
 - [Search groups](#search-groups)
 - [Downloads](#downloads) and [download add-ons](#download-add-ons)
 - [Sending diagnostics](#sending-diagnostics)
@@ -2845,10 +2845,33 @@ sources it names, OR'd as `genres` are. A meta library's
 ```
 
 A source not in the library, or one the person may not see, keeps
-nothing: the page is empty, not an error. Any other library does not
+nothing: the page is empty, not an error. A request names at most 64,
+as any part of a filter; the sources a scope takes in have no limit. Any other library does not
 offer the part, and a filter naming it there is `invalid_input`. A
-request whose filter names `sources` needs the feature, as a `meta:` id
-does.
+request whose filter names `sources` (or `scope`) needs the feature, as
+a `meta:` id does.
+
+### Scope: Home, Federated and All
+
+With `federation` named too, a meta library's `ItemFilter.scope` takes
+in paired servers' libraries of its kind:
+
+| `scope` | Sources |
+|---|---|
+| `home` (or left out) | This server's own, as ever. Every library opens in it. |
+| `federated` | The paired servers' libraries of its kind only. |
+| `all` | Both. |
+
+`total` follows the scope ("648 films from all your servers"). A paired
+server's item keeps its `fed:` id, whose origin is the server badge an
+app shows. `item_filter_values` takes the scope as a field of its own,
+`{"type": "item_filter_values", "library": "meta:movies", "scope":
+"all"}`, and then lists the paired servers' libraries among its
+`sources` (each `server` the paired server's name), and offers the
+`scope` part. `federated` and `all` without `federation` named, or for
+an account that is not this server's own (a guest), are
+`invalid_input`. A paired server's library row has neither scope nor
+Source part.
 
 ### Offline sources
 
@@ -2869,8 +2892,8 @@ kept only about 5 seconds, with what it left out, so the pages after
 the first neither wait out the server nor stop naming it, and one back
 up is soon asked again.
 
-SDK: `ItemsPage.unavailable_sources` and `FilterValues.sources` (FFI
-too).
+SDK: `ItemsPage.unavailable_sources`, `FilterValues.sources`, and
+`item_filter_values_in(library, scope)` for a scope's values (FFI too).
 
 ## Search groups
 

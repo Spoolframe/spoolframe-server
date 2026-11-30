@@ -6,7 +6,8 @@ use std::future::Future;
 use spoolframe_client_sdk::types::serde_time::unix_seconds;
 use spoolframe_client_sdk::types::{
     ArtworkId, BitmapPreference, ForcedPreference, Item, ItemFilter, ItemSort, Library, LibraryId,
-    MediaId, MediaTracks, PersonId, Role, SdhPreference, SearchKind, SearchScope, TrackPreferences,
+    MediaId, MediaTracks, MetaScope, PersonId, Role, SdhPreference, SearchKind, SearchScope,
+    TrackPreferences,
 };
 use spoolframe_client_sdk::{
     self as sdk, ArtworkSize, ConnectionPath, DeviceInfo, DeviceSignInRequest, Experimental,
@@ -245,8 +246,19 @@ impl SpoolSession {
     /// What `library` sorts and filters by, and the values to offer
     /// (genres, years, ratings, resolutions, ranges).
     pub async fn item_filter_values(&self, library: LibraryId) -> Result<FilterValues, SpoolError> {
+        self.item_filter_values_in(library, None).await
+    }
+
+    /// `item_filter_values` of a meta library in `scope` (Home when
+    /// `None`): the paired servers' libraries among its sources in
+    /// Federated and All.
+    pub async fn item_filter_values_in(
+        &self,
+        library: LibraryId,
+        scope: Option<MetaScope>,
+    ) -> Result<FilterValues, SpoolError> {
         let values = self
-            .call(|s| async move { s.item_filter_values(&library).await })
+            .call(|s| async move { s.item_filter_values_in(&library, scope).await })
             .await?;
         Ok(values.into())
     }

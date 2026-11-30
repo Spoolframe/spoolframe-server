@@ -206,6 +206,26 @@ pub enum DynamicRange {
     Unknown,
 }
 
+/// Which servers' sources a meta library is made of
+/// (`spoolframe:meta-libraries` and `federation` both): this server's
+/// own, the paired servers' libraries of its kind, or both. Each library
+/// opens in [`MetaScope::Home`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+pub enum MetaScope {
+    /// This server's own sources: a meta library as ever.
+    #[default]
+    Home,
+    /// The paired servers' libraries of its kind only.
+    Federated,
+    /// This server's sources and the paired servers' both.
+    All,
+    /// A scope this build does not know: `InvalidInput`.
+    #[serde(other)]
+    Unknown,
+}
+
 /// Which items `Items` keeps. Every part is optional; an empty list or
 /// `None` keeps every item as far as that part goes. An item that has no
 /// value for a part a filter names (no year, no rating) is not kept.
@@ -247,6 +267,13 @@ pub struct ItemFilter {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "uniffi", uniffi(default = []))]
     pub sources: Vec<crate::LibraryId>,
+    /// A meta library's scope: which servers' sources it is made of.
+    /// `None` is [`MetaScope::Home`]. A paired server's sources are
+    /// among those [`ItemFilter::sources`] names only in `Federated` and
+    /// `All`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "uniffi", uniffi(default = None))]
+    pub scope: Option<MetaScope>,
 }
 
 /// Why a sort or filter cannot be used.
@@ -308,7 +335,12 @@ impl ItemFilter {
             return Err(BrowseError::UnknownValue("resolution"));
         }
         list("dynamic_ranges", &self.dynamic_ranges)?;
-        list("sources", &self.sources)?;
+        // `sources` has no limit here: a meta library's scope fills them
+        // in on the server, every paired library of its kind. The ones a
+        // request names are limited where the request is read.
+        if self.scope == Some(MetaScope::Unknown) {
+            return Err(BrowseError::UnknownValue("scope"));
+        }
         if self.dynamic_ranges.contains(&DynamicRange::Unknown) {
             return Err(BrowseError::UnknownValue("dynamic range"));
         }
@@ -344,6 +376,9 @@ pub enum FilterPart {
     DynamicRanges,
     /// A meta library's sources (`spoolframe:meta-libraries`).
     Sources,
+    /// A meta library's scope: Home, Federated or All
+    /// (`spoolframe:meta-libraries` and `federation`).
+    Scope,
     /// A part this build does not know.
     #[serde(other)]
     Unknown,
@@ -360,6 +395,7 @@ impl FilterPart {
             FilterPart::Resolutions => "resolutions",
             FilterPart::DynamicRanges => "dynamic_ranges",
             FilterPart::Sources => "sources",
+            FilterPart::Scope => "scope",
             FilterPart::Unknown => "unknown",
         }
     }
@@ -389,6 +425,9 @@ impl ItemFilter {
         }
         if !self.sources.is_empty() {
             parts.push(FilterPart::Sources);
+        }
+        if self.scope.is_some_and(|s| s != MetaScope::Home) {
+            parts.push(FilterPart::Scope);
         }
         parts
     }
@@ -552,6 +591,9 @@ impl ItemFilterValues {
         } else {
             filter.sources.clear();
         }
+        if !offers(FilterPart::Scope) || filter.scope == Some(MetaScope::Unknown) {
+            filter.scope = None;
+        }
         ItemQuery { sort, filter }
     }
 }
@@ -680,6 +722,7 @@ impl ItemQuery {
             FilterPart::Resolutions => filter.resolutions.clear(),
             FilterPart::DynamicRanges => filter.dynamic_ranges.clear(),
             FilterPart::Sources => filter.sources.clear(),
+            FilterPart::Scope => filter.scope = None,
             FilterPart::Unknown => {}
         }
     }
@@ -1029,5 +1072,51 @@ mod tests {
             serde_json::to_value(FilterPart::Sources).unwrap(),
             serde_json::json!("sources")
         );
+    }
+
+    /// Home is the scope a meta library opens in: no part to name; any
+    /// other is the Scope part, cleared where the library does not offer
+    /// it (a paired server's library, or no pairs).
+    #[test]
+    fn only_a_scope_past_home_is_a_part_and_kept_where_offered() {
+        let home = ItemFilter {
+            scope: Some(MetaScope::Home),
+            ..ItemFilter::default()
+        };
+        assert!(home.parts().is_empty());
+        let all = ItemFilter {
+            scope: Some(MetaScope::All),
+            ..ItemFilter::default()
+        };
+        assert_eq!(all.parts(), [FilterPart::Scope]);
+        let offered = ItemFilterValues {
+            filters: vec![FilterPart::Scope],
+            ..ItemFilterValues::default()
+        };
+        assert_eq!(
+            offered
+                .sanitize(ItemSort::DEFAULT, all.clone())
+                .filter
+                .scope,
+            Some(MetaScope::All)
+        );
+        let plain = ItemFilterValues::default().sanitize(ItemSort::DEFAULT, all);
+        assert_eq!(plain.filter.scope, None);
+        let unknown: ItemFilter = serde_json::from_str(r#"{"scope": "galaxy"}"#).unwrap();
+        assert!(unknown.check().is_err());
+    }
+
+    /// Review of PR #80: a scope's sources are filled in by the server,
+    /// all the paired libraries of a kind, so `check` sets them no limit;
+    /// the sources a request names are limited where it is read.
+    #[test]
+    fn sources_past_the_value_limit_pass_the_check() {
+        let filter = ItemFilter {
+            sources: (0..=MAX_FILTER_VALUES)
+                .map(|n| format!("plex:{n}").parse().unwrap())
+                .collect(),
+            ..ItemFilter::default()
+        };
+        assert_eq!(filter.check(), Ok(()));
     }
 }

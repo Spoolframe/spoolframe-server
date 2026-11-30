@@ -4593,6 +4593,7 @@ mod item_sort_filter {
                 dynamic_ranges: vec![DynamicRange::Hdr],
                 content_ratings: vec!["PG-13".into()],
                 sources: vec!["plex:2".parse().unwrap()],
+                scope: Some(spoolframe_types::MetaScope::All),
             }),
         };
         let json = serde_json::to_value(&sorted).unwrap();
@@ -4615,7 +4616,10 @@ mod item_sort_filter {
 
     #[test]
     fn filter_values_round_trip_and_are_safe_to_retry() {
-        let ask = Request::ItemFilterValues { library: library() };
+        let ask = Request::ItemFilterValues {
+            library: library(),
+            scope: None,
+        };
         assert_eq!(
             serde_json::to_value(&ask).unwrap(),
             serde_json::json!({"type": "item_filter_values", "library": "plex:1"})
