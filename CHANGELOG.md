@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.18.2
 
 - Fixed, server: on NVENC and QSV, a conversion run that starts past the
   last frame was reported as a GPU failure. The film was then decoded in
@@ -105,7 +105,7 @@
   default, as before (`default_features()`), so an app on the new SDK
   lists each library as it did until it opts in.
 
-## 0.18.1
+## 0.18.1 (2026-11-27)
 
 - Added, SDK and FFI: `SignInOffer::takes_another_round()` (and
   `SpoolSignInOffer.takes_another_round()`): whether the TV still waits
