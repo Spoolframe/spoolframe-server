@@ -67,6 +67,8 @@ mod settings_marks;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod setup;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod show_types;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod sources;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod sso;

@@ -3835,11 +3835,7 @@ impl ClientProtocol {
                 self.next_episode(principal, &actor, next).await
             }
             Request::ShowNext { show } => {
-                if show.kind() != MediaKind::Show {
-                    return Err(Error::InvalidInput {
-                        message: format!("{show} is not a show"),
-                    });
-                }
+                not_a_show(&show)?;
                 let next = self
                     .services
                     .watch
@@ -3848,8 +3844,80 @@ impl ClientProtocol {
                     .map_err(watch_error)?;
                 self.next_episode(principal, &actor, next).await
             }
+            Request::EpisodeOrder { show } => {
+                not_a_show(&show)?;
+                let order = self
+                    .store()
+                    .episode_order(principal, &show)
+                    .await
+                    .map_err(internal)?;
+                Ok(Reply::EpisodeOrder { order })
+            }
+            Request::ShowEpisodes { show } => {
+                not_a_show(&show)?;
+                let ((mut episodes, plex), order) = futures_util::future::try_join(
+                    async {
+                        catalog
+                            .numbered_episodes(&show)
+                            .await
+                            .map_err(catalog_error)
+                    },
+                    async {
+                        self.store()
+                            .episode_order(principal, &show)
+                            .await
+                            .map_err(internal)
+                    },
+                )
+                .await?;
+                self.fill(principal, episodes.iter_mut()).await?;
+                let (absolute, numbered_by) = crate::shows::absolute_numbers(&episodes, &plex);
+                Ok(Reply::ShowEpisodes(spoolframe_types::ShowEpisodes {
+                    episodes,
+                    absolute,
+                    numbered_by,
+                    order,
+                }))
+            }
+            Request::SetEpisodeOrder { show, order } => {
+                not_a_show(&show)?;
+                if order == spoolframe_types::EpisodeOrder::Unknown {
+                    return Err(Error::InvalidInput {
+                        message: "unknown episode order".into(),
+                    });
+                }
+                // Only a show they see: no row is written for an id of
+                // anything else, or one hidden from them (review of PR
+                // #80).
+                catalog.item(&show).await.map_err(catalog_error)?;
+                self.store()
+                    .set_episode_order(principal, &show, order)
+                    .await
+                    .map_err(internal)?;
+                Ok(Reply::Done)
+            }
             Request::Item { id } => {
-                let mut found = catalog.item(&id).await.map_err(catalog_error)?;
+                // A show's type, for a client that lists it so (follow-up
+                // to P9-12), read beside the item.
+                let typed = id.is_show()
+                    && self
+                        .features
+                        .has(connection.stable_id(), Feature::MetaLibraries);
+                let (mut found, show_type) = futures_util::future::try_join(
+                    async { catalog.item(&id).await.map_err(catalog_error) },
+                    async {
+                        if typed {
+                            self.store()
+                                .show_type(&id)
+                                .await
+                                .map(Some)
+                                .map_err(internal)
+                        } else {
+                            Ok(None)
+                        }
+                    },
+                )
+                .await?;
                 // The one place a client looks at a single item: bring over
                 // any state it had under an earlier key.
                 let title = self.services.watch.title_key(&found).await;
@@ -3921,6 +3989,7 @@ impl ClientProtocol {
                     liked,
                     liked_children: liked_children.unwrap_or_default(),
                     copies,
+                    show_type,
                 })
             }
             Request::ListPlaylists => {
@@ -9363,6 +9432,16 @@ fn playback_of(request: &Request) -> Option<&PlaybackHandle> {
         | Request::HttpPlaybackUrl { handle } => Some(handle),
         _ => None,
     }
+}
+
+/// `InvalidInput` for an item that is not a show.
+fn not_a_show(show: &MediaId) -> Result<(), Error> {
+    if show.is_show() {
+        return Ok(());
+    }
+    Err(Error::InvalidInput {
+        message: format!("{show} is not a show"),
+    })
 }
 
 fn internal(e: impl std::fmt::Display) -> Error {

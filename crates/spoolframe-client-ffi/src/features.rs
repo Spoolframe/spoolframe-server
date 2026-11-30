@@ -5,13 +5,16 @@
 //! `spoolframe:october-2026`. Off, the first is `None` and the second
 //! `FeatureOff`, and nothing gated is sent. `download_addons()` is
 //! `spoolframe:download-addons`'s, as `october_2026()` is,
-//! `diagnostics()` `spoolframe:diagnostics`'s, and `recently_played_row()`
-//! `spoolframe:recently-played-row`'s.
+//! `diagnostics()` `spoolframe:diagnostics`'s, `recently_played_row()`
+//! `spoolframe:recently-played-row`'s, and `meta_libraries()`
+//! `spoolframe:meta-libraries`'s.
 
 use std::sync::Arc;
 
-use spoolframe_client_sdk::gate::{Diagnostics, DownloadAddons, October2026, RecentlyPlayedRow};
-use spoolframe_client_sdk::types::{Item, MediaId};
+use spoolframe_client_sdk::gate::{
+    Diagnostics, DownloadAddons, MetaLibraries, October2026, RecentlyPlayedRow,
+};
+use spoolframe_client_sdk::types::{EpisodeOrder, Item, MediaId, ShowEpisodes};
 use spoolframe_client_sdk::{
     self as sdk, DiagnosticsReport, DownloadAddonOptions, DownloadTrack, Feature,
     FinishPasskeyRegistration, LocalDownload, NextMode, PasskeyCreation, RecentCard,
@@ -139,6 +142,38 @@ impl RecentlyPlayedRowApi {
     }
 }
 
+/// The calls of `spoolframe:meta-libraries` in a session: the order a
+/// person reads a show's episodes in.
+#[derive(uniffi::Object)]
+pub struct MetaLibrariesApi(sdk::On<MetaLibraries>);
+
+#[uniffi::export]
+impl MetaLibrariesApi {
+    /// The order the user reads `show` in: Seasons until they choose.
+    pub async fn episode_order(&self, show: MediaId) -> Result<EpisodeOrder, SpoolError> {
+        let on = self.0.clone();
+        Ok(run(async move { on.episode_order(&show).await }).await?)
+    }
+
+    /// Every episode of `show`, specials too, with the absolute number
+    /// of each regular one, for Periodic's year tabs and Anime's
+    /// absolute order.
+    pub async fn show_episodes(&self, show: MediaId) -> Result<ShowEpisodes, SpoolError> {
+        let on = self.0.clone();
+        Ok(run(async move { on.show_episodes(&show).await }).await?)
+    }
+
+    /// The user reads `show` in `order` from now on, on every device.
+    pub async fn set_episode_order(
+        &self,
+        show: MediaId,
+        order: EpisodeOrder,
+    ) -> Result<(), SpoolError> {
+        let on = self.0.clone();
+        Ok(run(async move { on.set_episode_order(&show, order).await }).await?)
+    }
+}
+
 /// The most bytes of a report's log (`DiagnosticsApi::send`): trim the
 /// log to its newest lines to fit.
 #[uniffi::export]
@@ -237,6 +272,15 @@ impl SpoolSession {
             .feature::<RecentlyPlayedRow>()
             .ok()
             .map(|on| Arc::new(RecentlyPlayedRowApi(on)))
+    }
+
+    /// `spoolframe:meta-libraries`: the order a person reads a show's
+    /// episodes in; `None` when the feature is off for this connection.
+    pub fn meta_libraries(&self) -> Option<Arc<MetaLibrariesApi>> {
+        self.session
+            .feature::<MetaLibraries>()
+            .ok()
+            .map(|on| Arc::new(MetaLibrariesApi(on)))
     }
 }
 

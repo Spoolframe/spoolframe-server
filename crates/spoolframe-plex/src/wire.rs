@@ -174,6 +174,10 @@ pub struct Metadata {
     /// aside; sent only where it differs from the title.
     #[serde(default, deserialize_with = "lenient")]
     pub title_sort: Option<String>,
+    /// An episode's number across the show, for a show Plex orders
+    /// absolutely (anime); left out otherwise.
+    #[serde(default, deserialize_with = "lenient")]
+    pub absolute_index: Option<u32>,
     /// The critic rating, 0 to 10.
     #[serde(default, deserialize_with = "lenient")]
     pub rating: Option<f64>,

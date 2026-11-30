@@ -228,6 +228,11 @@ pub struct ItemDetail {
     /// with [`crate::Experimental::federation`], and from a server that
     /// sends them.
     pub copies: Option<spoolframe_protocol::Copies>,
+    /// A show's type, how its episodes are listed: Periodic by air date,
+    /// a tab per year; Anime with a Seasons | Absolute order switch
+    /// ([`crate::gate::On::episode_order`]). Only on a show, from a server
+    /// with `spoolframe:meta-libraries` on; `None` reads as Regular.
+    pub show_type: Option<crate::types::ShowType>,
 }
 
 /// How the server would play an item.
@@ -1289,6 +1294,7 @@ impl Session {
                 liked,
                 liked_children,
                 copies,
+                show_type,
             } => Ok(ItemDetail {
                 item,
                 children,
@@ -1297,6 +1303,7 @@ impl Session {
                 liked,
                 liked_children,
                 copies,
+                show_type,
             }),
             other => Err(unexpected(other)),
         }

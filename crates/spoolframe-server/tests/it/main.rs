@@ -89,6 +89,7 @@ mod server_lookup;
 mod server_pin;
 mod sessions;
 mod settings;
+mod show_types;
 mod sso;
 mod subtitle_decoder;
 mod subtitle_downloads;

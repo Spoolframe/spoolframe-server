@@ -308,6 +308,27 @@ pub enum Request {
     ShowNext {
         show: MediaId,
     },
+    /// The order the user reads show `show`'s episodes in
+    /// (`spoolframe:meta-libraries`): `EpisodeOrder`, Seasons until they
+    /// choose. An item that is not a show is `InvalidInput`.
+    EpisodeOrder {
+        show: MediaId,
+    },
+    /// Every episode of show `show`, specials too, with the absolute
+    /// number of each regular one (`spoolframe:meta-libraries`):
+    /// `ShowEpisodes`, what a show's page lists by air date (Periodic) or
+    /// in absolute order (Anime). An item that is not a show is
+    /// `InvalidInput`.
+    ShowEpisodes {
+        show: MediaId,
+    },
+    /// The user reads show `show` in `order` from now on, on every
+    /// device (`spoolframe:meta-libraries`): `Done`. An order this build
+    /// does not know, or an item that is not a show, is `InvalidInput`.
+    SetEpisodeOrder {
+        show: MediaId,
+        order: spoolframe_types::EpisodeOrder,
+    },
     /// Scoped, grouped search. `Search`; for a client that names
     /// the experimental `federation` feature, `SearchHits`: this
     /// server's results and the paired servers' cache's, a title found on
@@ -1419,6 +1440,9 @@ impl Request {
             Request::BeginInvitePasskey(_) => Some(Feature::October2026),
             Request::RedeemInviteWithPasskey(_) => Some(Feature::October2026),
             Request::NextEpisode { .. } | Request::ShowNext { .. } => Some(Feature::October2026),
+            Request::EpisodeOrder { .. }
+            | Request::SetEpisodeOrder { .. }
+            | Request::ShowEpisodes { .. } => Some(Feature::MetaLibraries),
             Request::DownloadAddonOptions { .. }
             | Request::ReadTrackSubtitle { .. }
             | Request::PrepareAudioAddon { .. } => Some(Feature::DownloadAddons),
@@ -2041,6 +2065,11 @@ pub enum Reply {
         /// `SearchHit` has them. Only to a client that named the feature.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         copies: Option<crate::search::Copies>,
+        /// `spoolframe:meta-libraries`: a show's type, how its episodes
+        /// are listed (Regular until an admin sets another). Only on a
+        /// show, and only to a client that named the feature.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        show_type: Option<spoolframe_types::ShowType>,
     },
     Search(SearchResults),
     /// Experimental (`federation`): `Search`'s answer to a client
@@ -2054,6 +2083,12 @@ pub enum Reply {
     NextEpisode {
         #[serde(deserialize_with = "spoolframe_types::required::option")]
         item: Option<Item>,
+    },
+    /// What `ShowEpisodes` found.
+    ShowEpisodes(spoolframe_types::ShowEpisodes),
+    /// What `EpisodeOrder` found.
+    EpisodeOrder {
+        order: spoolframe_types::EpisodeOrder,
     },
     WhoAmI(WhoAmIReply),
     LoggedOut,

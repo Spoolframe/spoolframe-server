@@ -203,6 +203,11 @@ impl MediaId {
         self.kind
     }
 
+    /// Whether it is a show's id.
+    pub fn is_show(&self) -> bool {
+        self.kind == MediaKind::Show
+    }
+
     /// For the server: the catalog's own key for the item.
     pub fn key(&self) -> &str {
         &self.key

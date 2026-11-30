@@ -23,6 +23,7 @@ pub mod required;
 pub mod role;
 pub mod search;
 pub mod serde_time;
+pub mod shows;
 #[cfg(test)]
 mod test_support;
 #[cfg(feature = "uniffi")]
@@ -66,6 +67,7 @@ pub use preferences::{
 pub use rating::{RATING_SOURCE_FIELDS, RatingProvider, RatingScale, RatingSource, RatingState};
 pub use role::Role;
 pub use search::{Person, PersonRole, SearchKind, SearchScope};
+pub use shows::{AbsoluteNumber, EpisodeOrder, Numbering, ShowEpisodes, ShowType};
 
 pub mod pin;
 

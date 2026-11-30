@@ -350,6 +350,17 @@ pub trait Catalog: Send + Sync {
         Ok(episodes)
     }
 
+    /// [`Catalog::episodes`], with the absolute number the catalog itself
+    /// gives each episode that has one (Plex's `absoluteIndex`), by
+    /// episode, read from the same listing. None by default, and for a
+    /// catalog that numbers none: the server then counts them.
+    async fn numbered_episodes(
+        &self,
+        show: &MediaId,
+    ) -> Result<(Vec<Item>, HashMap<MediaId, u32>), CatalogError> {
+        Ok((self.episodes(show).await?, HashMap::new()))
+    }
+
     /// Every track of music library `library`, in no order promised:
     /// what the built-in All playlist (PX-43) is made of. Walks its
     /// artists' albums by default; a backend that can list a library's

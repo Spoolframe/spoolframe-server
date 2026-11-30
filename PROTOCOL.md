@@ -50,7 +50,8 @@ be updated together. The changes per revision are in
   [playlist covers](#playlist-covers) and
   [up next in a playlist](#up-next-in-a-playlist)
 - [Sorting and filtering a library](#sorting-and-filtering-a-library)
-- [Meta libraries](#meta-libraries): sources, scope and offline sources
+- [Meta libraries](#meta-libraries): sources, scope, offline sources
+  and [show types](#show-types)
 - [Search groups](#search-groups)
 - [Downloads](#downloads) and [download add-ons](#download-add-ons)
 - [Sending diagnostics](#sending-diagnostics)
@@ -2124,7 +2125,7 @@ it is off, with nothing sent. A request of a feature that went off since
 | `spoolframe:phone-sign-in` | `offer_device_sign_in` ([signing in with a phone](#signing-in-with-a-phone)) |
 | `spoolframe:rating-sources` | `rating_source` and `audience_rating_source` in `merge` ([rating sources](#rating-sources)) |
 | `spoolframe:recently-played-row` | `recently_played_row`, `recently_played_preferences` and `set_recently_played_preferences` ([the recently played row](#the-recently-played-row)) |
-| `spoolframe:meta-libraries` | `libraries` lists Movies, Shows and Music (`meta:movies`, `meta:shows`, `meta:music`), each with the `sources` the person may see, rather than each source as a library; `items`, `item_filter_values`, search and Home take a `meta:` id and merge its sources ([meta libraries](#meta-libraries)). Without it, a `meta:` id is `not_found`. The SDK names it only when the app opts in |
+| `spoolframe:meta-libraries` | `libraries` lists Movies, Shows and Music (`meta:movies`, `meta:shows`, `meta:music`), each with the `sources` the person may see, rather than each source as a library; `items`, `item_filter_values`, search and Home take a `meta:` id and merge its sources ([meta libraries](#meta-libraries)); `item`'s `show_type`, and `episode_order`, `set_episode_order` and `show_episodes` ([show types](#show-types)). Without it, a `meta:` id is `not_found`. The SDK names it only when the app opts in |
 
 The names are dated: a feature is what was added by its date. Later
 additions get a new dated name, and a name stays once added. Six are
@@ -2892,8 +2893,55 @@ kept only about 5 seconds, with what it left out, so the pages after
 the first neither wait out the server nor stop naming it, and one back
 up is soon asked again.
 
-SDK: `ItemsPage.unavailable_sources`, `FilterValues.sources`, and
-`item_filter_values_in(library, scope)` for a scope's values (FFI too).
+### Show types
+
+A show's type says how an app lists its episodes. An admin sets it per
+show (admin API `showType` and `showTypeSet`, CLI `show type`, the web's
+show page); it is kept by the show's id. `item` gives it on a show as
+`show_type`, only with the feature; Regular until set.
+
+| `show_type` | Listed |
+|---|---|
+| `regular` | By season and episode. |
+| `periodic` | By air date, a tab per year, newest first. |
+| `anime` | By season, with a "Seasons \| Absolute order" switch. |
+
+Each person's order for a show is kept on the server, `seasons` until
+they choose:
+
+```json
+{"type": "episode_order", "show": "plex:show:100"}
+{"type": "set_episode_order", "show": "plex:show:100", "order": "absolute"}
+```
+
+`episode_order` is answered `{"type": "episode_order", "order":
+"seasons"}`, `set_episode_order` `done`. `show_episodes` lists every
+episode of a show, specials too, filled with the user's watch state,
+the absolute number of each regular one, and the user's `order` for
+the show, so a show's page needs one request:
+
+```json
+{"type": "show_episodes", "show": "plex:show:100"}
+{"type": "show_episodes", "episodes": [Item, …],
+ "absolute": [{"episode": "plex:episode:211", "number": 1}, …],
+ "numbered_by": "counted", "order": "seasons"}
+```
+
+`numbered_by` is `plex` when Plex numbers every regular episode itself
+(`absoluteIndex`, for a show it orders absolutely), none of them 0 and
+no number twice; else `counted`: one running number from 1 across the
+regular seasons in order, specials left out. The two are never mixed.
+Counted numbers are by position: a season missing from the library, or
+one file holding two episodes, moves every number after it. An item that is not a show, or an
+order this build does not know, is `invalid_input`. All three are safe
+to send again.
+
+SDK: `On<MetaLibraries>` (`Session::feature`) has `episode_order`,
+`set_episode_order` and `show_episodes`; `ItemDetail.show_type`; and
+`ItemsPage.unavailable_sources`. `item_filter_values_in(library,
+scope)` asks a scope's values. FFI: `SpoolSession.meta_libraries()`
+gives `MetaLibrariesApi`, `None` with the feature off; and
+`item_filter_values_in`.
 
 ## Search groups
 

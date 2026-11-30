@@ -1037,6 +1037,16 @@ impl Catalog for PlexCatalog {
     /// From the show's `allLeaves`: one request, where its seasons are two
     /// each and the show three.
     async fn episodes(&self, show: &MediaId) -> Result<Vec<Item>, CatalogError> {
+        Ok(self.numbered_episodes(show).await?.0)
+    }
+
+    /// Plex's own absolute numbers come from the same `allLeaves` listing
+    /// as the episodes: `absoluteIndex`, which it gives the episodes of a
+    /// show it orders absolutely.
+    async fn numbered_episodes(
+        &self,
+        show: &MediaId,
+    ) -> Result<(Vec<Item>, HashMap<MediaId, u32>), CatalogError> {
         let key = plex_key(show.namespace(), show.key(), show)?;
         let call = Call::get(format!("/library/metadata/{key}/allLeaves")).about(show);
         let container = self.fetch(&call).await?;
@@ -1045,17 +1055,28 @@ impl Catalog for PlexCatalog {
         }
         // A key Plex gave to an item of another kind since lists no
         // episodes of this show.
-        let episodes = container
+        let listed: Vec<_> = container
             .metadata
             .iter()
             .filter(|m| convert::media_kind(&m.kind) == Some(MediaKind::Episode))
-            .map(convert::item)
+            .collect();
+        let episodes = listed
+            .iter()
+            .map(|m| convert::item(m))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| self.converted(&call, e))?;
-        Ok(episodes
+        let episodes: Vec<Item> = episodes
             .into_iter()
             .filter(|e| matches!(e, Item::Episode(e) if e.show_id == *show))
-            .collect())
+            .collect();
+        let numbers = listed
+            .iter()
+            .filter_map(|m| {
+                let id = convert::media_id(MediaKind::Episode, &m.rating_key).ok()?;
+                Some((id, m.absolute_index?))
+            })
+            .collect();
+        Ok((episodes, numbers))
     }
 
     /// One listing of the section's tracks (`type=10`), page by page,

@@ -7,7 +7,7 @@
 use dioxus::prelude::*;
 use spoolframe_admin_api::{
     AdminApiClient, ArtworkInfo, ArtworkKind, CatalogItem as ItemView, CatalogKind, FileState,
-    Item, Marker, MarkerKind, PathsChecked,
+    Item, Marker, MarkerKind, PathsChecked, ShowType,
 };
 
 use super::catalog::{Crumbs, Forbidden, Skeleton, Thumb, Unreachable, artwork_src};
@@ -312,6 +312,10 @@ fn Overview(seen: ItemView, item: Item, library: String) -> Element {
                 }
             }
             div { class: "flex flex-col gap-4",
+                // How apps list a show's episodes (follow-up to P9-12).
+                if matches!(kind, CatalogKind::Show) {
+                    ShowTypeCard { id: item.id().to_string() }
+                }
                 // Its subtitles from OpenSubtitles and SubDL (PX-02): a film's or an
                 // episode's, the items with a file.
                 if matches!(kind, CatalogKind::Movie | CatalogKind::Episode) {
@@ -359,6 +363,77 @@ fn Overview(seen: ItemView, item: Item, library: String) -> Element {
                             pre { class: "cat-json", "{pretty}" }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+/// A show's type (follow-up to P9-12): how apps list its episodes,
+/// Regular until an admin chooses.
+#[component]
+fn ShowTypeCard(id: String) -> Element {
+    use crate::show_types::{SHOW_TYPES, show_type_meaning, show_type_name};
+    let mut now = use_resource(use_reactive((&id,), |(id,)| async move {
+        let client = rpc::client().await?;
+        client.show_type(id).await.map_err(rpc::error)
+    }));
+    let mut error = use_signal(|| None::<String>);
+    let choose = {
+        let id = id.clone();
+        move |show_type: ShowType| {
+            let id = id.clone();
+            spawn(async move {
+                let set = async {
+                    let client = rpc::client().await?;
+                    client
+                        .show_type_set(id, show_type)
+                        .await
+                        .map_err(rpc::error)
+                };
+                match set.await {
+                    Ok(()) => error.set(None),
+                    Err(e) => error.set(Some(e.explain())),
+                }
+                now.restart();
+            });
+        }
+    };
+    let current = match &*now.read() {
+        Some(Ok(t)) => Some(*t),
+        _ => None,
+    };
+    rsx! {
+        section { class: "card",
+            div { class: "card-head", h2 { "Show type" } }
+            div { class: "card-body flex flex-col gap-2",
+                match &*now.read() {
+                    None => rsx! { span { class: "hint", "Loading…" } },
+                    Some(Err(e)) => rsx! { Alert { text: e.explain() } },
+                    Some(Ok(_)) => rsx! {
+                        div { class: "seg", role: "radiogroup", aria_label: "Show type",
+                            for choice in SHOW_TYPES {
+                                button {
+                                    key: "{show_type_name(choice)}",
+                                    class: if Some(choice) == current { "seg-item seg-item-on" } else { "seg-item" },
+                                    r#type: "button",
+                                    role: "radio",
+                                    aria_checked: "{Some(choice) == current}",
+                                    onclick: {
+                                        let choose = choose.clone();
+                                        move |_| choose(choice)
+                                    },
+                                    "{show_type_name(choice)}"
+                                }
+                            }
+                        }
+                        if let Some(t) = current {
+                            span { class: "text-xs text-ctp-subtext0", "{show_type_meaning(t)}" }
+                        }
+                    },
+                }
+                if let Some(text) = error() {
+                    Alert { text }
                 }
             }
         }

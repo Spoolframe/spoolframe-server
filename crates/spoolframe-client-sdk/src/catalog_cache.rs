@@ -645,6 +645,7 @@ mod tests {
             liked: None,
             liked_children: Vec::new(),
             copies: None,
+            show_type: None,
         }))
     }
 

@@ -1688,6 +1688,34 @@ fn source_row(config: &Path, admin: &[(&str, &str)], id: &str) -> Option<String>
         .map(str::to_owned)
 }
 
+/// `spoolframe-server show type …` (follow-up to P9-12): a show's type,
+/// read and set as the web's show page does; a type not known is
+/// refused before anything is asked.
+#[tokio::test]
+async fn a_show_s_type_from_the_cli() {
+    let pms = crate::watch::pms_with_a_show().await;
+    let (_tmp, config) = config_with_state("cli-show-type", &pms.uri()).await;
+    let (running, log) = Running::start(&config);
+    let admin = set_up_root(&config, &log);
+    let shown = ran(&config, &["show", "type", "plex:show:100"], &admin);
+    assert_eq!(shown, "regular\n");
+    let set = ran(&config, &["show", "type", "plex:show:100", "anime"], &admin);
+    assert_eq!(set, "anime\n");
+    assert_eq!(
+        ran(&config, &["show", "type", "plex:show:100"], &admin),
+        "anime\n"
+    );
+    let out = cli(
+        &config,
+        &["show", "type", "plex:show:100", "soap"],
+        "",
+        &admin,
+    );
+    assert!(!out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not a show type"));
+    running.stop_cleanly();
+}
+
 /// `spoolframe-server source …` (P9-12): what Libraries does in the web
 /// UI, from the command line: sources listed under their library, shared
 /// with some people, excluded from Plex sync, renamed, moved, removed and

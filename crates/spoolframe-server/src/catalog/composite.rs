@@ -811,6 +811,29 @@ impl Catalog for Composite {
         Ok(found)
     }
 
+    async fn numbered_episodes(
+        &self,
+        show: &MediaId,
+    ) -> Result<(Vec<Item>, HashMap<MediaId, u32>), CatalogError> {
+        if let Some(peers) = self.federated(show.namespace(), show) {
+            return peers?.numbered_episodes(show).await;
+        }
+        let (server, local) = ids::media_local(show);
+        let (episodes, numbers) = self
+            .source(server, show)?
+            .catalog
+            .numbered_episodes(&local)
+            .await
+            .map_err(|e| named(e, &local, show))?;
+        Ok((
+            episodes.into_iter().map(|i| ids::item(server, i)).collect(),
+            numbers
+                .into_iter()
+                .map(|(id, n)| (ids::media(server, id), n))
+                .collect(),
+        ))
+    }
+
     async fn episodes(&self, show: &MediaId) -> Result<Vec<Item>, CatalogError> {
         if let Some(peers) = self.federated(show.namespace(), show) {
             return peers?.episodes(show).await;

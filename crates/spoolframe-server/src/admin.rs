@@ -16,6 +16,7 @@ use jsonrpsee::server::ServerHandle;
 use jsonrpsee::types::ErrorObjectOwned;
 use serde_json::json;
 use spoolframe_admin_api::OneTimePassword;
+use spoolframe_admin_api::ShowType;
 use spoolframe_admin_api::{
     Activity, LogPage, LogQuery, MetricsEndpointStatus, OtlpStatus, PlexServerActivity,
     RefusedScrape, ResourceAttribute, TelemetryStatus, UserSessionCount,
@@ -792,6 +793,18 @@ pub(crate) struct AdminApi {
     signed_in: Arc<parking_lot::Mutex<Option<SignedIn>>>,
     /// Where browsers reach the web UI (`admin.public_url`), if anywhere.
     public_url: Option<String>,
+}
+
+/// `text` as a show's id: `INVALID_INPUT` for anything else.
+fn show_id(text: &str) -> RpcResult<spoolframe_types::MediaId> {
+    let id = playlists::item_id(text)?;
+    if !id.is_show() {
+        return Err(error(
+            error_code::INVALID_INPUT,
+            format!("{text} is not a show"),
+        ));
+    }
+    Ok(id)
 }
 
 fn error(code: i32, message: impl Into<String>) -> ErrorObjectOwned {
@@ -4228,6 +4241,37 @@ impl AdminApiServer for AdminApi {
             direction,
         )
         .await
+    }
+
+    async fn show_type(&self, ext: &Extensions, show: String) -> RpcResult<ShowType> {
+        self.admin(ext).await?;
+        let show = show_id(&show)?;
+        self.auth.store().show_type(&show).await.map_err(internal)
+    }
+
+    async fn show_type_set(
+        &self,
+        ext: &Extensions,
+        show: String,
+        show_type: ShowType,
+    ) -> RpcResult<()> {
+        let user = self.admin(ext).await?;
+        let show = show_id(&show)?;
+        if show_type == ShowType::Unknown {
+            return Err(error(error_code::INVALID_INPUT, "unknown show type"));
+        }
+        let actor = user.user;
+        let by = self.account(user).await?.username;
+        self.auth
+            .store()
+            .set_show_type(&show, show_type, &by)
+            .await
+            .map_err(internal)?;
+        // Who listed which show how (review of PR #80): everyone's apps
+        // change with it.
+        let target = format!("{show} {}", show_type.as_str());
+        self.audit_web(actor, "show.type", &target).await;
+        Ok(())
     }
 
     async fn library_rename(&self, ext: &Extensions, id: String, name: String) -> RpcResult<()> {

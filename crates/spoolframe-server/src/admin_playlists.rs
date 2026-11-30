@@ -354,8 +354,8 @@ fn edit(op: PlaylistEditOp) -> RpcResult<PlaylistEdit> {
     })
 }
 
-/// `id` as an item's id.
-fn item_id(id: &str) -> RpcResult<MediaId> {
+/// `id` as an item's id: `INVALID_INPUT` for anything else.
+pub(super) fn item_id(id: &str) -> RpcResult<MediaId> {
     id.parse::<MediaId>().map_err(|_| {
         error(
             error_code::INVALID_INPUT,

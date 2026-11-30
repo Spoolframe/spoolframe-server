@@ -42,6 +42,7 @@ pub mod plays;
 pub mod plex_directions;
 pub mod portable;
 pub mod sessions;
+pub mod shows;
 pub mod sources;
 pub mod subtitle_downloads;
 pub mod subtitle_timings;

@@ -948,6 +948,7 @@ pub(super) async fn delete_principal_rows(
         "DELETE FROM liked_changes WHERE principal = ?1",
         "DELETE FROM source_grants WHERE principal = ?1",
         "DELETE FROM plex_sync_directions WHERE principal = ?1",
+        "DELETE FROM episode_orders WHERE principal = ?1",
     ] {
         sqlx::query(delete)
             .bind(principal)
@@ -1533,6 +1534,11 @@ mod tests {
             (
                 "INSERT INTO playlist_pin_notes (principal, playlist_id, name, reason, noted_at) \
                  VALUES (?1, 'gone', 'Old', 'deleted', 0)",
+                vec![&p],
+            ),
+            (
+                "INSERT INTO episode_orders (principal, show_id, episode_order, changed_at) \
+                 VALUES (?1, 'plex:show:1', 'absolute', 0)",
                 vec![&p],
             ),
         ] {

@@ -158,8 +158,8 @@ unsafe impl std::alloc::GlobalAlloc for Allocator {
 }
 
 use admin_cli::{
-    GrantCommand, InviteCommand, PlaylistCommand, PlexAdmin, SourceCommand, SubtitleCommand,
-    UserCommand,
+    GrantCommand, InviteCommand, PlaylistCommand, PlexAdmin, ShowCommand, SourceCommand,
+    SubtitleCommand, UserCommand,
 };
 
 /// How many items per library the startup check samples.
@@ -268,6 +268,12 @@ enum Command {
     Source {
         #[command(subcommand)]
         command: SourceCommand,
+    },
+    /// A show's type, how apps list its episodes (follow-up to P9-12),
+    /// through the running server's admin API, logged in as an admin.
+    Show {
+        #[command(subcommand)]
+        command: ShowCommand,
     },
     /// List playlists, and set or remove one's cover (PX-53), through the
     /// running server's admin API, logged in as the user whose they are.
@@ -706,6 +712,7 @@ async fn serve(cli: Cli, hardened: harden::Filter) -> Result<Option<RestartMode>
         Some(Command::Source { command }) => {
             admin_cli::source(config.admin.listen()?, command).await
         }
+        Some(Command::Show { command }) => admin_cli::show(config.admin.listen()?, command).await,
         Some(Command::Playlist { command }) => {
             admin_cli::playlist(config.admin.listen()?, command).await
         }

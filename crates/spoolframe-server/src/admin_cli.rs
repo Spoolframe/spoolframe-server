@@ -202,6 +202,46 @@ pub enum SourceCommand {
     Remove { id: String },
 }
 
+/// Shows, through the running server's admin API (follow-up to P9-12).
+#[derive(Subcommand)]
+pub enum ShowCommand {
+    /// A show's type, how apps list its episodes; with a type
+    /// (`regular`, `periodic` or `anime`), sets it for everyone.
+    Type {
+        /// The show's id, as clients know it (`plex:show:12`).
+        id: String,
+        #[arg(value_parser = show_type)]
+        show_type: Option<spoolframe_admin_api::ShowType>,
+    },
+}
+
+/// A show type, as the CLI takes it.
+pub fn show_type(text: &str) -> Result<spoolframe_admin_api::ShowType, String> {
+    spoolframe_admin_api::ShowType::from_name(text)
+        .ok_or_else(|| format!("{text:?} is not a show type: use regular, periodic or anime"))
+}
+
+pub async fn show(listen: SocketAddr, command: ShowCommand) -> Result<()> {
+    let api = as_admin(listen).await?;
+    let result = async {
+        match command {
+            ShowCommand::Type { id, show_type } => {
+                if let Some(show_type) = show_type {
+                    api.show_type_set(id.clone(), show_type)
+                        .await
+                        .map_err(api_error)?;
+                }
+                let now = api.show_type(id).await.map_err(api_error)?;
+                println!("{}", now.as_str());
+                Ok(())
+            }
+        }
+    }
+    .await;
+    log_out(&api).await;
+    result
+}
+
 /// The Plex commands that go through the running server's admin API.
 pub enum PlexAdmin {
     Servers,

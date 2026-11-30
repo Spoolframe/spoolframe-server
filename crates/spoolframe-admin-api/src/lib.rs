@@ -34,6 +34,8 @@ pub use spoolframe_types::{
     Counted, DynamicRange, FilterPart, ItemFilter, ItemFilterValues, ItemSort, Resolution, SortKey,
     WatchedState,
 };
+// How a show's episodes are listed (`showType`, `showTypeSet`).
+pub use spoolframe_types::ShowType;
 
 mod federation;
 #[cfg(feature = "client")]
@@ -785,7 +787,8 @@ pub struct AuditEvent {
     pub actor: String,
     /// Through what: an MCP client's name, or `web`.
     pub client: String,
-    /// What: an MCP tool's name, `app.connect` or `app.revoke`.
+    /// What: an MCP tool's name, `app.connect`, `app.revoke` or
+    /// `show.type`.
     pub action: String,
     /// To what: a username, an app's name, a session's or playback's id.
     #[serde(deserialize_with = "spoolframe_types::required::option")]
@@ -4872,6 +4875,23 @@ pub trait AdminApi {
         direction: SyncDirection,
     ) -> jsonrpsee::core::RpcResult<()>;
 
+    /// Show `show`'s type (follow-up to P9-12): how apps list its
+    /// episodes. Regular until set. `INVALID_INPUT` for an id that is not
+    /// a show's.
+    #[method(name = "showType", with_extensions)]
+    async fn show_type(&self, show: String) -> jsonrpsee::core::RpcResult<ShowType>;
+
+    /// List show `show` as `show_type` for everyone: Periodic by air
+    /// date, Anime with a Seasons | Absolute order switch. `INVALID_INPUT`
+    /// for an id that is not a show's, or a type this build does not
+    /// know.
+    #[method(name = "showTypeSet", with_extensions)]
+    async fn show_type_set(
+        &self,
+        show: String,
+        show_type: ShowType,
+    ) -> jsonrpsee::core::RpcResult<()>;
+
     /// Call library `id` `name` in Spoolframe; Plex keeps its own name.
     #[method(name = "libraryRename", with_extensions)]
     async fn library_rename(&self, id: String, name: String) -> jsonrpsee::core::RpcResult<()>;
@@ -5201,8 +5221,8 @@ pub trait AdminApi {
     async fn revoke_any_connected_app(&self, id: String) -> jsonrpsee::core::RpcResult<()>;
 
     /// A page of the audit list (PX-42), newest first: what admins did
-    /// through MCP clients, and which apps were connected and
-    /// disconnected. `limit` is at most 200.
+    /// through MCP clients, which apps were connected and disconnected,
+    /// and the show types set. `limit` is at most 200.
     #[method(name = "auditList", with_extensions)]
     async fn audit_list(&self, offset: u32, limit: u32) -> jsonrpsee::core::RpcResult<AuditPage>;
 

@@ -349,6 +349,14 @@ impl Catalog for LiveCatalog {
             .await
     }
 
+    /// Not kept: asked only as a show's page opens.
+    async fn numbered_episodes(
+        &self,
+        show: &MediaId,
+    ) -> Result<(Vec<Item>, HashMap<MediaId, u32>), CatalogError> {
+        self.current()?.numbered_episodes(show).await
+    }
+
     /// Not kept here: All (PX-43) keeps its own list a while, as one
     /// sorted list rather than each library's reply.
     async fn tracks(&self, library: &LibraryId) -> Result<Vec<Item>, CatalogError> {

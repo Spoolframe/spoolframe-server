@@ -66,6 +66,7 @@ pub mod remote_sessions;
 pub mod runtime;
 pub mod search;
 pub mod sharing;
+pub mod shows;
 pub mod store;
 pub mod subdl;
 pub mod subtitle_downloads;

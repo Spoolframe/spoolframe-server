@@ -136,6 +136,7 @@ fn an_item_s_copies_are_left_out_when_there_are_none() {
         liked: None,
         liked_children: Vec::new(),
         copies,
+        show_type: None,
     };
     let json = serde_json::to_value(item(None)).unwrap();
     assert!(json.get("copies").is_none(), "{json}");
@@ -583,6 +584,7 @@ fn every_reply_round_trips() {
             liked: None,
             liked_children: Vec::new(),
             copies: None,
+            show_type: None,
         },
         Reply::Item {
             item: movie(),
@@ -599,6 +601,7 @@ fn every_reply_round_trips() {
             liked: None,
             liked_children: Vec::new(),
             copies: None,
+            show_type: None,
         },
         Reply::Search(search_results()),
         Reply::SearchHits(search_results().map(hit)),
@@ -1945,6 +1948,7 @@ fn an_older_client_reads_an_item_that_has_markers() {
         liked: None,
         liked_children: Vec::new(),
         copies: None,
+        show_type: None,
     })
     .unwrap();
     let before_markers::Reply::Item { item, children } = codec::decode(&bytes).unwrap() else {
@@ -2281,6 +2285,7 @@ fn a_reply_missing_a_field_is_refused() {
             liked: None,
             liked_children: Vec::new(),
             copies: None,
+            show_type: None,
         },
         &["markers"],
     );
@@ -3505,6 +3510,7 @@ mod playlists {
             liked: Some(crate::playlists::Liked::Some),
             liked_children: vec![track.clone()],
             copies: None,
+            show_type: None,
         };
         let json = serde_json::to_value(&item).unwrap();
         assert_eq!(json["liked"], "some");
@@ -3617,6 +3623,7 @@ mod playlists {
             liked: None,
             liked_children: Vec::new(),
             copies: None,
+            show_type: None,
         };
         let json = serde_json::to_value(&without).unwrap();
         assert_eq!(json["playlists"], serde_json::json!([]), "{json}");
@@ -4773,6 +4780,42 @@ fn the_next_episode_s_wire_names_are_fixed() {
     round_trip(Reply::NextEpisode {
         item: Some(movie()),
     });
+}
+
+/// A show's episode order (`spoolframe:meta-libraries`): asked and set by
+/// the show, safe to send again, answered with the order.
+#[test]
+fn episode_order_requests_belong_to_meta_libraries() {
+    let show: MediaId = "plex:show:3".parse().unwrap();
+    let set = Request::SetEpisodeOrder {
+        show: show.clone(),
+        order: spoolframe_types::EpisodeOrder::Absolute,
+    };
+    assert_eq!(
+        serde_json::to_value(&set).unwrap(),
+        serde_json::json!({"type": "set_episode_order", "show": "plex:show:3", "order": "absolute"})
+    );
+    for request in [
+        Request::EpisodeOrder { show: show.clone() },
+        Request::ShowEpisodes { show },
+        set,
+    ] {
+        round_trip(request.clone());
+        assert_eq!(request.feature(), Some(crate::Feature::MetaLibraries));
+        assert!(crate::policy::retry_safe(&request));
+    }
+    round_trip(Reply::EpisodeOrder {
+        order: spoolframe_types::EpisodeOrder::Seasons,
+    });
+    round_trip(Reply::ShowEpisodes(spoolframe_types::ShowEpisodes {
+        episodes: vec![movie()],
+        absolute: vec![spoolframe_types::AbsoluteNumber {
+            episode: movie().id().clone(),
+            number: 26,
+        }],
+        numbered_by: spoolframe_types::Numbering::Plex,
+        order: spoolframe_types::EpisodeOrder::Absolute,
+    }));
 }
 
 /// `PlaylistEdited.added` from a server older than the field is absent,

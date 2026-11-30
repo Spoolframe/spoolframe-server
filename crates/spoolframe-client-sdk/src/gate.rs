@@ -84,6 +84,14 @@ feature!(
     RecentlyPlayedRow = Feature::RecentlyPlayedRow
 );
 
+feature!(
+    /// `spoolframe:meta-libraries`: the order a person reads a show's
+    /// episodes in, kept on the server per show ([`On<MetaLibraries>`]).
+    /// The meta libraries themselves come with
+    /// [`crate::ClientOptions::meta_libraries`].
+    MetaLibraries = Feature::MetaLibraries
+);
+
 /// Feature `G`'s calls in a session: [`crate::Session::feature`]. Cheap
 /// to clone.
 pub struct On<G: Gate> {
@@ -179,6 +187,58 @@ impl Session {
             session: self.clone(),
             gate: PhantomData,
         })
+    }
+}
+
+impl On<MetaLibraries> {
+    /// The order the user reads show `show` in: Seasons until they
+    /// choose. An item that is not a show is [`SdkError::InvalidInput`].
+    pub async fn episode_order(
+        &self,
+        show: &MediaId,
+    ) -> Result<spoolframe_types::EpisodeOrder, SdkError> {
+        match self
+            .session
+            .call(Request::EpisodeOrder { show: show.clone() })
+            .await?
+        {
+            Reply::EpisodeOrder { order } => Ok(order),
+            other => Err(crate::session::unexpected(other)),
+        }
+    }
+
+    /// Every episode of show `show`, specials too, with the absolute
+    /// number of each regular one: Plex's where it numbers them all,
+    /// else counted across the seasons ([`spoolframe_types::Numbering`]).
+    pub async fn show_episodes(
+        &self,
+        show: &MediaId,
+    ) -> Result<spoolframe_types::ShowEpisodes, SdkError> {
+        match self
+            .session
+            .call(Request::ShowEpisodes { show: show.clone() })
+            .await?
+        {
+            Reply::ShowEpisodes(listed) => Ok(listed),
+            other => Err(crate::session::unexpected(other)),
+        }
+    }
+
+    /// The user reads show `show` in `order` from now on, on every
+    /// device.
+    pub async fn set_episode_order(
+        &self,
+        show: &MediaId,
+        order: spoolframe_types::EpisodeOrder,
+    ) -> Result<(), SdkError> {
+        let request = Request::SetEpisodeOrder {
+            show: show.clone(),
+            order,
+        };
+        match self.session.call(request).await? {
+            Reply::Done => Ok(()),
+            other => Err(crate::session::unexpected(other)),
+        }
     }
 }
 

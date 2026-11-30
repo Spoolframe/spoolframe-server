@@ -86,8 +86,19 @@
   (`ItemFilter.scope`, with `federation` named too): this server's
   sources, the paired servers' libraries of its kind, or both. Paired
   servers' libraries stay their own rows in `Libraries`.
-- Added, SDK and FFI: `ItemsPage.unavailable_sources`,
-  `FilterValues.sources`, and `item_filter_values_in(library, scope)`.
+- Added, server: a show's type, Regular, Periodic or Anime, set by an
+  admin per show (`showTypeSet`, CLI `show type`, the web's show page)
+  and given on the show's `Item`. Each person's episode order for a
+  show, Seasons or Absolute, is kept on the server (`EpisodeOrder`,
+  `SetEpisodeOrder`). `ShowEpisodes` lists every episode with its
+  absolute number, and the person's order, so a show's page needs one
+  request. The numbers are Plex's own where it numbers them all, else
+  counted across the regular seasons, specials left out.
+- Added, SDK and FFI: `On<MetaLibraries>` (FFI:
+  `SpoolSession.meta_libraries()`) with `episode_order`,
+  `set_episode_order` and `show_episodes`; `ItemDetail.show_type`;
+  `ItemsPage.unavailable_sources`; `FilterValues.sources`; and
+  `item_filter_values_in(library, scope)`.
 - Added, SDK and FFI: apps opt in to meta libraries with
   `ClientOptions::meta_libraries()` (FFI: `DeviceSpec.meta_libraries`,
   off by default). The SDK names every other feature it knows by

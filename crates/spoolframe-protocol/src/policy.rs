@@ -76,6 +76,10 @@ pub fn retry_safe(request: &Request) -> bool {
         | Request::Item { .. }
         | Request::NextEpisode { .. }
         | Request::ShowNext { .. }
+        | Request::EpisodeOrder { .. }
+        | Request::ShowEpisodes { .. }
+        // Sets the order to a value: twice is once.
+        | Request::SetEpisodeOrder { .. }
         | Request::Search(_)
         | Request::PersonItems { .. }
         | Request::Tracks { .. }

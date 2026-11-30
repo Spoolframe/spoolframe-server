@@ -192,7 +192,7 @@ async fn a_hide_survives_a_restart() {
 
 /// One episode as a Plex listing or item has it: show 100, its seasons
 /// 101 (specials), 102 and 103.
-fn plex_episode(key: u32, season: u32, episode: u32) -> serde_json::Value {
+pub(crate) fn plex_episode(key: u32, season: u32, episode: u32) -> serde_json::Value {
     serde_json::json!({
         "ratingKey": key.to_string(),
         "type": "episode",
@@ -205,7 +205,7 @@ fn plex_episode(key: u32, season: u32, episode: u32) -> serde_json::Value {
     })
 }
 
-fn plex_container(metadata: Vec<serde_json::Value>) -> ResponseTemplate {
+pub(crate) fn plex_container(metadata: Vec<serde_json::Value>) -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_json(serde_json::json!({
         "MediaContainer": { "librarySectionID": 1, "Metadata": metadata }
     }))

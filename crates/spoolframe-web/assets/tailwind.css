@@ -198,6 +198,9 @@
   .\!fixed {
     position: fixed !important;
   }
+  .absolute {
+    position: absolute;
+  }
   .fixed {
     position: fixed;
   }
