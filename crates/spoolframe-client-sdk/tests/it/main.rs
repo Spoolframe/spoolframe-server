@@ -19,5 +19,6 @@ mod reconnect;
 mod search;
 mod stalls;
 mod stream_window;
+mod streams;
 mod stub;
 mod web_url;

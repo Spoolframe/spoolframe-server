@@ -24,7 +24,7 @@
 //!   listing is read as those with one (`rating>>=-1`) and then the rest.
 //! - `/library/metadata/1,2,3` answers those items, in any order.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -101,6 +101,94 @@ pub(crate) struct Sorting {
     /// The values being asked for, so callers that miss together ask
     /// Plex once.
     filling: Flights<ValuesKey, ItemFilterValues, CatalogError>,
+    /// Which items [`PlexCatalog::by_id`] read lately.
+    recent: Recent,
+}
+
+/// How long an item read by id counts as read lately ([`Recent`]).
+const RECENT_FOR: Duration = Duration::from_secs(60);
+
+/// The most items [`Recent`] remembers; the oldest go first.
+const RECENT_KEPT: usize = 50_000;
+
+/// The newest read of each hash, and every read oldest first.
+type Reads = (HashMap<u64, Instant>, VecDeque<(u64, Instant)>);
+
+/// The items [`PlexCatalog::by_id`] read in the last [`RECENT_FOR`], by a
+/// hash of their rating key: only to count how many of a read were read
+/// a moment ago (`plex.by_id`'s `recent`), which says whether keeping
+/// read items would pay. Never a key itself, never exported.
+pub(crate) struct Recent {
+    hashes: std::collections::hash_map::RandomState,
+    /// The newest read of each, and every read oldest first. A hash read
+    /// again is in `order` twice; its older place goes without effect.
+    held: Mutex<Reads>,
+    kept: usize,
+}
+
+impl Default for Recent {
+    fn default() -> Self {
+        Self::keeping(RECENT_KEPT)
+    }
+}
+
+impl Recent {
+    fn keeping(kept: usize) -> Self {
+        Self {
+            hashes: Default::default(),
+            held: Mutex::default(),
+            kept,
+        }
+    }
+
+    fn hash(&self, id: &MediaId) -> u64 {
+        use std::hash::BuildHasher as _;
+        self.hashes.hash_one(id.key())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Reads> {
+        self.held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// How many of `ids` were read within [`RECENT_FOR`] of `now`.
+    fn count(&self, ids: &[MediaId], now: Instant) -> usize {
+        let held = self.lock();
+        ids.iter()
+            .filter(|id| {
+                held.0
+                    .get(&self.hash(id))
+                    .is_some_and(|at| now.saturating_duration_since(*at) < RECENT_FOR)
+            })
+            .count()
+    }
+
+    /// `ids` were read at `now`. The expired go, and the oldest past
+    /// what is kept.
+    fn note<'a>(&self, ids: impl IntoIterator<Item = &'a MediaId>, now: Instant) {
+        let hashed: Vec<u64> = ids.into_iter().map(|id| self.hash(id)).collect();
+        let mut held = self.lock();
+        let (newest, order) = &mut *held;
+        for hash in hashed {
+            newest.insert(hash, now);
+            order.push_back((hash, now));
+        }
+        while let Some(&(hash, at)) = order.front() {
+            if order.len() <= self.kept && now.saturating_duration_since(at) < RECENT_FOR {
+                break;
+            }
+            order.pop_front();
+            if newest.get(&hash) == Some(&at) {
+                newest.remove(&hash);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.lock().0.len()
+    }
 }
 
 impl Sorting {
@@ -771,9 +859,21 @@ impl PlexCatalog {
         target = "spoolframe_perf",
         name = "plex.by_id",
         skip_all,
-        fields(wanted = ids.len(), requests = tracing::field::Empty, found = tracing::field::Empty)
+        fields(
+            wanted = ids.len(),
+            recent = tracing::field::Empty,
+            requests = tracing::field::Empty,
+            found = tracing::field::Empty,
+        )
     )]
     pub(crate) async fn by_id(&self, ids: &[MediaId]) -> Result<Vec<Item>, CatalogError> {
+        // How many were read a minute ago: what keeping read items would
+        // have saved (sum(recent) / sum(wanted)). Hashing a page's ids
+        // under the lock is skipped when no one records it.
+        let span = tracing::Span::current();
+        if !span.is_disabled() {
+            span.record("recent", self.sorting.recent.count(ids, Instant::now()));
+        }
         let mut found: HashMap<MediaId, Item> = HashMap::with_capacity(ids.len());
         let (answered, requests) = self.metadata_batches(ids).await?;
         for (call, container) in answered {
@@ -787,7 +887,9 @@ impl PlexCatalog {
             }
         }
         let items: Vec<Item> = ids.iter().filter_map(|id| found.remove(id)).collect();
-        let span = tracing::Span::current();
+        self.sorting
+            .recent
+            .note(items.iter().map(Item::id), Instant::now());
         span.record("requests", requests);
         span.record("found", items.len());
         Ok(items)
@@ -856,20 +958,15 @@ impl PlexCatalog {
                 .map(|value| Counted { value, count: None })
                 .collect()
         };
-        let genres = async {
-            if !offers(FilterPart::Genres) {
-                return Ok(None);
+        // The titles of the section's `which` directory, if it offers `part`.
+        let listed = |part: FilterPart, which: &'static str| async move {
+            if !offers(part) {
+                return Ok::<_, CatalogError>(None);
             }
-            Ok(Some(titles(self.facet_directory(key, "genre").await?)))
+            Ok(Some(titles(self.facet_directory(key, which).await?)))
         };
-        let content_ratings = async {
-            if !offers(FilterPart::ContentRatings) {
-                return Ok(None);
-            }
-            Ok(Some(titles(
-                self.facet_directory(key, "contentRating").await?,
-            )))
-        };
+        let genres = listed(FilterPart::Genres, "genre");
+        let content_ratings = listed(FilterPart::ContentRatings, "contentRating");
         let years = async {
             if !offers(FilterPart::Years) {
                 return Ok(None);
@@ -1189,6 +1286,58 @@ mod tests {
             vec!["576", "480", "sd"]
         );
         assert_eq!(resolution_values(Resolution::Uhd, &present), vec!["4k"]);
+    }
+
+    fn movies(keys: std::ops::RangeInclusive<u32>) -> Vec<MediaId> {
+        keys.map(|k| {
+            MediaId::new(
+                spoolframe_types::Namespace::Plex,
+                spoolframe_types::MediaKind::Movie,
+                k.to_string(),
+            )
+            .unwrap()
+        })
+        .collect()
+    }
+
+    #[test]
+    fn items_read_again_within_a_minute_are_all_recent() {
+        let recent = Recent::default();
+        let ids = movies(1..=5);
+        let now = Instant::now();
+        assert_eq!(recent.count(&ids, now), 0);
+        recent.note(&ids, now);
+        assert_eq!(recent.count(&ids, now + Duration::from_secs(59)), 5);
+        assert_eq!(recent.count(&movies(4..=8), now), 2);
+    }
+
+    #[test]
+    fn items_read_over_a_minute_ago_are_not_recent() {
+        let recent = Recent::default();
+        let ids = movies(1..=5);
+        let now = Instant::now();
+        recent.note(&ids, now);
+        let later = now + RECENT_FOR + Duration::from_secs(1);
+        assert_eq!(recent.count(&ids, later), 0);
+        // And are let go at the next read.
+        recent.note(&movies(6..=6), later);
+        assert_eq!(recent.len(), 1);
+    }
+
+    #[test]
+    fn no_more_than_so_many_are_kept_the_oldest_going_first() {
+        let recent = Recent::keeping(3);
+        let now = Instant::now();
+        recent.note(&movies(1..=2), now);
+        recent.note(&movies(3..=4), now + Duration::from_secs(1));
+        assert_eq!(recent.len(), 3);
+        assert_eq!(recent.count(&movies(1..=1), now), 0, "the oldest went");
+        assert_eq!(recent.count(&movies(2..=4), now), 3);
+        // A key read again is one entry, its newest read.
+        recent.note(&movies(4..=4), now + Duration::from_secs(2));
+        recent.note(&movies(4..=4), now + Duration::from_secs(3));
+        assert!(recent.len() <= 3);
+        assert_eq!(recent.count(&movies(4..=4), now), 1);
     }
 
     #[test]

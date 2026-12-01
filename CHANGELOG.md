@@ -153,6 +153,30 @@
   database reads stop with it. The request's span and
   `spoolframe_client_requests_total` say `outcome="abandoned"`. Any
   other request, a change in particular, still runs to its end.
+- Added, server: a resource read other than a playback's media (an
+  image, a subtitle, a download) is a `resource` span (target
+  `spoolframe_perf`, INFO) with its `kind` and `outcome`. Under it,
+  `resource.write` has the bytes written and `stalled_ms`, the longest
+  wait for one part of an image. An image's read has `artwork.fetch`
+  (the catalog's original, with its bytes) and `artwork.resize` (with
+  the original's and the result's bytes, and `queued_ms`, the wait for
+  a resize slot, inside the span) when the cache did not have
+  it. A resource request carries no trace context, so the span is a
+  root of its own. The `resource` and `client request` spans record
+  `limits` (`stranger` or `known`, the connection's stream limits when
+  the stream was taken) and `peer.streams` (the streams being answered
+  then, this one included). Raising a connection's limits logs one
+  DEBUG line on `spoolframe_perf`.
+- Added, server: `plex.by_id` records `recent`, how many of the items
+  it was asked for it read in the last minute on that Plex server, so
+  `sum(recent) / sum(wanted)` says whether keeping read items would
+  pay. It remembers at most 50,000 items, as hashes only.
+- Added, SDK: `sdk.stream_open` records `streams_blocked`, how many
+  STREAMS_BLOCKED frames the whole connection sent while the stream
+  was opened. Above 0, the connection was at the server's stream limit
+  during the open; it does not prove that this open waited, as another
+  open on the connection may have sent them. `sdk.exchange` records `in_flight`, the other exchanges under
+  way on the connection when it began.
 
 ## 0.18.2
 

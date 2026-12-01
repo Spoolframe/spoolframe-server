@@ -930,6 +930,9 @@ impl ClientProtocol {
         place: Option<RemotePlace>,
     ) {
         let _answering = state.peer.answering();
+        // What the connection allowed when this stream was taken: a wait
+        // in the app's trace before it is the stream limit's or not.
+        let (limits, streams) = (state.peer.limits(), state.peer.streams_now());
         let mut place = place;
         // A stream holds one of the peer's few stream credits, and its
         // frame's memory, until its first frame is in (PX-10).
@@ -970,7 +973,7 @@ impl ClientProtocol {
         if kind == bi::RESOURCE {
             // The place is the stream's: what it sends is the reply.
             let _place = place;
-            self.resource(&connection, &state, send, recv, request)
+            self.resource(&connection, &state, send, recv, request, (limits, streams))
                 .await;
             return;
         }
@@ -997,6 +1000,8 @@ impl ClientProtocol {
                     client.name = tracing::field::Empty,
                     protocol.version = tracing::field::Empty,
                     reply.bytes = tracing::field::Empty,
+                    limits,
+                    peer.streams = streams,
                 );
                 // A child of the app's span when the request says which
                 // (`RpcRequest::trace`): one trace from the app's tap to
@@ -1853,15 +1858,26 @@ impl ClientProtocol {
         send: SendStream,
         recv: RecvStream,
         frame: Result<Vec<u8>, codec::CodecError>,
+        (limits, streams): (&'static str, usize),
     ) {
         let request = frame
             .as_ref()
             .map_err(ToString::to_string)
             .and_then(|bytes| codec::decode::<ResourceRequest>(bytes).map_err(|e| e.to_string()));
-        // A read of a playback's media is a span; no other resource is.
+        // A read of a playback's media is its `segment read` span, in the
+        // playback's trace; any other resource (an image, a subtitle, a
+        // download) is a `resource` span. A resource request carries no
+        // trace context, so it is a root of its own.
         let span = match &request {
             Ok(ResourceRequest::Media { request, .. }) => self.segment_read_span(request),
-            _ => tracing::Span::none(),
+            _ => tracing::info_span!(
+                target: crate::metrics::stage::PERF,
+                "resource",
+                kind = resource_kind(&request),
+                limits,
+                peer.streams = streams,
+                outcome = tracing::field::Empty,
+            ),
         };
         use tracing::Instrument as _;
         self.send_resource(connection, state, send, recv, frame, request)
@@ -1923,6 +1939,15 @@ impl ClientProtocol {
         }
         let opened = result.is_ok();
         let stall = self.connections.admission().stalled_read;
+        // The write: how long the reader took the bytes, and for bytes in
+        // hand the longest one part waited, which says a slow reader
+        // from a slow link.
+        let write = tracing::info_span!(
+            target: crate::metrics::stage::PERF,
+            "resource.write",
+            bytes = tracing::field::Empty,
+            stalled_ms = tracing::field::Empty,
+        );
         let sent = async {
             match result {
                 Ok((metadata, length, body)) => {
@@ -1930,9 +1955,12 @@ impl ClientProtocol {
                     write_frame(&mut send, &ResourceResponse::Ready { length, metadata }).await?;
                     // How many bytes a streamed body sent; bytes in hand
                     // are whole, and not counted as media reads.
+                    tracing::Span::current().record("bytes", length);
                     let copied: Option<u64> = match body {
                         ResourceBody::Bytes(bytes) => {
-                            send_unless_stalled(&mut send, &bytes, stall).await?;
+                            let longest = send_unless_stalled(&mut send, &bytes, stall).await?;
+                            tracing::Span::current()
+                                .record("stalled_ms", longest.as_millis() as u64);
                             None
                         }
                         ResourceBody::File(file, reading, slot) => {
@@ -1967,8 +1995,8 @@ impl ClientProtocol {
                 }
             }
             Ok::<_, codec::CodecError>(())
-        }
-        .await;
+        };
+        let sent = tracing::Instrument::instrument(sent, write).await;
         match sent {
             Ok(()) => {
                 let _ = send.finish();
@@ -8541,18 +8569,22 @@ const RELAY_PART: usize = 256 << 10;
 
 /// `bytes` written to `send`, unless the reader takes none of a part for
 /// `stall` (PX-09 finding 14): then an error, and the stream is reset.
+/// The longest one part waited.
 async fn send_unless_stalled(
     send: &mut SendStream,
     bytes: &[u8],
     stall: Duration,
-) -> std::io::Result<()> {
+) -> std::io::Result<Duration> {
+    let mut longest = Duration::ZERO;
     for part in bytes.chunks(RESOURCE_PART) {
+        let began = std::time::Instant::now();
         tokio::time::timeout(stall, send.write_all(part))
             .await
             .map_err(|_| stalled(stall))?
             .map_err(std::io::Error::other)?;
+        longest = longest.max(began.elapsed());
     }
-    Ok(())
+    Ok(longest)
 }
 
 /// `from` copied to `send`, as [`send_unless_stalled`]: a read whose
@@ -9184,8 +9216,19 @@ fn create_invite_error(e: crate::invites::CreateError) -> Error {
     }
 }
 
-/// What a lookup found, for the client; a `federation` invite's with
-/// `fingerprint`, this server's key's (P8-01).
+/// A resource request's kind, as its span names it: never what it reads.
+fn resource_kind(request: &Result<ResourceRequest, String>) -> &'static str {
+    match request {
+        Ok(ResourceRequest::Artwork { .. }) => "artwork",
+        Ok(ResourceRequest::Media { .. }) => "media",
+        Ok(ResourceRequest::Subtitle { .. }) => "subtitle",
+        Ok(ResourceRequest::SubtitleSegment { .. }) => "subtitle_segment",
+        Ok(ResourceRequest::SetPlaylistArt { .. }) => "set_playlist_art",
+        Ok(ResourceRequest::Download { .. }) => "download",
+        Err(_) => "malformed",
+    }
+}
+
 /// Whether a request is a catalog read the server stops working on when
 /// the client stops waiting for its reply: it changes nothing, so no one
 /// misses its end. Every other request runs to its end.
@@ -9200,6 +9243,8 @@ fn abandonable(request: &Request) -> bool {
     )
 }
 
+/// What a lookup found, for the client; a `federation` invite's with
+/// `fingerprint`, this server's key's (P8-01).
 fn lookup_outcome(
     found: crate::store::invites::InviteLookup,
     fingerprint: String,

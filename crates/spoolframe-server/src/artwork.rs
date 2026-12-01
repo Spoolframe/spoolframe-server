@@ -12,6 +12,7 @@ use parking_lot::Mutex;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tracing::Instrument as _;
 
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
@@ -507,25 +508,53 @@ impl ArtworkCache {
             if id.namespace() == Namespace::Image {
                 return self.local_original(id).await;
             }
-            return Ok(self.catalog.artwork(id).await?);
+            return self.fetched(id).await;
         };
         // Every size is made from the cached original, so the catalog is
         // asked once per artwork, not once per size.
         let (original, _) = Box::pin(self.get_authorized(id, ArtworkSize::Original)).await?;
+        // The span covers the wait for a resize slot too, named as
+        // `queued_ms`, so a trace shows no gap before the resize.
+        let span = tracing::info_span!(
+            target: crate::metrics::stage::PERF,
+            "artwork.resize",
+            original.bytes = original.bytes.len(),
+            queued_ms = tracing::field::Empty,
+            bytes = tracing::field::Empty,
+        );
         // One resize per core at a time: a grid of new sizes is a decode
         // and a Lanczos3 each, of up to 8192² (review 2026-10-11 L25).
+        let queued = std::time::Instant::now();
         let _turn = self
             .resizes
             .acquire()
+            .instrument(span.clone())
             .await
             .map_err(|e| ArtworkError::Image(e.to_string()))?;
+        span.record("queued_ms", queued.elapsed().as_millis() as u64);
         let original = Image {
             bytes: original.bytes,
             content_type: original.content_type,
         };
-        tokio::task::spawn_blocking(move || resize(original, width))
+        let resized = tokio::task::spawn_blocking(move || resize(original, width))
+            .instrument(span.clone())
             .await
-            .map_err(|e| ArtworkError::Image(e.to_string()))?
+            .map_err(|e| ArtworkError::Image(e.to_string()))??;
+        span.record("bytes", resized.bytes.len());
+        Ok(resized)
+    }
+
+    /// An original from the catalog (the Plex image, a paired server's),
+    /// in a span of its own with its size: the upstream wait.
+    async fn fetched(&self, id: &ArtworkId) -> Result<Image, ArtworkError> {
+        let span = tracing::info_span!(
+            target: crate::metrics::stage::PERF,
+            "artwork.fetch",
+            bytes = tracing::field::Empty,
+        );
+        let image = self.catalog.artwork(id).instrument(span.clone()).await?;
+        span.record("bytes", image.bytes.len());
+        Ok(image)
     }
 
     async fn read(&self, key: &str) -> Result<Option<Artwork>, ArtworkError> {

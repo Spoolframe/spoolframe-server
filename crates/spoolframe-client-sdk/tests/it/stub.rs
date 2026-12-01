@@ -99,6 +99,35 @@ impl Stub {
         Self::serving(endpoint)
     }
 
+    /// A stub that lets a client have at most `streams` requests open at
+    /// once, as the server lets a stranger have 4.
+    pub async fn start_limited(streams: u32) -> Self {
+        use iroh::endpoint::{QuicTransportConfig, VarInt};
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .alpns(vec![CLIENT_ALPN.to_vec()])
+            .transport_config(
+                QuicTransportConfig::builder()
+                    .max_concurrent_bidi_streams(VarInt::from_u32(streams))
+                    .build(),
+            )
+            .bind()
+            .await
+            .unwrap();
+        Self::serving(endpoint)
+    }
+
+    /// How many times a client said it was blocked by the stream limit,
+    /// over every connection open now.
+    pub fn streams_blocked(&self) -> u64 {
+        self.state
+            .open
+            .lock()
+            .iter()
+            .map(|c| c.stats().frame_rx.streams_blocked_bidi)
+            .sum()
+    }
+
     /// A stub with key `key`, bound only on `addrs` (at most one of each
     /// address family), so that it answers there and nowhere else.
     pub async fn start_on(key: SecretKey, addrs: &[SocketAddr]) -> Self {

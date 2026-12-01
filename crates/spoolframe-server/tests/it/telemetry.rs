@@ -1259,3 +1259,69 @@ async fn the_sdk_sends_its_app_s_trace() {
     );
     client.close().await;
 }
+
+/// Proposal 4, R0: an image read is a `resource` span with what the
+/// connection allowed when it was taken, and under it the wait for the
+/// catalog's original, the resize and the write, each with its size. A
+/// client request says the same of its connection.
+#[tokio::test]
+async fn an_image_read_is_a_resource_span_with_its_fetch_resize_and_write() {
+    if !support::alone(
+        "telemetry::an_image_read_is_a_resource_span_with_its_fetch_resize_and_write",
+    ) {
+        return;
+    }
+    let traced = Traced::start("trace-resource").await;
+    let (client, session) = traced.alice().await;
+    let (image, bytes) = client
+        .artwork(
+            &session,
+            support::poster(),
+            spoolframe_protocol::ArtworkSize::Thumb,
+        )
+        .await;
+    assert!(
+        matches!(image, spoolframe_protocol::ArtworkResponse::Ok(_)),
+        "{image:?}"
+    );
+    traced
+        .until_spans("the image's spans", |spans| {
+            !named(spans, "resource").is_empty() && !named(spans, "resource.write").is_empty()
+        })
+        .await;
+    let spans = traced.spans().await;
+    let resource = named(&spans, "resource")[0];
+    for (key, value) in [("kind", "artwork"), ("limits", "known"), ("outcome", "ok")] {
+        assert_eq!(
+            attribute(&resource.attributes, key).as_deref(),
+            Some(value),
+            "{key}"
+        );
+    }
+    assert!(attribute(&resource.attributes, "peer.streams").is_some());
+    let under = |name: &str| {
+        named(&spans, name)
+            .into_iter()
+            .find(|s| s.parent_span_id == resource.span_id)
+            .unwrap_or_else(|| panic!("no {name} under the resource: {:?}", names(&spans)))
+    };
+    let fetch = under("artwork.fetch");
+    assert!(attribute(&fetch.attributes, "bytes").is_some(), "{fetch:?}");
+    let resize = under("artwork.resize");
+    assert!(
+        attribute(&resize.attributes, "bytes").is_some(),
+        "{resize:?}"
+    );
+    let write = under("resource.write");
+    assert_eq!(
+        attribute(&write.attributes, "bytes"),
+        Some(bytes.len().to_string())
+    );
+    assert!(attribute(&write.attributes, "stalled_ms").is_some());
+    let login = request(&spans, "login_password");
+    assert_eq!(
+        attribute(&login.attributes, "limits").as_deref(),
+        Some("stranger")
+    );
+    assert!(attribute(&login.attributes, "peer.streams").is_some());
+}

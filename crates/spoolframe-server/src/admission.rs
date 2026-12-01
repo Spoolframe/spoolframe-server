@@ -355,7 +355,25 @@ impl Peer {
                 .set_max_concurrent_bi_streams(VarInt::from_u32(KNOWN_BI_STREAMS));
             self.connection
                 .set_receive_window(VarInt::from_u32(KNOWN_WINDOW));
+            // When a device stops waiting on a stranger's few streams: a
+            // trace's waits before this line are the limit's.
+            tracing::debug!(
+                target: crate::metrics::stage::PERF,
+                streams = KNOWN_BI_STREAMS,
+                "a connection's limits raised to a known device's"
+            );
         }
+    }
+
+    /// Its limits as a span names them: `stranger` until
+    /// [`Self::raise`], then `known`.
+    pub(crate) fn limits(&self) -> &'static str {
+        if self.known() { "known" } else { "stranger" }
+    }
+
+    /// How many of its streams are being answered now.
+    pub(crate) fn streams_now(&self) -> usize {
+        *self.streams.borrow()
     }
 
     /// Count a stream as being answered until the guard is dropped.

@@ -719,6 +719,7 @@ async fn rpc(
         request.bytes = tracing::field::Empty,
         reply.bytes = tracing::field::Empty,
         phase = tracing::field::Empty,
+        in_flight = tracing::field::Empty,
     )
 )]
 async fn exchange<Req, Resp>(
@@ -747,13 +748,32 @@ where
     {
         span.record("request", request.as_str());
     }
+    // Counted from before the stream is opened to the end, however it
+    // ends: the others are what this one's stream waited behind.
+    let (_in_flight, others) = InFlight::begin(conn.stable_id());
+    span.record("in_flight", others);
     let exchange = async {
         phase("stream_open");
+        let open = tracing::trace_span!(
+            target: "spoolframe_perf",
+            "sdk.stream_open",
+            streams_blocked = tracing::field::Empty,
+        );
+        // `streams_blocked`: how many STREAMS_BLOCKED frames the whole
+        // connection sent while this stream opened, a delta of its
+        // counter. Above 0, the connection was stream-limited then; not
+        // proof that this open itself waited, as a concurrent open on it
+        // may have sent them. Read only when the span is on.
+        let blocked = || conn.stats().frame_tx.streams_blocked_bidi;
+        let before = (!open.is_disabled()).then(blocked);
         let (mut send, mut recv) = conn
             .open_bi()
-            .instrument(tracing::trace_span!(target: "spoolframe_perf", "sdk.stream_open"))
+            .instrument(open.clone())
             .await
             .map_err(|e| lost(conn, e))?;
+        if let Some(before) = before {
+            open.record("streams_blocked", blocked().saturating_sub(before));
+        }
         phase("write");
         async {
             send.write_u8(kind).await.map_err(|e| lost(conn, e))?;
@@ -787,6 +807,47 @@ where
     tokio::time::timeout(limit, exchange)
         .await
         .map_err(|_| timed_out(conn, stream_name(kind), limit))?
+}
+
+/// Exchanges under way, by connection ([`Connection::stable_id`]): how
+/// many streams a new one queues behind. An entry goes when its last
+/// exchange ends.
+static IN_FLIGHT: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<usize, usize>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// One exchange counted in [`IN_FLIGHT`] until dropped: when it ends, fails
+/// or is given up on.
+struct InFlight {
+    conn: usize,
+}
+
+impl InFlight {
+    /// Count an exchange on connection `conn`; also how many others were
+    /// under way on it.
+    fn begin(conn: usize) -> (Self, usize) {
+        let mut all = IN_FLIGHT.lock();
+        let open = all.entry(conn).or_default();
+        let others = *open;
+        *open += 1;
+        (Self { conn }, others)
+    }
+
+    #[cfg(test)]
+    fn on(conn: usize) -> usize {
+        IN_FLIGHT.lock().get(&conn).copied().unwrap_or(0)
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let mut all = IN_FLIGHT.lock();
+        if let Some(open) = all.get_mut(&self.conn) {
+            *open -= 1;
+            if *open == 0 {
+                all.remove(&self.conn);
+            }
+        }
+    }
 }
 
 /// A stream's kind, as a span names it.
@@ -928,6 +989,45 @@ mod tests {
     use iroh::{RelayMode, SecretKey};
 
     use super::*;
+
+    /// Connection ids no real connection has, one per test: the count is
+    /// process-wide.
+    const A: usize = usize::MAX - 1;
+    const B: usize = usize::MAX - 2;
+
+    #[test]
+    fn exchanges_in_flight_are_counted_up_and_down() {
+        let (first, none) = InFlight::begin(A);
+        let (second, one) = InFlight::begin(A);
+        assert_eq!((none, one), (0, 1));
+        assert_eq!(InFlight::on(A), 2);
+        drop(first);
+        assert_eq!(InFlight::on(A), 1);
+        drop(second);
+        assert_eq!(InFlight::on(A), 0);
+        assert!(!IN_FLIGHT.lock().contains_key(&A), "the entry stays");
+    }
+
+    /// An exchange that fails, or whose future is dropped, is counted
+    /// down too: the guard goes with it.
+    #[tokio::test]
+    async fn an_exchange_given_up_on_is_counted_down() {
+        let failing = async {
+            let (_counted, _) = InFlight::begin(B);
+            Err::<(), &str>("lost")
+        };
+        assert!(failing.await.is_err());
+        assert_eq!(InFlight::on(B), 0);
+        let never = async {
+            let (_counted, _) = InFlight::begin(B);
+            std::future::pending::<()>().await;
+        };
+        let mut never = Box::pin(never);
+        assert!(futures_util::FutureExt::now_or_never(never.as_mut()).is_none());
+        assert_eq!(InFlight::on(B), 1);
+        drop(never);
+        assert_eq!(InFlight::on(B), 0);
+    }
 
     /// A key with no address, relay or lookup to find it by: iroh says so
     /// before it sends anything.
