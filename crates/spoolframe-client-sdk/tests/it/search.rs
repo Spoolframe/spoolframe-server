@@ -152,3 +152,86 @@ async fn filter_values_are_asked_in_the_scope_given() {
     client.close().await;
     stub.stop().await;
 }
+
+/// With the cache off, each call for filter values asks the server.
+#[tokio::test]
+async fn filter_values_with_the_cache_off_are_asked_each_time() {
+    let stub = Stub::start().await;
+    let (client, session) = signed_in(&stub, None).await;
+    let movies = "meta:movies".parse().unwrap();
+    for _ in 0..3 {
+        session.item_filter_values(&movies).await.unwrap();
+    }
+    assert_eq!(stub.count("item_filter_values"), 3);
+    client.close().await;
+    stub.stop().await;
+}
+
+/// With the cache on, fresh filter values are answered without the
+/// server, each scope kept on its own.
+#[tokio::test]
+async fn fresh_filter_values_are_answered_from_the_cache() {
+    use spoolframe_client_sdk::types::MetaScope;
+    let stub = Stub::start().await;
+    let (client, session) = signed_in(&stub, Some(CacheConfig::default())).await;
+    let movies = "meta:movies".parse().unwrap();
+    for _ in 0..3 {
+        session.item_filter_values(&movies).await.unwrap();
+    }
+    assert_eq!(stub.count("item_filter_values"), 1);
+    let all = session
+        .item_filter_values_in(&movies, Some(MetaScope::All))
+        .await
+        .unwrap();
+    assert_eq!(
+        all.filters,
+        [spoolframe_client_sdk::types::FilterPart::Scope]
+    );
+    assert_eq!(stub.count("item_filter_values"), 2);
+    client.close().await;
+    stub.stop().await;
+}
+
+/// The server says its libraries changed: kept filter values are asked
+/// again.
+#[tokio::test]
+async fn a_libraries_change_forgets_kept_filter_values() {
+    let stub = Stub::start().await;
+    let (client, session) = signed_in(&stub, Some(CacheConfig::default())).await;
+    let movies = "meta:movies".parse().unwrap();
+    session.item_filter_values(&movies).await.unwrap();
+    let mut told = client.libraries_events();
+    stub.push_libraries_changed().await;
+    tokio::time::timeout(Duration::from_secs(5), told.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    session.item_filter_values(&movies).await.unwrap();
+    assert_eq!(stub.count("item_filter_values"), 2);
+    client.close().await;
+    stub.stop().await;
+}
+
+/// The same filter with its lists in another order is the same kept page.
+#[tokio::test]
+async fn a_reordered_filter_is_the_same_kept_page() {
+    use spoolframe_client_sdk::types::ItemFilter;
+    let stub = Stub::start().await;
+    let (client, session) = signed_in(&stub, Some(CacheConfig::default())).await;
+    let movies = "meta:movies".parse().unwrap();
+    let filter = |genres: &[&str]| ItemFilter {
+        genres: genres.iter().map(|g| (*g).to_owned()).collect(),
+        ..ItemFilter::default()
+    };
+    session
+        .items_sorted(&movies, 0, 50, None, Some(filter(&["Drama", "Comedy"])))
+        .await
+        .unwrap();
+    session
+        .items_sorted(&movies, 0, 50, None, Some(filter(&["Comedy", "Drama"])))
+        .await
+        .unwrap();
+    assert_eq!(stub.count("items"), 1);
+    client.close().await;
+    stub.stop().await;
+}

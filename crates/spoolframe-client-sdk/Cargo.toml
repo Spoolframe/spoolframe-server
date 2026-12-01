@@ -31,7 +31,8 @@ blake3 = { workspace = true }
 ed25519-dalek = { workspace = true }
 getrandom = { workspace = true }
 zeroize = { workspace = true }
-futures-util = { workspace = true }
+# `std`: `Shared`, a catalog read in flight that later callers join.
+futures-util = { workspace = true, features = ["std"] }
 iroh = { workspace = true }
 iroh-mdns-address-lookup = { workspace = true }
 # statvfs: the free space downloads have.

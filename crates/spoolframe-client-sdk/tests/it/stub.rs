@@ -269,6 +269,15 @@ impl Stub {
         }
     }
 
+    /// Push `LibrariesChanged` to every connection that said Hello, as
+    /// the server does when a library is shared, changed or revoked.
+    pub async fn push_libraries_changed(&self) {
+        let streams: Vec<_> = self.state.events.lock().values().cloned().collect();
+        for events in streams {
+            let _ = write_frame(&mut *events.lock().await, &Event::LibrariesChanged).await;
+        }
+    }
+
     /// Say `url` is the server's web UI from now on.
     pub fn web_url(&self, url: &str) {
         *self.state.web_url.lock() = Some(url.to_owned());

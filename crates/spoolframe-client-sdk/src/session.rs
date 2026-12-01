@@ -1067,12 +1067,15 @@ impl Session {
     /// Its span, `sdk.catalog_read`, says how the catalog cache answered:
     /// `fresh`, `stale` (answered, and read again behind), `miss`, or
     /// `disabled` (no cache: [`crate::ClientOptions::catalog_cache`]).
+    /// On a miss, `flight` says whether this read began the fetch
+    /// (`leader`), joined one in flight (`joined`), or fetched on its own
+    /// past the limit of reads in flight (`bypass`).
     #[tracing::instrument(
         target = "spoolframe_perf",
         level = "trace",
         name = "sdk.catalog_read",
         skip_all,
-        fields(cache = tracing::field::Empty)
+        fields(cache = tracing::field::Empty, flight = tracing::field::Empty)
     )]
     pub(crate) async fn cached<T: 'static, F, Fut>(
         &self,
@@ -1082,7 +1085,9 @@ impl Session {
         unwrap: fn(crate::catalog_cache::Value) -> Option<T>,
     ) -> Result<T, SdkError>
     where
-        F: FnOnce(Session) -> Fut,
+        // `Fn`: a read whose scope was cleared while it was in flight
+        // fetches again.
+        F: Fn(Session) -> Fut,
         Fut: std::future::Future<Output = Result<T, SdkError>> + Send + 'static,
     {
         let Some(catalog) = self.catalog() else {
@@ -1092,7 +1097,7 @@ impl Session {
         let session = self.clone();
         let value = catalog
             .read(&self.catalog_scope(), read, move || {
-                let fetching = fetch(session);
+                let fetching = fetch(session.clone());
                 async move { fetching.await.map(wrap) }
             })
             .await?;
@@ -1181,28 +1186,35 @@ impl Session {
         use crate::catalog_cache::Value;
         // An empty filter keeps everything: the plain listing.
         let filter = filter.filter(|f| !f.is_empty());
-        let order = match (&sort, &filter) {
-            (None, None) => String::new(),
-            order => serde_json::to_string(&order).unwrap_or_default(),
-        };
-        let read = crate::CatalogKey::Items {
-            library: library.clone(),
+        let page = match crate::CatalogKey::items(
+            library,
             offset,
             limit,
-            order,
+            sort.as_ref(),
+            filter.as_ref(),
+        ) {
+            Some(read) => {
+                let library = library.clone();
+                self.cached(
+                    read,
+                    move |s| {
+                        let (library, filter) = (library.clone(), filter.clone());
+                        async move { s.items_fresh(&library, offset, limit, sort, filter).await }
+                    },
+                    Value::Items,
+                    |value| match value {
+                        Value::Items(page) => Some(page),
+                        _ => None,
+                    },
+                )
+                .await?
+            }
+            // No key to keep it under: asked, never kept.
+            None => {
+                self.items_fresh(library, offset, limit, sort, filter)
+                    .await?
+            }
         };
-        let library = library.clone();
-        let page = self
-            .cached(
-                read,
-                move |s| async move { s.items_fresh(&library, offset, limit, sort, filter).await },
-                Value::Items,
-                |value| match value {
-                    Value::Items(page) => Some(page),
-                    _ => None,
-                },
-            )
-            .await?;
         let span = tracing::Span::current();
         span.record("returned", page.items.len());
         span.record("total", page.total);
@@ -1254,15 +1266,42 @@ impl Session {
     /// [`Session::item_filter_values`] of a meta library in `scope`: the
     /// values of the sources it takes in, paired servers' among them in
     /// Federated and All. `None` is Home.
-    /// Never kept: each call asks the server (`cache` says so).
+    /// Kept by the catalog cache ([`crate::CatalogKey::FilterValues`]),
+    /// per library and scope as given.
     #[tracing::instrument(
         target = "spoolframe_perf",
         level = "trace",
         name = "sdk.filter_values",
         skip_all,
-        fields(cache = "bypass", scoped = scope.is_some())
+        fields(scoped = scope.is_some())
     )]
     pub async fn item_filter_values_in(
+        &self,
+        library: &LibraryId,
+        scope: Option<crate::types::MetaScope>,
+    ) -> Result<ItemFilterValues, SdkError> {
+        use crate::catalog_cache::Value;
+        let read = crate::CatalogKey::FilterValues {
+            library: library.clone(),
+            scope,
+        };
+        let library = library.clone();
+        self.cached(
+            read,
+            move |s| {
+                let library = library.clone();
+                async move { s.item_filter_values_fresh(&library, scope).await }
+            },
+            |values| Value::FilterValues(Box::new(values)),
+            |value| match value {
+                Value::FilterValues(values) => Some(*values),
+                _ => None,
+            },
+        )
+        .await
+    }
+
+    async fn item_filter_values_fresh(
         &self,
         library: &LibraryId,
         scope: Option<crate::types::MetaScope>,
@@ -1312,7 +1351,10 @@ impl Session {
         let asked = id.clone();
         self.cached(
             crate::CatalogKey::Item(id.clone()),
-            move |s| async move { s.item_fresh(&asked).await },
+            move |s| {
+                let asked = asked.clone();
+                async move { s.item_fresh(&asked).await }
+            },
             |detail| Value::Item(Box::new(detail)),
             |value| match value {
                 Value::Item(detail) => Some(*detail),

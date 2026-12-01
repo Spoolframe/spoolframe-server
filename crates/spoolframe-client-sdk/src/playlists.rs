@@ -137,7 +137,10 @@ impl Session {
                 offset,
                 limit,
             },
-            move |s| async move { s.playlist_fresh(&asked, offset, limit).await },
+            move |s| {
+                let asked = asked.clone();
+                async move { s.playlist_fresh(&asked, offset, limit).await }
+            },
             |page| Value::Playlist(Box::new(page)),
             |value| match value {
                 Value::Playlist(page) => Some(*page),

@@ -106,6 +106,47 @@
   person marked an item could be kept, so their next pages showed the
   state from before the mark for up to a minute. It is no longer kept,
   and no later request waits for it.
+- Changed, SDK: with the catalog cache on, `item_filter_values` and
+  `item_filter_values_in` are kept for 30 seconds, per library and per
+  scope as given (`None` and `Some(Home)` are kept apart). A change to
+  the libraries, a heart, a playlist change or a pull to refresh forgets
+  them; a watch change does not, as they count no watch state. With the
+  cache off, each call asks the server, as before.
+  **Breaking:** `CatalogKey` has a new variant, `FilterValues { library,
+  scope }`, so an exhaustive `match` on it (in Rust, Swift or Kotlin)
+  needs a new arm.
+- Fixed, SDK: a catalog read begun before a server's event cleared that
+  server (a library change, a heart, a playlist change), or before
+  everything was forgotten, was kept when its user had nothing kept yet.
+  It is now not kept, so a revoked library is not shown from the cache.
+- Fixed, SDK: a kept read whose re-read was under way when an event
+  cleared its server or session without dropping it (a watch change,
+  a Home clear) never re-read again, and was shown stale until it was
+  dropped. Its next stale read now re-reads it.
+- Changed, SDK: with the catalog cache on, reads of one thing not yet
+  kept (a page, filter values, Home) that come at the same time are one
+  request to the server, not one each. A read joins a request in flight
+  only when nothing it covers was cleared since that request began.
+  When every read waiting on a request gives up, the request is dropped.
+  At most 256 such requests are coordinated; past that, a read asks on
+  its own. `sdk.catalog_read` gets a `flight` field on a miss: `leader`,
+  `joined` or `bypass`.
+- Changed, SDK: a catalog read whose server, user or cache was cleared
+  while its request was in flight is no longer answered with that
+  request's result: it reads again, once. If another clear comes during
+  that second read, its answer is returned but not kept, so a stream of
+  clears cannot hold a read.
+- Added, SDK: `CatalogKey::items(library, offset, limit, sort, filter)`
+  builds the key under which `items_sorted` keeps a page, with the same
+  rules: an empty filter is no filter, and a filter's lists are sets.
+  An app builds it for the query a screen shows and compares it with
+  `CatalogChanged::key` to tell whether a change is that screen's. It is
+  `None` for a sort and filter that cannot be keyed; such a page is
+  never kept.
+- Fixed, SDK: a library page filtered by the same values in another
+  order, or with a value repeated, is the same kept page. A page whose
+  sort and filter cannot be written as a key is asked and not kept; it
+  was kept as the plain listing.
 
 ## 0.18.2
 
