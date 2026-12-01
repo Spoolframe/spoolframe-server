@@ -636,7 +636,8 @@ impl Metrics {
         families.push(Family {
             name: "spoolframe_client_requests_total",
             help: "Client requests answered, by type (`unknown` for one this build does not \
-                   know) and outcome: `ok`, or the error's type on the wire.",
+                   know) and outcome: `ok`, the error's type on the wire, or `abandoned`: a catalog \
+                   read the client stopped waiting for, dropped unanswered.",
             kind: Kind::Counter,
             samples: self
                 .client_requests

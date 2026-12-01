@@ -48,6 +48,8 @@ const SHOWS: &[(&str, &str, u32)] = &[
 #[derive(Default)]
 struct Shelf {
     walks: AtomicUsize,
+    /// While true, a walk, counted, waits: one under way, for a test.
+    held: tokio::sync::watch::Sender<bool>,
 }
 
 fn movie_id(key: &str) -> MediaId {
@@ -230,6 +232,7 @@ impl Catalog for Shelf {
         query: &ItemQuery,
     ) -> Result<spoolframe_catalog::Walk, CatalogError> {
         self.walks.fetch_add(1, Ordering::SeqCst);
+        let _ = self.held.subscribe().wait_for(|held| !held).await;
         Ok(spoolframe_catalog::Walk::whole(self.listed(library, query)))
     }
 
@@ -869,14 +872,16 @@ async fn a_walk_under_way_when_the_state_changes_is_not_kept() {
         limit: 100,
     };
     let library = movies();
+    h.shelf.held.send_replace(true);
     let mut first = Box::pin(h.page(h.alice, &library, None, unwatched.clone(), all));
-    // Walked, and reading the watch rows.
+    // Walking, held there.
     assert!(first.as_mut().now_or_never().is_none());
     assert_eq!(h.shelf.walks.load(Ordering::SeqCst), 1);
     h.watch
         .mark(h.alice, &movie_id("2"), true, None)
         .await
         .unwrap();
+    h.shelf.held.send_replace(false);
     first.await.unwrap();
     let after = h.all(h.alice, &movies(), None, unwatched).await;
     assert_eq!(h.shelf.walks.load(Ordering::SeqCst), 2, "walked again");

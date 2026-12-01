@@ -2000,6 +2000,35 @@ impl TestClient {
         .response
     }
 
+    /// `request` sent, and its reply no longer waited for once `then` is
+    /// done: the stream is stopped, as an app's is when it drops the call.
+    pub async fn stop_waiting(
+        &self,
+        session: Option<&SessionId>,
+        request: Request,
+        then: impl std::future::Future<Output = ()>,
+    ) {
+        let (mut send, mut recv) = self.conn.open_bi().await.unwrap();
+        send.write_u8(bi::RPC).await.unwrap();
+        write_frame(
+            &mut send,
+            &spoolframe_protocol::rpc::RpcRequest {
+                envelope: RequestEnvelope {
+                    session: session.cloned(),
+                    request,
+                },
+                operation: Some(self.operation()),
+                expected_revision: None,
+                trace: None,
+            },
+        )
+        .await
+        .unwrap();
+        send.finish().unwrap();
+        then.await;
+        let _ = recv.stop(0u32.into());
+    }
+
     pub async fn resource(
         &self,
         request: &spoolframe_protocol::resource::ResourceRequest,

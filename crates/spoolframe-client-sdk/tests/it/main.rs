@@ -4,6 +4,7 @@
 //! a module here, never as a new file under `tests/`.
 
 mod addresses;
+mod cancel;
 mod closing;
 mod device_sign_in_replay;
 mod features;

@@ -75,6 +75,11 @@ struct State {
     decided_for: Mutex<Option<String>>,
     /// Sessions made for device sign-ins.
     device_sessions: std::sync::atomic::AtomicUsize,
+    /// The type of each stalled request whose stream the client stopped:
+    /// it gave up on it.
+    stopped: Mutex<Vec<String>>,
+    /// Stalled requests waiting now are answered after all.
+    released: tokio::sync::Notify,
 }
 
 pub struct Stub {
@@ -202,6 +207,23 @@ impl Stub {
     /// that is slow at it; everything else, `Ping` too, is answered.
     pub fn stall(&self, kind: &str) {
         self.state.stalled.lock().insert(kind.to_owned());
+    }
+
+    /// Answer the stalled requests waiting now, and no longer stall `kind`.
+    pub fn release(&self, kind: &str) {
+        self.state.stalled.lock().remove(kind);
+        self.state.released.notify_waiters();
+    }
+
+    /// How many stalled requests of type `kind` the client stopped
+    /// waiting for, by stopping their streams.
+    pub fn stopped(&self, kind: &str) -> usize {
+        self.state
+            .stopped
+            .lock()
+            .iter()
+            .filter(|k| *k == kind)
+            .count()
     }
 
     /// How many of the connections it accepted are open still.
@@ -519,9 +541,19 @@ async fn stream(
         || state.stalled.lock().contains(&kind);
     if silent {
         // The stream stays open and unanswered for as long as the
-        // connection lasts.
-        conn.closed().await;
-        return;
+        // connection lasts, until the client stops it, or until a
+        // stalled request is released.
+        let released = state.released.notified();
+        tokio::select! {
+            _ = conn.closed() => return,
+            stopped = send.stopped() => {
+                if stopped.is_ok() {
+                    state.stopped.lock().push(kind);
+                }
+                return;
+            }
+            _ = released => {}
+        }
     }
     // Before the reply, as the server opens the events stream in Hello.
     match kind.as_str() {

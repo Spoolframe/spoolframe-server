@@ -1009,41 +1009,63 @@ impl ClientProtocol {
                     match decode_request(bytes) {
                         Ok(wire) => {
                             let known = !matches!(wire.envelope.request, Request::Unknown);
-                            (
-                                self.answer_whole(
-                                    &connection,
-                                    &state,
-                                    bytes,
-                                    wire,
-                                    &name,
-                                    place.take(),
-                                )
-                                .await,
-                                known,
-                            )
+                            let abandonable = abandonable(&wire.envelope.request);
+                            let answering = self.answer_whole(
+                                &connection,
+                                &state,
+                                bytes,
+                                wire,
+                                &name,
+                                place.take(),
+                            );
+                            // A read the client stopped waiting for (a
+                            // scope switched, a screen left) is dropped,
+                            // its Plex and database reads with it, rather
+                            // than answered to no one. A mutation runs to
+                            // its end: it is not raced.
+                            let reply = if abandonable {
+                                tokio::select! {
+                                    reply = answering => Some(reply),
+                                    _ = send.stopped() => None,
+                                }
+                            } else {
+                                Some(answering.await)
+                            };
+                            (reply, known)
                         }
                         // A Hello of another revision need not decode as
                         // this one's: it is refused for its revision, which
                         // an app shows, not as malformed.
                         Err(e) => (
-                            Response::Err(match SaidHello::of(bytes).protocol_version {
-                                Some(said)
-                                    if name == "hello"
-                                        && said != spoolframe_protocol::PROTOCOL_VERSION =>
-                                {
-                                    wrong_revision(said)
-                                }
-                                _ => Error::Malformed {
-                                    message: e.to_string(),
-                                },
-                            })
-                            .into(),
+                            Some(
+                                Response::Err(match SaidHello::of(bytes).protocol_version {
+                                    Some(said)
+                                        if name == "hello"
+                                            && said != spoolframe_protocol::PROTOCOL_VERSION =>
+                                    {
+                                        wrong_revision(said)
+                                    }
+                                    _ => Error::Malformed {
+                                        message: e.to_string(),
+                                    },
+                                })
+                                .into(),
+                            ),
                             false,
                         ),
                     }
                 }
                 .instrument(span.clone())
                 .await;
+                let Some(reply) = reply else {
+                    span.record("outcome", "abandoned");
+                    self.services.metrics.client_request(
+                        name.as_str(),
+                        "abandoned",
+                        began.elapsed(),
+                    );
+                    return;
+                };
                 let outcome = match &reply.response {
                     Response::Err(error) => crate::telemetry::error_kind(error),
                     _ => "ok".into(),
@@ -9164,6 +9186,20 @@ fn create_invite_error(e: crate::invites::CreateError) -> Error {
 
 /// What a lookup found, for the client; a `federation` invite's with
 /// `fingerprint`, this server's key's (P8-01).
+/// Whether a request is a catalog read the server stops working on when
+/// the client stops waiting for its reply: it changes nothing, so no one
+/// misses its end. Every other request runs to its end.
+fn abandonable(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Libraries
+            | Request::Items { .. }
+            | Request::ItemFilterValues { .. }
+            | Request::Home
+            | Request::Search(_)
+    )
+}
+
 fn lookup_outcome(
     found: crate::store::invites::InviteLookup,
     fingerprint: String,

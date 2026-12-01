@@ -3183,3 +3183,98 @@ async fn a_playback_of_a_source_narrowed_since_ends_at_the_recheck() {
     .expect("alice's playback ends at the recheck");
     assert_eq!(playbacks.ended()[0].why, EndReason::AccessRemoved);
 }
+
+/// One Plex server, Tower, its Films as `plex:1`.
+fn films_only(tower: &MockServer) -> String {
+    format!(
+        r#"
+        plex {{ url = "{}"; name = "Tower"; path_mapping [ {{ from = "/data"; to = "{{dir}}/tower"; }} ] }}
+        libraries [
+          {{ name = "Films"; kind = "movies"; plex {{ server = "plex"; section = "1"; }} }},
+        ]
+        "#,
+        tower.uri()
+    )
+}
+
+/// How many `request`s ended `outcome`, as `/metrics` counts them.
+fn requests_ended(served: &Served, request: &str, outcome: &str) -> f64 {
+    served
+        .server
+        .metrics
+        .families()
+        .iter()
+        .find(|f| f.name == "spoolframe_client_requests_total")
+        .and_then(|f| f.value(&[("request", request), ("outcome", outcome)]))
+        .unwrap_or(0.0)
+}
+
+/// Proposal 4E: a library page the client stopped waiting for (a scope
+/// switched, a screen left) is dropped with its Plex request, not
+/// answered to no one once Plex answers.
+#[tokio::test]
+async fn a_catalog_read_the_client_stops_waiting_for_is_dropped() {
+    let tower = pms("Tower", TOWER_SECTIONS, TOWER_FILMS).await;
+    // Longer than the test waits: only a dropped read ends before it.
+    Mock::given(method("GET"))
+        .and(path("/library/sections/1/all"))
+        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(600)))
+        .with_priority(1)
+        .mount(&tower)
+        .await;
+    let served = Served::start("abandoned-read", &films_only(&tower)).await;
+    let listed = || async {
+        tower
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path() == "/library/sections/1/all")
+            .count()
+    };
+    let page = Request::Items {
+        library: "plex:1".parse().unwrap(),
+        offset: 0,
+        limit: 10,
+        sort: None,
+        filter: None,
+    };
+    served
+        .client
+        .stop_waiting(Some(&served.session), page, async {
+            while listed().await == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while requests_ended(&served, "items", "abandoned") < 1.0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the page was not given up on");
+}
+
+/// A change the client stops waiting for is still made: only reads are
+/// dropped.
+#[tokio::test]
+async fn a_mark_the_client_stops_waiting_for_is_still_made() {
+    let tower = pms("Tower", TOWER_SECTIONS, TOWER_FILMS).await;
+    let served = Served::start("abandoned-mark", &films_only(&tower)).await;
+    let mark = Request::MarkWatched {
+        id: media("plex:movie:11"),
+    };
+    served
+        .client
+        .stop_waiting(Some(&served.session), mark, async {})
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !watched(&served, "plex:movie:11").await {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the mark was not made");
+    assert_eq!(requests_ended(&served, "mark_watched", "abandoned"), 0.0);
+}

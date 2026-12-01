@@ -147,6 +147,12 @@
   order, or with a value repeated, is the same kept page. A page whose
   sort and filter cannot be written as a key is asked and not kept; it
   was kept as the plain listing.
+- Changed, server: when a client stops waiting for `Libraries`, `Items`,
+  `ItemFilterValues`, `Home` or `Search` (it closes the request's
+  stream), the server stops the work and does not answer. The Plex and
+  database reads stop with it. The request's span and
+  `spoolframe_client_requests_total` say `outcome="abandoned"`. Any
+  other request, a change in particular, still runs to its end.
 
 ## 0.18.2
 
