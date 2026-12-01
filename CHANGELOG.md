@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Added: `spoolframe-telemetry`, the server's OTLP export as a crate of
+  its own, MIT OR Apache-2.0, so that the Linux client exports through
+  the same code. It adds what a client needs: `Exporter::apply` now
+  checks a config and builds the new export before it stops the old one,
+  so a bad endpoint or header leaves the running export as it was;
+  `test` sends one span and says why an endpoint fails (refused, TLS,
+  credentials, no answer, not a collector); and a sampling ratio. The
+  server exports as before: the same resource, spans, logs, metrics and
+  sampler.
 - Added, server: `spoolframe_walk_cache_lookups_total{cache, outcome}`
   counts lookups in the two walk caches. `cache` is `meta` (a meta
   library's merged walk) or `watch` (a walk filtered or sorted by watch

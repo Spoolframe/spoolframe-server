@@ -1,0 +1,72 @@
+[package]
+name = "spoolframe-telemetry"
+description = "Spoolframe's OTLP export: spans, log records and metrics to an OpenTelemetry collector, through bounded queues that never slow the caller."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "MIT OR Apache-2.0"
+publish = ["crates-io", "coldsteel"]
+readme = "README.md"
+keywords = ["opentelemetry", "otlp", "tracing", "telemetry", "spoolframe"]
+categories = ["development-tools::debugging", "development-tools::profiling"]
+
+[features]
+default = ["http"]
+# OTLP over HTTP with protobuf bodies, on reqwest with rustls and aws-lc-rs.
+http = [
+    "opentelemetry-otlp/http-proto",
+    "dep:opentelemetry-http",
+    "dep:reqwest",
+    "dep:async-trait",
+    "dep:bytes",
+]
+# OTLP over gRPC, on tonic with rustls and aws-lc-rs. Not
+# opentelemetry-otlp's `tls-webpki-roots`: it turns on tonic's `tls`, which
+# is ring; tonic's own feature takes the roots without it.
+grpc = [
+    "opentelemetry-otlp/grpc-tonic",
+    "opentelemetry-otlp/tls-aws-lc",
+    "opentelemetry-proto?/gen-tonic",
+    "dep:tonic",
+]
+# Stand-in collectors on loopback, for tests: an HTTP one, a gRPC one with
+# `grpc`, and one that never answers.
+testing = ["dep:axum", "dep:opentelemetry-proto", "dep:prost", "tokio/net", "tonic?/server", "tonic?/router", "tonic?/codegen"]
+
+[dependencies]
+opentelemetry = { workspace = true }
+opentelemetry_sdk = { workspace = true }
+opentelemetry-otlp = { workspace = true }
+opentelemetry-appender-tracing = { workspace = true }
+opentelemetry-proto = { workspace = true, optional = true }
+tracing-opentelemetry = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+parking_lot = { workspace = true }
+prost = { workspace = true, optional = true }
+# Its error type only, to tell a failed TLS handshake from the transport's
+# error chain.
+rustls = { workspace = true }
+tokio = { workspace = true, features = ["sync", "rt", "time"] }
+url = { workspace = true }
+# Header names and values checked before an export is built.
+http = "1"
+opentelemetry-http = { version = "0.33", default-features = false, features = ["reqwest"], optional = true }
+reqwest = { workspace = true, optional = true }
+async-trait = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+tonic = { workspace = true, optional = true, features = ["channel", "tls-aws-lc", "tls-webpki-roots"] }
+axum = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+# Against the stand-in collectors: with `testing` and `grpc`, as a
+# workspace run has them (the server's tests turn them on), or
+# `cargo test -p spoolframe-telemetry --all-features`. Not by naming the
+# crate as its own dev-dependency: the PR pre-release rewrite
+# (scripts/publish-pr.sh) cannot follow a dependency on itself.
+[[test]]
+name = "export"
+required-features = ["testing", "grpc"]

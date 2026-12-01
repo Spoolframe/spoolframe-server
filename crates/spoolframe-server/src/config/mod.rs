@@ -907,8 +907,8 @@ pub struct OtlpConfig {
 
 impl OtlpConfig {
     /// What to export to, checked; `None` without an endpoint.
-    pub fn settings(&self) -> Result<Option<crate::telemetry::OtlpSettings>, ConfigError> {
-        use crate::telemetry::{OtlpSettings, Protocol};
+    pub fn settings(&self) -> Result<Option<crate::telemetry::Config>, ConfigError> {
+        use crate::telemetry::{Config, Protocol, Sampling};
         let Some(endpoint) = self
             .endpoint
             .as_deref()
@@ -949,13 +949,14 @@ impl OtlpConfig {
             }
             Some(OtlpHeaders::Table(table)) => otlp_header_list(table)?,
         };
-        Ok(Some(OtlpSettings {
+        Ok(Some(Config {
             endpoint: endpoint.to_owned(),
             protocol,
             headers,
             traces: self.traces.unwrap_or(true),
             metrics: self.metrics.unwrap_or(true),
             logs: self.logs.unwrap_or(true),
+            sampling: Sampling::ParentBasedAlwaysOn,
         }))
     }
 }

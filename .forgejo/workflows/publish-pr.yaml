@@ -9,7 +9,7 @@ name: Publish a PR build
 #
 # On push, not pull_request: Forgejo withholds secrets from pull_request
 # runs, and only maintainers push to branches here. `paths` is what can
-# change a published crate, so a matching push costs kellnr 7 crates and any
+# change a published crate, so a matching push costs kellnr 8 crates and any
 # other costs it nothing. These versions are never removed.
 on:
   push:
@@ -25,6 +25,7 @@ on:
       - crates/spoolframe-client-ffi/**
       - crates/spoolframe-test-dir/**
       - crates/spoolframe-hls-bridge/**
+      - crates/spoolframe-telemetry/**
 
 env:
   CI: "true"

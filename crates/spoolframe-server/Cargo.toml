@@ -81,13 +81,9 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 opentelemetry = { workspace = true }
-opentelemetry_sdk = { workspace = true }
-opentelemetry-otlp = { workspace = true }
 tracing-opentelemetry = { workspace = true }
-opentelemetry-appender-tracing = { workspace = true }
-# webpki roots for an https OTLP endpoint, which opentelemetry-otlp's own
-# feature would bring with ring (the workspace Cargo.toml).
-tonic = { workspace = true, features = ["tls-webpki-roots"] }
+# The OTLP export (P3-14), over HTTP (its default) and gRPC.
+spoolframe-telemetry = { workspace = true, features = ["grpc"] }
 parking_lot = { workspace = true }
 bytes = { workspace = true }
 foyer = { workspace = true }
@@ -105,10 +101,9 @@ uuid = { workspace = true }
 reqwest = { workspace = true, features = ["form"] }
 # Itself, with the stand-ins the integration tests share with the unit tests.
 spoolframe-server = { path = ".", features = ["test-support"] }
-# The stand-in OTLP collector (P3-14).
+# The stand-in OTLP collectors (P3-14), and the types of what they take.
+spoolframe-telemetry = { workspace = true, features = ["grpc", "testing"] }
 opentelemetry-proto = { workspace = true }
-prost = { workspace = true }
-tonic = { workspace = true, features = ["transport", "router", "codegen"] }
 # A stand-in PMS for the admin API's Plex status.
 wiremock = { workspace = true }
 spoolframe-test-dir = { workspace = true }

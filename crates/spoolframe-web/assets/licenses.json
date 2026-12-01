@@ -7801,6 +7801,22 @@
 ],
 "group": "spoolframe",
 "license": "MIT OR Apache-2.0",
+"name": "spoolframe-telemetry",
+"ships": [
+"server"
+],
+"texts": {
+"Apache-2.0": 27,
+"MIT": 150
+},
+"version": "0.18.2"
+},
+{
+"copyright": [
+"Copyright (c) Andrey Cherkashin"
+],
+"group": "spoolframe",
+"license": "MIT OR Apache-2.0",
 "name": "spoolframe-types",
 "ships": [
 "server",

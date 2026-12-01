@@ -2,128 +2,24 @@
 //! HTTP/protobuf, one over gRPC, and one that never answers. Nothing here
 //! reaches a real collector.
 
-use parking_lot::Mutex;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::body::Bytes;
-use axum::extract::State;
-use axum::routing::post;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
-use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
-use opentelemetry_proto::tonic::collector::trace::v1::trace_service_server::{
-    TraceService, TraceServiceServer,
-};
-use opentelemetry_proto::tonic::collector::trace::v1::{
-    ExportTraceServiceRequest, ExportTraceServiceResponse,
-};
 use opentelemetry_proto::tonic::common::v1::{KeyValue, any_value};
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use opentelemetry_proto::tonic::trace::v1::Span;
-use prost::Message as _;
 use spoolframe_protocol::resource::{ResourceRequest, ResourceResponse};
 use spoolframe_protocol::{MediaRead, PlaybackHandle, Reply, Request, Response, SessionId};
 use spoolframe_server::metrics::Metrics;
 use spoolframe_server::network::ServerName;
 use spoolframe_server::telemetry::{
-    OtelLayer, OtlpSettings, Protocol, Signal, Swap, Telemetry, Timings, Tracer, spans_layer,
+    Config, OtelLayer, Protocol, Sampling, Signal, Swap, Telemetry, Timings, Tracer, spans_layer,
 };
+use spoolframe_telemetry::testing::Collector;
 use tracing_subscriber::layer::SubscriberExt as _;
 
 use crate::support::{self, ServerOptions, TestClient, TestServer};
-
-/// What a stand-in collector was sent.
-#[derive(Debug, Default, Clone)]
-struct Received {
-    traces: Arc<Mutex<Vec<ExportTraceServiceRequest>>>,
-    metrics: Arc<Mutex<Vec<ExportMetricsServiceRequest>>>,
-    logs: Arc<Mutex<Vec<ExportLogsServiceRequest>>>,
-}
-
-fn protobuf_ok() -> impl axum::response::IntoResponse {
-    (
-        [(axum::http::header::CONTENT_TYPE, "application/x-protobuf")],
-        Vec::<u8>::new(),
-    )
-}
-
-/// An OTLP/HTTP collector on loopback.
-async fn http_collector() -> (SocketAddr, Received) {
-    let received = Received::default();
-    let app = axum::Router::new()
-        .route(
-            "/v1/traces",
-            post(|State(r): State<Received>, body: Bytes| async move {
-                let request = ExportTraceServiceRequest::decode(body).unwrap();
-                r.traces.lock().push(request);
-                protobuf_ok()
-            }),
-        )
-        .route(
-            "/v1/metrics",
-            post(|State(r): State<Received>, body: Bytes| async move {
-                let request = ExportMetricsServiceRequest::decode(body).unwrap();
-                r.metrics.lock().push(request);
-                protobuf_ok()
-            }),
-        )
-        .route(
-            "/v1/logs",
-            post(|State(r): State<Received>, body: Bytes| async move {
-                let request = ExportLogsServiceRequest::decode(body).unwrap();
-                r.logs.lock().push(request);
-                protobuf_ok()
-            }),
-        )
-        .with_state(received.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (addr, received)
-}
-
-struct Traces(Received);
-
-#[tonic::async_trait]
-impl TraceService for Traces {
-    async fn export(
-        &self,
-        request: tonic::Request<ExportTraceServiceRequest>,
-    ) -> Result<tonic::Response<ExportTraceServiceResponse>, tonic::Status> {
-        self.0.traces.lock().push(request.into_inner());
-        Ok(tonic::Response::new(ExportTraceServiceResponse::default()))
-    }
-}
-
-/// An OTLP/gRPC collector on loopback, for traces.
-async fn grpc_collector() -> (SocketAddr, Received) {
-    let received = Received::default();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let service = TraceServiceServer::new(Traces(received.clone()));
-    tokio::spawn(async move {
-        tonic::transport::Server::builder()
-            .add_service(service)
-            .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener))
-            .await
-            .unwrap()
-    });
-    (addr, received)
-}
-
-/// A collector that takes connections and never answers.
-async fn silent_collector() -> SocketAddr {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let mut held = Vec::new();
-        while let Ok((socket, _)) = listener.accept().await {
-            held.push(socket);
-        }
-    });
-    addr
-}
 
 fn timings() -> Timings {
     Timings {
@@ -163,14 +59,15 @@ fn telemetry(
     (telemetry, subscriber)
 }
 
-fn settings(endpoint: String, protocol: Protocol) -> OtlpSettings {
-    OtlpSettings {
+fn settings(endpoint: String, protocol: Protocol) -> Config {
+    Config {
         endpoint,
         protocol,
         headers: vec![("x-scope-orgid".into(), "home".into())],
         traces: true,
         metrics: true,
         logs: true,
+        sampling: Sampling::ParentBasedAlwaysOn,
     }
 }
 
@@ -230,20 +127,20 @@ fn expected_resource() -> Vec<(String, String)> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn spans_metrics_and_logs_reach_an_http_collector_with_the_resource() {
-    let (addr, received) = http_collector().await;
+    let collector = Collector::http().await;
     let metrics = Arc::new(Metrics::default());
     let (telemetry, subscriber) = telemetry(metrics, timings());
-    telemetry.apply(Some(settings(format!("http://{addr}"), Protocol::Http)));
+    telemetry.apply(Some(settings(collector.endpoint(), Protocol::Http)));
     tracing::subscriber::with_default(subscriber, activity);
     telemetry.flush().await;
     until("a span, a log record and metrics arrive", || {
-        !received.traces.lock().is_empty()
-            && !received.logs.lock().is_empty()
-            && !received.metrics.lock().is_empty()
+        !collector.traces().is_empty()
+            && !collector.logs().is_empty()
+            && !collector.metrics().is_empty()
     })
     .await;
 
-    let traces = received.traces.lock().clone();
+    let traces = collector.traces();
     let spans = &traces[0].resource_spans[0];
     assert_eq!(attributes(spans.resource.as_ref()), expected_resource());
     let names: Vec<_> = spans
@@ -254,7 +151,7 @@ async fn spans_metrics_and_logs_reach_an_http_collector_with_the_resource() {
         .collect();
     assert!(names.contains(&"client request"), "{names:?}");
 
-    let logs = received.logs.lock().clone();
+    let logs = collector.logs();
     let records = &logs[0].resource_logs[0];
     assert_eq!(attributes(records.resource.as_ref()), expected_resource());
     let bodies: Vec<_> = records
@@ -268,7 +165,7 @@ async fn spans_metrics_and_logs_reach_an_http_collector_with_the_resource() {
         .collect();
     assert!(bodies.contains(&"Plex server unavailable"), "{bodies:?}");
 
-    let exported = received.metrics.lock().clone();
+    let exported = collector.metrics();
     let resource_metrics = &exported[0].resource_metrics[0];
     assert_eq!(
         attributes(resource_metrics.resource.as_ref()),
@@ -311,7 +208,7 @@ async fn a_plex_request_s_time_is_exported_as_a_histogram_with_buckets() {
     use opentelemetry_proto::tonic::metrics::v1::metric::Data;
     use spoolframe_server::catalog::{Composite, LiveCatalog};
 
-    let (addr, received) = http_collector().await;
+    let collector = Collector::http().await;
     let metrics = Arc::new(Metrics::default());
     // Nothing listens there: the request fails at once, and is timed.
     let plex =
@@ -321,15 +218,15 @@ async fn a_plex_request_s_time_is_exported_as_a_histogram_with_buckets() {
     )))));
     metrics.observe_catalog(live.clone());
     let (telemetry, _subscriber) = telemetry(metrics, timings());
-    telemetry.apply(Some(OtlpSettings {
+    telemetry.apply(Some(Config {
         traces: false,
         logs: false,
-        ..settings(format!("http://{addr}"), Protocol::Http)
+        ..settings(collector.endpoint(), Protocol::Http)
     }));
     let _ = live.plex().unwrap().server_name().await;
 
     let histogram = || {
-        received.metrics.lock().iter().rev().find_map(|request| {
+        collector.metrics().iter().rev().find_map(|request| {
             request
                 .resource_metrics
                 .iter()
@@ -346,9 +243,8 @@ async fn a_plex_request_s_time_is_exported_as_a_histogram_with_buckets() {
         histogram().is_some_and(|h| !h.data_points.is_empty())
     })
     .await;
-    let names: Vec<_> = received
-        .metrics
-        .lock()
+    let names: Vec<_> = collector
+        .metrics()
         .iter()
         .flat_map(|r| &r.resource_metrics)
         .flat_map(|r| &r.scope_metrics)
@@ -381,9 +277,9 @@ async fn a_plex_request_s_time_is_exported_as_a_histogram_with_buckets() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_setup_code_is_never_exported() {
-    let (addr, received) = http_collector().await;
+    let collector = Collector::http().await;
     let (telemetry, subscriber) = telemetry(Arc::new(Metrics::default()), timings());
-    telemetry.apply(Some(settings(format!("http://{addr}"), Protocol::Http)));
+    telemetry.apply(Some(settings(collector.endpoint(), Protocol::Http)));
     let code = spoolframe_server::admin::SetupCode::generate();
     tracing::subscriber::with_default(subscriber, || {
         spoolframe_server::admin::log_setup_code(&["http://127.0.0.1:7421/".into()], &code);
@@ -391,10 +287,10 @@ async fn the_setup_code_is_never_exported() {
     });
     telemetry.flush().await;
     until("the warning after it arrives", || {
-        !received.logs.lock().is_empty()
+        !collector.logs().is_empty()
     })
     .await;
-    let logs = format!("{:?}", received.logs.lock());
+    let logs = format!("{:?}", collector.logs());
     assert!(logs.contains("Plex server unavailable"), "{logs}");
     assert!(!logs.contains(&code.to_string()), "{logs}");
     assert!(!logs.contains("setup code"), "{logs}");
@@ -403,17 +299,17 @@ async fn the_setup_code_is_never_exported() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn spans_reach_a_grpc_collector() {
-    let (addr, received) = grpc_collector().await;
+    let collector = Collector::grpc().await;
     let (telemetry, subscriber) = telemetry(Arc::new(Metrics::default()), timings());
-    telemetry.apply(Some(OtlpSettings {
+    telemetry.apply(Some(Config {
         metrics: false,
         logs: false,
-        ..settings(format!("http://{addr}"), Protocol::Grpc)
+        ..settings(collector.endpoint(), Protocol::Grpc)
     }));
     tracing::subscriber::with_default(subscriber, activity);
     telemetry.flush().await;
-    until("a span arrives", || !received.traces.lock().is_empty()).await;
-    let traces = received.traces.lock().clone();
+    until("a span arrives", || !collector.traces().is_empty()).await;
+    let traces = collector.traces();
     assert_eq!(
         attributes(traces[0].resource_spans[0].resource.as_ref()),
         expected_resource()
@@ -425,7 +321,7 @@ async fn spans_reach_a_grpc_collector() {
 /// queued without waiting, dropped when the queue is full, and counted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_collector_that_never_answers_slows_nothing_and_drops_are_counted() {
-    let addr = silent_collector().await;
+    let collector = Collector::silent().await;
     let metrics = Arc::new(Metrics::default());
     let (telemetry, subscriber) = telemetry(
         metrics.clone(),
@@ -435,9 +331,9 @@ async fn a_collector_that_never_answers_slows_nothing_and_drops_are_counted() {
             ..timings()
         },
     );
-    telemetry.apply(Some(OtlpSettings {
+    telemetry.apply(Some(Config {
         metrics: false,
-        ..settings(format!("http://{addr}"), Protocol::Http)
+        ..settings(collector.endpoint(), Protocol::Http)
     }));
     let started = Instant::now();
     tracing::subscriber::with_default(subscriber, || {
@@ -465,19 +361,6 @@ async fn a_collector_that_never_answers_slows_nothing_and_drops_are_counted() {
         .find(|f| f.name == "spoolframe_telemetry_export_failures_total")
         .unwrap();
     assert!(failures.total() > 0.0);
-}
-
-/// Every span the collector was sent, in the order it got them.
-fn spans_in(received: &Received) -> Vec<Span> {
-    received
-        .traces
-        .lock()
-        .iter()
-        .flat_map(|r| &r.resource_spans)
-        .flat_map(|r| &r.scope_spans)
-        .flat_map(|s| &s.spans)
-        .cloned()
-        .collect()
 }
 
 /// The value of attribute `key`, as text.
@@ -515,20 +398,20 @@ fn names(spans: &[Span]) -> Vec<&str> {
 /// seconds, had no root.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_the_server_s_own_spans_are_exported_and_each_has_its_root() {
-    let (addr, received) = http_collector().await;
+    let collector = Collector::http().await;
     let (telemetry, subscriber) = telemetry(Arc::new(Metrics::default()), timings());
-    telemetry.apply(Some(OtlpSettings {
+    telemetry.apply(Some(Config {
         metrics: false,
         logs: false,
-        ..settings(format!("http://{addr}"), Protocol::Http)
+        ..settings(collector.endpoint(), Protocol::Http)
     }));
     tracing::subscriber::with_default(subscriber, || {
         let socket = tracing::info_span!(target: "iroh::socket::transports", "poll_send");
         socket.in_scope(activity);
     });
     telemetry.flush().await;
-    until("a span arrives", || !spans_in(&received).is_empty()).await;
-    let spans = spans_in(&received);
+    until("a span arrives", || !collector.spans().is_empty()).await;
+    let spans = collector.spans();
     assert_eq!(names(&spans), ["client request"]);
     let request = &spans[0];
     assert!(request.parent_span_id.is_empty(), "{request:?}");
@@ -547,7 +430,7 @@ async fn only_the_server_s_own_spans_are_exported_and_each_has_its_root() {
 struct Traced {
     server: TestServer,
     telemetry: Telemetry,
-    received: Received,
+    collector: Collector,
     _subscriber: tracing::subscriber::DefaultGuard,
 }
 
@@ -557,18 +440,18 @@ impl Traced {
     }
 
     async fn start_with(test: &str, options: ServerOptions) -> Self {
-        let (addr, received) = http_collector().await;
+        let collector = Collector::http().await;
         let (telemetry, subscriber) = telemetry(Arc::new(Metrics::default()), timings());
         let subscriber = tracing::subscriber::set_default(subscriber);
-        telemetry.apply(Some(OtlpSettings {
+        telemetry.apply(Some(Config {
             metrics: false,
-            ..settings(format!("http://{addr}"), Protocol::Http)
+            ..settings(collector.endpoint(), Protocol::Http)
         }));
         let server = TestServer::start_with(support::fresh_dir(test).await, options).await;
         Self {
             server,
             telemetry,
-            received,
+            collector,
             _subscriber: subscriber,
         }
     }
@@ -593,14 +476,30 @@ impl Traced {
     /// Every span exported so far, once what was queued has gone.
     async fn spans(&self) -> Vec<Span> {
         self.telemetry.flush().await;
-        spans_in(&self.received)
+        self.collector.spans()
+    }
+
+    /// Every span exported, once there is a `client request` span of each
+    /// of `requests` types: a request's span ends after its reply is
+    /// written, so the client may have the reply first.
+    async fn spans_after(&self, requests: &[&str]) -> Vec<Span> {
+        let what = format!("the spans of {requests:?}");
+        self.until_spans(&what, |spans| {
+            requests.iter().all(|wanted| {
+                named(spans, "client request")
+                    .iter()
+                    .any(|s| attribute(&s.attributes, "request").as_deref() == Some(*wanted))
+            })
+        })
+        .await;
+        self.spans().await
     }
 
     /// Wait until the spans exported are `what`: a span that ends after
     /// its client has its answer (a stream waits for the client to have
     /// it all) may not have ended yet.
     async fn until_spans(&self, what: &str, done: impl Fn(&[Span]) -> bool) {
-        until(what, || done(&spans_in(&self.received))).await;
+        until(what, || done(&self.collector.spans())).await;
     }
 }
 
@@ -640,7 +539,7 @@ async fn what_a_mutation_does_is_in_its_request_s_span() {
     traced.server.write_media(4096);
     let (client, session) = traced.alice().await;
     start_playback(&client, &session).await;
-    let spans = traced.spans().await;
+    let spans = traced.spans_after(&["start_playback"]).await;
     let start = request(&spans, "start_playback");
     assert!(start.events.is_empty(), "{:?}", start.events);
     // Logs go out in batches of their own, apart from the spans: an
@@ -660,10 +559,10 @@ async fn what_a_mutation_does_is_in_its_request_s_span() {
             .cloned()
     };
     until("the playback's log line arrives", || {
-        started_line(&traced.received.logs.lock()).is_some()
+        started_line(&traced.collector.logs()).is_some()
     })
     .await;
-    let started = started_line(&traced.received.logs.lock()).expect("the playback's log line");
+    let started = started_line(&traced.collector.logs()).expect("the playback's log line");
     assert_eq!(
         (&started.trace_id, &started.span_id),
         (&start.trace_id, &start.span_id)
@@ -731,10 +630,10 @@ async fn a_change_of_quality_logs_its_delivery() {
             .cloned()
     };
     until("the re-plan's log line arrives", || {
-        planned_line(&traced.received.logs.lock()).is_some()
+        planned_line(&traced.collector.logs()).is_some()
     })
     .await;
-    let planned = planned_line(&traced.received.logs.lock()).expect("the re-plan's log line");
+    let planned = planned_line(&traced.collector.logs()).expect("the re-plan's log line");
     assert_eq!(
         attribute(&planned.attributes, "delivery").as_deref(),
         Some("progressive"),
@@ -780,7 +679,13 @@ async fn a_playback_s_requests_link_to_its_start() {
         .await;
     assert_eq!(stopped, Response::Ok(Reply::Done));
 
-    let spans = traced.spans().await;
+    let spans = traced
+        .spans_after(&[
+            "start_playback",
+            "update_playback_progress",
+            "stop_playback",
+        ])
+        .await;
     let playbacks = named(&spans, "playback");
     assert_eq!(playbacks.len(), 1, "{:?}", names(&spans));
     let playback = playbacks[0];
@@ -1105,7 +1010,9 @@ async fn a_client_request_says_how_it_went_and_from_what_never_who() {
         .await;
     assert!(matches!(seeked, Response::Err(_)), "{seeked:?}");
 
-    let spans = traced.spans().await;
+    let spans = traced
+        .spans_after(&["hello", "start_playback", "seek_playback"])
+        .await;
     let start = request(&spans, "start_playback");
     for (key, value) in [
         ("outcome", "ok"),
@@ -1206,19 +1113,19 @@ async fn a_catalog_read_says_whether_the_kept_replies_had_it() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn with_no_endpoint_nothing_is_exported_and_turning_it_off_stops_it() {
-    let (addr, received) = http_collector().await;
+    let collector = Collector::http().await;
     let (telemetry, subscriber) = telemetry(Arc::new(Metrics::default()), timings());
     let dispatch = tracing::Dispatch::new(subscriber);
     telemetry.apply(None);
     assert!(telemetry.status().is_none());
     tracing::dispatcher::with_default(&dispatch, activity);
     // On, then off again: a live setting both ways.
-    telemetry.apply(Some(settings(format!("http://{addr}"), Protocol::Http)));
+    telemetry.apply(Some(settings(collector.endpoint(), Protocol::Http)));
     telemetry.apply(None);
     tracing::dispatcher::with_default(&dispatch, activity);
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(received.traces.lock().is_empty());
-    assert!(received.logs.lock().is_empty());
+    assert!(collector.traces().is_empty());
+    assert!(collector.logs().is_empty());
 }
 
 /// A request that names the app's span (`RpcRequest::trace`) is that
@@ -1250,6 +1157,15 @@ async fn a_client_request_is_a_child_of_the_span_its_app_names() {
         assert!(matches!(answered, Response::Ok(_)), "{answered:?}");
     }
 
+    traced
+        .until_spans("the three pings' spans", |spans| {
+            named(spans, "client request")
+                .iter()
+                .filter(|s| attribute(&s.attributes, "request").as_deref() == Some("ping"))
+                .count()
+                == 3
+        })
+        .await;
     let spans = traced.spans().await;
     let pings = named(&spans, "client request")
         .into_iter()
