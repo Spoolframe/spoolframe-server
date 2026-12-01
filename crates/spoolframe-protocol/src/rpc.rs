@@ -29,6 +29,14 @@ pub struct RpcRequest {
     pub envelope: RequestEnvelope,
     pub operation: Option<Operation>,
     pub expected_revision: Option<u64>,
+    /// The trace this request is part of, as a W3C `traceparent`
+    /// (`00-<trace id>-<span id>-<flags>`), so the server's span of it
+    /// is a child of the app's. Telemetry only: never an operation's
+    /// identity, never authority. Left out when absent, and ignored by a
+    /// server that does not know it, so either side may be older. A
+    /// server ignores one that is not a valid traceparent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +80,66 @@ mod tests {
             request: Request::Ping,
         };
         assert!(codec::decode::<RpcRequest>(&codec::encode(&old).unwrap()).is_err());
+    }
+
+    const TRACE: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+    fn ping(trace: Option<&str>) -> RpcRequest {
+        RpcRequest {
+            envelope: RequestEnvelope {
+                session: None,
+                request: Request::Ping,
+            },
+            operation: None,
+            expected_revision: None,
+            trace: trace.map(str::to_owned),
+        }
+    }
+
+    /// A request as a server before `trace` reads it.
+    #[derive(serde::Deserialize)]
+    struct Before {
+        #[expect(dead_code, reason = "decoded only to show it still decodes")]
+        envelope: RequestEnvelope,
+        operation: Option<super::Operation>,
+        expected_revision: Option<u64>,
+    }
+
+    /// An app that sends its trace still reaches a server that does not
+    /// know the field: it decodes the request as before.
+    #[test]
+    fn a_request_with_a_trace_decodes_where_trace_is_unknown() {
+        let bytes = codec::encode(&ping(Some(TRACE))).unwrap();
+        let before: Before = codec::decode(&bytes).unwrap();
+        assert!(before.operation.is_none() && before.expected_revision.is_none());
+    }
+
+    /// An app that sends no trace, an older one, decodes with none, and
+    /// writes no `trace` key at all.
+    #[test]
+    fn a_request_without_a_trace_has_none_and_no_key() {
+        let bytes = codec::encode(&ping(None)).unwrap();
+        assert_eq!(codec::decode::<RpcRequest>(&bytes).unwrap().trace, None);
+        assert_eq!(codec::rpc_trace(&bytes), None);
+        let tree: ciborium::Value = codec::decode(&bytes).unwrap();
+        let keys: Vec<_> = tree
+            .as_map()
+            .unwrap()
+            .iter()
+            .filter_map(|(k, _)| k.as_text())
+            .collect();
+        assert!(!keys.contains(&"trace"), "{keys:?}");
+    }
+
+    /// The server reads the trace from the frame before decoding it; a
+    /// value that is not a traceparent reads as none.
+    #[test]
+    fn the_trace_is_read_from_the_frame_before_the_decode() {
+        let bytes = codec::encode(&ping(Some(TRACE))).unwrap();
+        assert_eq!(codec::rpc_trace(&bytes).unwrap().to_string(), TRACE);
+        let bad = codec::encode(&ping(Some("not a traceparent"))).unwrap();
+        assert_eq!(codec::rpc_trace(&bad), None);
+        assert!(codec::decode::<RpcRequest>(&bad).is_ok(), "never refused");
     }
 
     #[tokio::test]

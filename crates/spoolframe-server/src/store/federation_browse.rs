@@ -9,6 +9,7 @@
 //! sort title and id.
 
 use sqlx::{QueryBuilder, Sqlite};
+use tracing::Instrument as _;
 
 use spoolframe_protocol::federation::RemoteItem;
 use spoolframe_types::{
@@ -197,6 +198,12 @@ fn seen_json(seen: &[SeenCached]) -> String {
 impl Store {
     /// A page of `of`'s items that `filter` keeps, ordered by `sort`, by
     /// the user's `seen` items where either asks; and how many it keeps.
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        name = "sql.cached_sorted",
+        skip_all,
+        fields(sort = sort.key.as_str(), seen = tracing::field::Empty, total = tracing::field::Empty, rows = tracing::field::Empty)
+    )]
     pub async fn cached_sorted(
         &self,
         of: CachedLibraryOf<'_>,
@@ -213,8 +220,9 @@ impl Store {
         // is not indexed, and costs a read of every row.
         let seen = (!filter.watched.is_empty() || sort.key == SortKey::LastPlayed)
             .then(|| seen_json(seen));
+        tracing::Span::current().record("seen", seen.is_some());
         let direction = if sort.descending { "DESC" } else { "ASC" };
-        let mut tx = self.pool.begin().await?;
+        let mut tx = begin(&self.pool).await?;
         let count = |nulls: Option<bool>| {
             let mut counted: QueryBuilder<Sqlite> = QueryBuilder::new("");
             push_select(&mut counted, of, filter, seen.clone(), "COUNT(*)");
@@ -266,15 +274,20 @@ impl Store {
             rows
         };
         tx.commit().await?;
+        let span = tracing::Span::current();
+        span.record("total", total);
+        span.record("rows", rows.len());
         Ok((bodies(rows), u32::try_from(total).unwrap_or(u32::MAX)))
     }
 
-    /// What `of`'s items have to filter by, each value counted.
+    /// What `of`'s items have to filter by, each value counted: a
+    /// statement, and a span, for each part.
+    #[tracing::instrument(target = "spoolframe_perf", name = "sql.cached_values", skip_all)]
     pub async fn cached_values(
         &self,
         of: CachedLibraryOf<'_>,
     ) -> Result<ItemFilterValues, StoreError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = begin(&self.pool).await?;
         let genres: Vec<(String, i64)> = sqlx::query_as(
             "SELECT MIN(genre), COUNT(*) FROM federation_cache_genres \
              WHERE origin = ?1 AND library = ?2 AND kind = ?3 \
@@ -284,6 +297,7 @@ impl Store {
         .bind(of.library)
         .bind(of.kind)
         .fetch_all(&mut *tx)
+        .instrument(tracing::info_span!(target: "spoolframe_perf", "sql.facet", facet = "genres"))
         .await?;
         let grouped = |column: &str, order: &str| {
             format!(
@@ -297,6 +311,11 @@ impl Store {
             .bind(of.library)
             .bind(of.kind)
             .fetch_all(&mut *tx)
+            .instrument(tracing::info_span!(
+                target: "spoolframe_perf",
+                "sql.facet",
+                facet = "year"
+            ))
             .await?;
         let ratings: Vec<(String, i64)> =
             sqlx::query_as(sqlx::AssertSqlSafe(grouped("content_rating", "ASC")))
@@ -304,6 +323,11 @@ impl Store {
                 .bind(of.library)
                 .bind(of.kind)
                 .fetch_all(&mut *tx)
+                .instrument(tracing::info_span!(
+                    target: "spoolframe_perf",
+                    "sql.facet",
+                    facet = "content_rating"
+                ))
                 .await?;
         let resolutions: Vec<(String, i64)> =
             sqlx::query_as(sqlx::AssertSqlSafe(grouped("resolution", "ASC")))
@@ -311,6 +335,11 @@ impl Store {
                 .bind(of.library)
                 .bind(of.kind)
                 .fetch_all(&mut *tx)
+                .instrument(tracing::info_span!(
+                    target: "spoolframe_perf",
+                    "sql.facet",
+                    facet = "resolution"
+                ))
                 .await?;
         let ranges: Vec<(String, i64)> =
             sqlx::query_as(sqlx::AssertSqlSafe(grouped("dynamic_range", "ASC")))
@@ -318,6 +347,11 @@ impl Store {
                 .bind(of.library)
                 .bind(of.kind)
                 .fetch_all(&mut *tx)
+                .instrument(tracing::info_span!(
+                    target: "spoolframe_perf",
+                    "sql.facet",
+                    facet = "dynamic_range"
+                ))
                 .await?;
         tx.commit().await?;
         let count = |n: i64| Some(u32::try_from(n).unwrap_or(u32::MAX));
@@ -405,6 +439,14 @@ impl Store {
             .map(|(show, n)| (show, u32::try_from(n).unwrap_or(u32::MAX)))
             .collect())
     }
+}
+
+/// A transaction of `pool`'s, its wait for a connection a span: a busy
+/// pool (a sync writing) shows as that wait, not as the reads.
+async fn begin(pool: &sqlx::SqlitePool) -> Result<sqlx::Transaction<'static, Sqlite>, sqlx::Error> {
+    pool.begin()
+        .instrument(tracing::info_span!(target: "spoolframe_perf", "sql.begin"))
+        .await
 }
 
 #[cfg(test)]

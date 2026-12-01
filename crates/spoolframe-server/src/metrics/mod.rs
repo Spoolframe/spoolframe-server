@@ -13,6 +13,7 @@ pub mod histogram;
 pub mod history;
 pub mod process;
 mod prometheus;
+pub mod stage;
 
 use parking_lot::RwLock;
 use std::net::IpAddr;
@@ -1413,6 +1414,20 @@ impl Metrics {
                 Sample::labelled(&[("reason", "expired")], invalidated.expired as f64),
             ],
         });
+        families.push(Family {
+            name: "spoolframe_walk_cache_lookups_total",
+            help: "Lookups in the walk caches, by cache (meta: a meta library's merged walk; \
+                   watch: a walk filtered or sorted by watch state) and outcome (hit; miss: \
+                   never kept or let go; expired: kept, past its time). A miss or an expired \
+                   lookup walks every source again.",
+            kind: Kind::Counter,
+            samples: crate::catalog::lookups::counts()
+                .into_iter()
+                .map(|(cache, outcome, n)| {
+                    Sample::labelled(&[("cache", cache), ("outcome", outcome)], n as f64)
+                })
+                .collect(),
+        });
     }
 }
 
@@ -1637,6 +1652,32 @@ mod tests {
                 (label("plex:2", "movie"), Value::Number(7.0)),
             ]
         );
+    }
+
+    /// The walk caches' lookups are counted for each cache and outcome
+    /// from the start, and by nothing else: no key, user or library.
+    #[test]
+    fn walk_cache_lookups_are_by_cache_and_outcome_only() {
+        let families = Metrics::default().families();
+        let lookups = families
+            .iter()
+            .find(|f| f.name == "spoolframe_walk_cache_lookups_total")
+            .expect("the walk cache lookups are counted");
+        let text = render(std::slice::from_ref(lookups));
+        let series: Vec<_> = text
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| l.split_once(' ').map(|(series, _)| series))
+            .collect();
+        let mut expected = Vec::new();
+        for cache in ["meta", "watch"] {
+            for outcome in ["hit", "miss", "expired"] {
+                expected.push(format!(
+                    "spoolframe_walk_cache_lookups_total{{cache=\"{cache}\",outcome=\"{outcome}\"}}"
+                ));
+            }
+        }
+        assert_eq!(series, expected, "{text}");
     }
 
     /// Every histogram is declared, so the OTLP export has an instrument

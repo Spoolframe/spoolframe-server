@@ -776,9 +776,40 @@ fn the_walks_kept_hold_at_most_so_many_ids_the_oldest_going_first() {
     walks.keep(key("b"), ids(2));
     assert_eq!(walks.len(), 2);
     walks.keep(key("c"), ids(3));
-    assert!(walks.get(&key("a")).is_none(), "the oldest went");
-    assert!(walks.get(&key("b")).is_some());
-    assert!(walks.get(&key("c")).is_some());
+    assert_eq!(walks.get(&key("a")).outcome(), "miss", "the oldest went");
+    assert_eq!(walks.get(&key("b")).outcome(), "hit");
+    assert_eq!(walks.get(&key("c")).outcome(), "hit");
     walks.keep(key("d"), ids(6));
-    assert!(walks.get(&key("d")).is_none(), "too large alone: not kept");
+    assert_eq!(
+        walks.get(&key("d")).outcome(),
+        "miss",
+        "too large alone: not kept"
+    );
+}
+
+/// A walk past its minute is found expired, not missed: each costs a
+/// full walk, but only one says the minute is too short.
+#[test]
+fn a_walk_past_its_minute_is_expired_not_missed() {
+    let walks = Walks::default();
+    let principal = Principal::LocalUser(crate::store::users::LocalUserId::generate());
+    let key = WalkKey {
+        principal,
+        scope: String::new(),
+        library: "plex:1".into(),
+        sort: ItemSort::DEFAULT,
+        filter: ItemFilter::default(),
+    };
+    let walk = Arc::new(Watched {
+        ids: vec![movie_id("1")],
+        left_out: Vec::new(),
+    });
+    let long_ago = std::time::Instant::now() - WALK_FOR - std::time::Duration::from_secs(1);
+    walks.keep_at(key.clone(), walk, long_ago);
+    assert_eq!(walks.get(&key).outcome(), "expired");
+    assert_eq!(
+        walks.get(&key).outcome(),
+        "miss",
+        "let go once found expired"
+    );
 }

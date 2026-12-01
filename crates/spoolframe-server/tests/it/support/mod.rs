@@ -1993,6 +1993,7 @@ impl TestClient {
             },
             operation: Some(self.operation()),
             expected_revision,
+            trace: None,
         })
         .await
         .reply

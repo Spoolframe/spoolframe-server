@@ -34,8 +34,11 @@ use spoolframe_types::{
 
 use spoolframe_admin_api::SyncDirection;
 
+use tracing::Instrument as _;
+
 use super::{ids, meta};
 use crate::config::FIRST_PLEX_SERVER;
+use crate::metrics::stage::PERF;
 
 /// One Plex server the catalog reads from.
 #[derive(Debug, Clone)]
@@ -323,6 +326,12 @@ impl Composite {
     /// Each source of the meta library of `kind` (P9-12) `sel` takes in
     /// ([`Self::meta_sources`]) asked `call` at once; the answers in
     /// source order, one that failed left out.
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        name = "meta.each_source",
+        skip_all,
+        fields(what, sources = tracing::field::Empty)
+    )]
     async fn each_source<T, F, Fut>(
         &self,
         kind: LibraryKind,
@@ -335,10 +344,22 @@ impl Composite {
         Fut: Future<Output = Result<T, CatalogError>>,
     {
         let sources = self.meta_sources(kind, sel).await?;
+        tracing::Span::current().record("sources", sources.len());
         let asked = sources.into_iter().map(|source| {
             let id = source.id.clone();
+            let span = tracing::info_span!(
+                target: PERF,
+                "meta.source",
+                source.kind = source_kind(&id),
+                outcome = tracing::field::Empty,
+            );
             let answer = call(source);
-            async move { (id, answer.await) }
+            async move {
+                let answer = answer.await;
+                tracing::Span::current().record("outcome", outcome(&answer));
+                (id, answer)
+            }
+            .instrument(span)
         });
         meta::answered(what, futures_util::future::join_all(asked).await)
     }
@@ -349,6 +370,17 @@ impl Composite {
     /// `titleSort` collation), and the merge keeps it, so pages neither
     /// repeat nor skip an item and agree with the walk a watch-state sort
     /// pages through.
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        name = "meta.page",
+        skip_all,
+        fields(
+            offset = page.offset,
+            limit = page.limit,
+            total = tracing::field::Empty,
+            returned = tracing::field::Empty,
+        )
+    )]
     async fn meta_page(
         &self,
         library: &LibraryId,
@@ -357,6 +389,7 @@ impl Composite {
     ) -> Result<ItemPage, CatalogError> {
         let walked = self.meta_walk(library, query).await?;
         let total = u32::try_from(walked.items.len()).unwrap_or(u32::MAX);
+        tracing::Span::current().record("total", total);
         let ids: Vec<MediaId> = walked
             .items
             .iter()
@@ -369,6 +402,7 @@ impl Composite {
         } else {
             self.items_by_id(&ids).await?
         };
+        tracing::Span::current().record("returned", items.len());
         Ok(ItemPage {
             items,
             total,
@@ -379,6 +413,17 @@ impl Composite {
     /// Meta library `library`'s sources walked as `query` asks and
     /// merged: kept a minute for the sources this view sees, a partial
     /// walk (a source left out) only [`spoolframe_catalog::PARTIAL_KEPT_FOR`].
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        name = "meta.walk",
+        skip_all,
+        fields(
+            sources = tracing::field::Empty,
+            cache = tracing::field::Empty,
+            entries = tracing::field::Empty,
+            left_out = tracing::field::Empty,
+        )
+    )]
     async fn meta_walk(
         &self,
         library: &LibraryId,
@@ -395,7 +440,12 @@ impl Composite {
             sources: sources.iter().map(|s| s.id.to_string()).collect(),
             query: query.clone(),
         };
-        if let Some(walk) = self.walks.get(&key) {
+        let span = tracing::Span::current();
+        span.record("sources", key.sources.len());
+        let lookup = self.walks.get(&key);
+        span.record("cache", lookup.outcome());
+        if let Some(walk) = lookup.hit() {
+            span.record("entries", walk.items.len());
             return Ok(walk);
         }
         // A source is asked without the Source part: it is the meta
@@ -403,15 +453,37 @@ impl Composite {
         let mut each = query.clone();
         each.filter.sources.clear();
         let each = &each;
-        let asked = sources.into_iter().map(|source| async move {
-            let walk = self.walk_items(&source.id, each).await;
-            (source.id, walk)
+        let asked = sources.into_iter().map(|source| {
+            let span = tracing::info_span!(
+                target: PERF,
+                "meta.source_walk",
+                source.kind = source_kind(&source.id),
+                entries = tracing::field::Empty,
+                outcome = tracing::field::Empty,
+            );
+            async move {
+                let walk = self.walk_items(&source.id, each).await;
+                let current = tracing::Span::current();
+                current.record("outcome", outcome(&walk));
+                if let Ok(walk) = &walk {
+                    current.record("entries", walk.items.len());
+                }
+                (source.id, walk)
+            }
+            .instrument(span)
         });
         let (walks, left_out) = meta::walked(futures_util::future::join_all(asked).await)?;
-        let merged = Arc::new(Walk {
-            items: meta::merge_walks(walks, query.sort),
-            left_out,
-        });
+        // The merge is CPU: a span of its own, to tell it from the waits.
+        let items = tracing::info_span!(
+            target: PERF,
+            "meta.merge",
+            walks = walks.len(),
+            entries = walks.iter().map(Vec::len).sum::<usize>(),
+        )
+        .in_scope(|| meta::merge_walks(walks, query.sort));
+        span.record("entries", items.len());
+        span.record("left_out", left_out.len());
+        let merged = Arc::new(Walk { items, left_out });
         self.walks.keep(key, merged.clone());
         Ok(merged)
     }
@@ -752,6 +824,17 @@ impl Catalog for Composite {
     }
 
     /// Each server's asked at once for its own; in the order asked.
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        name = "catalog.items_by_id",
+        skip_all,
+        fields(
+            wanted = wanted.len(),
+            servers = tracing::field::Empty,
+            federated = tracing::field::Empty,
+            found = tracing::field::Empty,
+        )
+    )]
     async fn items_by_id(&self, wanted: &[MediaId]) -> Result<Vec<Item>, CatalogError> {
         let mut by_server: Vec<(&str, Vec<MediaId>)> = Vec::new();
         let mut federated = Vec::new();
@@ -766,6 +849,9 @@ impl Catalog for Composite {
                 None => by_server.push((server, vec![local])),
             }
         }
+        let span = tracing::Span::current();
+        span.record("servers", by_server.len());
+        span.record("federated", federated.len());
         let mut found: std::collections::HashMap<MediaId, Item> = std::collections::HashMap::new();
         if !federated.is_empty()
             && let Some(peers) = self.federated(Namespace::Federated, &"a paired server's item")
@@ -789,7 +875,9 @@ impl Catalog for Composite {
                 found.insert(item.id().clone(), item);
             }
         }
-        Ok(wanted.iter().filter_map(|id| found.remove(id)).collect())
+        let items: Vec<Item> = wanted.iter().filter_map(|id| found.remove(id)).collect();
+        span.record("found", items.len());
+        Ok(items)
     }
 
     /// An album's tracks come in disc order (`in_album_order`), from Plex
@@ -1286,6 +1374,25 @@ impl Inspect for Composite {
             .backend_link(&local)
             .await
             .map_err(|e| named(e, &local, id))
+    }
+}
+
+/// What kind of source a meta library's source is, as its span says
+/// (`plex`, `federated`): never which one.
+fn source_kind(id: &LibraryId) -> &'static str {
+    match id.namespace() {
+        Namespace::Federated => "federated",
+        _ => "plex",
+    }
+}
+
+/// How a source's call went, as its span says: `ok`, `unreachable` (left
+/// out of a meta library) or `err`.
+fn outcome<T>(answer: &Result<T, CatalogError>) -> &'static str {
+    match answer {
+        Ok(_) => "ok",
+        Err(CatalogError::Unreachable { .. }) => "unreachable",
+        Err(_) => "err",
     }
 }
 

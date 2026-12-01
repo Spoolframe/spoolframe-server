@@ -41,6 +41,7 @@ fn requests() -> Vec<(&'static str, RpcRequest)> {
         envelope: RequestEnvelope { session, request },
         operation: operation.clone(),
         expected_revision,
+        trace: None,
     };
     vec![
         (

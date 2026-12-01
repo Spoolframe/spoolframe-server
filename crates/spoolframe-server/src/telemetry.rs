@@ -210,6 +210,26 @@ where
     }
 }
 
+/// Make `span` a child of the app's span `parent` names
+/// ([`spoolframe_protocol::rpc::RpcRequest::trace`]): one trace from the
+/// app to the server. Before `span` is first entered. Always recorded:
+/// the server samples every trace it makes, and an app's unsampled flag
+/// must not turn the server's spans off, so the flag is not taken.
+pub fn adopt(span: &tracing::Span, parent: spoolframe_protocol::trace::TraceParent) {
+    use opentelemetry::trace::{
+        SpanContext, SpanId, TraceContextExt as _, TraceFlags, TraceId, TraceState,
+    };
+    use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+    let remote = SpanContext::new(
+        TraceId::from_bytes(parent.trace_id),
+        SpanId::from_bytes(parent.span_id),
+        TraceFlags::SAMPLED,
+        true,
+        TraceState::default(),
+    );
+    let _ = span.set_parent(opentelemetry::Context::new().with_remote_span_context(remote));
+}
+
 /// What `service.name` says.
 pub const SERVICE_NAME: &str = "spoolframe-server";
 

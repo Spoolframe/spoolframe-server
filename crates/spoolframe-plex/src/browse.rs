@@ -292,6 +292,7 @@ impl PlexCatalog {
 
     /// One of a section's directories (`genre`, `year`, `sorts`): its
     /// entries.
+    #[tracing::instrument(target = "spoolframe_perf", name = "plex.directory", skip(self, key))]
     async fn directory(&self, key: &str, which: &str) -> Result<Vec<Directory>, CatalogError> {
         let call = Call::get(format!("/library/sections/{key}/{which}"))
             .about(format!("library section {key}"));
@@ -299,12 +300,20 @@ impl PlexCatalog {
     }
 
     /// What section `key` sorts and filters by, as the PMS lists it.
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        name = "plex.section_sorting",
+        skip_all,
+        fields(cache = tracing::field::Empty)
+    )]
     async fn section_sorting(&self, key: &str) -> Result<Arc<Section>, CatalogError> {
         if let Some((at, known)) = self.sorting.lock().get(key)
             && at.elapsed() < KNOWN_FOR
         {
+            tracing::Span::current().record("cache", "hit");
             return Ok(known.clone());
         }
+        tracing::Span::current().record("cache", "miss");
         let (sorts, filters) = futures_util::future::try_join(
             self.directory(key, "sorts"),
             self.directory(key, "filters"),
@@ -452,6 +461,15 @@ impl PlexCatalog {
     /// One request of section `key`'s listing with `params`, from `start`,
     /// at most `size` items: its items as Plex sent them, and how many the
     /// listing has.
+    ///
+    /// Every listing and count asked of Plex comes through here: a span
+    /// each (a count is a listing of `size` 0).
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        name = "plex.listing",
+        skip(self, library, key, params),
+        fields(returned = tracing::field::Empty, total = tracing::field::Empty)
+    )]
     async fn sorted_listing(
         &self,
         library: &LibraryId,
@@ -482,6 +500,9 @@ impl PlexCatalog {
         let total = container
             .total_size
             .ok_or_else(|| self.backend(&named, None, "listing has no totalSize".into()))?;
+        let span = tracing::Span::current();
+        span.record("returned", container.metadata.len());
+        span.record("total", total);
         Ok((named, container.metadata, total))
     }
 
@@ -519,6 +540,7 @@ impl PlexCatalog {
         )))
     }
 
+    #[tracing::instrument(target = "spoolframe_perf", name = "plex.query", skip_all)]
     pub(crate) async fn query(
         &self,
         library: &LibraryId,
@@ -578,6 +600,12 @@ impl PlexCatalog {
     /// Every item `query` keeps, in its order, as ids: read
     /// [`WALK_PAGE`] at a time, each item without the parts the walk does
     /// not read.
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        name = "plex.walk",
+        skip_all,
+        fields(pages = tracing::field::Empty, entries = tracing::field::Empty)
+    )]
     pub(crate) async fn walk(
         &self,
         library: &LibraryId,
@@ -588,7 +616,9 @@ impl PlexCatalog {
             return Ok(Vec::new());
         };
         let mut walked: Vec<Listed> = Vec::new();
+        let mut pages = 0_u32;
         loop {
+            pages += 1;
             let start = u32::try_from(walked.len()).unwrap_or(u32::MAX);
             let (call, metadata, total) = self
                 .sorted_listing(library, &key, &params, start, WALK_PAGE, true)
@@ -618,13 +648,23 @@ impl PlexCatalog {
             let without = walked.len().saturating_sub(with);
             walked.rotate_left(without);
         }
+        let span = tracing::Span::current();
+        span.record("pages", pages);
+        span.record("entries", walked.len());
         Ok(walked)
     }
 
     /// The items `ids` name, in that order, [`BY_ID`] a request; one gone,
     /// or in a section not served, is left out.
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        name = "plex.by_id",
+        skip_all,
+        fields(wanted = ids.len(), requests = tracing::field::Empty, found = tracing::field::Empty)
+    )]
     pub(crate) async fn by_id(&self, ids: &[MediaId]) -> Result<Vec<Item>, CatalogError> {
         let mut found: HashMap<MediaId, Item> = HashMap::with_capacity(ids.len());
+        let mut requests = 0_u32;
         for chunk in ids.chunks(BY_ID) {
             let keys: Vec<&str> = chunk
                 .iter()
@@ -634,6 +674,7 @@ impl PlexCatalog {
                 continue;
             }
             let call = Call::get(format!("/library/metadata/{}", keys.join(","))).with_guids();
+            requests += 1;
             let container = match self.fetch(&call).await {
                 Ok(container) => container,
                 Err(CatalogError::NotFound(_)) => continue,
@@ -648,12 +689,20 @@ impl PlexCatalog {
                 found.insert(item.id().clone(), item);
             }
         }
-        Ok(ids.iter().filter_map(|id| found.remove(id)).collect())
+        let items: Vec<Item> = ids.iter().filter_map(|id| found.remove(id)).collect();
+        let span = tracing::Span::current();
+        span.record("requests", requests);
+        span.record("found", items.len());
+        Ok(items)
     }
 
     /// What `library`'s items have to filter by: genres, years and
     /// content ratings as the PMS lists them (it does not count them),
     /// and resolutions and ranges counted, a request each.
+    ///
+    /// Its span's children are those requests, one after another: the
+    /// directories, then a count for each resolution class and range.
+    #[tracing::instrument(target = "spoolframe_perf", name = "plex.values", skip_all)]
     pub(crate) async fn values(&self, library: &Library) -> Result<ItemFilterValues, CatalogError> {
         let key = self.browsed_section(&library.id)?;
         let browsing = self.section_sorting(&key).await?.browsing(library.kind);

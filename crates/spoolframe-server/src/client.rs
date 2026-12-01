@@ -49,6 +49,7 @@ use crate::device_sign_in::{self, ClaimError, Grant, Outcome, Waiting};
 use crate::encode::job::{EncodeJob, JobError, Progress};
 use crate::encode::{Conversion, ConversionSource, Init, hls};
 use crate::events::{Addresses, EventStreams};
+use crate::metrics::stage::Stage;
 use crate::network::{Connections, RemotePlace, ServerName, Services};
 use crate::passkeys::{CeremonyError, SignInError};
 use crate::planner;
@@ -980,7 +981,7 @@ impl ClientProtocol {
             Ok(bytes) => refusals::bounded(&codec::rpc_request_type(bytes).unwrap_or_default()),
             Err(_) => String::new(),
         };
-        let response = match &request {
+        let (response, span) = match &request {
             Ok(bytes) => {
                 // One span per request, named by its type, with how it went,
                 // the path its connection takes now and what kind of app
@@ -995,7 +996,14 @@ impl ClientProtocol {
                     client.platform = tracing::field::Empty,
                     client.name = tracing::field::Empty,
                     protocol.version = tracing::field::Empty,
+                    reply.bytes = tracing::field::Empty,
                 );
+                // A child of the app's span when the request says which
+                // (`RpcRequest::trace`): one trace from the app's tap to
+                // the Plex call. Set before the span is first entered.
+                if let Some(parent) = codec::rpc_trace(bytes) {
+                    crate::telemetry::adopt(&span, parent);
+                }
                 let began = std::time::Instant::now();
                 let (reply, known) = async {
                     match decode_request(bytes) {
@@ -1054,12 +1062,15 @@ impl ClientProtocol {
                     span.record("client.name", hello.client_name.as_str());
                     span.record("protocol.version", i64::from(hello.protocol_version));
                 }
-                reply
+                (reply, span)
             }
-            Err(e) => Response::Err(Error::Malformed {
-                message: e.to_string(),
-            })
-            .into(),
+            Err(e) => (
+                Response::Err(Error::Malformed {
+                    message: e.to_string(),
+                })
+                .into(),
+                tracing::Span::none(),
+            ),
         };
         if let Response::Err(error) = &response.response {
             self.count_error(error);
@@ -1078,13 +1089,30 @@ impl ClientProtocol {
             server: self.instance(),
             reply: response,
         };
-        let encoded = encode_reply(
-            &response,
-            self.features
-                .has(connection.stable_id(), Feature::RatingSources),
+        // The reply's encoding and writing, under its request's span: the
+        // app waits for them too, and a large page costs its time here.
+        let write = tracing::info_span!(
+            target: crate::metrics::stage::PERF,
+            parent: &span,
+            "reply.write",
+            bytes = tracing::field::Empty,
         );
+        let encoded = write.in_scope(|| {
+            encode_reply(
+                &response,
+                self.features
+                    .has(connection.stable_id(), Feature::RatingSources),
+            )
+        });
         let written = match encoded {
-            Ok(bytes) => codec::write_encoded_reply(&mut send, &bytes).await,
+            Ok(bytes) => {
+                write.record("bytes", bytes.len());
+                span.record("reply.bytes", bytes.len());
+                use tracing::Instrument as _;
+                codec::write_encoded_reply(&mut send, &bytes)
+                    .instrument(write.clone())
+                    .await
+            }
             Err(e) => Err(e),
         };
         let sent = match written {
@@ -1104,6 +1132,10 @@ impl ClientProtocol {
             }
             sent => sent,
         };
+        // The request's spans end once its reply is written: not after
+        // the client's acknowledgement, a round trip that is the network's.
+        drop(write);
+        drop(span);
         if let Err(e) = sent {
             tracing::debug!(error = %e, "cannot send a response");
             return;
@@ -3731,9 +3763,13 @@ impl ClientProtocol {
                             .to_string(),
                     });
                 }
+                let metrics = &self.services.metrics;
                 let meta = match library.meta_kind() {
-                    Some(_) => match self
-                        .scope_meta_request(&library, filter, federation)
+                    Some(_) => match metrics
+                        .stage(
+                            Stage::Scope,
+                            self.scope_meta_request(&library, filter, federation),
+                        )
                         .await?
                     {
                         Some((meta, scoped)) => {
@@ -3753,23 +3789,34 @@ impl ClientProtocol {
                     None => None,
                 };
                 let mut page = if sort.is_none() && filter.is_none() {
-                    catalog.items(&library, page).await.map_err(catalog_error)?
+                    metrics
+                        .stage(Stage::Page, catalog.items(&library, page))
+                        .await
+                        .map_err(catalog_error)?
                 } else {
                     let named;
                     let library = match &meta {
                         Some(meta) => meta,
                         None => {
-                            named = self.library_named(federation, &library).await?;
+                            named = metrics
+                                .stage(Stage::Library, self.library_named(federation, &library))
+                                .await?;
                             &named
                         }
                     };
-                    self.services
-                        .watch
-                        .browse(principal, library, sort, filter, page)
+                    metrics
+                        .stage(
+                            Stage::Browse,
+                            self.services
+                                .watch
+                                .browse(principal, library, sort, filter, page),
+                        )
                         .await
                         .map_err(watch_error)?
                 };
-                self.fill(principal, page.items.iter_mut()).await?;
+                metrics
+                    .stage(Stage::Fill, self.fill(principal, page.items.iter_mut()))
+                    .await?;
                 // The sources left out because their server is down, as
                 // the meta library lists them to this person.
                 let unavailable_sources = meta
@@ -3786,10 +3833,15 @@ impl ClientProtocol {
                 })
             }
             Request::ItemFilterValues { library, scope } => {
-                let mut library = self.library_named(federation, &library).await?;
+                let metrics = &self.services.metrics;
+                let mut library = metrics
+                    .stage(Stage::Library, self.library_named(federation, &library))
+                    .await?;
                 let meta = library.id.meta_kind().is_some();
                 if meta {
-                    library = self.meta_in_scope(library, scope, federation).await?;
+                    library = metrics
+                        .stage(Stage::Scope, self.meta_in_scope(library, scope, federation))
+                        .await?;
                 } else if scope.is_some() {
                     return Err(Error::InvalidInput {
                         message: "only a meta library has a scope".into(),
@@ -3799,10 +3851,11 @@ impl ClientProtocol {
                 // paired library of its kind) has no values, as its page
                 // has no items: the catalog gives none for a meta library
                 // listing no source.
-                let mut values = self
-                    .services
-                    .watch
-                    .filter_values(&library)
+                let mut values = metrics
+                    .stage(
+                        Stage::FilterValues,
+                        self.services.watch.filter_values(&library),
+                    )
                     .await
                     .map_err(watch_error)?;
                 // A meta library's Source part: the sources it lists to

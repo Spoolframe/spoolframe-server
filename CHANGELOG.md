@@ -1,5 +1,46 @@
 # Changelog
 
+## Unreleased
+
+- Added, server: `spoolframe_walk_cache_lookups_total{cache, outcome}`
+  counts lookups in the two walk caches. `cache` is `meta` (a meta
+  library's merged walk) or `watch` (a walk filtered or sorted by watch
+  state). `outcome` is `hit`, `miss` or `expired`. A miss or an expired
+  lookup walks every source again, so this shows how often a library
+  page or a filter change pays for a full walk.
+- Added, server: `spoolframe_catalog_stage_duration_seconds{stage,
+  outcome}` times the stages of `Items` and `ItemFilterValues`: `scope`,
+  `library`, `page`, `browse`, `fill` and `filter_values`. Each stage is
+  also a span (target `spoolframe_perf`, INFO) under its request's
+  `client request` span. Encoding and writing the reply is a
+  `reply.write` span with its size, and the request span records
+  `reply.bytes`. To turn the spans off on their own, use
+  `SPOOLFRAME_LOG=info,spoolframe_perf=off`.
+  The meta library's path also gets spans:
+  - `meta.walk`, with its cache outcome and its entries;
+  - `meta.source_walk` and `meta.source` for each source, with its kind
+    and outcome;
+  - `meta.merge`, `meta.page` and `catalog.items_by_id`;
+  - `watch.browse`, which says which path the page took, and
+    `watch.walk`, `watch.catalog_walk` and `watch.rows`;
+  - every Plex listing and count (`plex.listing`), `plex.directory`,
+    `plex.walk` (its pages), `plex.by_id`, `plex.values` and
+    `plex.section_sorting`;
+  - the federated cache's reads (`sql.cached_sorted`, `sql.cached_values`
+    with a `sql.facet` for each part), and the wait for a connection
+    (`sql.begin`).
+  The spans carry counts and outcomes, never an id, a title or a
+  filter's values.
+- Added, protocol: `RpcRequest.trace`, an optional W3C `traceparent`.
+  When it is valid, the server's `client request` span is a child of
+  the app's span, so one trace runs from the app to the server. The
+  field is left out when absent, and a server that does not know it
+  ignores it, so either side may be older. A value that is not a
+  traceparent is ignored and never refused. The server exports its
+  span whatever the app's sampled flag says.
+  `spoolframe_protocol::trace::TraceParent` parses and formats the
+  value.
+
 ## 0.18.2
 
 - Fixed, server: on NVENC and QSV, a conversion run that starts past the

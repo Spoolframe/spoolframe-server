@@ -150,6 +150,7 @@ impl PlayClient {
             },
             operation,
             expected_revision,
+            trace: None,
         };
         let exchange = async {
             let (mut send, mut recv) = self.connection.open_bi().await.map_err(broken)?;

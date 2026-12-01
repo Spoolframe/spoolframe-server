@@ -166,6 +166,7 @@ mod tests {
                 expires_at_ms: u64::MAX,
             }),
             expected_revision: Some(u64::MAX),
+            trace: Some(format!("00-{}-{}-01", "f".repeat(32), "f".repeat(16))),
         };
         let len = encode(&wire).unwrap().len();
         assert!(len <= MAX_FRAME as usize, "{len} bytes");

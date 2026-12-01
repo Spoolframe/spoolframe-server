@@ -2176,6 +2176,7 @@ impl Client {
             },
             operation,
             expected_revision: guard.as_ref().and_then(|guard| **guard),
+            trace: None,
         };
         // The exact invocation, including its server incarnation and expiry,
         // is reused on a reconnect. A restarted server refuses it.
@@ -2306,6 +2307,7 @@ impl Client {
             },
             operation: None,
             expected_revision: None,
+            trace: None,
         };
         let reply = self
             .on_connection(server, Some(session), true, |conn| {

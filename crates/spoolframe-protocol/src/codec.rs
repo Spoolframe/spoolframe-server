@@ -260,6 +260,15 @@ pub fn rpc_request_type(bytes: &[u8]) -> Option<String> {
     scan::text_at(bytes, &["envelope", "request", "type"])
 }
 
+/// The `traceparent` an RPC request frame carries
+/// ([`crate::rpc::RpcRequest::trace`]), read without decoding the rest:
+/// the server's span of the request is made before the decode. At most
+/// [`MAX_REQUEST_TYPE`] characters, longer than any valid one, so a
+/// longer value never reads as valid.
+pub fn rpc_trace(bytes: &[u8]) -> Option<crate::trace::TraceParent> {
+    crate::trace::TraceParent::parse(&scan::text_at(bytes, &["trace"])?)
+}
+
 /// Reading one text value out of CBOR without decoding what is around it.
 mod scan {
     use ciborium_ll::{Decoder, Header};

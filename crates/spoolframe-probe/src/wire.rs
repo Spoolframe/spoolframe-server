@@ -331,6 +331,7 @@ impl Probe {
             },
             operation: Some(self.operation()),
             expected_revision,
+            trace: None,
         };
         let bytes = codec::encode(&wire).map_err(|e| Problem::Failed(e.to_string()))?;
         // Within the protocol's own frame limit, or the length prefix

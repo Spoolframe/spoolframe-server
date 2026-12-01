@@ -46,6 +46,17 @@ pub const CLIENT_REQUEST_DURATION: Spec = Spec {
     ],
 };
 
+pub const CATALOG_STAGE_DURATION: Spec = Spec {
+    name: "spoolframe_catalog_stage_duration_seconds",
+    help: "How long each stage of a library request took (scope, library, page, browse, \
+           fill, filter_values), by stage and outcome (ok or err): where an Items or \
+           ItemFilterValues request spent its time. A stage the app gave up on is not \
+           observed.",
+    bounds: &[
+        0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
+    ],
+};
+
 pub const PLAYBACK_FIRST_SEGMENT: Spec = Spec {
     name: "spoolframe_playback_first_segment_seconds",
     help: "From a StartPlayback request to the first read of the playback's media answered \
@@ -105,9 +116,10 @@ pub const FEDERATION_SYNC_DURATION: Spec = Spec {
 };
 
 /// Every histogram the server has.
-pub const ALL: [&Spec; 8] = [
+pub const ALL: [&Spec; 9] = [
     &PLEX_REQUEST_DURATION,
     &CLIENT_REQUEST_DURATION,
+    &CATALOG_STAGE_DURATION,
     &PLAYBACK_FIRST_SEGMENT,
     &SEGMENT_READ_WAIT,
     &CONVERSION_SPEED,
@@ -118,8 +130,9 @@ pub const ALL: [&Spec; 8] = [
 
 /// The histograms whose values are kept here for `/metrics`
 /// ([`Histograms::observe`]): every one but those a part counts itself.
-pub const KEPT: [&Spec; 7] = [
+pub const KEPT: [&Spec; 8] = [
     &CLIENT_REQUEST_DURATION,
+    &CATALOG_STAGE_DURATION,
     &PLAYBACK_FIRST_SEGMENT,
     &SEGMENT_READ_WAIT,
     &CONVERSION_SPEED,

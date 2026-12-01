@@ -6,6 +6,7 @@
 
 pub mod composite;
 pub mod ids;
+pub mod lookups;
 pub mod meta;
 pub mod replies;
 pub mod scope;

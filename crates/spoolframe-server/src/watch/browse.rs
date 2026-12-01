@@ -21,8 +21,11 @@ use spoolframe_types::{
 };
 
 use super::{Watch, WatchError};
+use crate::catalog::lookups::{self, Lookup, WalkCache};
+use crate::metrics::stage::PERF;
 use crate::principal::Principal;
 use crate::store::watch::Seen;
+use tracing::Instrument as _;
 
 /// How long a walk is kept for the pages after the first.
 const WALK_FOR: Duration = Duration::from_secs(60);
@@ -81,15 +84,27 @@ impl Default for Walks {
 }
 
 impl Walks {
-    fn get(&self, key: &WalkKey) -> Option<Arc<Watched>> {
+    /// The walk kept for `key`, or why there is none; counted. Looked
+    /// up before the expired are let go, so one past its time is told
+    /// from one never kept.
+    fn get(&self, key: &WalkKey) -> Lookup<Arc<Watched>> {
+        let fresh = |at: &Instant, walk: &Watched| at.elapsed() < walk.kept_for();
         let mut kept = self.kept.lock();
-        kept.retain(|(_, at, walk)| at.elapsed() < walk.kept_for());
-        kept.iter()
-            .find(|(k, _, _)| k == key)
-            .map(|(_, _, walk)| walk.clone())
+        let found = match kept.iter().find(|(k, _, _)| k == key) {
+            None => Lookup::Miss,
+            Some((_, at, walk)) if fresh(at, walk) => Lookup::Hit(walk.clone()),
+            Some(_) => Lookup::Expired,
+        };
+        kept.retain(|(_, at, walk)| fresh(at, walk));
+        lookups::counted(WalkCache::Watch, found)
     }
 
     fn keep(&self, key: WalkKey, walk: Arc<Watched>) {
+        self.keep_at(key, walk, Instant::now());
+    }
+
+    /// Keep `walk` as if it were made `at`: a test's way to an old one.
+    fn keep_at(&self, key: WalkKey, walk: Arc<Watched>, at: Instant) {
         if walk.ids.len() > self.hold {
             return;
         }
@@ -102,7 +117,7 @@ impl Walks {
             };
             held -= gone.ids.len();
         }
-        kept.push_back((key, Instant::now(), walk));
+        kept.push_back((key, at, walk));
     }
 
     /// Forget `principal`'s walks: their watch state changed.
@@ -163,6 +178,16 @@ impl Watch {
     /// `principal`'s watch state where they ask for it; without either,
     /// the library's plain listing. A key or part the library does not
     /// have is [`CatalogError::CannotBrowse`].
+    ///
+    /// Its span says which way the page was read (`path`): `plain`,
+    /// `query` (the catalog sorts and filters), `in_catalog` (it has the
+    /// watch state too) or `walked` (walked here, by watch state).
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        name = "watch.browse",
+        skip_all,
+        fields(path = tracing::field::Empty)
+    )]
     pub async fn browse(
         &self,
         principal: Principal,
@@ -171,7 +196,11 @@ impl Watch {
         filter: Option<ItemFilter>,
         page: Page,
     ) -> Result<ItemPage, WatchError> {
+        let path = |path: &'static str| {
+            tracing::Span::current().record("path", path);
+        };
         if sort.is_none() && filter.is_none() {
+            path("plain");
             return Ok(self.catalog.items(&library.id, page).await?);
         }
         let cannot = |e: spoolframe_types::browse::BrowseError| {
@@ -193,6 +222,7 @@ impl Watch {
             viewer: None,
         };
         if !query.needs_viewer() {
+            path("query");
             return Ok(self.catalog.query_items(&library.id, &query, page).await?);
         }
         if browsing.watch == WatchParts::InCatalog {
@@ -201,8 +231,10 @@ impl Watch {
                 started_after_ms: u64::try_from(self.rules().started_after.as_millis())
                     .unwrap_or(u64::MAX),
             });
+            path("in_catalog");
             return Ok(self.catalog.query_items(&library.id, &query, page).await?);
         }
+        path("walked");
         let walk = self.walked(principal, library, &query).await?;
         let ids = &walk.ids;
         let total = u32::try_from(ids.len()).unwrap_or(u32::MAX);
@@ -223,6 +255,17 @@ impl Watch {
 
     /// `library` in `query`'s order and kept by it, the watch state
     /// included: a walk kept from a page before, or one made now.
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        name = "watch.walk",
+        skip_all,
+        fields(
+            cache = tracing::field::Empty,
+            read = tracing::field::Empty,
+            watch_rows = tracing::field::Empty,
+            kept = tracing::field::Empty,
+        )
+    )]
     async fn walked(
         &self,
         principal: Principal,
@@ -236,32 +279,43 @@ impl Watch {
             sort: query.sort,
             filter: query.filter.clone(),
         };
-        if let Some(walk) = self.walks.get(&key) {
+        let span = tracing::Span::current();
+        let lookup = self.walks.get(&key);
+        span.record("cache", lookup.outcome());
+        if let Some(walk) = lookup.hit() {
+            span.record("kept", walk.ids.len());
             return Ok(walk);
         }
         let started = Instant::now();
+        // The catalog's walk and the watch rows are read at once: each a
+        // span, so a trace shows which of the two the wait was.
         let (walked, rows) = futures_util::future::try_join(
             async {
                 self.catalog
                     .walk_items(&library.id, &query.without_watch_state())
                     .await
                     .map_err(WatchError::from)
-            },
+            }
+            .instrument(tracing::info_span!(target: PERF, "watch.catalog_walk")),
             async {
                 self.store
                     .all_watch(principal)
                     .await
                     .map_err(WatchError::from)
-            },
+            }
+            .instrument(tracing::info_span!(target: PERF, "watch.rows")),
         )
         .await?;
         let read = walked.items.len();
+        span.record("read", read);
+        span.record("watch_rows", rows.len());
         let started_ms = i64::try_from(self.rules().started_after.as_millis()).unwrap_or(i64::MAX);
         let seen = Seen::of_rows(&rows, started_ms);
         let walk = Arc::new(Watched {
             ids: by_watch_state(walked.items, &seen, query.sort, &query.filter),
             left_out: walked.left_out,
         });
+        span.record("kept", walk.ids.len());
         tracing::debug!(
             library = %library.id,
             read,

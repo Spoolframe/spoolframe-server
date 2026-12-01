@@ -894,6 +894,7 @@ async fn mutation_ids_survive_reconnect_and_reject_changed_payloads() {
         },
         operation: Some(client.operation()),
         expected_revision: None,
+        trace: None,
     };
     let (first, duplicate) = tokio::join!(client.wire(&wire), client.wire(&wire));
     assert_eq!(first.reply, duplicate.reply);
@@ -976,6 +977,7 @@ async fn two_controls_with_the_same_revision_cannot_both_apply() {
         },
         operation: Some(operation),
         expected_revision: Some(0),
+        trace: None,
     };
     let one = change(client.operation());
     let two = change(client.operation());
@@ -1020,6 +1022,7 @@ async fn a_report_retried_after_a_lost_reply_gets_its_done() {
         },
         operation: Some(client.operation()),
         expected_revision: None,
+        trace: None,
     };
     let first = client.wire(&report).await.reply.response;
     let again = client.wire(&report).await.reply.response;

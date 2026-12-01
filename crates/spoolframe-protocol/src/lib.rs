@@ -43,6 +43,7 @@ pub mod search_rank;
 mod search_view;
 pub mod server_id;
 pub mod streams;
+pub mod trace;
 pub mod well_known;
 
 #[cfg(feature = "uniffi")]

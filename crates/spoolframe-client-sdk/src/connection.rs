@@ -689,6 +689,7 @@ async fn rpc(
         envelope,
         operation: None,
         expected_revision: None,
+        trace: None,
     };
     let (_, response) = exchange(conn, bi::RPC, &request, limit).await?;
     Ok(response)

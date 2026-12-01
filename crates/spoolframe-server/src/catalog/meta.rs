@@ -30,6 +30,8 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
+use super::lookups::{self, Lookup, WalkCache};
+
 use spoolframe_catalog::{
     Browsing, CatalogError, ItemQuery, Listed, Walk, WatchParts, merge_sorted,
 };
@@ -98,13 +100,22 @@ fn fresh((at, walk): &Kept) -> bool {
 }
 
 impl Walks {
-    pub fn get(&self, key: &WalkKey) -> Option<Arc<Walk>> {
-        let kept = self.0.lock();
-        let found = kept.get(key)?;
-        fresh(found).then(|| found.1.clone())
+    /// The walk kept for `key`, or why there is none; counted.
+    pub fn get(&self, key: &WalkKey) -> Lookup<Arc<Walk>> {
+        let found = match self.0.lock().get(key) {
+            None => Lookup::Miss,
+            Some(kept) if fresh(kept) => Lookup::Hit(kept.1.clone()),
+            Some(_) => Lookup::Expired,
+        };
+        lookups::counted(WalkCache::Meta, found)
     }
 
     pub fn keep(&self, key: WalkKey, walk: Arc<Walk>) {
+        self.keep_at(key, walk, Instant::now());
+    }
+
+    /// Keep `walk` as if it were made `at`: a test's way to an old one.
+    fn keep_at(&self, key: WalkKey, walk: Arc<Walk>, at: Instant) {
         let mut kept = self.0.lock();
         kept.retain(|_, k| fresh(k));
         if kept.len() >= WALKS_KEPT
@@ -115,7 +126,7 @@ impl Walks {
         {
             kept.remove(&oldest);
         }
-        kept.insert(key, (Instant::now(), walk));
+        kept.insert(key, (at, walk));
     }
 }
 
@@ -317,6 +328,40 @@ pub fn resolve_sources(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn walk_key(library: &str) -> WalkKey {
+        WalkKey {
+            library: library.into(),
+            sources: vec!["plex:1".into()],
+            query: ItemQuery::plain(),
+        }
+    }
+
+    fn empty_walk() -> Arc<Walk> {
+        Arc::new(Walk {
+            items: Vec::new(),
+            left_out: Vec::new(),
+        })
+    }
+
+    /// A merged walk never kept is a miss; one kept this minute, a hit.
+    #[test]
+    fn a_walk_is_missed_until_kept_then_hit() {
+        let walks = Walks::default();
+        assert_eq!(walks.get(&walk_key("meta:movies")).outcome(), "miss");
+        walks.keep(walk_key("meta:movies"), empty_walk());
+        assert_eq!(walks.get(&walk_key("meta:movies")).outcome(), "hit");
+    }
+
+    /// A merged walk past its minute is found expired, not missed: the
+    /// two cost the same walk, but only one says the minute is short.
+    #[test]
+    fn a_walk_past_its_minute_is_expired() {
+        let walks = Walks::default();
+        let long_ago = Instant::now() - WALK_KEPT_FOR - Duration::from_secs(1);
+        walks.keep_at(walk_key("meta:movies"), empty_walk(), long_ago);
+        assert_eq!(walks.get(&walk_key("meta:movies")).outcome(), "expired");
+    }
 
     /// Walks merge by what each item was sorted by; one with no value
     /// comes last, descending too.

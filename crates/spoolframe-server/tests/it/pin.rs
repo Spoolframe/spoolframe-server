@@ -736,6 +736,7 @@ async fn replaying_an_unlock_does_not_unlock_a_new_connection() {
         },
         operation: Some(tv.operation()),
         expected_revision: None,
+        trace: None,
     };
     assert_eq!(
         tv.wire(&request).await.reply.response,

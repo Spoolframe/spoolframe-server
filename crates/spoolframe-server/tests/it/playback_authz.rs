@@ -82,6 +82,7 @@ async fn control(intruder: &Intruder, request: Request, revision: u64) -> Respon
         },
         operation: Some(intruder.client.operation()),
         expected_revision: Some(revision),
+        trace: None,
     };
     intruder.client.wire(&wire).await.reply.response
 }

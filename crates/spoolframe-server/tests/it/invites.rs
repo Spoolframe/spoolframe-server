@@ -369,6 +369,7 @@ async fn a_refused_redemption_is_not_kept_as_an_operation() {
                     },
                     operation: Some(operation),
                     expected_revision: None,
+                    trace: None,
                 })
                 .await
                 .reply

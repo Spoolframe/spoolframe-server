@@ -5619,6 +5619,7 @@ mod replica {
                     },
                     operation: Some(client.operation()),
                     expected_revision: None,
+                    trace: None,
                 },
             )
             .await

@@ -1220,3 +1220,59 @@ async fn with_no_endpoint_nothing_is_exported_and_turning_it_off_stops_it() {
     assert!(received.traces.lock().is_empty());
     assert!(received.logs.lock().is_empty());
 }
+
+/// A request that names the app's span (`RpcRequest::trace`) is that
+/// span's child: one trace from the app to the server. An app's
+/// unsampled flag does not turn the server's span off, and a value that
+/// is not a traceparent leaves the request a root of its own.
+#[tokio::test]
+async fn a_client_request_is_a_child_of_the_span_its_app_names() {
+    if !support::alone("telemetry::a_client_request_is_a_child_of_the_span_its_app_names") {
+        return;
+    }
+    let traced = Traced::start("trace-parent").await;
+    let client = traced.server.client().await;
+    client.hello_with(None, None).await;
+    let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let ping = |trace: &str| spoolframe_protocol::rpc::RpcRequest {
+        envelope: spoolframe_protocol::RequestEnvelope {
+            session: None,
+            request: Request::Ping,
+        },
+        operation: None,
+        expected_revision: None,
+        trace: Some(trace.to_owned()),
+    };
+    let sampled = format!("00-{trace_id}-00f067aa0ba902b7-01");
+    let unsampled = format!("00-{trace_id}-1111111111111111-00");
+    for trace in [sampled.as_str(), unsampled.as_str(), "00-not-a-traceparent"] {
+        let answered = client.wire(&ping(trace)).await.reply.response;
+        assert!(matches!(answered, Response::Ok(_)), "{answered:?}");
+    }
+
+    let spans = traced.spans().await;
+    let pings = named(&spans, "client request")
+        .into_iter()
+        .filter(|s| attribute(&s.attributes, "request").as_deref() == Some("ping"))
+        .collect::<Vec<_>>();
+    assert_eq!(pings.len(), 3, "{pings:?}");
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let parents: Vec<(String, String)> = pings
+        .iter()
+        .map(|s| (hex(&s.trace_id), hex(&s.parent_span_id)))
+        .collect();
+    assert!(
+        parents.contains(&(trace_id.to_owned(), "00f067aa0ba902b7".to_owned())),
+        "{parents:?}"
+    );
+    assert!(
+        parents.contains(&(trace_id.to_owned(), "1111111111111111".to_owned())),
+        "the app's unsampled flag still exports the server's span: {parents:?}"
+    );
+    assert!(
+        parents
+            .iter()
+            .any(|(trace, parent)| trace != trace_id && parent.is_empty()),
+        "a malformed traceparent leaves a root: {parents:?}"
+    );
+}
