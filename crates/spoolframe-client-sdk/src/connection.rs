@@ -21,7 +21,10 @@ use iroh::endpoint::{
 use iroh::{Endpoint, EndpointAddr, EndpointId, TransportAddr};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use spoolframe_protocol::codec::{CodecError, read_frame, write_frame};
+use spoolframe_protocol::codec::{
+    CodecError, MAX_REPLY, decode, encode, read_frame, read_reply_bytes, rpc_request_type,
+    write_encoded_frame, write_frame,
+};
 use spoolframe_protocol::streams::bi;
 use spoolframe_protocol::{
     ArtworkRequest, ArtworkResponse, CLIENT_ALPN, Features, Hello, MAX_READ, MediaRead,
@@ -30,6 +33,7 @@ use spoolframe_protocol::{
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
+use tracing::Instrument as _;
 
 use spoolframe_protocol::policy::{server_wait, wait};
 use spoolframe_protocol::resource::{ResourceMetadata, ResourceRequest, ResourceResponse};
@@ -699,6 +703,24 @@ async fn rpc(
 /// response frame, all within `limit`. The stream is returned for what
 /// follows the frame. Opening is in the limit too: it waits when the
 /// server allows no more streams.
+///
+/// Its span, `sdk.exchange`, holds a span for each phase: the stream
+/// opened (`sdk.stream_open`, a wait when the server allows no more
+/// streams), the request written, the reply read and decoded. `phase` is
+/// the last reached, so a timeout says where it waited.
+#[tracing::instrument(
+    target = "spoolframe_perf",
+    level = "trace",
+    name = "sdk.exchange",
+    skip_all,
+    fields(
+        stream = stream_kind(kind),
+        request = tracing::field::Empty,
+        request.bytes = tracing::field::Empty,
+        reply.bytes = tracing::field::Empty,
+        phase = tracing::field::Empty,
+    )
+)]
 async fn exchange<Req, Resp>(
     conn: &Connection,
     kind: u8,
@@ -713,22 +735,67 @@ where
         CodecError::Io(e) => lost(conn, e),
         other => SdkError::Protocol(other.to_string()),
     };
+    let span = tracing::Span::current();
+    let phase = |phase: &'static str| {
+        span.record("phase", phase);
+    };
+    // Encoded once: its size and type for the span, then written.
+    let encoded = encode(request).map_err(codec)?;
+    span.record("request.bytes", encoded.len());
+    if kind == bi::RPC
+        && let Some(request) = rpc_request_type(&encoded)
+    {
+        span.record("request", request.as_str());
+    }
     let exchange = async {
-        let (mut send, mut recv) = conn.open_bi().await.map_err(|e| lost(conn, e))?;
-        send.write_u8(kind).await.map_err(|e| lost(conn, e))?;
-        write_frame(&mut send, request).await.map_err(codec)?;
-        send.finish().map_err(|e| lost(conn, e))?;
+        phase("stream_open");
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .instrument(tracing::trace_span!(target: "spoolframe_perf", "sdk.stream_open"))
+            .await
+            .map_err(|e| lost(conn, e))?;
+        phase("write");
+        async {
+            send.write_u8(kind).await.map_err(|e| lost(conn, e))?;
+            write_encoded_frame(&mut send, &encoded)
+                .await
+                .map_err(codec)?;
+            send.finish().map_err(|e| lost(conn, e))
+        }
+        .instrument(tracing::trace_span!(target: "spoolframe_perf", "sdk.request_write"))
+        .await?;
+        phase("reply");
         let response = if kind == bi::RPC {
-            spoolframe_protocol::codec::read_reply(&mut recv).await
+            let mut bytes = Vec::new();
+            read_reply_bytes(&mut recv, &mut bytes, MAX_REPLY)
+                .instrument(tracing::trace_span!(target: "spoolframe_perf", "sdk.reply_read"))
+                .await
+                .map_err(codec)?;
+            span.record("reply.bytes", bytes.len());
+            phase("decode");
+            tracing::trace_span!(target: "spoolframe_perf", "sdk.decode")
+                .in_scope(|| decode(&bytes))
         } else {
-            read_frame(&mut recv).await
+            read_frame(&mut recv)
+                .instrument(tracing::trace_span!(target: "spoolframe_perf", "sdk.frame_read"))
+                .await
         }
         .map_err(codec)?;
+        phase("done");
         Ok((recv, response))
     };
     tokio::time::timeout(limit, exchange)
         .await
         .map_err(|_| timed_out(conn, stream_name(kind), limit))?
+}
+
+/// A stream's kind, as a span names it.
+fn stream_kind(kind: u8) -> &'static str {
+    match kind {
+        bi::RPC => "rpc",
+        bi::RESOURCE => "resource",
+        _ => "other",
+    }
 }
 
 fn stream_name(kind: u8) -> &'static str {

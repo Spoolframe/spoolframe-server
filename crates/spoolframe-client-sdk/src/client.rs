@@ -33,6 +33,7 @@ use crate::session::{self, SavedProfile, Session, SignInMethod, StoredSession};
 use crate::storage::{Storage, StorageError, keys};
 use spoolframe_protocol::policy::retry_safe;
 use spoolframe_protocol::rpc::{OPERATION_WINDOW_MS, Operation, RpcRequest};
+pub use spoolframe_protocol::trace::TraceParent;
 
 /// How often the endpoint sends a QUIC keep-alive on an idle connection
 /// (iroh's own default, made explicit: the idle timeout below needs it).
@@ -162,7 +163,47 @@ pub struct ClientOptions {
     /// connection's `Hello`: what a saved `device` in track preferences
     /// stands for. It chooses nothing by itself.
     pub language: Option<String>,
+    /// Where each request's trace comes from: the app's current span,
+    /// as a W3C traceparent, sent with the request so the server's span
+    /// of it is that span's child. None by default, and then no trace
+    /// is sent. The SDK makes no trace of its own: a parent the app
+    /// never exports would leave the server's spans under one that
+    /// does not exist.
+    pub trace: Option<TraceSource>,
 }
+
+/// Where an app's current trace comes from ([`ClientOptions::trace`]):
+/// called in the SDK's span of each request, so an app that exports
+/// spans (`tracing-opentelemetry`) answers with that span's context.
+/// The SDK itself has no OpenTelemetry in it.
+#[derive(Clone)]
+pub struct TraceSource(Arc<dyn Fn() -> Option<TraceParent> + Send + Sync>);
+
+impl TraceSource {
+    pub fn new(current: impl Fn() -> Option<TraceParent> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(current))
+    }
+
+    /// The trace a request made now is part of.
+    pub(crate) fn current(&self) -> Option<String> {
+        (self.0)().map(|parent| parent.to_string())
+    }
+}
+
+impl std::fmt::Debug for TraceSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TraceSource")
+    }
+}
+
+/// The same source, not one that answers the same.
+impl PartialEq for TraceSource {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for TraceSource {}
 
 impl Default for ClientOptions {
     fn default() -> Self {
@@ -175,6 +216,7 @@ impl Default for ClientOptions {
             downloads_dir: None,
             catalog_cache: None,
             language: None,
+            trace: None,
         }
     }
 }
@@ -252,6 +294,8 @@ pub(crate) struct Inner {
     pub(crate) features: Features,
     /// The device's language, said in each `Hello`.
     pub(crate) language: Option<String>,
+    /// Where each request's trace comes from.
+    pub(crate) trace: Option<TraceSource>,
     pub(crate) discovery: Discovery,
     /// Addresses the app gave for servers, and invites' hints.
     pub(crate) manual: Mutex<HashMap<EndpointId, Vec<SocketAddr>>>,
@@ -403,7 +447,19 @@ impl Client {
             downloads_dir,
             catalog_cache,
             language,
+            trace,
         } = options;
+        // Once, so a trace's reads can be told cached or not: the cache
+        // is off by default, and an app may turn it on.
+        tracing::trace!(
+            target: "spoolframe_perf",
+            catalog_cache = catalog_cache.as_ref().map_or(0, |c| c.capacity),
+            meta_libraries = features.contains(Feature::MetaLibraries),
+            lan_discovery,
+            relays,
+            traced = trace.is_some(),
+            "sdk.options"
+        );
         let relay_policy = Arc::new(RelayPolicy::new(relays));
         let reach = Arc::new(ReachLog::default());
         let key = load_or_create_key(storage.as_ref()).await?;
@@ -478,6 +534,7 @@ impl Client {
                 experimental,
                 features,
                 language,
+                trace,
                 discovery,
                 manual: Mutex::default(),
                 invite_relays: Mutex::default(),
@@ -2129,7 +2186,37 @@ impl Client {
     /// `retry_until` (rather than once): the server runs it once, and
     /// replays its answer to every ask after. Past `retry_until`, the
     /// transport error.
+    ///
+    /// Its span, `sdk.rpc`, holds each attempt's `sdk.exchange` and says
+    /// how many there were and how it ended, `dropped` when the app gave
+    /// up on it.
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        level = "trace",
+        name = "sdk.rpc",
+        skip_all,
+        fields(attempts = tracing::field::Empty, outcome = tracing::field::Empty)
+    )]
     pub(crate) async fn call_until(
+        &self,
+        server: EndpointId,
+        session: Option<&SessionId>,
+        request: Request,
+        retry_until: Option<tokio::time::Instant>,
+    ) -> Result<Response, SdkError> {
+        let mut outcome = crate::perf::Outcome::of_current();
+        let answered = self.ask_until(server, session, request, retry_until).await;
+        outcome.set(match &answered {
+            Ok(Response::Err(_)) => "server_error",
+            Ok(_) => "ok",
+            Err(e) if e.is_transport() => "transport",
+            Err(_) => "err",
+        });
+        answered
+    }
+
+    /// [`Client::call_until`]'s work, in its span.
+    async fn ask_until(
         &self,
         server: EndpointId,
         session: Option<&SessionId>,
@@ -2176,11 +2263,16 @@ impl Client {
             },
             operation,
             expected_revision: guard.as_ref().and_then(|guard| **guard),
-            trace: None,
+            // Asked here, in this call's span: an app's source answers
+            // with it, so the server's span is its child.
+            trace: self.inner.trace.as_ref().and_then(TraceSource::current),
         };
         // The exact invocation, including its server incarnation and expiry,
         // is reused on a reconnect. A restarted server refuses it.
+        let mut attempts = 0_u32;
         let reply = loop {
+            attempts += 1;
+            tracing::Span::current().record("attempts", attempts);
             let reply = self
                 .on_connection(server, session, true, |conn| {
                     let wire = &wire;
@@ -2357,6 +2449,16 @@ impl Client {
     /// and the session is ended here. With no session, it is a lost
     /// connection like any other. A session a sign-out ended is not sent
     /// at all.
+    ///
+    /// Its span says whether the exchange ran again on a new connection
+    /// (`retried`) after a probe found the first dead.
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        level = "trace",
+        name = "sdk.on_connection",
+        skip_all,
+        fields(retried = false)
+    )]
     pub(crate) async fn on_connection<T, F, Fut>(
         &self,
         server: EndpointId,
@@ -2382,6 +2484,7 @@ impl Client {
             return Err(error);
         }
         tracing::debug!(%server, %error, "asking again on a new connection");
+        tracing::Span::current().record("retried", true);
         let conn = link.connection(self).await?;
         self.not_signed_out(&link, session)?;
         let again = exchange(conn.clone()).await;
@@ -2426,8 +2529,17 @@ impl Client {
     }
 
     /// Drop `conn` if it does not answer a `Ping`; whether it was dropped.
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        level = "trace",
+        name = "sdk.probe",
+        skip_all,
+        fields(dead = tracing::field::Empty)
+    )]
     async fn drop_if_dead(&self, link: &Link, conn: &Arc<ServerConnection>) -> bool {
-        if conn.answers(self.inner.timeouts.ping).await {
+        let dead = !conn.answers(self.inner.timeouts.ping).await;
+        tracing::Span::current().record("dead", dead);
+        if !dead {
             return false;
         }
         link.drop_dead(conn);

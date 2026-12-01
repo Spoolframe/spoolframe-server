@@ -44,6 +44,7 @@ mod link_meter;
 mod paired;
 pub mod pairing;
 mod pairing_relay;
+mod perf;
 mod phone_sign_in;
 mod playlist_cursor;
 mod playlist_edits;
@@ -81,7 +82,7 @@ pub use catalog_view::{
 };
 pub use client::{
     Client, ClientOptions, Device, DeviceSignIn, ROUND_RETRY, STREAM_WINDOW, ServersWatch,
-    WeakClient, default_features,
+    TraceParent, TraceSource, WeakClient, default_features,
 };
 pub use connection::Timeouts;
 pub use profile_store::{ProfileStore, profile_hash};

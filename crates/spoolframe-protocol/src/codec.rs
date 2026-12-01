@@ -148,8 +148,9 @@ pub async fn read_reply_within<R: AsyncRead + Unpin, T: DeserializeOwned>(
 }
 
 /// A reply's bytes, at most `max` of them, read into `bytes`: kept by the
-/// caller so a test can see what was held for a reply that stalls.
-pub(crate) async fn read_reply_bytes<R: AsyncRead + Unpin>(
+/// caller so a test can see what was held for a reply that stalls, and
+/// so an app can time the read apart from the [`decode`].
+pub async fn read_reply_bytes<R: AsyncRead + Unpin>(
     reader: &mut R,
     bytes: &mut Vec<u8>,
     max: usize,
@@ -418,7 +419,15 @@ where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
-    let bytes = encode(value)?;
+    write_encoded_frame(writer, &encode(value)?).await
+}
+
+/// [`write_frame`] of a value already encoded: for a writer that reads
+/// the bytes first (their size, a request's type) without encoding twice.
+pub async fn write_encoded_frame<W>(writer: &mut W, bytes: &[u8]) -> Result<(), CodecError>
+where
+    W: AsyncWrite + Unpin,
+{
     let len = u32::try_from(bytes.len())
         .ok()
         .filter(|&len| len <= MAX_FRAME)
@@ -426,7 +435,7 @@ where
             len: bytes.len() as u64,
         })?;
     writer.write_all(&len.to_be_bytes()).await?;
-    writer.write_all(&bytes).await?;
+    writer.write_all(bytes).await?;
     Ok(())
 }
 

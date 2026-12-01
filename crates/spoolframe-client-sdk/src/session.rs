@@ -1064,6 +1064,16 @@ impl Session {
 
     /// `read` from the catalog cache, else `fetch`ed; with no cache,
     /// always `fetch`ed.
+    /// Its span, `sdk.catalog_read`, says how the catalog cache answered:
+    /// `fresh`, `stale` (answered, and read again behind), `miss`, or
+    /// `disabled` (no cache: [`crate::ClientOptions::catalog_cache`]).
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        level = "trace",
+        name = "sdk.catalog_read",
+        skip_all,
+        fields(cache = tracing::field::Empty)
+    )]
     pub(crate) async fn cached<T: 'static, F, Fut>(
         &self,
         read: crate::CatalogKey,
@@ -1076,6 +1086,7 @@ impl Session {
         Fut: std::future::Future<Output = Result<T, SdkError>> + Send + 'static,
     {
         let Some(catalog) = self.catalog() else {
+            tracing::Span::current().record("cache", "disabled");
             return fetch(self.clone()).await;
         };
         let session = self.clone();
@@ -1145,6 +1156,20 @@ impl Session {
     /// part the library does not list in [`Session::item_filter_values`]
     /// is [`SdkError::InvalidInput`]. With neither, the library's plain
     /// listing, as [`Session::items`].
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        level = "trace",
+        name = "sdk.items",
+        skip_all,
+        fields(
+            offset,
+            limit,
+            sorted = sort.is_some(),
+            filtered = filter.as_ref().is_some_and(|f| !f.is_empty()),
+            returned = tracing::field::Empty,
+            total = tracing::field::Empty,
+        )
+    )]
     pub async fn items_sorted(
         &self,
         library: &LibraryId,
@@ -1167,16 +1192,21 @@ impl Session {
             order,
         };
         let library = library.clone();
-        self.cached(
-            read,
-            move |s| async move { s.items_fresh(&library, offset, limit, sort, filter).await },
-            Value::Items,
-            |value| match value {
-                Value::Items(page) => Some(page),
-                _ => None,
-            },
-        )
-        .await
+        let page = self
+            .cached(
+                read,
+                move |s| async move { s.items_fresh(&library, offset, limit, sort, filter).await },
+                Value::Items,
+                |value| match value {
+                    Value::Items(page) => Some(page),
+                    _ => None,
+                },
+            )
+            .await?;
+        let span = tracing::Span::current();
+        span.record("returned", page.items.len());
+        span.record("total", page.total);
+        Ok(page)
     }
 
     async fn items_fresh(
@@ -1224,6 +1254,14 @@ impl Session {
     /// [`Session::item_filter_values`] of a meta library in `scope`: the
     /// values of the sources it takes in, paired servers' among them in
     /// Federated and All. `None` is Home.
+    /// Never kept: each call asks the server (`cache` says so).
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        level = "trace",
+        name = "sdk.filter_values",
+        skip_all,
+        fields(cache = "bypass", scoped = scope.is_some())
+    )]
     pub async fn item_filter_values_in(
         &self,
         library: &LibraryId,

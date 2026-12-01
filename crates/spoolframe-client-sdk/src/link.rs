@@ -28,6 +28,7 @@ use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
+use tracing::Instrument as _;
 
 use iroh::EndpointId;
 use iroh::endpoint::Connection;
@@ -361,6 +362,17 @@ impl Link {
 
     /// The open connection: as it is, after the supervisor's reconnect, or
     /// from a first dial made here.
+    ///
+    /// Its span says which (`path`: `open`, `reconnected`, `dialed`) and
+    /// holds the waits: for a resume's check, the supervisor, another
+    /// call's dial, and this one's.
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        level = "trace",
+        name = "sdk.connection",
+        skip_all,
+        fields(path = tracing::field::Empty)
+    )]
     pub async fn connection(
         self: &Arc<Self>,
         client: &Client,
@@ -369,26 +381,47 @@ impl Link {
         // the connection may look open and be dead. Wait for the check,
         // not the request's whole time limit on a dead connection.
         let limit = client.inner.timeouts.ping + CHECK_MARGIN;
-        let _ = tokio::time::timeout(limit, self.checks.subscribe().wait_for(|n| *n == 0)).await;
+        let _ = tokio::time::timeout(limit, self.checks.subscribe().wait_for(|n| *n == 0))
+            .instrument(tracing::trace_span!(target: "spoolframe_perf", "sdk.check_wait"))
+            .await;
+        let path = |path: &'static str| {
+            tracing::Span::current().record("path", path);
+        };
         if let Some(conn) = self.open() {
+            path("open");
             return Ok(conn);
         }
         if self.supervised() {
             // A call waits CALL_WAIT; the supervisor's wait may be minutes.
             self.hurry();
-            if let Some(conn) = self.reconnected().await? {
+            if let Some(conn) = self
+                .reconnected()
+                .instrument(tracing::trace_span!(target: "spoolframe_perf", "sdk.reconnect_wait"))
+                .await?
+            {
+                path("reconnected");
                 return Ok(conn);
             }
         }
-        let _dialing = self.dialing.lock().await;
+        let _dialing = self
+            .dialing
+            .lock()
+            .instrument(tracing::trace_span!(target: "spoolframe_perf", "sdk.dial_lock"))
+            .await;
         if let Some(conn) = self.open() {
+            path("open");
             return Ok(conn);
         }
         if self.is_closed() {
             return Err(self.closed_error());
         }
         self.show(ConnectionState::Connecting);
-        match client.dial(self.id).await {
+        path("dialed");
+        match client
+            .dial(self.id)
+            .instrument(tracing::trace_span!(target: "spoolframe_perf", "sdk.dial"))
+            .await
+        {
             Ok(conn) => {
                 let conn = Arc::new(conn);
                 // Checked under the supervisor's lock, which `close` takes

@@ -40,6 +40,31 @@
   span whatever the app's sampled flag says.
   `spoolframe_protocol::trace::TraceParent` parses and formats the
   value.
+- Added, SDK: `ClientOptions::trace` takes a `TraceSource`, an
+  app-supplied function that returns the app's current trace as a
+  `TraceParent`. The SDK sends it with each request, so the server's
+  span becomes the app's span's child. With no source, the SDK sends
+  none. The SDK has no OpenTelemetry in it.
+- Added, SDK: timing spans at TRACE on target `spoolframe_perf`:
+  - `sdk.items` and `sdk.filter_values`;
+  - `sdk.catalog_read`, which says whether the catalog cache answered
+    `fresh`, `stale`, `miss` or `disabled`;
+  - `sdk.revalidate`, a root of its own linked to the read, so it never
+    holds the app's span open;
+  - `sdk.rpc`, with its attempts and how it ended, `dropped` when the
+    app gave up on it;
+  - `sdk.on_connection` (whether it was `retried`) and `sdk.probe`;
+  - `sdk.connection`, which says whether the connection was already
+    open, reconnected or dialed, and holds the waits for a resume's
+    check, the supervisor, the dial lock and the dial;
+  - `sdk.exchange`, with the request's type and bytes, the reply's
+    bytes and the phase it reached, holding `sdk.stream_open` (a wait
+    when the server allows no more streams), `sdk.request_write`,
+    `sdk.reply_read` and `sdk.decode`.
+  An `sdk.options` event at open says whether the catalog cache is on.
+- Added, protocol: `codec::write_encoded_frame`, and
+  `codec::read_reply_bytes` is public, so a caller can encode once and
+  time the read apart from the decode.
 
 ## 0.18.2
 

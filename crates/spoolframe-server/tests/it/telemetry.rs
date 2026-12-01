@@ -1276,3 +1276,70 @@ async fn a_client_request_is_a_child_of_the_span_its_app_names() {
         "a malformed traceparent leaves a root: {parents:?}"
     );
 }
+
+/// The SDK sends the trace its app's source gives (`ClientOptions::trace`)
+/// with each request, so the server's span of it is the app's span's
+/// child; with no source, it sends none.
+#[tokio::test]
+async fn the_sdk_sends_its_app_s_trace() {
+    if !support::alone("telemetry::the_sdk_sends_its_app_s_trace") {
+        return;
+    }
+    use spoolframe_client_sdk::{ClientOptions, MemoryStorage, TraceParent, TraceSource};
+    let traced = Traced::start("trace-sdk").await;
+    traced.server.add_user("alice", "correct horse", None).await;
+    let parent = TraceParent {
+        trace_id: [0x4b; 16],
+        span_id: [0x0f; 8],
+        sampled: true,
+    };
+    let options = ClientOptions {
+        lan_discovery: false,
+        trace: Some(TraceSource::new(move || Some(parent))),
+        ..ClientOptions::default()
+    };
+    let client = spoolframe_client_sdk::Client::open_with_options(
+        Arc::new(MemoryStorage::default()),
+        spoolframe_client_sdk::Device {
+            name: "laptop".into(),
+            client_name: "trace-test".into(),
+            client_version: "0".into(),
+            platform: spoolframe_client_sdk::types::Platform::Linux,
+            capabilities: support::mkv_capabilities(),
+        },
+        options,
+    )
+    .await
+    .unwrap();
+    let server = traced.server.server.id().to_string();
+    let addrs = traced.server.server.addr().ip_addrs().copied().collect();
+    client.add_address(&server, addrs).unwrap();
+    client.connect(&server).await.unwrap();
+    client.pin(&server, true).await.unwrap();
+    let alice = client
+        .sign_in(&server, "alice", "correct horse", false)
+        .await
+        .unwrap();
+    alice.libraries().await.unwrap();
+
+    traced
+        .until_spans("the libraries request's span", |spans| {
+            named(spans, "client request")
+                .iter()
+                .any(|s| attribute(&s.attributes, "request").as_deref() == Some("libraries"))
+        })
+        .await;
+    let spans = traced.spans().await;
+    let libraries = request(&spans, "libraries");
+    assert_eq!(
+        libraries.trace_id,
+        parent.trace_id.to_vec(),
+        "{libraries:?}"
+    );
+    assert_eq!(
+        libraries.parent_span_id,
+        parent.span_id.to_vec(),
+        "{libraries:?}"
+    );
+    client.close().await;
+}

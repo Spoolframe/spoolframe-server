@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
+use tracing::Instrument as _;
 
 use parking_lot::Mutex;
 use spoolframe_protocol::playlists::PlaylistPage;
@@ -396,6 +397,7 @@ impl CatalogCache {
     {
         let key = (scope.clone(), read);
         let now = Instant::now();
+        let span = tracing::Span::current();
         let (kept, generation, revalidate) = {
             let mut state = self.state.lock();
             state.touch(&key);
@@ -411,16 +413,31 @@ impl CatalogCache {
             }
         };
         if let Some(value) = kept {
+            span.record("cache", if revalidate { "stale" } else { "fresh" });
             let value = Value::clone(&value);
             if revalidate {
                 let (cache, fetching) = (self.clone(), fetch());
-                self.runtime.spawn(async move {
-                    let fetched = fetching.await;
-                    cache.revalidated(key, generation, fetched);
-                });
+                // A root of its own, linked to the read: as its child it
+                // would hold the read's span, and the app's above it,
+                // open until the re-read ends, long after the answer.
+                let revalidating = tracing::trace_span!(
+                    target: "spoolframe_perf",
+                    parent: None,
+                    "sdk.revalidate",
+                    changed = tracing::field::Empty,
+                );
+                revalidating.follows_from(&span);
+                self.runtime.spawn(
+                    async move {
+                        let fetched = fetching.await;
+                        cache.revalidated(key, generation, fetched);
+                    }
+                    .instrument(revalidating),
+                );
             }
             return Ok(value);
         }
+        span.record("cache", "miss");
         let value = fetch().await?;
         self.keep(key, generation, value.clone());
         Ok(value)
@@ -467,6 +484,7 @@ impl CatalogCache {
                 }
             }
         };
+        tracing::Span::current().record("changed", changed);
         if changed {
             let (scope, read) = key;
             // Nobody listening is fine: nothing shows it.
