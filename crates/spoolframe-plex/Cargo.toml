@@ -37,6 +37,9 @@ fuzzing = []
 test-support = []
 
 [dev-dependencies]
+# A fake PMS that holds its answers until enough requests are in flight
+# (tests/it/held.rs): wiremock answers each request at once.
+axum = { workspace = true }
 spoolframe-plex = { path = ".", features = ["test-support"] }
 spoolframe-test-dir = { workspace = true }
 wiremock = { workspace = true }

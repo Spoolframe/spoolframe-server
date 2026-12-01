@@ -2501,6 +2501,66 @@ async fn paging_a_meta_library_walks_each_source_once() {
     assert_eq!(listings().await, first, "each page walked Tower again");
 }
 
+/// Pages of a meta library asked at once (a client's first screen and
+/// the next) wait for one walk of each source, and between them list
+/// every item once.
+#[tokio::test]
+async fn pages_of_a_meta_library_asked_at_once_walk_each_source_once() {
+    let tower = pms("Tower", TOWER_SECTIONS, TOWER_FILMS).await;
+    let cabin = pms(
+        "Cabin",
+        &[(1, "movie", "Movies")],
+        &[
+            film("21", 1, "Annie Hall", 300),
+            film("22", 1, "Brazil", 50),
+        ],
+    )
+    .await;
+    let file = two_servers(&cabin.uri(), FILMS_AND_CABIN).replace("{tower}", &tower.uri());
+    let served = Served::start("meta-walk-at-once", &file).await;
+    let client = served.server.client().await;
+    client
+        .hello_with_features(
+            spoolframe_types::Platform::Linux,
+            spoolframe_protocol::Feature::MetaLibraries.into(),
+        )
+        .await;
+    let session = client.login("alice", "correct horse").await;
+    // Tower's listing answers slowly, so the second page asks while the
+    // first walks: with or without the walk shared, never after.
+    let films: Vec<_> = TOWER_FILMS
+        .iter()
+        .filter(|f| f.section == 1)
+        .map(Film::metadata)
+        .collect();
+    Mock::given(method("GET"))
+        .and(path("/library/sections/1/all"))
+        .respond_with(
+            container(json!({ "totalSize": films.len(), "librarySectionTitle": "Movies", "Metadata": films }))
+                .set_delay(std::time::Duration::from_millis(300)),
+        )
+        .with_priority(1)
+        .mount(&tower)
+        .await;
+    let (first, second) = futures_util::future::join(
+        meta_items(&client, &session, 0, 2, None),
+        meta_items(&client, &session, 2, 50, None),
+    )
+    .await;
+    let listings = tower
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/library/sections/1/all")
+        .count();
+    assert_eq!(listings, 1, "the second page walked Tower again");
+    let mut paged = first.unwrap().0;
+    paged.extend(second.unwrap().0);
+    let (whole, _) = meta_items(&client, &session, 0, 50, None).await.unwrap();
+    assert_eq!(paged, whole);
+}
+
 /// Review of P9-12: a source that answers with an error fails a meta
 /// library's page; it is never left out without a word.
 #[tokio::test]

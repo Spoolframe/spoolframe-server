@@ -7,6 +7,7 @@
 //! a catalog depending on each other.
 
 pub mod browse;
+pub mod flight;
 pub mod inspect;
 mod search;
 
@@ -187,6 +188,50 @@ pub enum CatalogError {
     /// for what it was not offered.
     #[error("{0}")]
     CannotBrowse(String),
+}
+
+impl CatalogError {
+    /// One caller's copy of an error every caller of a [`flight`] got.
+    pub fn from_shared(shared: std::sync::Arc<CatalogError>) -> CatalogError {
+        std::sync::Arc::try_unwrap(shared).unwrap_or_else(|shared| shared.copied())
+    }
+
+    /// A copy: the same variant and fields. An `Unreachable`'s source is
+    /// kept as its text, since it cannot be copied.
+    pub fn copied(&self) -> CatalogError {
+        match self {
+            CatalogError::NotFound(s) => CatalogError::NotFound(s.clone()),
+            CatalogError::ForeignId(s) => CatalogError::ForeignId(s.clone()),
+            CatalogError::NotPlayable(id) => CatalogError::NotPlayable(id.clone()),
+            CatalogError::MediaFileUnavailable(file) => {
+                CatalogError::MediaFileUnavailable(file.clone())
+            }
+            CatalogError::Unreachable { url, call, source } => CatalogError::Unreachable {
+                url: url.clone(),
+                call: call.clone(),
+                source: source.to_string().into(),
+            },
+            CatalogError::Backend {
+                url,
+                call,
+                item,
+                message,
+            } => CatalogError::Backend {
+                url: url.clone(),
+                call: call.clone(),
+                item: item.clone(),
+                message: message.clone(),
+            },
+            CatalogError::NotSetUp => CatalogError::NotSetUp,
+            CatalogError::NotServed(s) => CatalogError::NotServed(s.clone()),
+            CatalogError::TooLarge { what, items, bytes } => CatalogError::TooLarge {
+                what: what.clone(),
+                items: *items,
+                bytes: *bytes,
+            },
+            CatalogError::CannotBrowse(s) => CatalogError::CannotBrowse(s.clone()),
+        }
+    }
 }
 
 /// A media file that cannot be read on this host. Names the path the
@@ -536,6 +581,21 @@ impl fmt::Debug for Image {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// meta::walked leaves a source out by the variant, so a shared
+    /// error must keep it.
+    #[test]
+    fn a_shared_error_keeps_its_variant_and_text() {
+        let shared = std::sync::Arc::new(CatalogError::Unreachable {
+            url: "http://nas:32400".into(),
+            call: "GET /".into(),
+            source: "connection refused".into(),
+        });
+        let held = shared.clone();
+        let copy = CatalogError::from_shared(shared);
+        assert!(matches!(copy, CatalogError::Unreachable { .. }), "{copy:?}");
+        assert_eq!(copy.to_string(), held.to_string());
+    }
 
     #[test]
     fn a_backend_error_names_the_url_call_and_item() {

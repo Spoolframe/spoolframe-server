@@ -4,9 +4,12 @@
 //! here, never as a new file under `tests/`.
 
 mod browse;
+mod by_id;
 mod check_paths;
+mod held;
 mod http;
 mod inspect;
 mod live_pms;
 mod search;
+mod values;
 mod watch;

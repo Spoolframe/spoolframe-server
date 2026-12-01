@@ -74,6 +74,38 @@
 - Added, protocol: `codec::write_encoded_frame`, and
   `codec::read_reply_bytes` is public, so a caller can encode once and
   time the read apart from the decode.
+- Fixed, server: the `plex request` span named the whole Plex path, so a
+  by-id batch put up to 100 rating keys in a trace. Its `path` is now
+  the route, each id replaced by `{id}` and the query left out
+  (`/library/metadata/{id}`), and a new `ids` field says how many ids
+  the path had.
+- Changed, server: a page of Plex items is read from Plex up to 4
+  requests of 100 items at once, not one request after another. A
+  filtered Home page of 269 items spent 894 ms of its 995 ms in three
+  such requests in a row; it now waits about as long as the slowest
+  one. The catalog inspector's rows are read the same way. The order of
+  the items, and what is left out, is as before.
+- Changed, server: a Plex library's filter values are asked of Plex at
+  once, not one request after another: its genres, content ratings,
+  years and resolutions, and the counts of each resolution and range,
+  at most 4 requests to one Plex server at a time from every caller. A
+  section's values are then kept for a minute, and callers that ask
+  while they are asked for wait for the same answer. A failure is never
+  kept. A meta library still joins its sources' values for each person.
+  A film added to Plex shows in a filter's values within that minute.
+  `plex.values` says whether the values were kept (`cache`) and whether
+  this caller asked Plex (`flight`: `leader`, `joined` or `bypass`).
+- Changed, server: requests that need the same walk at the same time
+  (a meta library's pages asked at once, or a person's pages sorted or
+  filtered by watch state) now wait for one walk, where each walked
+  every source. People who see different sources never share a walk.
+  `spoolframe_walk_cache_lookups_total` has a new `outcome`, `joined`:
+  a lookup that waited for another request's walk. `meta.walk` and
+  `watch.walk` have a `flight` field (`leader`, `joined` or `bypass`).
+- Fixed, server: a walk by watch state that was under way when the
+  person marked an item could be kept, so their next pages showed the
+  state from before the mark for up to a minute. It is no longer kept,
+  and no later request waits for it.
 
 ## 0.18.2
 

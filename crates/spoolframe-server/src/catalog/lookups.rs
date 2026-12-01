@@ -18,13 +18,16 @@ pub enum Lookup<T> {
     Miss,
     /// An entry, past the time it is kept for.
     Expired,
+    /// No fresh entry, but another caller was already walking for the
+    /// key: this one waited for that walk rather than walk again.
+    Joined,
 }
 
 impl<T> Lookup<T> {
     pub fn hit(self) -> Option<T> {
         match self {
             Self::Hit(value) => Some(value),
-            Self::Miss | Self::Expired => None,
+            Self::Miss | Self::Expired | Self::Joined => None,
         }
     }
 
@@ -34,6 +37,7 @@ impl<T> Lookup<T> {
             Self::Hit(_) => "hit",
             Self::Miss => "miss",
             Self::Expired => "expired",
+            Self::Joined => "joined",
         }
     }
 
@@ -42,6 +46,7 @@ impl<T> Lookup<T> {
             Self::Hit(_) => 0,
             Self::Miss => 1,
             Self::Expired => 2,
+            Self::Joined => 3,
         }
     }
 }
@@ -64,13 +69,22 @@ impl WalkCache {
     }
 }
 
-pub const OUTCOMES: [&str; 3] = ["hit", "miss", "expired"];
+pub const OUTCOMES: [&str; 4] = ["hit", "miss", "expired", "joined"];
 
 /// Lookups by cache, then by outcome in [`OUTCOMES`]' order.
-static LOOKUPS: [[AtomicU64; 3]; 2] = [
-    [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
-    [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+static LOOKUPS: [[AtomicU64; 4]; 2] = [
+    [const { AtomicU64::new(0) }; 4],
+    [const { AtomicU64::new(0) }; 4],
 ];
+
+/// What a lookup that walked or waited counts as: [`Lookup::Joined`]
+/// when it waited for another caller's walk, else what it found.
+pub fn after_flight<T>(found: Lookup<T>, role: spoolframe_catalog::flight::Role) -> Lookup<T> {
+    match role {
+        spoolframe_catalog::flight::Role::Joined => Lookup::Joined,
+        _ => found,
+    }
+}
 
 /// Count `lookup` in `cache`, and hand it back.
 pub fn counted<T>(cache: WalkCache, lookup: Lookup<T>) -> Lookup<T> {

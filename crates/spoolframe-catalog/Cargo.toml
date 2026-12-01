@@ -10,5 +10,11 @@ publish = false
 
 [dependencies]
 async-trait = { workspace = true }
+# `flight`: one fill shared by every caller that asks while it runs.
+futures-util = { workspace = true, features = ["std"] }
+parking_lot = { workspace = true }
 spoolframe-types = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["sync"] }

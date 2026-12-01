@@ -30,8 +30,9 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-use super::lookups::{self, Lookup, WalkCache};
+use super::lookups::Lookup;
 
+use spoolframe_catalog::flight::Flights;
 use spoolframe_catalog::{
     Browsing, CatalogError, ItemQuery, Listed, Walk, WatchParts, merge_sorted,
 };
@@ -88,9 +89,16 @@ pub struct WalkKey {
 }
 
 /// Merged walks kept for [`WALK_KEPT_FOR`], a partial one less
-/// ([`Walk::kept_for`]).
+/// ([`Walk::kept_for`]), and the walks being made.
 #[derive(Default)]
-pub struct Walks(Mutex<HashMap<WalkKey, Kept>>);
+pub struct Walks {
+    kept: Mutex<HashMap<WalkKey, Kept>>,
+    /// The walks being made, so requests that miss together (a client's
+    /// pages asked at once) walk every source once. The key holds the
+    /// sources the person may see, so no one joins a walk of sources
+    /// hidden from them.
+    pub flights: Flights<WalkKey, Walk, CatalogError>,
+}
 
 /// A merged walk, and when it was made.
 type Kept = (Instant, Arc<Walk>);
@@ -100,14 +108,14 @@ fn fresh((at, walk): &Kept) -> bool {
 }
 
 impl Walks {
-    /// The walk kept for `key`, or why there is none; counted.
-    pub fn get(&self, key: &WalkKey) -> Lookup<Arc<Walk>> {
-        let found = match self.0.lock().get(key) {
+    /// The walk kept for `key`, or why there is none; not counted, as a
+    /// miss may turn out joined ([`super::lookups::after_flight`]).
+    pub fn find(&self, key: &WalkKey) -> Lookup<Arc<Walk>> {
+        match self.kept.lock().get(key) {
             None => Lookup::Miss,
             Some(kept) if fresh(kept) => Lookup::Hit(kept.1.clone()),
             Some(_) => Lookup::Expired,
-        };
-        lookups::counted(WalkCache::Meta, found)
+        }
     }
 
     pub fn keep(&self, key: WalkKey, walk: Arc<Walk>) {
@@ -116,7 +124,7 @@ impl Walks {
 
     /// Keep `walk` as if it were made `at`: a test's way to an old one.
     fn keep_at(&self, key: WalkKey, walk: Arc<Walk>, at: Instant) {
-        let mut kept = self.0.lock();
+        let mut kept = self.kept.lock();
         kept.retain(|_, k| fresh(k));
         if kept.len() >= WALKS_KEPT
             && let Some(oldest) = kept
@@ -348,9 +356,9 @@ mod tests {
     #[test]
     fn a_walk_is_missed_until_kept_then_hit() {
         let walks = Walks::default();
-        assert_eq!(walks.get(&walk_key("meta:movies")).outcome(), "miss");
+        assert_eq!(walks.find(&walk_key("meta:movies")).outcome(), "miss");
         walks.keep(walk_key("meta:movies"), empty_walk());
-        assert_eq!(walks.get(&walk_key("meta:movies")).outcome(), "hit");
+        assert_eq!(walks.find(&walk_key("meta:movies")).outcome(), "hit");
     }
 
     /// A merged walk past its minute is found expired, not missed: the
@@ -360,7 +368,7 @@ mod tests {
         let walks = Walks::default();
         let long_ago = Instant::now() - WALK_KEPT_FOR - Duration::from_secs(1);
         walks.keep_at(walk_key("meta:movies"), empty_walk(), long_ago);
-        assert_eq!(walks.get(&walk_key("meta:movies")).outcome(), "expired");
+        assert_eq!(walks.find(&walk_key("meta:movies")).outcome(), "expired");
     }
 
     /// Walks merge by what each item was sorted by; one with no value

@@ -36,6 +36,21 @@ pub enum WatchError {
     Store(#[from] StoreError),
 }
 
+impl WatchError {
+    /// One caller's copy of an error every caller of a shared walk got
+    /// ([`browse`]). A database error cannot be copied: its copy says
+    /// what it said, as a database error still.
+    fn from_shared(shared: Arc<WatchError>) -> WatchError {
+        Arc::try_unwrap(shared).unwrap_or_else(|shared| match &*shared {
+            WatchError::NotTracked(id) => WatchError::NotTracked(id.clone()),
+            WatchError::Catalog(e) => WatchError::Catalog(e.copied()),
+            WatchError::Store(e) => {
+                WatchError::Store(StoreError::Db(sqlx::Error::Protocol(e.to_string())))
+            }
+        })
+    }
+}
+
 /// How long "that key still holds this item" is remembered. A second copy
 /// with no state of its own asks at each look; a real re-key waits at most
 /// this long to be seen.
@@ -78,7 +93,7 @@ pub struct Watch {
     changed: tokio::sync::broadcast::Sender<WatchChange>,
     /// Libraries walked for a filter or sort by watch state, kept for the
     /// pages after the first ([`browse`]).
-    walks: browse::Walks,
+    walks: Arc<browse::Walks>,
 }
 
 /// Where a device got to in an item while it had no server (PX-38).
@@ -228,7 +243,7 @@ impl Watch {
             copies: Mutex::default(),
             show_ids: Mutex::default(),
             changed: tokio::sync::broadcast::Sender::new(CHANGES),
-            walks: browse::Walks::default(),
+            walks: Arc::default(),
         }
     }
 

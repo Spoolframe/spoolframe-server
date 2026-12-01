@@ -772,16 +772,16 @@ fn the_walks_kept_hold_at_most_so_many_ids_the_oldest_going_first() {
             left_out: Vec::new(),
         })
     };
-    walks.keep(key("a"), ids(2));
-    walks.keep(key("b"), ids(2));
+    walks.keep(key("a"), ids(2), 0);
+    walks.keep(key("b"), ids(2), 0);
     assert_eq!(walks.len(), 2);
-    walks.keep(key("c"), ids(3));
-    assert_eq!(walks.get(&key("a")).outcome(), "miss", "the oldest went");
-    assert_eq!(walks.get(&key("b")).outcome(), "hit");
-    assert_eq!(walks.get(&key("c")).outcome(), "hit");
-    walks.keep(key("d"), ids(6));
+    walks.keep(key("c"), ids(3), 0);
+    assert_eq!(walks.find(&key("a")).outcome(), "miss", "the oldest went");
+    assert_eq!(walks.find(&key("b")).outcome(), "hit");
+    assert_eq!(walks.find(&key("c")).outcome(), "hit");
+    walks.keep(key("d"), ids(6), 0);
     assert_eq!(
-        walks.get(&key("d")).outcome(),
+        walks.find(&key("d")).outcome(),
         "miss",
         "too large alone: not kept"
     );
@@ -806,10 +806,79 @@ fn a_walk_past_its_minute_is_expired_not_missed() {
     });
     let long_ago = std::time::Instant::now() - WALK_FOR - std::time::Duration::from_secs(1);
     walks.keep_at(key.clone(), walk, long_ago);
-    assert_eq!(walks.get(&key).outcome(), "expired");
+    assert_eq!(walks.find(&key).outcome(), "expired");
     assert_eq!(
-        walks.get(&key).outcome(),
+        walks.find(&key).outcome(),
         "miss",
         "let go once found expired"
     );
+}
+
+/// A walk begun before the person's state changed was read before the
+/// change: it is not kept, so the next page walks again.
+#[test]
+fn a_walk_begun_before_a_change_is_not_kept() {
+    let walks = Walks::default();
+    let principal = Principal::LocalUser(crate::store::users::LocalUserId::generate());
+    let key = WalkKey {
+        principal,
+        scope: String::new(),
+        library: "plex:1".into(),
+        sort: ItemSort::DEFAULT,
+        filter: ItemFilter::default(),
+    };
+    let walk = Arc::new(Watched {
+        ids: vec![movie_id("1")],
+        left_out: Vec::new(),
+    });
+    let begun = walks.generation(principal);
+    walks.forget(principal);
+    walks.keep(key.clone(), walk.clone(), begun);
+    assert_eq!(walks.find(&key).outcome(), "miss");
+    walks.keep(key.clone(), walk, walks.generation(principal));
+    assert_eq!(walks.find(&key).outcome(), "hit");
+}
+
+/// A client's pages asked at once (each screen's first and second) wait
+/// for one walk.
+#[tokio::test]
+async fn pages_asked_at_once_walk_once() {
+    let h = harness("at-once").await;
+    let order = sort(SortKey::LastPlayed, true);
+    let page = |offset| Page { offset, limit: 3 };
+    let (first, second) = futures_util::future::join(
+        h.page(h.alice, &movies(), order, None, page(0)),
+        h.page(h.alice, &movies(), order, None, page(3)),
+    )
+    .await;
+    let mut paged = first.unwrap().0;
+    paged.extend(second.unwrap().0);
+    assert_eq!(h.shelf.walks.load(Ordering::SeqCst), 1);
+    assert_eq!(paged, h.all(h.alice, &movies(), order, None).await);
+}
+
+/// A walk under way when the person marks an item is neither kept nor
+/// joined: what it read may be from before the mark.
+#[tokio::test]
+async fn a_walk_under_way_when_the_state_changes_is_not_kept() {
+    use futures_util::FutureExt as _;
+    let h = harness("under-way").await;
+    let unwatched = watched(&[WatchedState::Unwatched]);
+    let all = Page {
+        offset: 0,
+        limit: 100,
+    };
+    let library = movies();
+    let mut first = Box::pin(h.page(h.alice, &library, None, unwatched.clone(), all));
+    // Walked, and reading the watch rows.
+    assert!(first.as_mut().now_or_never().is_none());
+    assert_eq!(h.shelf.walks.load(Ordering::SeqCst), 1);
+    h.watch
+        .mark(h.alice, &movie_id("2"), true, None)
+        .await
+        .unwrap();
+    first.await.unwrap();
+    let after = h.all(h.alice, &movies(), None, unwatched).await;
+    assert_eq!(h.shelf.walks.load(Ordering::SeqCst), 2, "walked again");
+    assert!(!after.contains(&"2".to_owned()), "{after:?}");
 }

@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use spoolframe_catalog::flight::Flights;
 use spoolframe_catalog::{CatalogError, ItemPage, ItemQuery, Listed, Page, Viewer, WatchParts};
 use spoolframe_types::{
     ItemFilter, ItemFilterValues, ItemSort, Library, LibraryId, MediaId, MediaKind, SortKey,
@@ -67,69 +68,110 @@ impl Watched {
 /// One walk kept: what was asked, when, and what it found.
 type Kept = (WalkKey, Instant, Arc<Watched>);
 
-/// Walks kept, oldest first, at most `hold` ids together.
+/// The walks kept, oldest first, and each principal's generation: bumped
+/// when their watch state changes, so a walk begun before is not kept.
+/// One lock, so a walk is never kept between a change's bump and its
+/// letting go of the walks before it.
+#[derive(Debug, Default)]
+struct Held {
+    walks: VecDeque<Kept>,
+    generations: HashMap<Principal, u64>,
+}
+
+impl Held {
+    fn generation(&self, principal: &Principal) -> u64 {
+        self.generations.get(principal).copied().unwrap_or(0)
+    }
+}
+
+/// Walks kept, oldest first, at most `hold` ids together; and the walks
+/// being made, so a person's requests that miss together (pages asked at
+/// once) walk once.
 #[derive(Debug)]
 pub(super) struct Walks {
-    kept: Mutex<VecDeque<Kept>>,
+    held: Mutex<Held>,
     hold: usize,
+    flights: Flights<WalkKey, Watched, WatchError>,
 }
 
 impl Default for Walks {
     fn default() -> Self {
         Self {
-            kept: Mutex::default(),
+            held: Mutex::default(),
             hold: WALKS_HOLD,
+            flights: Flights::default(),
         }
     }
 }
 
 impl Walks {
-    /// The walk kept for `key`, or why there is none; counted. Looked
-    /// up before the expired are let go, so one past its time is told
-    /// from one never kept.
-    fn get(&self, key: &WalkKey) -> Lookup<Arc<Watched>> {
+    /// The walk kept for `key`, or why there is none; not counted, as a
+    /// miss may turn out joined. Looked up before the expired are let go,
+    /// so one past its time is told from one never kept.
+    fn find(&self, key: &WalkKey) -> Lookup<Arc<Watched>> {
         let fresh = |at: &Instant, walk: &Watched| at.elapsed() < walk.kept_for();
-        let mut kept = self.kept.lock();
-        let found = match kept.iter().find(|(k, _, _)| k == key) {
+        let mut held = self.held.lock();
+        let found = match held.walks.iter().find(|(k, _, _)| k == key) {
             None => Lookup::Miss,
             Some((_, at, walk)) if fresh(at, walk) => Lookup::Hit(walk.clone()),
             Some(_) => Lookup::Expired,
         };
-        kept.retain(|(_, at, walk)| fresh(at, walk));
-        lookups::counted(WalkCache::Watch, found)
+        held.walks.retain(|(_, at, walk)| fresh(at, walk));
+        found
     }
 
-    fn keep(&self, key: WalkKey, walk: Arc<Watched>) {
-        self.keep_at(key, walk, Instant::now());
+    /// `principal`'s generation now: what a walk begun now is kept under.
+    fn generation(&self, principal: Principal) -> u64 {
+        self.held.lock().generation(&principal)
+    }
+
+    /// Keep `walk`, begun in `generation` of its principal's watch state;
+    /// not if their state changed since, which it was read before.
+    fn keep(&self, key: WalkKey, walk: Arc<Watched>, generation: u64) {
+        let mut held = self.held.lock();
+        if held.generation(&key.principal) != generation {
+            return;
+        }
+        self.insert(&mut held, key, walk, Instant::now());
     }
 
     /// Keep `walk` as if it were made `at`: a test's way to an old one.
+    #[cfg(test)]
     fn keep_at(&self, key: WalkKey, walk: Arc<Watched>, at: Instant) {
+        let mut held = self.held.lock();
+        self.insert(&mut held, key, walk, at);
+    }
+
+    fn insert(&self, held: &mut Held, key: WalkKey, walk: Arc<Watched>, at: Instant) {
         if walk.ids.len() > self.hold {
             return;
         }
-        let mut kept = self.kept.lock();
+        let kept = &mut held.walks;
         kept.retain(|(k, _, _)| *k != key);
-        let mut held: usize = kept.iter().map(|(_, _, w)| w.ids.len()).sum();
-        while held + walk.ids.len() > self.hold {
+        let mut total: usize = kept.iter().map(|(_, _, w)| w.ids.len()).sum();
+        while total + walk.ids.len() > self.hold {
             let Some((_, _, gone)) = kept.pop_front() else {
                 break;
             };
-            held -= gone.ids.len();
+            total -= gone.ids.len();
         }
         kept.push_back((key, at, walk));
     }
 
-    /// Forget `principal`'s walks: their watch state changed.
+    /// Forget `principal`'s walks: their watch state changed. A walk of
+    /// theirs being made is neither kept nor joined after this.
     pub(super) fn forget(&self, principal: Principal) {
-        self.kept
-            .lock()
-            .retain(|(k, _, _)| k.principal != principal);
+        {
+            let mut held = self.held.lock();
+            *held.generations.entry(principal).or_default() += 1;
+            held.walks.retain(|(k, _, _)| k.principal != principal);
+        }
+        self.flights.forget(|k| k.principal == principal);
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.kept.lock().len()
+        self.held.lock().walks.len()
     }
 }
 
@@ -254,13 +296,15 @@ impl Watch {
     }
 
     /// `library` in `query`'s order and kept by it, the watch state
-    /// included: a walk kept from a page before, or one made now.
+    /// included: a walk kept from a page before, or one made now, or
+    /// being made for another of the person's requests (`flight`).
     #[tracing::instrument(
         target = "spoolframe_perf",
         name = "watch.walk",
         skip_all,
         fields(
             cache = tracing::field::Empty,
+            flight = tracing::field::Empty,
             read = tracing::field::Empty,
             watch_rows = tracing::field::Empty,
             kept = tracing::field::Empty,
@@ -280,52 +324,65 @@ impl Watch {
             filter: query.filter.clone(),
         };
         let span = tracing::Span::current();
-        let lookup = self.walks.get(&key);
-        span.record("cache", lookup.outcome());
-        if let Some(walk) = lookup.hit() {
+        let found = self.walks.find(&key);
+        if let Some(walk) = found.clone().hit() {
+            let hit = lookups::counted(WalkCache::Watch, found);
+            span.record("cache", hit.outcome());
             span.record("kept", walk.ids.len());
             return Ok(walk);
         }
-        let started = Instant::now();
-        // The catalog's walk and the watch rows are read at once: each a
-        // span, so a trace shows which of the two the wait was.
-        let (walked, rows) = futures_util::future::try_join(
-            async {
-                self.catalog
-                    .walk_items(&library.id, &query.without_watch_state())
-                    .await
-                    .map_err(WatchError::from)
-            }
-            .instrument(tracing::info_span!(target: PERF, "watch.catalog_walk")),
-            async {
-                self.store
-                    .all_watch(principal)
-                    .await
-                    .map_err(WatchError::from)
-            }
-            .instrument(tracing::info_span!(target: PERF, "watch.rows")),
-        )
-        .await?;
-        let read = walked.items.len();
-        span.record("read", read);
-        span.record("watch_rows", rows.len());
+        let generation = self.walks.generation(principal);
+        // The walk is shared by requests that may each stop waiting, so
+        // it owns what it reads with.
+        let catalog = self.catalog.clone();
+        let store = self.store.clone();
+        let walks = self.walks.clone();
         let started_ms = i64::try_from(self.rules().started_after.as_millis()).unwrap_or(i64::MAX);
-        let seen = Seen::of_rows(&rows, started_ms);
-        let walk = Arc::new(Watched {
-            ids: by_watch_state(walked.items, &seen, query.sort, &query.filter),
-            left_out: walked.left_out,
-        });
+        let (library_id, query, keep_as) = (library.id.clone(), query.clone(), key.clone());
+        let walk = async move {
+            let started = Instant::now();
+            // The catalog's walk and the watch rows are read at once: each
+            // a span, so a trace shows which of the two the wait was.
+            let (walked, rows) = futures_util::future::try_join(
+                async {
+                    catalog
+                        .walk_items(&library_id, &query.without_watch_state())
+                        .await
+                        .map_err(WatchError::from)
+                }
+                .instrument(tracing::info_span!(target: PERF, "watch.catalog_walk")),
+                async { store.all_watch(principal).await.map_err(WatchError::from) }
+                    .instrument(tracing::info_span!(target: PERF, "watch.rows")),
+            )
+            .await?;
+            let read = walked.items.len();
+            let span = tracing::Span::current();
+            span.record("read", read);
+            span.record("watch_rows", rows.len());
+            let seen = Seen::of_rows(&rows, started_ms);
+            let walk = Arc::new(Watched {
+                ids: by_watch_state(walked.items, &seen, query.sort, &query.filter),
+                left_out: walked.left_out,
+            });
+            tracing::debug!(
+                library = %library_id,
+                read,
+                kept = walk.ids.len(),
+                took = ?started.elapsed(),
+                "library walked for the watch state"
+            );
+            // A partial walk (a source left out) is kept only a moment,
+            // with what was left out, so each page still names it.
+            walks.keep(keep_as, walk.clone(), generation);
+            Ok(walk)
+        }
+        .in_current_span();
+        let (answer, role) = self.walks.flights.run(key, generation, walk).await;
+        let counted = lookups::counted(WalkCache::Watch, lookups::after_flight(found, role));
+        span.record("cache", counted.outcome());
+        span.record("flight", role.as_str());
+        let walk = answer.map_err(WatchError::from_shared)?;
         span.record("kept", walk.ids.len());
-        tracing::debug!(
-            library = %library.id,
-            read,
-            kept = walk.ids.len(),
-            took = ?started.elapsed(),
-            "library walked for the watch state"
-        );
-        // A partial walk (a source left out) is kept only a moment, with
-        // what was left out, so each page still names it.
-        self.walks.keep(key, walk.clone());
         Ok(walk)
     }
 }

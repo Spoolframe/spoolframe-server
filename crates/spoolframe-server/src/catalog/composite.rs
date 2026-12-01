@@ -36,6 +36,7 @@ use spoolframe_admin_api::SyncDirection;
 
 use tracing::Instrument as _;
 
+use super::lookups::{self, WalkCache};
 use super::{ids, meta};
 use crate::config::FIRST_PLEX_SERVER;
 use crate::metrics::stage::PERF;
@@ -413,6 +414,8 @@ impl Composite {
     /// Meta library `library`'s sources walked as `query` asks and
     /// merged: kept a minute for the sources this view sees, a partial
     /// walk (a source left out) only [`spoolframe_catalog::PARTIAL_KEPT_FOR`].
+    /// Requests that miss together wait for one walk
+    /// ([`meta::Walks::flights`]); its span's `flight` says which made it.
     #[tracing::instrument(
         target = "spoolframe_perf",
         name = "meta.walk",
@@ -420,6 +423,7 @@ impl Composite {
         fields(
             sources = tracing::field::Empty,
             cache = tracing::field::Empty,
+            flight = tracing::field::Empty,
             entries = tracing::field::Empty,
             left_out = tracing::field::Empty,
         )
@@ -442,12 +446,41 @@ impl Composite {
         };
         let span = tracing::Span::current();
         span.record("sources", key.sources.len());
-        let lookup = self.walks.get(&key);
-        span.record("cache", lookup.outcome());
-        if let Some(walk) = lookup.hit() {
+        let found = self.walks.find(&key);
+        if let Some(walk) = found.clone().hit() {
+            let hit = lookups::counted(WalkCache::Meta, found);
+            span.record("cache", hit.outcome());
             span.record("entries", walk.items.len());
             return Ok(walk);
         }
+        // The walk is shared by requests that may each stop waiting, so
+        // it owns what it walks with: this view, which is a few Arcs.
+        let this = self.clone();
+        let (keep_as, query) = (key.clone(), query.clone());
+        let walk = async move {
+            let merged = this.merged_walk(sources, &query).await?;
+            this.walks.keep(keep_as, merged.clone());
+            Ok(merged)
+        }
+        .in_current_span();
+        // No generation: what a merged walk reads changes with the
+        // sources, which are in its key.
+        let (answer, role) = self.walks.flights.run(key, 0, walk).await;
+        let counted = lookups::counted(WalkCache::Meta, lookups::after_flight(found, role));
+        span.record("cache", counted.outcome());
+        span.record("flight", role.as_str());
+        let walk = answer.map_err(CatalogError::from_shared)?;
+        span.record("entries", walk.items.len());
+        span.record("left_out", walk.left_out.len());
+        Ok(walk)
+    }
+
+    /// `sources` each walked as `query` asks, at once, and merged.
+    async fn merged_walk(
+        &self,
+        sources: Vec<Library>,
+        query: &ItemQuery,
+    ) -> Result<Arc<Walk>, CatalogError> {
         // A source is asked without the Source part: it is the meta
         // library's, which no source has.
         let mut each = query.clone();
@@ -481,11 +514,7 @@ impl Composite {
             entries = walks.iter().map(Vec::len).sum::<usize>(),
         )
         .in_scope(|| meta::merge_walks(walks, query.sort));
-        span.record("entries", items.len());
-        span.record("left_out", left_out.len());
-        let merged = Arc::new(Walk { items, left_out });
-        self.walks.keep(key, merged.clone());
-        Ok(merged)
+        Ok(Arc::new(Walk { items, left_out }))
     }
 
     pub fn servers(&self) -> &[PlexSource] {

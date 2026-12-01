@@ -1912,6 +1912,8 @@ name = "spoolframe-catalog"
 version = "0.18.2"
 dependencies = [
  "async-trait",
+ "futures-util",
+ "parking_lot",
  "spoolframe-types",
  "thiserror",
 ]

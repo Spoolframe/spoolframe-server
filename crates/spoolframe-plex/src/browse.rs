@@ -28,6 +28,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use spoolframe_catalog::flight::Flights;
 use spoolframe_catalog::{
     Browsing, CatalogError, Facts, ItemPage, ItemQuery, Listed, Page, SortValue, WatchParts,
 };
@@ -37,7 +38,9 @@ use spoolframe_types::{
 };
 use std::sync::Mutex;
 
-use crate::wire::{Directory, Metadata, SectionKey};
+use futures_util::{StreamExt as _, TryStreamExt as _, stream};
+
+use crate::wire::{Directory, MediaContainer, Metadata, SectionKey};
 use crate::{Call, PlexCatalog, convert, plex_key};
 
 /// How long what a section sorts and filters by is kept: it changes only
@@ -49,6 +52,11 @@ const WALK_PAGE: u32 = 1_000;
 
 /// Items per request of [`PlexCatalog::by_id`].
 pub(crate) const BY_ID: usize = 100;
+
+/// How many of one read's [`BY_ID`] requests are in flight at once, as
+/// many as a listing's ([`crate::ITEM_REQUESTS`]). A page of up to 500
+/// items is then one or two requests' time, not five.
+const BY_ID_AT_ONCE: usize = 4;
 
 /// What a walk leaves out of each item: it reads only the key, the kind
 /// and a show's episode count, and these are most of each item's bytes.
@@ -65,10 +73,34 @@ type Param = (String, String);
 /// One query parameter this module always sends the same.
 type Fixed = (&'static str, &'static str);
 
-/// What each section sorts and filters by, as the PMS last said.
+/// How many of a PMS's filter-value requests are in flight at once
+/// ([`PlexCatalog::values`]), across every caller.
+pub(crate) const FACETS_AT_ONCE: usize = 4;
+
+/// How long a section's filter values are kept. A film added shows in
+/// them within this; nothing tells this server a section changed.
+const VALUES_KEPT_FOR: Duration = Duration::from_secs(60);
+
+/// How many sections' filter values are kept at most; the oldest goes
+/// first.
+const VALUES_KEPT: usize = 64;
+
+/// A section's filter values are kept by its key and the kind it is
+/// browsed as, which says which parts it offers.
+type ValuesKey = (String, LibraryKind);
+
+/// What each section sorts and filters by, as the PMS last said, and the
+/// values it has to filter by.
 #[derive(Default)]
 pub(crate) struct Sorting {
     sections: Mutex<HashMap<String, (Instant, Arc<Section>)>>,
+    /// Each section's values, as Plex said them: never narrowed to a
+    /// person, so they are the same for every caller whose view serves
+    /// the section. A meta library still unions its sources per request.
+    values: Mutex<HashMap<ValuesKey, (Instant, Arc<ItemFilterValues>)>>,
+    /// The values being asked for, so callers that miss together ask
+    /// Plex once.
+    filling: Flights<ValuesKey, ItemFilterValues, CatalogError>,
 }
 
 impl Sorting {
@@ -78,6 +110,36 @@ impl Sorting {
         self.sections
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The values kept, as [`Self::lock`] is.
+    fn values(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<ValuesKey, (Instant, Arc<ItemFilterValues>)>> {
+        self.values
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn kept_values(&self, key: &ValuesKey) -> Option<Arc<ItemFilterValues>> {
+        self.values()
+            .get(key)
+            .filter(|(at, _)| at.elapsed() < VALUES_KEPT_FOR)
+            .map(|(_, values)| values.clone())
+    }
+
+    fn keep_values(&self, key: ValuesKey, values: Arc<ItemFilterValues>) {
+        let mut kept = self.values();
+        kept.retain(|_, (at, _)| at.elapsed() < VALUES_KEPT_FOR);
+        if kept.len() >= VALUES_KEPT
+            && let Some(oldest) = kept
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(k, _)| k.clone())
+        {
+            kept.remove(&oldest);
+        }
+        kept.insert(key, (Instant::now(), values));
     }
 }
 
@@ -654,8 +716,57 @@ impl PlexCatalog {
         Ok(walked)
     }
 
-    /// The items `ids` name, in that order, [`BY_ID`] a request; one gone,
-    /// or in a section not served, is left out.
+    /// What Plex has of `ids`, [`BY_ID`] a request and [`BY_ID_AT_ONCE`]
+    /// requests at once, in the order of `ids`' chunks: each request's
+    /// call and answer. A request Plex has none of (404) is left out; any
+    /// other failure fails them all, and the requests still in flight are
+    /// dropped. Also how many requests there were.
+    ///
+    /// One after another, a 269-item page waited 894 ms of its 995 on
+    /// three of these (trace 6ccf9b181fd4d593b97e61a145c3d908).
+    pub(crate) async fn metadata_batches(
+        &self,
+        ids: &[MediaId],
+    ) -> Result<(Vec<(Call<'static>, MediaContainer)>, usize), CatalogError> {
+        let calls: Vec<Call<'static>> = ids
+            .chunks(BY_ID)
+            .filter_map(|chunk| {
+                let keys: Vec<&str> = chunk
+                    .iter()
+                    .filter_map(|id| plex_key(id.namespace(), id.key(), id).ok())
+                    .collect();
+                (!keys.is_empty()).then(|| {
+                    Call::get(format!("/library/metadata/{}", keys.join(","))).with_guids()
+                })
+            })
+            .collect();
+        let requests = calls.len();
+        // The futures made first, outside the stream: a closure making
+        // them inside it is not `Send` enough for `async_trait`.
+        let asking: Vec<_> = calls.into_iter().map(|call| self.batch(call)).collect();
+        let answered: Vec<Option<(Call<'static>, MediaContainer)>> = stream::iter(asking)
+            // In order, so merging them keeps one order however they end.
+            .buffered(BY_ID_AT_ONCE)
+            .try_collect()
+            .await?;
+        Ok((answered.into_iter().flatten().collect(), requests))
+    }
+
+    /// One request of [`Self::metadata_batches`]; `None` when Plex has
+    /// none of it.
+    async fn batch(
+        &self,
+        call: Call<'static>,
+    ) -> Result<Option<(Call<'static>, MediaContainer)>, CatalogError> {
+        match self.fetch(&call).await {
+            Ok(container) => Ok(Some((call, container))),
+            Err(CatalogError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The items `ids` name, in that order ([`Self::metadata_batches`]);
+    /// one gone, or in a section not served, is left out.
     #[tracing::instrument(
         target = "spoolframe_perf",
         name = "plex.by_id",
@@ -664,22 +775,8 @@ impl PlexCatalog {
     )]
     pub(crate) async fn by_id(&self, ids: &[MediaId]) -> Result<Vec<Item>, CatalogError> {
         let mut found: HashMap<MediaId, Item> = HashMap::with_capacity(ids.len());
-        let mut requests = 0_u32;
-        for chunk in ids.chunks(BY_ID) {
-            let keys: Vec<&str> = chunk
-                .iter()
-                .filter_map(|id| plex_key(id.namespace(), id.key(), id).ok())
-                .collect();
-            if keys.is_empty() {
-                continue;
-            }
-            let call = Call::get(format!("/library/metadata/{}", keys.join(","))).with_guids();
-            requests += 1;
-            let container = match self.fetch(&call).await {
-                Ok(container) => container,
-                Err(CatalogError::NotFound(_)) => continue,
-                Err(e) => return Err(e),
-            };
+        let (answered, requests) = self.metadata_batches(ids).await?;
+        for (call, container) in answered {
             let section = container.library_section_id.clone();
             for m in &container.metadata {
                 if !self.serves(m.library_section_id.as_ref().or(section.as_ref())) {
@@ -700,88 +797,199 @@ impl PlexCatalog {
     /// content ratings as the PMS lists them (it does not count them),
     /// and resolutions and ranges counted, a request each.
     ///
-    /// Its span's children are those requests, one after another: the
-    /// directories, then a count for each resolution class and range.
-    #[tracing::instrument(target = "spoolframe_perf", name = "plex.values", skip_all)]
+    /// Kept [`VALUES_KEPT_FOR`] by section, and asked for once by the
+    /// callers that miss together ([`Flights`]): every screen that filters
+    /// asks for them. An error is never kept.
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        name = "plex.values",
+        skip_all,
+        fields(cache = tracing::field::Empty, flight = tracing::field::Empty)
+    )]
     pub(crate) async fn values(&self, library: &Library) -> Result<ItemFilterValues, CatalogError> {
         let key = self.browsed_section(&library.id)?;
-        let browsing = self.section_sorting(&key).await?.browsing(library.kind);
+        let kept_by = (key.clone(), library.kind);
+        let span = tracing::Span::current();
+        if let Some(values) = self.sorting.kept_values(&kept_by) {
+            span.record("cache", "hit");
+            return Ok((*values).clone());
+        }
+        span.record("cache", "miss");
+        // The fill is shared by callers that may each stop waiting, so it
+        // owns what it reads with. A section's values are its own,
+        // whichever view asks: the view's sections were checked above.
+        let plex = self.unrestricted();
+        let sorting = self.sorting.clone();
+        let (id, kind, keep_as) = (library.id.clone(), library.kind, kept_by.clone());
+        let fill = async move {
+            let values = Arc::new(plex.asked_values(&key, &id, kind).await?);
+            sorting.keep_values(keep_as, values.clone());
+            Ok(values)
+        };
+        let fill = tracing::Instrument::in_current_span(fill);
+        let (answer, role) = self.sorting.filling.run(kept_by, 0, fill).await;
+        span.record("flight", role.as_str());
+        answer
+            .map(|values| (*values).clone())
+            .map_err(CatalogError::from_shared)
+    }
+
+    /// [`Self::values`] as Plex says them now. The section's sorts and
+    /// filters first; then its directories and its counts at once, at
+    /// most [`FACETS_AT_ONCE`] of this PMS's in flight, a resolution's
+    /// counts once its directory says which it has.
+    async fn asked_values(
+        &self,
+        key: &str,
+        library: &LibraryId,
+        kind: LibraryKind,
+    ) -> Result<ItemFilterValues, CatalogError> {
+        let browsing = self.section_sorting(key).await?.browsing(kind);
         let mut values = browsing.values();
         let offers = |part| browsing.filters.contains(&part);
-        let titles = |entries: Vec<Directory>| -> Vec<String> {
+        let titles = |entries: Vec<Directory>| -> Vec<Counted<String>> {
             let mut titles: Vec<String> = entries.into_iter().map(|d| d.title).collect();
             titles.sort_by_key(|t| t.to_lowercase());
             titles.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
             titles
+                .into_iter()
+                .map(|value| Counted { value, count: None })
+                .collect()
         };
-        let uncounted = |value| Counted { value, count: None };
-        if offers(FilterPart::Genres) {
-            values.genres = titles(self.directory(&key, "genre").await?)
-                .into_iter()
-                .map(uncounted)
-                .collect();
-        }
-        if offers(FilterPart::ContentRatings) {
-            values.content_ratings = titles(self.directory(&key, "contentRating").await?)
-                .into_iter()
-                .map(uncounted)
-                .collect();
-        }
-        if offers(FilterPart::Years) {
+        let genres = async {
+            if !offers(FilterPart::Genres) {
+                return Ok(None);
+            }
+            Ok(Some(titles(self.facet_directory(key, "genre").await?)))
+        };
+        let content_ratings = async {
+            if !offers(FilterPart::ContentRatings) {
+                return Ok(None);
+            }
+            Ok(Some(titles(
+                self.facet_directory(key, "contentRating").await?,
+            )))
+        };
+        let years = async {
+            if !offers(FilterPart::Years) {
+                return Ok(None);
+            }
             let mut years: Vec<u16> = self
-                .directory(&key, "year")
+                .facet_directory(key, "year")
                 .await?
                 .iter()
                 .filter_map(|d| decoded(&d.key).parse().ok())
                 .collect();
             years.sort_unstable_by(|a, b| b.cmp(a));
             years.dedup();
-            values.years = years
-                .into_iter()
-                .map(|value| Counted { value, count: None })
-                .collect();
-        }
-        if offers(FilterPart::Resolutions) {
+            Ok(Some(
+                years
+                    .into_iter()
+                    .map(|value| Counted { value, count: None })
+                    .collect(),
+            ))
+        };
+        let resolutions = async {
+            if !offers(FilterPart::Resolutions) {
+                return Ok(Vec::new());
+            }
             let present: Vec<String> = self
-                .directory(&key, "resolution")
+                .facet_directory(key, "resolution")
                 .await?
                 .into_iter()
                 .map(|d| decoded(&d.key))
                 .collect();
-            for class in [
+            let classes: Vec<(Resolution, Vec<Param>)> = [
                 Resolution::Uhd,
                 Resolution::FullHd,
                 Resolution::Hd,
                 Resolution::Sd,
-            ] {
+            ]
+            .into_iter()
+            .filter_map(|class| {
                 let plex = resolution_values(class, &present);
-                if plex.is_empty() {
-                    continue;
-                }
-                let count = self
-                    .count(&library.id, &key, &[("resolution".into(), plex.join(","))])
-                    .await?;
-                if count > 0 {
-                    values.resolutions.push(Counted {
-                        value: class,
-                        count: Some(count),
-                    });
-                }
-            }
-        }
+                (!plex.is_empty()).then(|| (class, vec![("resolution".into(), plex.join(","))]))
+            })
+            .collect();
+            let counting: Vec<_> = classes
+                .iter()
+                .map(|(_, params)| self.facet_count(library, key, params))
+                .collect();
+            let counts = futures_util::future::try_join_all(counting).await?;
+            Ok(classes
+                .iter()
+                .zip(counts)
+                .filter(|(_, count)| *count > 0)
+                .map(|((class, _), count)| Counted {
+                    value: *class,
+                    count: Some(count),
+                })
+                .collect())
+        };
         let dovi = browsing.dynamic_ranges.contains(&DynamicRange::DolbyVision);
-        let mut ranges_counted = Vec::new();
-        for range in &browsing.dynamic_ranges {
-            let count = self
-                .count(&library.id, &key, &ranges(&[*range], dovi))
-                .await?;
-            ranges_counted.push(Counted {
+        let range_params: Vec<Vec<Param>> = browsing
+            .dynamic_ranges
+            .iter()
+            .map(|range| ranges(&[*range], dovi))
+            .collect();
+        let range_counts = futures_util::future::try_join_all(
+            range_params
+                .iter()
+                .map(|params| self.facet_count(library, key, params))
+                .collect::<Vec<_>>(),
+        );
+        let (genres, content_ratings, years, resolutions, range_counts) =
+            futures_util::future::try_join5(
+                genres,
+                content_ratings,
+                years,
+                resolutions,
+                range_counts,
+            )
+            .await?;
+        if let Some(genres) = genres {
+            values.genres = genres;
+        }
+        if let Some(content_ratings) = content_ratings {
+            values.content_ratings = content_ratings;
+        }
+        if let Some(years) = years {
+            values.years = years;
+        }
+        values.resolutions = resolutions;
+        values.dynamic_ranges = browsing
+            .dynamic_ranges
+            .iter()
+            .zip(range_counts)
+            .map(|(range, count)| Counted {
                 value: *range,
                 count: Some(count),
-            });
-        }
-        values.dynamic_ranges = ranges_counted;
+            })
+            .collect();
         Ok(values)
+    }
+
+    /// One of the section's directories for its filter values, under the
+    /// PMS's [`FACETS_AT_ONCE`]: the permit is held for this request only.
+    async fn facet_directory(
+        &self,
+        key: &str,
+        which: &str,
+    ) -> Result<Vec<Directory>, CatalogError> {
+        let _permit = self.facets.acquire().await.expect("never closed");
+        self.directory(key, which).await
+    }
+
+    /// One count for the section's filter values, as
+    /// [`Self::facet_directory`].
+    async fn facet_count(
+        &self,
+        library: &LibraryId,
+        key: &str,
+        params: &[Param],
+    ) -> Result<u32, CatalogError> {
+        let _permit = self.facets.acquire().await.expect("never closed");
+        self.count(library, key, params).await
     }
 }
 

@@ -114,6 +114,11 @@ pub struct PlexCatalog {
     /// What each section sorts and filters by, as the PMS last said
     /// ([`browse`]): shared with the views of it, as `stats` is.
     sorting: Arc<browse::Sorting>,
+    /// How many requests for filter values ([`browse`]) are in flight to
+    /// this PMS at once, from every caller and every view of it: one
+    /// filter screen asks up to 11, and a client opening several asks
+    /// that again each.
+    facets: Arc<tokio::sync::Semaphore>,
 }
 
 /// An item fetched by ID: as Plex sent it, converted, and the library it
@@ -198,6 +203,7 @@ impl PlexCatalog {
             sections: None,
             stats: Arc::default(),
             sorting: Arc::default(),
+            facets: Arc::new(tokio::sync::Semaphore::new(browse::FACETS_AT_ONCE)),
         })
     }
 
@@ -232,6 +238,7 @@ impl PlexCatalog {
             sections: self.sections.clone(),
             stats: self.stats.clone(),
             sorting: self.sorting.clone(),
+            facets: self.facets.clone(),
         }
     }
 
@@ -336,8 +343,8 @@ impl PlexCatalog {
 
     /// One GET, with the token; the body (at most `limit` bytes) and its
     /// content type. Status codes become errors here. Each is counted and
-    /// timed (P3-14), in a span of its own that names the path, never the
-    /// token.
+    /// timed (P3-14), in a span of its own that names the route
+    /// ([`route`]), never an id or the token.
     async fn get_bytes(
         &self,
         call: &Call<'_>,
@@ -345,7 +352,8 @@ impl PlexCatalog {
         limit: usize,
     ) -> Result<(Vec<u8>, Option<String>), CatalogError> {
         use tracing::Instrument as _;
-        let span = tracing::info_span!("plex request", path = %call.path);
+        let (path, ids) = route(&call.path);
+        let span = tracing::info_span!("plex request", path = %path, ids);
         let started = std::time::Instant::now();
         let result = self.send(call, accept, limit).instrument(span).await;
         let failed = matches!(&result, Err(e) if !matches!(e, CatalogError::NotFound(_)));
@@ -860,6 +868,32 @@ fn origin(url: &Url) -> String {
     url.origin().ascii_serialization()
 }
 
+/// A PMS path as a span may name it: each segment of digits, or of digits
+/// joined by commas (a batch of rating keys), becomes `{id}`, and a query
+/// is dropped; with how many ids there were. A trace names no item: a
+/// by-id batch's path alone held about 200 rating keys.
+fn route(path: &str) -> (String, usize) {
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let mut ids = 0;
+    let segments: Vec<&str> = path
+        .split('/')
+        .map(|segment| {
+            let keys = segment.split(',');
+            if !segment.is_empty()
+                && keys
+                    .clone()
+                    .all(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+            {
+                ids += keys.count();
+                "{id}"
+            } else {
+                segment
+            }
+        })
+        .collect();
+    (segments.join("/"), ids)
+}
+
 /// The largest image passed on; posters and backgrounds are far smaller.
 pub(crate) const MAX_IMAGE_BYTES: usize = 32 << 20;
 
@@ -1304,6 +1338,36 @@ mod tests {
         ] {
             assert!(!is_image_path(key), "{key}");
         }
+    }
+
+    #[test]
+    fn a_by_id_batch_route_names_no_id() {
+        assert_eq!(
+            route("/library/metadata/223919,223920,17"),
+            ("/library/metadata/{id}".to_owned(), 3)
+        );
+    }
+
+    #[test]
+    fn a_section_listing_route_drops_its_key_and_query() {
+        assert_eq!(
+            route("/library/sections/12/all?type=1&X-Plex-Container-Start=0"),
+            ("/library/sections/{id}/all".to_owned(), 1)
+        );
+    }
+
+    #[test]
+    fn an_image_route_names_neither_item_nor_stamp() {
+        assert_eq!(
+            route("/library/metadata/134883/thumb/1786645049"),
+            ("/library/metadata/{id}/thumb/{id}".to_owned(), 2)
+        );
+    }
+
+    #[test]
+    fn a_route_without_ids_is_kept() {
+        assert_eq!(route("/:/progress"), ("/:/progress".to_owned(), 0));
+        assert_eq!(route("/"), ("/".to_owned(), 0));
     }
 
     #[test]
