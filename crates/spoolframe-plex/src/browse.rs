@@ -78,8 +78,10 @@ type Fixed = (&'static str, &'static str);
 pub(crate) const FACETS_AT_ONCE: usize = 4;
 
 /// How long a section's filter values are kept. A film added shows in
-/// them within this; nothing tells this server a section changed.
-const VALUES_KEPT_FOR: Duration = Duration::from_secs(60);
+/// them within this; nothing tells this server a section changed. Five
+/// minutes: they change only as a section does, and each library screen
+/// asks for them.
+const VALUES_KEPT_FOR: Duration = Duration::from_secs(300);
 
 /// How many sections' filter values are kept at most; the oldest goes
 /// first.
@@ -217,6 +219,11 @@ impl Sorting {
     }
 
     fn keep_values(&self, key: ValuesKey, values: Arc<ItemFilterValues>) {
+        self.keep_values_at(key, values, Instant::now());
+    }
+
+    /// Keep `values` as if asked for `at`: a test's way to old ones.
+    fn keep_values_at(&self, key: ValuesKey, values: Arc<ItemFilterValues>, at: Instant) {
         let mut kept = self.values();
         kept.retain(|_, (at, _)| at.elapsed() < VALUES_KEPT_FOR);
         if kept.len() >= VALUES_KEPT
@@ -227,7 +234,7 @@ impl Sorting {
         {
             kept.remove(&oldest);
         }
-        kept.insert(key, (Instant::now(), values));
+        kept.insert(key, (at, values));
     }
 }
 
@@ -1322,6 +1329,21 @@ mod tests {
         // And are let go at the next read.
         recent.note(&movies(6..=6), later);
         assert_eq!(recent.len(), 1);
+    }
+
+    /// A section's filter values are kept five minutes: still answered
+    /// two minutes on, gone past five.
+    #[test]
+    fn filter_values_are_kept_five_minutes() {
+        let sorting = Sorting::default();
+        let key = |section: &str| (section.to_owned(), LibraryKind::Movies);
+        let values = Arc::new(ItemFilterValues::default());
+        let two_minutes_ago = Instant::now() - Duration::from_secs(120);
+        sorting.keep_values_at(key("1"), values.clone(), two_minutes_ago);
+        assert!(sorting.kept_values(&key("1")).is_some());
+        let past_five = Instant::now() - VALUES_KEPT_FOR - Duration::from_secs(1);
+        sorting.keep_values_at(key("2"), values, past_five);
+        assert!(sorting.kept_values(&key("2")).is_none());
     }
 
     #[test]

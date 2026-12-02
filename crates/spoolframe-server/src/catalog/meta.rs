@@ -75,8 +75,21 @@ pub fn answered<T>(
 /// How long a merged walk is kept.
 pub const WALK_KEPT_FOR: Duration = Duration::from_secs(60);
 
+/// How long a whole merged walk past [`WALK_KEPT_FOR`] is still answered
+/// with, while it is walked again behind it ([`Lookup::Stale`]). A
+/// library in use then walks its sources in the background, not while a
+/// person waits. A partial walk is never answered with once past its
+/// time: it is walked again at once.
+pub const WALK_STALE_FOR: Duration = Duration::from_secs(600);
+
 /// How many merged walks are kept at most; the oldest goes first.
 const WALKS_KEPT: usize = 64;
+
+/// How many items the merged walks kept may list together; the oldest
+/// go first. A walk is kept up to [`WALK_STALE_FOR`], so without it a
+/// large library walked under many filters would hold hundreds of MiB.
+/// A walk that lists more on its own is not kept.
+const WALKS_HOLD: usize = 500_000;
 
 /// What a merged walk is kept by: the meta library, the sources the
 /// person may see in it (so one person's is never another's), and the
@@ -89,15 +102,27 @@ pub struct WalkKey {
 }
 
 /// Merged walks kept for [`WALK_KEPT_FOR`], a partial one less
-/// ([`Walk::kept_for`]), and the walks being made.
-#[derive(Default)]
+/// ([`Walk::kept_for`]), a whole one answered stale up to
+/// [`WALK_STALE_FOR`], and the walks being made.
 pub struct Walks {
     kept: Mutex<HashMap<WalkKey, Kept>>,
+    /// [`WALKS_HOLD`], but in tests.
+    hold: usize,
     /// The walks being made, so requests that miss together (a client's
     /// pages asked at once) walk every source once. The key holds the
     /// sources the person may see, so no one joins a walk of sources
     /// hidden from them.
     pub flights: Flights<WalkKey, Walk, CatalogError>,
+}
+
+impl Default for Walks {
+    fn default() -> Self {
+        Self {
+            kept: Mutex::default(),
+            hold: WALKS_HOLD,
+            flights: Flights::default(),
+        }
+    }
 }
 
 /// A merged walk, and when it was made.
@@ -107,6 +132,12 @@ fn fresh((at, walk): &Kept) -> bool {
     at.elapsed() < walk.kept_for(WALK_KEPT_FOR)
 }
 
+/// Whether a walk past its time may still be answered with: a whole one
+/// under [`WALK_STALE_FOR`].
+fn stale((at, walk): &Kept) -> bool {
+    walk.left_out.is_empty() && at.elapsed() < WALK_STALE_FOR
+}
+
 impl Walks {
     /// The walk kept for `key`, or why there is none; not counted, as a
     /// miss may turn out joined ([`super::lookups::after_flight`]).
@@ -114,6 +145,7 @@ impl Walks {
         match self.kept.lock().get(key) {
             None => Lookup::Miss,
             Some(kept) if fresh(kept) => Lookup::Hit(kept.1.clone()),
+            Some(kept) if stale(kept) => Lookup::Stale(kept.1.clone()),
             Some(_) => Lookup::Expired,
         }
     }
@@ -123,16 +155,27 @@ impl Walks {
     }
 
     /// Keep `walk` as if it were made `at`: a test's way to an old one.
-    fn keep_at(&self, key: WalkKey, walk: Arc<Walk>, at: Instant) {
+    pub(super) fn keep_at(&self, key: WalkKey, walk: Arc<Walk>, at: Instant) {
         let mut kept = self.kept.lock();
-        kept.retain(|_, k| fresh(k));
-        if kept.len() >= WALKS_KEPT
-            && let Some(oldest) = kept
+        kept.retain(|_, k| fresh(k) || stale(k));
+        // The walk it replaces is not answered with either.
+        kept.remove(&key);
+        let size = walk.items.len();
+        if size > self.hold {
+            return;
+        }
+        let mut held: usize = kept.values().map(|(_, w)| w.items.len()).sum();
+        while kept.len() >= WALKS_KEPT || held + size > self.hold {
+            let Some(oldest) = kept
                 .iter()
                 .min_by_key(|(_, (at, _))| *at)
                 .map(|(k, _)| k.clone())
-        {
-            kept.remove(&oldest);
+            else {
+                break;
+            };
+            if let Some((_, gone)) = kept.remove(&oldest) {
+                held -= gone.items.len();
+            }
         }
         kept.insert(key, (at, walk));
     }
@@ -193,6 +236,30 @@ pub fn common_browsing(all: Vec<Browsing>) -> Browsing {
         }
         common
     })
+}
+
+/// Whether a meta library's only source, browsed as `browsing` says,
+/// answers `query` page by page itself, rather than being walked: it
+/// sorts by `query`'s key and has every filter part asked (the Source part
+/// aside, which is the meta library's), and the query needs no watch
+/// state, or the source applies it given the viewer
+/// ([`WatchParts::InCatalog`]). A function of the query and the source
+/// alone, so every page of one query is answered the same way.
+pub fn answers_alone(browsing: &Browsing, query: &ItemQuery) -> bool {
+    let watch_state = !query.needs_viewer()
+        || (browsing.watch == WatchParts::InCatalog && query.viewer.is_some());
+    watch_state
+        && browsing
+            .refuses(Some(&query.sort), Some(&of_source(query).filter))
+            .is_none()
+}
+
+/// `query` as one of a meta library's sources is asked it: without the
+/// Source part, which is the meta library's and no source has.
+pub fn of_source(query: &ItemQuery) -> ItemQuery {
+    let mut each = query.clone();
+    each.filter.sources.clear();
+    each
 }
 
 /// The values every source's items have, each counted across them all;
@@ -361,14 +428,75 @@ mod tests {
         assert_eq!(walks.find(&walk_key("meta:movies")).outcome(), "hit");
     }
 
-    /// A merged walk past its minute is found expired, not missed: the
-    /// two cost the same walk, but only one says the minute is short.
+    /// A merged walk past its stale time is found expired, not missed:
+    /// the two cost the same walk, but only one says the time is short.
     #[test]
-    fn a_walk_past_its_minute_is_expired() {
+    fn a_walk_past_its_stale_time_is_expired() {
         let walks = Walks::default();
-        let long_ago = Instant::now() - WALK_KEPT_FOR - Duration::from_secs(1);
+        let long_ago = Instant::now() - WALK_STALE_FOR - Duration::from_secs(1);
         walks.keep_at(walk_key("meta:movies"), empty_walk(), long_ago);
         assert_eq!(walks.find(&walk_key("meta:movies")).outcome(), "expired");
+    }
+
+    /// A whole walk past its minute, under its stale time, is answered
+    /// stale; and kept as another walk is kept.
+    #[test]
+    fn a_whole_walk_past_its_minute_is_stale() {
+        let walks = Walks::default();
+        let a_while_ago = Instant::now() - WALK_KEPT_FOR - Duration::from_secs(1);
+        walks.keep_at(walk_key("meta:movies"), empty_walk(), a_while_ago);
+        walks.keep(walk_key("meta:shows"), empty_walk());
+        assert_eq!(walks.find(&walk_key("meta:movies")).outcome(), "stale");
+    }
+
+    /// A partial walk is never answered stale: past its few seconds it is
+    /// expired, so the source left out is asked again.
+    #[test]
+    fn a_partial_walk_is_never_stale() {
+        let walks = Walks::default();
+        let partial = Arc::new(Walk {
+            items: Vec::new(),
+            left_out: vec!["plex:cabin:1".parse().unwrap()],
+        });
+        let a_while_ago =
+            Instant::now() - spoolframe_catalog::PARTIAL_KEPT_FOR - Duration::from_secs(1);
+        walks.keep_at(walk_key("meta:movies"), partial, a_while_ago);
+        assert_eq!(walks.find(&walk_key("meta:movies")).outcome(), "expired");
+    }
+
+    /// A whole walk of `size` films.
+    fn walk_of(size: usize) -> Arc<Walk> {
+        Arc::new(Walk {
+            items: (0..size)
+                .map(|n| Listed {
+                    id: format!("plex:movie:{n}").parse().unwrap(),
+                    leaves: None,
+                    sort: None,
+                })
+                .collect(),
+            left_out: Vec::new(),
+        })
+    }
+
+    /// The walks kept list no more items together than their hold: the
+    /// oldest go to make room, and a walk larger than the hold is not
+    /// kept at all.
+    #[test]
+    fn the_walks_kept_stay_within_their_hold_the_oldest_going_first() {
+        let walks = Walks {
+            hold: 10,
+            ..Walks::default()
+        };
+        let ago = |secs| Instant::now() - Duration::from_secs(secs);
+        walks.keep_at(walk_key("meta:a"), walk_of(4), ago(3));
+        walks.keep_at(walk_key("meta:b"), walk_of(4), ago(2));
+        walks.keep_at(walk_key("meta:c"), walk_of(4), ago(1));
+        assert_eq!(walks.find(&walk_key("meta:a")).outcome(), "miss");
+        assert_eq!(walks.find(&walk_key("meta:b")).outcome(), "hit");
+        assert_eq!(walks.find(&walk_key("meta:c")).outcome(), "hit");
+        walks.keep(walk_key("meta:d"), walk_of(11));
+        assert_eq!(walks.find(&walk_key("meta:d")).outcome(), "miss");
+        assert_eq!(walks.find(&walk_key("meta:b")).outcome(), "hit");
     }
 
     /// Walks merge by what each item was sorted by; one with no value
@@ -444,6 +572,65 @@ mod tests {
             ..ItemFilterValues::default()
         };
         assert_eq!(union_values(vec![values]).sorts, [SortKey::Title]);
+    }
+
+    /// A one-source page is asked of the source when it sorts and filters
+    /// so itself; a watch-state part the server applies, a sort or a part
+    /// it lacks, are walked.
+    #[test]
+    fn a_source_answers_alone_only_what_it_sorts_and_filters_itself() {
+        use spoolframe_catalog::Viewer;
+        use spoolframe_types::{FilterPart, ItemFilter, WatchedState};
+        let plex = Browsing {
+            sorts: vec![SortKey::Title, SortKey::Added, SortKey::LastPlayed],
+            filters: vec![FilterPart::Watched, FilterPart::Genres],
+            dynamic_ranges: Vec::new(),
+            watch: WatchParts::ByServer,
+        };
+        let by = |key: SortKey, filter: ItemFilter| ItemQuery {
+            sort: ItemSort {
+                key,
+                descending: true,
+            },
+            filter,
+            viewer: None,
+        };
+        let genres = ItemFilter {
+            genres: vec!["Drama".into()],
+            sources: vec!["plex:1".parse().unwrap()],
+            ..ItemFilter::default()
+        };
+        let watched = ItemFilter {
+            watched: vec![WatchedState::Unwatched],
+            ..ItemFilter::default()
+        };
+        assert!(answers_alone(&plex, &ItemQuery::plain()));
+        assert!(answers_alone(&plex, &by(SortKey::Added, genres.clone())));
+        assert!(!answers_alone(
+            &plex,
+            &by(SortKey::Rating, ItemFilter::default())
+        ));
+        let years = ItemFilter {
+            year_from: Some(1990),
+            ..ItemFilter::default()
+        };
+        assert!(!answers_alone(&plex, &by(SortKey::Title, years)));
+        assert!(!answers_alone(
+            &plex,
+            &by(SortKey::LastPlayed, ItemFilter::default())
+        ));
+        assert!(!answers_alone(&plex, &by(SortKey::Title, watched.clone())));
+        let cache = Browsing {
+            watch: WatchParts::InCatalog,
+            ..plex
+        };
+        let mut theirs = by(SortKey::LastPlayed, watched);
+        assert!(!answers_alone(&cache, &theirs), "no viewer to apply it for");
+        theirs.viewer = Some(Viewer {
+            principal: "local:1".into(),
+            started_after_ms: 0,
+        });
+        assert!(answers_alone(&cache, &theirs));
     }
 
     /// A request's sources, resolved once: what it names of those listed,

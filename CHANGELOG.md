@@ -177,6 +177,33 @@
   during the open; it does not prove that this open waited, as another
   open on the connection may have sent them. `sdk.exchange` records `in_flight`, the other exchanges under
   way on the connection when it began.
+- Changed, server: a meta library page that takes in one source is
+  asked of that source as a page when the source can sort and filter it
+  itself: no watch-state filter or `last_played` sort (unless the source
+  applies them), and a sort and filter parts the source has. For Plex
+  that is one listing of the page, with its items. Before, the whole
+  section was listed (1.1 s for 812 items) and then the page's items
+  were asked for by id (another 280 to 590 ms). The items, their order
+  and the total are the same. A page with two sources or more, or that
+  needs watch state, is still cut from the merged walk. Which way a page
+  goes depends only on the query and its sources, so every page of one
+  query goes the same way. `meta.page` records `path`: `fast` or `walk`.
+- Changed, server: a meta library's merged walk past its minute, up to
+  10 minutes old, is answered at once, and each of its sources is walked
+  again once in the background; the next page has the new walk. Pages
+  asked meanwhile share that one walk. A walk again that fails keeps the
+  old one. A walk that left out a source is never answered past its 5
+  seconds, and a walk older than 10 minutes is made again before the
+  page answers, as before. So a library in use stops waiting for a cold
+  walk every minute; a film added to Plex can take up to 10 minutes to
+  show in a meta library page that is cut from a walk (one with several
+  sources, or by watch state). `spoolframe_walk_cache_lookups_total` has
+  a new `outcome`, `stale`, and `meta.walk` records `cache=stale`; the
+  background walk is a `meta.walk_again` span with its `flight` and
+  `outcome`. Walks by watch state are not answered stale.
+- Changed, server: a Plex library's filter values are kept for 5
+  minutes, not one. A film added to Plex shows in a filter's values
+  within those 5 minutes.
 
 ## 0.18.2
 

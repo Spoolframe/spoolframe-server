@@ -2501,6 +2501,41 @@ async fn paging_a_meta_library_walks_each_source_once() {
     assert_eq!(listings().await, first, "each page walked Tower again");
 }
 
+/// A meta library of one source is asked of Plex as a page: one listing
+/// of that page, with its items, and no walk of the whole section nor
+/// items asked for by id. The page is the same as before.
+#[tokio::test]
+async fn a_one_source_meta_library_asks_plex_once_a_page() {
+    let tower = pms("Tower", TOWER_SECTIONS, TOWER_FILMS).await;
+    let file = format!(
+        r#"plex {{ url = "{}"; }} libraries [ {{ name = "Films"; kind = "movies"; plex {{ server = "plex"; section = "1"; }} }} ]"#,
+        tower.uri()
+    );
+    let served = Served::start("meta-one-source", &file).await;
+    let client = served.server.client().await;
+    client
+        .hello_with_features(
+            spoolframe_types::Platform::Linux,
+            spoolframe_protocol::Feature::MetaLibraries.into(),
+        )
+        .await;
+    let session = client.login("alice", "correct horse").await;
+    let page = meta_items(&client, &session, 0, 20, None).await.unwrap();
+    assert_eq!(page, (vec!["plex:movie:11".to_owned()], 1));
+    let asked = tower.received_requests().await.unwrap();
+    let listings: Vec<_> = asked
+        .iter()
+        .filter(|r| r.url.path() == "/library/sections/1/all")
+        .collect();
+    assert_eq!(listings.len(), 1, "{listings:?}");
+    assert_eq!(listings[0].headers["X-Plex-Container-Size"], "20");
+    let by_id = asked
+        .iter()
+        .filter(|r| r.url.path().starts_with("/library/metadata/"))
+        .count();
+    assert_eq!(by_id, 0, "the page's items were asked for by id");
+}
+
 /// Pages of a meta library asked at once (a client's first screen and
 /// the next) wait for one walk of each source, and between them list
 /// every item once.

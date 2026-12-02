@@ -21,13 +21,16 @@ pub enum Lookup<T> {
     /// No fresh entry, but another caller was already walking for the
     /// key: this one waited for that walk rather than walk again.
     Joined,
+    /// An entry past the time it is fresh for but not yet too old to
+    /// answer with, while one walk for the key is made again behind it.
+    Stale(T),
 }
 
 impl<T> Lookup<T> {
     pub fn hit(self) -> Option<T> {
         match self {
             Self::Hit(value) => Some(value),
-            Self::Miss | Self::Expired | Self::Joined => None,
+            Self::Miss | Self::Expired | Self::Joined | Self::Stale(_) => None,
         }
     }
 
@@ -38,6 +41,7 @@ impl<T> Lookup<T> {
             Self::Miss => "miss",
             Self::Expired => "expired",
             Self::Joined => "joined",
+            Self::Stale(_) => "stale",
         }
     }
 
@@ -47,6 +51,7 @@ impl<T> Lookup<T> {
             Self::Miss => 1,
             Self::Expired => 2,
             Self::Joined => 3,
+            Self::Stale(_) => 4,
         }
     }
 }
@@ -69,12 +74,12 @@ impl WalkCache {
     }
 }
 
-pub const OUTCOMES: [&str; 4] = ["hit", "miss", "expired", "joined"];
+pub const OUTCOMES: [&str; 5] = ["hit", "miss", "expired", "joined", "stale"];
 
 /// Lookups by cache, then by outcome in [`OUTCOMES`]' order.
-static LOOKUPS: [[AtomicU64; 4]; 2] = [
-    [const { AtomicU64::new(0) }; 4],
-    [const { AtomicU64::new(0) }; 4],
+static LOOKUPS: [[AtomicU64; 5]; 2] = [
+    [const { AtomicU64::new(0) }; 5],
+    [const { AtomicU64::new(0) }; 5],
 ];
 
 /// What a lookup that walked or waited counts as: [`Lookup::Joined`]

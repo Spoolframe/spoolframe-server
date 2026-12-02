@@ -1420,8 +1420,9 @@ impl Metrics {
             help: "Lookups in the walk caches, by cache (meta: a meta library's merged walk; \
                    watch: a walk filtered or sorted by watch state) and outcome (hit; miss: \
                    never kept or let go; expired: kept, past its time; joined: waited for the \
-                   walk another request had started). A miss or an expired lookup walks every \
-                   source again.",
+                   walk another request had started; stale: answered with a meta walk past its \
+                   minute, while it is walked again in the background). A miss or an expired \
+                   lookup walks every source again.",
             kind: Kind::Counter,
             samples: crate::catalog::lookups::counts()
                 .into_iter()
@@ -1673,7 +1674,7 @@ mod tests {
             .collect();
         let mut expected = Vec::new();
         for cache in ["meta", "watch"] {
-            for outcome in ["hit", "miss", "expired", "joined"] {
+            for outcome in ["hit", "miss", "expired", "joined", "stale"] {
                 expected.push(format!(
                     "spoolframe_walk_cache_lookups_total{{cache=\"{cache}\",outcome=\"{outcome}\"}}"
                 ));

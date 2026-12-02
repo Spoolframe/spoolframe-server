@@ -371,6 +371,13 @@ impl Composite {
     /// `titleSort` collation), and the merge keeps it, so pages neither
     /// repeat nor skip an item and agree with the walk a watch-state sort
     /// pages through.
+    ///
+    /// A query of one source that the source sorts and filters itself is
+    /// asked of it page by page instead (`path=fast`): a merge of one walk
+    /// is that walk, so the page is the same, without walking the whole
+    /// source and then asking for the page's items by id. Which way a
+    /// page goes depends only on the query and its sources, so every page
+    /// of one query goes the same way.
     #[tracing::instrument(
         target = "spoolframe_perf",
         name = "meta.page",
@@ -378,6 +385,7 @@ impl Composite {
         fields(
             offset = page.offset,
             limit = page.limit,
+            path = tracing::field::Empty,
             total = tracing::field::Empty,
             returned = tracing::field::Empty,
         )
@@ -388,9 +396,34 @@ impl Composite {
         query: &ItemQuery,
         page: Page,
     ) -> Result<ItemPage, CatalogError> {
-        let walked = self.meta_walk(library, query).await?;
+        let sources = self.walked_sources(library, query).await?;
+        let span = tracing::Span::current();
+        if let Some(source) = self.answers_alone(&sources, query).await? {
+            span.record("path", "fast");
+            let answer = self
+                .query_items(&source.id, &meta::of_source(query), page)
+                .await?;
+            span.record("total", answer.total);
+            span.record("returned", answer.items.len());
+            return Ok(answer);
+        }
+        span.record("path", "walk");
+        self.walk_page(library, sources, query, page).await
+    }
+
+    /// A page of meta library `library` cut from its `sources`' merged
+    /// walk ([`Self::walk_of`]), then those items asked for by id.
+    async fn walk_page(
+        &self,
+        library: &LibraryId,
+        sources: Vec<Library>,
+        query: &ItemQuery,
+        page: Page,
+    ) -> Result<ItemPage, CatalogError> {
+        let span = tracing::Span::current();
+        let walked = self.walk_of(library, sources, query).await?;
         let total = u32::try_from(walked.items.len()).unwrap_or(u32::MAX);
-        tracing::Span::current().record("total", total);
+        span.record("total", total);
         let ids: Vec<MediaId> = walked
             .items
             .iter()
@@ -403,7 +436,7 @@ impl Composite {
         } else {
             self.items_by_id(&ids).await?
         };
-        tracing::Span::current().record("returned", items.len());
+        span.record("returned", items.len());
         Ok(ItemPage {
             items,
             total,
@@ -411,7 +444,47 @@ impl Composite {
         })
     }
 
+    /// The sources meta library `library` takes in for `query`: those its
+    /// Source part names, else all this view sees.
+    async fn walked_sources(
+        &self,
+        library: &LibraryId,
+        query: &ItemQuery,
+    ) -> Result<Vec<Library>, CatalogError> {
+        let Some(kind) = library.meta_kind() else {
+            return Err(CatalogError::NotFound(library.to_string()));
+        };
+        self.meta_sources(kind, &meta::SourceSel::of(&query.filter.sources))
+            .await
+    }
+
+    /// The one source of `sources`, when it sorts and filters `query`
+    /// itself ([`meta::answers_alone`]): asked by its [`Catalog::browsing`],
+    /// never by what kind of catalog it is.
+    async fn answers_alone<'a>(
+        &self,
+        sources: &'a [Library],
+        query: &ItemQuery,
+    ) -> Result<Option<&'a Library>, CatalogError> {
+        let [source] = sources else {
+            return Ok(None);
+        };
+        let browsing = self.browsing(source).await?;
+        Ok(meta::answers_alone(&browsing, query).then_some(source))
+    }
+
     /// Meta library `library`'s sources walked as `query` asks and
+    /// merged ([`Self::walk_of`]).
+    async fn meta_walk(
+        &self,
+        library: &LibraryId,
+        query: &ItemQuery,
+    ) -> Result<Arc<Walk>, CatalogError> {
+        let sources = self.walked_sources(library, query).await?;
+        self.walk_of(library, sources, query).await
+    }
+
+    /// Meta library `library`'s `sources` walked as `query` asks and
     /// merged: kept a minute for the sources this view sees, a partial
     /// walk (a source left out) only [`spoolframe_catalog::PARTIAL_KEPT_FOR`].
     /// Requests that miss together wait for one walk
@@ -428,17 +501,12 @@ impl Composite {
             left_out = tracing::field::Empty,
         )
     )]
-    async fn meta_walk(
+    async fn walk_of(
         &self,
         library: &LibraryId,
+        sources: Vec<Library>,
         query: &ItemQuery,
     ) -> Result<Arc<Walk>, CatalogError> {
-        let Some(kind) = library.meta_kind() else {
-            return Err(CatalogError::NotFound(library.to_string()));
-        };
-        let sources = self
-            .meta_sources(kind, &meta::SourceSel::of(&query.filter.sources))
-            .await?;
         let key = meta::WalkKey {
             library: library.to_string(),
             sources: sources.iter().map(|s| s.id.to_string()).collect(),
@@ -447,22 +515,21 @@ impl Composite {
         let span = tracing::Span::current();
         span.record("sources", key.sources.len());
         let found = self.walks.find(&key);
-        if let Some(walk) = found.clone().hit() {
-            let hit = lookups::counted(WalkCache::Meta, found);
-            span.record("cache", hit.outcome());
+        let kept = match &found {
+            lookups::Lookup::Hit(walk) => Some((walk.clone(), false)),
+            lookups::Lookup::Stale(walk) => Some((walk.clone(), true)),
+            _ => None,
+        };
+        if let Some((walk, stale)) = kept {
+            let counted = lookups::counted(WalkCache::Meta, found);
+            span.record("cache", counted.outcome());
             span.record("entries", walk.items.len());
+            if stale {
+                self.walk_again(key, sources, query.clone());
+            }
             return Ok(walk);
         }
-        // The walk is shared by requests that may each stop waiting, so
-        // it owns what it walks with: this view, which is a few Arcs.
-        let this = self.clone();
-        let (keep_as, query) = (key.clone(), query.clone());
-        let walk = async move {
-            let merged = this.merged_walk(sources, &query).await?;
-            this.walks.keep(keep_as, merged.clone());
-            Ok(merged)
-        }
-        .in_current_span();
+        let walk = self.filling(key.clone(), sources, query.clone());
         // No generation: what a merged walk reads changes with the
         // sources, which are in its key.
         let (answer, role) = self.walks.flights.run(key, 0, walk).await;
@@ -475,17 +542,71 @@ impl Composite {
         Ok(walk)
     }
 
+    /// `sources` walked and merged as `query` asks, and kept under `key`:
+    /// a walk's fill, which [`meta::Walks::flights`] shares. It owns what
+    /// it walks with (this view, which is a few Arcs), as the requests
+    /// that share it may each stop waiting.
+    fn filling(
+        &self,
+        key: meta::WalkKey,
+        sources: Vec<Library>,
+        query: ItemQuery,
+    ) -> impl Future<Output = Result<Arc<Walk>, CatalogError>> + Send + 'static {
+        let this = self.clone();
+        async move {
+            let merged = this.merged_walk(sources, &query).await?;
+            this.walks.keep(key, merged.clone());
+            Ok(merged)
+        }
+        .in_current_span()
+    }
+
+    /// The walk kept under `key`, answered stale, walked again on a task
+    /// of its own, so no request waits for it. One walk a key: a task
+    /// that finds a walk for it under way joins it
+    /// ([`meta::Walks::flights`]), and one that finds it walked again
+    /// already does nothing. A walk that fails keeps the stale one, to be
+    /// answered with until [`meta::WALK_STALE_FOR`]; one that leaves out a
+    /// source is kept as it would be by any request. The task needs no
+    /// person's scope: this view is already theirs, and the key holds the
+    /// sources it sees.
+    fn walk_again(&self, key: meta::WalkKey, sources: Vec<Library>, query: ItemQuery) {
+        let this = self.clone();
+        let span = tracing::info_span!(
+            target: PERF,
+            parent: None,
+            "meta.walk_again",
+            flight = tracing::field::Empty,
+            outcome = tracing::field::Empty,
+        );
+        span.follows_from(tracing::Span::current());
+        tokio::spawn(
+            async move {
+                let span = tracing::Span::current();
+                if this.walks.find(&key).hit().is_some() {
+                    span.record("outcome", "fresh");
+                    return;
+                }
+                let fill = this.filling(key.clone(), sources, query);
+                let (answer, role) = this.walks.flights.run(key, 0, fill).await;
+                span.record("flight", role.as_str());
+                let answer = answer.map_err(CatalogError::from_shared);
+                span.record("outcome", outcome(&answer));
+                if let Err(e) = answer {
+                    tracing::warn!(error = %e, "a meta library's walk was not made again: the stale one stays");
+                }
+            }
+            .instrument(span),
+        );
+    }
+
     /// `sources` each walked as `query` asks, at once, and merged.
     async fn merged_walk(
         &self,
         sources: Vec<Library>,
         query: &ItemQuery,
     ) -> Result<Arc<Walk>, CatalogError> {
-        // A source is asked without the Source part: it is the meta
-        // library's, which no source has.
-        let mut each = query.clone();
-        each.filter.sources.clear();
-        let each = &each;
+        let each = &meta::of_source(query);
         let asked = sources.into_iter().map(|source| {
             let span = tracing::info_span!(
                 target: PERF,
@@ -1424,6 +1545,9 @@ fn outcome<T>(answer: &Result<T, CatalogError>) -> &'static str {
         Err(_) => "err",
     }
 }
+
+#[cfg(test)]
+mod meta_tests;
 
 #[cfg(test)]
 mod tests {
