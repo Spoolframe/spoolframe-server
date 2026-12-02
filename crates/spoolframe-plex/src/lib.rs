@@ -15,6 +15,7 @@ pub mod check;
 mod convert;
 pub mod gdm;
 pub mod inspect;
+mod kept;
 pub mod paths;
 pub mod playlists;
 mod redirect;
@@ -43,6 +44,7 @@ use spoolframe_types::{
 use url::Url;
 
 pub use crate::check::{Failures, LibraryPaths, Scope};
+pub use crate::kept::KeptItems;
 pub use crate::paths::{PathMap, PathMapping};
 pub use crate::stats::{RequestCounts, RequestStats};
 pub use crate::watch::PlexWatch;
@@ -119,6 +121,9 @@ pub struct PlexCatalog {
     /// filter screen asks up to 11, and a client opening several asks
     /// that again each.
     facets: Arc<tokio::sync::Semaphore>,
+    /// The items read lately ([`kept`]), shared with the views of it:
+    /// each view checks it serves an item's section before it uses one.
+    items: Arc<KeptItems>,
 }
 
 /// An item fetched by ID: as Plex sent it, converted, and the library it
@@ -204,6 +209,7 @@ impl PlexCatalog {
             stats: Arc::default(),
             sorting: Arc::default(),
             facets: Arc::new(tokio::sync::Semaphore::new(browse::FACETS_AT_ONCE)),
+            items: Arc::default(),
         })
     }
 
@@ -239,6 +245,7 @@ impl PlexCatalog {
             stats: self.stats.clone(),
             sorting: self.sorting.clone(),
             facets: self.facets.clone(),
+            items: self.items.clone(),
         }
     }
 
@@ -307,6 +314,12 @@ impl PlexCatalog {
     /// slash.
     pub fn base_url(&self) -> &str {
         &self.base
+    }
+
+    /// The items read lately, which this catalog and every view of it
+    /// share: their limit, and forgetting them as the catalog is replaced.
+    pub fn kept_items(&self) -> &KeptItems {
+        &self.items
     }
 
     /// What this PMS's requests did so far (P3-14).
@@ -974,11 +987,12 @@ impl Catalog for PlexCatalog {
             ("X-Plex-Container-Start", page.offset.to_string()),
             ("X-Plex-Container-Size", page.limit.to_string()),
         ];
+        let began = self.listing_began();
         let container = self.fetch(&call).await?;
         let total = container
             .total_size
             .ok_or_else(|| self.backend(&call, None, "listing has no totalSize".into()))?;
-        let items = self.items_of(&call, &container.metadata)?;
+        let items = self.items_listed(&call, key, &container.metadata, began)?;
         let facts = container.metadata.iter().map(browse::facts).collect();
         Ok((ItemPage::whole(items, total), facts))
     }

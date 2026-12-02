@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use spoolframe_protocol::recently_played::RecentCard;
 use spoolframe_types::{Item, MediaId, RecentMusicMode, RecentShowsMode};
+use tracing::Instrument as _;
 
 use super::people::Names;
 use super::{CATALOG_FETCHES, Playlists, PlaylistsError};
@@ -27,6 +28,13 @@ const SEASON_BACKFILL: u32 = 200;
 enum Found {
     Playlist(String),
     Item(Item),
+}
+
+/// What a playlist's card is made with, read once for the row.
+struct Held<'a> {
+    seen: &'a HashMap<String, PlaylistRow>,
+    pins: &'a [String],
+    names: &'a Names,
 }
 
 impl Playlists {
@@ -77,6 +85,7 @@ impl Playlists {
             .map(|card| self.find(actor, card, &seen))
             .buffered(CATALOG_FETCHES)
             .try_collect()
+            .instrument(tracing::info_span!(target: "spoolframe_perf", "row.find"))
             .await?;
         // A season looked up from an older play may be one listed already,
         // at a newer play: it shows there.
@@ -106,25 +115,52 @@ impl Playlists {
         } else {
             (Vec::new(), Names::default())
         };
-        let mut cards = Vec::with_capacity(found.len());
-        for found in found {
-            cards.push(match found {
-                Found::Playlist(id) => {
-                    let row = &seen[&id];
-                    let pinned = pins.iter().position(|p| *p == id).map(|n| n as u32);
-                    let playlist = self.summarized(actor, row, pinned, &names).await?;
-                    RecentCard::Playlist { playlist }
-                }
-                Found::Item(Item::Movie(movie)) => RecentCard::Movie { movie },
-                Found::Item(Item::Show(show)) => RecentCard::Show { show },
-                Found::Item(Item::Season(season)) => RecentCard::Season { season },
-                Found::Item(Item::Episode(episode)) => RecentCard::Episode { episode },
-                Found::Item(Item::Album(album)) => RecentCard::Album { album },
-                Found::Item(Item::Track(track)) => RecentCard::Track { track },
-                Found::Item(Item::Artist(_)) => continue,
-            });
-        }
-        Ok(cards)
+        // A playlist's card waits on its cover, a catalog read of each of
+        // its first items: the cards are made a few at once, in order.
+        let playlists = found
+            .iter()
+            .filter(|f| matches!(f, Found::Playlist(_)))
+            .count();
+        let held = Held {
+            seen: &seen,
+            pins: &pins,
+            names: &names,
+        };
+        let cards: Vec<Option<RecentCard>> = stream::iter(found)
+            .map(|found| self.card(actor, found, &held))
+            .buffered(CATALOG_FETCHES)
+            .try_collect()
+            .instrument(tracing::info_span!(
+                target: "spoolframe_perf",
+                "row.playlists",
+                cards = playlists
+            ))
+            .await?;
+        Ok(cards.into_iter().flatten().collect())
+    }
+
+    /// `found` as its card; `None` for an artist, which has none.
+    async fn card(
+        &self,
+        actor: &Actor,
+        found: Found,
+        held: &Held<'_>,
+    ) -> Result<Option<RecentCard>, PlaylistsError> {
+        Ok(Some(match found {
+            Found::Playlist(id) => {
+                let row = &held.seen[&id];
+                let pinned = held.pins.iter().position(|p| *p == id).map(|n| n as u32);
+                let playlist = self.summarized(actor, row, pinned, held.names).await?;
+                RecentCard::Playlist { playlist }
+            }
+            Found::Item(Item::Movie(movie)) => RecentCard::Movie { movie },
+            Found::Item(Item::Show(show)) => RecentCard::Show { show },
+            Found::Item(Item::Season(season)) => RecentCard::Season { season },
+            Found::Item(Item::Episode(episode)) => RecentCard::Episode { episode },
+            Found::Item(Item::Album(album)) => RecentCard::Album { album },
+            Found::Item(Item::Track(track)) => RecentCard::Track { track },
+            Found::Item(Item::Artist(_)) => return Ok(None),
+        }))
     }
 
     /// Keep the season of `actor`'s plays of episodes that kept none, at
@@ -132,6 +168,12 @@ impl Playlists {
     /// write: so the row groups them by season, and its limit counts
     /// cards, not plays of one season. An episode not served now stays
     /// as it is, and shows its own season if it is ever found.
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        name = "row.backfill",
+        skip_all,
+        fields(items = tracing::field::Empty)
+    )]
     async fn backfill_seasons(&self, actor: &Actor) -> Result<(), PlaylistsError> {
         let episodes = self
             .store
@@ -140,24 +182,25 @@ impl Playlists {
         if episodes.is_empty() {
             return Ok(());
         }
-        let found: Vec<Option<(String, String)>> = stream::iter(episodes)
-            .map(|episode| async move {
-                let Ok(id) = episode.parse::<MediaId>() else {
-                    return Ok(None);
-                };
-                match self.catalog.item(&id).await {
-                    Ok(found) => Ok(match found.item {
-                        Item::Episode(e) => Some((episode, e.season_id.to_string())),
-                        _ => None,
-                    }),
-                    Err(e) if crate::client::unserved(&e) => Ok(None),
-                    Err(e) => Err(PlaylistsError::from(e)),
-                }
+        tracing::Span::current().record("items", episodes.len());
+        let (episodes, ids): (Vec<String>, Vec<MediaId>) = episodes
+            .into_iter()
+            .filter_map(|episode| {
+                let id = episode.parse::<MediaId>().ok()?;
+                Some((episode, id))
             })
-            .buffered(CATALOG_FETCHES)
-            .try_collect()
-            .await?;
-        let seasons: Vec<(String, String)> = found.into_iter().flatten().collect();
+            .unzip();
+        // At one go: a Plex server's episodes in one request.
+        let found = self.catalog.items_kept(&ids).await;
+        let mut seasons: Vec<(String, String)> = Vec::new();
+        for (episode, found) in episodes.into_iter().zip(found) {
+            match found {
+                Ok((Item::Episode(e), _)) => seasons.push((episode, e.season_id.to_string())),
+                Ok(_) => {}
+                Err(e) if crate::client::unserved(&e) => {}
+                Err(e) => return Err(PlaylistsError::from(e)),
+            }
+        }
         self.store
             .note_play_seasons(actor.principal, &seasons)
             .await?;

@@ -1749,15 +1749,29 @@ pub struct CatalogConfig {
     /// The most the replies may take, in MiB; 64 if left out.
     #[ucl(default)]
     pub memory_mb: Option<u64>,
+    /// The most the items read from each Plex server, kept five minutes,
+    /// may take, in MiB; 32 if left out.
+    #[ucl(default)]
+    pub items_memory_mb: Option<u64>,
 }
 
 impl CatalogConfig {
     /// A quarter of the 256 MiB the caches' memory tiers take by default.
     pub const DEFAULT_MEMORY_MB: u64 = 64;
 
+    /// Each Plex server's items read lately.
+    pub const DEFAULT_ITEMS_MEMORY_MB: u64 = 32;
+
     /// The replies' limit in bytes.
     pub fn memory_bytes(&self) -> u64 {
         self.memory_mb.unwrap_or(Self::DEFAULT_MEMORY_MB) << 20
+    }
+
+    /// Each Plex server's items' limit in bytes.
+    pub fn items_memory_bytes(&self) -> u64 {
+        self.items_memory_mb
+            .unwrap_or(Self::DEFAULT_ITEMS_MEMORY_MB)
+            << 20
     }
 }
 

@@ -748,6 +748,24 @@ async fn a_look_at_a_second_copy_after_the_cache_asks_again() {
     assert_eq!(h.catalog.take_calls(&first), ["external_ids"]);
 }
 
+/// Continue watching, Next up and Recently added are read from the
+/// catalog at once: each one's first catalog call is held until all
+/// three are in flight. One after another, there is never more than one.
+#[tokio::test]
+async fn home_reads_its_three_rows_at_once() {
+    let h = harness("home-at-once").await;
+    let film = movie().id().clone();
+    h.progress(h.alice, &film, 600).await;
+    h.mark(h.alice, episode("12", "11", 1, 1).id(), true).await;
+    let gate = crate::test_support::Gate::new(3);
+    h.catalog.hold(gate.clone());
+    let home = h.home(h.alice).await;
+    assert_eq!(gate.most(), 3);
+    assert_eq!(ids(&home.continue_watching), [film.to_string()]);
+    assert_eq!(ids(&home.next_up), ["plex:episode:13"]);
+    assert_eq!(ids(&home.recently_added), [film.to_string()]);
+}
+
 #[tokio::test]
 async fn home_lists_recently_added() {
     let h = harness("recent").await;

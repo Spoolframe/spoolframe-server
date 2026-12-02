@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::{StreamExt, TryStreamExt, stream};
+use tracing::Instrument as _;
 
 use spoolframe_catalog::{Catalog, CatalogError, Reach};
 use spoolframe_media::Prober;
@@ -1040,27 +1041,21 @@ impl Watch {
             .into_iter()
             .filter_map(|id| id.parse::<MediaId>().ok())
             .collect();
-        let found: Vec<(MediaId, Result<_, CatalogError>)> = stream::iter(ids)
-            .map(|id| async move {
-                let item = self.catalog.item_kept(&id).await;
-                (id, item)
-            })
-            .buffered(CATALOG_FETCHES)
-            .collect()
-            .await;
+        // At one go: a Plex server's films and episodes in one request.
+        let found = self.catalog.items_kept(&ids).await;
         let mut items = Vec::new();
         let mut unavailable = Vec::new();
-        for (id, item) in found {
+        for (id, item) in ids.into_iter().zip(found) {
             match item {
                 // A paired server's item whose pair or library went stays,
                 // as no longer available (P8-02).
                 Ok((found, Reach::Gone)) => {
                     if federated {
-                        items.push(found.item);
+                        items.push(found);
                         unavailable.push(id);
                     }
                 }
-                Ok((found, _)) => items.push(found.item),
+                Ok((found, _)) => items.push(found),
                 Err(CatalogError::NotFound(_) | CatalogError::NotServed(_)) => {}
                 Err(e) if is_down(&e) => {
                     tracing::warn!(item = %id, error = %e, "{list}: left out");
@@ -1092,25 +1087,35 @@ impl Watch {
         // Cards removed (P1-22): movies and episodes, each by its own id.
         let hidden = self.store.hidden(principal).await?;
         let min = ms(self.rules().started_after);
-        // As many more as are hidden, so the row stays full.
-        let wanted = (ROW + hidden.len()) as u32;
-        let ids: Vec<String> = self
-            .store
-            .in_progress(principal, min, wanted, federated)
-            .await?
-            .into_iter()
-            .map(|row| row.media_id)
-            .filter(|id| !hidden.contains(id))
-            .collect();
-        // An item gone from the catalog, or in a library not served now,
-        // drops out of the row; so does one whose Plex server is down
-        // (P3-11), until it is back, while the others still show.
-        let (mut continue_watching, mut unavailable) = self
-            .look_up_kept(ids, "Continue watching", federated)
-            .await?;
+        // The three rows at once: none needs another, and each reads the
+        // store and then the catalog, a wave of Plex requests or more.
+        let continuing = async {
+            // As many more as are hidden, so the row stays full.
+            let wanted = (ROW + hidden.len()) as u32;
+            let ids: Vec<String> = self
+                .store
+                .in_progress(principal, min, wanted, federated)
+                .await?
+                .into_iter()
+                .map(|row| row.media_id)
+                .filter(|id| !hidden.contains(id))
+                .collect();
+            // An item gone from the catalog, or in a library not served
+            // now, drops out of the row; so does one whose Plex server is
+            // down (P3-11), until it is back, while the others still show.
+            self.look_up_kept(ids, "Continue watching", federated).await
+        }
+        .instrument(tracing::info_span!(target: "spoolframe_perf", "home.continue"));
+        let recently_added =
+            async { Ok::<_, WatchError>(self.catalog.recently_added(ROW as u32).await?) }
+                .instrument(tracing::info_span!(target: "spoolframe_perf", "home.recently_added"));
+        let ((mut continue_watching, mut unavailable), mut next_up, recently_added) = tokio::try_join!(
+            continuing,
+            self.next_up(principal, federated),
+            recently_added
+        )?;
         continue_watching.truncate(ROW);
         unavailable.retain(|id| continue_watching.iter().any(|item| item.id() == id));
-        let mut next_up = self.next_up(principal, federated).await?;
         // One row per show: while an episode of a show is in progress, the
         // show is in Continue watching and has nothing in Next up. Every
         // episode in progress counts, not only the ones the row has room
@@ -1140,7 +1145,6 @@ impl Watch {
             }
             _ => true,
         });
-        let recently_added = self.catalog.recently_added(ROW as u32).await?;
         let mut home = HomeScreen {
             continue_watching,
             next_up,
@@ -1163,6 +1167,12 @@ impl Watch {
     /// show through the catalog, so it covers recent shows only, and is
     /// cached briefly.
     /// A paired server's shows only when `federated` (P8-02).
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        name = "home.next_up",
+        skip_all,
+        fields(kept = false, shows = tracing::field::Empty)
+    )]
     async fn next_up(
         &self,
         principal: Principal,
@@ -1172,6 +1182,7 @@ impl Watch {
         if let Some((at, items)) = self.next_up.lock().get(&key)
             && self.since(*at) < self.rules().next_up_cache
         {
+            tracing::Span::current().record("kept", true);
             return Ok(items.clone());
         }
         let since = self.store.now() - self.rules().next_up_window.as_secs() as i64;
@@ -1182,6 +1193,7 @@ impl Watch {
             .into_iter()
             .filter_map(|show| show.parse::<MediaId>().ok())
             .collect();
+        tracing::Span::current().record("shows", shows.len());
         let mut next = Vec::new();
         let mut found = stream::iter(shows)
             .map(|show_id| async move {

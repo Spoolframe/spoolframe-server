@@ -14,6 +14,7 @@ pub mod scope;
 use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
@@ -21,7 +22,7 @@ use spoolframe_catalog::{
     Browsing, Catalog, CatalogError, Facts, Found, Image, ItemFile, ItemPage, ItemQuery,
     ItemWithChildren, Page, PreviewFrames, Reach, SearchQuery,
 };
-use spoolframe_plex::PlexCatalog;
+use spoolframe_plex::{KeptItems, PlexCatalog};
 use spoolframe_types::{
     ArtworkId, Item, ItemFilterValues, Library, LibraryId, MediaId, MediaKind, Namespace, PersonId,
 };
@@ -29,7 +30,10 @@ use spoolframe_types::{
 pub use composite::{Composite, PlexSource, Served, Synced};
 pub use replies::{Invalidated, Replies};
 
+use futures_util::StreamExt as _;
 use replies::{Call, Reply};
+use spoolframe_catalog::ITEMS_KEPT_AT_ONCE;
+use tracing::Instrument as _;
 
 /// The libraries now, if there are any. Every call without them is
 /// [`CatalogError::NotSetUp`].
@@ -57,6 +61,9 @@ struct Shared {
     hook: OnceLock<Hook>,
     /// Replies kept for a short while; forgotten at each replace.
     replies: Replies,
+    /// The limit of each Plex server's items read lately
+    /// ([`spoolframe_plex::KeptItems`]): set on each composite served.
+    items_limit: AtomicU64,
     /// The composite now without each set of hidden sources asked for so
     /// far; cleared as `now` changes. Locked before `now` wherever both
     /// are, so a scope is never made of a composite already replaced.
@@ -83,6 +90,10 @@ impl Default for LiveCatalog {
 
 impl LiveCatalog {
     pub fn new(now: Option<Arc<Composite>>) -> Self {
+        let items_limit = crate::config::CatalogConfig::DEFAULT_ITEMS_MEMORY_MB << 20;
+        if let Some(now) = &now {
+            items_of(now, |items| items.set_limit(items_limit));
+        }
         Self {
             shared: Arc::new(Shared {
                 now: RwLock::new(now),
@@ -90,9 +101,19 @@ impl LiveCatalog {
                 replaced: tokio::sync::watch::Sender::new(0),
                 hook: OnceLock::new(),
                 replies: Replies::new(crate::config::CatalogConfig::DEFAULT_MEMORY_MB << 20),
+                items_limit: AtomicU64::new(items_limit),
                 scoped: Mutex::default(),
             }),
             hidden: None,
+        }
+    }
+
+    /// Change the limit of each Plex server's items read lately, now and
+    /// for each composite that replaces this one.
+    pub fn set_items_limit(&self, bytes: u64) {
+        self.shared.items_limit.store(bytes, Ordering::Relaxed);
+        if let Some(now) = self.composite() {
+            items_of(&now, |items| items.set_limit(bytes));
         }
     }
 
@@ -192,12 +213,22 @@ impl LiveCatalog {
         if let (Some(now), Some(hook)) = (&now, self.shared.hook.get()) {
             hook(now);
         }
-        {
-            let mut scoped = self.shared.scoped.lock();
-            *self.shared.now.write() = now;
-            scoped.clear();
+        if let Some(now) = &now {
+            let limit = self.shared.items_limit.load(Ordering::Relaxed);
+            items_of(now, |items| items.set_limit(limit));
         }
+        let was = {
+            let mut scoped = self.shared.scoped.lock();
+            let was = std::mem::replace(&mut *self.shared.now.write(), now.clone());
+            scoped.clear();
+            was
+        };
         self.shared.replies.forget();
+        // The items read lately go with the replies: a Plex server's,
+        // whether the new catalog has a new one of it or the same.
+        for composite in was.iter().chain(&now) {
+            items_of(composite, KeptItems::forget);
+        }
         self.shared.replaced.send_modify(|n| *n = n.wrapping_add(1));
     }
 
@@ -256,7 +287,10 @@ impl Catalog for LiveCatalog {
                     _ => None,
                 },
                 Reply::Libraries,
-                async { self.current()?.libraries().await },
+                || {
+                    let current = self.current();
+                    async move { current?.libraries().await }
+                },
             )
             .await
     }
@@ -272,7 +306,10 @@ impl Catalog for LiveCatalog {
                     _ => None,
                 },
                 Reply::Page,
-                async { self.current()?.items(library, page).await },
+                || {
+                    let (current, library) = (self.current(), library.clone());
+                    async move { current?.items(&library, page).await }
+                },
             )
             .await
     }
@@ -321,20 +358,35 @@ impl Catalog for LiveCatalog {
         self.current()?.items_by_id(ids).await
     }
 
+    /// A `catalog.item` span says how the kept replies answered (`cache`).
+    /// The read is not in it: the request's span says `cache.hit`.
     async fn item(&self, id: &MediaId) -> Result<ItemWithChildren, CatalogError> {
-        self.shared
+        let span = tracing::info_span!(
+            target: "spoolframe_perf",
+            "catalog.item",
+            cache = tracing::field::Empty
+        );
+        let call = Call::Item(id.to_string());
+        let fetch = || {
+            let (current, id) = (self.current(), id.clone());
+            async move { current?.item(&id).await }.instrument(span.clone())
+        };
+        let (found, cache) = self
+            .shared
             .replies
-            .read(
+            .read_noted(
                 self.view().as_ref(),
-                Call::Item(id.to_string()),
+                call,
                 |r| match r {
                     Reply::Item(i) => Some(i.as_ref()),
                     _ => None,
                 },
                 |i| Reply::Item(Box::new(i)),
-                async { self.current()?.item(id).await },
+                fetch,
             )
-            .await
+            .await;
+        span.record("cache", cache);
+        found
     }
 
     async fn episodes(&self, show: &MediaId) -> Result<Vec<Item>, CatalogError> {
@@ -345,7 +397,10 @@ impl Catalog for LiveCatalog {
                 Call::Episodes(show.to_string()),
                 list,
                 Reply::List,
-                async { self.current()?.episodes(show).await },
+                || {
+                    let (current, show) = (self.current(), show.clone());
+                    async move { current?.episodes(&show).await }
+                },
             )
             .await
     }
@@ -375,7 +430,10 @@ impl Catalog for LiveCatalog {
                     _ => None,
                 },
                 Reply::Ids,
-                async { self.current()?.external_ids(id).await },
+                || {
+                    let (current, id) = (self.current(), id.clone());
+                    async move { current?.external_ids(&id).await }
+                },
             )
             .await
     }
@@ -400,6 +458,92 @@ impl Catalog for LiveCatalog {
         Ok((self.item(id).await?, Reach::Here))
     }
 
+    /// A Plex server's films and episodes at one go, a request per 100
+    /// and those read lately not at all (the Plex catalog keeps them):
+    /// Continue watching asked for each one alone, 8 at a time. Without
+    /// their cast, which only an item's own read lists. Anything else,
+    /// a paired server's included, as [`Catalog::item_kept`] gives it. A
+    /// Plex server that cannot be read fails only its own items.
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        name = "catalog.items_kept",
+        skip_all,
+        fields(wanted = ids.len(), batched = tracing::field::Empty)
+    )]
+    async fn items_kept(&self, ids: &[MediaId]) -> Vec<Result<(Item, Reach), CatalogError>> {
+        fn batched(id: &MediaId) -> bool {
+            id.namespace() != Namespace::Federated
+                && matches!(id.kind(), MediaKind::Movie | MediaKind::Episode)
+        }
+        let mut by_server: Vec<(&str, Vec<MediaId>)> = Vec::new();
+        let mut alone = Vec::new();
+        for id in ids {
+            if !batched(id) {
+                // Made here, outside the stream: a closure making them in
+                // it is not `Send` enough for `async_trait`.
+                alone.push(self.item_kept(id));
+                continue;
+            }
+            let (server, _) = ids::media_local(id);
+            match by_server.iter_mut().find(|(s, _)| *s == server) {
+                Some((_, wanted)) => wanted.push(id.clone()),
+                None => by_server.push((server, vec![id.clone()])),
+            }
+        }
+        tracing::Span::current().record(
+            "batched",
+            by_server.iter().map(|(_, w)| w.len()).sum::<usize>(),
+        );
+        let current = self.current();
+        let read = async {
+            match &current {
+                Ok(composite) => {
+                    let read = by_server
+                        .iter()
+                        .map(|(_, wanted)| composite.items_by_id(wanted));
+                    futures_util::future::join_all(read).await
+                }
+                Err(e) => by_server.iter().map(|_| Err(e.copied())).collect(),
+            }
+        };
+        let (read, alone) = futures_util::future::join(
+            read,
+            futures_util::stream::iter(alone)
+                .buffered(ITEMS_KEPT_AT_ONCE)
+                .collect::<Vec<_>>(),
+        )
+        .await;
+        let mut found: HashMap<MediaId, Item> = HashMap::new();
+        let mut failed: HashMap<&str, CatalogError> = HashMap::new();
+        for ((server, _), read) in by_server.iter().zip(read) {
+            match read {
+                Ok(items) => found.extend(items.into_iter().map(|i| (i.id().clone(), i))),
+                Err(e) => {
+                    failed.insert(server, e);
+                }
+            }
+        }
+        let mut alone = alone.into_iter();
+        ids.iter()
+            .map(|id| {
+                if !batched(id) {
+                    return alone.next().map_or_else(
+                        || Err(CatalogError::NotFound(id.to_string())),
+                        |read| read.map(|(found, reach)| (found.item, reach)),
+                    );
+                }
+                if let Some(e) = failed.get(ids::media_local(id).0) {
+                    return Err(e.copied());
+                }
+                // Left out of the batch: gone, or not served.
+                found
+                    .get(id)
+                    .map(|item| (item.clone(), Reach::Here))
+                    .ok_or_else(|| CatalogError::NotFound(id.to_string()))
+            })
+            .collect()
+    }
+
     async fn search(&self, query: &SearchQuery) -> Result<Found, CatalogError> {
         self.current()?.search(query).await
     }
@@ -412,7 +556,10 @@ impl Catalog for LiveCatalog {
                 Call::PersonItems(id.to_string()),
                 list,
                 Reply::List,
-                async { self.current()?.person_items(id).await },
+                || {
+                    let (current, id) = (self.current(), id.clone());
+                    async move { current?.person_items(&id).await }
+                },
             )
             .await
     }
@@ -437,7 +584,10 @@ impl Catalog for LiveCatalog {
                 Call::RecentlyAdded(limit),
                 list,
                 Reply::List,
-                async { self.current()?.recently_added(limit).await },
+                || {
+                    let current = self.current();
+                    async move { current?.recently_added(limit).await }
+                },
             )
             .await
     }
@@ -483,6 +633,13 @@ pub(crate) fn album_order(item: &Item) -> (bool, u32, bool, Option<u32>) {
     match item {
         Item::Track(t) => (false, t.disc.unwrap_or(1), t.track.is_none(), t.track),
         _ => (true, 0, true, None),
+    }
+}
+
+/// `apply` each Plex server's items read lately, in `composite`.
+fn items_of(composite: &Composite, apply: impl Fn(&KeptItems)) {
+    for source in composite.servers() {
+        apply(source.catalog.kept_items());
     }
 }
 
@@ -561,6 +718,163 @@ mod tests {
             live.item(&plex).await,
             Err(CatalogError::Unreachable { .. })
         ));
+    }
+
+    /// Items read by id are kept, and a replaced catalog forgets them as
+    /// it forgets its replies, also when it serves the same Plex catalog.
+    #[tokio::test]
+    async fn a_replace_forgets_the_items_read_lately() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(path("/library/metadata/7"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "MediaContainer": {"librarySectionID": 1, "Metadata": [{
+                    "ratingKey": "7", "type": "movie", "title": "Seven",
+                }]}
+            })))
+            .mount(&server)
+            .await;
+        let plex = PlexCatalog::new(server.uri().parse().unwrap(), None).unwrap();
+        let composite = Arc::new(Composite::single("Tower", plex));
+        let live = LiveCatalog::new(Some(composite.clone()));
+        let seven: [MediaId; 1] = ["plex:movie:7".parse().unwrap()];
+        let asked = async || server.received_requests().await.unwrap().len();
+        assert_eq!(live.items_by_id(&seven).await.unwrap().len(), 1);
+        live.items_by_id(&seven).await.unwrap();
+        assert_eq!(asked().await, 1, "read again within its time");
+        live.replace(Some(composite));
+        live.items_by_id(&seven).await.unwrap();
+        assert_eq!(asked().await, 2, "kept past a replace");
+    }
+
+    /// A fake PMS: `/library/metadata/1,2,…` answers each key, section 1
+    /// for keys under 100, section 2 above. Key 50 is a show, keys from 20
+    /// episodes of it, the rest films. A show's children are none.
+    async fn items_pms() -> wiremock::MockServer {
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+        let server = MockServer::start().await;
+        let answer = |request: &Request| {
+            let path = request.url.path();
+            let keys = path.trim_start_matches("/library/metadata/");
+            if keys.ends_with("/children") {
+                return ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"MediaContainer": {"Metadata": []}}));
+            }
+            let metadata: Vec<_> = keys
+                .split(',')
+                .map(|key| {
+                    let n: u32 = key.parse().unwrap();
+                    let section = if n < 100 { 1 } else { 2 };
+                    match n {
+                        50 => serde_json::json!({
+                            "ratingKey": key, "type": "show", "title": "Show",
+                            "librarySectionID": section,
+                        }),
+                        20..=49 => serde_json::json!({
+                            "ratingKey": key, "type": "episode", "title": "Episode",
+                            "grandparentRatingKey": "50", "parentRatingKey": "51",
+                            "index": n, "parentIndex": 1, "librarySectionID": section,
+                        }),
+                        _ => serde_json::json!({
+                            "ratingKey": key, "type": "movie", "title": "Film",
+                            "librarySectionID": section,
+                        }),
+                    }
+                })
+                .collect();
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"MediaContainer": {"Metadata": metadata}}))
+        };
+        Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(answer)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// The paths of `server`'s requests, in order.
+    async fn asked(server: &wiremock::MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.url.path().to_owned())
+            .collect()
+    }
+
+    fn plex_ids(kind: MediaKind, keys: impl IntoIterator<Item = u32>) -> Vec<MediaId> {
+        keys.into_iter()
+            .map(|k| MediaId::new(Namespace::Plex, kind, k.to_string()).unwrap())
+            .collect()
+    }
+
+    /// Continue watching's films and episodes are one request, a show its
+    /// own item read, each answer in the order asked.
+    #[tokio::test]
+    async fn items_kept_reads_films_and_episodes_at_one_go_and_a_show_alone() {
+        let server = items_pms().await;
+        let plex = PlexCatalog::new(server.uri().parse().unwrap(), None).unwrap();
+        let live = LiveCatalog::new(Some(Arc::new(Composite::single("Tower", plex))));
+        let mut wanted = plex_ids(MediaKind::Episode, 20..=25);
+        wanted.extend(plex_ids(MediaKind::Show, [50]));
+        wanted.extend(plex_ids(MediaKind::Movie, [1, 2]));
+        let found: Vec<MediaId> = live
+            .items_kept(&wanted)
+            .await
+            .into_iter()
+            .map(|f| f.unwrap().0.id().clone())
+            .collect();
+        assert_eq!(found, wanted);
+        let asked = asked(&server).await;
+        assert_eq!(
+            asked
+                .iter()
+                .filter(|p| *p == "/library/metadata/20,21,22,23,24,25,1,2")
+                .count(),
+            1,
+            "{asked:?}"
+        );
+        assert!(
+            asked.contains(&"/library/metadata/50".to_owned()),
+            "{asked:?}"
+        );
+        assert_eq!(
+            asked.len(),
+            3,
+            "the batch, the show and its seasons: {asked:?}"
+        );
+    }
+
+    /// An item of a library the view does not serve is not found, as it
+    /// was read alone; one gone from Plex too.
+    #[tokio::test]
+    async fn items_kept_leaves_out_what_the_view_does_not_serve() {
+        let server = items_pms().await;
+        let plex = PlexCatalog::new(server.uri().parse().unwrap(), None)
+            .unwrap()
+            .serving(Some(["1".to_owned()].into()));
+        let live = LiveCatalog::new(Some(Arc::new(Composite::single("Tower", plex))));
+        let found = live.items_kept(&plex_ids(MediaKind::Movie, [1, 101])).await;
+        assert!(found[0].is_ok());
+        assert!(
+            matches!(found[1], Err(CatalogError::NotFound(_))),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn the_items_limit_reaches_every_composite_served() {
+        let single = || {
+            let plex = PlexCatalog::new("http://127.0.0.1:9".parse().unwrap(), None).unwrap();
+            Some(Arc::new(Composite::single("Tower", plex)))
+        };
+        let live = LiveCatalog::new(single());
+        live.set_items_limit(1 << 20);
+        assert_eq!(live.plex().unwrap().kept_items().limit(), 1 << 20);
+        live.replace(single());
+        assert_eq!(live.plex().unwrap().kept_items().limit(), 1 << 20);
     }
 
     /// A composite of two libraries of one unreachable Plex server.

@@ -173,6 +173,31 @@ async fn the_mosaic_is_the_first_four_and_follows_the_order() {
     );
 }
 
+/// The mosaic's items are looked up at once, not one after another: each
+/// lookup is held until all four are in flight. The mosaic is the same.
+#[tokio::test]
+async fn the_mosaic_s_items_are_looked_up_at_once() {
+    let h = harness("mosaic-at-once").await;
+    let playlist = h
+        .made(
+            &[
+                id(MediaKind::Movie, "1"),
+                id(MediaKind::Movie, "2"),
+                id(MediaKind::Episode, "12"),
+                id(MediaKind::Episode, "15"),
+            ],
+            Visibility::Personal,
+        )
+        .await;
+    let gate = crate::test_support::Gate::new(4);
+    h.catalog.hold(gate.clone());
+    assert_eq!(
+        h.art(&h.alice, &playlist).await,
+        covers::mosaic_id(&["1", "2", "11", "14"].map(poster_of))
+    );
+    assert_eq!(gate.most(), 4);
+}
+
 /// One film's poster alone; one album's tracks, one cover; nothing, the
 /// placeholder.
 #[tokio::test]

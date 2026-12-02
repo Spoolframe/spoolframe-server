@@ -28,7 +28,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use spoolframe_catalog::flight::Flights;
+use spoolframe_catalog::flight::{Flights, Role};
 use spoolframe_catalog::{
     Browsing, CatalogError, Facts, ItemPage, ItemQuery, Listed, Page, SortValue, WatchParts,
 };
@@ -41,7 +41,7 @@ use std::sync::Mutex;
 use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 
 use crate::wire::{Directory, MediaContainer, Metadata, SectionKey};
-use crate::{Call, PlexCatalog, convert, plex_key};
+use crate::{Call, PlexCatalog, convert, kept, plex_key};
 
 /// How long what a section sorts and filters by is kept: it changes only
 /// with the PMS's version.
@@ -705,6 +705,7 @@ impl PlexCatalog {
         page: Page,
     ) -> Result<ItemPage, CatalogError> {
         let key = self.browsed_section(library)?;
+        let began = self.listing_began();
         let Some((params, valued)) = self.asked(&key, query).await? else {
             return Ok(ItemPage {
                 items: Vec::new(),
@@ -717,7 +718,7 @@ impl PlexCatalog {
                 .sorted_listing(library, &key, &params, page.offset, page.limit, false)
                 .await?;
             return Ok(ItemPage {
-                items: self.items_of(&call, &metadata)?,
+                items: self.items_listed(&call, &key, &metadata, began)?,
                 total,
                 left_out: Vec::new(),
             });
@@ -742,14 +743,14 @@ impl PlexCatalog {
             let (call, metadata, _) = self
                 .sorted_listing(library, &key, &with_value, page.offset, size, false)
                 .await?;
-            items.extend(self.items_of(&call, &metadata)?);
+            items.extend(self.items_listed(&call, &key, &metadata, began)?);
         }
         let from = page.offset.max(with);
         if from < end {
             let (call, metadata, _) = self
                 .sorted_listing(library, &key, &params, from - with, end - from, false)
                 .await?;
-            items.extend(self.items_of(&call, &metadata)?);
+            items.extend(self.items_listed(&call, &key, &metadata, began)?);
         }
         Ok(ItemPage::whole(items, total))
     }
@@ -860,8 +861,10 @@ impl PlexCatalog {
         }
     }
 
-    /// The items `ids` name, in that order ([`Self::metadata_batches`]);
-    /// one gone, or in a section not served, is left out.
+    /// The items `ids` name, in that order; one gone, or in a section not
+    /// served, is left out. Those read in the last [`kept::KEPT_FOR`] come
+    /// from [`crate::KeptItems`]; the rest are read
+    /// ([`Self::metadata_batches`]) and kept.
     #[tracing::instrument(
         target = "spoolframe_perf",
         name = "plex.by_id",
@@ -869,6 +872,8 @@ impl PlexCatalog {
         fields(
             wanted = ids.len(),
             recent = tracing::field::Empty,
+            cached = tracing::field::Empty,
+            flight = tracing::field::Empty,
             requests = tracing::field::Empty,
             found = tracing::field::Empty,
         )
@@ -881,16 +886,37 @@ impl PlexCatalog {
         if !span.is_disabled() {
             span.record("recent", self.sorting.recent.count(ids, Instant::now()));
         }
+        let now = self.items.now();
         let mut found: HashMap<MediaId, Item> = HashMap::with_capacity(ids.len());
-        let (answered, requests) = self.metadata_batches(ids).await?;
-        for (call, container) in answered {
-            let section = container.library_section_id.clone();
-            for m in &container.metadata {
-                if !self.serves(m.library_section_id.as_ref().or(section.as_ref())) {
+        let mut missed: Vec<MediaId> = Vec::new();
+        let mut cached = 0_usize;
+        for id in ids {
+            match self.items.get(id, now) {
+                Some((section, item)) => {
+                    cached += 1;
+                    // Kept for every view: this one may not serve it.
+                    if self.serves(section.as_ref()) {
+                        found.insert(id.clone(), item);
+                    }
+                }
+                None => missed.push(id.clone()),
+            }
+        }
+        span.record("cached", cached);
+        let mut requests = 0;
+        if !missed.is_empty() {
+            let (filled, role) = self.read_missed(missed).await?;
+            span.record("flight", role.as_str());
+            let (read, asked) = &*filled;
+            if role != Role::Joined {
+                requests = *asked;
+            }
+            for (section, item) in read {
+                if !self.serves(section.as_ref()) {
                     continue;
                 }
-                let item = convert::item(m).map_err(|e| self.converted(&call, e))?;
-                found.insert(item.id().clone(), item);
+                let item = item.as_ref().map_err(CatalogError::copied)?;
+                found.insert(item.id().clone(), item.clone());
             }
         }
         let items: Vec<Item> = ids.iter().filter_map(|id| found.remove(id)).collect();
@@ -900,6 +926,71 @@ impl PlexCatalog {
         span.record("requests", requests);
         span.record("found", items.len());
         Ok(items)
+    }
+
+    /// Every item of `missed` Plex has, served by this view or not, each
+    /// kept as it is read: one read for every caller that misses the same
+    /// ids together, whichever view each is. Each caller checks what its
+    /// own view serves.
+    async fn read_missed(
+        &self,
+        missed: Vec<MediaId>,
+    ) -> Result<(Arc<kept::Filled>, Role), CatalogError> {
+        // Asked in the order wanted, so the batches are as they were
+        // without the cache; the same ids in another order are one read.
+        let mut key: Vec<String> = missed.iter().map(ToString::to_string).collect();
+        key.sort_unstable();
+        key.dedup();
+        let generation = self.items.generation();
+        // The fill owns what it reads with: it runs while any caller
+        // waits, the first one gone or not.
+        let reader = self.trying_paths(self.paths.clone());
+        let fill = async move {
+            let at = reader.items.now();
+            let (answered, requests) = reader.metadata_batches(&missed).await?;
+            let mut read = Vec::new();
+            for (call, container) in answered {
+                let listed = container.library_section_id.clone();
+                for m in &container.metadata {
+                    let section = m.library_section_id.as_ref().or(listed.as_ref()).cloned();
+                    let item = convert::item(m).map_err(|e| reader.converted(&call, e));
+                    if let Ok(item) = &item {
+                        reader.items.keep(generation, at, section.clone(), item);
+                    }
+                    read.push((section, item));
+                }
+            }
+            Ok(Arc::new((read, requests)))
+        };
+        let (answer, role) = self.items.filling.run(key, generation, fill).await;
+        Ok((answer.map_err(CatalogError::from_shared)?, role))
+    }
+
+    /// `metadata`, a full listing of section `key`, converted, each item
+    /// kept ([`crate::KeptItems`]) unless the catalog was replaced since
+    /// the listing `began`: a page read by its sort is then read by id
+    /// without asking Plex.
+    pub(crate) fn items_listed(
+        &self,
+        call: &Call<'_>,
+        key: &str,
+        metadata: &[Metadata],
+        (generation, at): (u64, Instant),
+    ) -> Result<Vec<Item>, CatalogError> {
+        let items = self.items_of(call, metadata)?;
+        for (m, item) in metadata.iter().zip(&items) {
+            let section = m
+                .library_section_id
+                .clone()
+                .unwrap_or_else(|| SectionKey(key.to_owned()));
+            self.items.keep(generation, at, Some(section), item);
+        }
+        Ok(items)
+    }
+
+    /// When a listing began, for [`Self::items_listed`].
+    pub(crate) fn listing_began(&self) -> (u64, Instant) {
+        (self.items.generation(), self.items.now())
     }
 
     /// What `library`'s items have to filter by: genres, years and

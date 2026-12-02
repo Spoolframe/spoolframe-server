@@ -906,6 +906,7 @@ async fn run(
     let plex = runtime::plex_catalog(config, layers, &Secrets::new(state_dir))?.map(Arc::new);
     let live = Arc::new(LiveCatalog::new(plex.clone()));
     live.replies().set_limit(config.catalog.memory_bytes());
+    live.set_items_limit(config.catalog.items_memory_bytes());
     let catalog: Arc<dyn Catalog> = live.clone();
     let catalog_changes = live.changes();
     match &plex {

@@ -7654,6 +7654,7 @@ version = "0.18.2"
 dependencies = [
  "async-trait",
  "axum",
+ "foyer",
  "futures-util",
  "libc",
  "reqwest 0.13.5",

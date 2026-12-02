@@ -592,6 +592,8 @@ impl RuntimeSettings {
         live.catalog
             .replies()
             .set_limit(config.catalog.memory_bytes());
+        live.catalog
+            .set_items_limit(config.catalog.items_memory_bytes());
         if let Some(oidc) = &live.oidc {
             oidc.set_providers(&config.auth.oidc);
         }

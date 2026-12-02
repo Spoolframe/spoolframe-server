@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+- Changed, server: Home and the "Recently played" row ask Plex less and
+  ask at the same time.
+  - Home reads Continue watching, Next up and Recently added at the same
+    time.
+  - Continue watching, the watch history and the row's season lookups
+    read a Plex server's films and episodes in one request per 100
+    items, and items read in the last 5 minutes not at all. These items
+    have no cast, as Next up and Recently added never had.
+  - The row makes its playlist cards, and each cover's item lookups, a
+    few at a time.
+  - The catalog's kept replies: callers that miss the same reply at the
+    same time share one Plex read. "Not found" and "not served" are
+    kept for 60 s, other failures are not kept. A reply older than 60 s
+    and less than 10 minutes old is answered at once and read again in
+    the background, once. So a new episode shows on Home one read later
+    than before. A changed catalog still forgets every reply, and also
+    the reads in progress and the kept failures.
+  - New spans (target `spoolframe_perf`): `home.continue`,
+    `home.next_up` (`shows`, `kept`), `home.recently_added`,
+    `row.backfill` (`items`), `row.find`, `row.playlists` (`cards`),
+    `row.mosaic` (`lookups`, `kept`), `catalog.items_kept` (`wanted`,
+    `batched`) and `catalog.item` (`cache`: `hit`, `stale`, `missing`,
+    `miss` or `joined`).
+- Changed, server: the items read from each Plex server are kept in
+  memory for 5 minutes. A page or a Home row shown again asks Plex only
+  for the items it does not have. The items of a sorted page are kept as
+  it is listed, so reading the same items by id later asks Plex nothing.
+  Requests for the same items at the same time are one Plex read. The
+  items hold no user's watch state, and each item is served only to a
+  person who may see its library. An edit in Plex shows within 5
+  minutes. A changed catalog (a library or Plex server added, removed or
+  changed) forgets them. The new live setting
+  `catalog { items_memory_mb = 32; }` is the limit for each Plex server.
+  The `plex.by_id` span records `cached` (the ids found in memory) and
+  `flight`.
 - Added: `spoolframe-telemetry`, the server's OTLP export as a crate of
   its own, MIT OR Apache-2.0, so that the Linux client exports through
   the same code. It adds what a client needs: `Exporter::apply` now

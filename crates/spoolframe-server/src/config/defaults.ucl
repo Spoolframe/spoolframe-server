@@ -344,6 +344,9 @@ artwork {
 # them: each user's is added from the server's own as it is sent.
 catalog {
   memory_mb = 64;
+  # The items read from each Plex server, kept five minutes, so a page
+  # shown again does not ask Plex for them again.
+  items_memory_mb = 32;
 }
 
 # What paired servers share with this one (P8-02), cached so it browses

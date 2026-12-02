@@ -181,6 +181,7 @@ pub const SETTINGS: &[Setting] = &[
     restart("artwork.cache_mb").about(Area::Media, "Artwork cache", "Posters and backdrops kept for the apps.").advanced(),
     live("artwork.memory_mb").about(Area::Media, "Artwork in memory", "The ones shown most, served without reading the disk.").advanced(),
     live("catalog.memory_mb").about(Area::Media, "Plex replies in memory", "Libraries and items kept a minute, so Home asks Plex less.").advanced(),
+    live("catalog.items_memory_mb").about(Area::Media, "Plex items in memory", "Each Plex server's items kept five minutes, so a page shown again asks Plex less.").advanced(),
     live("watch.started_after_secs").about(Area::Media, "Started after", "Played this long, an item counts as started.").advanced(),
     live("watch.watched_percent").about(Area::Media, "Watched at", "Played this far, it counts as watched, unless it has credits markers.").advanced(),
     restart("media.ffmpeg").about(Area::Transcoding, "ffmpeg", "The ffmpeg the server runs: a name on the PATH or a full path.").advanced(),

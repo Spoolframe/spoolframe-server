@@ -85,6 +85,9 @@ pub struct Walk {
 /// one back up is soon asked again.
 pub const PARTIAL_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How many items [`Catalog::items_kept`] reads at once by default.
+pub const ITEMS_KEPT_AT_ONCE: usize = 8;
+
 impl Walk {
     /// A walk nothing was left out of.
     pub fn whole(items: Vec<Listed>) -> Self {
@@ -482,6 +485,22 @@ pub trait Catalog: Send + Sync {
     /// catalog of its own items alone has every item it finds here.
     async fn item_kept(&self, id: &MediaId) -> Result<(ItemWithChildren, Reach), CatalogError> {
         Ok((self.item(id).await?, Reach::Here))
+    }
+
+    /// Each of `ids` as [`Catalog::item_kept`] gives its item, in that
+    /// order, one answer per id: for a list of items read at once, such
+    /// as Continue watching. By default, [`Catalog::item_kept`] for each,
+    /// [`ITEMS_KEPT_AT_ONCE`] at a time; a catalog that reads many items
+    /// in one request does so.
+    async fn items_kept(&self, ids: &[MediaId]) -> Vec<Result<(Item, Reach), CatalogError>> {
+        let mut found = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(ITEMS_KEPT_AT_ONCE) {
+            let read = chunk.iter().map(|id| self.item_kept(id));
+            for read in futures_util::future::join_all(read).await {
+                found.push(read.map(|(found, reach)| (found.item, reach)));
+            }
+        }
+        found
     }
 
     /// Each kind `query` asks for, in the libraries it covers (P3-09).

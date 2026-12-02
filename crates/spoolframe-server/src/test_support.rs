@@ -7,6 +7,7 @@
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -78,6 +79,58 @@ pub struct FakeCatalog {
     more_ids: Mutex<HashMap<MediaId, Vec<String>>>,
     /// Items moved to another library than their kind's.
     moved: Mutex<HashMap<MediaId, LibraryId>>,
+    /// What `item` and `recently_added` pass before they answer.
+    gate: Mutex<Option<Arc<Gate>>>,
+}
+
+/// Holds the catalog calls that pass it until `opens_at` are in flight
+/// at once, and counts the most there were. Calls made together open it;
+/// calls made one after another never do, so the first waits
+/// [`Gate::WAIT`] and opens it for good. No answer depends on how long
+/// anything took.
+#[derive(Debug)]
+pub struct Gate {
+    opens_at: usize,
+    in_flight: std::sync::atomic::AtomicUsize,
+    most: std::sync::atomic::AtomicUsize,
+    open: tokio::sync::watch::Sender<bool>,
+}
+
+impl Gate {
+    /// How long a call waits for the others before the gate opens anyway:
+    /// only calls made one after another wait it, and only once.
+    const WAIT: Duration = Duration::from_secs(5);
+
+    pub fn new(opens_at: usize) -> Arc<Self> {
+        Arc::new(Self {
+            opens_at,
+            in_flight: Default::default(),
+            most: Default::default(),
+            open: tokio::sync::watch::channel(false).0,
+        })
+    }
+
+    /// The most calls that were in flight at once.
+    pub fn most(&self) -> usize {
+        self.most.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    async fn pass(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let now = self.in_flight.fetch_add(1, SeqCst) + 1;
+        self.most.fetch_max(now, SeqCst);
+        if now >= self.opens_at {
+            self.open.send_replace(true);
+        }
+        let mut open = self.open.subscribe();
+        if tokio::time::timeout(Self::WAIT, open.wait_for(|o| *o))
+            .await
+            .is_err()
+        {
+            self.open.send_replace(true);
+        }
+        self.in_flight.fetch_sub(1, SeqCst);
+    }
 }
 
 /// What a key holds after the catalog gave its item a new one. A key the
@@ -114,6 +167,19 @@ impl FakeCatalog {
             artwork_asks: std::sync::atomic::AtomicUsize::default(),
             more_ids: Mutex::default(),
             moved: Mutex::default(),
+            gate: Mutex::default(),
+        }
+    }
+
+    /// Hold each `item` and `recently_added` call at `gate` from now on.
+    pub fn hold(&self, gate: Arc<Gate>) {
+        *self.gate.lock() = Some(gate);
+    }
+
+    async fn pass_gate(&self) {
+        let gate = self.gate.lock().clone();
+        if let Some(gate) = gate {
+            gate.pass().await;
         }
     }
 
@@ -607,6 +673,7 @@ impl Catalog for FakeCatalog {
 
     async fn item(&self, id: &MediaId) -> Result<ItemWithChildren, CatalogError> {
         self.called("item", id);
+        self.pass_gate().await;
         match self.old_key(id) {
             Some(OldKey::AnotherItem(external_ids)) => {
                 let Item::Movie(movie) = movie() else {
@@ -820,6 +887,7 @@ impl Catalog for FakeCatalog {
     }
 
     async fn recently_added(&self, _limit: u32) -> Result<Vec<Item>, CatalogError> {
+        self.pass_gate().await;
         Ok(vec![movie()])
     }
 

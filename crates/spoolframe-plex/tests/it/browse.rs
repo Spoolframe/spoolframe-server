@@ -880,6 +880,30 @@ async fn items_by_id_come_in_the_order_asked() {
     assert_eq!(keys(&items), vec![5, 1, 12]);
 }
 
+/// A sorted page's items are kept as listed: reading them by id after
+/// asks Plex nothing.
+#[tokio::test]
+async fn a_listed_page_is_read_by_id_without_asking_plex() {
+    let (server, catalog) = pms(true).await;
+    let page = catalog
+        .query_items(
+            &movies().id,
+            &query(SortKey::Title, false, ItemFilter::default()),
+            Page {
+                offset: 0,
+                limit: 5,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 5);
+    let asked = server.received_requests().await.unwrap().len();
+    let ids: Vec<MediaId> = page.items.iter().map(|i| i.id().clone()).collect();
+    let by_id = catalog.items_by_id(&ids).await.unwrap();
+    assert_eq!(by_id, page.items);
+    assert_eq!(server.received_requests().await.unwrap().len(), asked);
+}
+
 #[tokio::test]
 async fn filter_values_are_what_the_section_has() {
     let (_server, catalog) = pms(true).await;

@@ -2429,6 +2429,12 @@ impl Playlists {
     /// that `actor` may see, in its order: their mosaic; the first alone
     /// when there are fewer; the placeholder when there are none. Kept a
     /// while per revision and viewer.
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        name = "row.mosaic",
+        skip_all,
+        fields(kept = false, lookups = tracing::field::Empty)
+    )]
     async fn mosaic(&self, actor: &Actor, row: &PlaylistRow) -> Result<ArtworkId, PlaylistsError> {
         // A viewer's mosaic has a paired server's covers only when they
         // see its items (P8-03).
@@ -2441,33 +2447,40 @@ impl Playlists {
         if let Some((at, id)) = self.mosaics.lock().get(&key)
             && at.elapsed() < MOSAIC_FOR
         {
+            tracing::Span::current().record("kept", true);
             return Ok(id.clone());
         }
         let entries = self.store.playlist_entries(&row.id).await?;
         let mut groups = HashSet::new();
+        // An album's tracks are one cover: the album is asked for once. A
+        // show's episodes are not: each season has its own poster.
+        let looked_up: Vec<MediaId> = entries
+            .iter()
+            .filter(|entry| {
+                groups.insert(
+                    entry
+                        .album_id
+                        .clone()
+                        .unwrap_or_else(|| entry.media_id.clone()),
+                )
+            })
+            .filter_map(|entry| entry.media_id.parse::<MediaId>().ok())
+            .take(MOSAIC_LOOKUPS)
+            .collect();
+        tracing::Span::current().record("lookups", looked_up.len());
+        // A few at once, in order; no more are asked for once four
+        // covers are found, but those already asked are.
+        // Made here, outside the stream: a closure making them in it is
+        // not `Send` enough for the request's task.
+        let reads: Vec<_> = looked_up.iter().map(|id| self.catalog.item(id)).collect();
+        let mut found = stream::iter(reads).buffered(CATALOG_FETCHES);
         let mut covers: Vec<ArtworkId> = Vec::new();
-        let mut lookups = 0;
         // A catalog that could not be asked: worked out again next time.
         let mut complete = true;
-        for entry in &entries {
-            if covers.len() == 4 || lookups == MOSAIC_LOOKUPS {
-                break;
-            }
-            // An album's tracks are one cover: the album is asked for
-            // once. A show's episodes are not: each season has its own
-            // poster.
-            let group = entry
-                .album_id
-                .clone()
-                .unwrap_or_else(|| entry.media_id.clone());
-            if !groups.insert(group) {
-                continue;
-            }
-            let Ok(id) = entry.media_id.parse::<MediaId>() else {
-                continue;
-            };
-            lookups += 1;
-            let item = match self.catalog.item(&id).await {
+        while covers.len() < 4
+            && let Some(found) = found.next().await
+        {
+            let item = match found {
                 Ok(found) => found.item,
                 Err(e) if crate::client::unserved(&e) => continue,
                 Err(e) => {
