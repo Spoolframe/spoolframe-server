@@ -27,9 +27,9 @@ the AGPL server so that the clients can share it.
 
 ```toml
 [dependencies]
-spoolframe-telemetry = "0.18"
+spoolframe-telemetry = "0.19"
 # With OTLP over gRPC too:
-# spoolframe-telemetry = { version = "0.18", features = ["grpc"] }
+# spoolframe-telemetry = { version = "0.19", features = ["grpc"] }
 ```
 
 Features: `http` (the default; OTLP/HTTP with protobuf bodies on reqwest),

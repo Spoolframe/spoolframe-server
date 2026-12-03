@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.19.0
 
 - Changed, server: Home and the "Recently played" row ask Plex less and
   ask at the same time.
@@ -240,7 +240,7 @@
   minutes, not one. A film added to Plex shows in a filter's values
   within those 5 minutes.
 
-## 0.18.2
+## 0.18.2 (2026-11-30)
 
 - Fixed, server: on NVENC and QSV, a conversion run that starts past the
   last frame was reported as a GPU failure. The film was then decoded in
