@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.20.0
 
 - Fixed, server: a subtitle file beside a film that is rewritten where
   it is (a fixed `.srt`, a new rip's `.sup` under the same name) is seen
@@ -19,11 +19,15 @@
   and the app calls `Client::look_up_domain(domain)` (FFI
   `SpoolClient::look_up_domain`), then `connect` and `pin` as after
   `look_up_server`. It answers `DomainLookup { domain, endpoint_id,
-  fingerprint, pkarr }`; the server is looked up at the pkarr server it
-  names, as an invite's lookup is. Other TXT records at the name (a wildcard's SPF) are passed over.
-  A `pkarr` URL that does not parse as a lookup URL (ASCII, with a
-  host) is `Malformed`.
-  New error `DomainLookupFailed { domain, reason }` with `DnsFailure`
+  fingerprint, pkarr }`; the server is looked up at the pkarr server
+  it names, as at an invite's `lookup`. Transport relays come only from
+  the server's signed record, never from DNS. The name is asked fully
+  qualified, so a search domain never answers for it. Other TXT records
+  at the name (a wildcard's SPF) are passed over. The record is read as
+  written: spaces around fields, and the zone file's quotes a DNS
+  provider kept, are read through; a `pkarr` URL that does not parse as
+  a lookup URL (ASCII, with a host) is `Malformed`. New error
+  `DomainLookupFailed { domain, reason }` with `DnsFailure`
   (`NoRecord`, `Several`, `Malformed`, `NoAnswer`). A later record
   naming another key is `IdentityChanged`, as for an address lookup.
 - Fixed, SDK: a domain or web address a saved server was pinned after
@@ -51,7 +55,8 @@
   subtitle and restarted where the viewer is, as `ChangeSubtitle` does.
   The track is kept as the person's pick for the series or movie (the
   audio part of their track override; the subtitle part stays), so a
-  resume or the next episode starts with it. A server without the
+  resume or the next episode starts with it, and the next episode's
+  subtitle is read ahead again for it. A server without the
   feature answers `unsupported`. On a play through a paired server, the
   server it plays from answers it. SDK: `ManagedPlayback::change_audio`
   and `Session::change_audio`, `FeatureOff` without the feature, or when
@@ -61,7 +66,9 @@
   is remembered as the person's pick for the series or movie, as
   `SetTrackOverride` saves it, so a resume or the next episode starts
   with it; turning subtitles off remembers "off". The audio part of the
-  pick stays as it was. A paired server's user has nothing saved.
+  pick stays as it was. A change to the track already playing (the SDK
+  re-sends one when the subtitle's timing changes) saves no pick. A
+  paired server's user has nothing saved.
 - Added, server: subtitles are read ahead of a play. Turning an
   embedded track into text reads the whole film, since its packets are
   spread through it, and a picture track (PGS, VobSub, DVB) is then read
@@ -77,8 +84,9 @@
   their turn, next episodes first, then the newest: a details page
   opened long ago does not go before the episode about to play, and
   read aheads never count against the subtitles a playback may have
-  made at once. A read ahead
-  does not take the OCR turn, so a playback's OCR never waits behind it.
+  made at once. An item is looked at again when the person's
+  preferences or their pick for it change. A read ahead does not take the OCR turn, so a
+  playback's OCR never waits behind it.
   A playback that asks for a track being read ahead, or waiting to be,
   never waits on that idle read: the read ahead is stopped and the track
   read at once at the normal priority. A read ahead that fails is not
@@ -116,13 +124,10 @@
 - Added, protocol: `TrackPreferencesInfo.bitmap_in_effect`, how
   picture subtitles are shown for the person now: their choice, or with
   none the server's mode, and `pictures` while nothing is offered as
-  text. A server before this leaves it out. The FFI's
-  `PictureSubtitles.as_text` follows it, so a person with no choice on
-  a server in `always` is shown as reading text.
-- Changed, server: the background OCR's activity says `off` whenever it
-  is off or `subtitles.ocr` is `never`, and a file with a track that
-  failed is looked at again on a later walk (after the hour a failed
-  track waits), rather than only after a restart.
+  text. The FFI's `PictureSubtitles.as_text` follows it, so a person
+  with no choice on a server in `always` is shown as reading text. A
+  server before 0.20 leaves it out and answers the old `text`, which
+  reads as text, and `PictureSubtitles.choice` gives it as `as_text`.
 - Added, server: every picture subtitle track of every library is read
   as text in the background, unless `subtitles.ocr` is `never` or
   tesseract has no language: newest
@@ -132,9 +137,11 @@
   reading is stopped then and read later, and a playback asking for it
   takes it over. A restart passes over what is in the cache already. It
   stops at nine tenths of the subtitle cache rather than push out what
-  playbacks read. A track cached as SubRip without its WebVTT is read
-  again. It does not even probe a file while it has to wait. Activity
-  shows what it is doing, and
+  playbacks read. A file with a track that failed is looked at again on
+  a later walk, after the hour a failed track waits; a track cached as
+  SubRip without its WebVTT is read again. It does not even probe a
+  file while it has to wait. Activity shows what
+  it is doing (`off` while `subtitles.ocr` is `never`), and
   `spoolframe_ocr_background_queued`,
   `spoolframe_ocr_background_total{outcome}` and
   `spoolframe_ocr_background_state{state}` count it.
@@ -160,7 +167,7 @@
   with `secs`, as OCR logs "read a subtitle as text", so both show how
   long a subtitle took.
 
-## 0.19.0
+## 0.19.0 (2026-12-03)
 
 - Changed, server: Home and the "Recently played" row ask Plex less and
   ask at the same time.
