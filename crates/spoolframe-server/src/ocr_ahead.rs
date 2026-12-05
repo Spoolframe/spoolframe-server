@@ -228,7 +228,7 @@ impl OcrJob {
                 if !self.wait_its_turn(worker).await {
                     return false;
                 }
-                if !self.subtitles.room_for_background().await {
+                if !self.subtitles.room_for_background() {
                     tracing::info!(
                         "the subtitle cache is nearly full: no more picture subtitles read in the background until the next walk"
                     );

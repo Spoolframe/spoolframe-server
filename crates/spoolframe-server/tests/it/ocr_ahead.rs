@@ -432,7 +432,11 @@ async fn a_track_cached_in_one_format_only_is_read_again() {
 #[tokio::test]
 async fn the_background_stops_at_nine_tenths_of_the_cache() {
     let dir = fresh_dir("ocr-bg-cache-full").await;
-    std::fs::create_dir_all(&dir).unwrap();
+    // Filled before the server starts, as after a restart: the server
+    // counts the cache at start and as it writes, not on every track.
+    let kept = dir.join("cache").join("subtitles").join("kept.srt");
+    std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+    std::fs::write(&kept, vec![b'x'; 950 * 1024]).unwrap();
     let server = TestServer::start_with(
         dir,
         ServerOptions {
@@ -446,8 +450,6 @@ async fn the_background_stops_at_nine_tenths_of_the_cache() {
     .await;
     server.generate_media(10, "libx264", "aac");
     server.add_pgs(&CUES);
-    let kept = server.dir.join("cache").join("subtitles").join("kept.srt");
-    std::fs::write(&kept, vec![b'x'; 950 * 1024]).unwrap();
     server.ocr_ahead.set_on(true);
     until(&server, 30, |c| c.state == OcrAheadState::CacheFull).await;
     let counts = server.ocr_ahead.counts();

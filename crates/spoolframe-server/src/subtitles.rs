@@ -317,6 +317,10 @@ pub struct Subtitles {
     decoder_check: Option<Arc<DecoderCheck>>,
     /// [`OcrSettings::cache_bytes`]: changed live.
     cache_bytes: std::sync::atomic::AtomicU64,
+    /// The bytes the cache's texts take, as the last trim counted them:
+    /// at start, and after each text written. The background asks it
+    /// before every track, so it is kept rather than counted each time.
+    cache_used: std::sync::atomic::AtomicU64,
     /// Bumped when the mode in effect changes, a playback's OCR begins or
     /// ends, or the read-ahead worker starts or ends: what the background
     /// OCR waits on ([`Subtitles::changes`]).
@@ -498,7 +502,7 @@ impl Subtitles {
         if work.exists() {
             std::fs::remove_dir_all(&work)?;
         }
-        trim(&settings.cache_dir, settings.cache_bytes);
+        let used = trim(&settings.cache_dir, settings.cache_bytes);
         Ok(Self {
             ocr,
             no_ocr: Ocr::disabled(),
@@ -506,6 +510,7 @@ impl Subtitles {
             decoder_check: None,
             changes: Arc::new(watch::Sender::new(0)),
             cache_bytes: std::sync::atomic::AtomicU64::new(settings.cache_bytes),
+            cache_used: std::sync::atomic::AtomicU64::new(used),
             ffmpeg,
             ffprobe,
             decoder,
@@ -1094,7 +1099,11 @@ impl Job {
         }
         let dir = self.subtitles.cache_dir.clone();
         let limit = self.subtitles.cache_bytes();
-        let _ = tokio::task::spawn_blocking(move || trim(&dir, limit)).await;
+        if let Ok(used) = tokio::task::spawn_blocking(move || trim(&dir, limit)).await {
+            self.subtitles
+                .cache_used
+                .store(used, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(self.text.clone())
     }
 
@@ -1486,27 +1495,10 @@ impl Subtitles {
     /// Whether the cache has room for more read in the background: under
     /// nine tenths of `subtitles.cache_mb`. Past it, a read would only push out
     /// what playbacks read, and be pushed out in turn.
-    pub async fn room_for_background(&self) -> bool {
-        let dir = self.cache_dir.clone();
-        let used = tokio::task::spawn_blocking(move || cache_bytes(&dir))
-            .await
-            .unwrap_or(u64::MAX);
+    pub fn room_for_background(&self) -> bool {
+        let used = self.cache_used.load(std::sync::atomic::Ordering::Relaxed);
         used < self.cache_bytes() / 10 * 9
     }
-}
-
-/// The bytes of the texts in `dir`, the cache (its files; not the work
-/// directory).
-fn cache_bytes(dir: &Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .filter_map(|e| e.metadata().ok())
-        .filter(|m| m.is_file())
-        .map(|m| m.len())
-        .sum()
 }
 
 /// Remove `work`, a read ahead's directory, once the tools it was taken
@@ -1547,10 +1539,10 @@ async fn touch(text: &Path) {
 
 /// Remove the least recently used texts of `dir` (its files; the work
 /// directory is not one) until they take at most `limit` bytes. An entry
-/// that cannot be read is left alone and logged.
-fn trim(dir: &Path, limit: u64) {
+/// that cannot be read is left alone and logged. The bytes left.
+fn trim(dir: &Path, limit: u64) -> u64 {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        return 0;
     };
     let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
@@ -1568,7 +1560,7 @@ fn trim(dir: &Path, limit: u64) {
     }
     let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
     if total <= limit {
-        return;
+        return total;
     }
     files.sort();
     for (_, len, path) in files {
@@ -1582,6 +1574,7 @@ fn trim(dir: &Path, limit: u64) {
             }
         }
     }
+    total
 }
 
 /// The track as it is now, for its name in the cache: the file (path,
@@ -1677,13 +1670,43 @@ mod tests {
                 .set_modified(at(secs))
                 .unwrap();
         }
-        trim(dir.path(), 250);
+        assert_eq!(trim(dir.path(), 250), 200);
         let left = |name: &str| dir.path().join(name).exists();
         assert!(!left("a.vtt"), "the oldest goes");
         assert!(left("b.vtt") && left("c.vtt"));
         assert!(dir.path().join("work").is_dir());
         trim(dir.path(), 1000);
         assert!(left("b.vtt"), "under the limit nothing goes");
+    }
+
+    /// The background asks for room before every track, cached or not:
+    /// the answer is the count kept from the start and the last write,
+    /// not a scan of the whole cache each time (O(N²) over a walk). A
+    /// text put there behind the server's back is not seen until then.
+    #[tokio::test]
+    async fn room_for_the_background_is_counted_not_scanned_each_time() {
+        let dir = spoolframe_test_dir::TestDir::new("spoolframe-subtitles-room").await;
+        let cache = dir.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("a.srt"), vec![0u8; 100]).unwrap();
+        let subtitles = Subtitles::new(
+            Ocr::new(Tool::unconfined("/nonexistent/tesseract"), ["eng".into()]),
+            Tool::unconfined("/nonexistent/ffmpeg"),
+            Tool::unconfined("/nonexistent/ffprobe"),
+            Tool::unconfined("/nonexistent/decoder"),
+            &OcrSettings {
+                mode: OcrMode::Always,
+                threads: 1,
+                cache_bytes: 1000,
+                cache_dir: cache.clone(),
+            },
+        )
+        .unwrap();
+        assert!(subtitles.room_for_background());
+        std::fs::write(cache.join("b.srt"), vec![0u8; 900]).unwrap();
+        assert!(subtitles.room_for_background(), "scanned the cache again");
+        subtitles.set_cache_bytes(100);
+        assert!(!subtitles.room_for_background(), "the kept count is used");
     }
 
     fn slow_ffmpeg(bin: &Path, dir: &Path, secs: &str) -> PathBuf {
