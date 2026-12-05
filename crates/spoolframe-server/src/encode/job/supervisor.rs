@@ -991,17 +991,19 @@ impl Supervisor {
                         // then).
                         let begun = matches!(self.written, Written::Progressive { .. })
                             || last_segment.is_some();
-                        if !self.make_room().await
-                            && !*self.shared.paused.borrow()
-                            && begun
-                        {
+                        let (room, removed) = self.make_room().await;
+                        if !room && !*self.shared.paused.borrow() && begun {
                             let _ = child.start_kill();
                             let _ = child.wait().await;
                             return Ended::ScratchFull;
                         }
                         let measured = self.measure().await.0;
                         self.count(measured);
-                        seen = measured;
+                        // What the check covered: the bytes measured before
+                        // it, less what it removed. Not `measured`: what was
+                        // written while it ran was not looked at, and a job
+                        // held back writes no more, so it would never be.
+                        seen = bytes.saturating_sub(removed);
                     } else if bytes > seen {
                         seen = bytes;
                     }
@@ -1053,8 +1055,9 @@ impl Supervisor {
     /// oldest first, until it is (P2-03). The segment before the one
     /// asked for last stays: a reader may still be fetching it.
     ///
-    /// On the blocking pool: it walks every job's files (H2).
-    async fn make_room(&self) -> bool {
+    /// On the blocking pool: it walks every job's files (H2). Also the
+    /// bytes it removed.
+    async fn make_room(&self) -> (bool, u64) {
         let (scratch, limit, hls, shared, dir) = (
             self.scratch.clone(),
             self.scratch_limit,
@@ -1064,7 +1067,7 @@ impl Supervisor {
         );
         tokio::task::spawn_blocking(move || make_room(&scratch, limit, hls, &shared, &dir))
             .await
-            .unwrap_or(true)
+            .unwrap_or((true, 0))
     }
 
     /// Bytes written, and for HLS the highest segment on disk: read on the
@@ -1194,9 +1197,11 @@ const WALK_EVERY: Duration = Duration::from_secs(30);
 /// Whether the scratch directory is within `limit`. When it is not, an
 /// HLS job (`hls`) first removes its own segments in `dir` behind its
 /// reader, the oldest first, until it is (P2-03). The segment before the
-/// one asked for last stays: a reader may still be fetching it.
-fn make_room(scratch: &Path, limit: u64, hls: bool, shared: &Shared, dir: &Path) -> bool {
+/// one asked for last stays: a reader may still be fetching it. Also the
+/// bytes of the segments removed.
+fn make_room(scratch: &Path, limit: u64, hls: bool, shared: &Shared, dir: &Path) -> (bool, u64) {
     let mut total = dir_size(scratch);
+    let mut removed = 0u64;
     if total > limit && hls {
         let behind = shared
             .reader_segment
@@ -1211,6 +1216,7 @@ fn make_room(scratch: &Path, limit: u64, hls: bool, shared: &Shared, dir: &Path)
             let size = std::fs::metadata(&file).map_or(0, |m| m.len());
             if std::fs::remove_file(&file).is_ok() {
                 total = total.saturating_sub(size);
+                removed += size;
             }
             n += 1;
         }
@@ -1220,7 +1226,7 @@ fn make_room(scratch: &Path, limit: u64, hls: bool, shared: &Shared, dir: &Path)
             "segments behind the reader removed for room"
         );
     }
-    total <= limit
+    (total <= limit, removed)
 }
 
 /// Bytes `written` in `dir`, and for HLS the highest segment finished.

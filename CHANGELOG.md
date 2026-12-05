@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Fixed, server: a conversion held back for its reader could leave the
+  scratch space over `transcode.scratch_limit_mb` with segments behind the
+  reader still on disk: what it wrote while it checked the space was
+  taken as checked, and a held conversion writes no more. It is checked
+  on the next look now.
 - Added, SDK: a server is added by a domain (RFC-003). The operator
   publishes `_spoolframe.<domain> TXT "v=1;endpoint=<key>[;pkarr=<url>]"`
   and the app calls `Client::look_up_domain(domain)` (FFI
