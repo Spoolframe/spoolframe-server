@@ -74,6 +74,71 @@ pub enum RecordError {
     BadPkarr(String),
 }
 
+/// Why what an operator typed is not a domain a record can be published
+/// at ([`domain`]). Each says what to type instead.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DomainError {
+    #[error("type the domain apps will use, such as sf.example.com")]
+    Empty,
+    #[error(
+        "{0:?} is not a domain: type only the name, such as sf.example.com, with no scheme, path or port"
+    )]
+    NotAName(String),
+    #[error("{0:?} is an IP address: the record goes at a domain name, such as sf.example.com")]
+    Address(String),
+    #[error("{0:?} is not a full domain name: it needs a dot, such as sf.example.com")]
+    OneLabel(String),
+}
+
+/// The domain an operator typed, as the record's name is made from it:
+/// trimmed, one trailing dot dropped, lowercase, an internationalized
+/// name in its ASCII form. A scheme, path, port, user, IP address, a
+/// single label or a label DNS cannot hold is refused.
+pub fn domain(typed: &str) -> Result<String, DomainError> {
+    let trimmed = typed.trim();
+    let name = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    if name.is_empty() {
+        return Err(DomainError::Empty);
+    }
+    let not_a_name = || DomainError::NotAName(trimmed.to_owned());
+    // `:` is a port, or an IPv6 address: neither is a name.
+    if name.contains(['/', ':', '@', '?', '#', '\\', '[', ']'])
+        || name.contains(char::is_whitespace)
+    {
+        return Err(not_a_name());
+    }
+    let host = url::Host::parse(name).map_err(|_| not_a_name())?;
+    let url::Host::Domain(ascii) = host else {
+        return Err(DomainError::Address(trimmed.to_owned()));
+    };
+    let ascii = ascii.to_ascii_lowercase();
+    let label_ok = |label: &str| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    if ascii.len() > 253 || !ascii.split('.').all(label_ok) {
+        return Err(not_a_name());
+    }
+    if !ascii.contains('.') {
+        return Err(DomainError::OneLabel(trimmed.to_owned()));
+    }
+    Ok(ascii)
+}
+
+/// The name the record goes at for `domain` ([`domain`]'s):
+/// `_spoolframe.<domain>`.
+pub fn record_name(domain: &str) -> String {
+    format!("{PREFIX}{domain}")
+}
+
+/// The TTL to publish the record with while trying it, in seconds: a
+/// change is seen within five minutes.
+pub const TESTING_TTL: u32 = 300;
+
 /// Why no record can be used at a name.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SelectError {
@@ -220,6 +285,16 @@ impl ConnectionDescriptor {
             text.push_str(pkarr);
         }
         text
+    }
+
+    /// A zone file's whole line for the record at `domain` ([`domain`]'s),
+    /// with [`TESTING_TTL`]: `_spoolframe.<domain>. 300 IN TXT "…"`.
+    pub fn zone_line(&self, domain: &str) -> String {
+        format!(
+            "{}. {TESTING_TTL} IN TXT {}",
+            record_name(domain),
+            self.zone_value()
+        )
     }
 
     /// [`Self::record`] as a zone file writes it: quoted character
@@ -443,6 +518,65 @@ mod tests {
             Err(RecordError::BadPkarr("https://pkarr.example/\"x".into()))
         );
         assert!(is_record_pkarr("https://dns.iroh.link/pkarr"));
+    }
+
+    /// What an operator types is the domain as DNS asks for it.
+    #[test]
+    fn a_typed_domain_is_trimmed_lowercased_and_loses_one_trailing_dot() {
+        assert_eq!(domain(" SF.Example.com. \n"), Ok("sf.example.com".into()));
+        assert_eq!(domain("bücher.example"), Ok("xn--bcher-kva.example".into()));
+        assert_eq!(record_name("sf.example.com"), "_spoolframe.sf.example.com");
+    }
+
+    #[test]
+    fn what_is_no_domain_is_refused_with_what_to_type() {
+        assert_eq!(domain("  "), Err(DomainError::Empty));
+        for typed in [
+            "https://sf.example.com",
+            "sf.example.com/path",
+            "sf.example.com:443",
+            "user@sf.example.com",
+            "sf example.com",
+            "sf.example.com..",
+            "-sf.example.com",
+            "sf_x.example.com",
+            "[2001:db8::1]",
+        ] {
+            assert!(
+                matches!(domain(typed), Err(DomainError::NotAName(_))),
+                "{typed}"
+            );
+        }
+        assert_eq!(
+            domain("192.0.2.7"),
+            Err(DomainError::Address("192.0.2.7".into()))
+        );
+        assert_eq!(
+            domain("localhost"),
+            Err(DomainError::OneLabel("localhost".into()))
+        );
+    }
+
+    /// The name and value the Server page gives read back, as an app
+    /// reads them, to what the server wrote.
+    #[test]
+    fn the_name_and_value_generated_read_back() {
+        let descriptor = ConnectionDescriptor {
+            endpoint: KEY.into(),
+            pkarr: Some("https://dns.iroh.link/pkarr".into()),
+        };
+        let domain = domain("SF.example.com.").unwrap();
+        assert_eq!(record_name(&domain), "_spoolframe.sf.example.com");
+        assert_eq!(parse(&descriptor.record()), Ok(descriptor.clone()));
+        let line = descriptor.zone_line(&domain);
+        assert_eq!(
+            line,
+            format!(
+                "_spoolframe.sf.example.com. 300 IN TXT \"v=1;endpoint={KEY};pkarr=https://dns.iroh.link/pkarr\""
+            )
+        );
+        let quoted = line.split_once(" TXT ").unwrap().1;
+        assert_eq!(select(&[quoted]), Ok(descriptor));
     }
 
     /// A pkarr URL the SDK could not parse would be passed over without a

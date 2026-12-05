@@ -1754,11 +1754,17 @@ fn ThisServer() -> Element {
         let client = rpc::client().await?;
         client.server_status().await.map_err(rpc::error)
     });
+    let mut generating = use_signal(|| false);
     let current = status.read().clone();
     match current {
         None => rsx! { ServerCard { p { class: "m-0 text-sm text-ctp-subtext0", "Loading…" } } },
         Some(Err(e)) => rsx! { ServerCard { Alert { text: e.explain() } } },
-        Some(Ok(s)) => rsx! {
+        Some(Ok(s)) => {
+            let starting_done = s.endpoint_id.is_some();
+            rsx! {
+            if generating() {
+                DnsRecordDialog { on_close: move |()| generating.set(false) }
+            }
             div { class: "server-grid",
                 ServerCard {
                     Pair { label: "Name", b { "{s.name}" } }
@@ -1823,24 +1829,18 @@ fn ThisServer() -> Element {
                             None => rsx! { span { class: "text-ctp-subtext0", "starting…" } },
                         }
                     }
-                    // RFC-003: what the operator publishes for apps to
-                    // find the server by a domain. Not on a phone, as the
-                    // key beside it.
-                    Pair { label: "DNS record", class: "pair-stack max-md:hidden",
-                        match s.dns_record.clone() {
-                            Some(record) => rsx! {
-                                div { class: "flex items-start gap-2.5",
-                                    span { class: "mono-value min-w-0 break-all", "_spoolframe.<your domain> TXT {record}" }
-                                    CopyButton { text: record }
-                                }
-                                div { class: "mt-1 text-xs text-ctp-subtext0",
-                                    match &s.pkarr {
-                                        Some(pkarr) => rsx! { "Apps then find this server by the domain, and look it up at {pkarr}." },
-                                        None => rsx! { "Apps then find this server by the domain. network.pkarr is off, so they need its addresses some other way." },
-                                    }
-                                }
-                            },
-                            None => rsx! { span { class: "text-ctp-subtext0", "starting…" } },
+                    // RFC-003: the record the operator publishes for apps
+                    // to find the server by a domain, made for the domain
+                    // they type. Not on a phone, as the key beside it.
+                    Pair { label: "DNS discovery", class: "pair-stack max-md:hidden",
+                        div { class: "flex items-start gap-2.5",
+                            span { class: "min-w-0 text-sm", {crate::dns_record::summary(s.pkarr.as_deref())} }
+                            button {
+                                class: "btn shrink-0",
+                                disabled: !starting_done,
+                                onclick: move |_| generating.set(true),
+                                "Generate DNS discovery record"
+                            }
                         }
                     }
                     // `transcode.max_jobs` and the caps beside it: what
@@ -1894,7 +1894,8 @@ fn ThisServer() -> Element {
                     }
                 }
             }
-        },
+            }
+        }
     }
 }
 
@@ -1995,6 +1996,109 @@ fn Plex() -> Element {
 
 /// Copies `text`. `label`: what it says before it is pressed; `wide`:
 /// the card's width, as the phone board's "Copy key".
+/// Server › "Generate DNS discovery record" (RFC-003): asks for the domain
+/// apps will type, then gives the TXT record's name and value to copy into
+/// a DNS provider's form, a TTL hint, and the zone file line. The server
+/// checks the domain and writes the record; nothing is kept.
+#[component]
+fn DnsRecordDialog(on_close: EventHandler<()>) -> Element {
+    use crate::dns_record::{Answer, answer, ttl_hint};
+    let mut typed = use_signal(String::new);
+    let mut shown = use_signal(|| None::<Answer>);
+    let mut busy = use_signal(|| false);
+    let generate = move |e: FormEvent| {
+        e.prevent_default();
+        busy.set(true);
+        let domain = typed();
+        spawn(async move {
+            let asked = async {
+                let client = rpc::client().await?;
+                client.dns_record(domain).await.map_err(rpc::error)
+            };
+            shown.set(Some(answer(asked.await)));
+            busy.set(false);
+        });
+    };
+    let invalid = matches!(&*shown.read(), Some(Answer::NotADomain(_)));
+    let field_error = match &*shown.read() {
+        Some(Answer::NotADomain(words) | Answer::Failed(words)) => Some(words.clone()),
+        _ => None,
+    };
+    let record = match &*shown.read() {
+        Some(Answer::Record(record)) => Some(record.clone()),
+        _ => None,
+    };
+    rsx! {
+        div { class: "scrim",
+            section { class: "dialog w-[560px]", role: "dialog", aria_label: "DNS discovery record",
+                div { class: "dialog-head",
+                    icons::Globe { size: 22 }
+                    h1 { "DNS discovery record" }
+                }
+                p {
+                    "Publish this TXT record at your DNS provider, and apps find this server by the domain you type here. The domain is not kept."
+                }
+                form { class: "flex flex-col gap-2", onsubmit: generate,
+                    label { class: "field",
+                        "Domain"
+                        input {
+                            r#type: "text",
+                            placeholder: "sf.example.com",
+                            autocomplete: "off",
+                            spellcheck: "false",
+                            aria_invalid: invalid,
+                            value: "{typed}",
+                            oninput: move |e| {
+                                typed.set(e.value());
+                                shown.set(None);
+                            },
+                        }
+                    }
+                    if let Some(words) = field_error {
+                        p { class: "m-0 text-xs text-ctp-red", role: "alert", "{words}" }
+                    }
+                    div { class: "flex justify-end",
+                        button { class: "btn", r#type: "submit", disabled: busy() || typed().trim().is_empty(), "Generate" }
+                    }
+                }
+                if let Some(record) = record {
+                    div { class: "flex flex-col gap-3",
+                        div { class: "flex flex-col gap-1",
+                            span { class: "text-xs text-ctp-subtext0", "Name" }
+                            div { class: "flex items-start gap-2.5",
+                                span { class: "mono-value min-w-0 break-all", "{record.name}" }
+                                CopyButton { text: record.name.clone() }
+                            }
+                        }
+                        div { class: "flex flex-col gap-1",
+                            span { class: "text-xs text-ctp-subtext0", "Type" }
+                            span { class: "mono-value", "TXT" }
+                        }
+                        div { class: "flex flex-col gap-1",
+                            span { class: "text-xs text-ctp-subtext0", "Value" }
+                            div { class: "flex items-start gap-2.5",
+                                span { class: "mono-value min-w-0 break-all", "{record.value}" }
+                                CopyButton { text: record.value.clone() }
+                            }
+                            span { class: "text-xs text-ctp-subtext0", {ttl_hint(record.ttl)} }
+                        }
+                        details {
+                            summary { class: "cursor-pointer text-sm", "Zone file line" }
+                            div { class: "mt-2 flex items-start gap-2.5",
+                                span { class: "mono-value min-w-0 break-all", "{record.zone_line}" }
+                                CopyButton { text: record.zone_line.clone() }
+                            }
+                        }
+                    }
+                }
+                div { class: "dialog-actions",
+                    button { class: "btn-dialog btn-dialog-grey", onclick: move |_| on_close.call(()), "Close" }
+                }
+            }
+        }
+    }
+}
+
 #[component]
 pub(super) fn CopyButton(
     text: String,

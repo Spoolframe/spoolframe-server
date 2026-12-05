@@ -1492,11 +1492,18 @@ The record (`spoolframe_protocol::dns_record`):
   (`v=spf1 …`) has no Spoolframe record there, not a malformed one. More
   than one Spoolframe record is refused as ambiguous.
 
-The server writes the record for its operator: the web UI's Server page
-shows it with a copy button, and `spoolframe status` prints
-`dns record: _spoolframe.<your domain> TXT "v=1;…"`, with `pkarr` set
-from `network.pkarr` (n0's URL for `n0`; left out when off). The admin
-API's `serverStatus` has it as `dnsRecord`, beside `pkarr`. The server
+The server writes the record for its operator, with `pkarr` set from
+`network.pkarr` (n0's URL for `n0`; left out when off). The web UI's
+Server page has "Generate DNS discovery record": it asks for the domain
+apps will type (no scheme, path or port; one trailing dot dropped;
+lowercased; refused inline when it is not a domain) and gives the
+record's name (`_spoolframe.<domain>`), type TXT, its value unquoted (as
+a DNS provider's TXT form takes it), a TTL hint (300 s while trying
+it), and the zone file line, each to copy. The admin API's
+`dnsRecord(domain)` answers the same (`INVALID_INPUT` for what is not a
+domain), as does `spoolframe-server dns-record <domain>`; nothing is
+kept. `serverStatus` also has the value as `dnsRecord`, beside `pkarr`,
+which `spoolframe status` prints. The server
 serves nothing for it: the operator publishes the record, and the
 server never sees the lookup.
 

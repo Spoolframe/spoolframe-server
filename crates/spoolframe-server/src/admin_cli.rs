@@ -934,6 +934,26 @@ pub async fn plex_sync(listen: SocketAddr, user: Option<String>, dry_run: bool) 
     Ok(())
 }
 
+/// Print the DNS discovery record for apps to find the server by
+/// `domain` (RFC-003), as the Server page's "Generate DNS discovery
+/// record" gives it, logged in as an admin.
+pub async fn dns_record(listen: SocketAddr, domain: String) -> Result<()> {
+    let api = as_admin(listen).await?;
+    let record = api.dns_record(domain).await.map_err(api_error);
+    log_out(&api).await;
+    print!("{}", dns_record_lines(&record?));
+    Ok(())
+}
+
+/// What `dns-record` prints: the name and value to type into a DNS
+/// provider's TXT record form, then the zone file line.
+fn dns_record_lines(record: &spoolframe_admin_api::DnsRecord) -> String {
+    format!(
+        "name:  {}\ntype:  TXT\nvalue: {}\nttl:   {} while trying it\nzone:  {}\n",
+        record.name, record.value, record.ttl, record.zone_line
+    )
+}
+
 /// Print the server's status, logged in as an admin.
 pub async fn status(listen: SocketAddr) -> Result<()> {
     let credentials = admin_credentials()?;

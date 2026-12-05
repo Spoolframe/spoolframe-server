@@ -1105,6 +1105,36 @@ async fn config_set_and_unset_change_the_running_server_through_its_admin_api() 
     let read = spoolframe_protocol::dns_record::select(&[record]).unwrap();
     assert_eq!(read.endpoint, endpoint_id);
     assert_eq!(read.pkarr, None);
+    // The record for a domain typed loosely: its name, and a value that
+    // reads back as an app reads it.
+    let dns = set(&["dns-record", " SF.Example.com. "], "");
+    let line = |label: &str| {
+        dns.lines()
+            .find_map(|l| l.strip_prefix(label))
+            .map(str::trim)
+            .unwrap_or_else(|| panic!("no {label} line: {dns}"))
+            .to_owned()
+    };
+    assert_eq!(line("name:"), "_spoolframe.sf.example.com");
+    assert_eq!(line("type:"), "TXT");
+    let value = spoolframe_protocol::dns_record::parse(&line("value:")).unwrap();
+    assert_eq!(value.endpoint, endpoint_id);
+    assert!(
+        line("zone:").starts_with("_spoolframe.sf.example.com. 300 IN TXT \"v=1;"),
+        "{dns}"
+    );
+    // What is not a domain is refused, saying what to type.
+    let out = cli(
+        &config,
+        &["dns-record", "https://sf.example.com/"],
+        "",
+        &admin,
+    );
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no scheme, path or port"),
+        "{out:?}"
+    );
     assert!(
         status
             .lines()

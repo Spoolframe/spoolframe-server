@@ -1012,6 +1012,25 @@ pub struct ServerStatus {
     pub experimental_features: Vec<String>,
 }
 
+/// The DNS discovery record for a domain ([`AdminApiClient::dns_record`]):
+/// what goes in a DNS provider's TXT record form.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DnsRecord {
+    /// The domain, as it is asked for: lowercase, no trailing dot.
+    pub domain: String,
+    /// The record's name: `_spoolframe.<domain>`.
+    pub name: String,
+    /// Its value, unquoted, as a provider's TXT content box takes it:
+    /// `v=1;endpoint=<key>[;pkarr=<url>]`.
+    pub value: String,
+    /// The suggested TTL while trying it, in seconds.
+    pub ttl: u32,
+    /// The whole line for a zone file, quoted:
+    /// `_spoolframe.<domain>. 300 IN TXT "v=1;…"`.
+    pub zone_line: String,
+}
+
 /// A public address the server advertises (P6-02).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -4633,6 +4652,15 @@ pub trait AdminApi {
     /// The server's name, key, version and encoders.
     #[method(name = "serverStatus", with_extensions)]
     async fn server_status(&self) -> jsonrpsee::core::RpcResult<ServerStatus>;
+
+    /// The DNS discovery record (RFC-003) for apps to find this server by
+    /// `domain` (`sf.example.com`): its name, value and zone file line,
+    /// naming the key and `network.pkarr` as [`ServerStatus::dns_record`]
+    /// does. Nothing is kept. `INVALID_INPUT` for what is not a domain
+    /// (a scheme, path or port, an IP address, one label), saying what
+    /// to type; `UNAVAILABLE` while the endpoint is starting.
+    #[method(name = "dnsRecord", with_extensions)]
+    async fn dns_record(&self, domain: String) -> jsonrpsee::core::RpcResult<DnsRecord>;
 
     /// Sync `username`'s watch state with their Plex account now, or
     /// every linked user's without one (P3-12), each in turn; with

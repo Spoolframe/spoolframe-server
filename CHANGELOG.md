@@ -17,9 +17,13 @@
 - Fixed, SDK: a domain or web address a saved server was pinned after
   that comes to name the key of another saved server is
   `IdentityChanged` too; it was taken without a word.
-- Added, server: the Server page and `spoolframe status` show the
-  `_spoolframe` TXT record to publish, with `network.pkarr`; the admin
-  API's `serverStatus` has `pkarr` and `dnsRecord`. A `network.pkarr`
+- Added, server: the Server page's "Generate DNS discovery record"
+  asks for the domain apps will type and gives the `_spoolframe` TXT
+  record's name and value to copy into a DNS provider's form, a TTL
+  hint and the zone file line; `spoolframe-server dns-record <domain>`
+  prints the same, from the admin API's new `dnsRecord(domain)`. The
+  record names `network.pkarr`, and `spoolframe status` prints it; the
+  admin API's `serverStatus` has `pkarr` and `dnsRecord`. A `network.pkarr`
   URL with a `;` is refused, as the record splits its fields by it.
 - Added, protocol: `dns_record`, the record's grammar, which the server
   writes and the SDK reads.

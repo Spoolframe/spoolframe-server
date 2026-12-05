@@ -18,7 +18,7 @@ use serde_json::json;
 use spoolframe_admin_api::OneTimePassword;
 use spoolframe_admin_api::ShowType;
 use spoolframe_admin_api::{
-    Activity, LogPage, LogQuery, MetricsEndpointStatus, OtlpStatus, PlexServerActivity,
+    Activity, DnsRecord, LogPage, LogQuery, MetricsEndpointStatus, OtlpStatus, PlexServerActivity,
     RefusedScrape, ResourceAttribute, TelemetryStatus, UserSessionCount,
 };
 use spoolframe_admin_api::{
@@ -399,6 +399,14 @@ impl StatusSource {
         self.told.get().and_then(|told| told.lookup())
     }
 
+    /// What this server's DNS discovery record says (RFC-003): its key and
+    /// the pkarr server it publishes at. `None` while the endpoint is
+    /// starting.
+    fn descriptor(&self) -> Option<spoolframe_protocol::dns_record::ConnectionDescriptor> {
+        let endpoint = self.endpoint_id.get()?.clone();
+        Some(descriptor(endpoint, self.pkarr()))
+    }
+
     fn status(&self) -> ServerStatus {
         let detected = self.transcoding.detected();
         let protocol = self.protocol();
@@ -411,13 +419,9 @@ impl StatusSource {
         let endpoint_id = self.endpoint_id.get().cloned();
         let pkarr = self.pkarr();
         // The `_spoolframe` TXT record's value for this server (RFC-003).
-        let dns_record = endpoint_id.clone().map(|endpoint| {
-            spoolframe_protocol::dns_record::ConnectionDescriptor {
-                endpoint,
-                pkarr: pkarr.clone(),
-            }
-            .zone_value()
-        });
+        let dns_record = endpoint_id
+            .clone()
+            .map(|endpoint| descriptor(endpoint, pkarr.clone()).zone_value());
         ServerStatus {
             name: self.name.get(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -558,6 +562,15 @@ fn mapping_status(mapping: Option<&(u16, crate::wan::Mapping)>) -> MappingStatus
 }
 
 /// The public IP lookup as the admin API says it.
+/// The record for `endpoint` and `pkarr`: the one writer of it, for the
+/// status and `dnsRecord` alike.
+fn descriptor(
+    endpoint: String,
+    pkarr: Option<String>,
+) -> spoolframe_protocol::dns_record::ConnectionDescriptor {
+    spoolframe_protocol::dns_record::ConnectionDescriptor { endpoint, pkarr }
+}
+
 fn lookup_status(lookup: crate::wan::LookupState) -> LookupStatus {
     use crate::wan::LookupState;
     match lookup {
@@ -3581,6 +3594,26 @@ impl AdminApiServer for AdminApi {
     async fn server_status(&self, ext: &Extensions) -> RpcResult<ServerStatus> {
         self.admin(ext).await?;
         Ok(self.status.status())
+    }
+
+    async fn dns_record(&self, ext: &Extensions, domain: String) -> RpcResult<DnsRecord> {
+        use spoolframe_protocol::dns_record;
+        self.admin(ext).await?;
+        let domain = dns_record::domain(&domain)
+            .map_err(|e| error(error_code::INVALID_INPUT, e.to_string()))?;
+        let Some(descriptor) = self.status.descriptor() else {
+            return Err(error(
+                error_code::UNAVAILABLE,
+                "the server is starting: try again in a moment",
+            ));
+        };
+        Ok(DnsRecord {
+            name: dns_record::record_name(&domain),
+            value: descriptor.record(),
+            ttl: dns_record::TESTING_TTL,
+            zone_line: descriptor.zone_line(&domain),
+            domain,
+        })
     }
 
     async fn plex_watch_sync(

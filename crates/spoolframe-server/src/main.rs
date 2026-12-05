@@ -231,6 +231,13 @@ enum Command {
     /// The running server's name, key, version and encoders, as an admin
     /// sees them.
     Status,
+    /// The DNS discovery record (RFC-003) for apps to find the running
+    /// server by DOMAIN (sf.example.com): the TXT record's name and value
+    /// to publish, and its zone file line. Nothing is kept.
+    DnsRecord {
+        /// The domain apps will type, such as sf.example.com.
+        domain: String,
+    },
     /// Register the first admin on a server that has no users yet. The
     /// server must be running.
     Setup {
@@ -720,6 +727,9 @@ async fn serve(cli: Cli, hardened: harden::Filter) -> Result<Option<RestartMode>
             admin_cli::subtitle(config.admin.listen()?, command).await
         }
         Some(Command::Status) => admin_cli::status(config.admin.listen()?).await,
+        Some(Command::DnsRecord { domain }) => {
+            admin_cli::dns_record(config.admin.listen()?, domain).await
+        }
         Some(Command::Id) => {
             let key = identity::load_or_create(state_dir)?;
             let server_id = identity::load_or_create_server_id(state_dir)?;
