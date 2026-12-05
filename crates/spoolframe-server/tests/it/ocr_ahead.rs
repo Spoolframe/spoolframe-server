@@ -320,3 +320,33 @@ async fn after_a_restart_what_was_read_is_not_read_again() {
     assert_eq!((counts.done, counts.failed), (0, 0), "{counts:?}");
     server.stop().await;
 }
+
+/// The background stops at nine tenths of `subtitles.cache_mb` rather
+/// than push out what is there: with 1 MiB, nine tenths of it taken,
+/// nothing is read and the cache keeps what it had.
+#[tokio::test]
+async fn the_background_stops_at_nine_tenths_of_the_cache() {
+    let dir = fresh_dir("ocr-bg-cache-full").await;
+    std::fs::create_dir_all(&dir).unwrap();
+    let server = TestServer::start_with(
+        dir,
+        ServerOptions {
+            real_media: true,
+            ocr: true,
+            ocr_mode: OcrMode::Always,
+            subtitle_cache_bytes: 1 << 20,
+            ..ServerOptions::default()
+        },
+    )
+    .await;
+    server.generate_media(10, "libx264", "aac");
+    server.add_pgs(&CUES);
+    let kept = server.dir.join("cache").join("subtitles").join("kept.srt");
+    std::fs::write(&kept, vec![b'x'; 950 * 1024]).unwrap();
+    server.ocr_ahead.set_on(true);
+    until(&server, 30, |c| c.state == OcrAheadState::CacheFull).await;
+    let counts = server.ocr_ahead.counts();
+    assert_eq!((counts.done, counts.failed), (0, 0), "{counts:?}");
+    assert!(kept.exists());
+    server.stop().await;
+}

@@ -73,8 +73,23 @@
   `spoolframe_ocr_background_queued`,
   `spoolframe_ocr_background_total{outcome}` and
   `spoolframe_ocr_background_state{state}` count it.
+- Added, server: `subtitles.cache_mb`, a live setting, sets how much
+  the subtitle cache keeps, 2048 MiB by default (it was a fixed
+  512 MiB); past it the least recently used go.
 - Added, server: one OCR read keeps the text as SubRip and WebVTT both,
   so a track read for one device is there at once for any other.
+- Added, server: as an episode starts, the first 64 MiB of the next
+  episode's file is read at the lowest I/O priority, so disks asleep
+  since the last episode spin up while this one plays. Once per file in
+  10 minutes; `media.warm_next_episode`, a live setting, on by default.
+  `spoolframe_warm_up_files_total{outcome}` and
+  `spoolframe_warm_up_read_bytes_total` count it.
+- Added, server: `subtitles.read_ahead`, a live setting, on by default,
+  turns the subtitle read ahead off.
+- Added, web: an "Ahead of time" settings page lists every setting for
+  work done before a play: subtitle read ahead, the OCR mode, the next
+  episode's disk, binge-ahead, previews and keyframes. Each is still on
+  its own page too.
 - Changed, server: converting a text subtitle (ASS or `mov_text` to
   SubRip or WebVTT, say) logs "converted a subtitle to text" at INFO
   with `secs`, as OCR logs "read a subtitle as text", so both show how

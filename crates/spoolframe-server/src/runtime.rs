@@ -52,8 +52,10 @@ pub struct Live {
     pub index_ahead: Option<Arc<crate::index_ahead::IndexAhead>>,
     /// `subtitles.ocr`.
     pub subtitles: Option<Arc<crate::subtitles::Subtitles>>,
-    /// `subtitles.ocr`: the background OCR runs unless it is `never`.
-    pub ocr_ahead: Option<Arc<crate::ocr_ahead::OcrAhead>>,
+    /// `subtitles.read_ahead`.
+    pub subtitles_ahead: Option<Arc<crate::subtitle_ahead::SubtitlesAhead>>,
+    /// `media.warm_next_episode`.
+    pub warm_up: Option<Arc<crate::warm_up::WarmUp>>,
     /// `artwork.memory_mb`.
     pub artwork: Option<Arc<crate::artwork::ArtworkCache>>,
     /// `auth.oidc` (P3-04).
@@ -580,13 +582,17 @@ impl RuntimeSettings {
         if let Some(ahead) = &live.index_ahead {
             ahead.set_on(config.experimental.index_ahead());
         }
-        if let Ok(mode) = config.subtitles.ocr_mode() {
-            if let Some(subtitles) = &live.subtitles {
-                subtitles.set_mode(mode);
-            }
-            if let Some(ahead) = &live.ocr_ahead {
-                ahead.set_on(mode != crate::subtitles::OcrMode::Never);
-            }
+        if let Some(ahead) = &live.subtitles_ahead {
+            ahead.set_on(config.subtitles.read_ahead());
+        }
+        if let Some(warm_up) = &live.warm_up {
+            warm_up.set_on(config.media.warm_next_episode());
+        }
+        if let (Some(subtitles), Ok(bytes)) = (&live.subtitles, config.subtitles.cache_bytes()) {
+            subtitles.set_cache_bytes(bytes);
+        }
+        if let (Ok(mode), Some(subtitles)) = (config.subtitles.ocr_mode(), &live.subtitles) {
+            subtitles.set_mode(mode);
         }
         if let Some(federation) = &live.federation {
             federation.set_replica(
@@ -891,19 +897,16 @@ mod tests {
     /// Keyframes read ahead are turned on and off at once.
     #[tokio::test]
     async fn index_ahead_is_turned_on_and_off_at_once() {
-        use crate::index_ahead::{IndexAhead, IndexAheadSources};
+        use crate::index_ahead::IndexAhead;
         let (mut settings, _dir) = settings(None).await;
+        let walk = crate::ahead::AheadWalk::start(Arc::new(LiveCatalog::default()), None, None);
         let ahead = IndexAhead::start(
-            IndexAheadSources {
-                catalog: Arc::new(LiveCatalog::default()),
-                episodes: None,
-                prober: Arc::new(spoolframe_media::Prober::new(
-                    spoolframe_media::sandbox::Tool::unconfined("ffprobe"),
-                    spoolframe_media::Prober::DEFAULT_TIMEOUT,
-                )),
-                encoding: Default::default(),
-                changes: None,
-            },
+            &walk,
+            Arc::new(spoolframe_media::Prober::new(
+                spoolframe_media::sandbox::Tool::unconfined("ffprobe"),
+                spoolframe_media::Prober::DEFAULT_TIMEOUT,
+            )),
+            Default::default(),
             false,
         );
         settings.live.index_ahead = Some(ahead.clone());
@@ -922,6 +925,116 @@ mod tests {
         assert!(!ahead.on());
     }
 
+    /// `subtitles.read_ahead` and `media.warm_next_episode` reach their
+    /// next up jobs at once, with no restart.
+    #[tokio::test]
+    async fn the_next_up_switches_reach_their_jobs_at_once() {
+        use crate::next_up::NextUpJob;
+        use crate::subtitles::{OcrMode, OcrSettings, Subtitles};
+        use spoolframe_media::sandbox::Tool;
+        let (mut settings, dir) = settings(None).await;
+        let subtitles = Arc::new(
+            Subtitles::new(
+                spoolframe_media::ocr::Ocr::disabled(),
+                Tool::unconfined("ffmpeg"),
+                Tool::unconfined("ffprobe"),
+                Tool::unconfined("/nonexistent/spoolframe-server"),
+                &OcrSettings {
+                    mode: OcrMode::IfNotSupported,
+                    threads: 1,
+                    cache_bytes: 2048 << 20,
+                    cache_dir: dir.as_ref().join("subtitles"),
+                },
+            )
+            .unwrap(),
+        );
+        let catalog: Arc<LiveCatalog> = Arc::new(LiveCatalog::default());
+        let ahead = Arc::new(crate::subtitle_ahead::SubtitlesAhead::new(
+            crate::subtitle_ahead::Sources {
+                catalog: catalog.clone(),
+                prober: Arc::new(spoolframe_media::Prober::new(
+                    Tool::unconfined("ffprobe"),
+                    spoolframe_media::Prober::DEFAULT_TIMEOUT,
+                )),
+                store: crate::store::Store::open(dir.as_ref()).await.unwrap(),
+                subtitles,
+            },
+            true,
+        ));
+        let warm_up = Arc::new(crate::warm_up::WarmUp::new(true));
+        settings.live.subtitles_ahead = Some(ahead.clone());
+        settings.live.warm_up = Some(warm_up.clone());
+        for (key, on) in [
+            ("subtitles.read_ahead", false),
+            ("media.warm_next_episode", false),
+        ] {
+            let entry = settings.set(key, &serde_json::json!(on), "root").unwrap();
+            assert!(!entry.restart_pending, "{key}");
+        }
+        assert_eq!((ahead.on(), warm_up.on()), (false, false));
+        settings
+            .set("media.warm_next_episode", &serde_json::json!(true), "root")
+            .unwrap();
+        assert_eq!((ahead.on(), warm_up.on()), (false, true));
+    }
+
+    /// A late decoder check refused under a required sandbox holds: a
+    /// later change to any setting, which applies `subtitles.ocr` again,
+    /// does not read picture subtitles with that decoder, nor run the
+    /// background.
+    #[tokio::test]
+    async fn a_refused_decoder_check_survives_another_change() {
+        use crate::subtitles::{OcrMode, OcrSettings, Subtitles};
+        use spoolframe_media::sandbox::Tool;
+        let (mut settings, dir) = settings(None).await;
+        let decoder = dir.as_ref().join("decoder");
+        crate::test_support::write_script(&decoder, "#!/bin/sh\nexit 1\n");
+        let subtitles = Arc::new(
+            Subtitles::new(
+                spoolframe_media::ocr::Ocr::new(Tool::unconfined("tesseract"), ["eng".into()]),
+                Tool::unconfined("ffmpeg"),
+                Tool::unconfined("ffprobe"),
+                Tool::unconfined(decoder),
+                &OcrSettings {
+                    mode: OcrMode::Never,
+                    threads: 1,
+                    cache_bytes: 2048 << 20,
+                    cache_dir: dir.as_ref().join("subtitles"),
+                },
+            )
+            .unwrap()
+            .with_decoder_check(
+                dir.as_ref().join("check"),
+                dir.as_ref().join("state"),
+                true,
+            ),
+        );
+        let background = crate::ocr_ahead::OcrAhead::start(
+            &crate::ahead::AheadWalk::start(Arc::new(LiveCatalog::default()), None, None),
+            Arc::new(spoolframe_media::Prober::new(
+                Tool::unconfined("ffprobe"),
+                spoolframe_media::Prober::DEFAULT_TIMEOUT,
+            )),
+            subtitles.clone(),
+            Default::default(),
+            true,
+        );
+        settings.live.subtitles = Some(subtitles.clone());
+        settings
+            .set("subtitles.ocr", &serde_json::json!("always"), "root")
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while subtitles.decoder_checked().is_none() {
+            assert!(std::time::Instant::now() < deadline, "never checked");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        settings
+            .set("subtitles.read_ahead", &serde_json::json!(false), "root")
+            .unwrap();
+        assert_eq!(subtitles.mode(), OcrMode::Never);
+        assert!(!background.on());
+    }
+
     /// `subtitles.ocr` reaches the running server at once, with no
     /// restart; a name it does not know is refused.
     #[tokio::test]
@@ -938,6 +1051,7 @@ mod tests {
                 &OcrSettings {
                     mode: OcrMode::IfNotSupported,
                     threads: 1,
+                    cache_bytes: 2048 << 20,
                     cache_dir: dir.as_ref().join("subtitles"),
                 },
             )
@@ -945,20 +1059,15 @@ mod tests {
         );
         settings.live.subtitles = Some(subtitles.clone());
         let background = crate::ocr_ahead::OcrAhead::start(
-            crate::ocr_ahead::OcrAheadSources {
-                catalog: Arc::new(LiveCatalog::default()),
-                episodes: None,
-                prober: Arc::new(spoolframe_media::Prober::new(
-                    Tool::unconfined("ffprobe"),
-                    spoolframe_media::Prober::DEFAULT_TIMEOUT,
-                )),
-                subtitles: subtitles.clone(),
-                encoding: Default::default(),
-                changes: None,
-            },
+            &crate::ahead::AheadWalk::start(Arc::new(LiveCatalog::default()), None, None),
+            Arc::new(spoolframe_media::Prober::new(
+                Tool::unconfined("ffprobe"),
+                spoolframe_media::Prober::DEFAULT_TIMEOUT,
+            )),
+            subtitles.clone(),
+            Default::default(),
             true,
         );
-        settings.live.ocr_ahead = Some(background.clone());
         let entry = settings
             .set("subtitles.ocr", &serde_json::json!("never"), "root")
             .unwrap();
@@ -971,6 +1080,11 @@ mod tests {
             .unwrap();
         assert_eq!(subtitles.mode(), OcrMode::Always);
         assert!(background.on());
+        // `subtitles.cache_mb` too.
+        settings
+            .set("subtitles.cache_mb", &serde_json::json!(100), "root")
+            .unwrap();
+        assert_eq!(subtitles.cache_bytes(), 100 << 20);
         assert!(
             settings
                 .set("subtitles.ocr", &serde_json::json!("sometimes"), "root")

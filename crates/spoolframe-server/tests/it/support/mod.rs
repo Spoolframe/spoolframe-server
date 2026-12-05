@@ -500,6 +500,12 @@ pub struct ServerOptions {
     /// The background OCR ([`spoolframe_server::ocr_ahead`]): off unless
     /// a test is about it.
     pub ocr_ahead: bool,
+    /// `subtitles.cache_mb`, in bytes: 2048 MiB, as the server's default.
+    pub subtitle_cache_bytes: u64,
+    /// `subtitles.read_ahead`: on, as the server's default.
+    pub subtitles_read_ahead: bool,
+    /// `media.warm_next_episode`: on, as the server's default.
+    pub warm_next_episode: bool,
     /// The speech a subtitle sync finds in the film's audio (PX-03), from
     /// a stand-in; `None`: real ffmpeg decodes it.
     pub speech: Option<Vec<spoolframe_media::subsync::Span>>,
@@ -595,6 +601,9 @@ impl Default for ServerOptions {
             smart_crop: false,
             index_ahead: false,
             ocr_ahead: false,
+            subtitles_read_ahead: true,
+            subtitle_cache_bytes: 2048 << 20,
+            warm_next_episode: true,
             speech: None,
             subtitle_sites: Default::default(),
             binge_ahead: true,
@@ -932,6 +941,8 @@ pub struct TestServer {
     pub sharing: Arc<spoolframe_server::sharing::Sharing>,
     /// Picture subtitles read in the background: what a test turns on.
     pub ocr_ahead: Arc<spoolframe_server::ocr_ahead::OcrAhead>,
+    /// The next episode's disk woken: what a test reads the counts of.
+    pub warm_up: Arc<spoolframe_server::warm_up::WarmUp>,
 }
 
 impl TestServer {
@@ -1041,6 +1052,7 @@ impl TestServer {
             &OcrSettings {
                 mode: options.ocr_mode,
                 threads: 2,
+                cache_bytes: options.subtitle_cache_bytes,
                 cache_dir: dir.join("cache").join("subtitles"),
             },
         )
@@ -1068,14 +1080,15 @@ impl TestServer {
             previews.watch_catalog(live.changes());
         }
         spoolframe_server::previews::ahead::spawn(&previews, catalog.clone(), None, store.clone());
+        let walk = spoolframe_server::ahead::AheadWalk::start(
+            catalog.clone(),
+            None,
+            options.catalog.as_ref().map(|live| live.changes()),
+        );
         let index_ahead = spoolframe_server::index_ahead::IndexAhead::start(
-            spoolframe_server::index_ahead::IndexAheadSources {
-                catalog: catalog.clone(),
-                episodes: None,
-                prober: prober.clone(),
-                encoding: jobs.encoding(),
-                changes: options.catalog.as_ref().map(|live| live.changes()),
-            },
+            &walk,
+            prober.clone(),
+            jobs.encoding(),
             options.index_ahead,
         );
         let auth = Auth::with_failure_window(store.clone(), options.failure_window)
@@ -1155,16 +1168,24 @@ impl TestServer {
         );
         let subtitles = Arc::new(subtitles.with_own_dir(dir.join("subtitles")));
         let ocr_ahead = spoolframe_server::ocr_ahead::OcrAhead::start(
-            spoolframe_server::ocr_ahead::OcrAheadSources {
-                catalog: catalog.clone(),
-                episodes: None,
-                prober: prober.clone(),
-                subtitles: subtitles.clone(),
-                encoding: jobs.encoding(),
-                changes: options.catalog.as_ref().map(|live| live.changes()),
-            },
+            &walk,
+            prober.clone(),
+            subtitles.clone(),
+            jobs.encoding(),
             options.ocr_ahead,
         );
+        let subtitles_ahead = Arc::new(spoolframe_server::subtitle_ahead::SubtitlesAhead::new(
+            spoolframe_server::subtitle_ahead::Sources {
+                catalog: catalog.clone(),
+                prober: prober.clone(),
+                store: store.clone(),
+                subtitles: subtitles.clone(),
+            },
+            options.subtitles_read_ahead,
+        ));
+        let warm_up = Arc::new(spoolframe_server::warm_up::WarmUp::new(
+            options.warm_next_episode,
+        ));
         let downloads = Arc::new(
             spoolframe_server::downloads::Downloads::start(
                 spoolframe_server::downloads::DownloadSources {
@@ -1244,6 +1265,12 @@ impl TestServer {
             previews,
             index_ahead,
             ocr_ahead: ocr_ahead.clone(),
+            next_up: spoolframe_server::next_up::NextUpHook::new(vec![
+                subtitles_ahead.clone(),
+                warm_up.clone(),
+            ]),
+            warm_up: warm_up.clone(),
+            subtitles_ahead: subtitles_ahead.clone(),
             app_passkeys: Arc::new(
                 spoolframe_server::app_passkeys::AppPasskeys::with_lifetime(
                     server_id.clone(),
@@ -1311,6 +1338,7 @@ impl TestServer {
             subtitle_timings,
             sharing,
             ocr_ahead,
+            warm_up,
         })
     }
 

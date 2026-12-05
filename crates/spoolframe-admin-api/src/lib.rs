@@ -1759,6 +1759,9 @@ pub enum SettingArea {
     Subtitles,
     Monitoring,
     Experimental,
+    /// "Ahead of time": a page gathering settings that live in other
+    /// areas; no setting is in it itself.
+    Ahead,
     /// On Federation's page, not under Settings.
     Federation,
     /// On Libraries' page, not under Settings.

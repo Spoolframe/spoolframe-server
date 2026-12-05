@@ -30,7 +30,7 @@ pub struct Rung {
 /// What quality a playback is planned for: the viewer's choice
 /// for this playback. The capabilities' `max_bitrate`, the app's own
 /// limit, stays a ceiling over each.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Quality {

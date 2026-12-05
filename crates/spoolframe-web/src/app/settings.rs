@@ -97,7 +97,7 @@ fn split(schema: &SettingsSchema) -> (Vec<&SchemaPage>, Vec<&SchemaPage>) {
 /// The sub-nav's line for `page`: "3 changed · 1 restart".
 fn counts_line(known: Option<&Known>, page: &SchemaPage) -> Option<String> {
     let k = known?;
-    Counts::in_area(&k.settings.entries, &k.index, page.area).line()
+    Counts::on_page(&k.settings.entries, &k.index, page).line()
 }
 
 /// The areas beside each settings page, with what changed in each.
@@ -191,7 +191,7 @@ fn Overview(known: Known) -> Element {
         .collect();
     let (areas, elsewhere) = split(&known.schema);
     let card = |p: &SchemaPage| {
-        let line = Counts::in_area(entries, &known.index, p.area).line();
+        let line = Counts::on_page(entries, &known.index, p).line();
         let said = summary(&p.slug, entries);
         rsx! {
             Link { key: "{p.slug}", class: "area-card", to: page_route(p),

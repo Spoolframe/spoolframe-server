@@ -34,12 +34,21 @@ enum Track {
 /// an English `track`; and alice, who wants English subtitles always, on
 /// a client that plays the files directly and takes SubRip only.
 async fn ready(test: &str, track: Track) -> (TestServer, TestClient, SessionId) {
+    ready_with(test, track, ServerOptions::default()).await
+}
+
+/// [`ready`], the server started with `options` otherwise.
+async fn ready_with(
+    test: &str,
+    track: Track,
+    options: ServerOptions,
+) -> (TestServer, TestClient, SessionId) {
     let server = TestServer::start_with(
         fresh_dir(test).await,
         ServerOptions {
             real_media: true,
             ocr: matches!(track, Track::Pgs),
-            ..ServerOptions::default()
+            ..options
         },
     )
     .await;
@@ -154,6 +163,97 @@ async fn an_episode_s_playback_reads_the_next_episode_s_subtitle_ahead() {
     read_ahead_reaches(&server, 1.0).await;
     let next = start(&client, &session, episode("13")).await;
     assert_eq!(text_at_once(&client, &session, &next).await, SRT);
+    client.close().await;
+    server.stop().await;
+}
+
+/// An episode's playback wakes the next episode's disk: the start of its
+/// file is read, once however often the episode starts.
+#[tokio::test]
+async fn an_episode_s_playback_wakes_the_next_episode_s_disk_once() {
+    let (server, client, session) = ready("warm-up-next", Track::Ass).await;
+    start(&client, &session, episode("12")).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while server.warm_up.counts().files < 1 {
+        assert!(
+            Instant::now() < deadline,
+            "the next episode's disk not woken"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let size = std::fs::metadata(spoolframe_server::test_support::episode_media(
+        &server.media,
+        &episode("13"),
+    ))
+    .unwrap()
+    .len();
+    assert_eq!(
+        server.warm_up.counts().bytes,
+        size.min(spoolframe_server::warm_up::WARM_BYTES)
+    );
+    start(&client, &session, episode("12")).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(server.warm_up.counts().files, 1, "read again at once");
+    client.close().await;
+    server.stop().await;
+}
+
+/// With `subtitles.read_ahead` off, nothing is read ahead, though the
+/// next up is still told (the next episode's disk is woken).
+#[tokio::test]
+async fn with_the_read_ahead_off_no_subtitle_is_read_ahead() {
+    let (server, client, session) = ready_with(
+        "subtitle-ahead-off",
+        Track::Ass,
+        ServerOptions {
+            subtitles_read_ahead: false,
+            ..ServerOptions::default()
+        },
+    )
+    .await;
+    start(&client, &session, episode("12")).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while server.warm_up.counts().files < 1 {
+        assert!(Instant::now() < deadline, "the next up was never told");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(read_ahead(&server), 0.0);
+    assert_eq!(server.warm_up.counts().files, 1);
+    client.close().await;
+    server.stop().await;
+}
+
+/// With `media.warm_next_episode` off, no disk is woken; the subtitle
+/// is still read ahead.
+#[tokio::test]
+async fn with_the_warm_up_off_no_disk_is_woken() {
+    let (server, client, session) = ready_with(
+        "warm-up-off",
+        Track::Ass,
+        ServerOptions {
+            warm_next_episode: false,
+            ..ServerOptions::default()
+        },
+    )
+    .await;
+    start(&client, &session, episode("12")).await;
+    read_ahead_reaches(&server, 1.0).await;
+    assert_eq!(server.warm_up.counts(), Default::default());
+    client.close().await;
+    server.stop().await;
+}
+
+/// Opening an item's details wakes no disk: it may never be played.
+#[tokio::test]
+async fn an_item_s_details_wake_no_disk() {
+    let (server, client, session) = ready("warm-up-details", Track::Ass).await;
+    let opened = client
+        .call(Some(&session), Request::Item { id: episode("13") })
+        .await;
+    assert!(matches!(opened, Response::Ok(Reply::Item { .. })));
+    read_ahead_reaches(&server, 1.0).await;
+    assert_eq!(server.warm_up.counts().files, 0);
     client.close().await;
     server.stop().await;
 }

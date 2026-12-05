@@ -27,7 +27,7 @@ use spoolframe_server::connected::Connected;
 use spoolframe_server::downloads::{DownloadSources, Downloads};
 use spoolframe_server::encode::job::Jobs;
 use spoolframe_server::identity;
-use spoolframe_server::index_ahead::{IndexAhead, IndexAheadSources};
+use spoolframe_server::index_ahead::IndexAhead;
 use spoolframe_server::logs::{self, LogRing, RingLayer};
 use spoolframe_server::metrics::Metrics;
 use spoolframe_server::metrics::process::ALLOCATED;
@@ -978,26 +978,29 @@ async fn run(
     let ocr_settings = config.subtitles.ocr_settings(state_dir)?;
     // Found whatever the mode, which may be changed live.
     let ocr = Ocr::detect(&Tool::new(config.media.tesseract(), sandbox.clone())).await;
+    let subtitles = Subtitles::new(ocr, ffmpeg.clone(), ffprobe, decoder.clone(), &ocr_settings)
+        .with_context(|| {
+            format!(
+                "cannot prepare the subtitle cache {}",
+                ocr_settings.cache_dir.display()
+            )
+        })?
+        // Synced subtitles (PX-03) are converted from there.
+        .with_own_dir(sync_settings.dir.clone());
+    let decoder_scratch = ocr_settings.cache_dir.join("decoder-check");
     let subtitles = Arc::new(
-        Subtitles::new(ocr, ffmpeg.clone(), ffprobe, decoder.clone(), &ocr_settings)
-            .with_context(|| {
-                format!(
-                    "cannot prepare the subtitle cache {}",
-                    ocr_settings.cache_dir.display()
-                )
-            })?
-            // Synced subtitles (PX-03) are converted from there.
-            .with_own_dir(sync_settings.dir.clone()),
+        if ocr_settings.mode != spoolframe_server::subtitles::OcrMode::Never {
+            check_decoder(config, &decoder, &decoder_scratch, state_dir).await?;
+            subtitles
+        } else {
+            // Run when the mode is first switched away from `never`.
+            subtitles.with_decoder_check(
+                decoder_scratch,
+                state_dir.to_owned(),
+                config.media.sandbox()? == sandbox::Mode::Required,
+            )
+        },
     );
-    if ocr_settings.mode != spoolframe_server::subtitles::OcrMode::Never {
-        check_decoder(
-            config,
-            &decoder,
-            &ocr_settings.cache_dir.join("decoder-check"),
-            state_dir,
-        )
-        .await?;
-    }
     let previews_dir = state_dir.join("cache").join("previews");
     let previews = Previews::start(
         &previews_dir,
@@ -1030,7 +1033,7 @@ async fn run(
                 config.experimental.federation(),
                 config.experimental.smart_crop(),
             ))
-            .with_ocr_languages(subtitles.ocr().languages().iter().cloned().collect()),
+            .with_subtitles(subtitles.clone()),
     );
     // Playlists' uploaded covers (PX-53), decoded by the same confined
     // ffmpeg, served through the artwork cache.
@@ -1169,27 +1172,42 @@ async fn run(
         Some(live.clone()),
         store.clone(),
     );
+    // One walk of the libraries feeds the keyframes read ahead and the
+    // background OCR.
+    let walk = spoolframe_server::ahead::AheadWalk::start(
+        catalog.clone(),
+        Some(live.clone()),
+        Some(live.changes()),
+    );
     let index_ahead = IndexAhead::start(
-        IndexAheadSources {
-            catalog: catalog.clone(),
-            episodes: Some(live.clone()),
-            prober: prober.clone(),
-            encoding: jobs.encoding(),
-            changes: Some(live.changes()),
-        },
+        &walk,
+        prober.clone(),
+        jobs.encoding(),
         config.experimental.index_ahead(),
     );
     let ocr_ahead = spoolframe_server::ocr_ahead::OcrAhead::start(
-        spoolframe_server::ocr_ahead::OcrAheadSources {
-            catalog: catalog.clone(),
-            episodes: Some(live.clone()),
-            prober: prober.clone(),
-            subtitles: subtitles.clone(),
-            encoding: jobs.encoding(),
-            changes: Some(live.changes()),
-        },
-        ocr_settings.mode != spoolframe_server::subtitles::OcrMode::Never,
+        &walk,
+        prober.clone(),
+        subtitles.clone(),
+        jobs.encoding(),
+        // Runs while subtitles.ocr is not `never` in effect.
+        true,
     );
+    // The work told what will likely be played next.
+    let subtitles_ahead = Arc::new(spoolframe_server::subtitle_ahead::SubtitlesAhead::new(
+        spoolframe_server::subtitle_ahead::Sources {
+            catalog: catalog.clone(),
+            prober: prober.clone(),
+            store: store.clone(),
+            subtitles: subtitles.clone(),
+        },
+        config.subtitles.read_ahead(),
+    ));
+    let warm_up = Arc::new(spoolframe_server::warm_up::WarmUp::new(
+        config.media.warm_next_episode(),
+    ));
+    let next_up =
+        spoolframe_server::next_up::NextUpHook::new(vec![subtitles_ahead.clone(), warm_up.clone()]);
     let auth = Auth::new(store).with_trust_idle(config.auth.trust_idle()?);
     let watch = Arc::new(Watch::new(
         auth.store().clone(),
@@ -1367,7 +1385,8 @@ async fn run(
             previews: Some(previews.clone()),
             index_ahead: Some(index_ahead.clone()),
             subtitles: Some(subtitles.clone()),
-            ocr_ahead: Some(ocr_ahead.clone()),
+            subtitles_ahead: Some(subtitles_ahead.clone()),
+            warm_up: Some(warm_up.clone()),
             artwork: Some(artwork_cache.clone()),
             oidc: Some(oidc.clone()),
             metrics: Some(metrics.clone()),
@@ -1497,6 +1516,9 @@ async fn run(
             previews,
             index_ahead,
             ocr_ahead,
+            next_up,
+            warm_up,
+            subtitles_ahead,
             metrics,
             wan: spoolframe_server::wan::Finders::system(),
             uplink: uplink.clone(),

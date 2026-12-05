@@ -9,7 +9,8 @@
 //! subtitle. Two
 //! moments say what will be played next: an episode's playback starting
 //! (its show's next episode, in Next up order), and an item's details
-//! being opened (that item).
+//! being opened (that item). The read ahead hears of both as a job of the
+//! next up hook ([`crate::next_up`]), while `subtitles.read_ahead` is on.
 //!
 //! The tracks are those a playback started now would read: planned for
 //! the device asking, with the person's track preferences and their
@@ -19,18 +20,24 @@
 //! every file.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use futures_util::future::BoxFuture;
 
 use spoolframe_catalog::Catalog;
-use spoolframe_media::encoders::Encoders;
 use spoolframe_media::{MediaDescriptor, Prober, SubtitleKind, SubtitleSource};
-use spoolframe_protocol::{ConvertedSubtitle, PlaybackPlan, Quality, Selection, SubtitleAction};
-use spoolframe_types::{ClientCapabilities, Delivery, MediaId, SubtitleFormat, TrackPreferences};
+use spoolframe_protocol::{ConvertedSubtitle, PlaybackPlan, Selection, SubtitleAction};
+use spoolframe_types::{Delivery, MediaId, SubtitleFormat, TrackPreferences};
 
+use crate::metrics::Counter;
+use crate::next_up::{AheadFor, NextUp, NextUpJob, Viewer};
 use crate::planner;
-use crate::principal::Principal;
+use crate::recent::Recent;
 use crate::store::Store;
-use crate::subtitles::{AheadFor, Subtitles, TextSource};
+use crate::subtitles::{Subtitles, TextSource};
 use crate::tracks;
+use tokio::sync::Semaphore;
 
 /// The most forced tracks read ahead beside the chosen one.
 const MAX_FORCED: usize = 2;
@@ -88,61 +95,114 @@ pub struct Sources {
     pub subtitles: Arc<Subtitles>,
 }
 
-/// Whom, and on what device, a playback would be planned for.
-#[derive(Debug, Clone)]
-pub struct Viewer {
-    pub principal: Principal,
-    /// Their track preferences when this server keeps none of theirs (a
-    /// paired server's user, P8-04); else read from the store.
-    pub preferences: Option<TrackPreferences>,
-    /// The device's `Hello.language`.
-    pub device_language: Option<String>,
-    pub caps: Option<ClientCapabilities>,
-    pub share: Option<u64>,
-    pub wan: bool,
-    pub quality: Quality,
-    pub encoders: Encoders,
+/// How long an item read ahead for a person is not looked at again.
+const AHEAD_AGAIN: Duration = Duration::from_secs(10 * 60);
+
+/// The most items remembered as read ahead lately.
+const MAX_AHEAD_SEEN: usize = 4096;
+
+/// Items looked up to be read ahead at once: each asks the catalog for
+/// its file (Plex, uncached) and probes it.
+pub const MAX_AHEAD_LOOKUPS: usize = 2;
+
+/// The read ahead as a job told of each next up
+/// ([`crate::next_up::NextUpHook`]), on while `subtitles.read_ahead` is:
+/// a live setting.
+pub struct SubtitlesAhead {
+    sources: Sources,
+    on: AtomicBool,
+    /// Places for items looked up ([`MAX_AHEAD_LOOKUPS`]).
+    lookups: Arc<Semaphore>,
+    /// What was looked at lately, for a person on a device
+    /// ([`due_key`]): not again for [`AHEAD_AGAIN`].
+    seen: Recent<String>,
+    /// Items looked up (their file asked for, probed).
+    looked: Counter,
 }
 
-/// What is read ahead: an item, with what a track override for it
-/// applies to ([`tracks::scope_of`]), both known to the caller.
-#[derive(Debug, Clone)]
-pub struct Target {
-    pub id: MediaId,
-    pub scope: String,
-    pub for_: AheadFor,
-}
-
-/// Read ahead the tracks a playback of `target` by `viewer` would read
-/// as text. Each failure is logged and ends it: nothing waits on this.
-///
-/// At most [`Subtitles::MAX_AHEAD_LOOKUPS`] look an item up at once
-/// (its file from the catalog, its probe): a details page opened while
-/// they are busy is skipped, a next episode waits its turn.
-pub async fn item(sources: &Sources, viewer: &Viewer, target: &Target) {
-    let Some(_lookup) = sources
-        .subtitles
-        .ahead_lookup(target.for_ == AheadFor::NextEpisode)
-        .await
-    else {
-        tracing::debug!(id = %target.id, "too many items looked up to read subtitles ahead");
-        return;
-    };
-    let (id, for_) = (&target.id, target.for_);
-    // Its file, its probe and the person's choices are read at most once
-    // in a while for one device and quality.
-    if !sources.subtitles.ahead_due(&due_key(viewer, id)) {
-        return;
+impl std::fmt::Debug for SubtitlesAhead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubtitlesAhead")
+            .field("on", &self.on)
+            .finish_non_exhaustive()
     }
-    sources.subtitles.ahead_looked_up();
-    let path = match sources.catalog.media_path(id).await {
-        Ok(path) => path,
-        Err(e) => {
-            tracing::debug!(%id, error = %e, "no file to read subtitles ahead of");
+}
+
+impl SubtitlesAhead {
+    pub fn new(sources: Sources, on: bool) -> Self {
+        Self {
+            sources,
+            on: AtomicBool::new(on),
+            lookups: Arc::new(Semaphore::new(MAX_AHEAD_LOOKUPS)),
+            seen: Recent::new(AHEAD_AGAIN, MAX_AHEAD_SEEN),
+            looked: Counter::default(),
+        }
+    }
+
+    /// `subtitles.read_ahead` changed: from the next next up on.
+    pub fn set_on(&self, on: bool) {
+        if self.on.swap(on, Ordering::SeqCst) != on {
+            tracing::info!(on, "subtitles read ahead of a play");
+        }
+    }
+
+    /// A place to look an item up, held while it is: waited for if
+    /// `wait`, else `None` while all are taken.
+    async fn lookup(&self, wait: bool) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let lookups = self.lookups.clone();
+        if wait {
+            lookups.acquire_owned().await.ok()
+        } else {
+            lookups.try_acquire_owned().ok()
+        }
+    }
+
+    /// Items looked up (their file asked for, probed) to be read ahead.
+    pub fn looked(&self) -> u64 {
+        self.looked.get()
+    }
+
+    /// Read ahead the tracks a playback of `next` would read as text.
+    /// Each failure is logged and ends it: nothing waits on this.
+    ///
+    /// At most [`MAX_AHEAD_LOOKUPS`] look an item up at once (its file
+    /// from the catalog, its probe): a details page opened while they
+    /// are busy is skipped, a next episode waits its turn. Its file, its
+    /// probe and the person's choices are read at most once in
+    /// [`AHEAD_AGAIN`] for one device and quality.
+    pub async fn item(&self, next: &NextUp) {
+        let (viewer, target) = (&next.viewer, &next.target);
+        let Some(_lookup) = self.lookup(target.for_ == AheadFor::NextEpisode).await else {
+            tracing::debug!(id = %target.id, "too many items looked up to read subtitles ahead");
+            return;
+        };
+        if !self.seen.due(due_key(viewer, &target.id)) {
             return;
         }
+        self.looked.inc();
+        read(&self.sources, next).await;
+    }
+}
+
+impl NextUpJob for SubtitlesAhead {
+    fn on(&self) -> bool {
+        self.on.load(Ordering::SeqCst)
+    }
+
+    fn work<'a>(&'a self, next: &'a NextUp) -> BoxFuture<'a, ()> {
+        Box::pin(self.item(next))
+    }
+}
+
+/// Read ahead what a playback of `next` would read as text, its lookup
+/// already allowed.
+async fn read(sources: &Sources, next: &NextUp) {
+    let (viewer, target) = (&next.viewer, &next.target);
+    let (id, for_) = (&target.id, target.for_);
+    let Some(path) = next.path().await else {
+        return;
     };
-    let descriptor = match sources.prober.describe_idle(&path).await {
+    let descriptor = match sources.prober.describe_idle(path).await {
         Ok(descriptor) => descriptor,
         Err(e) => {
             tracing::debug!(%id, error = %e, "cannot describe a file to read subtitles ahead");
@@ -156,20 +216,23 @@ pub async fn item(sources: &Sources, viewer: &Viewer, target: &Target) {
     }) {
         return;
     }
-    let preferences = match &viewer.preferences {
-        Some(preferences) => preferences.clone(),
-        None => match sources.store.track_preferences(viewer.principal).await {
-            Ok(preferences) => preferences,
-            Err(e) => {
-                tracing::debug!(%id, error = %e, "cannot read track preferences");
-                return;
-            }
-        },
+    let preferences = async {
+        match &viewer.preferences {
+            Some(preferences) => Ok(preferences.clone()),
+            None => sources.store.track_preferences(viewer.principal).await,
+        }
     };
-    let Some(selections) = selections(sources, viewer, &preferences, target, &descriptor).await
-    else {
-        return;
+    let override_ = sources
+        .store
+        .track_override(viewer.principal, &target.scope);
+    let (preferences, override_) = match tokio::try_join!(preferences, override_) {
+        Ok(both) => both,
+        Err(e) => {
+            tracing::debug!(%id, error = %e, "cannot read track preferences");
+            return;
+        }
     };
+    let selections = selections(viewer, &preferences, override_.as_ref(), &descriptor);
     let bitmap =
         planner::Bitmap::Preferred(sources.subtitles.preference(preferences.subtitles.bitmap));
     for selection in selections {
@@ -190,56 +253,37 @@ pub async fn item(sources: &Sources, viewer: &Viewer, target: &Target) {
         let stream = &descriptor.subtitles[index as usize];
         let done = sources
             .subtitles
-            .read_ahead(
-                TextSource {
-                    path: &path,
-                    stream,
-                    to,
-                },
-                for_,
-            )
+            .read_ahead(TextSource { path, stream, to }, for_)
             .await;
         tracing::debug!(%id, index, ?done, "subtitle read ahead");
     }
 }
 
-/// What [`Subtitles::ahead_due`] knows a look at `id` for `viewer` by:
-/// the person, the item, and what plans its playback (the quality, and
-/// the device's capabilities, delivery as well as subtitle formats, with
-/// its link). Another device or quality may read another track or
-/// format, so it is looked at again.
+/// What a look at `id` for `viewer` is known by: the person, the item,
+/// and what plans its playback (the quality, and the device's
+/// capabilities, delivery as well as subtitle formats, with its link),
+/// hashed. Another device or quality may read another track or format,
+/// so it is looked at again.
 fn due_key(viewer: &Viewer, id: &MediaId) -> String {
     use std::hash::{Hash, Hasher};
     let mut plan = std::collections::hash_map::DefaultHasher::new();
-    format!(
-        "{:?} {:?} {:?} {}",
-        viewer.quality, viewer.caps, viewer.share, viewer.wan
-    )
-    .hash(&mut plan);
+    (viewer.quality, &viewer.caps, viewer.share, viewer.wan).hash(&mut plan);
     format!("{} {id} {:016x}", viewer.principal, plan.finish())
 }
 
-/// The selections a start of `id` by `viewer` would play, and one per
-/// forced track in the chosen audio's language besides.
-async fn selections(
-    sources: &Sources,
+/// The selections a start by `viewer` would play, and one per forced
+/// track in the chosen audio's language besides.
+fn selections(
     viewer: &Viewer,
     preferences: &TrackPreferences,
-    target: &Target,
+    override_: Option<&spoolframe_policy::tracks::TrackOverride>,
     descriptor: &MediaDescriptor,
-) -> Option<Vec<Selection>> {
-    let (id, scope) = (&target.id, &target.scope);
-    let override_ = sources
-        .store
-        .track_override(viewer.principal, scope)
-        .await
-        .inspect_err(|e| tracing::debug!(%id, error = %e, "cannot read a track override"))
-        .ok()?;
+) -> Vec<Selection> {
     let media = descriptor.tracks();
     let chosen = tracks::choose(
         &media,
         preferences,
-        override_.as_ref(),
+        override_,
         viewer.device_language.as_deref(),
     )
     .selection;
@@ -264,12 +308,16 @@ async fn selections(
             audio: chosen.audio,
             subtitle: Some(i as u32),
         });
-    Some(std::iter::once(chosen).chain(forced).collect())
+    std::iter::once(chosen).chain(forced).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::principal::Principal;
+    use spoolframe_media::encoders::Encoders;
+    use spoolframe_protocol::Quality;
+    use spoolframe_types::ClientCapabilities;
 
     fn viewer(quality: Quality, caps: Option<ClientCapabilities>) -> Viewer {
         Viewer {
@@ -310,5 +358,52 @@ mod tests {
             base,
             due_key(&viewer(Quality::default(), Some(other_caps)), &id)
         );
+    }
+
+    /// At most two items are looked up to be read ahead at once: a
+    /// details page's is skipped while both are taken, a next episode's
+    /// waits for one.
+    #[tokio::test]
+    async fn items_are_looked_up_to_be_read_ahead_two_at_a_time() {
+        use spoolframe_media::sandbox::Tool;
+        let dir = spoolframe_test_dir::TestDir::new("spoolframe-ahead-lookups").await;
+        let subtitles = Arc::new(
+            Subtitles::new(
+                spoolframe_media::ocr::Ocr::disabled(),
+                Tool::unconfined("ffmpeg"),
+                Tool::unconfined("ffprobe"),
+                Tool::unconfined("/nonexistent/spoolframe-server"),
+                &crate::subtitles::OcrSettings {
+                    mode: crate::subtitles::OcrMode::Never,
+                    threads: 1,
+                    cache_bytes: 1 << 20,
+                    cache_dir: dir.as_ref().join("subtitles"),
+                },
+            )
+            .unwrap(),
+        );
+        let ahead = Arc::new(SubtitlesAhead::new(
+            Sources {
+                catalog: Arc::new(crate::catalog::LiveCatalog::default()),
+                prober: Arc::new(Prober::new(
+                    Tool::unconfined("ffprobe"),
+                    Prober::DEFAULT_TIMEOUT,
+                )),
+                store: Store::open(dir.as_ref()).await.unwrap(),
+                subtitles,
+            },
+            true,
+        ));
+        let first = ahead.lookup(false).await.expect("a place");
+        let _second = ahead.lookup(false).await.expect("a place");
+        assert!(ahead.lookup(false).await.is_none(), "a third at once");
+        let waiting = tokio::spawn({
+            let ahead = ahead.clone();
+            async move { ahead.lookup(true).await.is_some() }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "a next episode's did not wait");
+        drop(first);
+        assert!(waiting.await.unwrap());
     }
 }

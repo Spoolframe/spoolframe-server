@@ -904,6 +904,13 @@ pub struct Services {
     /// Picture subtitles read as text in the background
     /// ([`crate::ocr_ahead`]).
     pub ocr_ahead: Arc<crate::ocr_ahead::OcrAhead>,
+    /// The work told what will likely be played next ([`crate::next_up`]):
+    /// subtitles read ahead, the next episode's disk woken.
+    pub next_up: crate::next_up::NextUpHook,
+    /// The next episode's disk woken, as the hook has it: for its counts.
+    pub warm_up: Arc<crate::warm_up::WarmUp>,
+    /// Subtitles read ahead, as the hook has it: for its counts.
+    pub subtitles_ahead: Arc<crate::subtitle_ahead::SubtitlesAhead>,
     /// The apps' passkeys (P3-19).
     pub app_passkeys: Arc<crate::app_passkeys::AppPasskeys>,
     /// The web UI's origin (`admin.public_url`), where a browser approves

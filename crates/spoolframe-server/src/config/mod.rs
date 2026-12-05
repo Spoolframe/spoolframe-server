@@ -1068,6 +1068,11 @@ pub struct MediaConfig {
     /// `auto` or `off` (PX-11 finding 34); `auto` if left out.
     #[ucl(default)]
     pub sandbox: Option<String>,
+    /// Wake the next episode's disk as an episode starts: the first
+    /// 64 MiB of its file read at the lowest I/O priority
+    /// ([`crate::warm_up`]). On if left out; a live setting.
+    #[ucl(default)]
+    pub warm_next_episode: Option<bool>,
 }
 
 impl MediaConfig {
@@ -1094,6 +1099,11 @@ impl MediaConfig {
     pub fn tesseract(&self) -> PathBuf {
         self.tesseract.clone().unwrap_or_else(|| "tesseract".into())
     }
+
+    /// `media.warm_next_episode`.
+    pub fn warm_next_episode(&self) -> bool {
+        self.warm_next_episode.unwrap_or(true)
+    }
 }
 
 /// `subtitles { ocr = true; ocr_threads = 4; cache_dir = "…";
@@ -1108,9 +1118,18 @@ pub struct SubtitlesConfig {
     /// `false` still read, as `always` and `never`.
     #[ucl(default, map = "ocr_setting")]
     pub ocr: Option<OcrSetting>,
+    /// Read ahead the subtitles a playback would read as text, for a next
+    /// episode and an opened item ([`crate::subtitle_ahead`]). On if left
+    /// out; a live setting.
+    #[ucl(default)]
+    pub read_ahead: Option<bool>,
     /// tesseract processes at once; half the CPUs if left out.
     #[ucl(default)]
     pub ocr_threads: Option<u32>,
+    /// The most the subtitle cache (texts read or converted) holds, in
+    /// MiB; 2048 if left out. A live setting.
+    #[ucl(default)]
+    pub cache_mb: Option<u64>,
     /// Where the text is kept; `state_dir/cache/subtitles` if left out.
     #[ucl(default)]
     pub cache_dir: Option<PathBuf>,
@@ -1155,6 +1174,25 @@ fn ocr_setting(object: uclicious::ObjectRef) -> Result<Option<OcrSetting>, uclic
 }
 
 impl SubtitlesConfig {
+    pub const DEFAULT_CACHE_MB: u64 = 2048;
+
+    /// `subtitles.cache_mb`, in bytes.
+    pub fn cache_bytes(&self) -> Result<u64, ConfigError> {
+        match self.cache_mb {
+            Some(0) => Err(ConfigError::Invalid {
+                key: "subtitles.cache_mb",
+                message: "0 would keep no subtitle; use at least 1".into(),
+            }),
+            Some(mb) => Ok(mb << 20),
+            None => Ok(Self::DEFAULT_CACHE_MB << 20),
+        }
+    }
+
+    /// `subtitles.read_ahead`.
+    pub fn read_ahead(&self) -> bool {
+        self.read_ahead.unwrap_or(true)
+    }
+
     /// `subtitles.ocr`.
     pub fn ocr_mode(&self) -> Result<crate::subtitles::OcrMode, ConfigError> {
         use crate::subtitles::OcrMode;
@@ -1207,6 +1245,7 @@ impl SubtitlesConfig {
         Ok(OcrSettings {
             mode: self.ocr_mode()?,
             threads,
+            cache_bytes: self.cache_bytes()?,
             cache_dir: self
                 .cache_dir
                 .clone()

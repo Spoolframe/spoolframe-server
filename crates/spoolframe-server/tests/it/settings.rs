@@ -674,7 +674,8 @@ async fn the_settings_index_describes_every_setting() {
 }
 
 /// The settings schema draws every setting `settings` lists, once with
-/// its anchor, on its own area's page; a number with the bounds the
+/// its anchor, on its own area's page (the Ahead of time page draws some
+/// again, without); a number with the bounds the
 /// server takes, a choice with its options, a Sensitive setting with
 /// what saving it does and the recent sign-in it needs.
 #[tokio::test]
@@ -701,8 +702,14 @@ async fn the_settings_schema_draws_every_setting_once() {
     keys.sort();
     assert_eq!(anchored, keys);
     let index = root.settings_index().await.unwrap();
+    // Each anchored place is on its own area's page; the Ahead of time
+    // page only gathers second places.
     for (page, field) in &fields {
         let indexed = index.iter().find(|i| i.key == field.key).unwrap();
+        if page.area == SettingArea::Ahead {
+            assert_eq!(field.anchor, None, "{}", field.key);
+            continue;
+        }
         assert_eq!(page.area, indexed.area, "{}", field.key);
     }
 

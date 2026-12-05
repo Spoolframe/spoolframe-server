@@ -142,7 +142,7 @@ vocabulary!(
 
 /// The most video a client can show. Each limit that is `None` is no
 /// limit.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct VideoLimits {
     /// Lines, e.g. 1080. At Hello, what the decoders take: the screen's
     /// mode goes with each plan ([`DisplayCapabilities::height`]).
@@ -167,7 +167,7 @@ pub struct VideoLimits {
 ///
 /// Every field is required on the wire: an empty set or `null`
 /// says "none", and a client that leaves a field out is refused.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ClientCapabilities {
     pub video: BTreeSet<VideoCodec>,
     pub audio: BTreeSet<AudioCodec>,

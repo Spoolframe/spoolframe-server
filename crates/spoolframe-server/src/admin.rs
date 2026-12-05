@@ -240,8 +240,9 @@ pub struct StatusSource {
     addresses: OnceLock<Vec<String>>,
     /// What a signed-in device is told (PX-12), once the endpoint is up.
     told: OnceLock<crate::announce::Told>,
-    /// The languages subtitles are read as text in.
-    pub ocr_languages: Vec<String>,
+    /// The subtitles, whose languages read as text follow `subtitles.ocr`
+    /// as it changes: none in `never`.
+    subtitles: Option<Arc<crate::subtitles::Subtitles>>,
     web_urls: OnceLock<Vec<String>>,
     /// The experimental features on (PX-49), fixed at start as the
     /// settings that turn them on need a restart.
@@ -308,7 +309,7 @@ impl StatusSource {
             endpoint_id: OnceLock::new(),
             addresses: OnceLock::new(),
             told: OnceLock::new(),
-            ocr_languages: Vec::new(),
+            subtitles: None,
             web_urls: OnceLock::new(),
             experimental: Vec::new(),
             lookup_document: LookupDocument::default(),
@@ -338,9 +339,19 @@ impl StatusSource {
         self
     }
 
-    pub fn with_ocr_languages(mut self, languages: Vec<String>) -> Self {
-        self.ocr_languages = languages;
+    /// The languages read as text are `subtitles`' as they are now.
+    pub fn with_subtitles(mut self, subtitles: Arc<crate::subtitles::Subtitles>) -> Self {
+        self.subtitles = Some(subtitles);
         self
+    }
+
+    /// The languages subtitles are read as text in now: none while
+    /// `subtitles.ocr` is `never`.
+    pub fn ocr_languages(&self) -> Vec<String> {
+        match &self.subtitles {
+            Some(subtitles) => subtitles.ocr().languages().iter().cloned().collect(),
+            None => Vec::new(),
+        }
     }
 
     /// Where the web UI answers, once the listener is up.
@@ -501,7 +512,7 @@ impl StatusSource {
             wan_lookup: self.told.get().map_or(LookupStatus::NotUsed, |told| {
                 lookup_status(told.public().lookup())
             }),
-            ocr_languages: self.ocr_languages.clone(),
+            ocr_languages: self.ocr_languages(),
             web_urls: self.web_urls.get().cloned().unwrap_or_default(),
             preview_workers_default: preview_workers_default(),
             protocol_version: protocol.version,
@@ -2763,7 +2774,7 @@ impl MeApiServer for AdminApi {
             .map_err(internal)?;
         Ok(TrackPreferencesInfo {
             preferences,
-            ocr_offered: !self.status.ocr_languages.is_empty(),
+            ocr_offered: !self.status.ocr_languages().is_empty(),
         })
     }
 
@@ -5323,6 +5334,7 @@ fn setting_area(area: crate::config::settings::Area) -> SettingArea {
         Area::Subtitles => SettingArea::Subtitles,
         Area::Monitoring => SettingArea::Monitoring,
         Area::Experimental => SettingArea::Experimental,
+        Area::Ahead => SettingArea::Ahead,
         Area::Federation => SettingArea::Federation,
         Area::Libraries => SettingArea::Libraries,
     }
@@ -5621,10 +5633,30 @@ mod tests {
         }
     }
 
+    /// Whether picture subtitles are offered as text follows
+    /// `subtitles.ocr` as it changes: not in `never`, and again once it
+    /// is switched away from it, with no restart.
     #[tokio::test]
-    async fn track_preferences_say_whether_picture_subtitles_are_read_as_text() {
-        let (mut api, ext, _, _dir) = api_with_alice("track-preferences-ocr").await;
-        assert!(!api.track_preferences(&ext).await.unwrap().ocr_offered);
+    async fn the_ocr_offered_follows_a_live_mode_switch() {
+        use crate::subtitles::{OcrMode, OcrSettings, Subtitles};
+        use spoolframe_media::sandbox::Tool;
+        let (mut api, ext, _, _dir) = api_with_alice("track-preferences-ocr-live").await;
+        let dir = spoolframe_test_dir::TestDir::new("spoolframe-admin-ocr-live").await;
+        let subtitles = Arc::new(
+            Subtitles::new(
+                spoolframe_media::ocr::Ocr::new(Tool::unconfined("tesseract"), ["eng".into()]),
+                Tool::unconfined("ffmpeg"),
+                Tool::unconfined("ffprobe"),
+                Tool::unconfined("/nonexistent/spoolframe-server"),
+                &OcrSettings {
+                    mode: OcrMode::Never,
+                    threads: 1,
+                    cache_bytes: 1 << 20,
+                    cache_dir: dir.as_ref().join("subtitles"),
+                },
+            )
+            .unwrap(),
+        );
         let transcoding = api.status.transcoding.clone();
         api.status = Arc::new(
             StatusSource::new(
@@ -5632,11 +5664,11 @@ mod tests {
                 spoolframe_protocol::ServerId::from_bytes([0; 10]),
                 transcoding,
             )
-            .with_ocr_languages(vec!["eng".into()]),
+            .with_subtitles(subtitles.clone()),
         );
-        let read = api.track_preferences(&ext).await.unwrap();
-        assert!(read.ocr_offered);
-        assert_eq!(read.preferences, TrackPreferences::default());
+        assert!(!api.track_preferences(&ext).await.unwrap().ocr_offered);
+        subtitles.set_mode(OcrMode::IfNotSupported);
+        assert!(api.track_preferences(&ext).await.unwrap().ocr_offered);
     }
 
     /// The web page's setting is the one the apps read: the same row.

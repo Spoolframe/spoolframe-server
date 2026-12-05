@@ -985,6 +985,19 @@ pub fn low_priority(command: &mut tokio::process::Command) {
     }
 }
 
+/// Put the calling thread at the lowest CPU and I/O priority there is,
+/// as [`low_priority`] puts a tool: for a read done in this process
+/// ahead of any play, on a thread of its own that ends with it (Linux
+/// keeps both per thread). A failure leaves the thread as it was.
+pub fn low_priority_this_thread() {
+    // SAFETY: setpriority(2) and ioprio_set(2) on the calling thread
+    // (who 0) touch no memory of this process.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+        libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, IOPRIO_IDLE);
+    }
+}
+
 /// `ioprio_set(2)`: the calling process.
 pub const IOPRIO_WHO_PROCESS: libc::c_int = 1;
 /// The idle class (3), in the class bits: I/O only when no one else

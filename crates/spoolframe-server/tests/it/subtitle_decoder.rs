@@ -30,6 +30,7 @@ fn subtitles(dir: &Path) -> Arc<Subtitles> {
             &OcrSettings {
                 mode: spoolframe_server::subtitles::OcrMode::Always,
                 threads: 1,
+                cache_bytes: 2048 << 20,
                 cache_dir: dir.join("cache").join("subtitles"),
             },
         )

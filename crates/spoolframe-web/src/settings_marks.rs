@@ -122,6 +122,7 @@ pub const AREAS: &[(SettingArea, &str)] = &[
     (SettingArea::Subtitles, "Subtitles"),
     (SettingArea::Monitoring, "Monitoring"),
     (SettingArea::Experimental, "Experimental"),
+    (SettingArea::Ahead, "Ahead of time"),
     (SettingArea::Federation, "Federation"),
     (SettingArea::Libraries, "Libraries"),
 ];
@@ -140,6 +141,24 @@ impl Counts {
             changed: c.changed + usize::from(is_changed(e)),
             restart: c.restart + usize::from(e.restart_pending),
         })
+    }
+
+    /// The counts of the settings on `page`: those of its area, or, on a
+    /// page that gathers settings from others (Ahead of time), its own
+    /// fields'.
+    pub fn on_page(
+        entries: &[SettingEntry],
+        index: &[SettingIndexEntry],
+        page: &spoolframe_admin_api::SchemaPage,
+    ) -> Self {
+        if page.area != SettingArea::Ahead {
+            return Self::in_area(entries, index, page.area);
+        }
+        Self::of(entries.iter().filter(|e| {
+            page.sections
+                .iter()
+                .any(|s| s.fields.iter().any(|f| f.key == e.key))
+        }))
     }
 
     /// The counts of the settings `index` places in `area`.
@@ -214,6 +233,68 @@ mod tests {
         assert!(is_changed(&e));
         assert!(can_reset(&e));
         assert_eq!(default_line(&e).as_deref(), Some("default 20 GiB"));
+    }
+
+    /// The Ahead of time page counts what changed among its own fields,
+    /// which are other areas' settings; an area's page counts its area's.
+    #[test]
+    fn the_ahead_page_counts_its_fields_and_an_area_page_its_area() {
+        use spoolframe_admin_api::{
+            FieldWidget, SchemaField, SchemaPage, SchemaPlace, SchemaSection, SectionKind,
+        };
+        let field = |key: &str| SchemaField {
+            key: key.into(),
+            label: String::new(),
+            help: String::new(),
+            anchor: None,
+            apply: SettingApply::Live,
+            widget: FieldWidget::Switch,
+            unit: String::new(),
+            bounds: None,
+            options: Vec::new(),
+            add_label: None,
+            env_example: None,
+            custom: None,
+            risk: None,
+            recent_sign_in: false,
+        };
+        let page = |area, keys: &[&str]| SchemaPage {
+            slug: String::new(),
+            area,
+            name: String::new(),
+            line: String::new(),
+            place: SchemaPlace::Settings,
+            sections: vec![SchemaSection {
+                name: String::new(),
+                help: String::new(),
+                kind: SectionKind::Plain,
+                fields: keys.iter().map(|k| field(k)).collect(),
+            }],
+        };
+        let index = |key: &str, area| SettingIndexEntry {
+            key: key.into(),
+            label: String::new(),
+            help: String::new(),
+            area,
+            anchor: String::new(),
+            advanced: false,
+        };
+        let entries = [
+            entry(
+                "subtitles.read_ahead",
+                Some(json!(false)),
+                Some(json!(true)),
+            ),
+            entry("subtitles.sync_at_once", Some(json!(3)), Some(json!(1))),
+        ];
+        let index = [
+            index("subtitles.read_ahead", SettingArea::Subtitles),
+            index("subtitles.sync_at_once", SettingArea::Subtitles),
+        ];
+        let ahead = page(SettingArea::Ahead, &["subtitles.read_ahead"]);
+        assert_eq!(Counts::on_page(&entries, &index, &ahead).changed, 1);
+        let subtitles = page(SettingArea::Subtitles, &[]);
+        assert_eq!(Counts::on_page(&entries, &index, &subtitles).changed, 2);
     }
 
     #[test]

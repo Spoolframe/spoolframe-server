@@ -43,6 +43,7 @@ use spoolframe_media::{SubtitleKind, SubtitleSource, SubtitleStream, codecs};
 use spoolframe_types::{BitmapPreference, SubtitleFormat};
 
 use crate::metrics::Counter;
+use crate::recent::Recent;
 use tokio::sync::{Semaphore, watch};
 
 /// Text conversions (ffmpeg reading a track out of a file) at once
@@ -66,26 +67,14 @@ const MAX_AHEAD_QUEUED: usize = 8;
 /// moment's (a disk too busy for an idle read to finish in time).
 const AHEAD_FAILED_FOR: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
-/// How long an item read ahead for a person is not looked at again
-/// ([`Subtitles::ahead_due`]).
-const AHEAD_AGAIN: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-
-/// The most items remembered as read ahead lately.
-const MAX_AHEAD_SEEN: usize = 4096;
-
 /// The most films whose start is kept ([`Subtitles::start_time`]).
 const MAX_STARTS: usize = 1024;
-
-/// The most the cache's texts take on disk (review 2026-10-11 M15). A
-/// film's track is some 100 KB, so this is thousands of tracks; past it
-/// the least recently used go, oldest by modification time, which a read
-/// from the cache moves to now.
-const CACHE_LIMIT: u64 = 512 * 1024 * 1024;
 
 /// When picture subtitles (PGS, VobSub, DVB) are read as text:
 /// `subtitles.ocr`, a live setting. In `Never` nothing is read at all,
 /// whatever anyone asks for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u8)]
 pub enum OcrMode {
     /// Read as text for everyone.
     Always,
@@ -145,6 +134,12 @@ impl OcrMode {
 pub struct OcrSettings {
     pub mode: OcrMode,
     pub threads: usize,
+    /// The most the cache's texts take on disk (`subtitles.cache_mb`,
+    /// review 2026-10-11 M15). A film's track is some 100 KB as SubRip
+    /// and as much again as WebVTT, so this is thousands of tracks; past
+    /// it the least recently used go, oldest by modification time, which
+    /// a read from the cache moves to now.
+    pub cache_bytes: u64,
     pub cache_dir: PathBuf,
 }
 
@@ -190,14 +185,13 @@ struct Making {
     ahead: Option<Arc<AheadStop>>,
 }
 
-/// What a read ahead is for: a next episode's is read before any
-/// details page's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AheadFor {
-    /// The episode after one whose playback started.
-    NextEpisode,
-    /// An item whose details were opened.
-    Details,
+pub use crate::next_up::AheadFor;
+
+/// A read ahead's entry in [`Subtitles::making`], listed by
+/// [`Subtitles::claim`]: its id, and the sender its state goes by.
+struct Claim {
+    id: u64,
+    tx: watch::Sender<TextState>,
 }
 
 /// A track waiting to be read ahead.
@@ -314,7 +308,17 @@ pub struct Subtitles {
     /// What [`Subtitles::ocr`] gives in [`OcrMode::Never`]: no language.
     no_ocr: Ocr,
     /// [`OcrMode`], as [`OcrMode::to_u8`]: changed live.
-    mode: std::sync::atomic::AtomicU8,
+    mode: Arc<std::sync::atomic::AtomicU8>,
+    /// The subtitle decoder's confinement check, for a server started in
+    /// [`OcrMode::Never`], which skipped it: run when the mode first
+    /// changes away from it ([`Subtitles::with_decoder_check`]).
+    decoder_check: Option<Arc<DecoderCheck>>,
+    /// [`OcrSettings::cache_bytes`]: changed live.
+    cache_bytes: std::sync::atomic::AtomicU64,
+    /// Bumped when the mode in effect changes, a playback's OCR begins or
+    /// ends, or the read-ahead worker starts or ends: what the background
+    /// OCR waits on ([`Subtitles::changes`]).
+    changes: Arc<watch::Sender<u64>>,
     ffmpeg: Tool,
     ffprobe: Tool,
     /// The server's own binary, as the subtitle decoder.
@@ -334,18 +338,10 @@ pub struct Subtitles {
     one_track: Arc<Semaphore>,
     ahead_done: Counter,
     ahead_failed: Counter,
-    /// Items looked up to be read ahead ([`Subtitles::ahead_looked_up`]).
-    ahead_looked: Counter,
     /// Tracks whose read ahead failed, and when: not read ahead again for
     /// [`AHEAD_FAILED_FOR`]. Never [`Subtitles::failed`], which a
     /// playback would be told at once. At most [`MAX_FAILED`].
-    ahead_failed_at: Mutex<HashMap<String, std::time::Instant>>,
-    /// Places for items looked up to be read ahead
-    /// ([`Subtitles::ahead_lookup`]).
-    ahead_lookups: Arc<Semaphore>,
-    /// What was read ahead lately, and when ([`Subtitles::ahead_due`]).
-    /// At most [`MAX_AHEAD_SEEN`].
-    ahead_seen: Mutex<HashMap<String, std::time::Instant>>,
+    ahead_failed_at: Recent<String>,
     /// [`MAX_CONVERSIONS`] places for text conversions.
     conversions: Arc<Semaphore>,
     /// Bitmap tracks waiting to be read or being read for a playback
@@ -364,13 +360,104 @@ pub struct Subtitles {
     starts: Mutex<HashMap<PathBuf, (String, std::time::Duration)>>,
 }
 
+/// [`Subtitles::with_decoder_check`]'s check.
+struct DecoderCheck {
+    scratch: PathBuf,
+    secret: PathBuf,
+    /// `media.sandbox = "required"`: nothing is read before the check
+    /// passes, and nothing at all once it failed.
+    required: bool,
+    /// Where it is, and the mode asked for, held while it is not
+    /// passed: changed together, under the lock, with the mode in
+    /// effect.
+    state: Mutex<(CheckState, OcrMode)>,
+    outcome: Mutex<Option<Result<String, String>>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckState {
+    NotRun,
+    Running,
+    Passed,
+    /// Failed under a required sandbox: `never` until a restart.
+    Refused,
+}
+
+/// Put `to` in effect, its change told on `changes`.
+fn put_mode(mode: &std::sync::atomic::AtomicU8, changes: &watch::Sender<u64>, to: OcrMode) {
+    let was = OcrMode::from_u8(mode.swap(to.to_u8(), std::sync::atomic::Ordering::SeqCst));
+    if was != to {
+        tracing::info!(mode = to.as_str(), "picture subtitles read as text");
+        changes.send_modify(|n| *n += 1);
+    }
+}
+
+impl DecoderCheck {
+    /// `asked` is the mode set: put in effect what the check allows now,
+    /// under its lock. Whether the check is to start.
+    fn gate(
+        &self,
+        asked: OcrMode,
+        mode: &std::sync::atomic::AtomicU8,
+        changes: &watch::Sender<u64>,
+    ) -> bool {
+        let mut state = self.state.lock();
+        state.1 = asked;
+        // Under a required sandbox nothing is read until the check
+        // passed, and nothing once it failed.
+        let held = if self.required { OcrMode::Never } else { asked };
+        let (now, start) = match state.0 {
+            CheckState::Passed => (asked, false),
+            CheckState::Refused => (OcrMode::Never, false),
+            CheckState::Running => (held, false),
+            CheckState::NotRun if asked == OcrMode::Never => (OcrMode::Never, false),
+            CheckState::NotRun => {
+                state.0 = CheckState::Running;
+                (held, true)
+            }
+        };
+        put_mode(mode, changes, now);
+        start
+    }
+
+    async fn run(
+        &self,
+        decoder: &Tool,
+        mode: &std::sync::atomic::AtomicU8,
+        changes: &watch::Sender<u64>,
+    ) {
+        let shown = decode::check(decoder, &self.scratch, &self.secret).await;
+        let mut state = self.state.lock();
+        match &shown {
+            Err(reason) if self.required => {
+                state.0 = CheckState::Refused;
+                put_mode(mode, changes, OcrMode::Never);
+                tracing::error!(
+                    reason,
+                    "media.sandbox is \"required\", but the subtitle decoder cannot be shown to run confined: picture subtitles are not read as text (as subtitles.ocr = \"never\") until a restart"
+                );
+            }
+            shown => {
+                match shown {
+                    Ok(shown) => tracing::debug!("{shown}"),
+                    Err(reason) => tracing::error!(
+                        reason,
+                        "SUBTITLE DECODER MAY NOT WORK OR NOT BE CONFINED: picture subtitles may fail to read as text"
+                    ),
+                }
+                state.0 = CheckState::Passed;
+                put_mode(mode, changes, state.1);
+            }
+        }
+        *self.outcome.lock() = Some(shown);
+    }
+}
+
 /// Tracks read ahead since the server started.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AheadCounts {
     pub done: u64,
     pub failed: u64,
-    /// Items looked up (their file asked for, probed) to be read ahead.
-    pub looked: u64,
 }
 
 /// Text recognition's work for playbacks now, and since the server
@@ -409,11 +496,14 @@ impl Subtitles {
         if work.exists() {
             std::fs::remove_dir_all(&work)?;
         }
-        trim(&settings.cache_dir, CACHE_LIMIT);
+        trim(&settings.cache_dir, settings.cache_bytes);
         Ok(Self {
             ocr,
             no_ocr: Ocr::disabled(),
-            mode: std::sync::atomic::AtomicU8::new(settings.mode.to_u8()),
+            mode: Arc::new(std::sync::atomic::AtomicU8::new(settings.mode.to_u8())),
+            decoder_check: None,
+            changes: Arc::new(watch::Sender::new(0)),
+            cache_bytes: std::sync::atomic::AtomicU64::new(settings.cache_bytes),
             ffmpeg,
             ffprobe,
             decoder,
@@ -426,10 +516,7 @@ impl Subtitles {
             one_track: Arc::new(Semaphore::new(1)),
             ahead_done: Counter::default(),
             ahead_failed: Counter::default(),
-            ahead_looked: Counter::default(),
-            ahead_seen: Mutex::new(HashMap::new()),
-            ahead_lookups: Arc::new(Semaphore::new(Self::MAX_AHEAD_LOOKUPS)),
-            ahead_failed_at: Mutex::new(HashMap::new()),
+            ahead_failed_at: Recent::new(AHEAD_FAILED_FOR, MAX_FAILED),
             conversions: Arc::new(Semaphore::new(MAX_CONVERSIONS)),
             ocr_pending: Default::default(),
             ocr_done: Counter::default(),
@@ -460,7 +547,6 @@ impl Subtitles {
         AheadCounts {
             done: self.ahead_done.get(),
             failed: self.ahead_failed.get(),
-            looked: self.ahead_looked.get(),
         }
     }
 
@@ -478,21 +564,83 @@ impl Subtitles {
         self.mode().preference(person)
     }
 
+    /// `subtitles.cache_mb` now, in bytes.
+    pub fn cache_bytes(&self) -> u64 {
+        self.cache_bytes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// `subtitles.cache_mb` changed: the cache is trimmed to it as the
+    /// next text is written, and the background reads to nine tenths of
+    /// it.
+    pub fn set_cache_bytes(&self, bytes: u64) {
+        self.cache_bytes
+            .store(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// `subtitles.ocr` now.
     pub fn mode(&self) -> OcrMode {
         OcrMode::from_u8(self.mode.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// `subtitles.ocr` changed: from the next plan on. Tracks being read
-    /// go on to their end.
+    /// go on to their end. Leaving [`OcrMode::Never`] for the first time,
+    /// on a server started in it, runs the decoder's check the start
+    /// skipped ([`Subtitles::with_decoder_check`]); under a required
+    /// sandbox the mode stays `never` in effect until it passed, and for
+    /// good once it failed, whatever is set after.
     pub fn set_mode(&self, mode: OcrMode) {
-        let was = OcrMode::from_u8(
-            self.mode
-                .swap(mode.to_u8(), std::sync::atomic::Ordering::Relaxed),
-        );
-        if was != mode {
-            tracing::info!(mode = mode.as_str(), "picture subtitles read as text");
+        let Some(check) = &self.decoder_check else {
+            put_mode(&self.mode, &self.changes, mode);
+            return;
+        };
+        if !check.gate(mode, &self.mode, &self.changes) {
+            return;
         }
+        let (check, decoder, mode, changes) = (
+            check.clone(),
+            self.decoder.clone(),
+            self.mode.clone(),
+            self.changes.clone(),
+        );
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move { check.run(&decoder, &mode, &changes).await });
+            }
+            Err(_) => tracing::error!("the subtitle decoder cannot be checked outside the runtime"),
+        }
+    }
+
+    /// The mode in effect changing ([`Subtitles::mode`]), or whether the
+    /// background must wait ([`Subtitles::busy_for_background`]).
+    pub fn changes(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    /// The subtitle decoder's confinement check is still to run: the
+    /// server started in [`OcrMode::Never`] and skipped it. It runs when
+    /// the mode first changes away from `never`, in `scratch`, the
+    /// decoder told it may not write `secret` (the state directory). A
+    /// failure is logged as an error; with `required` (`media.sandbox =
+    /// "required"`, which refuses to start on one) the mode goes back to
+    /// `never` too, rather than read anything with a decoder not shown
+    /// to run confined.
+    pub fn with_decoder_check(mut self, scratch: PathBuf, secret: PathBuf, required: bool) -> Self {
+        self.decoder_check = Some(Arc::new(DecoderCheck {
+            scratch,
+            secret,
+            required,
+            state: Mutex::new((CheckState::NotRun, self.mode())),
+            outcome: Mutex::new(None),
+        }));
+        self
+    }
+
+    /// What the late decoder check showed: `None` before it ended (or
+    /// with no check to run), else its outcome.
+    pub fn decoder_checked(&self) -> Option<Result<String, String>> {
+        self.decoder_check
+            .as_ref()
+            .and_then(|check| check.outcome.lock().clone())
     }
 
     /// When the film at `path` starts ([`ocr::start_time`]): what its
@@ -544,12 +692,9 @@ impl Subtitles {
             }
             SubtitleKind::Text => How::Convert,
         };
-        let Ok(key) = key(&source, &how).await else {
+        let Ok(Place { key, text, .. }) = self.place(&source, &how).await else {
             return TextPeek::Unavailable("the media file could not be read".into());
         };
-        let text = self
-            .cache_dir
-            .join(format!("{key}.{}", extension(source.to)));
         if tokio::fs::try_exists(&text).await.unwrap_or(false) {
             return TextPeek::Ready;
         }
@@ -577,17 +722,9 @@ impl Subtitles {
     }
 
     /// `key`'s read ahead failed: not read ahead again for
-    /// [`AHEAD_FAILED_FOR`]. Past [`MAX_FAILED`], those older are
-    /// forgotten, then all.
+    /// [`AHEAD_FAILED_FOR`].
     fn remember_ahead_failed(&self, key: &str) {
-        let mut failed = self.ahead_failed_at.lock();
-        if failed.len() >= MAX_FAILED {
-            failed.retain(|_, at| at.elapsed() < AHEAD_FAILED_FOR);
-            if failed.len() >= MAX_FAILED {
-                failed.clear();
-            }
-        }
-        failed.insert(key.to_owned(), std::time::Instant::now());
+        self.ahead_failed_at.mark(key.to_owned());
     }
 
     /// The text of `source`: ready at once from the cache, or being made.
@@ -603,16 +740,13 @@ impl Subtitles {
             }
             SubtitleKind::Text => How::Convert,
         };
-        let key = match key(&source, &how).await {
-            Ok(key) => key,
+        let Place { key, text, other } = match self.place(&source, &how).await {
+            Ok(place) => place,
             Err(e) => {
                 tracing::warn!(path = %source.path.display(), error = %e, "cannot read a subtitle's file");
                 return failed("the media file could not be read".into());
             }
         };
-        let text = self
-            .cache_dir
-            .join(format!("{key}.{}", extension(source.to)));
         if tokio::fs::try_exists(&text).await.unwrap_or(false) {
             touch(&text).await;
             return watch::channel(TextState::Ready(text)).1;
@@ -620,7 +754,6 @@ impl Subtitles {
         if let Some(reason) = self.failed.lock().get(&key) {
             return failed(reason.clone());
         }
-        let other = self.other_text(&source, &how).await;
         let mut making = self.making.lock();
         if let Some(entry) = making.get(&key) {
             let Some(ahead) = &entry.ahead else {
@@ -659,8 +792,7 @@ impl Subtitles {
         let job = self.job(&source, how, &key, text, other, None);
         let ocr = matches!(job.how, How::Ocr { .. });
         if ocr {
-            self.ocr_pending
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.ocr_began();
         }
         let subtitles = self.clone();
         tokio::spawn(async move {
@@ -673,9 +805,7 @@ impl Subtitles {
                     subtitles.ended(&key, id, None);
                     if ocr {
                         subtitles.ocr_failed.inc();
-                        subtitles
-                            .ocr_pending
-                            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                        subtitles.ocr_ended();
                     }
                     tracing::warn!(error = %e, "making a subtitle's text panicked");
                     return;
@@ -687,9 +817,7 @@ impl Subtitles {
                     TextState::Ready(_) => subtitles.ocr_done.inc(),
                     _ => subtitles.ocr_failed.inc(),
                 }
-                subtitles
-                    .ocr_pending
-                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                subtitles.ocr_ended();
             }
             let _ = tokio::fs::remove_dir_all(&job.work).await;
             if let TextState::Failed(reason) = &state {
@@ -756,25 +884,15 @@ impl Subtitles {
             }
             SubtitleKind::Text => return ReadAhead::Skipped,
         };
-        let Ok(key) = key(&source, &how).await else {
+        let Ok(Place { key, text, other }) = self.place(&source, &how).await else {
             return ReadAhead::Skipped;
         };
-        let text = self
-            .cache_dir
-            .join(format!("{key}.{}", extension(source.to)));
         if tokio::fs::try_exists(&text).await.unwrap_or(false) {
             return ReadAhead::Cached;
         }
-        if self.failed.lock().contains_key(&key)
-            || self
-                .ahead_failed_at
-                .lock()
-                .get(&key)
-                .is_some_and(|at| at.elapsed() < AHEAD_FAILED_FOR)
-        {
+        if self.passed_over(&key) {
             return ReadAhead::Skipped;
         }
-        let other = self.other_text(&source, &how).await;
         let making = self.making.lock();
         if making.contains_key(&key) {
             return ReadAhead::Making;
@@ -785,53 +903,10 @@ impl Subtitles {
         drop(making);
         if added == ReadAhead::Started && !queue.worker {
             queue.worker = true;
+            self.changes.send_modify(|n| *n += 1);
             tokio::spawn(ahead_worker(self.clone()));
         }
         added
-    }
-
-    /// An item is looked up to be read ahead: counted.
-    pub fn ahead_looked_up(&self) {
-        self.ahead_looked.inc();
-    }
-
-    /// Items looked up to be read ahead at once: each asks the catalog
-    /// for its file (Plex, uncached) and probes it.
-    pub const MAX_AHEAD_LOOKUPS: usize = 2;
-
-    /// A place to look an item up to be read ahead, held while it is:
-    /// waited for if `wait`, else `None` while all are taken.
-    pub async fn ahead_lookup(&self, wait: bool) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        let lookups = self.ahead_lookups.clone();
-        if wait {
-            lookups.acquire_owned().await.ok()
-        } else {
-            lookups.try_acquire_owned().ok()
-        }
-    }
-
-    /// Whether `what` (an item, for a person on a device) is due to be
-    /// looked at for a read ahead: not in the last [`AHEAD_AGAIN`]. A
-    /// details page opened again, or an episode played twice, does not
-    /// ask the catalog for the file and probe it each time. Due, it is
-    /// marked looked at now.
-    pub fn ahead_due(&self, what: &str) -> bool {
-        let now = std::time::Instant::now();
-        let mut seen = self.ahead_seen.lock();
-        if seen
-            .get(what)
-            .is_some_and(|at| now.duration_since(*at) < AHEAD_AGAIN)
-        {
-            return false;
-        }
-        if seen.len() >= MAX_AHEAD_SEEN {
-            seen.retain(|_, at| now.duration_since(*at) < AHEAD_AGAIN);
-            if seen.len() >= MAX_AHEAD_SEEN {
-                seen.clear();
-            }
-        }
-        seen.insert(what.to_owned(), now);
-        true
     }
 
     fn job(
@@ -863,25 +938,32 @@ impl Subtitles {
         }
     }
 
-    /// Where the other text format of a track read with OCR goes: one
-    /// read makes both, so a track read for SubRip (a file played
-    /// directly) is there for WebVTT (HLS) too, and the other way round.
-    /// `None` for a conversion, which is only ffmpeg reading the file.
-    async fn other_text(&self, source: &TextSource<'_>, how: &How) -> Option<PathBuf> {
-        if !matches!(how, How::Ocr { .. }) {
-            return None;
-        }
-        let to = match source.to {
-            SubtitleFormat::WebVtt => SubtitleFormat::Srt,
-            _ => SubtitleFormat::WebVtt,
-        };
-        let other = TextSource {
-            path: source.path,
-            stream: source.stream,
-            to,
-        };
-        let key = key(&other, how).await.ok()?;
-        Some(self.cache_dir.join(format!("{key}.{}", extension(to))))
+    /// Where `source`'s text is kept, made `how`, and the other text
+    /// format's for a track read with OCR: one read makes both, so a
+    /// track read for SubRip (a file played directly) is there for
+    /// WebVTT (HLS) too, and the other way round. The film is stamped
+    /// once for both.
+    async fn place(&self, source: &TextSource<'_>, how: &How) -> std::io::Result<Place> {
+        let stamped = Stamped::of(source, how).await?;
+        let key = stamped.key(source.to);
+        let text = self
+            .cache_dir
+            .join(format!("{key}.{}", extension(source.to)));
+        let other = matches!(how, How::Ocr { .. }).then(|| {
+            let to = match source.to {
+                SubtitleFormat::WebVtt => SubtitleFormat::Srt,
+                _ => SubtitleFormat::WebVtt,
+            };
+            self.cache_dir
+                .join(format!("{}.{}", stamped.key(to), extension(to)))
+        });
+        Ok(Place { key, text, other })
+    }
+
+    /// Whether `key` is passed over ahead of a play: it failed for a
+    /// playback, or lately ahead.
+    fn passed_over(&self, key: &str) -> bool {
+        self.failed.lock().contains_key(key) || self.ahead_failed_at.is_recent(&key.to_owned())
     }
 }
 
@@ -904,7 +986,7 @@ struct Job {
     work: PathBuf,
     text: PathBuf,
     /// The same text in the other format, for a track read with OCR
-    /// ([`Subtitles::other_text`]).
+    /// ([`Subtitles::place`]).
     other: Option<PathBuf>,
     /// Read ahead of any play, at the lowest priority: its stop.
     ahead: Option<Arc<AheadStop>>,
@@ -1009,7 +1091,8 @@ impl Job {
             }
         }
         let dir = self.subtitles.cache_dir.clone();
-        let _ = tokio::task::spawn_blocking(move || trim(&dir, CACHE_LIMIT)).await;
+        let limit = self.subtitles.cache_bytes();
+        let _ = tokio::task::spawn_blocking(move || trim(&dir, limit)).await;
         Ok(self.text.clone())
     }
 
@@ -1152,11 +1235,33 @@ impl Job {
 /// is left.
 async fn ahead_worker(subtitles: Arc<Subtitles>) {
     loop {
-        let next = subtitles.ahead_queue.lock().next();
-        let Some((key, job)) = next else {
+        // Out of the queue and into `making` at once, under both locks
+        // (in `read_ahead`'s order): a track between the two was in
+        // neither, and another trigger for it queued it again.
+        let next = {
+            let mut making = subtitles.making.lock();
+            let mut queue = subtitles.ahead_queue.lock();
+            loop {
+                let Some((key, job)) = queue.next() else {
+                    break None;
+                };
+                // Queued before the mode went to `never` (or a refused
+                // decoder check put it there): not read.
+                if matches!(job.how, How::Ocr { .. }) && subtitles.mode() == OcrMode::Never {
+                    continue;
+                }
+                // Being made, by a playback: nothing to read ahead.
+                if let Some(claim) = subtitles.claim(&mut making, &key, &job) {
+                    break Some((key, job, claim));
+                }
+            }
+        };
+        let Some((key, job, claim)) = next else {
+            // The worker is gone: the background may go on.
+            subtitles.changes.send_modify(|n| *n += 1);
             return;
         };
-        match subtitles.read_one_ahead(key, job).await {
+        match subtitles.read_one_ahead(key, job, claim).await {
             Some(TextState::Ready(_)) => subtitles.ahead_done.inc(),
             Some(_) => subtitles.ahead_failed.inc(),
             None => {}
@@ -1188,32 +1293,46 @@ pub enum Background {
 }
 
 impl Subtitles {
-    /// Read `job`, making `key`, ahead: listed in [`Subtitles::making`]
-    /// while it runs, so a playback asking takes it over. Taken over, its
-    /// run is dropped, which kills its tools, and its work directory is
-    /// removed once they are gone. The state it ended in; `None` when it
-    /// did not run, or was stopped.
-    async fn read_one_ahead(self: &Arc<Self>, key: String, job: Job) -> Option<TextState> {
-        let stop = job.ahead.clone().expect("a read ahead's job");
-        // Made meanwhile, by a playback.
-        if tokio::fs::try_exists(&job.text).await.unwrap_or(false) {
+    /// List read-ahead `job`, making `key`, in [`Subtitles::making`],
+    /// held locked by the caller so nothing comes between its checks and
+    /// this: the entry and its sender, or `None` when `key` is being made
+    /// already.
+    fn claim(&self, making: &mut HashMap<String, Making>, key: &str, job: &Job) -> Option<Claim> {
+        if making.contains_key(key) {
             return None;
         }
+        let stop = job.ahead.clone().expect("a read ahead's job");
         let (tx, rx) = watch::channel(TextState::Waiting);
         let id = self.making_id();
-        {
-            let mut making = self.making.lock();
-            if making.contains_key(&key) {
-                return None;
-            }
-            making.insert(
-                key.clone(),
-                Making {
-                    id,
-                    state: rx,
-                    ahead: Some(stop.clone()),
-                },
-            );
+        making.insert(
+            key.to_owned(),
+            Making {
+                id,
+                state: rx,
+                ahead: Some(stop),
+            },
+        );
+        Some(Claim { id, tx })
+    }
+
+    /// Read `job`, making `key`, ahead, as `claim` listed it in
+    /// [`Subtitles::making`] ([`Subtitles::claim`]): there while it runs,
+    /// so a playback asking takes it over. Taken over, its run is dropped,
+    /// which kills its tools, and its work directory is removed once they
+    /// are gone. The state it ended in; `None` when it did not run, or was
+    /// stopped.
+    async fn read_one_ahead(
+        self: &Arc<Self>,
+        key: String,
+        job: Job,
+        claim: Claim,
+    ) -> Option<TextState> {
+        let stop = job.ahead.clone().expect("a read ahead's job");
+        let Claim { id, tx } = claim;
+        // Made meanwhile, by a playback that ended before the claim.
+        if tokio::fs::try_exists(&job.text).await.unwrap_or(false) {
+            self.ended(&key, id, None);
+            return None;
         }
         let stopped = stop.stop.notified();
         tokio::pin!(stopped);
@@ -1274,7 +1393,7 @@ impl Subtitles {
     /// playback asking for the track takes it over; besides, it is
     /// stopped when `wait` resolves (a conversion starts, a playback's
     /// OCR is waiting), its tools killed. Read for SubRip, with the
-    /// WebVTT beside it ([`Subtitles::other_text`]).
+    /// WebVTT beside it ([`Subtitles::place`]).
     pub async fn read_in_background(
         self: &Arc<Self>,
         source: TextSource<'_>,
@@ -1293,30 +1412,29 @@ impl Subtitles {
             };
         };
         let how = How::Ocr { language };
-        let Ok(key) = key(&source, &how).await else {
+        let Ok(Place { key, text, other }) = self.place(&source, &how).await else {
             return Background::Skipped;
         };
-        let text = self
-            .cache_dir
-            .join(format!("{key}.{}", extension(source.to)));
         if tokio::fs::try_exists(&text).await.unwrap_or(false) {
             return Background::Cached;
         }
-        if self.failed.lock().contains_key(&key)
-            || self
-                .ahead_failed_at
-                .lock()
-                .get(&key)
-                .is_some_and(|at| at.elapsed() < AHEAD_FAILED_FOR)
-            || self.making.lock().contains_key(&key)
-            || self.ahead_queue.lock().waiting.iter().any(|w| w.key == key)
-        {
+        if self.passed_over(&key) {
             return Background::Skipped;
         }
-        let other = self.other_text(&source, &how).await;
         let stop: Arc<AheadStop> = Arc::default();
         let job = self.job(&source, how, &key, text, other, Some(stop.clone()));
-        let read = self.read_one_ahead(key, job);
+        // Checked and listed under one lock: nothing reads it meanwhile.
+        let claim = {
+            let mut making = self.making.lock();
+            if self.ahead_queue.lock().waiting.iter().any(|w| w.key == key) {
+                return Background::Skipped;
+            }
+            match self.claim(&mut making, &key, &job) {
+                Some(claim) => claim,
+                None => return Background::Skipped,
+            }
+        };
+        let read = self.read_one_ahead(key, job, claim);
         tokio::pin!(read);
         tokio::select! {
             state = &mut read => match state {
@@ -1333,6 +1451,29 @@ impl Subtitles {
         }
     }
 
+    /// A playback's OCR is waiting or running: one more. The first is
+    /// told on [`Subtitles::changes`].
+    fn ocr_began(&self) {
+        if self
+            .ocr_pending
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            == 0
+        {
+            self.changes.send_modify(|n| *n += 1);
+        }
+    }
+
+    /// A playback's OCR ended: the last is told on [`Subtitles::changes`].
+    fn ocr_ended(&self) {
+        if self
+            .ocr_pending
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+            == 1
+        {
+            self.changes.send_modify(|n| *n += 1);
+        }
+    }
+
     /// Whether a playback's OCR waits or runs, or tracks wait to be read
     /// ahead: the background OCR waits for both.
     pub fn busy_for_background(&self) -> bool {
@@ -1341,14 +1482,14 @@ impl Subtitles {
     }
 
     /// Whether the cache has room for more read in the background: under
-    /// nine tenths of [`CACHE_LIMIT`]. Past it, a read would only push out
+    /// nine tenths of `subtitles.cache_mb`. Past it, a read would only push out
     /// what playbacks read, and be pushed out in turn.
     pub async fn room_for_background(&self) -> bool {
         let dir = self.cache_dir.clone();
         let used = tokio::task::spawn_blocking(move || cache_bytes(&dir))
             .await
             .unwrap_or(u64::MAX);
-        used < CACHE_LIMIT / 10 * 9
+        used < self.cache_bytes() / 10 * 9
     }
 }
 
@@ -1441,33 +1582,49 @@ fn trim(dir: &Path, limit: u64) {
     }
 }
 
-/// The track's name in the cache: the file as it is now (path, size,
-/// modification time), the track, how it is made (the OCR language) and
-/// the format. A file replaced by a new rip is made again; so is a
+/// The track as it is now, for its name in the cache: the file (path,
+/// size, modification time), the track, and how it is made (the OCR
+/// language). A file replaced by a new rip is made again; so is a
 /// subtitle file beside it that was edited, which is named as it is now
-/// too.
-async fn key(source: &TextSource<'_>, how: &How) -> std::io::Result<String> {
-    let (size, modified) = crate::files::stamp(source.path).await?;
-    let track = match &source.stream.source {
-        SubtitleSource::Embedded { index } => format!("stream {index}"),
-        SubtitleSource::External { path } => {
-            let (size, modified) = crate::files::stamp(path).await?;
-            format!("file {} {size} {modified}", path.display())
-        }
-    };
-    Ok(crate::files::hash_parts(&[
-        source.path.display().to_string(),
-        size.to_string(),
-        modified.to_string(),
-        track,
-        match how {
-            How::Ocr { language } => format!("ocr {language}"),
-            How::Convert => "convert".to_owned(),
-        },
-        extension(source.to).to_owned(),
-    ])
-    .to_hex()
-    .to_string())
+/// too. Stamped once for every format's name ([`Stamped::key`]).
+struct Stamped(Vec<String>);
+
+impl Stamped {
+    async fn of(source: &TextSource<'_>, how: &How) -> std::io::Result<Self> {
+        let (size, modified) = crate::files::stamp(source.path).await?;
+        let track = match &source.stream.source {
+            SubtitleSource::Embedded { index } => format!("stream {index}"),
+            SubtitleSource::External { path } => {
+                let (size, modified) = crate::files::stamp(path).await?;
+                format!("file {} {size} {modified}", path.display())
+            }
+        };
+        Ok(Self(vec![
+            source.path.display().to_string(),
+            size.to_string(),
+            modified.to_string(),
+            track,
+            match how {
+                How::Ocr { language } => format!("ocr {language}"),
+                How::Convert => "convert".to_owned(),
+            },
+        ]))
+    }
+
+    /// The track's name in the cache as `to`.
+    fn key(&self, to: SubtitleFormat) -> String {
+        let mut parts = self.0.clone();
+        parts.push(extension(to).to_owned());
+        crate::files::hash_parts(&parts).to_hex().to_string()
+    }
+}
+
+/// Where a track's text is kept ([`Subtitles::place`]).
+struct Place {
+    key: String,
+    text: PathBuf,
+    /// The other format's, for a track read with OCR: one read makes both.
+    other: Option<PathBuf>,
 }
 
 fn extension(format: SubtitleFormat) -> &'static str {
@@ -1552,6 +1709,7 @@ mod tests {
                 &OcrSettings {
                     mode: OcrMode::Never,
                     threads: 1,
+                    cache_bytes: 2048 << 20,
                     cache_dir: dir.join("cache"),
                 },
             )
@@ -1608,11 +1766,86 @@ mod tests {
                 &OcrSettings {
                     mode: OcrMode::Always,
                     threads: 1,
+                    cache_bytes: 2048 << 20,
                     cache_dir: dir.join("cache"),
                 },
             )
             .unwrap(),
         )
+    }
+
+    /// A server started in `never` with `decoder` checked late, as
+    /// [`Subtitles::with_decoder_check`] says.
+    fn checked_late(dir: &Path, decoder: &Path, required: bool) -> Subtitles {
+        Subtitles::new(
+            Ocr::new(Tool::unconfined("/nonexistent/tesseract"), ["eng".into()]),
+            Tool::unconfined("/nonexistent/ffmpeg"),
+            Tool::unconfined("/nonexistent/ffprobe"),
+            Tool::unconfined(decoder),
+            &OcrSettings {
+                mode: OcrMode::Never,
+                threads: 1,
+                cache_bytes: 2048 << 20,
+                cache_dir: dir.join("cache"),
+            },
+        )
+        .unwrap()
+        .with_decoder_check(dir.join("check"), dir.join("state"), required)
+    }
+
+    async fn check_ends(subtitles: &Subtitles) -> Result<String, String> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(outcome) = subtitles.decoder_checked() {
+                return outcome;
+            }
+            assert!(std::time::Instant::now() < deadline, "the check never ran");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A server started in `never` skipped the decoder's check: switched
+    /// live away from it, the check runs then, once. Under a required
+    /// sandbox a decoder that fails it puts the mode back to `never`;
+    /// otherwise the failure is only logged.
+    #[tokio::test]
+    async fn the_decoder_is_checked_when_never_is_left_live() {
+        let tmp = spoolframe_test_dir::TestDir::new("spoolframe-subtitles-late-check").await;
+        let dir = tmp.as_ref();
+        let decoder = dir.join("decoder");
+        let runs = dir.join("runs");
+        crate::test_support::write_script(
+            &decoder,
+            // Slow, as a real check's run is: the mode is looked at
+            // while it runs.
+            &format!(
+                "#!/bin/sh\necho run >> '{}'\nsleep 0.5\nexit 1\n",
+                runs.display()
+            ),
+        );
+        let subtitles = checked_late(dir, &decoder, true);
+        assert_eq!(subtitles.decoder_checked(), None);
+        subtitles.set_mode(OcrMode::Never);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!runs.exists(), "checked while still never");
+        subtitles.set_mode(OcrMode::Always);
+        // Under a required sandbox nothing is read before it passed.
+        assert_eq!(subtitles.mode(), OcrMode::Never);
+        assert!(subtitles.ocr().languages().is_empty());
+        assert!(check_ends(&subtitles).await.is_err());
+        assert_eq!(subtitles.mode(), OcrMode::Never);
+        let ran = std::fs::read_to_string(&runs).unwrap().lines().count();
+        // Set again, as any settings change does: refused stays refused.
+        subtitles.set_mode(OcrMode::Always);
+        subtitles.set_mode(OcrMode::IfNotSupported);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(subtitles.mode(), OcrMode::Never);
+        assert_eq!(std::fs::read_to_string(&runs).unwrap().lines().count(), ran);
+
+        let lenient = checked_late(&dir.join("lenient"), &decoder, false);
+        lenient.set_mode(OcrMode::IfNotSupported);
+        assert!(check_ends(&lenient).await.is_err());
+        assert_eq!(lenient.mode(), OcrMode::IfNotSupported);
     }
 
     /// Finding 45: a decoder that panics (a parser bug a crafted file
@@ -1837,6 +2070,7 @@ kill -KILL $$
                 &OcrSettings {
                     mode: OcrMode::Never,
                     threads: 1,
+                    cache_bytes: 2048 << 20,
                     cache_dir: dir.join("cache2"),
                 },
             )
@@ -2024,28 +2258,6 @@ kill -KILL $$
             ["0:2", "0:3"],
             "the track taken over was read ahead too"
         );
-    }
-
-    /// At most two items are looked up to be read ahead at once: a
-    /// details page's is skipped while both are taken, a next episode's
-    /// waits for one.
-    #[tokio::test]
-    async fn items_are_looked_up_to_be_read_ahead_two_at_a_time() {
-        let (_tmp, subtitles, _film, _marks) = counting("ahead-lookups", "0").await;
-        let first = subtitles.ahead_lookup(false).await.expect("a place");
-        let _second = subtitles.ahead_lookup(false).await.expect("a place");
-        assert!(
-            subtitles.ahead_lookup(false).await.is_none(),
-            "a third at once"
-        );
-        let waiting = tokio::spawn({
-            let subtitles = subtitles.clone();
-            async move { subtitles.ahead_lookup(true).await.is_some() }
-        });
-        tokio::task::yield_now().await;
-        assert!(!waiting.is_finished(), "a next episode's did not wait");
-        drop(first);
-        assert!(waiting.await.unwrap());
     }
 
     /// Read aheads never keep a playback out: far more asked for than a

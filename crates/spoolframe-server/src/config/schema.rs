@@ -426,6 +426,7 @@ pub const PAGES: &[Page] = &[
                     ("optimized.max_size_mb", Gib),
                 ],
             ),
+            plain("Disks", "", &[("media.warm_next_episode", Switch)]),
             plain(
                 "Downloads",
                 "",
@@ -457,7 +458,11 @@ pub const PAGES: &[Page] = &[
             plain(
                 "Picture subtitles",
                 "",
-                &[("subtitles.ocr", Widget::Choice(OCR_MODES))],
+                &[
+                    ("subtitles.ocr", Widget::Choice(OCR_MODES)),
+                    ("subtitles.read_ahead", Switch),
+                    ("subtitles.cache_mb", Gib),
+                ],
             ),
             plain(
                 "Subtitle search",
@@ -531,6 +536,34 @@ pub const PAGES: &[Page] = &[
                 ("http_playback.address", Text),
             ],
         )],
+    },
+    Page {
+        slug: "ahead",
+        area: Area::Ahead,
+        name: "Ahead of time",
+        line: "Work done before anyone presses play, so a play starts at once. Each setting is on its own page too.",
+        place: Place::Settings,
+        sections: &[
+            plain(
+                "Before a play",
+                "For the next episode as an episode starts, and for an item whose details are open.",
+                &[
+                    ("subtitles.read_ahead", Switch),
+                    ("media.warm_next_episode", Switch),
+                    ("optimized.binge_ahead", Switch),
+                ],
+            ),
+            plain(
+                "Across the libraries",
+                "Done for every film and episode, newest first, while nothing is being played or converted.",
+                &[
+                    ("subtitles.ocr", Widget::Choice(OCR_MODES)),
+                    ("subtitles.cache_mb", Gib),
+                    ("previews.when", Widget::Choice(PREVIEWS_WHEN)),
+                    ("experimental.index_ahead", Switch),
+                ],
+            ),
+        ],
     },
     Page {
         slug: "federation",
@@ -697,6 +730,7 @@ pub const BOUNDS: &[(&str, i64, Option<i64>)] = &[
     ("previews.interval_secs", 1, None),
     ("previews.memory_mb", 0, None),
     ("previews.workers", 1, Some(4294967295)),
+    ("subtitles.cache_mb", 1, None),
     ("subtitles.daily_limit_per_peer", 0, Some(4294967295)),
     ("subtitles.daily_limit_per_user", 0, Some(4294967295)),
     ("subtitles.ocr_threads", 1, Some(4294967295)),
@@ -755,11 +789,13 @@ mod tests {
     use super::*;
 
     /// Every setting has a field, once; `network.wan`'s Sensitive switch
-    /// is a second place, not a second field.
+    /// is a second place, not a second field, and so is the Ahead of
+    /// time page.
     #[test]
     fn every_setting_has_one_place() {
         let mut placed: Vec<&str> = places()
             .filter(|(_, _, _, w)| *w != Widget::Custom(Custom::WanSwitch))
+            .filter(|(page, _, _, _)| page.area != Area::Ahead)
             .map(|(_, _, key, _)| key)
             .collect();
         placed.sort();
@@ -770,7 +806,7 @@ mod tests {
 
     #[test]
     fn each_setting_is_on_its_own_area_s_page() {
-        for (page, _, key, _) in places() {
+        for (page, _, key, _) in places().filter(|(page, _, _, _)| page.area != Area::Ahead) {
             assert_eq!(setting(key).unwrap().area, page.area, "{key}");
         }
     }
@@ -807,11 +843,50 @@ mod tests {
         assert_eq!(risk("name"), None);
     }
 
+    /// The Ahead of time page gathers each switch of work done before a
+    /// play, every one also on its own area's page, before it in the
+    /// list (which holds the setting's anchor), and with the same widget.
+    #[test]
+    fn the_ahead_page_gathers_each_switch_also_on_its_own_page() {
+        let ahead: Vec<(&str, Widget)> = places()
+            .filter(|(page, _, _, _)| page.area == Area::Ahead)
+            .map(|(_, _, key, widget)| (key, widget))
+            .collect();
+        let mut keys: Vec<&str> = ahead.iter().map(|(key, _)| *key).collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "experimental.index_ahead",
+                "media.warm_next_episode",
+                "optimized.binge_ahead",
+                "previews.when",
+                "subtitles.cache_mb",
+                "subtitles.ocr",
+                "subtitles.read_ahead",
+            ]
+        );
+        let ahead_at = PAGES.iter().position(|p| p.area == Area::Ahead).unwrap();
+        for (key, widget) in ahead {
+            let own = places()
+                .position(|(page, _, k, w)| {
+                    k == key && page.area == setting(key).unwrap().area && w == widget
+                })
+                .unwrap_or_else(|| panic!("{key} is not on its own page as it is here"));
+            let own_page = places().nth(own).unwrap().0;
+            let own_at = PAGES.iter().position(|p| p.slug == own_page.slug).unwrap();
+            assert!(
+                own_at < ahead_at,
+                "{key}'s own page comes after Ahead of time"
+            );
+        }
+    }
+
     /// A number field has bounds, and only a number field.
     #[test]
     fn every_number_has_bounds_and_only_numbers() {
         let mut numbers: Vec<&str> = places()
-            .filter(|(_, _, _, w)| is_number(*w))
+            .filter(|(page, _, _, w)| is_number(*w) && page.area != Area::Ahead)
             .map(|(_, _, key, _)| key)
             .collect();
         numbers.sort();

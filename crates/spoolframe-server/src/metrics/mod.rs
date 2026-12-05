@@ -251,6 +251,8 @@ struct Sources {
     previews: Option<Arc<Previews>>,
     index_ahead: Option<Arc<crate::index_ahead::IndexAhead>>,
     ocr_ahead: Option<Arc<crate::ocr_ahead::OcrAhead>>,
+    warm_up: Option<Arc<crate::warm_up::WarmUp>>,
+    subtitles_ahead: Option<Arc<crate::subtitle_ahead::SubtitlesAhead>>,
     subtitles: Option<Arc<Subtitles>>,
     plex_sync: Option<Arc<WatchSync>>,
     catalog: Option<Arc<LiveCatalog>>,
@@ -409,6 +411,8 @@ impl Metrics {
         sources.previews = Some(services.previews.clone());
         sources.index_ahead = Some(services.index_ahead.clone());
         sources.ocr_ahead = Some(services.ocr_ahead.clone());
+        sources.warm_up = Some(services.warm_up.clone());
+        sources.subtitles_ahead = Some(services.subtitles_ahead.clone());
         sources.subtitles = Some(services.subtitles.clone());
         if let Some(sync) = &services.plex_sync {
             sync.record_into(self.histograms.clone());
@@ -1322,6 +1326,26 @@ impl Metrics {
                 })
                 .collect(),
         });
+        let warmed = sources
+            .warm_up
+            .as_ref()
+            .map(|w| w.counts())
+            .unwrap_or_default();
+        families.push(Family {
+            name: "spoolframe_warm_up_files_total",
+            help: "Next episodes' files whose start was read to wake their disks, and ones that could not be.",
+            kind: Kind::Counter,
+            samples: vec![
+                Sample::labelled(&[("outcome", "read")], warmed.files as f64),
+                Sample::labelled(&[("outcome", "failed")], warmed.failed as f64),
+            ],
+        });
+        families.push(Family::single(
+            "spoolframe_warm_up_read_bytes_total",
+            "Bytes read from next episodes' files to wake their disks.",
+            Kind::Counter,
+            warmed.bytes as f64,
+        ));
         let read_ahead = sources
             .subtitles
             .as_ref()
@@ -1340,7 +1364,10 @@ impl Metrics {
             "spoolframe_subtitles_read_ahead_lookups_total",
             "Items looked up (their file asked of the catalog, and probed) to read their subtitles ahead.",
             Kind::Counter,
-            read_ahead.looked as f64,
+            sources
+                .subtitles_ahead
+                .as_ref()
+                .map_or(0, |ahead| ahead.looked()) as f64,
         ));
         let ocr = sources
             .subtitles

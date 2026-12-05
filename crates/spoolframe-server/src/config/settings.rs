@@ -44,6 +44,10 @@ pub enum Area {
     Subtitles,
     Monitoring,
     Experimental,
+    /// Work done before anyone presses play: a page that gathers
+    /// settings from the others (each stays on its own area's page). No
+    /// setting is in it.
+    Ahead,
     /// Federation's page, not Settings.
     Federation,
     /// Libraries' page, not Settings.
@@ -200,6 +204,8 @@ pub const SETTINGS: &[Setting] = &[
     live("transcode.tone_map").about(Area::Transcoding, "HDR tone map", "How HDR video is made SDR for a screen that shows no HDR."),
     live("transcode.video_codecs").about(Area::Transcoding, "Output codecs", "Tried in this order for an encode."),
     live("subtitles.ocr").about(Area::Subtitles, "Read picture subtitles as text (OCR)", "Picture subtitles (PGS, VobSub, DVB) read into text, so any device can show them: for whoever has not chosen in their track preferences."),
+    live("subtitles.read_ahead").about(Area::Subtitles, "Read subtitles ahead", "A next episode’s and an opened item’s subtitles read as text before play, so playback never waits for them."),
+    live("subtitles.cache_mb").about(Area::Subtitles, "Subtitle cache", "Subtitles read as text are kept for every later play; past this the least recently used go. Background OCR stops at nine tenths of it."),
     restart("subtitles.ocr_threads").about(Area::Subtitles, "OCR threads", "tesseract processes at once; half the CPUs if left out.").advanced(),
     restart("subtitles.cache_dir").about(Area::Subtitles, "Cache directory", "Where subtitles read by OCR are kept; the state directory’s cache if left out.").advanced(),
     restart("subtitles.sync_at_once").about(Area::Subtitles, "Syncs at once", "Subtitle syncs that run at once; the rest wait their turn.").advanced(),
@@ -211,6 +217,7 @@ pub const SETTINGS: &[Setting] = &[
     live("previews.workers").about(Area::Media, "Made at once", "Previews made at the same time."),
     // The pool is built at start (PX-37).
     restart("optimized.binge_ahead").about(Area::Media, "Make the next episode ahead", "While someone watches."),
+    live("media.warm_next_episode").about(Area::Media, "Wake the next episode’s disk", "As an episode starts, the start of the next one is read, so sleeping disks spin up before it plays."),
     restart("optimized.dir").about(Area::Media, "Directory", "A full path, starting with /."),
     restart("optimized.max_size_mb").about(Area::Media, "Most to keep", "The least recently used go first."),
     // The download area is laid out at start (PX-38).

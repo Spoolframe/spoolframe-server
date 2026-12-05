@@ -400,7 +400,8 @@ watch {
   watched_percent = 95;
 }
 
-# The tools the server runs; by default whatever is on PATH.
+# The tools the server runs, by default whatever is on PATH, and how it
+# reads the media files.
 media {
   ffmpeg = "ffmpeg";
   ffprobe = "ffprobe";
@@ -413,6 +414,11 @@ media {
   # never confines them. Their environment is cleared and their memory,
   # CPU time and file sizes are limited either way.
   sandbox = "auto";
+  # As an episode starts, read the first 64 MiB of the show's next
+  # episode at the lowest I/O priority, so disks asleep since the last
+  # one spin up while this one plays. Once per file in 10 minutes. A live
+  # setting.
+  warm_next_episode = true;
 }
 
 # Converting for clients that cannot play a file as it is.
@@ -496,11 +502,25 @@ transcode {
 # tesseract: "always", "if_not_supported" (a device that draws the format
 # gets the pictures, the rest text) or "never" (every device gets the
 # pictures). The default for whoever has not chosen in their track
-# preferences; "never" reads nothing, whatever they chose.
+# preferences; "never" reads nothing, whatever they chose. The old true
+# and false still read, as "always" and "never". Unless "never", every
+# bitmap track of every library is also read in the background, newest
+# items first, one at a time at the lowest priority, waiting while
+# anything converts or a playback's OCR runs, until the subtitle cache
+# (cache_mb) is nine tenths full. A live setting.
 subtitles {
   ocr = "if_not_supported";
+  # Read ahead the subtitles a playback would read as text (an embedded
+  # text track converted, a bitmap one read with OCR): the next episode's
+  # as an episode starts, an item's as its details open. A live setting.
+  read_ahead = true;
   # tesseract processes at once; half the CPUs if left out.
   # ocr_threads = 4;
+  # The most the subtitle cache holds, in MiB: texts read with OCR (as
+  # SubRip and WebVTT both) or converted, kept for every later play. Past
+  # it the least recently used go. The background OCR stops at nine
+  # tenths of it and never pushes anything out. A live setting.
+  cache_mb = 2048;
   # Where the text is kept; the state directory's cache/subtitles if left
   # out.
   # cache_dir = "/var/cache/spoolframe/subtitles";

@@ -145,8 +145,8 @@ pub(crate) struct ClientProtocol {
     remote_plays: RemotePlays,
 }
 
-/// What [`ClientProtocol::read_subtitles_ahead`] reads ahead.
-enum SubtitlesAheadOf {
+/// What [`ClientProtocol::next_up`] says will likely be played next.
+enum NextUpOf {
     /// This item, whose details are open, with what a track override
     /// for it applies to, from the item the details show.
     Item { id: MediaId, scope: String },
@@ -4042,10 +4042,10 @@ impl ClientProtocol {
                         None,
                         None,
                     );
-                    self.read_subtitles_ahead(
+                    self.next_up(
                         state,
                         &who,
-                        SubtitlesAheadOf::Item {
+                        NextUpOf::Item {
                             id: id.clone(),
                             scope: crate::tracks::scope_of(&found.item),
                         },
@@ -4980,10 +4980,10 @@ impl ClientProtocol {
                     // The next episode's subtitles, read ahead on this
                     // device's plan while this one plays.
                     if let Some(episode) = &binge {
-                        self.read_subtitles_ahead(
+                        self.next_up(
                             state,
                             &who,
-                            SubtitlesAheadOf::NextAfter(episode.clone()),
+                            NextUpOf::NextAfter(episode.clone()),
                             &caps,
                             quality,
                         );
@@ -7083,24 +7083,24 @@ impl ClientProtocol {
             .await
     }
 
-    /// Read ahead, in the background, the subtitles a playback of `of` by
-    /// `who` on this connection would read as text
-    /// ([`crate::subtitle_ahead`]), planned with `caps` and `quality`.
-    fn read_subtitles_ahead(
+    /// Tell the work done ahead of a play ([`crate::next_up`]) that `of`
+    /// will likely be played next by `who` on this connection, planned
+    /// with `caps` and `quality`: in the background, never waited on.
+    fn next_up(
         &self,
         state: &ConnectionState,
         who: &Who,
-        of: SubtitlesAheadOf,
+        of: NextUpOf,
         caps: &PlayCaps,
         quality: spoolframe_protocol::Quality,
     ) {
-        let sources = crate::subtitle_ahead::Sources {
-            catalog: self.services.catalog.clone(),
-            prober: self.services.prober.clone(),
-            store: self.store().clone(),
-            subtitles: self.services.subtitles.clone(),
-        };
-        let viewer = crate::subtitle_ahead::Viewer {
+        let hook = self.services.next_up.clone();
+        // Every job off: not even the next episode looked up.
+        if !hook.on() {
+            return;
+        }
+        let catalog = self.services.catalog.clone();
+        let viewer = crate::next_up::Viewer {
             principal: who.principal(),
             preferences: match who {
                 Who::Remote(remote) => Some(remote.preferences.clone().unwrap_or_default()),
@@ -7119,30 +7119,29 @@ impl ClientProtocol {
         // Served the catalog as the person's request is (P9-12).
         tokio::spawn(crate::catalog::scope::carry(async move {
             let target = match of {
-                SubtitlesAheadOf::Item { id, scope } => crate::subtitle_ahead::Target {
+                NextUpOf::Item { id, scope } => crate::next_up::Target {
                     id,
                     scope,
                     for_: crate::subtitles::AheadFor::Details,
                 },
-                SubtitlesAheadOf::NextAfter(played) => {
-                    match crate::optimized::ahead::next_episode(sources.catalog.as_ref(), &played)
-                        .await
-                    {
+                NextUpOf::NextAfter(played) => {
+                    match crate::optimized::ahead::next_episode(catalog.as_ref(), &played).await {
                         // An episode's pick is the show's, which is known.
-                        Ok(Some(next)) => crate::subtitle_ahead::Target {
+                        Ok(Some(next)) => crate::next_up::Target {
                             id: next,
                             scope: played.show_id.to_string(),
                             for_: crate::subtitles::AheadFor::NextEpisode,
                         },
                         Ok(None) => return,
                         Err(e) => {
-                            tracing::debug!(episode = %played.id, error = %e, "no next episode to read subtitles ahead of");
+                            tracing::debug!(episode = %played.id, error = %e, "no next episode to work ahead for");
                             return;
                         }
                     }
                 }
             };
-            crate::subtitle_ahead::item(&sources, &viewer, &target).await;
+            hook.fire(crate::next_up::NextUp::new(viewer, target, catalog))
+                .await;
         }));
     }
 
