@@ -137,6 +137,34 @@ async fn in_never_nothing_is_read_in_the_background() {
     server.stop().await;
 }
 
+/// A tesseract with no language data can read no track: the background
+/// is off, rather than walking and probing every file again and again.
+#[tokio::test]
+async fn with_no_ocr_language_the_background_is_off() {
+    let dir = fresh_dir("ocr-bg-no-language").await;
+    std::fs::create_dir_all(&dir).unwrap();
+    let tesseract = dir.join("languageless-tesseract");
+    support::write_script(
+        &tesseract,
+        "#!/bin/sh\n\
+         printf 'List of available languages (0):\\n'\n\
+         exit 0\n",
+    );
+    let server = ready(
+        "ocr-bg-no-language-run",
+        OcrMode::IfNotSupported,
+        Some(tesseract),
+    )
+    .await;
+    assert!(server.debug.subtitles.ocr().languages().is_empty());
+    server.ocr_ahead.set_on(true);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let counts = server.ocr_ahead.counts();
+    assert_eq!(counts.state, OcrAheadState::Off, "{counts:?}");
+    assert_eq!(server.ocr_ahead.queued(), 0, "{counts:?}");
+    server.stop().await;
+}
+
 /// Switched to `never` while it waits, the background says it is off,
 /// not waiting.
 #[tokio::test]

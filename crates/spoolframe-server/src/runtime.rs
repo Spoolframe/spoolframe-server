@@ -1042,9 +1042,15 @@ mod tests {
         use crate::subtitles::{OcrMode, OcrSettings, Subtitles};
         use spoolframe_media::sandbox::Tool;
         let (mut settings, dir) = settings(None).await;
+        // A language to read with: without one the background is off
+        // whatever the mode.
+        let ocr = spoolframe_media::ocr::Ocr::new(
+            Tool::unconfined("/nonexistent/tesseract"),
+            ["eng".into()],
+        );
         let subtitles = Arc::new(
             Subtitles::new(
-                spoolframe_media::ocr::Ocr::disabled(),
+                ocr,
                 Tool::unconfined("ffmpeg"),
                 Tool::unconfined("ffprobe"),
                 Tool::unconfined("/nonexistent/spoolframe-server"),

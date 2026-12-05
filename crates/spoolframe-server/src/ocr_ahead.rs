@@ -138,10 +138,12 @@ impl OcrAhead {
 impl AheadJob for OcrJob {
     const WHAT: &'static str = "picture subtitles read in the background";
 
-    /// Not in `never` in effect: as the mode set says, or while a
-    /// required decoder check has not passed.
+    /// Not in `never` in effect (as the mode set says, or while a
+    /// required decoder check has not passed), and tesseract has a
+    /// language: with none, no track can be read, and a walk would only
+    /// probe every file, settle none, and do it again next time.
     fn wanted(&self) -> bool {
-        self.subtitles.mode() != OcrMode::Never
+        self.subtitles.mode() != OcrMode::Never && !self.subtitles.ocr().languages().is_empty()
     }
 
     fn work<'a>(
