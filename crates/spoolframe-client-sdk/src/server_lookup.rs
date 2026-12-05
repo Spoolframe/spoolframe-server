@@ -495,20 +495,24 @@ impl Client {
     }
 }
 
-/// The saved server last looked up at `origin`, if `id` is not saved and
-/// it is under another key.
+/// The saved server pinned after a lookup at `origin`, if `id` is not
+/// one pinned there. That `id` is saved as another server does not make
+/// it this origin's: trusting B is no approval for A's address to name
+/// B.
 pub(crate) fn key_changed<'a>(
     saved: &'a [SavedServer],
     origin: &str,
     id: EndpointId,
 ) -> Option<&'a SavedServer> {
     let id = id.to_string();
-    if saved.iter().any(|s| s.endpoint_id == id) {
+    let mut here = saved
+        .iter()
+        .filter(|s| s.looked_up_at.as_deref() == Some(origin));
+    let first = here.clone().next()?;
+    if here.any(|s| s.endpoint_id == id) {
         return None;
     }
-    saved
-        .iter()
-        .find(|s| s.looked_up_at.as_deref() == Some(origin))
+    Some(first)
 }
 
 #[cfg(test)]
@@ -874,5 +878,22 @@ mod tests {
         assert!(key_changed(&saved, "https://sf.example.org", new_id).is_some());
         assert!(key_changed(&saved, "https://sf.example.org", saved_id).is_none());
         assert!(key_changed(&saved, "https://other.example.org", new_id).is_none());
+    }
+
+    /// A's address now names B, which is saved too, as another server:
+    /// still a change, which the user has to approve.
+    #[test]
+    fn another_saved_server_s_key_at_the_address_is_a_change() {
+        let a = iroh::SecretKey::generate().public();
+        let b = iroh::SecretKey::generate().public();
+        let pinned = |id: EndpointId, at: Option<&str>| {
+            let mut server =
+                SavedServer::pinned_now("S".into(), id.to_string(), "sid".into(), Vec::new(), true);
+            server.looked_up_at = at.map(Into::into);
+            server
+        };
+        let saved = vec![pinned(a, Some("dns:sf.example.org")), pinned(b, None)];
+        let changed = key_changed(&saved, "dns:sf.example.org", b);
+        assert_eq!(changed.map(|s| s.endpoint_id.clone()), Some(a.to_string()));
     }
 }
