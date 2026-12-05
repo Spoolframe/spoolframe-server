@@ -208,6 +208,50 @@ impl Store {
         Ok(())
     }
 
+    /// Change the principal's override for `scope` with `change`, given
+    /// what is kept (the default if nothing is): read and written in one
+    /// IMMEDIATE transaction, so two changes at once (a subtitle and an
+    /// audio pick on two playbacks of one show) each see the other's,
+    /// rather than the last write dropping the first. Nothing is written
+    /// when `change` leaves it as it was; whether it was written.
+    pub async fn change_track_override(
+        &self,
+        principal: Principal,
+        scope: &str,
+        change: impl FnOnce(&TrackOverride) -> TrackOverride,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.begin_write().await?;
+        let json: Option<String> = sqlx::query_scalar(
+            "SELECT override FROM track_overrides WHERE principal = ?1 AND scope = ?2",
+        )
+        .bind(principal.to_string())
+        .bind(scope)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let kept: TrackOverride = json
+            .and_then(|j| parse("a track override", &j))
+            .unwrap_or_default();
+        let changed = change(&kept);
+        if changed == kept {
+            return Ok(false);
+        }
+        let json = serde_json::to_string(&changed).expect("overrides always serialize");
+        sqlx::query(
+            "INSERT INTO track_overrides (principal, scope, override, updated_at) \
+             VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT (principal, scope) DO UPDATE SET \
+               override = excluded.override, updated_at = excluded.updated_at",
+        )
+        .bind(principal.to_string())
+        .bind(scope)
+        .bind(json)
+        .bind(self.now())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Every override the principal has, most recently made first: the
     /// scope (a show's or a movie's id) and what was picked.
     pub async fn track_overrides(
@@ -252,6 +296,62 @@ mod tests {
 
     const ALICE: Principal = Principal::LocalUser(LocalUserId::from_uuid(uuid::Uuid::from_u128(1)));
     const BOB: Principal = Principal::LocalUser(LocalUserId::from_uuid(uuid::Uuid::from_u128(2)));
+
+    /// A subtitle pick and an audio pick for one show at once: the second
+    /// waits for the first's write and keeps it. The first change is held
+    /// inside its transaction until the second has begun, which, read
+    /// outside one, would read the row before either and drop the other's
+    /// pick.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_picks_at_once_keep_each_other() {
+        let store = std::sync::Arc::new(test_store("track-override-race").await);
+        let (inside_tx, inside_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let first = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                store
+                    .change_track_override(ALICE, "plex:show:1", move |kept| {
+                        inside_tx.send(()).unwrap();
+                        go_rx.recv().unwrap();
+                        TrackOverride {
+                            subtitle: Some(SubtitleChoice::Off),
+                            ..kept.clone()
+                        }
+                    })
+                    .await
+                    .unwrap()
+            })
+        };
+        tokio::task::spawn_blocking(move || inside_rx.recv().unwrap())
+            .await
+            .unwrap();
+        let second = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                store
+                    .change_track_override(ALICE, "plex:show:1", |kept| TrackOverride {
+                        audio: Some(spoolframe_policy::tracks::AudioKey {
+                            language: Some("fr".into()),
+                            role: spoolframe_types::AudioRole::Commentary,
+                        }),
+                        ..kept.clone()
+                    })
+                    .await
+                    .unwrap()
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        go_tx.send(()).unwrap();
+        assert!(first.await.unwrap() && second.await.unwrap());
+        let kept = store
+            .track_override(ALICE, "plex:show:1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.subtitle, Some(SubtitleChoice::Off));
+        assert!(kept.audio.is_some(), "{kept:?}");
+    }
 
     #[tokio::test]
     async fn preferences_are_per_principal_with_defaults() {

@@ -8383,31 +8383,22 @@ impl ClientProtocol {
         let principal = who.principal();
         let remembered = async {
             let scope = self.override_scope(id).await?;
-            let store = self.store();
-            let kept = store
-                .track_override(principal, &scope)
-                .await
-                .map_err(internal)?
-                .unwrap_or_default();
             let picked = TrackOverride::from_selection(&descriptor.tracks(), selection);
-            let override_ = match change {
-                TrackChange::Subtitle(_) => TrackOverride {
-                    subtitle: picked.subtitle,
-                    ..kept.clone()
-                },
-                TrackChange::Audio(_) => TrackOverride {
-                    audio: picked.audio,
-                    ..kept.clone()
-                },
-            };
-            if override_ == kept {
-                return Ok::<_, Error>(false);
-            }
-            store
-                .set_track_override(principal, &scope, &override_)
+            // Read and written as one: a subtitle and an audio pick at
+            // once each keep the other's.
+            self.store()
+                .change_track_override(principal, &scope, |kept| match change {
+                    TrackChange::Subtitle(_) => TrackOverride {
+                        subtitle: picked.subtitle,
+                        ..kept.clone()
+                    },
+                    TrackChange::Audio(_) => TrackOverride {
+                        audio: picked.audio,
+                        ..kept.clone()
+                    },
+                })
                 .await
-                .map_err(internal)?;
-            Ok(true)
+                .map_err(internal)
         };
         remembered.await.unwrap_or_else(|e| {
             tracing::warn!(%id, error = ?e, "cannot remember a track picked mid-play");
