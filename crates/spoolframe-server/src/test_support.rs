@@ -81,6 +81,9 @@ pub struct FakeCatalog {
     moved: Mutex<HashMap<MediaId, LibraryId>>,
     /// What `item` and `recently_added` pass before they answer.
     gate: Mutex<Option<Arc<Gate>>>,
+    /// What `recently_added` answers, when a test sets it; the movie
+    /// otherwise.
+    newest: Mutex<Option<Vec<Item>>>,
 }
 
 /// Holds the catalog calls that pass it until `opens_at` are in flight
@@ -168,7 +171,13 @@ impl FakeCatalog {
             more_ids: Mutex::default(),
             moved: Mutex::default(),
             gate: Mutex::default(),
+            newest: Mutex::default(),
         }
+    }
+
+    /// `recently_added` answers `items` from now on.
+    pub fn set_newest(&self, items: Vec<Item>) {
+        *self.newest.lock() = Some(items);
     }
 
     /// Hold each `item` and `recently_added` call at `gate` from now on.
@@ -890,7 +899,7 @@ impl Catalog for FakeCatalog {
 
     async fn recently_added(&self, _limit: u32) -> Result<Vec<Item>, CatalogError> {
         self.pass_gate().await;
-        Ok(vec![movie()])
+        Ok(self.newest.lock().clone().unwrap_or_else(|| vec![movie()]))
     }
 
     /// A 400×200 PNG at the movie's poster path; nothing else.

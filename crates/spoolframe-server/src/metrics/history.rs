@@ -32,6 +32,8 @@ pub struct Reading {
     pub conversions_paused: u64,
     pub previews_queued: u64,
     pub ocr_queued: u64,
+    pub ocr_background_queued: u64,
+    pub ocr_background_state: String,
     pub memory_bytes: Option<u64>,
     pub memory: Option<MemoryParts>,
     pub open_files: Option<u64>,
@@ -163,6 +165,14 @@ impl Reading {
             conversions_paused: whole(f, "spoolframe_conversions_paused", &[]),
             previews_queued: sum(f, "spoolframe_previews_queued"),
             ocr_queued: whole(f, "spoolframe_ocr_queued", &[]),
+            ocr_background_queued: whole(f, "spoolframe_ocr_background_queued", &[]),
+            ocr_background_state: ["idle", "waiting", "reading", "cache_full"]
+                .into_iter()
+                .find(|state| {
+                    number(f, "spoolframe_ocr_background_state", &[("state", state)]) == Some(1.0)
+                })
+                .unwrap_or("off")
+                .to_owned(),
             memory_bytes: number(f, "spoolframe_process_resident_memory_bytes", &[])
                 .map(|v| v as u64),
             memory: memory(f),
@@ -202,6 +212,16 @@ impl Reading {
                 previews_failed: whole(f, "spoolframe_previews_total", &[("outcome", "failed")]),
                 ocr_done: whole(f, "spoolframe_ocr_total", &[("outcome", "done")]),
                 ocr_failed: whole(f, "spoolframe_ocr_total", &[("outcome", "failed")]),
+                ocr_background_done: whole(
+                    f,
+                    "spoolframe_ocr_background_total",
+                    &[("outcome", "done")],
+                ),
+                ocr_background_failed: whole(
+                    f,
+                    "spoolframe_ocr_background_total",
+                    &[("outcome", "failed")],
+                ),
             },
         }
     }
@@ -250,6 +270,8 @@ impl Reading {
             plex_errors_per_sec: rate(self.plex_errors, |r| r.plex_errors),
             previews_queued: self.previews_queued,
             ocr_queued: self.ocr_queued,
+            ocr_background_queued: self.ocr_background_queued,
+            ocr_background_state: self.ocr_background_state.clone(),
             memory_bytes: self.memory_bytes,
             memory: self.memory.clone(),
             open_files: self.open_files,

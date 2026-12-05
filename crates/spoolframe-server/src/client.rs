@@ -8544,6 +8544,7 @@ impl ProtocolHandler for ClientProtocol {
     async fn shutdown(&self) {
         self.services.previews.stop();
         self.services.index_ahead.stop();
+        self.services.ocr_ahead.stop();
         let notices = self
             .addresses
             .streams

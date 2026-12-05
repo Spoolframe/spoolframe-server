@@ -58,15 +58,16 @@ pub struct IndexAheadSources {
     pub changes: Option<watch::Receiver<u64>>,
 }
 
+/// Items waiting, each once: what a walk queues, and a worker pops.
 #[derive(Debug, Default)]
-struct Queue {
+pub(crate) struct Queue {
     items: VecDeque<MediaId>,
     queued: HashSet<MediaId>,
 }
 
 impl Queue {
     /// `ids` first, in order, then what was queued before.
-    fn ahead_of_the_rest(&mut self, ids: impl Iterator<Item = MediaId>) {
+    pub(crate) fn ahead_of_the_rest(&mut self, ids: impl Iterator<Item = MediaId>) {
         let before = std::mem::take(&mut self.items);
         self.queued.clear();
         for id in ids.chain(before) {
@@ -76,15 +77,58 @@ impl Queue {
         }
     }
 
-    fn pop(&mut self) -> Option<MediaId> {
+    pub(crate) fn pop(&mut self) -> Option<MediaId> {
         let id = self.items.pop_front()?;
         self.queued.remove(&id);
         Some(id)
     }
 
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.items.clear();
         self.queued.clear();
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.items.len()
+    }
+}
+
+/// Work done ahead of any play over every library, as the keyframes read
+/// ahead and the background OCR ([`crate::ocr_ahead`]) are: what
+/// [`sweep_loop`] walks the catalog for.
+pub(crate) trait Walked: Send + Sync + 'static {
+    /// What the walk is for, in its log line.
+    const WHAT: &'static str;
+    /// Whether to walk at all now.
+    fn walk_on(&self) -> bool;
+    /// Whether the work is over for good: the sweep ends.
+    fn walk_stopped(&self) -> bool;
+    /// The catalog walked, and its libraries' episodes in pages.
+    fn walk_catalog(&self) -> (&dyn Catalog, Option<&dyn LibraryEpisodes>);
+    /// Queue `ids`, in order, ahead of what was queued before.
+    fn walk_queue(&self, ids: Vec<MediaId>);
+}
+
+impl Walked for IndexAhead {
+    const WHAT: &'static str = "keyframes queued to read ahead";
+
+    fn walk_on(&self) -> bool {
+        self.on()
+    }
+
+    fn walk_stopped(&self) -> bool {
+        self.stopped()
+    }
+
+    fn walk_catalog(&self) -> (&dyn Catalog, Option<&dyn LibraryEpisodes>) {
+        (
+            self.sources.catalog.as_ref(),
+            self.sources.episodes.as_deref(),
+        )
+    }
+
+    fn walk_queue(&self, ids: Vec<MediaId>) {
+        self.queue(ids);
     }
 }
 
@@ -191,7 +235,7 @@ impl IndexAhead {
     /// The work now, and what was done.
     pub fn counts(&self) -> IndexAheadCounts {
         IndexAheadCounts {
-            queued: self.queue.lock().items.len() as u64,
+            queued: self.queue.lock().len() as u64,
             scanned: self.scanned.get(),
             failed: self.failed.get(),
             read_bytes: self.read_bytes.get(),
@@ -260,10 +304,12 @@ impl Drop for IndexAhead {
     }
 }
 
-/// Queue items as the sweeps fall due, for as long as the reads exist and
-/// are not stopped.
-async fn sweep_loop(
-    ahead: Weak<IndexAhead>,
+/// Queue items as the sweeps fall due, for as long as the work exists
+/// and is not stopped: the newest every [`NEWEST_EVERY`], everything at
+/// start, when turned on, when the catalog changes, and every
+/// [`ALL_EVERY`].
+pub(crate) async fn sweep_loop<T: Walked>(
+    ahead: Weak<T>,
     wake: Arc<Notify>,
     mut changes: Option<watch::Receiver<u64>>,
 ) {
@@ -277,10 +323,10 @@ async fn sweep_loop(
         let Some(now) = ahead.upgrade() else {
             return;
         };
-        if now.stopped() {
+        if now.walk_stopped() {
             return;
         }
-        let on = now.on();
+        let on = now.walk_on();
         // Turned on: everything, at once.
         if on && !was_on {
             last_all = None;
@@ -290,21 +336,12 @@ async fn sweep_loop(
         let everything = last_all.is_none_or(|t| t.elapsed() >= ALL_EVERY);
         let newest = last_newest.is_none_or(|t| t.elapsed() >= NEWEST_EVERY);
         if on && (everything || newest) {
-            let ids = candidates(
-                now.sources.catalog.as_ref(),
-                now.sources.episodes.as_deref(),
-                Vec::new(),
-                everything,
-            )
-            .await;
-            tracing::debug!(
-                items = ids.len(),
-                everything,
-                "keyframes queued to read ahead"
-            );
+            let (catalog, episodes) = now.walk_catalog();
+            let ids = candidates(catalog, episodes, Vec::new(), everything).await;
+            tracing::debug!(items = ids.len(), everything, "{}", T::WHAT);
             // Turned off during the walk: nothing queued.
-            if now.on() {
-                now.queue(ids);
+            if now.walk_on() {
+                now.walk_queue(ids);
             }
             last_newest = Some(Instant::now());
             if everything {

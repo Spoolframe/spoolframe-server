@@ -46,6 +46,7 @@ mod next_episode;
 mod not_set_up;
 mod nvdec;
 mod oauth;
+mod ocr_ahead;
 mod offline_watch;
 mod optimized;
 mod optimized_admin;

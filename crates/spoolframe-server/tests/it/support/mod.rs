@@ -497,6 +497,9 @@ pub struct ServerOptions {
     pub http_playback: spoolframe_server::http_playback::Settings,
     /// `experimental.index_ahead`: off unless a test is about it.
     pub index_ahead: bool,
+    /// The background OCR ([`spoolframe_server::ocr_ahead`]): off unless
+    /// a test is about it.
+    pub ocr_ahead: bool,
     /// The speech a subtitle sync finds in the film's audio (PX-03), from
     /// a stand-in; `None`: real ffmpeg decodes it.
     pub speech: Option<Vec<spoolframe_media::subsync::Span>>,
@@ -591,6 +594,7 @@ impl Default for ServerOptions {
             http_playback: Default::default(),
             smart_crop: false,
             index_ahead: false,
+            ocr_ahead: false,
             speech: None,
             subtitle_sites: Default::default(),
             binge_ahead: true,
@@ -926,6 +930,8 @@ pub struct TestServer {
     /// Who may see each source (P9-12): what an admin API beside it
     /// changes.
     pub sharing: Arc<spoolframe_server::sharing::Sharing>,
+    /// Picture subtitles read in the background: what a test turns on.
+    pub ocr_ahead: Arc<spoolframe_server::ocr_ahead::OcrAhead>,
 }
 
 impl TestServer {
@@ -1148,6 +1154,17 @@ impl TestServer {
             .unwrap(),
         );
         let subtitles = Arc::new(subtitles.with_own_dir(dir.join("subtitles")));
+        let ocr_ahead = spoolframe_server::ocr_ahead::OcrAhead::start(
+            spoolframe_server::ocr_ahead::OcrAheadSources {
+                catalog: catalog.clone(),
+                episodes: None,
+                prober: prober.clone(),
+                subtitles: subtitles.clone(),
+                encoding: jobs.encoding(),
+                changes: options.catalog.as_ref().map(|live| live.changes()),
+            },
+            options.ocr_ahead,
+        );
         let downloads = Arc::new(
             spoolframe_server::downloads::Downloads::start(
                 spoolframe_server::downloads::DownloadSources {
@@ -1226,6 +1243,7 @@ impl TestServer {
             downloads: downloads.clone(),
             previews,
             index_ahead,
+            ocr_ahead: ocr_ahead.clone(),
             app_passkeys: Arc::new(
                 spoolframe_server::app_passkeys::AppPasskeys::with_lifetime(
                     server_id.clone(),
@@ -1292,6 +1310,7 @@ impl TestServer {
             federation,
             subtitle_timings,
             sharing,
+            ocr_ahead,
         })
     }
 

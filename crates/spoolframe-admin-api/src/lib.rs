@@ -2729,6 +2729,13 @@ pub struct ActivityPoint {
     pub previews_queued: u64,
     /// Bitmap subtitle tracks waiting or being read as text.
     pub ocr_queued: u64,
+    /// Films and episodes waiting to have their bitmap subtitles read as
+    /// text in the background, ahead of any play.
+    pub ocr_background_queued: u64,
+    /// What the background OCR is doing: `off` (`subtitles.ocr` is
+    /// `never`), `idle`, `waiting` (for a conversion, a playback's OCR or
+    /// a read ahead), `reading`, or `cache_full`.
+    pub ocr_background_state: String,
     /// The server's resident memory; `None` where it cannot be read.
     #[serde(deserialize_with = "spoolframe_types::required::option")]
     pub memory_bytes: Option<u64>,
@@ -2828,6 +2835,9 @@ pub struct ActivityTotals {
     pub previews_failed: u64,
     pub ocr_done: u64,
     pub ocr_failed: u64,
+    /// Bitmap subtitle tracks read as text in the background.
+    pub ocr_background_done: u64,
+    pub ocr_background_failed: u64,
 }
 
 /// One Plex server's requests (P3-14), counted since its settings last

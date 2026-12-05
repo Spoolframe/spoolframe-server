@@ -1179,6 +1179,17 @@ async fn run(
         },
         config.experimental.index_ahead(),
     );
+    let ocr_ahead = spoolframe_server::ocr_ahead::OcrAhead::start(
+        spoolframe_server::ocr_ahead::OcrAheadSources {
+            catalog: catalog.clone(),
+            episodes: Some(live.clone()),
+            prober: prober.clone(),
+            subtitles: subtitles.clone(),
+            encoding: jobs.encoding(),
+            changes: Some(live.changes()),
+        },
+        ocr_settings.mode != spoolframe_server::subtitles::OcrMode::Never,
+    );
     let auth = Auth::new(store).with_trust_idle(config.auth.trust_idle()?);
     let watch = Arc::new(Watch::new(
         auth.store().clone(),
@@ -1356,6 +1367,7 @@ async fn run(
             previews: Some(previews.clone()),
             index_ahead: Some(index_ahead.clone()),
             subtitles: Some(subtitles.clone()),
+            ocr_ahead: Some(ocr_ahead.clone()),
             artwork: Some(artwork_cache.clone()),
             oidc: Some(oidc.clone()),
             metrics: Some(metrics.clone()),
@@ -1484,6 +1496,7 @@ async fn run(
             downloads,
             previews,
             index_ahead,
+            ocr_ahead,
             metrics,
             wan: spoolframe_server::wan::Finders::system(),
             uplink: uplink.clone(),

@@ -901,6 +901,9 @@ pub struct Services {
     pub previews: Arc<crate::previews::Previews>,
     /// Keyframes read ahead of any play (`experimental.index_ahead`).
     pub index_ahead: Arc<crate::index_ahead::IndexAhead>,
+    /// Picture subtitles read as text in the background
+    /// ([`crate::ocr_ahead`]).
+    pub ocr_ahead: Arc<crate::ocr_ahead::OcrAhead>,
     /// The apps' passkeys (P3-19).
     pub app_passkeys: Arc<crate::app_passkeys::AppPasskeys>,
     /// The web UI's origin (`admin.public_url`), where a browser approves

@@ -250,6 +250,7 @@ struct Sources {
     artwork: Option<Arc<ArtworkCache>>,
     previews: Option<Arc<Previews>>,
     index_ahead: Option<Arc<crate::index_ahead::IndexAhead>>,
+    ocr_ahead: Option<Arc<crate::ocr_ahead::OcrAhead>>,
     subtitles: Option<Arc<Subtitles>>,
     plex_sync: Option<Arc<WatchSync>>,
     catalog: Option<Arc<LiveCatalog>>,
@@ -407,6 +408,7 @@ impl Metrics {
         sources.artwork = Some(services.artwork.clone());
         sources.previews = Some(services.previews.clone());
         sources.index_ahead = Some(services.index_ahead.clone());
+        sources.ocr_ahead = Some(services.ocr_ahead.clone());
         sources.subtitles = Some(services.subtitles.clone());
         if let Some(sync) = &services.plex_sync {
             sync.record_into(self.histograms.clone());
@@ -1285,6 +1287,41 @@ impl Metrics {
             Kind::Counter,
             ahead.read_seconds,
         ));
+        let background = sources
+            .ocr_ahead
+            .as_ref()
+            .map(|a| a.counts())
+            .unwrap_or_default();
+        families.push(Family::single(
+            "spoolframe_ocr_background_queued",
+            "Films and episodes waiting to have their bitmap subtitle tracks read as text in the background.",
+            Kind::Gauge,
+            background.queued as f64,
+        ));
+        families.push(Family {
+            name: "spoolframe_ocr_background_total",
+            help: "Bitmap subtitle tracks read as text in the background, ahead of any play, ones that could not be, and ones found read already.",
+            kind: Kind::Counter,
+            samples: vec![
+                Sample::labelled(&[("outcome", "done")], background.done as f64),
+                Sample::labelled(&[("outcome", "failed")], background.failed as f64),
+                Sample::labelled(&[("outcome", "cached")], background.cached as f64),
+            ],
+        });
+        families.push(Family {
+            name: "spoolframe_ocr_background_state",
+            help: "What the background OCR is doing: 1 for the state it is in.",
+            kind: Kind::Gauge,
+            samples: ["off", "idle", "waiting", "reading", "cache_full"]
+                .into_iter()
+                .map(|state| {
+                    Sample::labelled(
+                        &[("state", state)],
+                        f64::from(u8::from(background.state.as_str() == state)),
+                    )
+                })
+                .collect(),
+        });
         let read_ahead = sources
             .subtitles
             .as_ref()

@@ -40,6 +40,7 @@ pub mod mcp;
 pub mod metrics;
 pub mod network;
 pub mod oauth;
+pub mod ocr_ahead;
 pub mod oidc;
 pub mod opensubtitles;
 mod operations;

@@ -9,9 +9,9 @@ use spoolframe_admin_api::{Activity, ActivityPoint, AdminApiClient, TelemetrySta
 use super::admin::sleep;
 use super::{Alert, Route, icons, now_ms, rpc};
 use crate::activity::{
-    Spark, bytes_per_sec, last_sync, megabytes, memory_rows, output_speed, paired,
-    peer_requests_line, percent, plex_line, proxied_line, rate, series, session_rows, sparkline,
-    updated_line, uptime, work_line,
+    Spark, background_ocr_line, bytes_per_sec, last_sync, megabytes, memory_rows, output_speed,
+    paired, peer_requests_line, percent, plex_line, proxied_line, rate, series, session_rows,
+    sparkline, updated_line, uptime, work_line,
 };
 use crate::logic::{ApiError, thousands};
 use crate::telemetry::{export_state, export_summary};
@@ -254,6 +254,7 @@ fn Cards(seen: Seen, now: i64, version: Option<String>) -> Element {
                 spark: spark(a, now, |p| (p.previews_queued + p.ocr_queued) as f64),
                 Line { label: rsx! { "Previews" }, "{work_line(p.previews_queued, t.previews_done, t.previews_failed)}" }
                 Line { label: rsx! { "Subtitle reading (OCR)" }, "{work_line(p.ocr_queued, t.ocr_done, t.ocr_failed)}" }
+                Line { label: rsx! { "OCR in the background" }, "{background_ocr_line(p, t)}" }
             }
             Card {
                 title: "Process",

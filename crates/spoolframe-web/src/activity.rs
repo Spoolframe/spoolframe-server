@@ -3,7 +3,8 @@
 //! covers it.
 
 use spoolframe_admin_api::{
-    ActivityPoint, FederationActivity, MemoryParts, PlexServerActivity, UserSessionCount,
+    ActivityPoint, ActivityTotals, FederationActivity, MemoryParts, PlexServerActivity,
+    UserSessionCount,
 };
 
 use crate::logic::thousands;
@@ -150,6 +151,26 @@ fn counted(n: u64, unit: &str) -> String {
 }
 
 /// A kind of background work: "12 queued · 340 done · 2 failed".
+/// The background OCR's line: what it is doing, then as
+/// [`work_line`], its queue being films and episodes.
+pub fn background_ocr_line(point: &ActivityPoint, totals: &ActivityTotals) -> String {
+    let doing = match point.ocr_background_state.as_str() {
+        "off" => "Off",
+        "waiting" => "Waiting",
+        "reading" => "Reading",
+        "cache_full" => "Cache full",
+        _ => "Idle",
+    };
+    format!(
+        "{doing} · {}",
+        work_line(
+            point.ocr_background_queued,
+            totals.ocr_background_done,
+            totals.ocr_background_failed
+        )
+    )
+}
+
 pub fn work_line(queued: u64, done: u64, failed: u64) -> String {
     format!(
         "{} queued · {} done · {} failed",
@@ -251,6 +272,25 @@ pub fn updated_line(paused: bool, now_ms: i64, updated_at: Option<i64>) -> Strin
 mod tests {
     use super::*;
     use spoolframe_admin_api::MemoryPart;
+
+    /// The background OCR's line names what it is doing before its counts.
+    #[test]
+    fn the_background_ocr_line_says_what_it_does() {
+        let point = ActivityPoint {
+            ocr_background_queued: 12,
+            ocr_background_state: "cache_full".into(),
+            ..ActivityPoint::default()
+        };
+        let totals = ActivityTotals {
+            ocr_background_done: 1_500,
+            ocr_background_failed: 2,
+            ..ActivityTotals::default()
+        };
+        assert_eq!(
+            background_ocr_line(&point, &totals),
+            "Cache full · 12 queued · 1,500 done · 2 failed"
+        );
+    }
 
     const NOW: i64 = 1_791_000_000_000;
 

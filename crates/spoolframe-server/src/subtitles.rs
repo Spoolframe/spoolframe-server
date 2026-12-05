@@ -620,6 +620,7 @@ impl Subtitles {
         if let Some(reason) = self.failed.lock().get(&key) {
             return failed(reason.clone());
         }
+        let other = self.other_text(&source, &how).await;
         let mut making = self.making.lock();
         if let Some(entry) = making.get(&key) {
             let Some(ahead) = &entry.ahead else {
@@ -655,7 +656,7 @@ impl Subtitles {
             },
         );
         drop(making);
-        let job = self.job(&source, how, &key, text, None);
+        let job = self.job(&source, how, &key, text, other, None);
         let ocr = matches!(job.how, How::Ocr { .. });
         if ocr {
             self.ocr_pending
@@ -773,12 +774,13 @@ impl Subtitles {
         {
             return ReadAhead::Skipped;
         }
+        let other = self.other_text(&source, &how).await;
         let making = self.making.lock();
         if making.contains_key(&key) {
             return ReadAhead::Making;
         }
         let mut queue = self.ahead_queue.lock();
-        let job = self.job(&source, how, &key, text, Some(Arc::default()));
+        let job = self.job(&source, how, &key, text, other, Some(Arc::default()));
         let added = queue.add(key, job, for_);
         drop(making);
         if added == ReadAhead::Started && !queue.worker {
@@ -838,6 +840,7 @@ impl Subtitles {
         how: How,
         key: &str,
         text: PathBuf,
+        other: Option<PathBuf>,
         ahead: Option<Arc<AheadStop>>,
     ) -> Job {
         // Its own work directory: one taken over may still be killed
@@ -855,8 +858,30 @@ impl Subtitles {
             to: source.to,
             work: self.cache_dir.join("work").join(work),
             text,
+            other,
             ahead,
         }
+    }
+
+    /// Where the other text format of a track read with OCR goes: one
+    /// read makes both, so a track read for SubRip (a file played
+    /// directly) is there for WebVTT (HLS) too, and the other way round.
+    /// `None` for a conversion, which is only ffmpeg reading the file.
+    async fn other_text(&self, source: &TextSource<'_>, how: &How) -> Option<PathBuf> {
+        if !matches!(how, How::Ocr { .. }) {
+            return None;
+        }
+        let to = match source.to {
+            SubtitleFormat::WebVtt => SubtitleFormat::Srt,
+            _ => SubtitleFormat::WebVtt,
+        };
+        let other = TextSource {
+            path: source.path,
+            stream: source.stream,
+            to,
+        };
+        let key = key(&other, how).await.ok()?;
+        Some(self.cache_dir.join(format!("{key}.{}", extension(to))))
     }
 }
 
@@ -878,6 +903,9 @@ struct Job {
     to: SubtitleFormat,
     work: PathBuf,
     text: PathBuf,
+    /// The same text in the other format, for a track read with OCR
+    /// ([`Subtitles::other_text`]).
+    other: Option<PathBuf>,
     /// Read ahead of any play, at the lowest priority: its stop.
     ahead: Option<Arc<AheadStop>>,
 }
@@ -972,6 +1000,14 @@ impl Job {
         tokio::fs::rename(&partial, &self.text)
             .await
             .map_err(|e| e.to_string())?;
+        if let Some(other) = &self.other {
+            let partial = self.work.join("other");
+            if tokio::fs::try_exists(&partial).await.unwrap_or(false) {
+                tokio::fs::rename(&partial, other)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+        }
         let dir = self.subtitles.cache_dir.clone();
         let _ = tokio::task::spawn_blocking(move || trim(&dir, CACHE_LIMIT)).await;
         Ok(self.text.clone())
@@ -1026,13 +1062,18 @@ impl Job {
             .await
             .map_err(|e| e.to_string())?;
         let cues = ocr::text_cues(&times, texts);
-        let text = match self.to {
-            SubtitleFormat::WebVtt => ocr::webvtt(&cues),
-            _ => ocr::srt(&cues),
+        let (text, other) = match self.to {
+            SubtitleFormat::WebVtt => (ocr::webvtt(&cues), ocr::srt(&cues)),
+            _ => (ocr::srt(&cues), ocr::webvtt(&cues)),
         };
         tokio::fs::write(out, text)
             .await
             .map_err(|e| e.to_string())?;
+        if self.other.is_some() {
+            tokio::fs::write(self.work.join("other"), other)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         tracing::info!(
             input = %self.input.display(),
             cues = cues.len(),
@@ -1115,27 +1156,55 @@ async fn ahead_worker(subtitles: Arc<Subtitles>) {
         let Some((key, job)) = next else {
             return;
         };
-        subtitles.read_one_ahead(key, job).await;
+        match subtitles.read_one_ahead(key, job).await {
+            Some(TextState::Ready(_)) => subtitles.ahead_done.inc(),
+            Some(_) => subtitles.ahead_failed.inc(),
+            None => {}
+        }
     }
+}
+
+/// What [`Subtitles::read_in_background`] did with a track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Background {
+    /// Read, into the cache.
+    Done,
+    /// It could not be read: not read ahead nor in the background again
+    /// for [`AHEAD_FAILED_FOR`]; a walk after that tries again.
+    Failed,
+    /// In the cache already.
+    Cached,
+    /// Not a picture track, or in a language the server has no text
+    /// recognition data for (with some: in `never`, every track is
+    /// [`Background::Skipped`]).
+    NoLanguage,
+    /// Passed over for now: being read or waiting to be read ahead
+    /// already, or failed lately (for a playback, or ahead), or the
+    /// file cannot be read now.
+    Skipped,
+    /// Stopped part-way: the background had to wait, or a playback took
+    /// the track over. Nothing of it is kept.
+    Stopped,
 }
 
 impl Subtitles {
     /// Read `job`, making `key`, ahead: listed in [`Subtitles::making`]
     /// while it runs, so a playback asking takes it over. Taken over, its
     /// run is dropped, which kills its tools, and its work directory is
-    /// removed once they are gone.
-    async fn read_one_ahead(self: &Arc<Self>, key: String, job: Job) {
+    /// removed once they are gone. The state it ended in; `None` when it
+    /// did not run, or was stopped.
+    async fn read_one_ahead(self: &Arc<Self>, key: String, job: Job) -> Option<TextState> {
         let stop = job.ahead.clone().expect("a read ahead's job");
         // Made meanwhile, by a playback.
         if tokio::fs::try_exists(&job.text).await.unwrap_or(false) {
-            return;
+            return None;
         }
         let (tx, rx) = watch::channel(TextState::Waiting);
         let id = self.making_id();
         {
             let mut making = self.making.lock();
             if making.contains_key(&key) {
-                return;
+                return None;
             }
             making.insert(
                 key.clone(),
@@ -1161,11 +1230,13 @@ impl Subtitles {
             ran = &mut run => Some(ran),
         };
         let state = match ran {
-            // A playback put its own entry in its place.
+            // A playback put its own entry in its place, or the
+            // background OCR stopped it: its entry, if still there, goes.
             None => {
+                self.ended(&key, id, None);
                 remove_work(&work).await;
-                tracing::debug!(input = %input.display(), "a subtitle read ahead stopped for a playback");
-                return;
+                tracing::debug!(input = %input.display(), "a subtitle read ahead stopped");
+                return None;
             }
             Some(Err(e)) => {
                 self.ended(&key, id, None);
@@ -1179,18 +1250,14 @@ impl Subtitles {
                 // Taken over as it ended: the playback's read is the
                 // track's now.
                 if !self.ended(&key, id, Some((&tx, state.clone()))) {
-                    return;
+                    return None;
                 }
                 state
             }
         };
-        match &state {
-            TextState::Ready(_) => self.ahead_done.inc(),
-            _ => {
-                self.ahead_failed.inc();
-                // Not read ahead again for a while; a playback tries.
-                self.remember_ahead_failed(&key);
-            }
+        if !matches!(state, TextState::Ready(_)) {
+            // Not read ahead again for a while; a playback tries.
+            self.remember_ahead_failed(&key);
         }
         tracing::info!(
             input = %input.display(),
@@ -1198,7 +1265,105 @@ impl Subtitles {
             secs = started.elapsed().as_secs_f32(),
             "read a subtitle ahead"
         );
+        Some(state)
     }
+
+    /// Read `source`, a bitmap track, behind everything else: the
+    /// background OCR's read ([`crate::ocr_ahead`]). As a read ahead, at
+    /// the lowest priority and listed in [`Subtitles::making`], so a
+    /// playback asking for the track takes it over; besides, it is
+    /// stopped when `wait` resolves (a conversion starts, a playback's
+    /// OCR is waiting), its tools killed. Read for SubRip, with the
+    /// WebVTT beside it ([`Subtitles::other_text`]).
+    pub async fn read_in_background(
+        self: &Arc<Self>,
+        source: TextSource<'_>,
+        wait: impl std::future::Future<Output = ()>,
+    ) -> Background {
+        if source.stream.kind != SubtitleKind::Bitmap {
+            return Background::NoLanguage;
+        }
+        let ocr = self.ocr();
+        let Some(language) = ocr.language_for(source.stream.language.as_deref()) else {
+            // In `never` there is no language at all: not for good.
+            return if ocr.languages().is_empty() {
+                Background::Skipped
+            } else {
+                Background::NoLanguage
+            };
+        };
+        let how = How::Ocr { language };
+        let Ok(key) = key(&source, &how).await else {
+            return Background::Skipped;
+        };
+        let text = self
+            .cache_dir
+            .join(format!("{key}.{}", extension(source.to)));
+        if tokio::fs::try_exists(&text).await.unwrap_or(false) {
+            return Background::Cached;
+        }
+        if self.failed.lock().contains_key(&key)
+            || self
+                .ahead_failed_at
+                .lock()
+                .get(&key)
+                .is_some_and(|at| at.elapsed() < AHEAD_FAILED_FOR)
+            || self.making.lock().contains_key(&key)
+            || self.ahead_queue.lock().waiting.iter().any(|w| w.key == key)
+        {
+            return Background::Skipped;
+        }
+        let other = self.other_text(&source, &how).await;
+        let stop: Arc<AheadStop> = Arc::default();
+        let job = self.job(&source, how, &key, text, other, Some(stop.clone()));
+        let read = self.read_one_ahead(key, job);
+        tokio::pin!(read);
+        tokio::select! {
+            state = &mut read => match state {
+                Some(TextState::Ready(_)) => Background::Done,
+                Some(_) => Background::Failed,
+                None => Background::Stopped,
+            },
+            () = wait => {
+                stop.take_over();
+                // Its tools killed and its work removed, it ends.
+                let _ = read.await;
+                Background::Stopped
+            }
+        }
+    }
+
+    /// Whether a playback's OCR waits or runs, or tracks wait to be read
+    /// ahead: the background OCR waits for both.
+    pub fn busy_for_background(&self) -> bool {
+        self.ocr_pending.load(std::sync::atomic::Ordering::Relaxed) > 0
+            || self.ahead_queue.lock().worker
+    }
+
+    /// Whether the cache has room for more read in the background: under
+    /// nine tenths of [`CACHE_LIMIT`]. Past it, a read would only push out
+    /// what playbacks read, and be pushed out in turn.
+    pub async fn room_for_background(&self) -> bool {
+        let dir = self.cache_dir.clone();
+        let used = tokio::task::spawn_blocking(move || cache_bytes(&dir))
+            .await
+            .unwrap_or(u64::MAX);
+        used < CACHE_LIMIT / 10 * 9
+    }
+}
+
+/// The bytes of the texts in `dir`, the cache (its files; not the work
+/// directory).
+fn cache_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .sum()
 }
 
 /// Remove `work`, a read ahead's directory, once the tools it was taken

@@ -57,6 +57,24 @@
   text. A server before this leaves it out. The FFI's
   `PictureSubtitles.as_text` follows it, so a person with no choice on
   a server in `always` is shown as reading text.
+- Changed, server: the background OCR's activity says `off` whenever it
+  is off or `subtitles.ocr` is `never`, and a file with a track that
+  failed is looked at again on a later walk (after the hour a failed
+  track waits), rather than only after a restart.
+- Added, server: every picture subtitle track of every library is read
+  as text in the background, unless `subtitles.ocr` is `never`: newest
+  items first, then the rest, one track at a time at the lowest CPU and
+  I/O priority. It waits while anything converts, a playback is being
+  prepared, a playback's OCR runs or a read ahead waits; a track it is
+  reading is stopped then and read later, and a playback asking for it
+  takes it over. A restart passes over what is in the cache already. It
+  stops at nine tenths of the subtitle cache rather than push out what
+  playbacks read. Activity shows what it is doing, and
+  `spoolframe_ocr_background_queued`,
+  `spoolframe_ocr_background_total{outcome}` and
+  `spoolframe_ocr_background_state{state}` count it.
+- Added, server: one OCR read keeps the text as SubRip and WebVTT both,
+  so a track read for one device is there at once for any other.
 - Changed, server: converting a text subtitle (ASS or `mov_text` to
   SubRip or WebVTT, say) logs "converted a subtitle to text" at INFO
   with `secs`, as OCR logs "read a subtitle as text", so both show how

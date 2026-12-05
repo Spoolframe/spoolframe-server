@@ -52,6 +52,8 @@ pub struct Live {
     pub index_ahead: Option<Arc<crate::index_ahead::IndexAhead>>,
     /// `subtitles.ocr`.
     pub subtitles: Option<Arc<crate::subtitles::Subtitles>>,
+    /// `subtitles.ocr`: the background OCR runs unless it is `never`.
+    pub ocr_ahead: Option<Arc<crate::ocr_ahead::OcrAhead>>,
     /// `artwork.memory_mb`.
     pub artwork: Option<Arc<crate::artwork::ArtworkCache>>,
     /// `auth.oidc` (P3-04).
@@ -578,8 +580,13 @@ impl RuntimeSettings {
         if let Some(ahead) = &live.index_ahead {
             ahead.set_on(config.experimental.index_ahead());
         }
-        if let (Some(subtitles), Ok(mode)) = (&live.subtitles, config.subtitles.ocr_mode()) {
-            subtitles.set_mode(mode);
+        if let Ok(mode) = config.subtitles.ocr_mode() {
+            if let Some(subtitles) = &live.subtitles {
+                subtitles.set_mode(mode);
+            }
+            if let Some(ahead) = &live.ocr_ahead {
+                ahead.set_on(mode != crate::subtitles::OcrMode::Never);
+            }
         }
         if let Some(federation) = &live.federation {
             federation.set_replica(
@@ -937,15 +944,33 @@ mod tests {
             .unwrap(),
         );
         settings.live.subtitles = Some(subtitles.clone());
+        let background = crate::ocr_ahead::OcrAhead::start(
+            crate::ocr_ahead::OcrAheadSources {
+                catalog: Arc::new(LiveCatalog::default()),
+                episodes: None,
+                prober: Arc::new(spoolframe_media::Prober::new(
+                    Tool::unconfined("ffprobe"),
+                    spoolframe_media::Prober::DEFAULT_TIMEOUT,
+                )),
+                subtitles: subtitles.clone(),
+                encoding: Default::default(),
+                changes: None,
+            },
+            true,
+        );
+        settings.live.ocr_ahead = Some(background.clone());
         let entry = settings
             .set("subtitles.ocr", &serde_json::json!("never"), "root")
             .unwrap();
         assert!(!entry.restart_pending);
         assert_eq!(subtitles.mode(), OcrMode::Never);
+        // Nothing is read in the background in `never`.
+        assert!(!background.on());
         settings
             .set("subtitles.ocr", &serde_json::json!("always"), "root")
             .unwrap();
         assert_eq!(subtitles.mode(), OcrMode::Always);
+        assert!(background.on());
         assert!(
             settings
                 .set("subtitles.ocr", &serde_json::json!("sometimes"), "root")
