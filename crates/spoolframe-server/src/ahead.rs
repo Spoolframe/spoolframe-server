@@ -113,6 +113,8 @@ pub struct AheadWalk {
     episodes: Option<Arc<dyn LibraryEpisodes>>,
     wake: Arc<Notify>,
     fed: Mutex<Vec<Weak<dyn Fed>>>,
+    /// Walk everything at the loop's next turn ([`AheadWalk::walk_again`]).
+    again: AtomicBool,
 }
 
 impl std::fmt::Debug for AheadWalk {
@@ -136,9 +138,18 @@ impl AheadWalk {
             episodes,
             wake: Arc::default(),
             fed: Mutex::default(),
+            again: AtomicBool::new(false),
         });
         tokio::spawn(walk_loop(Arc::downgrade(&walk), walk.wake.clone(), changes));
         walk
+    }
+
+    /// Walk every library again now, as when a job is turned on, without
+    /// forgetting what each settled: a test's next walk.
+    #[doc(hidden)]
+    pub fn walk_again(&self) {
+        self.again.store(true, Ordering::SeqCst);
+        self.wake.notify_waiters();
     }
 
     fn feed(&self, worker: Weak<dyn Fed>) {
@@ -164,6 +175,11 @@ pub trait AheadJob: Send + Sync + Sized + 'static {
         true
     }
 
+    /// Whether its work reads the subtitle files beside a film too: then a
+    /// settled file is looked at again when one is added, rewritten or
+    /// removed, not only when the film changes.
+    const SIDECARS: bool = false;
+
     /// Its work on one item's file, as it is now; whether the file is
     /// settled, not to be looked at again until it changes. Turned off or
     /// stopped ([`AheadWorker::going`]), it ends as soon as it can.
@@ -175,9 +191,10 @@ pub trait AheadJob: Send + Sync + Sized + 'static {
     ) -> BoxFuture<'a, bool>;
 }
 
-/// The file as it was when it was last settled: its size and its
-/// modification time, ns.
-type Stamp = (u64, u128);
+/// The file as it was when it was last settled: its size, its
+/// modification time (ns), and for a job that reads them, its subtitle
+/// files' [`spoolframe_media::sidecar_stamp`] (else 0).
+type Stamp = (u64, u128, u64);
 
 /// A job's worker: its switch, its queue, the files it settled.
 pub struct AheadWorker<J> {
@@ -227,6 +244,12 @@ impl<J: AheadJob> AheadWorker<J> {
         }
         tokio::spawn(work_loop(weak, walk.wake.clone()));
         worker
+    }
+
+    /// Its walk ([`AheadWalk::walk_again`]).
+    #[doc(hidden)]
+    pub fn walk(&self) -> &AheadWalk {
+        &self.walk
     }
 
     pub fn job(&self) -> &J {
@@ -321,9 +344,18 @@ impl<J: AheadJob> AheadWorker<J> {
         let Some(path) = item.path(self.walk.catalog.as_ref()).await else {
             return;
         };
-        let Ok(now) = crate::files::stamp(path).await else {
+        let Ok((size, modified)) = crate::files::stamp(path).await else {
             return;
         };
+        let sidecars = if J::SIDECARS {
+            let media = path.to_owned();
+            tokio::task::spawn_blocking(move || spoolframe_media::sidecar_stamp(&media))
+                .await
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let now = (size, modified, sidecars);
         if self.seen.lock().get(path) == Some(&now) {
             return;
         }
@@ -384,7 +416,11 @@ async fn walk_loop(
             .iter()
             .map(|worker| worker.as_ref().is_some_and(|w| w.wants_walk()))
             .collect();
-        // Turned on: everything, at once.
+        // Turned on, or asked to: everything, at once.
+        if now.again.swap(false, Ordering::SeqCst) {
+            last_all = None;
+            last_newest = None;
+        }
         if on
             .iter()
             .enumerate()

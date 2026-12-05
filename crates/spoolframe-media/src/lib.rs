@@ -30,6 +30,16 @@ pub mod subtitle_file;
 pub mod vobsub;
 
 pub use keyframe_store::KeyframeStore;
+
+/// One number for the subtitle files beside `media` as they are now (each
+/// one's path, size and modification time), as [`Prober::describe`] keys
+/// its descriptor on them: what tells work done for a film that a sidecar
+/// was added, rewritten or removed. A directory listing and a stat of
+/// each: call it off the async workers. Kept in memory only; not stable
+/// across builds.
+pub fn sidecar_stamp(media: &std::path::Path) -> u64 {
+    external::find_stamped(media).1.hash64()
+}
 pub use probe::{Ahead, KeyframeTimes, KeyframesFrom, ProbeError, Prober};
 pub use record::codec_string_of_mp4;
 

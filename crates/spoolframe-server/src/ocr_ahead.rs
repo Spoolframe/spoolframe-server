@@ -137,6 +137,8 @@ impl OcrAhead {
 
 impl AheadJob for OcrJob {
     const WHAT: &'static str = "picture subtitles read in the background";
+    // A PGS or VobSub file beside a film is read too.
+    const SIDECARS: bool = true;
 
     /// Not in `never` in effect (as the mode set says, or while a
     /// required decoder check has not passed), and tesseract has a

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Fixed, server: a subtitle file beside a film that is rewritten where
+  it is (a fixed `.srt`, a new rip's `.sup` under the same name) is seen
+  at the next play, without a restart; before, only one added or
+  removed was. A film is described again when its subtitle files (their
+  names, sizes and times) change, not when any other file in its folder
+  does. The background OCR reads a PGS or VobSub file put beside a film
+  it had already settled on its next walk.
 - Fixed, server: a conversion held back for its reader could leave the
   scratch space over `transcode.scratch_limit_mb` with segments behind the
   reader still on disk: what it wrote while it checked the space was

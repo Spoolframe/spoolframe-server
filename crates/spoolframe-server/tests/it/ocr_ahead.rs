@@ -390,6 +390,37 @@ async fn after_a_restart_what_was_read_is_not_read_again() {
     server.stop().await;
 }
 
+/// A PGS file put beside a film after the background settled it (it had
+/// nothing to read) is read on the next walk: the settled film is known
+/// by its subtitle files too, not by the film alone.
+#[tokio::test]
+async fn a_sidecar_added_after_a_film_was_settled_is_read() {
+    let dir = fresh_dir("ocr-bg-new-sidecar").await;
+    std::fs::create_dir_all(&dir).unwrap();
+    let server = TestServer::start_with(
+        dir,
+        ServerOptions {
+            real_media: true,
+            ocr: true,
+            ocr_mode: OcrMode::Always,
+            ..ServerOptions::default()
+        },
+    )
+    .await;
+    server.generate_media(10, "libx264", "aac");
+    server.ocr_ahead.set_on(true);
+    until(&server, 30, |c| {
+        c.settled == 1 && c.state == OcrAheadState::Idle
+    })
+    .await;
+    assert_eq!(server.ocr_ahead.counts().done, 0);
+    server.write_pgs_sidecar(&CUES);
+    // The next walk, the film itself as it was.
+    server.ocr_ahead.walk().walk_again();
+    until(&server, 60, |c| c.done == 1).await;
+    server.stop().await;
+}
+
 /// A track whose SubRip is cached but not its WebVTT (a cache from
 /// before one read made both, or a trim that took one) is read again,
 /// so an HLS play finds it too.

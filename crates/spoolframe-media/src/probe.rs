@@ -52,13 +52,13 @@ pub enum ProbeError {
     TooMuch { path: PathBuf, limit: usize },
 }
 
-/// What a cached descriptor was made from. The directory's mtime is in it
-/// so that adding or removing a subtitle file next to the media is noticed.
+/// The media file as a cached descriptor or keyframe list was made from
+/// it. A descriptor also holds only while its subtitle files are as they
+/// were ([`external::Sidecars`]); a keyframe list does not care.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Stamp {
     size: u64,
     modified: Option<SystemTime>,
-    dir_modified: Option<SystemTime>,
 }
 
 /// Describes media files with ffprobe, and caches each descriptor until
@@ -68,7 +68,7 @@ pub struct Prober {
     ffprobe: Tool,
     timeout: Duration,
     /// At most [`MAX_DESCRIPTORS`], the least used let go first.
-    cache: Mutex<Lru<(Stamp, Arc<MediaDescriptor>)>>,
+    cache: Mutex<Lru<(Stamp, external::Sidecars, Arc<MediaDescriptor>)>>,
     /// At most [`MAX_KEYFRAME_LISTS`]: a film's list is 1 to 1.5 MB.
     keyframes: Mutex<Lru<(Stamp, Keyframes, KeyframesFrom)>>,
     /// The files whose keyframes are being read now, each with a turn a
@@ -316,7 +316,20 @@ impl Prober {
         priority: crate::sandbox::Priority,
     ) -> Result<Arc<MediaDescriptor>, ProbeError> {
         let stamp = self.stamp_or_forget(path).await?;
-        if let Some(hit) = self.cached(path, stamp) {
+        // The subtitle files beside it, every time: one listing of the
+        // directory and a stat of each, so a sidecar added, rewritten or
+        // removed is seen at the next describe, and nothing else in the
+        // directory makes it probe again. File-system work, on a network
+        // mount at that: off the async workers (review 2026-10-11 L60).
+        let media = path.to_owned();
+        let (external, sidecars) =
+            tokio::task::spawn_blocking(move || external::find_stamped(&media))
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "looking for subtitle files did not finish");
+                    Default::default()
+                });
+        if let Some(hit) = self.cached(path, stamp, &sidecars) {
             return Ok(hit);
         }
 
@@ -326,16 +339,6 @@ impl Prober {
                 path: path.to_owned(),
             });
         }
-        // Listing the directory and resolving its links is file-system
-        // work, on a network mount at that: off the async workers (review
-        // 2026-10-11 L60).
-        let media = path.to_owned();
-        let external = tokio::task::spawn_blocking(move || external::find(&media))
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "looking for subtitle files did not finish");
-                Vec::new()
-            });
         for file in external {
             // A broken subtitle file loses that subtitle, not the media.
             match self.external_subtitle(file, priority).await {
@@ -348,16 +351,21 @@ impl Prober {
         let descriptor = Arc::new(descriptor);
         self.cache
             .lock()
-            .insert(path.to_owned(), (stamp, descriptor.clone()));
+            .insert(path.to_owned(), (stamp, sidecars, descriptor.clone()));
         Ok(descriptor)
     }
 
-    fn cached(&self, path: &Path, stamp: Stamp) -> Option<Arc<MediaDescriptor>> {
+    fn cached(
+        &self,
+        path: &Path,
+        stamp: Stamp,
+        sidecars: &external::Sidecars,
+    ) -> Option<Arc<MediaDescriptor>> {
         self.cache
             .lock()
             .get(path)
-            .filter(|(cached, _)| *cached == stamp)
-            .map(|(_, d)| d.clone())
+            .filter(|(cached, with, _)| *cached == stamp && with == sidecars)
+            .map(|(_, _, d)| d.clone())
     }
 
     async fn external_subtitle(
@@ -842,17 +850,9 @@ async fn stamp(path: &Path) -> Result<Stamp, ProbeError> {
             path: path.to_owned(),
             source,
         })?;
-    let dir_modified = match path.parent() {
-        Some(dir) => tokio::fs::metadata(dir)
-            .await
-            .ok()
-            .and_then(|m| m.modified().ok()),
-        None => None,
-    };
     Ok(Stamp {
         size: meta.len(),
         modified: meta.modified().ok(),
-        dir_modified,
     })
 }
 

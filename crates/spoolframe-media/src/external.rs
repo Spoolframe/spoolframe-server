@@ -2,6 +2,7 @@
 //! `Movie.srt`, `Movie.en.srt`, `Movie.en.forced.srt`, `Movie.idx`.
 
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// Extensions read as subtitle files. VobSub is found by its `.idx`; the
 /// `.sub` beside it is its picture data. A lone `.sub` may be MicroDVD text
@@ -85,6 +86,43 @@ pub fn find(media: &Path) -> Vec<ExternalFile> {
         .collect();
     found.sort_by(|a, b| a.path.cmp(&b.path));
     found
+}
+
+/// The subtitle files beside a media file as they are now: each one's
+/// path, size and modification time, in [`find`]'s order. A description
+/// made with them holds while this does: a sidecar added, rewritten or
+/// removed changes it, and nothing else in the directory does.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct Sidecars(Vec<(PathBuf, u64, Option<SystemTime>)>);
+
+impl Sidecars {
+    /// One number for it, for a key kept in memory: not stable across
+    /// builds.
+    pub fn hash64(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.hash(&mut hasher);
+        hasher.finish()
+    }
+}
+
+/// [`find`], and [`Sidecars`] for what it found: one listing of the
+/// directory, and one stat of each subtitle file (a network mount's
+/// listing usually brings those along).
+pub fn find_stamped(media: &Path) -> (Vec<ExternalFile>, Sidecars) {
+    let found = find(media);
+    let stamp = found
+        .iter()
+        .map(|file| {
+            let meta = std::fs::metadata(&file.path).ok();
+            (
+                file.path.clone(),
+                meta.as_ref().map_or(0, std::fs::Metadata::len),
+                meta.and_then(|m| m.modified().ok()),
+            )
+        })
+        .collect();
+    (found, Sidecars(stamp))
 }
 
 /// `entry`'s path if it is a regular file, or a symlink to a regular file

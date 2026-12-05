@@ -1,6 +1,7 @@
 //! `Prober` with stand-in ffprobe scripts, so timeouts, failures and the
 //! cache can be tested without real media.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -189,6 +190,73 @@ async fn a_new_subtitle_file_is_noticed() {
     std::fs::write(dir.join("Movie.srt"), b"").unwrap();
     let after = prober.describe(&movie).await.unwrap().subtitles.len();
     assert_eq!(after, before + 1);
+}
+
+/// Answers with the forced-subtitle MKV for media, and with the SRT
+/// fixture for an `.srt` file only when it has something in it: an empty
+/// one is not a subtitle.
+fn ffprobe_reading_srt_contents(dir: &Path) -> PathBuf {
+    fake_ffprobe(
+        dir,
+        &format!(
+            "case \"$path\" in *.srt) [ -s \"$path\" ] || exit 1; cat '{}' ;; *) cat '{}' ;; esac",
+            fixture("external-srt"),
+            fixture("mkv-forced-subs")
+        ),
+    )
+}
+
+fn external_count(d: &spoolframe_media::MediaDescriptor) -> usize {
+    d.subtitles
+        .iter()
+        .filter(|s| matches!(s.source, SubtitleSource::External { .. }))
+        .count()
+}
+
+/// A subtitle file rewritten where it is (which leaves its directory's
+/// mtime as it was) is described again: an empty one that was no
+/// subtitle is one once it has a text.
+#[tokio::test]
+async fn a_rewritten_subtitle_file_is_noticed() {
+    let (_tmp, dir) = scratch("cache-rewritten-subtitle").await;
+    let movie = media(&dir);
+    let srt = dir.join("Movie.en.srt");
+    std::fs::write(&srt, b"").unwrap();
+    let prober = prober(ffprobe_reading_srt_contents(&dir));
+    assert_eq!(external_count(&prober.describe(&movie).await.unwrap()), 0);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&srt)
+        .unwrap()
+        .write_all(b"1\n00:00:01,000 --> 00:00:02,000\nHello\n")
+        .unwrap();
+    assert_eq!(external_count(&prober.describe(&movie).await.unwrap()), 1);
+}
+
+/// A subtitle file taken away is gone from the next description.
+#[tokio::test]
+async fn a_removed_subtitle_file_is_noticed() {
+    let (_tmp, dir) = scratch("cache-removed-subtitle").await;
+    let movie = media(&dir);
+    std::fs::write(dir.join("Movie.en.srt"), b"x").unwrap();
+    let prober = prober(ffprobe_reading_srt_contents(&dir));
+    assert_eq!(external_count(&prober.describe(&movie).await.unwrap()), 1);
+    std::fs::remove_file(dir.join("Movie.en.srt")).unwrap();
+    assert_eq!(external_count(&prober.describe(&movie).await.unwrap()), 0);
+}
+
+/// Another file in the film's directory (an `.nfo`, a download's part)
+/// is no reason to run ffprobe again: only the film and its subtitle
+/// files are.
+#[tokio::test]
+async fn another_file_beside_the_media_is_no_reason_to_probe_again() {
+    let (_tmp, dir) = scratch("cache-other-file").await;
+    let movie = media(&dir);
+    let prober = prober(ffprobe_with_fixtures(&dir));
+    prober.describe(&movie).await.unwrap();
+    std::fs::write(dir.join("Movie.nfo"), b"<movie/>").unwrap();
+    prober.describe(&movie).await.unwrap();
+    assert_eq!(calls(&dir), 1);
 }
 
 #[tokio::test]
