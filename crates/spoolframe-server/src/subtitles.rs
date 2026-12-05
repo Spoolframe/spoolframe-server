@@ -1332,7 +1332,7 @@ impl Subtitles {
         let stop = job.ahead.clone().expect("a read ahead's job");
         let Claim { id, tx } = claim;
         // Made meanwhile, by a playback that ended before the claim.
-        if tokio::fs::try_exists(&job.text).await.unwrap_or(false) {
+        if cached(&job.text, job.other.as_deref()).await {
             self.ended(&key, id, None);
             return None;
         }
@@ -1417,7 +1417,7 @@ impl Subtitles {
         let Ok(Place { key, text, other }) = self.place(&source, &how).await else {
             return Background::Skipped;
         };
-        if tokio::fs::try_exists(&text).await.unwrap_or(false) {
+        if cached(&text, other.as_deref()).await {
             return Background::Cached;
         }
         if self.passed_over(&key) {
@@ -1627,6 +1627,19 @@ struct Place {
     text: PathBuf,
     /// The other format's, for a track read with OCR: one read makes both.
     other: Option<PathBuf>,
+}
+
+/// Whether `text` is in the cache, and `other`, the other format a read
+/// with OCR makes, too. One alone is read again: a cache from before one
+/// read made both, or a trim that took one, would leave an HLS play to
+/// run OCR itself.
+async fn cached(text: &Path, other: Option<&Path>) -> bool {
+    let exists = |path: &Path| tokio::fs::try_exists(path.to_owned());
+    let other = match other {
+        Some(other) => exists(other).await.unwrap_or(false),
+        None => true,
+    };
+    other && exists(text).await.unwrap_or(false)
 }
 
 fn extension(format: SubtitleFormat) -> &'static str {

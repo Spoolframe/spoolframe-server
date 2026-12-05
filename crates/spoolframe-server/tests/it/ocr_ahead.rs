@@ -390,6 +390,42 @@ async fn after_a_restart_what_was_read_is_not_read_again() {
     server.stop().await;
 }
 
+/// A track whose SubRip is cached but not its WebVTT (a cache from
+/// before one read made both, or a trim that took one) is read again,
+/// so an HLS play finds it too.
+#[tokio::test]
+async fn a_track_cached_in_one_format_only_is_read_again() {
+    let server = ready("ocr-bg-one-format", OcrMode::Always, None).await;
+    server.ocr_ahead.set_on(true);
+    until(&server, 60, |c| c.done == 1).await;
+    let dir = server.dir.clone();
+    server.stop().await;
+    for entry in std::fs::read_dir(dir.join("cache").join("subtitles"))
+        .unwrap()
+        .flatten()
+    {
+        if entry.path().extension().is_some_and(|x| x == "vtt") {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+    }
+    let server = TestServer::start_with(
+        dir,
+        ServerOptions {
+            real_media: true,
+            ocr: true,
+            ocr_mode: OcrMode::Always,
+            ..ServerOptions::default()
+        },
+    )
+    .await;
+    server.ocr_ahead.set_on(true);
+    until(&server, 60, |c| c.done == 1 || c.cached == 1).await;
+    let counts = server.ocr_ahead.counts();
+    assert_eq!((counts.done, counts.cached), (1, 0), "{counts:?}");
+    assert_eq!((cached(&server, "srt"), cached(&server, "vtt")), (1, 1));
+    server.stop().await;
+}
+
 /// The background stops at nine tenths of `subtitles.cache_mb` rather
 /// than push out what is there: with 1 MiB, nine tenths of it taken,
 /// nothing is read and the cache keeps what it had.
