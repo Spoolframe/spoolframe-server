@@ -44,7 +44,7 @@ async fn version_names_the_binary_and_its_version() {
         rest,
         [
             format!("client protocol: {}", spoolframe_protocol::PROTOCOL_VERSION).as_str(),
-            "features: spoolframe:october-2026, spoolframe:download-addons, spoolframe:diagnostics, spoolframe:phone-sign-in, spoolframe:recently-played-row, spoolframe:rating-sources, spoolframe:meta-libraries",
+            "features: spoolframe:october-2026, spoolframe:download-addons, spoolframe:diagnostics, spoolframe:phone-sign-in, spoolframe:recently-played-row, spoolframe:rating-sources, spoolframe:meta-libraries, spoolframe:change-audio",
             "experimental features (each on by its setting): http-playback, federation, smart-crop",
         ]
     );
@@ -1102,7 +1102,7 @@ async fn config_set_and_unset_change_the_running_server_through_its_admin_api() 
         .lines()
         .find_map(|l| l.strip_prefix("dns record: _spoolframe.<your domain> TXT "))
         .unwrap_or_else(|| panic!("no dns record line: {status}"));
-    let read = spoolframe_protocol::dns_record::select(&[record.trim_matches('"')]).unwrap();
+    let read = spoolframe_protocol::dns_record::select(&[record]).unwrap();
     assert_eq!(read.endpoint, endpoint_id);
     assert_eq!(read.pkarr, None);
     assert!(

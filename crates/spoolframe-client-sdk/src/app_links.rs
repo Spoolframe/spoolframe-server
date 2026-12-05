@@ -73,9 +73,7 @@ fn item(text: &str) -> Option<AppLink> {
     let (mut server, mut id, mut play) = (None, None, false);
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         match pair.split_once('=').unwrap_or((pair, "")) {
-            ("server", value)
-                if value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()) =>
-            {
+            ("server", value) if spoolframe_protocol::fingerprint::is_endpoint_hex(value) => {
                 server = Some(value.to_ascii_lowercase());
             }
             ("server", _) => return None,

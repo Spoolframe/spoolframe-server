@@ -153,6 +153,7 @@ impl RemoteSessionUser {
                 }
                 Request::UpdatePlaybackProgress { .. }
                 | Request::ChangeSubtitle { .. }
+                | Request::ChangeAudio { .. }
                 | Request::ChangeQuality { .. }
                 | Request::SeekPlayback { .. }
                 | Request::StopPlayback { .. }

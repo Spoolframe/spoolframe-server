@@ -2352,6 +2352,55 @@ async fn a_subtitle_change_restarts_a_converted_playback_where_it_is() {
     server.stop().await;
 }
 
+/// Another audio track mid-play restarts a converted playback where the
+/// viewer is, as a new epoch, as a subtitle change does.
+#[tokio::test]
+async fn an_audio_change_restarts_a_converted_playback_where_it_is() {
+    let (server, first, _) = ready("audio-change", ServerOptions::default(), 12).await;
+    first.close().await;
+    server.add_audio_track("ac3", "ger");
+    let client = server.client().await;
+    client
+        .hello_able(
+            progressive_capabilities(),
+            spoolframe_protocol::Feature::ChangeAudio.into(),
+        )
+        .await;
+    let session = client.login("alice", "correct horse").await;
+    let handle = started(&client, &session, None).await;
+
+    let response = client
+        .call(
+            Some(&session),
+            Request::ChangeAudio {
+                handle: handle.clone(),
+                audio: 1,
+                bitmap: Default::default(),
+                position_ms: 8_000,
+                display: None,
+                onward_share: None,
+            },
+        )
+        .await;
+    let Response::Ok(Reply::PlaybackChanged { plan, epoch, .. }) = response else {
+        panic!("not changed: {response:?}");
+    };
+    assert_eq!(epoch, 1);
+    assert!(matches!(plan, PlaybackPlan::Converted { .. }), "{plan:?}");
+    let (stale, _) = client.read_at(&session, &handle, 0, 0, 100).await;
+    assert_eq!(
+        stale,
+        MediaReadResponse::Err(Error::PlaybackRestarted { epoch: 1 })
+    );
+    let (bytes, _) = read_all(&client, &session, &handle, 1).await;
+    let (first, _) = probe(&write(&server, "audio.mkv", &bytes));
+    // The video is copied: from the keyframe at or before 8 s, as a
+    // seek's is.
+    assert!((6.0..=8.5).contains(&first), "first packet at {first}");
+    client.close().await;
+    server.stop().await;
+}
+
 /// A subtitle change replaces the playback's conversion while it still
 /// holds its slot. The new one runs in that slot: it once asked for
 /// another, and with none free every change was refused as `Busy`. A

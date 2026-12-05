@@ -352,6 +352,14 @@ fn every_request_round_trips() {
             display: None,
             onward_share: None,
         },
+        Request::ChangeAudio {
+            handle: crate::PlaybackHandle("h".into()),
+            audio: 1,
+            bitmap: BitmapSubtitles::Auto,
+            position_ms: 61_000,
+            display: None,
+            onward_share: None,
+        },
         Request::ReadSubtitleSegment {
             handle: crate::PlaybackHandle("h".into()),
             n: 7,
@@ -2264,6 +2272,17 @@ fn a_request_missing_a_field_is_refused() {
             onward_share: None,
         },
         &["bitmap"],
+    );
+    assert_each_required(
+        &Request::ChangeAudio {
+            handle: crate::PlaybackHandle("h".into()),
+            audio: 0,
+            bitmap: BitmapSubtitles::Auto,
+            position_ms: 0,
+            display: None,
+            onward_share: None,
+        },
+        &["audio", "bitmap", "position_ms"],
     );
     assert_each_required(
         &Selection {

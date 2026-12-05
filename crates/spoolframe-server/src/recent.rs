@@ -56,6 +56,11 @@ impl<K: Hash + Eq> Recent<K> {
         true
     }
 
+    /// Forget `key`: due again at once.
+    pub fn forget(&self, key: &K) {
+        self.marked.lock().remove(key);
+    }
+
     fn make_room(&self, marked: &mut HashMap<K, Instant>, key: &K) {
         if marked.len() >= self.most && !marked.contains_key(key) {
             marked.retain(|_, at| at.elapsed() < self.within);
@@ -87,6 +92,15 @@ mod tests {
         let recent = Recent::new(Duration::ZERO, 8);
         recent.mark("a");
         assert!(!recent.is_recent(&"a"));
+        assert!(recent.due("a"));
+    }
+
+    /// A key forgotten is due again within its while.
+    #[test]
+    fn a_key_forgotten_is_due_again() {
+        let recent = Recent::new(Duration::from_secs(60), 8);
+        assert!(recent.due("a"));
+        recent.forget(&"a");
         assert!(recent.due("a"));
     }
 

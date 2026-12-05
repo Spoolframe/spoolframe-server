@@ -51,6 +51,7 @@ pub fn server_wait(request: &Request) -> Duration {
         Request::SearchSubtitles { .. } | Request::DownloadSubtitle { .. } => wait::SUBTITLE_SITE,
         Request::StartPlayback { .. }
         | Request::ChangeSubtitle { .. }
+        | Request::ChangeAudio { .. }
         | Request::ChangeQuality { .. } => wait::PLAYBACK,
         _ => Duration::ZERO,
     }
@@ -196,6 +197,7 @@ pub fn retry_safe(request: &Request) -> bool {
         | Request::StopPlayback { .. }
         | Request::SeekPlayback { .. }
         | Request::ChangeSubtitle { .. }
+        | Request::ChangeAudio { .. }
         | Request::ChangeQuality { .. }
         // PINs: a wrong one counts towards the lock-out.
         | Request::SetPin { .. }

@@ -40,13 +40,19 @@ be updated together. The changes per revision are in
 - [Invites](#invites) and [relay access](#relay-access)
 - Playback: [profiles and progress](#profiles-and-progress),
   [playback revisions](#playback-revisions),
+  [changing tracks mid-play](#changing-tracks-mid-play),
   [resource streams](#resource-streams), [quality](#quality-and-adaptive-hls),
   [output codecs and HDR](#output-codecs-and-hdr),
   [codec strings](#codec-strings),
   [the WAN uplink budget](#the-wan-uplink-budget),
   [picture subtitles](#picture-subtitles),
   [idle playbacks](#paused-playback-and-the-idle-limit)
-- [Home rows and "Remove"](#home-rows-and-remove)
+- Watch state: [marking watched](#marking-watched),
+  [watch events](#watch-events),
+  [Home rows and "Remove"](#home-rows-and-remove),
+  [the next episode](#the-next-episode),
+  [when an item was last viewed](#when-an-item-was-last-viewed),
+  [play history](#play-history)
 - [Leaving a server](#leaving-a-server)
 - [Features](#features), [playlists](#playlists),
   [sharing by name](#sharing-by-name), [Liked and All](#liked-and-all),
@@ -56,6 +62,8 @@ be updated together. The changes per revision are in
 - [Meta libraries](#meta-libraries): sources, scope, offline sources
   and [show types](#show-types)
 - [Search groups](#search-groups)
+- Subtitles: [sync and offset](#subtitle-sync-and-offset),
+  [from OpenSubtitles and SubDL](#subtitles-from-opensubtitles-and-subdl)
 - [Downloads](#downloads) and [download add-ons](#download-add-ons)
 - [Sending diagnostics](#sending-diagnostics)
 - [Portable identities](#portable-identities)
@@ -66,7 +74,10 @@ be updated together. The changes per revision are in
   [progress](#progress-on-a-paired-servers-item),
   [one result per title](#one-result-per-title),
   [delegated authentication](#delegated-authentication),
-  [playing a paired server's item](#playing-a-paired-servers-item)
+  [playing](#playing-a-paired-servers-item),
+  [downloading](#downloading-a-paired-servers-item) and
+  [subtitles](#subtitles-for-a-paired-servers-item) for a paired
+  server's item
 
 ## Basics
 
@@ -76,6 +87,7 @@ be updated together. The changes per revision are in
 |---|---|---|
 | `spoolframe/client/1` | an app and a server | most of this document |
 | `spoolframe/pair/1` | a phone and a device, no server | "Pairing" |
+| `spoolframe/signin/1` | a phone and a TV, no server | "Signing in with a phone" |
 | `spoolframe/relay-access/1` | a server's own relay and that server | "Relay access" |
 | `spoolframe/federation/1` | server and server | "Federation"; experimental, refused with `close::UNSUPPORTED_PROTOCOL` while a server's `experimental.federation` is off |
 
@@ -112,7 +124,7 @@ them. A few fields may still be left out, each for a reason of its own:
 |---|---|---|
 | `ClientCapabilities.hardware_video` | `null` | "does not say" is its meaning |
 | `ClientCapabilities.video_codecs`, `DisplayCapabilities.video_codecs` | `null` | as `hardware_video` |
-| `display` on `PlaybackPlan`, `StartPlayback`, `ChangeSubtitle`, `ChangeQuality` | `null` | `null` keeps `Hello`'s |
+| `display` on `PlaybackPlan`, `StartPlayback`, `ChangeSubtitle`, `ChangeAudio`, `ChangeQuality` | `null` | `null` keeps `Hello`'s |
 | `Hello.language` | `null` | as `hardware_video`; an older client says nothing |
 | `source_codec` on a `direct` or `converted` plan | `null` | for a client's log |
 | `year`, `air_date` on an item; `release_date` on a movie; `last_aired` on a show; `bit_rate` on a file and its video | `null` | the SDK keeps items with a download, and reads back what it kept before |
@@ -121,6 +133,9 @@ them. A few fields may still be left out, each for a reason of its own:
 | `root`, `genesis` on a device credential and a `root` tie proof; `signer`, `roots_added`, `roots_removed` on an identity state | absent | stored as JSON by servers and devices; left out when empty |
 | `expected_size` on a download, `cause` on a failed one | `null`, `other` | the SDK keeps them with a download |
 | `wan` on `PlaybackStarted`, `PlaybackChanged` | `null` | an older server has no such field; a newer one always sends it |
+| `bitmap_in_effect` on `TrackPreferencesInfo` | `null` | a server before 0.20 has no such field; a newer one always sends it |
+| `onward_share` on `StartPlayback`, `ChangeSubtitle`, `ChangeAudio`, `ChangeQuality` | `null` | sent only by a server playing on to its own device ([proxy mode](#proxy-mode)) |
+| `already_granted` on `LoggedIn` | `false` | sent only when true ([portable-account invites](#portable-account-invites)) |
 | `merge` on an item, and each of its fields ([merging libraries](#merging-libraries)) | `{}`; `null`, `[]` | left out when the catalog has none; an older server has no such field |
 | the experimental features' fields (`federation`'s `unavailable`, `servers`, a library's `server`, `copies`; `smart-crop`'s `faces` on an artwork reply) | none | left out for a client without the feature |
 
@@ -285,7 +300,7 @@ that is sooner, and one that changed nothing (an error) is not kept. A
 retry later than that runs again; a playback report is then
 `StaleProgress`, its sequence having been used. The cache holds 4096 entries and 64 MiB of serialized outcomes. A pending
 operation reserves what its kind of reply can take: 1 MiB for
-`StartPlayback`, `ChangeSubtitle` and `SeekPlayback`, 64 KiB for passkey
+`StartPlayback`, `ChangeSubtitle`, `ChangeAudio` and `SeekPlayback`, 64 KiB for passkey
 ceremony options, 16 KiB for the rest; a finished one counts its
 outcome's size. One endpoint, and one user, may hold at most an eighth
 of the entries and bytes, and a user who already holds some may not take
@@ -1709,8 +1724,9 @@ event order.
 ## Playback revisions
 
 A playback starts at revision 0. A change that plans it again
-(`ChangeSubtitle`, `ChangeQuality`) and a `SeekPlayback` raise it.
-`ChangeSubtitle`, `ChangeQuality`, `SeekPlayback` and `StopPlayback` must
+(`ChangeSubtitle`, `ChangeAudio`, `ChangeQuality`) and a `SeekPlayback`
+raise it. `ChangeSubtitle`, `ChangeAudio`, `ChangeQuality`,
+`SeekPlayback` and `StopPlayback` must
 name the expected revision in `RpcRequest.expected_revision`. Checking
 and changing share the per-handle control lock; a stale command gets
 `RevisionConflict { revision }` and changes nothing. `PlaybackRevision
@@ -1725,6 +1741,40 @@ again.
 The playback revision is separate from the encoder epoch. The server may
 regenerate HLS segments, changing the epoch, without changing the
 playback's configuration.
+
+## Changing tracks mid-play
+
+`ChangeSubtitle { handle, subtitle, bitmap, position_ms, display }`
+picks another subtitle (`null`: none) for a playing playback, and
+`ChangeAudio { handle, audio, bitmap, position_ms, display }` (feature
+`spoolframe:change-audio`) another audio track. `subtitle` and `audio`
+are places in the item's track lists, as `StartPlayback`'s `selection`
+takes them. Each plans the playback again with the other track as it
+was and answers `PlaybackChanged { plan, size, epoch, wan }`: a
+conversion restarts at `position_ms` as a new epoch (a copied video from
+the keyframe at or before it), to read from offset 0. An audio track the
+item does not have is `invalid_input`; `CannotPlay` leaves the playback
+as it was. Without the feature, `ChangeAudio` is `unsupported`: start
+the playback again with the track instead. On a play through a paired
+server, that server passes it to the one it plays from, its own
+connection naming the feature; one before 0.20 answers `unsupported`,
+which the SDK tells as `FeatureOff` too.
+
+Each also keeps the track as the person's pick for the series (an
+episode's) or the movie, the pick `SetTrackOverride` saves: a resume or
+the next episode starts with it, its reason `override`. `ChangeSubtitle`
+saves the subtitle part ("off" for none) and `ChangeAudio` the audio
+part; the other part stays as it was. A change to the track already
+playing saves nothing: the SDK sends one when a subtitle's timing
+changes, and it is no pick of the viewer's. Nothing is saved for a paired
+server's item: not by the server it is from, for a device playing it
+with a play token, nor by the device's own server, which passes the
+change on in proxy mode. A failed save is logged and the change still
+answers.
+
+| SDK | FFI |
+|---|---|
+| `ManagedPlayback::change_audio(audio, bitmap, position)`, `Session::change_audio(handle, audio, bitmap, position)`: `FeatureOff` without the feature, and nothing is sent | `SpoolPlayback.change_audio(audio, position)`: `FeatureOff` likewise |
 
 ### SDK: a playback the server ended
 
@@ -1840,8 +1890,8 @@ source's keyframes, on one grid.
 
 ### Display capabilities
 
-`PlaybackPlan`, `StartPlayback`, `ChangeSubtitle` and `ChangeQuality`
-carry `display`: `{ bit_depth, hdr, video_codecs }` (`DisplayCapabilities`,
+`PlaybackPlan`, `StartPlayback`, `ChangeSubtitle`, `ChangeAudio` and
+`ChangeQuality` carry `display`: `{ bit_depth, hdr, video_codecs }` (`DisplayCapabilities`,
 `bit_depth` and `hdr` required inside it, as in `VideoLimits`), what the
 screen shows now. It replaces `Hello`'s `max_video.bit_depth` and
 `max_video.hdr` for that plan, and `video_codecs` too when it is not
@@ -2130,7 +2180,8 @@ A playback handle lives for 30 minutes without use. These count as use:
 
 - a media read: a range of the file, an HLS playlist, or an HLS segment;
 - a request that names the handle: `UpdatePlaybackProgress`,
-  `SeekPlayback`, `ChangeSubtitle`, `ChangeQuality` or `StopPlayback`.
+  `SeekPlayback`, `ChangeSubtitle`, `ChangeAudio`, `ChangeQuality` or
+  `StopPlayback`.
 
 A player that plays from a full buffer reads nothing for minutes; its
 progress reports, sent as it plays, keep the playback alive just as a
@@ -2249,7 +2300,7 @@ a server each listed and used only when both did. They are base
 protocol 1.0 now: every request, reply field and event of theirs is
 there for every client, named or not.
 
-What came after 0.16.3 is told by two things, and no other.
+What came after 0.16.3 is told by the revision or by a feature.
 
 The major revision, `PROTOCOL_VERSION`, is for a breaking change. A
 server refuses a `Hello` of any other.
@@ -2287,24 +2338,28 @@ it is off, with nothing sent. A request of a feature that went off since
 | `spoolframe:phone-sign-in` | `offer_device_sign_in` ([signing in with a phone](#signing-in-with-a-phone)) |
 | `spoolframe:rating-sources` | `rating_source` and `audience_rating_source` in `merge` ([rating sources](#rating-sources)) |
 | `spoolframe:recently-played-row` | `recently_played_row`, `recently_played_preferences` and `set_recently_played_preferences` ([the recently played row](#the-recently-played-row)) |
+| `spoolframe:change-audio` | `change_audio`, another audio track for a playing playback, kept as the person's pick ([changing tracks mid-play](#changing-tracks-mid-play)) |
 | `spoolframe:meta-libraries` | `libraries` lists Movies, Shows and Music (`meta:movies`, `meta:shows`, `meta:music`), each with the `sources` the person may see, rather than each source as a library; `items`, `item_filter_values`, search and Home take a `meta:` id and merge its sources ([meta libraries](#meta-libraries)); `item`'s `show_type`, and `episode_order`, `set_episode_order` and `show_episodes` ([show types](#show-types)). Without it, a `meta:` id is `not_found`. The SDK names it only when the app opts in |
 
 The names are dated: a feature is what was added by its date. Later
-additions get a new dated name, and a name stays once added. Six are
+additions get a new dated name, and a name stays once added. Seven are
 not: `spoolframe:download-addons`, `spoolframe:diagnostics`,
 `spoolframe:phone-sign-in`, `spoolframe:recently-played-row`,
-`spoolframe:rating-sources` and `spoolframe:meta-libraries` are named
+`spoolframe:rating-sources`, `spoolframe:meta-libraries` and
+`spoolframe:change-audio` are named
 for what they bring, by the user's choice, so an app can name each on
 its own.
 
-A new reply field needs neither. It is `serde(default)`, so a reply from
+A new reply field needs neither, unless an app built before it should
+not be sent it (`spoolframe:rating-sources`, and `show_type` under
+`spoolframe:meta-libraries`). It is `serde(default)`, so a reply from
 an older server decodes. Where its absence means something other than
 its default, it is an `Option`, and `None` means "this server does not
 send it": a server that has the field always sends it. Nothing is
 decided from a version number: no server or SDK code reads the other
 side's version to choose what it sends.
 
-The third kind is experimental (PX-49): `http-playback`, `federation`
+The other kind of feature is experimental (PX-49): `http-playback`, `federation`
 and `smart-crop`. A client names those it wants in
 `Hello.experimental`; the server's answer, `ServerInfo.experimental`,
 names those it turned on, each by its setting. Unlike a regular
@@ -2974,9 +3029,9 @@ A source is sent only with its rating. Rotten Tomatoes' rating reads
 as a percentage: Plex gives it out of 10, so `rating_tenths` 92 is
 "92%". IMDb's and TMDB's read out of 10: 79 is "7.9".
 
-This is the one reply field gated by a feature. To a connection
-without the feature the server leaves both fields out, and still sends
-the ratings. A paired server's item carries the sources that server
+These reply fields are gated by a feature, as a show's `show_type` is
+([show types](#show-types)). To a connection without the feature the
+server leaves both fields out, and still sends the ratings. A paired server's item carries the sources that server
 sent.
 
 SDK: the types are re-exported (`RatingSource`, `RatingProvider`,
@@ -4404,8 +4459,10 @@ with `device_name()`, `fingerprint()`, `servers()`, `authorize(label)`,
 the phone could hand (servers it verified and signs in to as the
 identity, at most 16); `authorize` hands them all, `authorize_with`
 only those whose endpoint ids are in `chosen`. The frames are unchanged:
-the `credential` frame's `servers` simply holds fewer. The device reaches no relay of its own, so its link has LAN
-addresses only: the phone has to be on the same network.
+the `credential` frame's `servers` simply holds fewer. `start_pairing`
+puts no relay in its link, so the link has LAN addresses only: the
+phone has to be on the same network. A phone sign-in's link may name
+one ([signing in with a phone](#signing-in-with-a-phone)).
 
 ### Test vectors
 
@@ -5059,7 +5116,8 @@ plain `StartPlayback` of the `fed:` id. SB then:
 The playback's re-plans, seeks, manifests and subtitle reads pass
 through to SA, and its media reads are relayed as they arrive; a
 `PlaybackChanged` reaches the device with SB's `wan` in place of SA's. Each
-`ChangeQuality` and `ChangeSubtitle` SB passes on carries `onward_share`
+`ChangeQuality`, `ChangeSubtitle` and `ChangeAudio` SB passes on carries
+`onward_share`
 again, as SB's share is then: a share that drops mid-play (the device
 re-plans on SB's `PlaybackShare`) is planned under on SA. SB's
 revisions are the device's; SA's `PlaybackShare` events reach the
@@ -5093,7 +5151,7 @@ passed on SB since, so a connection kept between plays is not refused
 `OperationExpired`.
 
 `onward_share` (bits per second, optional on `StartPlayback`,
-`ChangeQuality` and `ChangeSubtitle`) is for a server that plays on to
+`ChangeQuality`, `ChangeSubtitle` and `ChangeAudio`) is for a server that plays on to
 its own device; left out, as from any device, the plan keeps to SA's
 share alone. SA's Playback page shows SB, by its name, as the device.
 

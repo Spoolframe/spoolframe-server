@@ -26,7 +26,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 
 use spoolframe_catalog::Catalog;
-use spoolframe_media::{MediaDescriptor, Prober, SubtitleKind, SubtitleSource};
+use spoolframe_media::{MediaDescriptor, Prober};
 use spoolframe_protocol::{ConvertedSubtitle, PlaybackPlan, Selection, SubtitleAction};
 use spoolframe_types::{Delivery, MediaId, SubtitleFormat, TrackPreferences};
 
@@ -35,7 +35,7 @@ use crate::next_up::{AheadFor, NextUp, NextUpJob, Viewer};
 use crate::planner;
 use crate::recent::Recent;
 use crate::store::Store;
-use crate::subtitles::{Subtitles, TextSource};
+use crate::subtitles::{ReadAhead, Subtitles, TextSource};
 use crate::tracks;
 use tokio::sync::Semaphore;
 
@@ -167,20 +167,32 @@ impl SubtitlesAhead {
     ///
     /// At most [`MAX_AHEAD_LOOKUPS`] look an item up at once (its file
     /// from the catalog, its probe): a details page opened while they
-    /// are busy is skipped, a next episode waits its turn. Its file, its
-    /// probe and the person's choices are read at most once in
-    /// [`AHEAD_AGAIN`] for one device and quality.
+    /// are busy is skipped, a next episode waits its turn. Its file and
+    /// its probe are read at most once in [`AHEAD_AGAIN`] for one device,
+    /// quality and set of the person's choices: a pick or preferences
+    /// changed since are looked at again. A look that left a track
+    /// unqueued for want of room is not counted as done.
     pub async fn item(&self, next: &NextUp) {
         let (viewer, target) = (&next.viewer, &next.target);
         let Some(_lookup) = self.lookup(target.for_ == AheadFor::NextEpisode).await else {
             tracing::debug!(id = %target.id, "too many items looked up to read subtitles ahead");
             return;
         };
-        if !self.seen.due(due_key(viewer, &target.id)) {
+        let choices = match Choices::read(&self.sources.store, next).await {
+            Ok(choices) => choices,
+            Err(e) => {
+                tracing::debug!(id = %target.id, error = %e, "cannot read track preferences");
+                return;
+            }
+        };
+        let key = due_key(viewer, &target.id, &choices);
+        if !self.seen.due(key.clone()) {
             return;
         }
         self.looked.inc();
-        read(&self.sources, next).await;
+        if read(&self.sources, next, &choices).await == Look::Full {
+            self.seen.forget(&key);
+        }
     }
 }
 
@@ -194,47 +206,64 @@ impl NextUpJob for SubtitlesAhead {
     }
 }
 
-/// Read ahead what a playback of `next` would read as text, its lookup
-/// already allowed.
-async fn read(sources: &Sources, next: &NextUp) {
+/// What chooses the tracks a start plays: the person's track preferences
+/// and their pick for the series or movie.
+struct Choices {
+    preferences: TrackPreferences,
+    override_: Option<spoolframe_policy::tracks::TrackOverride>,
+}
+
+impl Choices {
+    /// The choices of `next`'s viewer for its target.
+    async fn read(store: &Store, next: &NextUp) -> Result<Self, crate::store::StoreError> {
+        let (viewer, target) = (&next.viewer, &next.target);
+        let preferences = async {
+            match &viewer.preferences {
+                Some(preferences) => Ok(preferences.clone()),
+                None => store.track_preferences(viewer.principal).await,
+            }
+        };
+        let override_ = store.track_override(viewer.principal, &target.scope);
+        let (preferences, override_) = tokio::try_join!(preferences, override_)?;
+        Ok(Self {
+            preferences,
+            override_,
+        })
+    }
+}
+
+/// How a look at an item ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Look {
+    /// Done: what it would read is queued, made, or not to be read.
+    Done,
+    /// A track was not queued: too many wait to be read ahead.
+    Full,
+}
+
+/// Read ahead what a playback of `next` would read as text with
+/// `choices`, its lookup already allowed.
+async fn read(sources: &Sources, next: &NextUp, choices: &Choices) -> Look {
     let (viewer, target) = (&next.viewer, &next.target);
     let (id, for_) = (&target.id, target.for_);
     let Some(path) = next.path().await else {
-        return;
+        return Look::Done;
     };
     let descriptor = match sources.prober.describe_idle(path).await {
         Ok(descriptor) => descriptor,
         Err(e) => {
             tracing::debug!(%id, error = %e, "cannot describe a file to read subtitles ahead");
-            return;
+            return Look::Done;
         }
     };
-    // Nothing a read ahead takes (only text files beside it, read in
-    // moments): no read of preferences for it.
-    if !descriptor.subtitles.iter().any(|s| {
-        s.kind == SubtitleKind::Bitmap || matches!(s.source, SubtitleSource::Embedded { .. })
-    }) {
-        return;
-    }
-    let preferences = async {
-        match &viewer.preferences {
-            Some(preferences) => Ok(preferences.clone()),
-            None => sources.store.track_preferences(viewer.principal).await,
-        }
-    };
-    let override_ = sources
-        .store
-        .track_override(viewer.principal, &target.scope);
-    let (preferences, override_) = match tokio::try_join!(preferences, override_) {
-        Ok(both) => both,
-        Err(e) => {
-            tracing::debug!(%id, error = %e, "cannot read track preferences");
-            return;
-        }
-    };
-    let selections = selections(viewer, &preferences, override_.as_ref(), &descriptor);
+    let Choices {
+        preferences,
+        override_,
+    } = choices;
+    let selections = selections(viewer, preferences, override_.as_ref(), &descriptor);
     let bitmap =
         planner::Bitmap::Preferred(sources.subtitles.preference(preferences.subtitles.bitmap));
+    let mut look = Look::Done;
     for selection in selections {
         let plan = planner::plan_for(
             &descriptor,
@@ -256,18 +285,27 @@ async fn read(sources: &Sources, next: &NextUp) {
             .read_ahead(TextSource { path, stream, to }, for_)
             .await;
         tracing::debug!(%id, index, ?done, "subtitle read ahead");
+        if done == ReadAhead::Full {
+            look = Look::Full;
+        }
     }
+    look
 }
 
 /// What a look at `id` for `viewer` is known by: the person, the item,
-/// and what plans its playback (the quality, and the device's
-/// capabilities, delivery as well as subtitle formats, with its link),
-/// hashed. Another device or quality may read another track or format,
-/// so it is looked at again.
-fn due_key(viewer: &Viewer, id: &MediaId) -> String {
+/// what plans its playback (the quality, and the device's capabilities,
+/// delivery as well as subtitle formats, with its link) and what chooses
+/// its tracks (`choices`), hashed. Another device or quality may read
+/// another track or format, and so may a pick or preferences changed
+/// since, so each is looked at again.
+fn due_key(viewer: &Viewer, id: &MediaId, choices: &Choices) -> String {
     use std::hash::{Hash, Hasher};
     let mut plan = std::collections::hash_map::DefaultHasher::new();
     (viewer.quality, &viewer.caps, viewer.share, viewer.wan).hash(&mut plan);
+    // Neither has `Hash`; their JSON says all they hold.
+    serde_json::to_string(&(&choices.preferences, &choices.override_))
+        .unwrap_or_default()
+        .hash(&mut plan);
     format!("{} {id} {:016x}", viewer.principal, plan.finish())
 }
 
@@ -334,6 +372,14 @@ mod tests {
         }
     }
 
+    /// No preferences and no pick.
+    fn nothing_chosen() -> Choices {
+        Choices {
+            preferences: TrackPreferences::default(),
+            override_: None,
+        }
+    }
+
     /// A look is known by what plans the playback: another quality, or a
     /// device that plays other containers, is looked at again; the same
     /// is not.
@@ -345,19 +391,44 @@ mod tests {
         other_caps
             .containers
             .insert(spoolframe_types::Container::Matroska);
-        let base = due_key(&viewer(Quality::default(), Some(caps.clone())), &id);
+        let none = nothing_chosen();
+        let base = due_key(&viewer(Quality::default(), Some(caps.clone())), &id, &none);
         assert_eq!(
             base,
-            due_key(&viewer(Quality::default(), Some(caps.clone())), &id)
+            due_key(&viewer(Quality::default(), Some(caps.clone())), &id, &none)
         );
         let bitrate = Quality::Bitrate {
             max_bitrate: 2_000_000,
         };
-        assert_ne!(base, due_key(&viewer(bitrate, Some(caps)), &id));
+        assert_ne!(base, due_key(&viewer(bitrate, Some(caps)), &id, &none));
         assert_ne!(
             base,
-            due_key(&viewer(Quality::default(), Some(other_caps)), &id)
+            due_key(&viewer(Quality::default(), Some(other_caps)), &id, &none)
         );
+    }
+
+    /// A pick for the series or movie made since the last look, or other
+    /// preferences, may choose another track: it is looked at again.
+    #[test]
+    fn a_look_is_known_by_the_person_s_choices() {
+        let id: MediaId = "plex:movie:1".parse().unwrap();
+        let viewer = viewer(Quality::default(), None);
+        let base = due_key(&viewer, &id, &nothing_chosen());
+        let picked = Choices {
+            override_: Some(spoolframe_policy::tracks::TrackOverride {
+                subtitle: Some(spoolframe_policy::tracks::SubtitleChoice::Off),
+                ..Default::default()
+            }),
+            ..nothing_chosen()
+        };
+        assert_ne!(base, due_key(&viewer, &id, &picked));
+        let mut preferences = TrackPreferences::default();
+        preferences.subtitles.mode = spoolframe_types::SubtitleMode::Always;
+        let preferred = Choices {
+            preferences,
+            ..nothing_chosen()
+        };
+        assert_ne!(base, due_key(&viewer, &id, &preferred));
     }
 
     /// At most two items are looked up to be read ahead at once: a

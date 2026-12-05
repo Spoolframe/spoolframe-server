@@ -90,9 +90,7 @@ impl TxtLookup for ResolverTxt {
             .map_err(|e| TxtError::Failed(e.to_string()))?;
         match resolver.lookup_txt(name, DNS_TIMEOUT).await {
             Ok(records) => {
-                let records: Vec<String> = records
-                    .map(|r| dns_record::joined(&r.iter().collect::<Vec<_>>()))
-                    .collect();
+                let records: Vec<String> = records.map(|r| dns_record::joined(r.iter())).collect();
                 if records.is_empty() {
                     Err(TxtError::NotFound)
                 } else {
@@ -239,30 +237,12 @@ impl Client {
             lookup: descriptor.pkarr.clone(),
             ..Invite::default()
         };
-        // As an invite's lookup: its pkarr server is asked from now on.
-        self.take_hints(&invite, id);
         if descriptor.pkarr.is_none() && self.inner.relay_policy.default() {
             self.look_up_at(servers::N0_LOOKUP);
         }
-        let origin = format!("dns:{domain}");
-        self.inner
-            .looked_up
-            .lock()
-            .insert(id, (origin.clone(), invite));
-        let saved = servers::load(self.inner.storage.as_ref()).await?;
-        if let Some(old) = crate::server_lookup::key_changed(&saved, &origin, id) {
-            tracing::warn!(
-                domain,
-                saved = old.endpoint_id,
-                now = %id,
-                "the domain a saved server was looked up at names another key"
-            );
-            return Err(SdkError::IdentityChanged {
-                saved: old.endpoint_id.clone(),
-                now: id.to_string(),
-                server_id: old.server_id.clone(),
-            });
-        }
+        // As an invite's lookup: its pkarr server is asked from now on.
+        self.record_lookup(format!("dns:{domain}"), id, invite)
+            .await?;
         Ok(DomainLookup {
             domain,
             endpoint_id: id.to_string(),

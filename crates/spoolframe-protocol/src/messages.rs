@@ -605,6 +605,28 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         onward_share: Option<u64>,
     },
+    /// Pick another audio track for a playing playback (feature
+    /// `spoolframe:change-audio`): `audio` is its place in the item's
+    /// audio tracks. It is planned again with the same subtitle and
+    /// restarts at `position_ms` as a new epoch, from offset 0, as
+    /// `ChangeSubtitle`'s does; a direct play's new plan is read from
+    /// the start of the file as before. The track is also kept as the
+    /// person's pick for the series or movie (`SetTrackOverride`'s audio
+    /// part; the subtitle part stays). `PlaybackChanged`; `CannotPlay`
+    /// leaves the playback as it was, and a track the item does not
+    /// have is `InvalidInput`.
+    ChangeAudio {
+        handle: PlaybackHandle,
+        audio: u32,
+        bitmap: BitmapSubtitles,
+        position_ms: u64,
+        /// As `ChangeSubtitle`'s.
+        #[serde(default)]
+        display: Option<DisplayCapabilities>,
+        /// As `ChangeSubtitle`'s.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        onward_share: Option<u64>,
+    },
     /// Plan a playing playback again for `quality`: the viewer
     /// chose another, or, with `Auto`, the device found its link too slow
     /// for a direct play that stalls. The same tracks, and `bitmap` as
@@ -1447,6 +1469,7 @@ impl Request {
             | Request::ReadTrackSubtitle { .. }
             | Request::PrepareAudioAddon { .. } => Some(Feature::DownloadAddons),
             Request::SendDiagnostics { .. } => Some(Feature::Diagnostics),
+            Request::ChangeAudio { .. } => Some(Feature::ChangeAudio),
             Request::OfferDeviceSignIn { .. } => Some(Feature::PhoneSignIn),
             Request::RecentlyPlayedRow { .. }
             | Request::RecentlyPlayedPreferences
@@ -2178,7 +2201,7 @@ pub enum Reply {
     PlexLink {
         link: Option<PlexLink>,
     },
-    /// The playback's new plan after `ChangeSubtitle` or `ChangeQuality`:
+    /// The playback's new plan after `ChangeSubtitle`, `ChangeAudio` or `ChangeQuality`:
     /// read `epoch` (0 for direct play), whose size is `size` (0 while a
     /// conversion writes it).
     PlaybackChanged {

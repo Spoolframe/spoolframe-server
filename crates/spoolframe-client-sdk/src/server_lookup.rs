@@ -432,25 +432,7 @@ impl Client {
             lookup: doc.lookup_url(),
             ..Invite::default()
         };
-        self.take_hints(&invite, id);
-        self.inner
-            .looked_up
-            .lock()
-            .insert(id, (origin.clone(), invite.clone()));
-        let saved = servers::load(self.inner.storage.as_ref()).await?;
-        if let Some(old) = key_changed(&saved, &origin, id) {
-            tracing::warn!(
-                origin,
-                saved = old.endpoint_id,
-                now = %id,
-                "the address a saved server was looked up at names another key"
-            );
-            return Err(SdkError::IdentityChanged {
-                saved: old.endpoint_id.clone(),
-                now: id.to_string(),
-                server_id: old.server_id.clone(),
-            });
-        }
+        self.record_lookup(origin, id, invite.clone()).await?;
         Ok(ServerLookup {
             endpoint_id: id.to_string(),
             name: doc.name,
@@ -467,6 +449,39 @@ impl Client {
     #[doc(hidden)]
     pub fn allow_http_lookups(&self) {
         self.inner.http_lookups.store(true, Ordering::Relaxed);
+    }
+
+    /// Server `id` was looked up at `origin` (a typed address, or
+    /// `dns:<domain>`) with `invite`'s hints: they are taken, kept for
+    /// [`Client::pin`] with the origin, and a saved server last looked
+    /// up there under another key refuses it. One place for both lookups,
+    /// so their trust on first use cannot drift apart.
+    pub(crate) async fn record_lookup(
+        &self,
+        origin: String,
+        id: EndpointId,
+        invite: Invite,
+    ) -> Result<(), SdkError> {
+        self.take_hints(&invite, id);
+        self.inner
+            .looked_up
+            .lock()
+            .insert(id, (origin.clone(), invite));
+        let saved = servers::load(self.inner.storage.as_ref()).await?;
+        if let Some(old) = key_changed(&saved, &origin, id) {
+            tracing::warn!(
+                origin,
+                saved = old.endpoint_id,
+                now = %id,
+                "the place a saved server was looked up at names another key"
+            );
+            return Err(SdkError::IdentityChanged {
+                saved: old.endpoint_id.clone(),
+                now: id.to_string(),
+                server_id: old.server_id.clone(),
+            });
+        }
+        Ok(())
     }
 
     /// A lookup's hints for `id` this run, saved with `server` as an

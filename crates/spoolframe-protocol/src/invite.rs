@@ -257,7 +257,7 @@ pub fn parse_link(text: &str) -> Option<Invite> {
         }
     }
     let server = server?;
-    if server.len() != 64 || !server.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !crate::fingerprint::is_endpoint_hex(&server) {
         return None;
     }
     invite.server = server.to_ascii_lowercase();

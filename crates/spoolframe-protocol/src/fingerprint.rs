@@ -37,6 +37,13 @@ pub fn fingerprint(key: &[u8; 32]) -> String {
     out
 }
 
+/// Whether `s` is an `EndpointId` written as iroh prints it: 64 hex
+/// digits, either case. The one shape check every link, record and
+/// request that carries a server key makes.
+pub fn is_endpoint_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// The fingerprint of an `EndpointId` written as iroh prints it (64 hex
 /// digits); `None` if it is not one.
 pub fn of_hex(endpoint_id: &str) -> Option<String> {

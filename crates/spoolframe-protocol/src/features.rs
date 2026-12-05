@@ -82,6 +82,11 @@ pub enum Feature {
     /// ([`crate::meta_libraries`]). A client without it gets each source
     /// as a library, as before, and a `meta:` id from it is `NotFound`.
     MetaLibraries,
+    /// `spoolframe:change-audio`: `ChangeAudio`, another audio track for
+    /// a playing playback, restarted where the viewer is, and remembered
+    /// as the person's pick for the series or movie. Named for what it
+    /// brings, as `spoolframe:diagnostics` is.
+    ChangeAudio,
 }
 
 /// A set of features: [`Features::all`] is every one this build knows,
@@ -100,6 +105,7 @@ impl Feature {
             Feature::RecentlyPlayedRow => "spoolframe:recently-played-row",
             Feature::RatingSources => "spoolframe:rating-sources",
             Feature::MetaLibraries => "spoolframe:meta-libraries",
+            Feature::ChangeAudio => "spoolframe:change-audio",
         }
     }
 
@@ -217,6 +223,15 @@ mod tests {
         assert_eq!(
             Feature::of("spoolframe:meta-libraries"),
             Some(Feature::MetaLibraries)
+        );
+    }
+
+    /// The audio change's name is fixed: an app names it as it is.
+    #[test]
+    fn change_audio_is_named_as_the_apps_name_it() {
+        assert_eq!(
+            Feature::of("spoolframe:change-audio"),
+            Some(Feature::ChangeAudio)
         );
     }
 

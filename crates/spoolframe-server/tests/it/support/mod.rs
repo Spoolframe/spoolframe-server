@@ -1563,6 +1563,25 @@ impl TestServer {
         std::fs::rename(&with, &self.media).unwrap();
     }
 
+    /// Give the movie made with [`TestServer::generate_media`] a second
+    /// audio track, a higher tone in `codec`, in `language`.
+    pub fn add_audio_track(&self, codec: &str, language: &str) {
+        let with = self.media.with_extension("audio.mkv");
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(&self.media)
+            .args(["-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000"])
+            .args(["-map", "0", "-map", "1:a", "-shortest"])
+            .args(["-c", "copy", "-c:a:1", codec, "-ac:a:1", "2"])
+            .arg("-metadata:s:a:1")
+            .arg(format!("language={language}"))
+            .arg(&with)
+            .status()
+            .expect("ffmpeg runs");
+        assert!(status.success(), "ffmpeg could not add the audio track");
+        std::fs::rename(&with, &self.media).unwrap();
+    }
+
     /// Give the movie made with [`TestServer::generate_media`] an English
     /// track (stream 2) of what [`TestServer::add_pgs`] shows, encoded by
     /// ffmpeg's `codec`: `dvdsub` (VobSub) or `dvbsub`. `-fix_sub_duration`
@@ -1957,6 +1976,7 @@ impl TestClient {
         use spoolframe_protocol::resource::{ResourceMetadata, ResourceRequest, ResourceResponse};
         let control = match &request {
             Request::ChangeSubtitle { handle, .. }
+            | Request::ChangeAudio { handle, .. }
             | Request::ChangeQuality { handle, .. }
             | Request::SeekPlayback { handle, .. }
             | Request::StopPlayback { handle } => Some(handle),
@@ -2135,6 +2155,30 @@ impl TestClient {
             experimental: experimental.iter().map(|n| n.to_string()).collect(),
             features: spoolframe_protocol::Features::empty(),
             language: language.map(str::to_owned),
+        };
+        match self.call(None, Request::Hello(hello)).await {
+            Response::Ok(Reply::ServerInfo(info)) => info,
+            other => panic!("no ServerInfo: {other:?}"),
+        }
+    }
+
+    /// `Hello` from a Linux app that plays `capabilities` and names the
+    /// regular features `features`: the server's info.
+    pub async fn hello_able(
+        &self,
+        capabilities: ClientCapabilities,
+        features: spoolframe_protocol::Features,
+    ) -> ServerInfo {
+        let hello = Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_name: "test".into(),
+            client_version: "0".into(),
+            platform: spoolframe_types::Platform::Linux,
+            device_name: None,
+            capabilities: Some(capabilities),
+            experimental: Vec::new(),
+            features,
+            language: None,
         };
         match self.call(None, Request::Hello(hello)).await {
             Response::Ok(Reply::ServerInfo(info)) => info,

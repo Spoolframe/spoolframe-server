@@ -18,6 +18,23 @@
   URL with a `;` is refused, as the record splits its fields by it.
 - Added, protocol: `dns_record`, the record's grammar, which the server
   writes and the SDK reads.
+- Added, protocol: `ChangeAudio { handle, audio, bitmap, position_ms,
+  display }`, under the new feature `spoolframe:change-audio`: another
+  audio track for a playing playback, planned again with the same
+  subtitle and restarted where the viewer is, as `ChangeSubtitle` does.
+  The track is kept as the person's pick for the series or movie (the
+  audio part of their track override; the subtitle part stays), so a
+  resume or the next episode starts with it. A server without the
+  feature answers `unsupported`. On a play through a paired server, the
+  server it plays from answers it. SDK: `ManagedPlayback::change_audio`
+  and `Session::change_audio`, `FeatureOff` without the feature, or when
+  the paired server played from is older; FFI:
+  `SpoolPlayback.change_audio(audio, position)`.
+- Changed, server: a subtitle picked during a play (`ChangeSubtitle`)
+  is remembered as the person's pick for the series or movie, as
+  `SetTrackOverride` saves it, so a resume or the next episode starts
+  with it; turning subtitles off remembers "off". The audio part of the
+  pick stays as it was. A paired server's user has nothing saved.
 - Added, server: subtitles are read ahead of a play. Turning an
   embedded track into text reads the whole film, since its packets are
   spread through it, and a picture track (PGS, VobSub, DVB) is then read

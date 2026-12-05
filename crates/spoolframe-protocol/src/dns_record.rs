@@ -23,6 +23,7 @@
 
 use std::fmt;
 
+use crate::fingerprint::is_endpoint_hex;
 use crate::invite::is_relay_url;
 
 /// What the record's name starts with: `_spoolframe.<domain>`.
@@ -91,8 +92,11 @@ pub enum SelectError {
 }
 
 /// A TXT record as DNS gives it: its character strings, joined.
-pub fn joined(strings: &[impl AsRef<[u8]>]) -> String {
-    let bytes: Vec<u8> = strings.iter().flat_map(|s| s.as_ref().to_vec()).collect();
+pub fn joined<S: AsRef<[u8]>>(strings: impl IntoIterator<Item = S>) -> String {
+    let mut bytes = Vec::new();
+    for s in strings {
+        bytes.extend_from_slice(s.as_ref());
+    }
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
@@ -188,7 +192,7 @@ pub fn parse(text: &str) -> Result<ConnectionDescriptor, RecordError> {
         Some(other) => return Err(RecordError::UnsupportedVersion(other.to_owned())),
     }
     let endpoint = endpoint.ok_or(RecordError::NoEndpoint)?;
-    if endpoint.len() != 64 || !endpoint.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_endpoint_hex(endpoint) {
         return Err(RecordError::BadEndpoint(endpoint.to_owned()));
     }
     let pkarr = match pkarr {
@@ -268,7 +272,7 @@ mod tests {
     fn a_records_strings_are_joined() {
         let text = record(";pkarr=https://dns.iroh.link/pkarr");
         let (a, b) = text.split_at(40);
-        let joined = joined(&[a.as_bytes(), b.as_bytes()]);
+        let joined = joined([a.as_bytes(), b.as_bytes()]);
         assert_eq!(parse(&joined), parse(&text));
     }
 

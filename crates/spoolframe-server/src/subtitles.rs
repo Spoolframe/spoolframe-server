@@ -234,7 +234,7 @@ impl AheadQueue {
                 .map(|(i, _)| i)
                 .filter(|_| for_ == AheadFor::NextEpisode);
             let Some(oldest) = oldest_details else {
-                return ReadAhead::Skipped;
+                return ReadAhead::Full;
             };
             self.waiting.swap_remove(oldest);
         }
@@ -282,8 +282,10 @@ pub enum ReadAhead {
     Making,
     /// Not a track that is read ahead (a text file beside the film, read
     /// in moments; a bitmap one in a language the server cannot read),
-    /// or one that failed before, or too many wait to be read ahead.
+    /// or one that failed before.
     Skipped,
+    /// Too many wait to be read ahead: not queued, worth asking again.
+    Full,
 }
 
 /// Where a track's text is, looked at without making it (P3-15).
@@ -2337,7 +2339,7 @@ kill -KILL $$
             subtitles
                 .read_ahead(of(&film, more), AheadFor::Details)
                 .await,
-            ReadAhead::Skipped
+            ReadAhead::Full
         );
         let next = &tracks[MAX_AHEAD_QUEUED + 2];
         assert_eq!(

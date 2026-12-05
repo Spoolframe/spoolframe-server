@@ -21,6 +21,52 @@ pub fn scope_of(item: &Item) -> String {
     }
 }
 
+/// A subtitle picked, as a log line shows it: its place in the item's
+/// track list (what a client sends), its language, forced, and its
+/// title; `off` for none. Read beside an app's own log, a mix-up of the
+/// server's list and the player's tracks shows.
+pub fn subtitle_logged(
+    subtitles: &[spoolframe_media::SubtitleStream],
+    index: Option<u32>,
+) -> String {
+    let Some(index) = index else {
+        return "off".to_owned();
+    };
+    let track = subtitles
+        .get(index as usize)
+        .map(|t| (t.language.as_deref(), t.forced, t.title.as_deref()));
+    track_logged(index, track)
+}
+
+/// An audio track picked, as [`subtitle_logged`] shows a subtitle: its
+/// place, language and title; `none` for none.
+pub fn audio_logged(audio: &[spoolframe_media::AudioStream], index: Option<u32>) -> String {
+    let Some(index) = index else {
+        return "none".to_owned();
+    };
+    let track = audio
+        .get(index as usize)
+        .map(|t| (t.language.as_deref(), false, t.title.as_deref()));
+    track_logged(index, track)
+}
+
+/// Track `index` as both logs show it, from its (language, forced,
+/// title); `None` is a place the list has no track at.
+fn track_logged(index: u32, track: Option<(Option<&str>, bool, Option<&str>)>) -> String {
+    use std::fmt::Write as _;
+    let Some((language, forced, title)) = track else {
+        return format!("#{index} (no such track)");
+    };
+    let mut line = format!("#{index} {}", language.unwrap_or("und"));
+    if forced {
+        line.push_str(" forced");
+    }
+    if let Some(title) = title {
+        let _ = write!(line, " {title:?}");
+    }
+    line
+}
+
 #[cfg(test)]
 use spoolframe_protocol::{ChosenTracks, Selection, TrackReason};
 #[cfg(test)]
@@ -36,6 +82,7 @@ mod tests {
     use spoolframe_types::{AudioPreferences, SubtitlePreferences};
 
     use super::*;
+
     use std::path::PathBuf;
 
     use spoolframe_types::{Container, VideoCodec, VideoTrack};
@@ -44,6 +91,41 @@ mod tests {
     use crate::store::tests::test_store;
     use crate::store::users::LocalUserId;
     use crate::test_support::{FakeCatalog, episode};
+
+    fn stream(
+        language: Option<&str>,
+        forced: bool,
+        title: Option<&str>,
+    ) -> spoolframe_media::SubtitleStream {
+        spoolframe_media::SubtitleStream {
+            source: spoolframe_media::SubtitleSource::Embedded { index: 3 },
+            codec: "subrip".into(),
+            kind: spoolframe_media::SubtitleKind::Text,
+            language: language.map(str::to_owned),
+            title: title.map(str::to_owned),
+            forced,
+            default: false,
+            role: if forced {
+                SubtitleRole::Forced
+            } else {
+                SubtitleRole::Full
+            },
+        }
+    }
+
+    /// A picked subtitle is logged by its place in the list, its
+    /// language, forced, and title; none as "off".
+    #[test]
+    fn a_picked_subtitle_is_logged_by_place_language_forced_and_title() {
+        let list = [
+            stream(Some("eng"), false, None),
+            stream(Some("eng"), true, Some("Signs")),
+        ];
+        assert_eq!(subtitle_logged(&list, Some(1)), "#1 eng forced \"Signs\"");
+        assert_eq!(subtitle_logged(&list, Some(0)), "#0 eng");
+        assert_eq!(subtitle_logged(&list, None), "off");
+        assert_eq!(subtitle_logged(&list, Some(5)), "#5 (no such track)");
+    }
 
     /// As a device that says no language.
     fn choose(

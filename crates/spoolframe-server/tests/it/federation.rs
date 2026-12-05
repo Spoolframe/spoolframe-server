@@ -7819,6 +7819,52 @@ mod replica {
             pair.stop().await;
         }
 
+        /// A device that names `spoolframe:change-audio` changes the audio
+        /// of SA's film played through SB: SB passes it on, and SA, which
+        /// SB's connection named it to, answers it.
+        #[tokio::test]
+        async fn an_audio_change_through_sb_is_answered_by_sa() {
+            let pair = Pair::start("fed-media-proxy-audio").await;
+            shared(&pair).await;
+            let device = pair.sb.client().await;
+            let hello = spoolframe_protocol::Hello {
+                protocol_version: spoolframe_protocol::PROTOCOL_VERSION,
+                client_name: "test".into(),
+                client_version: "0".into(),
+                platform: spoolframe_types::Platform::Linux,
+                device_name: None,
+                capabilities: Some(mkv_capabilities()),
+                experimental: vec![FEDERATION.into()],
+                features: spoolframe_protocol::Feature::ChangeAudio.into(),
+                language: None,
+            };
+            let hello = device.call(None, Request::Hello(hello)).await;
+            assert!(
+                matches!(hello, Response::Ok(Reply::ServerInfo(_))),
+                "{hello:?}"
+            );
+            let bob = device.login("bob", "correct horse").await;
+            let handle = proxied(&pair, &device, &bob).await;
+            let changed = device
+                .call(
+                    Some(&bob),
+                    Request::ChangeAudio {
+                        handle,
+                        audio: 0,
+                        bitmap: Default::default(),
+                        position_ms: 1_000,
+                        display: None,
+                        onward_share: None,
+                    },
+                )
+                .await;
+            assert!(
+                matches!(changed, Response::Ok(Reply::PlaybackChanged { .. })),
+                "{changed:?}"
+            );
+            pair.stop().await;
+        }
+
         /// A device granted a token that could not reach SA with it plays
         /// the item through SB: one play, as SA counts it, not two on SB.
         #[tokio::test]

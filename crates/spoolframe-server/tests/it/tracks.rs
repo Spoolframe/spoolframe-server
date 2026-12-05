@@ -250,3 +250,350 @@ async fn an_explicit_selection_is_used_as_sent() {
     client.close().await;
     server.stop().await;
 }
+
+/// A device that plays the stand-in episodes as they are.
+fn plays_anything() -> spoolframe_types::ClientCapabilities {
+    use spoolframe_types::{AudioCodec, VideoCodec};
+    let mut caps = mkv_capabilities();
+    caps.video.extend([VideoCodec::H264]);
+    caps.audio.extend([AudioCodec::Aac, AudioCodec::Ac3]);
+    caps
+}
+
+/// Episode `id` started with no selection: the tracks the server chose.
+async fn started_with(
+    client: &TestClient,
+    session: &SessionId,
+    id: &MediaId,
+) -> (spoolframe_protocol::PlaybackHandle, ChosenTracks) {
+    let request = Request::StartPlayback {
+        id: id.clone(),
+        selection: None,
+        start_ms: None,
+        bitmap: Default::default(),
+        quality: Default::default(),
+        display: None,
+        capabilities: Some(plays_anything()),
+        onward_share: None,
+        source: None,
+    };
+    match client.call(Some(session), request).await {
+        Response::Ok(Reply::PlaybackStarted {
+            handle,
+            chosen: Some(chosen),
+            ..
+        }) => (handle, chosen),
+        other => panic!("playback did not start: {other:?}"),
+    }
+}
+
+/// Change the playing subtitle to `subtitle`, then stop.
+async fn change_subtitle_and_stop(
+    client: &TestClient,
+    session: &SessionId,
+    handle: spoolframe_protocol::PlaybackHandle,
+    subtitle: Option<u32>,
+) {
+    let changed = client
+        .call(
+            Some(session),
+            Request::ChangeSubtitle {
+                handle: handle.clone(),
+                subtitle,
+                bitmap: Default::default(),
+                position_ms: 0,
+                display: None,
+                onward_share: None,
+            },
+        )
+        .await;
+    assert!(
+        matches!(changed, Response::Ok(Reply::PlaybackChanged { .. })),
+        "{changed:?}"
+    );
+    let _ = client
+        .call(Some(session), Request::StopPlayback { handle })
+        .await;
+}
+
+/// A subtitle picked mid-play is the person's pick for the item: a new
+/// start of the same episode plays it.
+#[tokio::test]
+async fn a_subtitle_changed_mid_play_is_picked_at_the_next_start() {
+    let (server, client, alice) = ready("tracks-changed-mid-play").await;
+    let sdh = sdh(&client, &alice).await;
+    let (handle, first) = started_with(&client, &alice, &episode("12")).await;
+    assert_ne!(first.selection.subtitle, Some(sdh));
+    change_subtitle_and_stop(&client, &alice, handle, Some(sdh)).await;
+
+    let (_, again) = started_with(&client, &alice, &episode("12")).await;
+    assert_eq!(again.selection.subtitle, Some(sdh));
+    assert_eq!(again.subtitle, TrackReason::Override);
+    client.close().await;
+    server.stop().await;
+}
+
+/// Picked on one episode, the subtitle goes with the series: the next
+/// episode starts with it.
+#[tokio::test]
+async fn a_subtitle_changed_on_one_episode_carries_to_the_next() {
+    let (server, client, alice) = ready("tracks-changed-carries").await;
+    let sdh = sdh(&client, &alice).await;
+    let (handle, _) = started_with(&client, &alice, &episode("12")).await;
+    change_subtitle_and_stop(&client, &alice, handle, Some(sdh)).await;
+
+    let (_, next) = started_with(&client, &alice, &episode("13")).await;
+    assert_eq!(next.selection.subtitle, Some(sdh));
+    assert_eq!(next.subtitle, TrackReason::Override);
+    client.close().await;
+    server.stop().await;
+}
+
+/// Turning subtitles off mid-play saves "off".
+#[tokio::test]
+async fn subtitles_turned_off_mid_play_stay_off() {
+    let (server, client, alice) = ready("tracks-changed-off").await;
+    done(
+        &client,
+        &alice,
+        Request::SetTrackPreferences {
+            preferences: always_english(),
+        },
+    )
+    .await;
+    let (handle, first) = started_with(&client, &alice, &episode("12")).await;
+    assert!(first.selection.subtitle.is_some());
+    change_subtitle_and_stop(&client, &alice, handle, None).await;
+
+    let (_, next) = started_with(&client, &alice, &episode("13")).await;
+    assert_eq!(next.selection.subtitle, None);
+    assert_eq!(next.subtitle, TrackReason::Override);
+    client.close().await;
+    server.stop().await;
+}
+
+/// A `ChangeSubtitle` to the subtitle already showing, as the SDK sends
+/// when its timing changes, is no pick: nothing is saved, and the next
+/// episode still goes by the person's preferences.
+#[tokio::test]
+async fn a_subtitle_changed_to_the_one_showing_saves_no_pick() {
+    let (server, client, alice) = ready("tracks-changed-same").await;
+    done(
+        &client,
+        &alice,
+        Request::SetTrackPreferences {
+            preferences: always_english(),
+        },
+    )
+    .await;
+    let (handle, first) = started_with(&client, &alice, &episode("12")).await;
+    assert_eq!(first.subtitle, TrackReason::Preferences);
+    change_subtitle_and_stop(&client, &alice, handle, first.selection.subtitle).await;
+
+    let (_, next) = started_with(&client, &alice, &episode("13")).await;
+    assert_eq!(next.subtitle, TrackReason::Preferences);
+    client.close().await;
+    server.stop().await;
+}
+
+/// Only the subtitle changed: the audio part of the series' pick stays
+/// as it was.
+#[tokio::test]
+async fn a_subtitle_changed_mid_play_keeps_the_audio_pick() {
+    let (server, client, alice) = ready("tracks-changed-keeps-audio").await;
+    done(
+        &client,
+        &alice,
+        Request::SetTrackOverride {
+            id: episode("12"),
+            selection: Selection {
+                audio: Some(1),
+                subtitle: None,
+            },
+        },
+    )
+    .await;
+    let sdh = sdh(&client, &alice).await;
+    let (handle, first) = started_with(&client, &alice, &episode("12")).await;
+    assert_eq!(first.selection.audio, Some(1));
+    change_subtitle_and_stop(&client, &alice, handle, Some(sdh)).await;
+
+    let (_, next) = started_with(&client, &alice, &episode("13")).await;
+    assert_eq!(next.selection.audio, Some(1));
+    assert_eq!(next.audio, TrackReason::Override);
+    assert_eq!(next.selection.subtitle, Some(sdh));
+    client.close().await;
+    server.stop().await;
+}
+
+/// A client signed in as alice whose `Hello` names
+/// `spoolframe:change-audio`.
+async fn changing_audio(server: &TestServer) -> (TestClient, SessionId) {
+    let client = server.client().await;
+    client
+        .hello_able(
+            mkv_capabilities(),
+            spoolframe_protocol::Feature::ChangeAudio.into(),
+        )
+        .await;
+    let session = client.login("alice", "correct horse").await;
+    (client, session)
+}
+
+/// `ChangeAudio` to `audio` at 0, answered.
+async fn change_audio(
+    client: &TestClient,
+    session: &SessionId,
+    handle: &spoolframe_protocol::PlaybackHandle,
+    audio: u32,
+) -> Response {
+    client
+        .call(
+            Some(session),
+            Request::ChangeAudio {
+                handle: handle.clone(),
+                audio,
+                bitmap: Default::default(),
+                position_ms: 0,
+                display: None,
+                onward_share: None,
+            },
+        )
+        .await
+}
+
+/// Change the playing audio to `audio`, then stop.
+async fn change_audio_and_stop(
+    client: &TestClient,
+    session: &SessionId,
+    handle: spoolframe_protocol::PlaybackHandle,
+    audio: u32,
+) {
+    let changed = change_audio(client, session, &handle, audio).await;
+    assert!(
+        matches!(changed, Response::Ok(Reply::PlaybackChanged { .. })),
+        "{changed:?}"
+    );
+    let _ = client
+        .call(Some(session), Request::StopPlayback { handle })
+        .await;
+}
+
+/// The audio track episode 12 does not start with.
+fn other_audio(first: &ChosenTracks) -> u32 {
+    match first.selection.audio {
+        Some(0) => 1,
+        _ => 0,
+    }
+}
+
+/// An audio track picked mid-play is the person's pick for the item: a
+/// new start of the same episode plays it.
+#[tokio::test]
+async fn an_audio_change_mid_play_is_picked_at_the_next_start() {
+    let (server, first_client, _) = ready("tracks-audio-mid-play").await;
+    first_client.close().await;
+    let (client, alice) = changing_audio(&server).await;
+    let (handle, first) = started_with(&client, &alice, &episode("12")).await;
+    let other = other_audio(&first);
+    change_audio_and_stop(&client, &alice, handle, other).await;
+
+    let (_, again) = started_with(&client, &alice, &episode("12")).await;
+    assert_eq!(again.selection.audio, Some(other));
+    assert_eq!(again.audio, TrackReason::Override);
+    client.close().await;
+    server.stop().await;
+}
+
+/// Picked on one episode, the audio goes with the series.
+#[tokio::test]
+async fn an_audio_change_on_one_episode_carries_to_the_next() {
+    let (server, first_client, _) = ready("tracks-audio-carries").await;
+    first_client.close().await;
+    let (client, alice) = changing_audio(&server).await;
+    let (handle, first) = started_with(&client, &alice, &episode("12")).await;
+    let other = other_audio(&first);
+    change_audio_and_stop(&client, &alice, handle, other).await;
+
+    let (_, next) = started_with(&client, &alice, &episode("13")).await;
+    assert_eq!(next.selection.audio, Some(other));
+    assert_eq!(next.audio, TrackReason::Override);
+    client.close().await;
+    server.stop().await;
+}
+
+/// Only the audio changed: the subtitle part of the series' pick stays.
+#[tokio::test]
+async fn an_audio_change_mid_play_keeps_the_subtitle_pick() {
+    let (server, first_client, _) = ready("tracks-audio-keeps-subtitle").await;
+    first_client.close().await;
+    let (client, alice) = changing_audio(&server).await;
+    let sdh = sdh(&client, &alice).await;
+    done(
+        &client,
+        &alice,
+        Request::SetTrackOverride {
+            id: episode("12"),
+            selection: Selection {
+                audio: None,
+                subtitle: Some(sdh),
+            },
+        },
+    )
+    .await;
+    let (handle, first) = started_with(&client, &alice, &episode("12")).await;
+    assert_eq!(first.selection.subtitle, Some(sdh));
+    let other = other_audio(&first);
+    change_audio_and_stop(&client, &alice, handle, other).await;
+
+    let (_, next) = started_with(&client, &alice, &episode("13")).await;
+    assert_eq!(next.selection.subtitle, Some(sdh));
+    assert_eq!(next.subtitle, TrackReason::Override);
+    assert_eq!(next.selection.audio, Some(other));
+    client.close().await;
+    server.stop().await;
+}
+
+/// A client that did not name `spoolframe:change-audio` is told the
+/// server does not do it, and nothing is remembered.
+#[tokio::test]
+async fn an_audio_change_without_the_feature_is_unsupported() {
+    let (server, client, alice) = ready("tracks-audio-unsupported").await;
+    let (handle, first) = started_with(&client, &alice, &episode("12")).await;
+    let other = other_audio(&first);
+    let answer = change_audio(&client, &alice, &handle, other).await;
+    assert!(
+        matches!(
+            answer,
+            Response::Err(spoolframe_protocol::Error::Unsupported { .. })
+        ),
+        "{answer:?}"
+    );
+    let _ = client
+        .call(Some(&alice), Request::StopPlayback { handle })
+        .await;
+    let (_, again) = started_with(&client, &alice, &episode("12")).await;
+    assert_ne!(again.audio, TrackReason::Override);
+    client.close().await;
+    server.stop().await;
+}
+
+/// An audio track the item does not have is refused, and nothing is
+/// remembered.
+#[tokio::test]
+async fn an_audio_change_to_a_track_the_item_lacks_is_refused() {
+    let (server, first_client, _) = ready("tracks-audio-no-track").await;
+    first_client.close().await;
+    let (client, alice) = changing_audio(&server).await;
+    let (handle, _) = started_with(&client, &alice, &episode("12")).await;
+    let answer = change_audio(&client, &alice, &handle, 99).await;
+    assert!(
+        matches!(
+            answer,
+            Response::Err(spoolframe_protocol::Error::InvalidInput { .. })
+        ),
+        "{answer:?}"
+    );
+    client.close().await;
+    server.stop().await;
+}

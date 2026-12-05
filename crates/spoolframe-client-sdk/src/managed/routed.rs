@@ -95,6 +95,14 @@ impl PlaybackBackend for Routed {
     ) -> Result<PlaybackChange, SdkError> {
         PlaybackBackend::change_quality(&self.on(), h, q, replan).await
     }
+    async fn audio(
+        &self,
+        h: &PlaybackHandle,
+        a: u32,
+        replan: &super::Replan,
+    ) -> Result<PlaybackChange, SdkError> {
+        PlaybackBackend::audio(&self.on(), h, a, replan).await
+    }
     async fn limit(
         &self,
         h: &PlaybackHandle,

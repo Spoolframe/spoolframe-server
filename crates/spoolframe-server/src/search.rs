@@ -403,6 +403,34 @@ fn matched_of(groups: Vec<FoundGroup>) -> Vec<Matched> {
         .collect()
 }
 
+/// What a search found, at debug: the query, the top match (which no
+/// group repeats, so an app that shows only the groups misses it), and
+/// each group's count shown.
+pub fn log_found(request: &SearchRequest, results: &SearchResults) {
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
+    let top = match &results.top {
+        Some(spoolframe_protocol::TopResult::Item(item)) => item.id().to_string(),
+        Some(spoolframe_protocol::TopResult::Person(person)) => person.id.to_string(),
+        None => "none".to_owned(),
+    };
+    let groups: Vec<String> = results
+        .groups
+        .iter()
+        .map(|g| format!("{:?}={}", g.kind, g.items.len() + g.people.len()))
+        .collect();
+    tracing::debug!(
+        query = %request.query,
+        scope = ?request.scope,
+        kind = ?request.kind,
+        library = ?request.library,
+        %top,
+        groups = %groups.join(","),
+        "search answered"
+    );
+}
+
 /// Whether two copies' years let them be one title: the same, or one
 /// unknown (P8-05).
 pub fn same_year(a: Option<u16>, b: Option<u16>) -> bool {

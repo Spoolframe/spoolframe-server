@@ -748,6 +748,38 @@ pub(crate) fn unexpected(reply: Reply) -> SdkError {
     SdkError::Protocol(format!("unexpected reply {reply:?}"))
 }
 
+/// A re-plan's answer: the new plan, or the reply that is not one.
+fn playback_changed(reply: Reply) -> Result<PlaybackChange, SdkError> {
+    match reply {
+        Reply::PlaybackChanged {
+            plan,
+            size,
+            epoch,
+            wan,
+        } => Ok(PlaybackChange {
+            plan,
+            size,
+            epoch,
+            wan,
+        }),
+        other => Err(unexpected(other)),
+    }
+}
+
+/// A `ChangeAudio` the server named the feature for but did not know:
+/// the playback is relayed from a paired server older than 0.20, which
+/// refuses it as a request it does not know. Told as the feature being
+/// off, so the app starts again with the track, as it does on such a
+/// server itself.
+fn audio_change_refused(error: SdkError) -> SdkError {
+    match error {
+        SdkError::NotOnServer { .. } => SdkError::FeatureOff {
+            feature: Feature::ChangeAudio,
+        },
+        other => other,
+    }
+}
+
 impl Session {
     /// The server's key.
     pub fn server(&self) -> String {
@@ -2105,20 +2137,57 @@ impl Session {
             display: replan.display.clone().or_else(|| self.client.display()),
             onward_share: None,
         };
-        match self.call(request).await? {
-            Reply::PlaybackChanged {
-                plan,
-                size,
-                epoch,
-                wan,
-            } => Ok(PlaybackChange {
-                plan,
-                size,
-                epoch,
-                wan,
-            }),
-            other => Err(unexpected(other)),
+        self.call(request).await.and_then(playback_changed)
+    }
+
+    /// Pick another audio track (`audio`: its place in the item's audio
+    /// tracks) for a playing playback (feature `spoolframe:change-audio`):
+    /// it is planned again with the same subtitle and restarts at
+    /// `position`, a converted one as a new epoch to read from offset 0,
+    /// as after [`Session::change_subtitle`]. The server keeps the track
+    /// as the person's pick for the series or movie. A server without
+    /// the feature is [`SdkError::FeatureOff`], and nothing is sent:
+    /// start the playback again with the track instead.
+    pub async fn change_audio(
+        &self,
+        handle: &PlaybackHandle,
+        audio: u32,
+        bitmap: BitmapSubtitles,
+        position: Duration,
+    ) -> Result<PlaybackChange, SdkError> {
+        let replan = crate::Replan {
+            bitmap,
+            position,
+            display: None,
+        };
+        self.change_audio_on(handle, audio, &replan).await
+    }
+
+    /// [`Session::change_audio`] as `replan` says.
+    pub(crate) async fn change_audio_on(
+        &self,
+        handle: &PlaybackHandle,
+        audio: u32,
+        replan: &crate::Replan,
+    ) -> Result<PlaybackChange, SdkError> {
+        if !self.has_feature(Feature::ChangeAudio) {
+            return Err(SdkError::FeatureOff {
+                feature: Feature::ChangeAudio,
+            });
         }
+        let request = Request::ChangeAudio {
+            handle: handle.clone(),
+            audio,
+            bitmap: replan.bitmap,
+            position_ms: millis(replan.position),
+            // As in `change_subtitle_on`.
+            display: replan.display.clone().or_else(|| self.client.display()),
+            onward_share: None,
+        };
+        self.call(request)
+            .await
+            .map_err(audio_change_refused)
+            .and_then(playback_changed)
     }
 
     /// `quality` as the wire says it: `Auto` with the link's rate now.
@@ -2208,20 +2277,7 @@ impl Session {
             display: replan.display.clone().or_else(|| self.client.display()),
             onward_share: None,
         };
-        match self.call(request).await? {
-            Reply::PlaybackChanged {
-                plan,
-                size,
-                epoch,
-                wan,
-            } => Ok(PlaybackChange {
-                plan,
-                size,
-                epoch,
-                wan,
-            }),
-            other => Err(unexpected(other)),
-        }
+        self.call(request).await.and_then(playback_changed)
     }
 
     /// End a playback now, and its encode. Otherwise it ends when it has
@@ -2672,6 +2728,26 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
+
+    /// A relayed play from a paired server before 0.20 refuses
+    /// `ChangeAudio` as unknown: the app is told the feature is off, so
+    /// it starts again with the track.
+    #[test]
+    fn an_audio_change_the_origin_does_not_know_is_the_feature_off() {
+        let refused = audio_change_refused(SdkError::NotOnServer {
+            request: "change_audio".into(),
+        });
+        assert_eq!(
+            refused,
+            SdkError::FeatureOff {
+                feature: Feature::ChangeAudio
+            }
+        );
+        assert_eq!(
+            audio_change_refused(SdkError::PlaybackExpired),
+            SdkError::PlaybackExpired
+        );
+    }
 
     fn device(delivery: Vec<Delivery>) -> ClientCapabilities {
         ClientCapabilities {

@@ -3752,3 +3752,93 @@ async fn a_saved_profile_knows_its_user_is_the_admin() {
     client.close().await;
     server.stop().await;
 }
+
+/// A playback's audio changed through the SDK is planned again and kept
+/// as the person's pick: the next start of the item plays it.
+#[tokio::test]
+async fn an_audio_change_through_the_sdk_is_kept_for_the_next_start() {
+    use spoolframe_client_sdk::TrackReason;
+    let (server, first, _) = ready("sdk-audio-change").await;
+    first.close().await;
+    server.write_episode("15");
+    let mut capabilities = mkv_capabilities();
+    capabilities.video.insert(VideoCodec::H264);
+    capabilities
+        .audio
+        .extend([AudioCodec::Aac, AudioCodec::Ac3]);
+    let client = client_with(&server, &Arc::default(), capabilities).await;
+    let alice = alice(&server, &client).await;
+    let id = episode("15", "14", 2, 1).id().clone();
+    let playback = alice
+        .open_playback(&id, None, PlaybackOptions::default())
+        .await
+        .unwrap();
+    let started = playback.snapshot();
+    let other = match started.chosen.as_ref().and_then(|c| c.selection.audio) {
+        Some(0) => 1,
+        _ => 0,
+    };
+    let changed = playback
+        .change_audio(other, BitmapSubtitles::Auto, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(
+        changed.chosen.as_ref().and_then(|c| c.selection.audio),
+        Some(other)
+    );
+    playback.close().await.unwrap();
+
+    let again = alice.start_playback(&id, None).await.unwrap();
+    let chosen = again.chosen.expect("chosen tracks");
+    assert_eq!(chosen.selection.audio, Some(other));
+    assert_eq!(chosen.audio, TrackReason::Override);
+    client.close().await;
+    server.stop().await;
+}
+
+/// An app that did not name `spoolframe:change-audio` is told so by the
+/// SDK, and nothing is sent.
+#[tokio::test]
+async fn an_audio_change_without_the_feature_is_feature_off() {
+    use spoolframe_protocol::Feature;
+    let (server, first, _) = ready("sdk-audio-change-off").await;
+    first.close().await;
+    server.write_episode("15");
+    let mut capabilities = mkv_capabilities();
+    capabilities.video.insert(VideoCodec::H264);
+    let options = spoolframe_client_sdk::ClientOptions {
+        lan_discovery: false,
+        features: spoolframe_client_sdk::default_features() - Feature::ChangeAudio,
+        ..spoolframe_client_sdk::ClientOptions::default()
+    };
+    let client = Client::open_with_options(
+        Arc::new(MemoryStorage::default()),
+        device(capabilities),
+        options,
+    )
+    .await
+    .unwrap();
+    let addrs = server.server.addr().ip_addrs().copied().collect();
+    client.add_address(&id(&server), addrs).unwrap();
+    pin(&client, &server).await;
+    let alice = alice(&server, &client).await;
+    let id = episode("15", "14", 2, 1).id().clone();
+    let playback = alice
+        .open_playback(&id, None, PlaybackOptions::default())
+        .await
+        .unwrap();
+    let refused = playback
+        .change_audio(1, BitmapSubtitles::Auto, Duration::ZERO)
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(SdkError::FeatureOff {
+                feature: Feature::ChangeAudio
+            })
+        ),
+        "{refused:?}"
+    );
+    client.close().await;
+    server.stop().await;
+}

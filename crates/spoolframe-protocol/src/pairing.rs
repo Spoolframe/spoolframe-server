@@ -307,7 +307,7 @@ impl PairedServer {
     /// that is not a relay's URL left out.
     pub fn within_bounds(mut self) -> Option<Self> {
         let key = &self.endpoint_id;
-        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !crate::fingerprint::is_endpoint_hex(key) {
             return None;
         }
         self.endpoint_id = key.to_ascii_lowercase();

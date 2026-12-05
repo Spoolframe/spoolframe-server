@@ -361,6 +361,7 @@ impl RemotePlay {
     pub async fn control(&self, mut request: Request) -> Result<Reply, Error> {
         let revised = match &mut request {
             Request::ChangeSubtitle { handle, .. }
+            | Request::ChangeAudio { handle, .. }
             | Request::ChangeQuality { handle, .. }
             | Request::SeekPlayback { handle, .. }
             | Request::StopPlayback { handle } => {

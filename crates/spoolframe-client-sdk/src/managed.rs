@@ -75,6 +75,26 @@ pub struct Replan {
     pub display: Option<spoolframe_types::DisplayCapabilities>,
 }
 
+/// The track a viewer picked mid-play ([`ManagedPlayback::change_subtitle`],
+/// [`ManagedPlayback::change_audio`]).
+#[derive(Debug, Clone, Copy)]
+enum TrackPick {
+    /// A subtitle track, or none.
+    Subtitle(Option<u32>),
+    /// An audio track.
+    Audio(u32),
+}
+
+impl TrackPick {
+    /// Set the picked track in `selection`, leaving the other one as is.
+    fn apply(self, selection: &mut Selection) {
+        match self {
+            Self::Subtitle(selected) => selection.subtitle = selected,
+            Self::Audio(audio) => selection.audio = Some(audio),
+        }
+    }
+}
+
 /// Small transport port for media adapters and deterministic client tests.
 ///
 /// Every method playback reaches has no default (the subtitle file, a
@@ -123,6 +143,20 @@ pub trait PlaybackBackend: Send + Sync + 'static {
         Err(SdkError::InvalidInput(
             "this playback backend cannot change a playback's quality".into(),
         ))
+    }
+    /// Another audio track for the playback ([`Session::change_audio`]).
+    /// A backend that cannot keeps the default, which refuses as a server
+    /// without the feature does.
+    async fn audio(
+        &self,
+        handle: &PlaybackHandle,
+        audio: u32,
+        replan: &Replan,
+    ) -> Result<PlaybackChange, SdkError> {
+        let _ = (handle, audio, replan);
+        Err(SdkError::FeatureOff {
+            feature: spoolframe_protocol::Feature::ChangeAudio,
+        })
     }
     /// Plan the playback again for a link found slow
     /// ([`Session::limit_playback`]). A backend with no link keeps the
@@ -311,6 +345,14 @@ impl PlaybackBackend for Session {
         replan: &Replan,
     ) -> Result<PlaybackChange, SdkError> {
         self.change_quality_on(h, q, replan).await
+    }
+    async fn audio(
+        &self,
+        h: &PlaybackHandle,
+        a: u32,
+        replan: &Replan,
+    ) -> Result<PlaybackChange, SdkError> {
+        self.change_audio_on(h, a, replan).await
     }
     async fn manifest(
         &self,
@@ -1852,16 +1894,42 @@ impl ManagedPlayback {
         bitmap: BitmapSubtitles,
         position: Duration,
     ) -> Result<Playback, SdkError> {
+        self.spawn_track_change(TrackPick::Subtitle(selected), bitmap, position)
+            .await
+    }
+    /// The viewer picked audio track `audio` (its place in the item's
+    /// audio tracks) at `position`: the playback is planned again with
+    /// it, as [`Self::change_subtitle`] plans one, and the server keeps
+    /// it as the person's pick for the series or movie (feature
+    /// `spoolframe:change-audio`; [`SdkError::FeatureOff`] without it,
+    /// and nothing changes: start again with the track instead).
+    pub async fn change_audio(
+        &self,
+        audio: u32,
+        bitmap: BitmapSubtitles,
+        position: Duration,
+    ) -> Result<Playback, SdkError> {
+        self.spawn_track_change(TrackPick::Audio(audio), bitmap, position)
+            .await
+    }
+    async fn spawn_track_change(
+        &self,
+        pick: TrackPick,
+        bitmap: BitmapSubtitles,
+        position: Duration,
+    ) -> Result<Playback, SdkError> {
         let this = self.clone();
         self.0
             .runtime
-            .spawn(async move { this.change_subtitle_inner(selected, bitmap, position).await })
+            .spawn(async move { this.change_track_inner(pick, bitmap, position).await })
             .await
             .map_err(|e| SdkError::Protocol(format!("playback control task ended: {e}")))?
     }
-    async fn change_subtitle_inner(
+    /// A subtitle or audio pick: the same lock, flush, re-plan and
+    /// restart order for both, so a fix to one is a fix to the other.
+    async fn change_track_inner(
         &self,
-        selected: Option<u32>,
+        pick: TrackPick,
         bitmap: BitmapSubtitles,
         position: Duration,
     ) -> Result<Playback, SdkError> {
@@ -1870,20 +1938,25 @@ impl ManagedPlayback {
         let p = self.live()?;
         let answer = match flushed {
             Ok(()) => {
-                self.0
-                    .backend
-                    .subtitle(&p.handle, selected, &self.replan(bitmap, position))
-                    .await
+                let replan = self.replan(bitmap, position);
+                match pick {
+                    TrackPick::Subtitle(selected) => {
+                        self.0.backend.subtitle(&p.handle, selected, &replan).await
+                    }
+                    TrackPick::Audio(audio) => {
+                        self.0.backend.audio(&p.handle, audio, &replan).await
+                    }
+                }
             }
             Err(error) => Err(error),
         };
         let changed = match answer {
             Ok(changed) => changed,
             Err(SdkError::PlaybackExpired) => {
-                // Started again with the subtitle asked for, where asked.
+                // Started again with the track asked for, where asked.
                 {
                     let mut state = self.0.state.lock();
-                    state.selection.get_or_insert(Selection::default()).subtitle = selected;
+                    pick.apply(state.selection.get_or_insert(Selection::default()));
                     state.options.bitmap = bitmap;
                 }
                 self.restart_locked(&p.handle, Restart::Control { at: position })
@@ -1905,11 +1978,11 @@ impl ManagedPlayback {
             ..state.playback.clone()
         };
         state.set_playback(next, &self.0.generation);
-        state.selection.get_or_insert(Selection::default()).subtitle = selected;
+        pick.apply(state.selection.get_or_insert(Selection::default()));
         state.options.bitmap = bitmap;
         state.position = Some(position);
         if let Some(chosen) = state.playback.chosen.as_mut() {
-            chosen.selection.subtitle = selected;
+            pick.apply(&mut chosen.selection);
         }
         let next = state.playback.clone();
         drop(state);

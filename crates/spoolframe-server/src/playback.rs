@@ -337,6 +337,8 @@ pub enum Restart {
     Quality,
     /// `ChangeSubtitle`.
     Subtitle,
+    /// `ChangeAudio`.
+    Audio,
 }
 
 impl Restart {
@@ -345,6 +347,7 @@ impl Restart {
             Restart::Seek => "seek",
             Restart::Quality => "quality",
             Restart::Subtitle => "subtitle",
+            Restart::Audio => "audio",
         }
     }
 }

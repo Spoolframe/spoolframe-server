@@ -688,6 +688,26 @@ impl SpoolPlayback {
         .await
     }
 
+    /// The viewer picked audio track `audio` (its index in the item's
+    /// audio tracks) at `position`. A conversion is encoded again from
+    /// there: the new plan (or encode) to switch to, or `None` when the
+    /// player keeps what it has and switches the track itself. The server
+    /// keeps the track as the viewer's pick for the series or movie.
+    /// `FeatureOff` from a server without `spoolframe:change-audio`, and
+    /// nothing changes: start the playback again with the track instead.
+    pub async fn change_audio(
+        self: Arc<Self>,
+        audio: u32,
+        position: Duration,
+    ) -> Result<Option<PlaybackStart>, SpoolError> {
+        self.replan(None, move |playback| async move {
+            playback
+                .change_audio(audio, sdk::BitmapSubtitles::Auto, position)
+                .await
+        })
+        .await
+    }
+
     /// The direct playback stalls on a link carrying only `link_bitrate`:
     /// the server plans it again for that. The new plan (a conversion,
     /// where the viewer last was) to switch to, or `None` when the plan

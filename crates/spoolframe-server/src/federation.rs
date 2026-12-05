@@ -741,7 +741,10 @@ impl Federation {
             device_name: Some(self.name.get()),
             capabilities: None,
             experimental: vec![spoolframe_protocol::experimental::FEDERATION.into()],
-            features: spoolframe_protocol::Features::empty(),
+            // A device's `ChangeAudio` on a play through this server is
+            // passed to the other as this connection's: unnamed, the other
+            // would refuse it as a request it does not know.
+            features: spoolframe_protocol::Feature::ChangeAudio.into(),
             language: None,
         }
     }

@@ -13,6 +13,13 @@ impl ManagedPlayback {
     /// none of the restart budget, and a refusal leaves the old one
     /// playing). With `remember`, the pick is also kept for the item's
     /// series or movie ([`crate::Session::set_track_override`]), first.
+    ///
+    /// `remember: false` keeps nothing only when other audio starts a new
+    /// playback: a server from 0.20 on keeps a subtitle changed on the
+    /// playback as the person's pick whatever `remember` says, as it
+    /// keeps any `ChangeSubtitle` to another track. For an audio pick
+    /// kept the same way, use
+    /// [`Self::change_audio`] where the server has the feature.
     /// Build a new reader from the answer.
     pub async fn change_tracks(
         &self,

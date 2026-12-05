@@ -84,6 +84,7 @@ pub(crate) fn features() -> Features {
         | Feature::RecentlyPlayedRow
         | Feature::RatingSources
         | Feature::MetaLibraries
+        | Feature::ChangeAudio
 }
 
 /// How long shutdown waits to deliver `ShuttingDown` to one client.
@@ -152,6 +153,9 @@ enum NextUpOf {
     Item { id: MediaId, scope: String },
     /// The show's next episode after this one, whose playback started.
     NextAfter(crate::optimized::ahead::Played),
+    /// The show's next episode after this one, playing, whose series
+    /// pick changed mid-play: read from the catalog in the background.
+    NextAfterPicked(MediaId),
 }
 
 /// [`ClientProtocol::remote_plays`].
@@ -1268,6 +1272,7 @@ impl ClientProtocol {
                 let request = match &wire.envelope.request {
                     request @ (Request::ChangeQuality { .. }
                     | Request::ChangeSubtitle { .. }
+                    | Request::ChangeAudio { .. }
                     | Request::SeekPlayback { .. }
                     | Request::PlaybackRevision { .. }) => Some(request.clone()),
                     _ => None,
@@ -1296,6 +1301,7 @@ impl ClientProtocol {
                         Response::Ok(Reply::PlaybackChanged { .. } | Reply::PlaybackSeeked { .. }),
                         Some(
                             Request::ChangeSubtitle { handle, .. }
+                            | Request::ChangeAudio { handle, .. }
                             | Request::SeekPlayback { handle, .. },
                         ),
                     ) => Some(PlaybackRevision {
@@ -3165,6 +3171,7 @@ impl ClientProtocol {
         let _control = match &request {
             Request::UpdatePlaybackProgress { handle, .. }
             | Request::ChangeSubtitle { handle, .. }
+            | Request::ChangeAudio { handle, .. }
             | Request::ChangeQuality { handle, .. }
             | Request::SeekPlayback { handle, .. }
             | Request::StopPlayback { handle } => Some(
@@ -3177,6 +3184,7 @@ impl ClientProtocol {
             _ => None,
         };
         if let Request::ChangeSubtitle { handle, .. }
+        | Request::ChangeAudio { handle, .. }
         | Request::ChangeQuality { handle, .. }
         | Request::SeekPlayback { handle, .. }
         | Request::StopPlayback { handle } = &request
@@ -3195,6 +3203,7 @@ impl ClientProtocol {
         // Its progress is kept here too, and its stop ends it here, which
         // stops it there.
         if let Request::ChangeSubtitle { handle, .. }
+        | Request::ChangeAudio { handle, .. }
         | Request::ChangeQuality { handle, .. }
         | Request::SeekPlayback { handle, .. }
         | Request::GetManifest { handle, .. }
@@ -3209,10 +3218,13 @@ impl ClientProtocol {
             let handle = handle.clone();
             let moves = matches!(
                 request,
-                Request::ChangeSubtitle { .. } | Request::SeekPlayback { .. }
+                Request::ChangeSubtitle { .. }
+                    | Request::ChangeAudio { .. }
+                    | Request::SeekPlayback { .. }
             );
             let mut request = request;
             if let Request::ChangeSubtitle { onward_share, .. }
+            | Request::ChangeAudio { onward_share, .. }
             | Request::ChangeQuality { onward_share, .. } = &mut request
             {
                 // SA plans within this server's share of its uplink as
@@ -3244,6 +3256,10 @@ impl ClientProtocol {
                             subtitle, display, ..
                         } => {
                             p.selection.subtitle = *subtitle;
+                            display
+                        }
+                        Request::ChangeAudio { audio, display, .. } => {
+                            p.selection.audio = Some(*audio);
                             display
                         }
                         _ => &None,
@@ -4031,8 +4047,10 @@ impl ClientProtocol {
                 .await?;
                 // A film or episode whose details are open may be played
                 // next: its subtitles read ahead for this device.
+                // Every ahead job off: not even the caps resolved.
                 if matches!(id.kind(), MediaKind::Movie | MediaKind::Episode)
                     && id.remote().is_none()
+                    && self.services.next_up.on()
                 {
                     let caps = PlayCaps::resolve(
                         state,
@@ -4349,6 +4367,7 @@ impl ClientProtocol {
                     .map_err(catalog_error)?;
                     self.fill(principal, crate::search::items_mut(&mut results))
                         .await?;
+                    crate::search::log_found(&search, &results);
                     return Ok(Reply::Search(results));
                 };
                 // Experimental (P8-02, P8-05): the paired servers' cache
@@ -4369,6 +4388,7 @@ impl ClientProtocol {
                 .map_err(catalog_error)?;
                 self.fill(principal, crate::search::items_mut(&mut searched.results))
                     .await?;
+                crate::search::log_found(&search, &searched.results);
                 viewer
                     .fill_titles(&self.services.watch, &mut searched)
                     .await
@@ -5071,6 +5091,8 @@ impl ClientProtocol {
                         source_codec = plan.source_codec().unwrap_or("unknown"),
                         audio = %decided.audio,
                         subtitle = %decided.subtitle,
+                        subtitle_track = %tracks::subtitle_logged(&planned.descriptor.subtitles, selection.subtitle),
+                        audio_track = %tracks::audio_logged(&planned.descriptor.audio, selection.audio),
                         start_ms = start_ms.unwrap_or(0),
                         ?quality,
                         path = %state.path(),
@@ -5115,78 +5137,35 @@ impl ClientProtocol {
                 display,
                 onward_share,
             } => {
-                // Its breakdown is timed from here, as a start's is (GH #5).
-                let requested = std::time::Instant::now();
-                let playback = self.use_playback(connection, &handle, &session).await?;
-                let display = playback.display_for(display);
-                let caps = PlayCaps::resolve(
-                    state,
-                    playback.capabilities.as_ref(),
-                    display.as_ref(),
-                    self.stream_cap(state, &who),
-                    self.services.uplink.share_of(&handle.0),
+                let asked = ChangeTrack {
+                    handle,
+                    change: TrackChange::Subtitle(subtitle),
+                    bitmap,
+                    position_ms,
+                    display,
                     onward_share,
-                );
-                let quality = playback.quality;
-                let (path, descriptor) = self.describe(&playback.item).await?;
-                let selection = Selection {
-                    audio: playback.selection.audio,
-                    subtitle,
                 };
-                let bitmap = self.bitmap(&who, bitmap).await?;
-                let planned = self
-                    .planned(
-                        state,
-                        (&path, &descriptor),
-                        &caps,
-                        quality,
-                        selection,
-                        bitmap,
-                    )
-                    .await;
-                let plan = planned.plan.clone();
-                let planned_in = requested.elapsed();
-                let (subtitle, (size, file), conversion, keyframes) = self
-                    .prepare(
-                        &handle,
-                        &playback.item,
-                        &planned,
-                        &plan,
-                        quality,
-                        Some(Duration::from_millis(position_ms)),
-                        Some(&playback),
-                        &playback.traced,
-                    )
-                    .await?;
-                let epoch = conversion.as_ref().map_or(0, |c| c.job().epoch);
-                crate::playback::time_restart(
-                    RestartTimes::new(Restart::Subtitle, position_ms, Some(planned_in), keyframes),
-                    requested,
-                    conversion.as_deref(),
-                    playback.item.clone(),
-                );
-                let replaced = self.services.playbacks.change(
-                    &handle,
-                    Changed {
-                        planned: plan.clone(),
-                        selection,
-                        size,
-                        file,
-                        subtitle,
-                        conversion,
-                        source: planned.source,
-                        quality: playback.quality,
-                        display,
-                    },
-                );
-                drop(replaced);
-                tracing::info!(id = %playback.item, epoch, "playback's subtitle changed");
-                Ok(Reply::PlaybackChanged {
-                    plan,
-                    size,
-                    epoch,
-                    wan: wan_verdict(state),
-                })
+                self.change_track(connection, state, &session, &who, asked)
+                    .await
+            }
+            Request::ChangeAudio {
+                handle,
+                audio,
+                bitmap,
+                position_ms,
+                display,
+                onward_share,
+            } => {
+                let asked = ChangeTrack {
+                    handle,
+                    change: TrackChange::Audio(audio),
+                    bitmap,
+                    position_ms,
+                    display,
+                    onward_share,
+                };
+                self.change_track(connection, state, &session, &who, asked)
+                    .await
             }
             Request::ChangeQuality {
                 handle,
@@ -7118,26 +7097,44 @@ impl ClientProtocol {
         };
         // Served the catalog as the person's request is (P9-12).
         tokio::spawn(crate::catalog::scope::carry(async move {
-            let target = match of {
-                NextUpOf::Item { id, scope } => crate::next_up::Target {
-                    id,
-                    scope,
-                    for_: crate::subtitles::AheadFor::Details,
-                },
-                NextUpOf::NextAfter(played) => {
-                    match crate::optimized::ahead::next_episode(catalog.as_ref(), &played).await {
-                        // An episode's pick is the show's, which is known.
-                        Ok(Some(next)) => crate::next_up::Target {
-                            id: next,
-                            scope: played.show_id.to_string(),
-                            for_: crate::subtitles::AheadFor::NextEpisode,
-                        },
-                        Ok(None) => return,
-                        Err(e) => {
-                            tracing::debug!(episode = %played.id, error = %e, "no next episode to work ahead for");
-                            return;
+            let played = match of {
+                NextUpOf::Item { id, scope } => {
+                    let target = crate::next_up::Target {
+                        id,
+                        scope,
+                        for_: crate::subtitles::AheadFor::Details,
+                    };
+                    hook.fire(crate::next_up::NextUp::new(viewer, target, catalog))
+                        .await;
+                    return;
+                }
+                NextUpOf::NextAfter(played) => played,
+                NextUpOf::NextAfterPicked(id) => match catalog.item(&id).await {
+                    Ok(found) => match found.item {
+                        spoolframe_types::Item::Episode(episode) => {
+                            crate::optimized::ahead::Played::from(&episode)
                         }
+                        _ => return,
+                    },
+                    Err(e) => {
+                        tracing::debug!(%id, error = %e, "no episode to work ahead after");
+                        return;
                     }
+                },
+            };
+            let target = match crate::optimized::ahead::next_episode(catalog.as_ref(), &played)
+                .await
+            {
+                // An episode's pick is the show's, which is known.
+                Ok(Some(next)) => crate::next_up::Target {
+                    id: next,
+                    scope: played.show_id.to_string(),
+                    for_: crate::subtitles::AheadFor::NextEpisode,
+                },
+                Ok(None) => return,
+                Err(e) => {
+                    tracing::debug!(episode = %played.id, error = %e, "no next episode to work ahead for");
+                    return;
                 }
             };
             hook.fire(crate::next_up::NextUp::new(viewer, target, catalog))
@@ -8247,6 +8244,175 @@ impl ClientProtocol {
                 .await
                 .map_err(internal),
         }
+    }
+
+    /// `ChangeSubtitle` and `ChangeAudio`: the playback planned again
+    /// with the track asked for, restarted where the viewer is, and the
+    /// pick kept for the series or movie.
+    async fn change_track(
+        &self,
+        connection: &Connection,
+        state: &ConnectionState,
+        session: &SessionId,
+        who: &Who,
+        asked: ChangeTrack,
+    ) -> Result<Reply, Error> {
+        let ChangeTrack {
+            handle,
+            change,
+            bitmap,
+            position_ms,
+            display,
+            onward_share,
+        } = asked;
+        // Its breakdown is timed from here, as a start's is (GH #5).
+        let requested = std::time::Instant::now();
+        let playback = self.use_playback(connection, &handle, session).await?;
+        let display = playback.display_for(display);
+        let caps = PlayCaps::resolve(
+            state,
+            playback.capabilities.as_ref(),
+            display.as_ref(),
+            self.stream_cap(state, who),
+            self.services.uplink.share_of(&handle.0),
+            onward_share,
+        );
+        let quality = playback.quality;
+        let (path, descriptor) = self.describe(&playback.item).await?;
+        let (selection, restart) = change.applied(playback.selection, &descriptor)?;
+        // The SDK asks again for the track already playing when its
+        // timing changes; that re-plan is no pick of the viewer's.
+        let picked = selection != playback.selection;
+        let bitmap = self.bitmap(who, bitmap).await?;
+        let planned = self
+            .planned(
+                state,
+                (&path, &descriptor),
+                &caps,
+                quality,
+                selection,
+                bitmap,
+            )
+            .await;
+        let plan = planned.plan.clone();
+        let planned_in = requested.elapsed();
+        let (subtitle, (size, file), conversion, keyframes) = self
+            .prepare(
+                &handle,
+                &playback.item,
+                &planned,
+                &plan,
+                quality,
+                Some(Duration::from_millis(position_ms)),
+                Some(&playback),
+                &playback.traced,
+            )
+            .await?;
+        let epoch = conversion.as_ref().map_or(0, |c| c.job().epoch);
+        crate::playback::time_restart(
+            RestartTimes::new(restart, position_ms, Some(planned_in), keyframes),
+            requested,
+            conversion.as_deref(),
+            playback.item.clone(),
+        );
+        let replaced = self.services.playbacks.change(
+            &handle,
+            Changed {
+                planned: plan.clone(),
+                selection,
+                size,
+                file,
+                subtitle,
+                conversion,
+                source: planned.source,
+                quality: playback.quality,
+                display,
+            },
+        );
+        drop(replaced);
+        tracing::info!(
+            id = %playback.item,
+            epoch,
+            subtitle_track = %tracks::subtitle_logged(&descriptor.subtitles, selection.subtitle),
+            audio_track = %tracks::audio_logged(&descriptor.audio, selection.audio),
+            "playback's {} changed",
+            restart.as_str()
+        );
+        // The next episode was looked at with the pick before: again,
+        // with this one.
+        if picked
+            && self
+                .remember_pick(who, &playback.item, &descriptor, change, selection)
+                .await
+            && playback.item.kind() == MediaKind::Episode
+        {
+            self.next_up(
+                state,
+                who,
+                NextUpOf::NextAfterPicked(playback.item.clone()),
+                &caps,
+                quality,
+            );
+        }
+        Ok(Reply::PlaybackChanged {
+            plan,
+            size,
+            epoch,
+            wan: wan_verdict(state),
+        })
+    }
+
+    /// A track picked mid-play (`ChangeSubtitle`, `ChangeAudio`) is the
+    /// person's pick for the item's series or movie, as
+    /// `SetTrackOverride` saves it, so a resume or the next episode keeps
+    /// it: a subtitle ("off" when turned off) or an audio track, the
+    /// other part of their pick staying as it was. A paired server's
+    /// user, who may not set a pick here, has none saved. Failing to save
+    /// is logged: the change itself is done. Whether a new pick was saved.
+    async fn remember_pick(
+        &self,
+        who: &Who,
+        id: &MediaId,
+        descriptor: &MediaDescriptor,
+        change: TrackChange,
+        selection: Selection,
+    ) -> bool {
+        if matches!(who, Who::Remote(_)) {
+            return false;
+        }
+        let principal = who.principal();
+        let remembered = async {
+            let scope = self.override_scope(id).await?;
+            let store = self.store();
+            let kept = store
+                .track_override(principal, &scope)
+                .await
+                .map_err(internal)?
+                .unwrap_or_default();
+            let picked = TrackOverride::from_selection(&descriptor.tracks(), selection);
+            let override_ = match change {
+                TrackChange::Subtitle(_) => TrackOverride {
+                    subtitle: picked.subtitle,
+                    ..kept.clone()
+                },
+                TrackChange::Audio(_) => TrackOverride {
+                    audio: picked.audio,
+                    ..kept.clone()
+                },
+            };
+            if override_ == kept {
+                return Ok::<_, Error>(false);
+            }
+            store
+                .set_track_override(principal, &scope, &override_)
+                .await
+                .map_err(internal)?;
+            Ok(true)
+        };
+        remembered.await.unwrap_or_else(|e| {
+            tracing::warn!(%id, error = ?e, "cannot remember a track picked mid-play");
+            false
+        })
     }
 
     /// What a track override for `id` applies to: its show for an episode,
@@ -9653,11 +9819,66 @@ pub(crate) async fn use_playback_checked<T>(
     Ok(using.playback)
 }
 
+/// A track a playing playback is changed to.
+#[derive(Debug, Clone, Copy)]
+enum TrackChange {
+    /// `ChangeSubtitle`'s; `None` turns subtitles off.
+    Subtitle(Option<u32>),
+    /// `ChangeAudio`'s.
+    Audio(u32),
+}
+
+impl TrackChange {
+    /// The playback's `current` selection with this track in it, and the
+    /// restart it times as; an audio track the item lacks is refused.
+    fn applied(
+        self,
+        current: Selection,
+        descriptor: &MediaDescriptor,
+    ) -> Result<(Selection, Restart), Error> {
+        match self {
+            Self::Subtitle(subtitle) => Ok((
+                Selection {
+                    subtitle,
+                    ..current
+                },
+                Restart::Subtitle,
+            )),
+            Self::Audio(audio) => {
+                if descriptor.audio.get(audio as usize).is_none() {
+                    return Err(Error::InvalidInput {
+                        message: format!("the item has no audio track {audio}"),
+                    });
+                }
+                Ok((
+                    Selection {
+                        audio: Some(audio),
+                        ..current
+                    },
+                    Restart::Audio,
+                ))
+            }
+        }
+    }
+}
+
+/// A `ChangeSubtitle` or `ChangeAudio`, as [`ClientProtocol::change_track`]
+/// takes it.
+struct ChangeTrack {
+    handle: PlaybackHandle,
+    change: TrackChange,
+    bitmap: BitmapSubtitles,
+    position_ms: u64,
+    display: Option<spoolframe_types::DisplayCapabilities>,
+    onward_share: Option<u64>,
+}
+
 /// The playback `request` is about, if it is about one.
 fn playback_of(request: &Request) -> Option<&PlaybackHandle> {
     match request {
         Request::UpdatePlaybackProgress { handle, .. }
         | Request::ChangeSubtitle { handle, .. }
+        | Request::ChangeAudio { handle, .. }
         | Request::ChangeQuality { handle, .. }
         | Request::SeekPlayback { handle, .. }
         | Request::StopPlayback { handle }

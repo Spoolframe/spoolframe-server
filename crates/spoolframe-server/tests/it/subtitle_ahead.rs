@@ -323,3 +323,49 @@ async fn an_item_s_details_are_read_once_for_its_read_ahead() {
     client.close().await;
     server.stop().await;
 }
+
+/// A subtitle picked mid-play is the show's pick: the next episode,
+/// looked at before with no subtitle, is looked at again with it and its
+/// subtitle read ahead.
+#[tokio::test]
+async fn a_subtitle_picked_mid_play_is_read_ahead_for_the_next_episode() {
+    let (server, client, session) = ready("subtitle-ahead-picked", Track::Ass).await;
+    let response = client
+        .call(
+            Some(&session),
+            Request::SetTrackPreferences {
+                preferences: TrackPreferences::default(),
+            },
+        )
+        .await;
+    assert_eq!(response, Response::Ok(Reply::Done));
+    let handle = start(&client, &session, episode("12")).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while server.warm_up.counts().files < 1 {
+        assert!(Instant::now() < deadline, "the next up was never told");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(read_ahead(&server), 0.0, "read ahead with subtitles off");
+    let changed = client
+        .call(
+            Some(&session),
+            Request::ChangeSubtitle {
+                handle,
+                subtitle: Some(0),
+                bitmap: BitmapSubtitles::Auto,
+                position_ms: 0,
+                display: None,
+                onward_share: None,
+            },
+        )
+        .await;
+    assert!(
+        matches!(changed, Response::Ok(Reply::PlaybackChanged { .. })),
+        "{changed:?}"
+    );
+    read_ahead_reaches(&server, 1.0).await;
+    let next = start(&client, &session, episode("13")).await;
+    assert_eq!(text_at_once(&client, &session, &next).await, SRT);
+    client.close().await;
+    server.stop().await;
+}

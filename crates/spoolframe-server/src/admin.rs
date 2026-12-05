@@ -399,16 +399,6 @@ impl StatusSource {
         self.told.get().and_then(|told| told.lookup())
     }
 
-    /// The `_spoolframe` TXT record's value for this server (RFC-003).
-    fn dns_record(&self) -> Option<String> {
-        let endpoint = self.endpoint_id.get()?.clone();
-        let descriptor = spoolframe_protocol::dns_record::ConnectionDescriptor {
-            endpoint,
-            pkarr: self.pkarr(),
-        };
-        Some(descriptor.zone_value())
-    }
-
     fn status(&self) -> ServerStatus {
         let detected = self.transcoding.detected();
         let protocol = self.protocol();
@@ -416,14 +406,26 @@ impl StatusSource {
         let encoders = detected.encoders.clone();
         let budget_now = self.jobs.as_ref().map(|jobs| jobs.budget());
         let limits = self.jobs.as_ref().map(|jobs| jobs.limits());
+        // Read once, so the record shows the same key and pkarr server as
+        // the fields beside it.
+        let endpoint_id = self.endpoint_id.get().cloned();
+        let pkarr = self.pkarr();
+        // The `_spoolframe` TXT record's value for this server (RFC-003).
+        let dns_record = endpoint_id.clone().map(|endpoint| {
+            spoolframe_protocol::dns_record::ConnectionDescriptor {
+                endpoint,
+                pkarr: pkarr.clone(),
+            }
+            .zone_value()
+        });
         ServerStatus {
             name: self.name.get(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             revision: revision(BUILD_REVISION),
-            endpoint_id: self.endpoint_id.get().cloned(),
+            endpoint_id,
             fingerprint: self.fingerprint(),
-            pkarr: self.pkarr(),
-            dns_record: self.dns_record(),
+            pkarr,
+            dns_record,
             server_id: self.server_id.to_string(),
             transcoding: TranscodingStatus {
                 video_encoders: encoders.video.iter().map(|e| e.name.clone()).collect(),
