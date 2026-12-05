@@ -439,6 +439,9 @@ pub struct ServerOptions {
     /// Read bitmap subtitles as text with real tesseract (P2-07). Off: the
     /// server cannot.
     pub ocr: bool,
+    /// `subtitles.ocr`; `Always` if left out, as the tests before its
+    /// modes read every picture subtitle as text.
+    pub ocr_mode: spoolframe_server::subtitles::OcrMode,
     /// The tesseract that reads them: the real one, or a stand-in script.
     pub tesseract: PathBuf,
     /// How long failed logins and PINs count; tests of many failures
@@ -557,6 +560,7 @@ impl Default for ServerOptions {
             ffmpeg: PathBuf::from("ffmpeg"),
             real_ffprobe: None,
             ocr: false,
+            ocr_mode: spoolframe_server::subtitles::OcrMode::Always,
             tesseract: PathBuf::from("tesseract"),
             failure_window: spoolframe_server::auth::FAILURE_WINDOW,
             sign_in_lifetime: spoolframe_server::device_sign_in::LIFETIME,
@@ -1029,7 +1033,7 @@ impl TestServer {
             ffprobe,
             decoder(&sandbox),
             &OcrSettings {
-                enabled: true,
+                mode: options.ocr_mode,
                 threads: 2,
                 cache_dir: dir.join("cache").join("subtitles"),
             },

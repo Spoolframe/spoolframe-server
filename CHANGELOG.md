@@ -29,6 +29,34 @@
   for them (at most two at once, at the lowest priority), and the
   OCR metrics (`spoolframe_ocr_queued`, `spoolframe_ocr_total`) count
   only playbacks' tracks.
+- Added, server: `subtitles.ocr` is `"always"`, `"if_not_supported"`
+  (the default) or `"never"`, a live setting. With `if_not_supported`, a
+  device whose decoders draw the track's format (PGS, VobSub, DVB) gets
+  the original track in the stream, with nothing read; every other
+  device gets it read as text. `never` reads nothing, whatever anyone
+  chose. The old `true` and `false` still read, as `always` and `never`,
+  with a hint to write the new value. Whether picture subtitles are
+  offered as text (`ocr_offered`) follows the mode as it changes, and a
+  server started in `never` checks the subtitle decoder's confinement
+  when the mode first leaves it (with `media.sandbox = "required"`, a
+  decoder that fails puts the mode back to `never`).
+- Added, server: each person's picture subtitle choice
+  (`TrackPreferences.subtitles.bitmap`) is `as_text`, `pictures` or
+  the new `if_not_supported`, or is left to the server (`server`, the
+  default, `None` in the SDK). A person's choice wins over
+  `subtitles.ocr`, except in `never`. The web profile offers all four.
+- Deprecated, server: the picture subtitle choice `text`. Every save
+  wrote it, chosen or not, so a kept `text` reads as `server`; `as_text`
+  is the explicit choice now. An older app shows `as_text`,
+  `if_not_supported` and `server` as "read as text". When it saves, its
+  `text` keeps the choice the server has, except `pictures`, which
+  becomes `server`, so its switch from pictures to text still works.
+- Added, protocol: `TrackPreferencesInfo.bitmap_in_effect`, how
+  picture subtitles are shown for the person now: their choice, or with
+  none the server's mode, and `pictures` while nothing is offered as
+  text. A server before this leaves it out. The FFI's
+  `PictureSubtitles.as_text` follows it, so a person with no choice on
+  a server in `always` is shown as reading text.
 - Changed, server: converting a text subtitle (ASS or `mov_text` to
   SubRip or WebVTT, say) logs "converted a subtitle to text" at INFO
   with `secs`, as OCR logs "read a subtitle as text", so both show how

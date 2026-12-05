@@ -1058,7 +1058,9 @@ impl PlaybackDebug {
         };
         // `Auto` is planned as for a viewer who never chose.
         let bitmap = match request.pictures {
-            api::PictureSubtitles::Auto => planner::Bitmap::Preferred(BitmapPreference::default()),
+            api::PictureSubtitles::Auto => {
+                planner::Bitmap::Preferred(self.subtitles.preference(None))
+            }
             api::PictureSubtitles::Text => planner::Bitmap::Text,
             // As the client protocol's `burn_in`: pictures.
             api::PictureSubtitles::BurnIn => planner::Bitmap::Preferred(BitmapPreference::Pictures),

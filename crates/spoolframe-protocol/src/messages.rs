@@ -1904,6 +1904,36 @@ pub struct TrackPreferencesInfo {
     /// `preferences.subtitles.bitmap` has no effect, and apps show that
     /// choice disabled.
     pub ocr_offered: bool,
+    /// How picture subtitles are shown for this user now: their choice,
+    /// or with none the server's `subtitles.ocr`; `pictures` while the
+    /// server reads none as text. `None` from a server before 0.20.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitmap_in_effect: Option<spoolframe_types::BitmapPreference>,
+}
+
+impl TrackPreferencesInfo {
+    /// Whether picture subtitles are read as text for this user on every
+    /// device: as the server says it is now, or, from a server before
+    /// 0.20, as the user chose.
+    pub fn reads_as_text(&self) -> bool {
+        use spoolframe_types::BitmapPreference;
+        match self.bitmap_in_effect {
+            Some(in_effect) => in_effect == BitmapPreference::AsText,
+            None => self.bitmap_choice() == Some(BitmapPreference::AsText),
+        }
+    }
+
+    /// The user's choice for picture subtitles, as an app offers it.
+    /// compat(0.19): a server before 0.20 answers the old `text`, its
+    /// default and what every save wrote, and reads that as text: it is
+    /// `AsText` here. A 0.20 server never sends `text`.
+    pub fn bitmap_choice(&self) -> Option<spoolframe_types::BitmapPreference> {
+        use spoolframe_types::BitmapPreference;
+        match self.preferences.subtitles.bitmap {
+            Some(BitmapPreference::LegacyText) => Some(BitmapPreference::AsText),
+            choice => choice,
+        }
+    }
 }
 
 /// How a user can log in to this server.

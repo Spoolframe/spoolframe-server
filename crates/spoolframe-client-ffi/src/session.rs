@@ -85,7 +85,11 @@ pub struct AccountTie {
 /// The user's picture subtitle choice.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct PictureSubtitles {
-    /// Read as text by the server (the default), else shown as pictures.
+    /// The user's choice; `None` leaves it to the server's mode.
+    pub choice: Option<BitmapPreference>,
+    /// Picture subtitles are read as text for this user now: their
+    /// choice, or the server's mode with none. Kept for apps that offer
+    /// only text or pictures.
     pub as_text: bool,
     /// The server reads picture subtitles as text. When it doesn't, the
     /// choice has no effect: show it disabled.
@@ -379,7 +383,8 @@ impl SpoolSession {
             .call(|s| async move { s.track_preferences().await })
             .await?;
         Ok(PictureSubtitles {
-            as_text: info.preferences.subtitles.bitmap == BitmapPreference::Text,
+            choice: info.bitmap_choice(),
+            as_text: info.reads_as_text(),
             ocr_offered: info.ocr_offered,
         })
     }
@@ -389,11 +394,21 @@ impl SpoolSession {
     /// `set_subtitle_search`: a change made elsewhere in between is lost.
     pub async fn set_picture_subtitles(&self, as_text: bool) -> Result<(), SpoolError> {
         let bitmap = if as_text {
-            BitmapPreference::Text
+            BitmapPreference::AsText
         } else {
             BitmapPreference::Pictures
         };
-        self.call(move |s| async move { s.set_picture_subtitles(bitmap).await })
+        self.set_picture_subtitle_choice(Some(bitmap)).await
+    }
+
+    /// Show picture subtitles as `choice` says, or with `None` as the
+    /// server's mode says, the other track preferences as they are: a
+    /// read and a whole write, as `set_picture_subtitles`.
+    pub async fn set_picture_subtitle_choice(
+        &self,
+        choice: Option<BitmapPreference>,
+    ) -> Result<(), SpoolError> {
+        self.call(move |s| async move { s.set_picture_subtitles(choice).await })
             .await
     }
 

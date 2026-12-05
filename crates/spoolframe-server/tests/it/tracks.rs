@@ -219,6 +219,7 @@ async fn preferences_set_on_one_device_choose_on_another() {
         Response::Ok(Reply::TrackPreferences(TrackPreferencesInfo {
             preferences: always_english(),
             ocr_offered: false,
+            bitmap_in_effect: Some(spoolframe_types::BitmapPreference::Pictures),
         }))
     );
     let chosen = chosen(&tv, &on_tv, &episode("12")).await;

@@ -40,7 +40,7 @@ use spoolframe_media::decode::{self, CueTime};
 use spoolframe_media::ocr::{self, Ocr};
 use spoolframe_media::sandbox::{Priority, Tool};
 use spoolframe_media::{SubtitleKind, SubtitleSource, SubtitleStream, codecs};
-use spoolframe_types::SubtitleFormat;
+use spoolframe_types::{BitmapPreference, SubtitleFormat};
 
 use crate::metrics::Counter;
 use tokio::sync::{Semaphore, watch};
@@ -82,10 +82,68 @@ const MAX_STARTS: usize = 1024;
 /// from the cache moves to now.
 const CACHE_LIMIT: u64 = 512 * 1024 * 1024;
 
+/// When picture subtitles (PGS, VobSub, DVB) are read as text:
+/// `subtitles.ocr`, a live setting. In `Never` nothing is read at all,
+/// whatever anyone asks for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OcrMode {
+    /// Read as text for everyone.
+    Always,
+    /// Shown as pictures on a device that draws their format, read as
+    /// text for the rest.
+    #[default]
+    IfNotSupported,
+    /// Never read: every device gets the pictures, drawn or burned in.
+    Never,
+}
+
+impl OcrMode {
+    /// Its name in the settings.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OcrMode::Always => "always",
+            OcrMode::IfNotSupported => "if_not_supported",
+            OcrMode::Never => "never",
+        }
+    }
+
+    /// The mode named `name`, if any.
+    pub fn from_name(name: &str) -> Option<Self> {
+        [OcrMode::Always, OcrMode::IfNotSupported, OcrMode::Never]
+            .into_iter()
+            .find(|mode| mode.as_str() == name)
+    }
+
+    /// How a person's picture subtitles are shown under this mode: as
+    /// `person` chose, or, with no choice, as the mode says (`Always`:
+    /// text; `IfNotSupported`: pictures where the device draws them). In
+    /// `Never` nothing is read, so every choice is pictures.
+    pub fn preference(self, person: Option<BitmapPreference>) -> BitmapPreference {
+        match (self, BitmapPreference::kept(person)) {
+            (OcrMode::Never, _) => BitmapPreference::Pictures,
+            (_, Some(chosen)) => chosen,
+            (OcrMode::Always, None) => BitmapPreference::AsText,
+            (OcrMode::IfNotSupported, None) => BitmapPreference::IfNotSupported,
+        }
+    }
+
+    fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    fn from_u8(n: u8) -> Self {
+        match n {
+            0 => OcrMode::Always,
+            2 => OcrMode::Never,
+            _ => OcrMode::IfNotSupported,
+        }
+    }
+}
+
 /// `subtitles { … }`, with the defaults filled in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OcrSettings {
-    pub enabled: bool,
+    pub mode: OcrMode,
     pub threads: usize,
     pub cache_dir: PathBuf,
 }
@@ -253,6 +311,10 @@ pub struct TextSource<'a> {
 
 pub struct Subtitles {
     ocr: Ocr,
+    /// What [`Subtitles::ocr`] gives in [`OcrMode::Never`]: no language.
+    no_ocr: Ocr,
+    /// [`OcrMode`], as [`OcrMode::to_u8`]: changed live.
+    mode: std::sync::atomic::AtomicU8,
     ffmpeg: Tool,
     ffprobe: Tool,
     /// The server's own binary, as the subtitle decoder.
@@ -349,11 +411,9 @@ impl Subtitles {
         }
         trim(&settings.cache_dir, CACHE_LIMIT);
         Ok(Self {
-            ocr: if settings.enabled {
-                ocr
-            } else {
-                Ocr::disabled()
-            },
+            ocr,
+            no_ocr: Ocr::disabled(),
+            mode: std::sync::atomic::AtomicU8::new(settings.mode.to_u8()),
             ffmpeg,
             ffprobe,
             decoder,
@@ -404,9 +464,35 @@ impl Subtitles {
         }
     }
 
-    /// What the planner may read as text.
+    /// What the planner may read as text: nothing in [`OcrMode::Never`].
     pub fn ocr(&self) -> &Ocr {
-        &self.ocr
+        match self.mode() {
+            OcrMode::Never => &self.no_ocr,
+            _ => &self.ocr,
+        }
+    }
+
+    /// How picture subtitles are shown to a person who chose `person`,
+    /// under `subtitles.ocr` as it is now ([`OcrMode::preference`]).
+    pub fn preference(&self, person: Option<BitmapPreference>) -> BitmapPreference {
+        self.mode().preference(person)
+    }
+
+    /// `subtitles.ocr` now.
+    pub fn mode(&self) -> OcrMode {
+        OcrMode::from_u8(self.mode.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// `subtitles.ocr` changed: from the next plan on. Tracks being read
+    /// go on to their end.
+    pub fn set_mode(&self, mode: OcrMode) {
+        let was = OcrMode::from_u8(
+            self.mode
+                .swap(mode.to_u8(), std::sync::atomic::Ordering::Relaxed),
+        );
+        if was != mode {
+            tracing::info!(mode = mode.as_str(), "picture subtitles read as text");
+        }
     }
 
     /// When the film at `path` starts ([`ocr::start_time`]): what its
@@ -442,12 +528,12 @@ impl Subtitles {
     pub async fn peek(&self, source: TextSource<'_>) -> TextPeek {
         let how = match source.stream.kind {
             SubtitleKind::Bitmap => {
-                if self.ocr.languages().is_empty() {
+                if self.ocr().languages().is_empty() {
                     return TextPeek::Unavailable(
                         "the server has no text recognition (tesseract)".into(),
                     );
                 }
-                let Some(language) = self.ocr.language_for(source.stream.language.as_deref())
+                let Some(language) = self.ocr().language_for(source.stream.language.as_deref())
                 else {
                     return TextPeek::Unavailable(format!(
                         "the server has no text recognition data for {}",
@@ -509,7 +595,7 @@ impl Subtitles {
         let failed = |reason: String| watch::channel(TextState::Failed(reason)).1;
         let how = match source.stream.kind {
             SubtitleKind::Bitmap => {
-                let Some(language) = self.ocr.language_for(source.stream.language.as_deref())
+                let Some(language) = self.ocr().language_for(source.stream.language.as_deref())
                 else {
                     return failed("no text recognition for this language".into());
                 };
@@ -656,7 +742,7 @@ impl Subtitles {
     pub async fn read_ahead(self: &Arc<Self>, source: TextSource<'_>, for_: AheadFor) -> ReadAhead {
         let how = match source.stream.kind {
             SubtitleKind::Bitmap => {
-                let Some(language) = self.ocr.language_for(source.stream.language.as_deref())
+                let Some(language) = self.ocr().language_for(source.stream.language.as_deref())
                 else {
                     return ReadAhead::Skipped;
                 };
@@ -1299,7 +1385,7 @@ mod tests {
                 Tool::unconfined("ffprobe"),
                 Tool::unconfined("/nonexistent/spoolframe-server"),
                 &OcrSettings {
-                    enabled: false,
+                    mode: OcrMode::Never,
                     threads: 1,
                     cache_dir: dir.join("cache"),
                 },
@@ -1355,7 +1441,7 @@ mod tests {
                 Tool::unconfined("/nonexistent/ffprobe"),
                 Tool::unconfined(decoder),
                 &OcrSettings {
-                    enabled: true,
+                    mode: OcrMode::Always,
                     threads: 1,
                     cache_dir: dir.join("cache"),
                 },
@@ -1584,7 +1670,7 @@ kill -KILL $$
                 Tool::unconfined("ffprobe"),
                 Tool::unconfined("/nonexistent/spoolframe-server"),
                 &OcrSettings {
-                    enabled: false,
+                    mode: OcrMode::Never,
                     threads: 1,
                     cache_dir: dir.join("cache2"),
                 },

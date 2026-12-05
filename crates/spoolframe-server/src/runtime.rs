@@ -50,6 +50,8 @@ pub struct Live {
     pub previews: Option<Arc<Previews>>,
     /// `experimental.index_ahead`.
     pub index_ahead: Option<Arc<crate::index_ahead::IndexAhead>>,
+    /// `subtitles.ocr`.
+    pub subtitles: Option<Arc<crate::subtitles::Subtitles>>,
     /// `artwork.memory_mb`.
     pub artwork: Option<Arc<crate::artwork::ArtworkCache>>,
     /// `auth.oidc` (P3-04).
@@ -576,6 +578,9 @@ impl RuntimeSettings {
         if let Some(ahead) = &live.index_ahead {
             ahead.set_on(config.experimental.index_ahead());
         }
+        if let (Some(subtitles), Ok(mode)) = (&live.subtitles, config.subtitles.ocr_mode()) {
+            subtitles.set_mode(mode);
+        }
         if let Some(federation) = &live.federation {
             federation.set_replica(
                 config.federation.sync_every(),
@@ -908,6 +913,45 @@ mod tests {
             )
             .unwrap();
         assert!(!ahead.on());
+    }
+
+    /// `subtitles.ocr` reaches the running server at once, with no
+    /// restart; a name it does not know is refused.
+    #[tokio::test]
+    async fn the_ocr_mode_reaches_the_running_server_at_once() {
+        use crate::subtitles::{OcrMode, OcrSettings, Subtitles};
+        use spoolframe_media::sandbox::Tool;
+        let (mut settings, dir) = settings(None).await;
+        let subtitles = Arc::new(
+            Subtitles::new(
+                spoolframe_media::ocr::Ocr::disabled(),
+                Tool::unconfined("ffmpeg"),
+                Tool::unconfined("ffprobe"),
+                Tool::unconfined("/nonexistent/spoolframe-server"),
+                &OcrSettings {
+                    mode: OcrMode::IfNotSupported,
+                    threads: 1,
+                    cache_dir: dir.as_ref().join("subtitles"),
+                },
+            )
+            .unwrap(),
+        );
+        settings.live.subtitles = Some(subtitles.clone());
+        let entry = settings
+            .set("subtitles.ocr", &serde_json::json!("never"), "root")
+            .unwrap();
+        assert!(!entry.restart_pending);
+        assert_eq!(subtitles.mode(), OcrMode::Never);
+        settings
+            .set("subtitles.ocr", &serde_json::json!("always"), "root")
+            .unwrap();
+        assert_eq!(subtitles.mode(), OcrMode::Always);
+        assert!(
+            settings
+                .set("subtitles.ocr", &serde_json::json!("sometimes"), "root")
+                .is_err()
+        );
+        assert_eq!(subtitles.mode(), OcrMode::Always);
     }
 
     /// A token file the server cannot read refuses the change that names

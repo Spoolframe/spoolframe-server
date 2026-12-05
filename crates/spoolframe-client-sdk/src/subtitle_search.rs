@@ -68,10 +68,15 @@ impl Session {
         .await
     }
 
-    /// Read picture subtitles (PGS, VobSub, DVB) as text, or show them as
-    /// pictures, by `bitmap`, the others as they are: a read and a whole
-    /// write, with what that loses ([`Session::set_subtitle_search`]).
-    pub async fn set_picture_subtitles(&self, bitmap: BitmapPreference) -> Result<(), SdkError> {
+    /// Read picture subtitles (PGS, VobSub, DVB) as text, show them as
+    /// pictures, or as pictures where the device draws them, by `bitmap`
+    /// (`None`: as the server's `subtitles.ocr` says), the others as they
+    /// are: a read and a whole write, with what that loses
+    /// ([`Session::set_subtitle_search`]).
+    pub async fn set_picture_subtitles(
+        &self,
+        bitmap: Option<BitmapPreference>,
+    ) -> Result<(), SdkError> {
         self.change_track_preferences(|p| p.subtitles.bitmap = bitmap)
             .await
     }

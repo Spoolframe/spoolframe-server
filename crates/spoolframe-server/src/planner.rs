@@ -23,7 +23,10 @@
 //!   when text is wanted and the server can read the track (sent as a
 //!   text subtitle, so the file can still play directly). Text is wanted
 //!   when the client's [`BitmapSubtitles`] mode is `Text`, or for `Auto`
-//!   when the viewer's [`BitmapPreference`] is `Text`.
+//!   when the viewer's [`BitmapPreference`] is `Text`, or `IfNotSupported`
+//!   and the client cannot draw the track's format. The viewer's
+//!   preference is theirs, or the server's `subtitles.ocr` when they have
+//!   none ([`crate::subtitles::OcrMode::preference`]).
 //! - Otherwise (text recognition is off or cannot read the track, or
 //!   pictures are wanted), the client draws the pictures if it can in
 //!   this delivery, and only if it cannot are they burned in.
@@ -276,11 +279,20 @@ fn subtitle_shown(
                 ));
             }
         },
-        Bitmap::Preferred(BitmapPreference::Text) => match text {
+        // The old `text` is no choice, resolved before a plan
+        // ([`crate::subtitles::OcrMode::preference`]); as text, if not.
+        Bitmap::Preferred(BitmapPreference::AsText | BitmapPreference::LegacyText) => match text {
             Ok(to) => Shown::Text { to },
             Err(_) => pictures,
         },
         Bitmap::Preferred(BitmapPreference::Pictures) => pictures,
+        // The device's own drawing where it has one; text, else burned
+        // in, where it has none.
+        Bitmap::Preferred(BitmapPreference::IfNotSupported) => match (native, text) {
+            (true, _) => Shown::Native,
+            (false, Ok(to)) => Shown::Text { to },
+            (false, Err(_)) => Shown::BurnIn,
+        },
     }))
 }
 
@@ -1576,7 +1588,7 @@ mod tests {
             d,
             caps,
             s,
-            Bitmap::Preferred(BitmapPreference::Text),
+            Bitmap::Preferred(BitmapPreference::AsText),
             encoders,
             &Ocr::disabled(),
         )
@@ -2224,7 +2236,7 @@ mod tests {
             share,
             wan,
             picked(1, None),
-            Bitmap::Preferred(BitmapPreference::Text),
+            Bitmap::Preferred(BitmapPreference::AsText),
             &dev_encoders(),
             &Ocr::disabled(),
         )
@@ -2318,7 +2330,7 @@ mod tests {
             Some(60_000_000),
             true,
             picked(1, None),
-            Bitmap::Preferred(BitmapPreference::Text),
+            Bitmap::Preferred(BitmapPreference::AsText),
             &dev_encoders(),
             &Ocr::disabled(),
         );
@@ -2391,7 +2403,7 @@ mod tests {
             None,
             false,
             picked(0, None),
-            Bitmap::Preferred(BitmapPreference::Text),
+            Bitmap::Preferred(BitmapPreference::AsText),
             &dev_encoders(),
             &Ocr::disabled(),
         );
@@ -2439,7 +2451,7 @@ mod tests {
             None,
             false,
             picked(0, None),
-            Bitmap::Preferred(BitmapPreference::Text),
+            Bitmap::Preferred(BitmapPreference::AsText),
             &dev_encoders(),
             &Ocr::disabled(),
         );
@@ -2474,7 +2486,7 @@ mod tests {
             share,
             share.is_some(),
             picked(1, None),
-            Bitmap::Preferred(BitmapPreference::Text),
+            Bitmap::Preferred(BitmapPreference::AsText),
             &dev_encoders(),
             &Ocr::disabled(),
         )
@@ -2494,7 +2506,7 @@ mod tests {
                 None,
                 true,
                 picked(1, None),
-                Bitmap::Preferred(BitmapPreference::Text),
+                Bitmap::Preferred(BitmapPreference::AsText),
                 &dev_encoders(),
                 &Ocr::disabled(),
             )
@@ -3315,7 +3327,7 @@ mod tests {
             None,
             wan,
             picked(1, None),
-            Bitmap::Preferred(BitmapPreference::Text),
+            Bitmap::Preferred(BitmapPreference::AsText),
             &gpu_encoders(
                 &[
                     (VideoCodec::Hevc, "hevc_vaapi"),
@@ -3725,7 +3737,7 @@ mod tests {
             &dts_aac_pgs(),
             &caps(),
             picked(1, Some(0)),
-            Bitmap::Preferred(BitmapPreference::Text),
+            Bitmap::Preferred(BitmapPreference::AsText),
             &english(),
         );
         assert_eq!(direct_subtitle(plan), sent_as_srt());
@@ -3748,12 +3760,12 @@ mod tests {
     }
 
     #[test]
-    fn the_default_preference_reads_a_pgs_even_for_a_client_that_draws_it() {
+    fn as_text_reads_a_pgs_even_for_a_client_that_draws_it() {
         let plan = with_mode(
             &dts_aac_pgs(),
             &caps_that_draw_pgs(),
             picked(1, Some(0)),
-            Bitmap::Preferred(BitmapPreference::default()),
+            Bitmap::Preferred(BitmapPreference::AsText),
             &english(),
         );
         assert_eq!(direct_subtitle(plan), sent_as_srt());
@@ -3802,7 +3814,7 @@ mod tests {
             &dts_aac_pgs(),
             &caps_that_draw_pgs(),
             picked(1, Some(0)),
-            Bitmap::Preferred(BitmapPreference::Text),
+            Bitmap::Preferred(BitmapPreference::AsText),
             &Ocr::disabled(),
         );
         assert_eq!(direct_subtitle(plan), drawn_by_the_client());
@@ -3858,7 +3870,7 @@ mod tests {
                 &french,
                 &caps(),
                 picked(1, Some(0)),
-                Bitmap::Preferred(BitmapPreference::Text),
+                Bitmap::Preferred(BitmapPreference::AsText),
                 &english(),
             )),
             ["subtitle 0: pgs not supported"]
@@ -3926,7 +3938,7 @@ mod tests {
             &dts_aac_pgs(),
             &caps_that_can_burn_in(),
             picked(1, Some(0)),
-            Bitmap::Preferred(BitmapPreference::Text),
+            Bitmap::Preferred(BitmapPreference::AsText),
             &Ocr::disabled(),
         ));
         assert!(matches!(video, ConvertedVideo::Encode { .. }), "{video:?}");
@@ -3952,7 +3964,7 @@ mod tests {
             &dts_aac_pgs(),
             &caps,
             picked(0, Some(0)),
-            Bitmap::Preferred(BitmapPreference::Text),
+            Bitmap::Preferred(BitmapPreference::AsText),
             &english(),
         ));
         assert_eq!(
@@ -3992,6 +4004,74 @@ mod tests {
         }
     }
 
+    /// How a planned PGS track is shown: "pictures" (the client draws
+    /// it), "text" (read as text) or "burned in".
+    fn pgs_shown(plan: PlaybackPlan) -> &'static str {
+        match plan {
+            PlaybackPlan::Direct {
+                subtitle: Some(PlannedSubtitle { format, .. }),
+                ..
+            } => match format {
+                SubtitleFormat::Pgs => "pictures",
+                _ => "text",
+            },
+            PlaybackPlan::Converted {
+                subtitle: Some(ConvertedSubtitle { action, .. }),
+                ..
+            } => match action {
+                SubtitleAction::BurnIn { .. } => "burned in",
+                SubtitleAction::Ocr { .. } => "text",
+                other => panic!("a PGS track {other:?}"),
+            },
+            other => panic!("no subtitle planned: {other:?}"),
+        }
+    }
+
+    /// Every server mode, each person's choice (none: the server's), on
+    /// a device that draws PGS and one that does not: the person's choice
+    /// wins, except in `never`, where nothing is read.
+    #[test]
+    fn every_mode_choice_and_device_shows_pictures_as_the_rules_say() {
+        use crate::subtitles::OcrMode::{self, Always, IfNotSupported, Never};
+        use BitmapPreference as P;
+        // (mode, choice, on a device that draws PGS, on one that does not)
+        let table: [(OcrMode, Option<P>, &str, &str); 12] = [
+            (Always, None, "text", "text"),
+            (Always, Some(P::Pictures), "pictures", "burned in"),
+            (Always, Some(P::IfNotSupported), "pictures", "text"),
+            (Always, Some(P::AsText), "text", "text"),
+            (IfNotSupported, None, "pictures", "text"),
+            (IfNotSupported, Some(P::Pictures), "pictures", "burned in"),
+            (IfNotSupported, Some(P::IfNotSupported), "pictures", "text"),
+            (IfNotSupported, Some(P::AsText), "text", "text"),
+            (Never, None, "pictures", "burned in"),
+            (Never, Some(P::Pictures), "pictures", "burned in"),
+            (Never, Some(P::IfNotSupported), "pictures", "burned in"),
+            (Never, Some(P::AsText), "pictures", "burned in"),
+        ];
+        for (mode, choice, drawn, not_drawn) in table {
+            let bitmap = Bitmap::Preferred(mode.preference(choice));
+            let draws = ClientCapabilities {
+                subtitles: [SubtitleFormat::Srt, SubtitleFormat::Pgs].into(),
+                ..caps_that_can_burn_in()
+            };
+            let shown = |caps: &ClientCapabilities| {
+                pgs_shown(with_mode(
+                    &dts_aac_pgs(),
+                    caps,
+                    picked(1, Some(0)),
+                    bitmap,
+                    &english(),
+                ))
+            };
+            assert_eq!(
+                (shown(&draws), shown(&caps_that_can_burn_in())),
+                (drawn, not_drawn),
+                "{mode:?} with {choice:?}"
+            );
+        }
+    }
+
     #[test]
     fn text_reads_vobsub_and_dvb_for_a_client_that_draws_neither() {
         for codec in ["dvd_subtitle", "dvb_subtitle"] {
@@ -4013,7 +4093,7 @@ mod tests {
                 &with_bitmap(codec, "eng"),
                 &caps_that_can_burn_in(),
                 picked(1, Some(0)),
-                Bitmap::Preferred(BitmapPreference::Text),
+                Bitmap::Preferred(BitmapPreference::AsText),
                 &english(),
             );
             assert_eq!(direct_subtitle(plan), sent_as_srt(), "{codec}");
@@ -4035,7 +4115,7 @@ mod tests {
                 &with_bitmap(codec, "eng"),
                 &caps,
                 picked(1, Some(0)),
-                Bitmap::Preferred(BitmapPreference::Text),
+                Bitmap::Preferred(BitmapPreference::AsText),
                 &english(),
             ));
             assert!(matches!(video, ConvertedVideo::Copy { .. }), "{video:?}");
@@ -4061,7 +4141,7 @@ mod tests {
                 &french,
                 &caps_that_can_burn_in(),
                 picked(1, Some(0)),
-                Bitmap::Preferred(BitmapPreference::Text),
+                Bitmap::Preferred(BitmapPreference::AsText),
                 &english(),
             ));
             assert!(matches!(video, ConvertedVideo::Encode { .. }), "{video:?}");
@@ -4125,7 +4205,7 @@ mod tests {
             &file,
             &caps(),
             picked(1, Some(1)),
-            Bitmap::Preferred(BitmapPreference::Text),
+            Bitmap::Preferred(BitmapPreference::AsText),
             &Ocr::disabled(),
         );
         assert_eq!(

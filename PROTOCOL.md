@@ -1898,22 +1898,50 @@ ranges that both hold the address, the longer prefix decides, and
 ## Picture subtitles
 
 Each user chooses how picture subtitles (PGS, VobSub, DVB) are shown, in
-`TrackPreferences`: `subtitles.bitmap` is `"text"` (read as text by the
-server, the default) or `"pictures"`. The choice is per user, so it is
-the same on every device. An unknown value reads as `"text"`.
+`TrackPreferences`: `subtitles.bitmap` is `"as_text"` (read as text by
+the server, even on a device that draws the track), `"pictures"`,
+`"if_not_supported"` (pictures on a device that draws the track's
+format, text on the rest) or `"server"` (no choice: the server's
+`subtitles.ocr` decides). `"server"` is the default. The choice is per
+user, so it is the same on every device. In the SDK the field is
+`Option<BitmapPreference>`, `None` for `"server"`.
 
-The server applies it when a `PlaybackPlan`, `StartPlayback` or
-`ChangeSubtitle` request has `bitmap: "auto"`:
+Deprecated since 0.20: `"text"`. Every save before 0.20 wrote it,
+chosen or not. Kept from before, it reads as `"server"`, and the server
+answers `"server"` from then on. Sent by an older app (its save of the
+preferences), it leaves the choice the server keeps as it is, except
+`"pictures"`, which becomes `"server"`: the old app's switch from
+pictures to text. `null` and a value the server does not know read as
+`"server"`. A client before 0.20 knows only `"pictures"` and `"text"`
+and reads every other value as `"text"`: it shows `"as_text"`,
+`"if_not_supported"` and `"server"` as "read as text". The SDK reads a
+`"text"` as `BitmapPreference::LegacyText`, which no app offers.
+
+The server's `subtitles.ocr` is `"always"`, `"if_not_supported"` (the
+default) or `"never"`. With no choice (`"server"`), `always` reads as
+`as_text` and `if_not_supported` as `if_not_supported`. A user's own choice
+wins, except in `never`: nothing is read then, and every choice is
+`pictures`.
+
+The server applies it when a `PlaybackPlan`, `StartPlayback`,
+`ChangeSubtitle`, `ChangeAudio` or `ChangeQuality` request has
+`bitmap: "auto"`:
 
 | Preference | The server reads the track | Else |
 |---|---|---|
-| `text` | sent as SubRip or WebVTT (`ocr`) | drawn by the client if it can, else burned in |
+| `as_text` | sent as SubRip or WebVTT (`ocr`) | drawn by the client if it can, else burned in |
+| `if_not_supported` | drawn by a client whose `subtitles` capabilities have the track's format; sent as SubRip or WebVTT (`ocr`) to the rest | drawn by the client if it can, else burned in |
 | `pictures` | not used | drawn by the client if it can, else burned in |
 
-The server cannot read a track when `subtitles.ocr` is off, when
+"Drawn by the client" is the original track in the stream: `pgs`,
+`vob_sub` or `dvb_sub` `embedded` in a direct plan. No capability is new:
+`if_not_supported` reads the `subtitles` formats the client already
+sends.
+
+The server cannot read a track when `subtitles.ocr` is `never`, when
 tesseract has no data for the track's language, or when the client takes
-neither SubRip nor WebVTT. With `subtitles.ocr` off the preference has
-no effect. A request with `bitmap: "text"` still gets text, whatever the
+neither SubRip nor WebVTT. In `never` the preference has no effect. A
+request with `bitmap: "text"` still gets text, whatever the
 preference, or the plan is `Unsupported` if the server cannot read the
 track. A request with `bitmap: "burn_in"` is planned as `pictures`: the
 pictures are burned in only if the client cannot draw them.
@@ -1936,14 +1964,29 @@ its format and delivery: `pgs` `embedded` is drawn by the client, and
 `SubtitleAction` of `copy`, `convert`, `burn_in` or `ocr`.
 
 `GetTrackPreferences` answers `TrackPreferences { preferences,
-ocr_offered }` (`TrackPreferencesInfo`). `ocr_offered` is true when
-`subtitles.ocr` is on and tesseract has at least one language. When it
+ocr_offered, bitmap_in_effect }` (`TrackPreferencesInfo`). `ocr_offered`
+is true when `subtitles.ocr` is not `never` and tesseract has at least
+one language. `bitmap_in_effect` (0.20) is how picture subtitles are
+shown for the user now: their choice, or with `"server"` the server's
+mode (`always` as `"as_text"`), and `"pictures"` while `ocr_offered` is
+false; a server before 0.20 leaves it out. An app showing one switch
+for "read as text" shows it on when this is `"as_text"`. When it
 is false, apps show the picture-subtitle choice disabled, because
 pictures are shown whatever it says. The admin API's
 `me.trackPreferences` answers the same, as `{ preferences, ocrOffered }`.
 `SetTrackPreferences` and `me.setTrackPreferences` take the bare
 preferences. The SDK's `Session::track_preferences` returns
-`TrackPreferencesInfo`.
+`TrackPreferencesInfo`: its `reads_as_text()` reads `bitmap_in_effect`,
+or the choice from a server before 0.20, and its `bitmap_choice()`
+gives that server's `"text"` as `AsText`.
+
+The server reads a picture track as text ahead of a play, so a plan
+with `ocr` seldom waits for it: every picture track in the background
+(unless `subtitles.ocr` is `never`), and the subtitles a play on this
+device would read as text when an `Item` of a film or an episode is
+asked for, and, as an episode starts, those of the show's next episode
+(`subtitles.read_ahead`). Nothing in the protocol changes for it, and
+a playback never waits on work done ahead.
 
 `audio.languages` and `subtitles.languages` hold ISO 639 codes in order.
 Audio also takes `original`, the file's default track's language, and
@@ -3341,10 +3384,12 @@ Tracks are named by their place in the item's `Tracks`: `audio[i]`,
 - `left_out`: the subtitles a download would leave out, each `{
   subtitle, reason }`, `reason` said to the user as it is: picture
   subtitles (PGS, VobSub) in an Apple file when the user's PX-13 choice
-  (`TrackPreferences.subtitles.bitmap`) is `pictures`, or when it is
-  `text` and the server cannot read their language; subtitles that no
-  file can carry (teletext, say). With `text`, picture subtitles are
-  read as text into `mov_text`. They are never burned in.
+  (`TrackPreferences.subtitles.bitmap`, as `subtitles.ocr` resolves
+  it) is `pictures`, or when it is `as_text` or `if_not_supported` and
+  the server cannot read their language; subtitles that no file can carry
+  (teletext, say). With `as_text` or `if_not_supported` (no device draws
+  pictures from an MP4), picture subtitles are read as text into
+  `mov_text`. They are never burned in.
 
 `PrepareDownload`'s `source` is `{ type: original }` or `{ type:
 profile, name }`; its `tracks` `{ type: all }` or `{ type: chosen,

@@ -491,7 +491,11 @@ fn subtitle(
                  subtitles they are read as text"
                     .into(),
             ),
-            BitmapPreference::Text => match ocr.language_for(stream.language.as_deref()) {
+            // An MP4 never carries pictures: no device draws them from
+            // one, so "if not supported" reads them as text.
+            BitmapPreference::AsText
+            | BitmapPreference::IfNotSupported
+            | BitmapPreference::LegacyText => match ocr.language_for(stream.language.as_deref()) {
                 Some(_) => Subtitle::ReadAsText,
                 None => Subtitle::LeftOut(
                     "picture subtitles are not carried in an MP4 file, and the server cannot \
@@ -832,7 +836,17 @@ mod tests {
     #[test]
     fn apple_reads_picture_subtitles_as_text_when_text_is_chosen() {
         assert_eq!(
-            ways(DeviceClass::Apple, BitmapPreference::Text, "eng"),
+            ways(DeviceClass::Apple, BitmapPreference::AsText, "eng"),
+            [(0, Subtitle::Written), (1, Subtitle::ReadAsText)]
+        );
+    }
+
+    /// No device draws pictures from an MP4, so "if not supported"
+    /// reads them as text for Apple's.
+    #[test]
+    fn apple_reads_picture_subtitles_as_text_if_not_supported() {
+        assert_eq!(
+            ways(DeviceClass::Apple, BitmapPreference::IfNotSupported, "eng"),
             [(0, Subtitle::Written), (1, Subtitle::ReadAsText)]
         );
     }
@@ -845,7 +859,7 @@ mod tests {
 
     #[test]
     fn apple_leaves_picture_subtitles_out_in_a_language_it_cannot_read() {
-        let ways = ways(DeviceClass::Apple, BitmapPreference::Text, "jpn");
+        let ways = ways(DeviceClass::Apple, BitmapPreference::AsText, "jpn");
         assert!(left_out(&ways[1].1), "{ways:?}");
     }
 

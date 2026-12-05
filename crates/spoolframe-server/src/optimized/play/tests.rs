@@ -159,7 +159,7 @@ fn planner(
             None,
             false,
             selection,
-            Bitmap::Preferred(BitmapPreference::Text),
+            Bitmap::Preferred(BitmapPreference::AsText),
             &Encoders::software_baseline(),
             &Ocr::disabled(),
         )

@@ -1102,10 +1102,12 @@ impl MediaConfig {
 #[derive(Debug, Clone, Default, Uclicious)]
 #[ucl(skip_builder, deny_unknown_fields)]
 pub struct SubtitlesConfig {
-    /// Read bitmap subtitles as text; on if left out (it is off anyway
-    /// without tesseract).
-    #[ucl(default)]
-    pub ocr: Option<bool>,
+    /// When bitmap subtitles are read as text: `always`,
+    /// `if_not_supported` or `never` ([`crate::subtitles::OcrMode`]);
+    /// `if_not_supported` if left out. A live setting. The old `true` and
+    /// `false` still read, as `always` and `never`.
+    #[ucl(default, map = "ocr_setting")]
+    pub ocr: Option<OcrSetting>,
     /// tesseract processes at once; half the CPUs if left out.
     #[ucl(default)]
     pub ocr_threads: Option<u32>,
@@ -1134,7 +1136,43 @@ pub struct SubtitlesConfig {
     pub daily_limit_per_peer: Option<u32>,
 }
 
+/// `subtitles.ocr` as written: a mode's name, or the old switch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OcrSetting {
+    Mode(String),
+    /// compat(0.18): `ocr = true` / `false`, before the three modes. The
+    /// layers rewrite it as `always` / `never` as they are read
+    /// ([`layers`]); a config read without them comes here.
+    Switch(bool),
+}
+
+fn ocr_setting(object: uclicious::ObjectRef) -> Result<Option<OcrSetting>, uclicious::ObjectError> {
+    if let Some(on) = object.as_bool() {
+        return Ok(Some(OcrSetting::Switch(on)));
+    }
+    let name: String = uclicious::FromObject::try_from(object)?;
+    Ok(Some(OcrSetting::Mode(name)))
+}
+
 impl SubtitlesConfig {
+    /// `subtitles.ocr`.
+    pub fn ocr_mode(&self) -> Result<crate::subtitles::OcrMode, ConfigError> {
+        use crate::subtitles::OcrMode;
+        match &self.ocr {
+            None => Ok(OcrMode::default()),
+            Some(OcrSetting::Switch(true)) => Ok(OcrMode::Always),
+            Some(OcrSetting::Switch(false)) => Ok(OcrMode::Never),
+            Some(OcrSetting::Mode(name)) => {
+                OcrMode::from_name(name).ok_or_else(|| ConfigError::Invalid {
+                    key: "subtitles.ocr",
+                    message: format!(
+                        "{name:?}: expected \"always\", \"if_not_supported\" or \"never\""
+                    ),
+                })
+            }
+        }
+    }
+
     /// Subtitle sync's settings (PX-03): its files in `state_dir`.
     pub fn sync_settings(&self, state_dir: &Path) -> Result<SyncSettings, ConfigError> {
         let at_once = match self.sync_at_once {
@@ -1159,14 +1197,15 @@ impl SubtitlesConfig {
             Some(0) => {
                 return Err(ConfigError::Invalid {
                     key: "subtitles.ocr_threads",
-                    message: "0 would never read anything; use at least 1, or ocr = false".into(),
+                    message: "0 would never read anything; use at least 1, or ocr = \"never\""
+                        .into(),
                 });
             }
             Some(n) => n as usize,
             None => std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1)),
         };
         Ok(OcrSettings {
-            enabled: self.ocr.unwrap_or(true),
+            mode: self.ocr_mode()?,
             threads,
             cache_dir: self
                 .cache_dir
@@ -3591,7 +3630,7 @@ mod tests {
             .subtitles
             .ocr_settings(Path::new("/var/lib/sf"))
             .unwrap();
-        assert!(ocr.enabled);
+        assert_eq!(ocr.mode, crate::subtitles::OcrMode::IfNotSupported);
         assert!(ocr.threads >= 1);
         assert_eq!(ocr.cache_dir, PathBuf::from("/var/lib/sf/cache/subtitles"));
         assert_eq!(config.media.tesseract(), PathBuf::from("tesseract"));
@@ -3642,7 +3681,7 @@ mod tests {
         .subtitles
         .ocr_settings(Path::new("/s"))
         .unwrap();
-        assert!(!off.enabled);
+        assert_eq!(off.mode, crate::subtitles::OcrMode::Never);
         assert_eq!(off.threads, 2);
     }
 

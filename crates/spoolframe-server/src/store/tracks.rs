@@ -2,7 +2,7 @@
 //! played" row's preferences. The choosing is in `crate::tracks` and
 //! `crate::playlists`; this is storage.
 
-use spoolframe_types::{RecentlyPlayedPreferences, TrackPreferences};
+use spoolframe_types::{BitmapPreference, RecentlyPlayedPreferences, TrackPreferences};
 
 use super::{Store, StoreError};
 use crate::principal::Principal;
@@ -117,21 +117,36 @@ impl Store {
         Ok(())
     }
 
-    /// The principal's preferences; the defaults if they set none.
+    /// The principal's preferences; the defaults if they set none. A
+    /// picture subtitle choice kept as the deprecated `text` (every save
+    /// before 0.20 wrote it) is no choice.
     pub async fn track_preferences(
         &self,
         principal: Principal,
     ) -> Result<TrackPreferences, StoreError> {
-        self.preference_doc(PreferenceTable::Tracks, principal)
-            .await
+        let mut preferences: TrackPreferences = self
+            .preference_doc(PreferenceTable::Tracks, principal)
+            .await?;
+        preferences.subtitles.bitmap = BitmapPreference::kept(preferences.subtitles.bitmap);
+        Ok(preferences)
     }
 
+    /// Keep `preferences`, from any app or the web. compat(0.19): an app
+    /// before 0.20 writes its picture subtitle choice as `text`, whatever
+    /// it shows; the choice kept stays, but pictures becomes no choice
+    /// ([`BitmapPreference::merged`]).
     pub async fn set_track_preferences(
         &self,
         principal: Principal,
         preferences: &TrackPreferences,
     ) -> Result<(), StoreError> {
-        self.set_preference_doc(PreferenceTable::Tracks, principal, preferences)
+        let mut preferences = preferences.clone();
+        if preferences.subtitles.bitmap == Some(BitmapPreference::LegacyText) {
+            let kept = self.track_preferences(principal).await?.subtitles.bitmap;
+            preferences.subtitles.bitmap =
+                BitmapPreference::merged(preferences.subtitles.bitmap, kept);
+        }
+        self.set_preference_doc(PreferenceTable::Tracks, principal, &preferences)
             .await
     }
 
@@ -282,6 +297,64 @@ mod tests {
         expected.subtitles.languages = vec!["eng".into()];
         expected.subtitles.sdh = spoolframe_types::SdhPreference::Avoid;
         assert_eq!(store.track_preferences(ALICE).await.unwrap(), expected);
+    }
+
+    /// compat(0.19): a row saved before 0.20 has picture subtitles as
+    /// "text", which every save wrote whether or not the person chose
+    /// it: it is read as no choice, so the server's mode decides (its
+    /// default, pictures where the device draws them), not always text.
+    #[tokio::test]
+    async fn a_stored_text_choice_is_left_to_the_servers_mode() {
+        use crate::subtitles::OcrMode;
+        use spoolframe_types::BitmapPreference;
+        let store = test_store("track-preferences-stored-text").await;
+        plant_preferences(
+            &store,
+            ALICE,
+            r#"{"audio":{"languages":[],"avoid":[]},
+                "subtitles":{"mode":"always","languages":["eng"],"sdh":"accept",
+                             "bitmap":"text","forced":"accept"}}"#,
+        )
+        .await;
+        let read = store.track_preferences(ALICE).await.unwrap();
+        assert_eq!(read.subtitles.bitmap, None);
+        assert_eq!(
+            OcrMode::IfNotSupported.preference(read.subtitles.bitmap),
+            BitmapPreference::IfNotSupported
+        );
+    }
+
+    /// compat(0.19): an app before 0.20 saving its preferences writes
+    /// "text" whatever it shows: the choice kept stays (as text, if not
+    /// supported, the server's), except pictures, which becomes the
+    /// server's (the old app's toggle away from pictures).
+    #[tokio::test]
+    async fn an_old_apps_text_keeps_the_choice_but_pictures() {
+        use spoolframe_types::BitmapPreference as P;
+        let store = test_store("track-preferences-old-text").await;
+        for (kept, wanted) in [
+            (Some(P::AsText), Some(P::AsText)),
+            (Some(P::IfNotSupported), Some(P::IfNotSupported)),
+            (None, None),
+            (Some(P::Pictures), None),
+        ] {
+            let mut preferences = TrackPreferences::default();
+            preferences.subtitles.bitmap = kept;
+            store
+                .set_track_preferences(ALICE, &preferences)
+                .await
+                .unwrap();
+            preferences.subtitles.bitmap = Some(P::LegacyText);
+            preferences.subtitles.languages = vec!["jpn".into()];
+            store
+                .set_track_preferences(ALICE, &preferences)
+                .await
+                .unwrap();
+            let read = store.track_preferences(ALICE).await.unwrap();
+            assert_eq!(read.subtitles.bitmap, wanted, "{kept:?}");
+            // The rest of the write is kept as it came.
+            assert_eq!(read.subtitles.languages, ["jpn"]);
+        }
     }
 
     #[tokio::test]

@@ -692,6 +692,7 @@ fn every_reply_round_trips() {
         Reply::TrackPreferences(TrackPreferencesInfo {
             preferences: TrackPreferences::default(),
             ocr_offered: true,
+            bitmap_in_effect: Some(spoolframe_types::BitmapPreference::IfNotSupported),
         }),
         Reply::Subtitle {
             format: SubtitleFormat::Srt,
@@ -5089,4 +5090,74 @@ fn logged_in_says_already_granted_only_when_it_is() {
     assert!(keys(&reply(true)).contains(&"already_granted".to_owned()));
     let older = codec::encode(&reply(false)).unwrap();
     assert_eq!(codec::decode::<Reply>(&older).unwrap(), reply(false));
+}
+
+/// compat(0.19): an app before 0.20 writes its picture subtitle choice
+/// as "text", which every save wrote whether chosen or not: the request
+/// reaches the server with that marked, for the server to merge with the
+/// choice it keeps.
+#[test]
+fn an_old_apps_text_choice_arrives_as_no_choice() {
+    let mut old = serde_json::to_value(Request::SetTrackPreferences {
+        preferences: TrackPreferences::default(),
+    })
+    .unwrap();
+    let shown = old.to_string();
+    let bitmap = [
+        "/SetTrackPreferences/preferences/subtitles/bitmap",
+        "/preferences/subtitles/bitmap",
+    ]
+    .into_iter()
+    .find(|at| old.pointer(at).is_some())
+    .unwrap_or_else(|| panic!("no bitmap in {shown}"));
+    *old.pointer_mut(bitmap).unwrap() = "text".into();
+    let bytes = codec::encode(&old).unwrap();
+    match codec::decode::<Request>(&bytes).unwrap() {
+        Request::SetTrackPreferences { preferences } => {
+            assert_eq!(
+                preferences.subtitles.bitmap,
+                Some(spoolframe_types::BitmapPreference::LegacyText)
+            )
+        }
+        other => panic!("not preferences: {other:?}"),
+    }
+}
+
+/// Whether an app shows picture subtitles as read as text follows what
+/// the server says is in effect: text for a user with no choice on a
+/// server that reads everything, pictures for one who chose text on a
+/// server that reads none; from a server before 0.20, the choice.
+#[test]
+fn reads_as_text_is_what_the_server_says_is_in_effect() {
+    use spoolframe_types::BitmapPreference as P;
+    let info = |choice, in_effect| TrackPreferencesInfo {
+        preferences: {
+            let mut p = TrackPreferences::default();
+            p.subtitles.bitmap = choice;
+            p
+        },
+        ocr_offered: true,
+        bitmap_in_effect: in_effect,
+    };
+    assert!(info(None, Some(P::AsText)).reads_as_text());
+    assert!(!info(Some(P::AsText), Some(P::Pictures)).reads_as_text());
+    assert!(info(Some(P::AsText), None).reads_as_text());
+    assert!(!info(None, None).reads_as_text());
+}
+
+/// A server before 0.20 answers its default, the old `text`, and no
+/// `bitmap_in_effect`; it reads picture subtitles as text for that user,
+/// so an app shows them as read as text, chosen as `as_text`.
+#[test]
+fn a_pre_0_20_servers_text_reads_as_text() {
+    use spoolframe_types::BitmapPreference as P;
+    let mut old = serde_json::json!({
+        "preferences": serde_json::to_value(TrackPreferences::default()).unwrap(),
+        "ocr_offered": true,
+    });
+    old["preferences"]["subtitles"]["bitmap"] = "text".into();
+    let info: TrackPreferencesInfo = serde_json::from_value(old).unwrap();
+    assert_eq!(info.bitmap_in_effect, None);
+    assert!(info.reads_as_text());
+    assert_eq!(info.bitmap_choice(), Some(P::AsText));
 }

@@ -979,7 +979,7 @@ async fn track_preferences_round_trip_and_choose() {
     assert!(!read.ocr_offered, "this server has no text recognition");
     let mut preferences = read.preferences;
     preferences.subtitles.mode = SubtitleMode::Off;
-    preferences.subtitles.bitmap = BitmapPreference::Pictures;
+    preferences.subtitles.bitmap = Some(BitmapPreference::Pictures);
     alice.set_track_preferences(&preferences).await.unwrap();
     assert_eq!(
         alice.track_preferences().await.unwrap().preferences,
@@ -1009,7 +1009,7 @@ async fn the_subtitle_search_preferences_change_alone() {
     preferences.audio.languages = vec!["jpn".into()];
     preferences.subtitles.mode = SubtitleMode::Always;
     preferences.subtitles.languages = vec!["eng".into()];
-    preferences.subtitles.bitmap = BitmapPreference::Pictures;
+    preferences.subtitles.bitmap = Some(BitmapPreference::Pictures);
     alice.set_track_preferences(&preferences).await.unwrap();
 
     alice
@@ -1038,14 +1038,21 @@ async fn the_picture_subtitle_preference_changes_alone() {
     preferences.audio.languages = vec!["jpn".into()];
     preferences.subtitles.mode = SubtitleMode::Always;
     preferences.subtitles.sdh = SdhPreference::Only;
-    preferences.subtitles.bitmap = BitmapPreference::Pictures;
+    preferences.subtitles.bitmap = Some(BitmapPreference::Pictures);
     alice.set_track_preferences(&preferences).await.unwrap();
 
     alice
-        .set_picture_subtitles(BitmapPreference::Text)
+        .set_picture_subtitles(Some(BitmapPreference::IfNotSupported))
         .await
         .unwrap();
-    preferences.subtitles.bitmap = BitmapPreference::Text;
+    preferences.subtitles.bitmap = Some(BitmapPreference::IfNotSupported);
+    assert_eq!(
+        alice.track_preferences().await.unwrap().preferences,
+        preferences
+    );
+    // Back to the server's mode.
+    alice.set_picture_subtitles(None).await.unwrap();
+    preferences.subtitles.bitmap = None;
     assert_eq!(
         alice.track_preferences().await.unwrap().preferences,
         preferences

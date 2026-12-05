@@ -28,7 +28,7 @@ fn subtitles(dir: &Path) -> Arc<Subtitles> {
             Tool::unconfined("/nonexistent/ffprobe"),
             support::decoder(&sandbox),
             &OcrSettings {
-                enabled: true,
+                mode: spoolframe_server::subtitles::OcrMode::Always,
                 threads: 1,
                 cache_dir: dir.join("cache").join("subtitles"),
             },

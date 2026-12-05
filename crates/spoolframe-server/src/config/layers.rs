@@ -155,6 +155,21 @@ pub const RETIRED: [(&str, Retired); 4] = [
     ),
 ];
 
+/// compat(0.18): `subtitles.ocr` was a switch before its three modes:
+/// `true` is read as `always` and `false` as `never`, and rewritten so in
+/// the runtime layer the next time it is written, with a hint each.
+fn upgrade_values(table: &mut Table, place: &str, notes: &mut Vec<String>) {
+    const KEY: &str = "subtitles.ocr";
+    let Some(Value::Bool(on)) = tree::get(table, KEY).cloned() else {
+        return;
+    };
+    let mode = if on { "always" } else { "never" };
+    tree::set(table, KEY, Value::String(mode.into()));
+    notes.push(format!(
+        "{KEY} = {on} is read as \"{mode}\"; write \"always\", \"if_not_supported\" or \"never\" ({place})"
+    ));
+}
+
 /// Take [`RETIRED`] settings out of `table`, the layer `place` names,
 /// moving a renamed one's value to its new key; a warning each in
 /// `notes`.
@@ -392,6 +407,7 @@ impl Layers {
             Some((path, text)) => {
                 let (mut table, locked) = layer(text, path, true)?;
                 strip_retired(&mut table, "config file", &mut retired);
+                upgrade_values(&mut table, "config file", &mut retired);
                 (Some((path.to_owned(), table)), locked.unwrap_or(false))
             }
         };
@@ -413,6 +429,7 @@ impl Layers {
         };
         let mut runtime = runtime;
         strip_retired(&mut runtime, "runtime settings", &mut retired);
+        upgrade_values(&mut runtime, "runtime settings", &mut retired);
         Ok(Self {
             defaults,
             file,
@@ -1296,6 +1313,49 @@ mod tests {
         assert!(!written.contains("api_key"), "{written}");
         assert!(!written.contains("PX02_GONE"), "{written}");
         assert!(written.contains("\"de\""), "{written}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `subtitles.ocr` as the old switch is read as a mode, `true` as
+    /// `always` and `false` as `never`, with a hint each, and written
+    /// back as the mode.
+    #[test]
+    fn the_old_ocr_switch_is_read_as_a_mode() {
+        use crate::subtitles::OcrMode;
+        let dir =
+            std::env::temp_dir().join(format!("spoolframe-ocr-switch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime_path = dir.join(RUNTIME_FILE);
+        let read = |file: &str, runtime: Option<&str>| {
+            Layers::from_texts(
+                Some((Path::new("/etc/spoolframe.ucl"), file)),
+                runtime,
+                runtime_path.clone(),
+            )
+            .unwrap()
+        };
+        let mode = |layers: &Layers| layers.config().unwrap().subtitles.ocr_mode().unwrap();
+        assert_eq!(mode(&read("", None)), OcrMode::IfNotSupported);
+        let on = read("subtitles { ocr = true; }", None);
+        assert_eq!(mode(&on), OcrMode::Always);
+        assert_eq!(
+            on.retired(),
+            [
+                "subtitles.ocr = true is read as \"always\"; write \"always\", \"if_not_supported\" \
+              or \"never\" (config file)"
+            ]
+        );
+        let off = read(
+            "",
+            Some(r#"schema = "spoolframe.server.v1"; subtitles { ocr = false; }"#),
+        );
+        assert_eq!(mode(&off), OcrMode::Never);
+        off.write_runtime().unwrap();
+        let written = std::fs::read_to_string(&runtime_path).unwrap();
+        assert!(written.contains("ocr = \"never\""), "{written}");
+        let named = read(r#"subtitles { ocr = "if_not_supported"; }"#, None);
+        assert_eq!(mode(&named), OcrMode::IfNotSupported);
+        assert!(named.retired().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

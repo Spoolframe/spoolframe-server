@@ -492,11 +492,13 @@ transcode {
   video_codecs = ["hevc", "h264"];
 }
 
-# Offer bitmap subtitles (PGS, VobSub, DVB) as text, read with tesseract.
-# Each user picks text or pictures in their track preferences; off, every
-# user gets pictures.
+# When bitmap subtitles (PGS, VobSub, DVB) are read as text with
+# tesseract: "always", "if_not_supported" (a device that draws the format
+# gets the pictures, the rest text) or "never" (every device gets the
+# pictures). The default for whoever has not chosen in their track
+# preferences; "never" reads nothing, whatever they chose.
 subtitles {
-  ocr = true;
+  ocr = "if_not_supported";
   # tesseract processes at once; half the CPUs if left out.
   # ocr_threads = 4;
   # Where the text is kept; the state directory's cache/subtitles if left

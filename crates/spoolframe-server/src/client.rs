@@ -4706,14 +4706,24 @@ impl ClientProtocol {
                     PreviewState::None => Err(Error::NoPreviews),
                 }
             }
-            Request::GetTrackPreferences => Ok(Reply::TrackPreferences(TrackPreferencesInfo {
-                preferences: self
+            Request::GetTrackPreferences => {
+                let preferences = self
                     .store()
                     .track_preferences(principal)
                     .await
-                    .map_err(internal)?,
-                ocr_offered: !self.services.subtitles.ocr().languages().is_empty(),
-            })),
+                    .map_err(internal)?;
+                let subtitles = &self.services.subtitles;
+                let ocr_offered = !subtitles.ocr().languages().is_empty();
+                Ok(Reply::TrackPreferences(TrackPreferencesInfo {
+                    bitmap_in_effect: Some(if ocr_offered {
+                        subtitles.preference(preferences.subtitles.bitmap)
+                    } else {
+                        spoolframe_types::BitmapPreference::Pictures
+                    }),
+                    preferences,
+                    ocr_offered,
+                }))
+            }
             Request::SetTrackPreferences { preferences } => {
                 self.store()
                     .set_track_preferences(principal, &preferences)
@@ -7604,7 +7614,9 @@ impl ClientProtocol {
             &descriptor,
             class,
             &every,
-            preferences.subtitles.bitmap,
+            self.services
+                .subtitles
+                .preference(preferences.subtitles.bitmap),
             self.services.subtitles.ocr(),
         );
         let decision = plan::original(&descriptor, class, &caps, &Tracks::All).map_err(|e| {
@@ -7729,7 +7741,10 @@ impl ClientProtocol {
                 capabilities: caps.as_ref(),
                 source,
                 tracks,
-                bitmap: preferences.subtitles.bitmap,
+                bitmap: self
+                    .services
+                    .subtitles
+                    .preference(preferences.subtitles.bitmap),
                 default_subtitle,
             })
             .await;
@@ -8211,7 +8226,11 @@ impl ClientProtocol {
             return Ok(asked);
         }
         let preferences = self.track_preferences(who).await?;
-        Ok(planner::Bitmap::Preferred(preferences.subtitles.bitmap))
+        Ok(planner::Bitmap::Preferred(
+            self.services
+                .subtitles
+                .preference(preferences.subtitles.bitmap),
+        ))
     }
 
     /// `who`'s track preferences: a paired server's user's as their own

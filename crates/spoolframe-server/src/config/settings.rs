@@ -199,7 +199,7 @@ pub const SETTINGS: &[Setting] = &[
     live("transcode.gpu_filters").about(Area::Transcoding, "GPU filters", "Tone map and burn in subtitles on the GPU."),
     live("transcode.tone_map").about(Area::Transcoding, "HDR tone map", "How HDR video is made SDR for a screen that shows no HDR."),
     live("transcode.video_codecs").about(Area::Transcoding, "Output codecs", "Tried in this order for an encode."),
-    restart("subtitles.ocr").about(Area::Subtitles, "Offer picture subtitles as text (OCR)", "Picture subtitles (PGS, VobSub, DVB) are read into text, so any device can show them."),
+    live("subtitles.ocr").about(Area::Subtitles, "Read picture subtitles as text (OCR)", "Picture subtitles (PGS, VobSub, DVB) read into text, so any device can show them: for whoever has not chosen in their track preferences."),
     restart("subtitles.ocr_threads").about(Area::Subtitles, "OCR threads", "tesseract processes at once; half the CPUs if left out.").advanced(),
     restart("subtitles.cache_dir").about(Area::Subtitles, "Cache directory", "Where subtitles read by OCR are kept; the state directory’s cache if left out.").advanced(),
     restart("subtitles.sync_at_once").about(Area::Subtitles, "Syncs at once", "Subtitle syncs that run at once; the rest wait their turn.").advanced(),

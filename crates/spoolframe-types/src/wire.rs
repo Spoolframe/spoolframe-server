@@ -141,7 +141,7 @@ wire_names! {
     AudioRole (serde), audio_role_from_wire_name, all_audio_roles,
         [Main, AudioDescription, Commentary, Other];
     BitmapPreference (serde), bitmap_preference_from_wire_name, all_bitmap_preferences,
-        [Pictures, Text];
+        [Pictures, IfNotSupported, AsText], LegacyText;
 }
 
 #[cfg_attr(feature = "uniffi", uniffi::export)]

@@ -218,7 +218,7 @@ async fn an_apple_download_of_one_audio_and_two_subtitles_is_an_mp4_with_exactly
         DeviceClass::Apple,
         Source::Original,
         one_audio_two_subtitles(),
-        BitmapPreference::Text,
+        BitmapPreference::AsText,
     )
     .await;
     let (file, _) = ready(&server, &prepared.id).await;
@@ -273,7 +273,7 @@ async fn an_apple_download_names_every_subtitle_s_language_and_marks_the_viewer_
                 audio: vec![0],
                 subtitles: vec![0, 3],
             },
-            bitmap: BitmapPreference::Text,
+            bitmap: BitmapPreference::AsText,
             default_subtitle: Some(3),
         })
         .await
@@ -305,7 +305,7 @@ async fn a_linux_download_is_matroska() {
         DeviceClass::Linux,
         Source::Original,
         one_audio_two_subtitles(),
-        BitmapPreference::Text,
+        BitmapPreference::AsText,
     )
     .await;
     let (file, _) = ready(&server, &prepared.id).await;
@@ -326,7 +326,7 @@ async fn a_file_sent_as_it_is_is_the_film_itself() {
         DeviceClass::Linux,
         Source::Original,
         Tracks::All,
-        BitmapPreference::Text,
+        BitmapPreference::AsText,
     )
     .await;
     let (file, sha) = ready(&server, &prepared.id).await;
@@ -349,7 +349,7 @@ async fn ready_as_is(server: &TestServer) -> Prepared {
         DeviceClass::Linux,
         Source::Original,
         Tracks::All,
-        BitmapPreference::Text,
+        BitmapPreference::AsText,
     )
     .await;
     ready(server, &prepared.id).await;
@@ -446,7 +446,7 @@ async fn a_file_written_twice_has_the_same_sha256() {
             DeviceClass::Apple,
             Source::Original,
             one_audio_two_subtitles(),
-            BitmapPreference::Text,
+            BitmapPreference::AsText,
         )
     };
     let first = ask().await;
@@ -471,7 +471,7 @@ async fn a_remade_stored_video_track_gives_a_new_content_key() {
             DeviceClass::Apple,
             Source::Profile("Mobile (H.264)".into()),
             first_audio(),
-            BitmapPreference::Text,
+            BitmapPreference::AsText,
         )
     };
     let first = ask().await;
@@ -518,7 +518,7 @@ async fn picture_subtitles_are_read_as_text_into_an_apple_download_with_text_cho
         DeviceClass::Apple,
         Source::Original,
         Tracks::All,
-        BitmapPreference::Text,
+        BitmapPreference::AsText,
     )
     .await;
     let (file, _) = ready(&server, &prepared.id).await;
@@ -565,7 +565,7 @@ async fn linux_first_audio(server: &TestServer) -> Prepared {
         DeviceClass::Linux,
         Source::Original,
         first_audio(),
-        BitmapPreference::Text,
+        BitmapPreference::AsText,
     )
     .await
 }
@@ -601,7 +601,7 @@ async fn a_file_is_removed_a_day_after_its_last_read() {
         DeviceClass::Linux,
         Source::Original,
         first_audio(),
-        BitmapPreference::Text,
+        BitmapPreference::AsText,
     )
     .await;
     let (file, _) = ready(&server, &prepared.id).await;
@@ -661,7 +661,7 @@ async fn over_the_area_s_limit_a_new_file_waits() {
         DeviceClass::Linux,
         Source::Original,
         first_audio(),
-        BitmapPreference::Text,
+        BitmapPreference::AsText,
     )
     .await;
     ready(&server, &first.id).await;
@@ -670,7 +670,7 @@ async fn over_the_area_s_limit_a_new_file_waits() {
         DeviceClass::Linux,
         Source::Original,
         one_audio_two_subtitles(),
-        BitmapPreference::Text,
+        BitmapPreference::AsText,
     )
     .await;
     // Written, a file this small takes well under this.

@@ -10,6 +10,7 @@ use spoolframe_protocol::{
     BitmapSubtitles, ConvertedSubtitle, Error, PlannedSubtitle, PlaybackHandle, PlaybackPlan,
     Reply, Request, Response, Selection, SessionId, SubtitleAction, SubtitleDelivery,
 };
+use spoolframe_server::subtitles::OcrMode;
 use spoolframe_types::{
     AudioCodec, BitmapPreference, ClientCapabilities, Container, Delivery, SubtitleFormat,
     TrackPreferences, VideoCodec,
@@ -37,11 +38,22 @@ fn capabilities(pgs: bool) -> ClientCapabilities {
 }
 
 async fn ready(test: &str, ocr: bool, pgs: bool) -> (TestServer, TestClient, SessionId) {
+    ready_in(test, ocr, pgs, OcrMode::Always).await
+}
+
+/// [`ready`], with the server's `subtitles.ocr` as `mode`.
+async fn ready_in(
+    test: &str,
+    ocr: bool,
+    pgs: bool,
+    mode: OcrMode,
+) -> (TestServer, TestClient, SessionId) {
     let server = TestServer::start_with(
         fresh_dir(test).await,
         ServerOptions {
             real_media: true,
             ocr,
+            ocr_mode: mode,
             ..ServerOptions::default()
         },
     )
@@ -161,9 +173,13 @@ async fn subtitle_planned(
 }
 
 /// The session user's picture subtitles shown as `bitmap`.
-async fn prefer(client: &TestClient, session: &SessionId, bitmap: BitmapPreference) {
+async fn prefer(
+    client: &TestClient,
+    session: &SessionId,
+    bitmap: impl Into<Option<BitmapPreference>>,
+) {
     let mut preferences = TrackPreferences::default();
-    preferences.subtitles.bitmap = bitmap;
+    preferences.subtitles.bitmap = bitmap.into();
     let response = client
         .call(Some(session), Request::SetTrackPreferences { preferences })
         .await;
@@ -194,8 +210,8 @@ async fn track_preferences_say_whether_the_server_reads_picture_subtitles() {
     server.stop().await;
 }
 
-/// A user who never chose has picture subtitles read as text, even on a
-/// device that could draw them.
+/// In `always`, a user who never chose has picture subtitles read as
+/// text, even on a device that could draw them.
 #[tokio::test]
 async fn auto_reads_pgs_as_text_by_default_even_for_a_client_that_draws_it() {
     let (server, client, session) = ready("ocr-pref-default", true, true).await;
@@ -263,7 +279,136 @@ async fn a_user_who_wants_pictures_on_a_client_that_cannot_draw_them_has_them_bu
 #[tokio::test]
 async fn with_the_servers_ocr_off_pictures_are_shown_whatever_the_preference() {
     let (server, client, session) = ready("ocr-pref-off", false, true).await;
-    prefer(&client, &session, BitmapPreference::Text).await;
+    prefer(&client, &session, BitmapPreference::AsText).await;
+    assert_eq!(
+        subtitle_planned(&client, &session, BitmapSubtitles::Auto).await,
+        drawn_by_the_client()
+    );
+    client.close().await;
+    server.stop().await;
+}
+
+/// `subtitles.ocr = "never"`: nothing is read, even for whoever chose
+/// text, with tesseract there to read it; a device that draws the format
+/// gets the pictures.
+#[tokio::test]
+async fn in_never_the_pictures_are_shown_to_whoever_chose_text() {
+    let (server, client, session) = ready_in("ocr-mode-never", true, true, OcrMode::Never).await;
+    prefer(&client, &session, BitmapPreference::AsText).await;
+    assert_eq!(
+        subtitle_planned(&client, &session, BitmapSubtitles::Auto).await,
+        drawn_by_the_client()
+    );
+    client.close().await;
+    server.stop().await;
+}
+
+/// In `if_not_supported`, the default, a user who never chose sees the
+/// pictures on a device that draws PGS, and text on one that does not.
+#[tokio::test]
+async fn by_default_pgs_is_drawn_where_it_can_be_and_read_elsewhere() {
+    let (server, client, session) =
+        ready_in("ocr-mode-ins-draws", true, true, OcrMode::IfNotSupported).await;
+    assert_eq!(
+        subtitle_planned(&client, &session, BitmapSubtitles::Auto).await,
+        drawn_by_the_client()
+    );
+    client.close().await;
+    server.stop().await;
+    let (server, client, session) =
+        ready_in("ocr-mode-ins-reads", true, false, OcrMode::IfNotSupported).await;
+    assert_eq!(
+        subtitle_planned(&client, &session, BitmapSubtitles::Auto).await,
+        read_as_srt()
+    );
+    client.close().await;
+    server.stop().await;
+}
+
+/// compat(0.19): an older app saving its preferences sends "text"; the
+/// server then decides by its mode: in `if_not_supported`, a device that
+/// draws PGS gets the pictures, not text.
+#[tokio::test]
+async fn an_old_apps_text_choice_leaves_it_to_the_servers_mode() {
+    let (server, client, session) =
+        ready_in("ocr-old-text", true, true, OcrMode::IfNotSupported).await;
+    let mut old = serde_json::to_value(TrackPreferences::default()).unwrap();
+    old["subtitles"]["bitmap"] = "text".into();
+    let preferences: TrackPreferences = serde_json::from_value(old).unwrap();
+    let response = client
+        .call(Some(&session), Request::SetTrackPreferences { preferences })
+        .await;
+    assert_eq!(response, Response::Ok(Reply::Done));
+    assert_eq!(
+        subtitle_planned(&client, &session, BitmapSubtitles::Auto).await,
+        drawn_by_the_client()
+    );
+    client.close().await;
+    server.stop().await;
+}
+
+/// compat(0.19): an older app saving its preferences sends "text"
+/// whatever it shows; a person who chose "as text" keeps it: a device
+/// that draws PGS still gets text in `if_not_supported`.
+#[tokio::test]
+async fn an_old_apps_text_keeps_an_as_text_choice() {
+    let (server, client, session) =
+        ready_in("ocr-old-text-kept", true, true, OcrMode::IfNotSupported).await;
+    prefer(&client, &session, BitmapPreference::AsText).await;
+    let mut old = serde_json::to_value(TrackPreferences::default()).unwrap();
+    old["subtitles"]["bitmap"] = "text".into();
+    let preferences: TrackPreferences = serde_json::from_value(old).unwrap();
+    let response = client
+        .call(Some(&session), Request::SetTrackPreferences { preferences })
+        .await;
+    assert_eq!(response, Response::Ok(Reply::Done));
+    assert_eq!(
+        subtitle_planned(&client, &session, BitmapSubtitles::Auto).await,
+        read_as_srt()
+    );
+    client.close().await;
+    server.stop().await;
+}
+
+/// What the server says is in effect for a user with no choice follows
+/// its mode: text in `always`, pictures in `never`.
+#[tokio::test]
+async fn the_choice_in_effect_follows_the_servers_mode() {
+    for (mode, in_effect) in [
+        (OcrMode::Always, BitmapPreference::AsText),
+        (OcrMode::Never, BitmapPreference::Pictures),
+    ] {
+        let (server, client, session) = ready_in("ocr-in-effect", true, true, mode).await;
+        match client
+            .call(Some(&session), Request::GetTrackPreferences)
+            .await
+        {
+            Response::Ok(Reply::TrackPreferences(info)) => {
+                assert_eq!(info.bitmap_in_effect, Some(in_effect), "{mode:?}")
+            }
+            other => panic!("no preferences: {other:?}"),
+        }
+        client.close().await;
+        server.stop().await;
+    }
+}
+
+/// A person's own choice wins over the server's mode: text in
+/// `if_not_supported` on a device that draws PGS, and "if not
+/// supported" in `always`.
+#[tokio::test]
+async fn a_persons_choice_wins_over_the_servers_mode() {
+    let (server, client, session) =
+        ready_in("ocr-choice-text", true, true, OcrMode::IfNotSupported).await;
+    prefer(&client, &session, BitmapPreference::AsText).await;
+    assert_eq!(
+        subtitle_planned(&client, &session, BitmapSubtitles::Auto).await,
+        read_as_srt()
+    );
+    client.close().await;
+    server.stop().await;
+    let (server, client, session) = ready_in("ocr-choice-ins", true, true, OcrMode::Always).await;
+    prefer(&client, &session, BitmapPreference::IfNotSupported).await;
     assert_eq!(
         subtitle_planned(&client, &session, BitmapSubtitles::Auto).await,
         drawn_by_the_client()

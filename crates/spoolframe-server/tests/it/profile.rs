@@ -207,6 +207,7 @@ async fn preferences_set_on_the_web_choose_the_app_s_next_playback() {
         Response::Ok(Reply::TrackPreferences(TrackPreferencesInfo {
             preferences: english_with_subtitles(),
             ocr_offered: false,
+            bitmap_in_effect: Some(spoolframe_types::BitmapPreference::Pictures),
         }))
     );
     let next = chosen(&pc, &on_pc, &episode("12")).await;

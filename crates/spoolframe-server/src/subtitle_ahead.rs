@@ -170,7 +170,8 @@ pub async fn item(sources: &Sources, viewer: &Viewer, target: &Target) {
     else {
         return;
     };
-    let bitmap = planner::Bitmap::Preferred(preferences.subtitles.bitmap);
+    let bitmap =
+        planner::Bitmap::Preferred(sources.subtitles.preference(preferences.subtitles.bitmap));
     for selection in selections {
         let plan = planner::plan_for(
             &descriptor,

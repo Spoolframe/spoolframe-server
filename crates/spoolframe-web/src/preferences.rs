@@ -175,9 +175,15 @@ pub const FORCED: &[(ForcedPreference, &str)] = &[
 
 /// How picture subtitles (PGS, VobSub, DVB) show, as the card names each
 /// choice.
-pub const PICTURE_SUBTITLES: &[(BitmapPreference, &str)] = &[
-    (BitmapPreference::Text, "Read as text (OCR)"),
-    (BitmapPreference::Pictures, "Show as pictures"),
+/// `None` leaves it to the server's `subtitles.ocr`.
+pub const PICTURE_SUBTITLES: &[(Option<BitmapPreference>, &str)] = &[
+    (None, "Server default"),
+    (
+        Some(BitmapPreference::IfNotSupported),
+        "Pictures where the device draws them, else text",
+    ),
+    (Some(BitmapPreference::AsText), "Read as text (OCR)"),
+    (Some(BitmapPreference::Pictures), "Show as pictures"),
 ];
 
 /// The picture subtitle row as the card draws it.
@@ -193,10 +199,10 @@ pub struct PictureRow {
 /// The row for `preference` on a server that reads picture subtitles as
 /// text if `ocr_offered`. Without it every user gets pictures, so that is
 /// what the row shows; the saved choice is kept for when it is offered.
-pub fn picture_row(preference: BitmapPreference, ocr_offered: bool) -> PictureRow {
+pub fn picture_row(preference: Option<BitmapPreference>, ocr_offered: bool) -> PictureRow {
     if !ocr_offered {
         return PictureRow {
-            shown: index_of(PICTURE_SUBTITLES, &BitmapPreference::Pictures),
+            shown: index_of(PICTURE_SUBTITLES, &Some(BitmapPreference::Pictures)),
             off: Some(
                 "This server doesn't read picture subtitles as text, so they show as pictures.",
             ),
@@ -296,22 +302,31 @@ mod tests {
     }
 
     #[test]
-    fn picture_subtitles_are_read_as_text_by_default() {
-        let row = picture_row(BitmapPreference::default(), true);
-        assert_eq!(PICTURE_SUBTITLES[row.shown].1, "Read as text (OCR)");
+    fn picture_subtitles_are_the_servers_by_default() {
+        let row = picture_row(None, true);
+        assert_eq!(PICTURE_SUBTITLES[row.shown].1, "Server default");
         assert_eq!(row.off, None);
     }
 
     #[test]
-    fn a_user_who_chose_pictures_sees_pictures() {
-        let row = picture_row(BitmapPreference::Pictures, true);
-        assert_eq!(PICTURE_SUBTITLES[row.shown].1, "Show as pictures");
-        assert_eq!(row.off, None);
+    fn each_choice_shows_as_itself() {
+        for (choice, label) in [
+            (BitmapPreference::Pictures, "Show as pictures"),
+            (BitmapPreference::AsText, "Read as text (OCR)"),
+            (
+                BitmapPreference::IfNotSupported,
+                "Pictures where the device draws them, else text",
+            ),
+        ] {
+            let row = picture_row(Some(choice), true);
+            assert_eq!(PICTURE_SUBTITLES[row.shown].1, label);
+            assert_eq!(row.off, None);
+        }
     }
 
     #[test]
     fn without_the_servers_ocr_the_choice_is_off_and_shows_pictures() {
-        let row = picture_row(BitmapPreference::Text, false);
+        let row = picture_row(Some(BitmapPreference::AsText), false);
         assert_eq!(PICTURE_SUBTITLES[row.shown].1, "Show as pictures");
         assert_eq!(
             row.off,

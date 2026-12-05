@@ -976,11 +976,8 @@ async fn run(
             .with_own_subtitles(sync_settings.dir.clone()),
     );
     let ocr_settings = config.subtitles.ocr_settings(state_dir)?;
-    let ocr = if ocr_settings.enabled {
-        Ocr::detect(&Tool::new(config.media.tesseract(), sandbox.clone())).await
-    } else {
-        Ocr::disabled()
-    };
+    // Found whatever the mode, which may be changed live.
+    let ocr = Ocr::detect(&Tool::new(config.media.tesseract(), sandbox.clone())).await;
     let subtitles = Arc::new(
         Subtitles::new(ocr, ffmpeg.clone(), ffprobe, decoder.clone(), &ocr_settings)
             .with_context(|| {
@@ -992,7 +989,7 @@ async fn run(
             // Synced subtitles (PX-03) are converted from there.
             .with_own_dir(sync_settings.dir.clone()),
     );
-    if ocr_settings.enabled {
+    if ocr_settings.mode != spoolframe_server::subtitles::OcrMode::Never {
         check_decoder(
             config,
             &decoder,
@@ -1358,6 +1355,7 @@ async fn run(
             jobs: Some(jobs.clone()),
             previews: Some(previews.clone()),
             index_ahead: Some(index_ahead.clone()),
+            subtitles: Some(subtitles.clone()),
             artwork: Some(artwork_cache.clone()),
             oidc: Some(oidc.clone()),
             metrics: Some(metrics.clone()),

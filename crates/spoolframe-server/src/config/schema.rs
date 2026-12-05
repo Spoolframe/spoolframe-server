@@ -164,6 +164,24 @@ pub const PREVIEWS_WHEN: &[(&str, &str, &str)] = &[
     ),
 ];
 
+pub const OCR_MODES: &[(&str, &str, &str)] = &[
+    (
+        "always",
+        "Always",
+        "Read as text for everyone, on every device.",
+    ),
+    (
+        "if_not_supported",
+        "If the device cannot draw them",
+        "Default. A device that draws the format gets the pictures, with nothing read; the rest get text.",
+    ),
+    (
+        "never",
+        "Never",
+        "Nothing is read: devices draw the pictures, or they are burned into the video. Even for whoever chose text.",
+    ),
+];
+
 pub const OTLP_PROTOCOLS: &[(&str, &str, &str)] = &[
     ("grpc", "gRPC", "Port 4317, usually."),
     ("http", "HTTP", "Port 4318, usually."),
@@ -436,7 +454,11 @@ pub const PAGES: &[Page] = &[
         line: "Picture subtitles read as text, and subtitle search for everyone.",
         place: Place::Settings,
         sections: &[
-            plain("Picture subtitles", "", &[("subtitles.ocr", Switch)]),
+            plain(
+                "Picture subtitles",
+                "",
+                &[("subtitles.ocr", Widget::Choice(OCR_MODES))],
+            ),
             plain(
                 "Subtitle search",
                 "From OpenSubtitles or SubDL, for everyone.",
