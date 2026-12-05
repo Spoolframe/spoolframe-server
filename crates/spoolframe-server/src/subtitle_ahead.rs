@@ -301,7 +301,16 @@ async fn read(sources: &Sources, next: &NextUp, choices: &Choices) -> Look {
 fn due_key(viewer: &Viewer, id: &MediaId, choices: &Choices) -> String {
     use std::hash::{Hash, Hasher};
     let mut plan = std::collections::hash_map::DefaultHasher::new();
-    (viewer.quality, &viewer.caps, viewer.share, viewer.wan).hash(&mut plan);
+    // The device's language too: preferences that say "the device's
+    // language" choose by it.
+    (
+        viewer.quality,
+        &viewer.caps,
+        viewer.share,
+        viewer.wan,
+        &viewer.device_language,
+    )
+        .hash(&mut plan);
     // Neither has `Hash`; their JSON says all they hold.
     serde_json::to_string(&(&choices.preferences, &choices.override_))
         .unwrap_or_default()
@@ -429,6 +438,23 @@ mod tests {
             ..nothing_chosen()
         };
         assert_ne!(base, due_key(&viewer, &id, &preferred));
+    }
+
+    /// Two devices alike but for their language: preferences for "the
+    /// device's language" choose another track on each, so the second is
+    /// looked at too.
+    #[test]
+    fn a_look_is_known_by_the_device_s_language() {
+        let id: MediaId = "plex:movie:1".parse().unwrap();
+        let mut english = viewer(Quality::default(), None);
+        english.device_language = Some("en".into());
+        let mut french = english.clone();
+        french.device_language = Some("fr".into());
+        let chosen = nothing_chosen();
+        assert_ne!(
+            due_key(&english, &id, &chosen),
+            due_key(&french, &id, &chosen)
+        );
     }
 
     /// At most two items are looked up to be read ahead at once: a
