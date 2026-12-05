@@ -165,6 +165,47 @@ async fn with_no_ocr_language_the_background_is_off() {
     server.stop().await;
 }
 
+/// While anything converts, the background does not even probe a file:
+/// ffprobe is disk and CPU too. Once the conversion ends, it does.
+#[tokio::test]
+async fn the_background_probes_nothing_while_anything_converts() {
+    let dir = fresh_dir("ocr-bg-no-probe").await;
+    std::fs::create_dir_all(&dir).unwrap();
+    let probes = dir.join("probes.log");
+    let ffprobe = dir.join("logging-ffprobe");
+    support::write_script(
+        &ffprobe,
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexec ffprobe \"$@\"\n",
+            probes.display()
+        ),
+    );
+    let server = TestServer::start_with(
+        dir,
+        ServerOptions {
+            real_media: true,
+            real_ffprobe: Some(ffprobe),
+            ocr: true,
+            ocr_mode: OcrMode::Always,
+            ..ServerOptions::default()
+        },
+    )
+    .await;
+    server.generate_media(10, "libx264", "aac");
+    server.add_pgs(&CUES);
+    let probed = || std::fs::read_to_string(&probes).map_or(0, |log| log.lines().count());
+    let converting = server.jobs.encoding().begin();
+    let before = probed();
+    server.ocr_ahead.set_on(true);
+    until(&server, 10, |c| c.state == OcrAheadState::Waiting).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(probed(), before, "probed while a conversion ran");
+    drop(converting);
+    until(&server, 60, |c| c.done == 1).await;
+    assert!(probed() > before);
+    server.stop().await;
+}
+
 /// Switched to `never` while it waits, the background says it is off,
 /// not waiting.
 #[tokio::test]

@@ -203,6 +203,11 @@ impl OcrJob {
     /// Read `path`'s bitmap tracks not in the cache, one at a time;
     /// whether every one is done for good.
     async fn read(&self, worker: &OcrAhead, id: &MediaId, path: &Path) -> bool {
+        // Before the probe too: finding out a file has nothing to read
+        // runs ffprobe, which is foreground work's disk and CPU as well.
+        if !self.wait_its_turn(worker).await {
+            return false;
+        }
         let descriptor = match self.prober.describe_idle(path).await {
             Ok(descriptor) => descriptor,
             Err(e) => {
