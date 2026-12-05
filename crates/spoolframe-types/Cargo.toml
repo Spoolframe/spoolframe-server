@@ -3,6 +3,7 @@ name = "spoolframe-types"
 description = "Spoolframe's client-facing types: the media model and its identifiers."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
 license = "MIT OR Apache-2.0"

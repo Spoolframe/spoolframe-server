@@ -3,6 +3,7 @@ name = "spoolframe-plex"
 description = "PlexCatalog: Plex Media Server as Spoolframe's library source."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
 license = "AGPL-3.0-or-later"

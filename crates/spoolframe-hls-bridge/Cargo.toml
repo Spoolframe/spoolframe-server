@@ -3,6 +3,7 @@ name = "spoolframe-hls-bridge"
 description = "Serves a Spoolframe playback over HTTP as HLS or a ranged file, for players that only take a URL."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
 license = "MIT OR Apache-2.0"

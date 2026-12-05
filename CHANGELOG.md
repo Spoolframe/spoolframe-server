@@ -18,6 +18,12 @@
   URL with a `;` is refused, as the record splits its fields by it.
 - Added, protocol: `dns_record`, the record's grammar, which the server
   writes and the SDK reads.
+- Fixed, SDK: `spoolframe-hls-bridge` 0.19.0 did not compile on stable
+  rustc 1.99.1 ("queries overflow the depth limit!" laying out
+  `SdkSource::read`), so the FFI failed to build for Android (and the
+  host) there; rustc 1.100 built it. The crate raises its recursion
+  limit. Every crate now declares `rust-version = "1.99"`, the rustc the
+  nix package is built with.
 - Added, protocol: `ChangeAudio { handle, audio, bitmap, position_ms,
   display }`, under the new feature `spoolframe:change-audio`: another
   audio track for a playing playback, planned again with the same

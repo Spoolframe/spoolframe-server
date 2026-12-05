@@ -3,6 +3,7 @@ name = "spoolframe-client-ffi"
 description = "Spoolframe's client SDK and HLS bridge for Swift and Kotlin, through UniFFI."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
 # As the client SDK and the HLS bridge: the apps, proprietary ones too,

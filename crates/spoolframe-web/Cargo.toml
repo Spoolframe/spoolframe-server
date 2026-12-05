@@ -3,6 +3,7 @@ name = "spoolframe-web"
 description = "The Spoolframe web UI (P3): sign-in, the admin pages and My profile."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
 license = "AGPL-3.0-or-later"

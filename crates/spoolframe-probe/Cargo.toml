@@ -3,6 +3,7 @@ name = "spoolframe-probe"
 description = "Checks that a Spoolframe server keeps its documented limits for devices with no session, and for a signed-in consumer, over live QUIC and its web listener."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
 # Permissive: it links only the protocol, the types and iroh, as a client

@@ -3,6 +3,7 @@ name = "spoolframe-federation"
 description = "Server-to-server federation: the spoolframe/federation/1 handler and pairing."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
 license = "AGPL-3.0-or-later"

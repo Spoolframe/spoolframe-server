@@ -3,6 +3,7 @@ name = "spoolframe-telemetry"
 description = "Spoolframe's OTLP export: spans, log records and metrics to an OpenTelemetry collector, through bounded queues that never slow the caller."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
 license = "MIT OR Apache-2.0"

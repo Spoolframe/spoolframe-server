@@ -3,6 +3,7 @@ name = "spoolframe-client-sdk"
 description = "SDK for Spoolframe client apps: find and connect to servers over Iroh, sign in, browse and play media."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
 license = "MIT OR Apache-2.0"

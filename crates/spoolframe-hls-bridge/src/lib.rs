@@ -33,6 +33,16 @@
 //! link it; it never depends on an AGPL crate. The source over the client
 //! SDK is behind the `sdk` feature.
 
+// Laying out the future of `SdkSource::read` (sdk.rs), which awaits the
+// SDK's `ManagedPlayback::read`, nests about 130 queries past rustc's
+// default limit of 128 on stable 1.99.1: "queries overflow the depth
+// limit!", for the FFI with or without `http`, on the host and on
+// aarch64-linux-android. 1.99 is the workspace's rust-version, the rustc
+// nixpkgs builds the package with, so the limit is needed (1.100 lays it
+// out within the default). Boxing the awaited future here only moves the
+// overflow into the SDK's own future, laid out in this crate all the same.
+#![recursion_limit = "256"]
+
 // The moved code is kept as the app had it, unformatted, so it diffs
 // cleanly against bc2eb28.
 #[rustfmt::skip]
