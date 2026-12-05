@@ -9,9 +9,14 @@
   `look_up_server`. It answers `DomainLookup { domain, endpoint_id,
   fingerprint, pkarr }`; the server is looked up at the pkarr server it
   names, as an invite's lookup is. Other TXT records at the name (a wildcard's SPF) are passed over.
+  A `pkarr` URL that does not parse as a lookup URL (ASCII, with a
+  host) is `Malformed`.
   New error `DomainLookupFailed { domain, reason }` with `DnsFailure`
   (`NoRecord`, `Several`, `Malformed`, `NoAnswer`). A later record
   naming another key is `IdentityChanged`, as for an address lookup.
+- Fixed, SDK: a domain or web address a saved server was pinned after
+  that comes to name the key of another saved server is
+  `IdentityChanged` too; it was taken without a word.
 - Added, server: the Server page and `spoolframe status` show the
   `_spoolframe` TXT record to publish, with `network.pkarr`; the admin
   API's `serverStatus` has `pkarr` and `dnsRecord`. A `network.pkarr`
@@ -69,7 +74,9 @@
   OCR metrics (`spoolframe_ocr_queued`, `spoolframe_ocr_total`) count
   only playbacks' tracks.
 - Added, server: `subtitles.ocr` is `"always"`, `"if_not_supported"`
-  (the default) or `"never"`, a live setting. With `if_not_supported`, a
+  (the default) or `"never"`, a live setting (NixOS:
+  `services.spoolframe.subtitles.ocr`, which the module now writes in
+  place of the old `ocr = true`). With `if_not_supported`, a
   device whose decoders draw the track's format (PGS, VobSub, DVB) gets
   the original track in the stream, with nothing read; every other
   device gets it read as text. `never` reads nothing, whatever anyone
@@ -101,14 +108,17 @@
   failed is looked at again on a later walk (after the hour a failed
   track waits), rather than only after a restart.
 - Added, server: every picture subtitle track of every library is read
-  as text in the background, unless `subtitles.ocr` is `never`: newest
+  as text in the background, unless `subtitles.ocr` is `never` or
+  tesseract has no language: newest
   items first, then the rest, one track at a time at the lowest CPU and
   I/O priority. It waits while anything converts, a playback is being
   prepared, a playback's OCR runs or a read ahead waits; a track it is
   reading is stopped then and read later, and a playback asking for it
   takes it over. A restart passes over what is in the cache already. It
   stops at nine tenths of the subtitle cache rather than push out what
-  playbacks read. Activity shows what it is doing, and
+  playbacks read. A track cached as SubRip without its WebVTT is read
+  again. It does not even probe a file while it has to wait. Activity
+  shows what it is doing, and
   `spoolframe_ocr_background_queued`,
   `spoolframe_ocr_background_total{outcome}` and
   `spoolframe_ocr_background_state{state}` count it.

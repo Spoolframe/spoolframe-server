@@ -1443,7 +1443,9 @@ holds the key the document named; the user compares it with the one the
 server's web UI shows before saying it is verified.
 
 A later lookup at the same address that names another key than the
-server saved there is `IdentityChanged { saved, now, server_id }`
+server saved there is `IdentityChanged { saved, now, server_id }`,
+even when that key is saved as another server: trusting it there is no
+approval for this address to name it
 (the FFI's also with `saved_fingerprint` and `now_fingerprint`; the
 SDK's `SdkError::fingerprints()`), before anything is dialled. Its
 hints are taken all the same, so `trust_new_identity(saved, now)`
@@ -1473,8 +1475,10 @@ The record (`spoolframe_protocol::dns_record`):
 - `endpoint` is required: the server's key, 64 hex digits (read
   lowercase).
 - `pkarr` is optional: the http(s) URL of the pkarr server (a lookup
-  service) the server publishes its signed record at, checked as an
-  invite's `lookup` is, and with no `;`, `"` or `\`. The server
+  service) the server publishes its signed record at: ASCII, with a
+  host, parsed as the SDK parses a lookup URL (one it could not parse
+  would be passed over without a word), and with no `;`, `"` or `\`.
+  The server
   refuses a `network.pkarr` URL with a `;`, so the record it writes
   reads back the same.
 - Any other key is passed over, for a later version.
