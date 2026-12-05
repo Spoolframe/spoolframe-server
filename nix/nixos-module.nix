@@ -206,7 +206,14 @@
       sandbox = ${quote cfg.media.sandbox};
     }
     subtitles {
-      ocr = ${lib.boolToString (cfg.subtitles.ocrLanguages != [])};
+      # No languages reads nothing; otherwise the mode chosen. A value
+      # set on the web UI's settings page overrides it, as for any live
+      # setting.
+      ocr = ${quote (
+        if cfg.subtitles.ocrLanguages == []
+        then "never"
+        else cfg.subtitles.ocr
+      )};
       cache_dir = "/var/cache/spoolframe/subtitles";
     }
     ${lib.optionalString (cfg.auth.oidc != []) ''
@@ -913,6 +920,18 @@ in {
           today. NVIDIA always shares.
         '';
       };
+    };
+
+    subtitles.ocr = lib.mkOption {
+      type = lib.types.enum ["always" "if_not_supported" "never"];
+      default = "if_not_supported";
+      description = ''
+        When bitmap (PGS, VobSub, DVB) subtitles are read as text, for
+        whoever has not chosen in their track preferences: "always",
+        "if_not_supported" (a device whose decoders draw the format gets
+        the pictures, the rest text) or "never" (nothing is read, whatever
+        anyone chose). With no ocrLanguages it is "never".
+      '';
     };
 
     subtitles.ocrLanguages = lib.mkOption {

@@ -165,6 +165,9 @@ in
     wan = {};
     openFirewall = true;
   });
+  assert check "OCR is if_not_supported by default, not the old switch" (lib.hasInfix ''ocr = "if_not_supported";'' (rendered {}));
+  assert check "the OCR mode chosen is written" (lib.hasInfix ''ocr = "always";'' (rendered {subtitles.ocr = "always";}));
+  assert check "no OCR languages is never" (lib.hasInfix ''ocr = "never";'' (rendered {subtitles.ocrLanguages = [];}));
   assert check "IPv6 is left at the server's default unless turned off" (!lib.hasInfix "ipv6 =" (rendered {}));
   assert check "IPv6 turned off is written as false" (lib.hasInfix "ipv6 = false;" (rendered {ipv6 = false;}));
   assert check "without wan the config has no wan table" (!lib.hasInfix "wan {" (rendered {}));
