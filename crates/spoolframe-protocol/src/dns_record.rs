@@ -143,12 +143,17 @@ pub fn is_spoolframe(text: &str) -> bool {
         })
 }
 
-/// Whether `url` can be a record's `pkarr`: an http(s) URL with none of
-/// what the record's text gives a meaning to (`;` ends a field; `"` and
-/// `\` are a zone file's quoting). What the record is written with and
-/// read back with alike.
+/// Whether `url` can be a record's `pkarr`: an http(s) URL with a host,
+/// as the SDK parses it to look servers up there (one it cannot parse
+/// would be passed over without a word), in ASCII, and with none of what
+/// the record's text gives a meaning to (`;` ends a field; `"` and `\`
+/// are a zone file's quoting). What the record is written with and read
+/// back with alike.
 pub fn is_record_pkarr(url: &str) -> bool {
-    is_relay_url(url) && !url.contains([';', '"', '\\'])
+    is_relay_url(url)
+        && url.is_ascii()
+        && !url.contains([';', '"', '\\'])
+        && url::Url::parse(url).is_ok_and(|parsed| parsed.host().is_some())
 }
 
 /// The one Spoolframe record among `records` (each a TXT record's joined
@@ -224,8 +229,9 @@ impl ConnectionDescriptor {
         let mut strings = Vec::new();
         let mut rest = text.as_str();
         while !rest.is_empty() {
-            // The record is ASCII (hex and a URL): any byte is a boundary.
-            let at = rest.len().min(MAX_STRING);
+            // A record read is ASCII, but one made by hand may not be: a
+            // string never ends inside a character.
+            let at = rest.floor_char_boundary(MAX_STRING);
             let (head, tail) = rest.split_at(at);
             strings.push(format!("\"{head}\""));
             rest = tail;
@@ -437,6 +443,38 @@ mod tests {
             Err(RecordError::BadPkarr("https://pkarr.example/\"x".into()))
         );
         assert!(is_record_pkarr("https://dns.iroh.link/pkarr"));
+    }
+
+    /// A pkarr URL the SDK could not parse would be passed over without a
+    /// word, so the record is refused as malformed instead.
+    #[test]
+    fn a_pkarr_url_that_does_not_parse_is_refused() {
+        for bad in [
+            "https://host:bad/pkarr",
+            "https://[::1/pkarr",
+            "https://pkarr.exämple/",
+        ] {
+            assert_eq!(
+                parse(&record(&format!(";pkarr={bad}"))),
+                Err(RecordError::BadPkarr(bad.into())),
+                "{bad}"
+            );
+        }
+    }
+
+    /// A descriptor made by hand with a long URL that is not ASCII is
+    /// still written in strings of at most 255 bytes, none cut inside a
+    /// character.
+    #[test]
+    fn a_long_record_is_never_cut_inside_a_character() {
+        let descriptor = ConnectionDescriptor {
+            endpoint: KEY.into(),
+            pkarr: Some(format!("https://pkarr.example.org/{}", "é".repeat(200))),
+        };
+        let value = descriptor.zone_value();
+        let strings: Vec<&str> = value.split("\" \"").map(|s| s.trim_matches('"')).collect();
+        assert!(strings.iter().all(|s| s.len() <= MAX_STRING));
+        assert_eq!(strings.concat(), descriptor.record());
     }
 
     /// A record past 255 bytes is written as several strings of at most

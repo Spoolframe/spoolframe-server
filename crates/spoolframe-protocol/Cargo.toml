@@ -35,6 +35,8 @@ spoolframe-types = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 uniffi = { workspace = true, optional = true }
+# A DNS record's pkarr URL is read as the SDK reads it to look servers up.
+url = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
