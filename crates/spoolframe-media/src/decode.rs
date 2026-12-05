@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use crate::bitmap::{Budget, Cue};
 use crate::ocr::{self, Feed, OcrError};
-use crate::sandbox::{Jail, Limits, Tool};
+use crate::sandbox::{Jail, Limits, Priority, Tool};
 use crate::{dvb, pgs, vobsub};
 
 /// The server's hidden subcommand that decodes a track.
@@ -220,7 +220,16 @@ pub async fn check(decoder: &Tool, scratch: &Path, secret: &Path) -> Result<Stri
 async fn check_in(decoder: &Tool, scratch: &Path, secret: &Path) -> Result<String, String> {
     let program = decoder.program().display();
     let one = || Feed::Bytes(CHECK_SUP.to_vec());
-    match spawn(decoder, Format::Pgs, false, one(), scratch, scratch).await {
+    match spawn(
+        decoder,
+        Format::Pgs,
+        false,
+        one(),
+        (scratch, scratch),
+        Priority::Now,
+    )
+    .await
+    {
         Ok(times) if times.len() == 1 => {}
         Ok(times) => return Err(format!("{program} decoded {} cues of 1", times.len())),
         Err(e) => return Err(format!("{program} cannot decode subtitles: {e}")),
@@ -230,7 +239,16 @@ async fn check_in(decoder: &Tool, scratch: &Path, secret: &Path) -> Result<Strin
             "the subtitle decoder {program} runs, not confined (media.sandbox)"
         ));
     }
-    match spawn(decoder, Format::Pgs, false, one(), scratch, secret).await {
+    match spawn(
+        decoder,
+        Format::Pgs,
+        false,
+        one(),
+        (scratch, secret),
+        Priority::Now,
+    )
+    .await
+    {
         Err(OcrError::Failed { reason, .. }) if reason.contains("Permission denied") => {
             Ok(format!(
                 "the subtitle decoder is confined: a test run of {program} decoded a track and \
@@ -264,30 +282,33 @@ pub enum Input {
 /// The track in `format` decoded by `decoder` (the server's own binary)
 /// from `input`, its pictures written into `pictures`, which the child
 /// may write and nothing else. The cues' times; the pictures are
-/// [`picture`]`(pictures, i)`.
+/// [`picture`]`(pictures, i)`. At `priority`.
 pub async fn run(
     decoder: &Tool,
     format: Format,
     from_file_start: bool,
     input: Input,
     pictures: &Path,
+    priority: Priority,
 ) -> Result<Vec<CueTime>, OcrError> {
     let feed = match input {
         Input::File(file) => Feed::File(file),
         Input::Bytes(bytes) => Feed::Bytes(bytes),
     };
-    spawn(decoder, format, from_file_start, feed, pictures, pictures).await
+    let to = (pictures, pictures);
+    spawn(decoder, format, from_file_start, feed, to, priority).await
 }
 
 /// [`run`], told to write its pictures into `pictures` while its jail
-/// lets it write `writable`: the same but in [`check`].
+/// lets it write `writable`, given as `(writable, pictures)`: the same
+/// but in [`check`].
 async fn spawn(
     decoder: &Tool,
     format: Format,
     from_file_start: bool,
     feed: Feed,
-    writable: &Path,
-    pictures: &Path,
+    (writable, pictures): (&Path, &Path),
+    priority: Priority,
 ) -> Result<Vec<CueTime>, OcrError> {
     let program = "subtitle decoder";
     let mut command = decoder
@@ -303,6 +324,7 @@ async fn spawn(
     if from_file_start {
         command.arg("--from-file-start");
     }
+    priority.apply(&mut command);
     let max_cues = Budget::DEFAULT.cues;
     let output = ocr::run(command, program, feed, max_cues * MAX_LINE, TIMEOUT).await?;
     if !output.status.success() {

@@ -363,3 +363,38 @@ async fn a_keyframe_listing_past_the_output_cap_is_refused() {
         .unwrap_err();
     assert!(err.to_string().contains("more than"), "{err}");
 }
+
+/// This process's nice value, as /proc gives it.
+fn own_nice() -> String {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+    // After the command's name, which may hold spaces, in brackets.
+    let after = &stat[stat.rfind(')').unwrap() + 2..];
+    after.split(' ').nth(16).unwrap().to_owned()
+}
+
+/// A description for work no one waits on runs ffprobe at the lowest
+/// priority; one a playback waits on, as the server runs.
+#[tokio::test]
+async fn an_idle_description_runs_ffprobe_at_the_lowest_priority() {
+    let (_tmp, dir) = scratch("idle").await;
+    let movie = media(&dir);
+    let nice = bin(&dir).join("nice");
+    let ffprobe = fake_ffprobe(
+        &dir,
+        &format!(
+            "stat=$(cat /proc/$$/stat); stat=${{stat##*) }}; \
+             echo \"$stat\" | cut -d' ' -f17 >> '{}'; cat '{}'",
+            nice.display(),
+            fixture("mkv-forced-subs")
+        ),
+    );
+    let prober = prober(ffprobe);
+    prober.describe_idle(&movie).await.unwrap();
+    // Another file, not kept: run again, as a playback's.
+    let other = dir.join("Other.mkv");
+    std::fs::write(&other, b"not really a movie either").unwrap();
+    prober.describe(&other).await.unwrap();
+    let seen = std::fs::read_to_string(&nice).unwrap();
+    let seen: Vec<&str> = seen.lines().collect();
+    assert_eq!(seen, ["19", own_nice().as_str()]);
+}

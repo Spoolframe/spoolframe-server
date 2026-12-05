@@ -318,7 +318,8 @@ impl FakeCatalog {
         self.old_keys.lock().remove(id);
     }
 
-    /// The `item` and `external_ids` calls since the last time, by method.
+    /// The `item`, `details`, `external_ids` and `media_path` calls since
+    /// the last time, by method.
     pub fn take_calls(&self, id: &MediaId) -> Vec<&'static str> {
         let mut calls = self.calls.lock();
         let about = calls.iter().filter(|(_, i)| i == id).map(|(m, _)| *m);
@@ -855,6 +856,7 @@ impl Catalog for FakeCatalog {
     }
 
     async fn media_path(&self, id: &MediaId) -> Result<PathBuf, CatalogError> {
+        self.called("media_path", id);
         // A paired server's copy has no file here, as the cache's has none.
         if id.namespace() == Namespace::Federated {
             return Err(CatalogError::NotServed(id.to_string()));

@@ -1285,6 +1285,26 @@ impl Metrics {
             Kind::Counter,
             ahead.read_seconds,
         ));
+        let read_ahead = sources
+            .subtitles
+            .as_ref()
+            .map(|s| s.ahead_counts())
+            .unwrap_or_default();
+        families.push(Family {
+            name: "spoolframe_subtitles_read_ahead_total",
+            help: "Subtitle tracks read ahead of a play (text converted, or bitmap read with OCR), and ones that could not be.",
+            kind: Kind::Counter,
+            samples: vec![
+                Sample::labelled(&[("outcome", "done")], read_ahead.done as f64),
+                Sample::labelled(&[("outcome", "failed")], read_ahead.failed as f64),
+            ],
+        });
+        families.push(Family::single(
+            "spoolframe_subtitles_read_ahead_lookups_total",
+            "Items looked up (their file asked of the catalog, and probed) to read their subtitles ahead.",
+            Kind::Counter,
+            read_ahead.looked as f64,
+        ));
         let ocr = sources
             .subtitles
             .as_ref()
@@ -1292,13 +1312,13 @@ impl Metrics {
             .unwrap_or_default();
         families.push(Family::single(
             "spoolframe_ocr_queued",
-            "Bitmap subtitle tracks waiting to be read as text, or being read.",
+            "Bitmap subtitle tracks waiting to be read as text for a playback, or being read; not those read ahead.",
             Kind::Gauge,
             ocr.queued as f64,
         ));
         families.push(Family {
             name: "spoolframe_ocr_total",
-            help: "Bitmap subtitle tracks read as text, and ones that could not be.",
+            help: "Bitmap subtitle tracks read as text for a playback, and ones that could not be; not those read ahead.",
             kind: Kind::Counter,
             samples: vec![
                 Sample::labelled(&[("outcome", "done")], ocr.done as f64),

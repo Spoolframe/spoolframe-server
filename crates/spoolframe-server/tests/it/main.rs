@@ -91,6 +91,7 @@ mod sessions;
 mod settings;
 mod show_types;
 mod sso;
+mod subtitle_ahead;
 mod subtitle_decoder;
 mod subtitle_downloads;
 mod subtitle_sync;

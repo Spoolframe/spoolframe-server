@@ -2958,6 +2958,45 @@ async fn a_hidden_item_neither_plays_nor_downloads() {
     );
 }
 
+/// Review of PR #81: opening the details of an item of a source hidden
+/// from the person reads nothing ahead for them; not even its file is
+/// looked up. The admin's open of the same item is.
+#[tokio::test]
+async fn a_hidden_item_s_details_read_nothing_ahead() {
+    let (_tower, served, bob, bob_session, carol, carol_session) =
+        kids_on_tower("sharing-read-ahead").await;
+    served.write_film("tower", "Bambi", 1000);
+    let looked = || {
+        served
+            .server
+            .metrics
+            .families()
+            .iter()
+            .find(|f| f.name == "spoolframe_subtitles_read_ahead_lookups_total")
+            .and_then(|f| f.value(&[]))
+            .expect("the lookups' metric")
+    };
+    let open = Request::Item {
+        id: media("plex:movie:21"),
+    };
+    let refused = bob.call(Some(&bob_session), open.clone()).await;
+    assert!(matches!(refused, Response::Err(_)), "{refused:?}");
+    let opened = carol.call(Some(&carol_session), open).await;
+    assert!(
+        matches!(opened, Response::Ok(Reply::Item { .. })),
+        "{opened:?}"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while looked() < 1.0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "carol's open looked nothing up"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(looked(), 1.0, "bob's open looked the hidden item up");
+}
+
 /// Review of P9-12: a download's source is recorded when it is
 /// prepared, so reading it asks Plex nothing; one whose source was never
 /// recorded and cannot be placed now is not read by someone with a

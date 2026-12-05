@@ -948,6 +948,25 @@ impl std::ops::DerefMut for Command {
     }
 }
 
+/// How a tool's run is scheduled: as anything else (`Now`), or at the
+/// lowest CPU and I/O priority ([`low_priority`]) for work done ahead of
+/// any play, which no one waits on yet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Priority {
+    #[default]
+    Now,
+    Idle,
+}
+
+impl Priority {
+    /// `command` run at this priority.
+    pub fn apply(self, command: &mut tokio::process::Command) {
+        if self == Priority::Idle {
+            low_priority(command);
+        }
+    }
+}
+
 /// Run `command` at the lowest CPU and I/O priority there is (nice 19,
 /// the idle I/O class): work done ahead of any play, which a playback, or
 /// its conversion, never waits on.

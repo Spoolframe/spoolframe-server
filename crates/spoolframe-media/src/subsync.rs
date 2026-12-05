@@ -103,6 +103,7 @@ pub async fn subtitle_reference(
         index,
         spoolframe_types::SubtitleFormat::Srt,
         &out,
+        crate::sandbox::Priority::Now,
     )
     .await
     .map_err(|e| SyncError::Tool(e.to_string()))?;

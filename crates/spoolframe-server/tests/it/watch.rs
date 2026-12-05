@@ -384,7 +384,17 @@ async fn a_kept_reply_shows_a_watch_state_written_since() {
         )
         .await;
     assert_eq!(marked, Response::Ok(Reply::Done));
-    let asked = asked_for_it().await;
+    // Opening the episode also reads its subtitles ahead, which asks
+    // Plex for its file in the background, once: counted once it is done.
+    let mut asked = asked_for_it().await;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let now = asked_for_it().await;
+        if now == asked {
+            break;
+        }
+        asked = now;
+    }
     assert!(state_of(&tv, &alice, &episode).await.watched);
     assert_eq!(asked_for_it().await, asked, "the reply was not kept");
     tv.close().await;

@@ -267,7 +267,20 @@ impl Prober {
     /// The descriptor of the media file at `path`, with the subtitle files
     /// beside it.
     pub async fn describe(&self, path: &Path) -> Result<Arc<MediaDescriptor>, ProbeError> {
-        let found = self.describe_file(path).await?;
+        let found = self
+            .describe_file(path, crate::sandbox::Priority::Now)
+            .await?;
+        Ok(self.with_added(path, found))
+    }
+
+    /// [`Prober::describe`] for work no one waits on yet (a subtitle read
+    /// ahead of a play): ffprobe, if the description is not kept, runs at
+    /// the lowest CPU and I/O priority. What it finds is kept for every
+    /// later describe.
+    pub async fn describe_idle(&self, path: &Path) -> Result<Arc<MediaDescriptor>, ProbeError> {
+        let found = self
+            .describe_file(path, crate::sandbox::Priority::Idle)
+            .await?;
         Ok(self.with_added(path, found))
     }
 
@@ -297,13 +310,17 @@ impl Prober {
         }
     }
 
-    async fn describe_file(&self, path: &Path) -> Result<Arc<MediaDescriptor>, ProbeError> {
+    async fn describe_file(
+        &self,
+        path: &Path,
+        priority: crate::sandbox::Priority,
+    ) -> Result<Arc<MediaDescriptor>, ProbeError> {
         let stamp = self.stamp_or_forget(path).await?;
         if let Some(hit) = self.cached(path, stamp) {
             return Ok(hit);
         }
 
-        let mut descriptor = MediaDescriptor::from_probe(&self.run(path).await?);
+        let mut descriptor = MediaDescriptor::from_probe(&self.run(path, priority).await?);
         if descriptor.video.is_none() && descriptor.audio.is_empty() {
             return Err(ProbeError::NoMedia {
                 path: path.to_owned(),
@@ -321,7 +338,7 @@ impl Prober {
             });
         for file in external {
             // A broken subtitle file loses that subtitle, not the media.
-            match self.external_subtitle(file).await {
+            match self.external_subtitle(file, priority).await {
                 Ok(Some(sub)) => descriptor.subtitles.push(sub),
                 Ok(None) => {}
                 Err(e) => tracing::warn!(error = %e, "skipping subtitle file"),
@@ -346,8 +363,9 @@ impl Prober {
     async fn external_subtitle(
         &self,
         file: external::ExternalFile,
+        priority: crate::sandbox::Priority,
     ) -> Result<Option<SubtitleStream>, ProbeError> {
-        let probed = MediaDescriptor::from_probe(&self.run(&file.path).await?);
+        let probed = MediaDescriptor::from_probe(&self.run(&file.path, priority).await?);
         let name = file.name;
         Ok(probed.subtitles.into_iter().next().map(|s| {
             // The file name is what people set; the file rarely says.
@@ -670,8 +688,13 @@ impl Prober {
             })
     }
 
-    async fn run(&self, path: &Path) -> Result<FfProbe, ProbeError> {
+    async fn run(
+        &self,
+        path: &Path,
+        priority: crate::sandbox::Priority,
+    ) -> Result<FfProbe, ProbeError> {
         let mut cmd = self.command(path).await?;
+        priority.apply(&mut cmd);
         cmd.args([
             "-v",
             "error",

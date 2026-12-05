@@ -1,5 +1,39 @@
 # Changelog
 
+## Unreleased
+
+- Added, server: subtitles are read ahead of a play. Turning an
+  embedded track into text reads the whole film, since its packets are
+  spread through it, and a picture track (PGS, VobSub, DVB) is then read
+  with OCR: 68 s for a Blu-ray remux's PGS track on a disk pool, which
+  an app gave up waiting for. When an episode starts, the server reads
+  the subtitle the show's next episode (in Next up order) would use;
+  when an item's details are opened, it reads that item's. The tracks
+  are the ones a playback on that device would read as text, from the
+  person's subtitle preferences and their pick for the series or movie,
+  plus forced tracks in the chosen audio's language. One track is read
+  ahead at a time, at the lowest CPU and I/O priority, into the cache a
+  playback reads from; a cached track is not read again. At most 8 wait
+  their turn, next episodes first, then the newest: a details page
+  opened long ago does not go before the episode about to play, and
+  read aheads never count against the subtitles a playback may have
+  made at once. A read ahead
+  does not take the OCR turn, so a playback's OCR never waits behind it.
+  A playback that asks for a track being read ahead, or waiting to be,
+  never waits on that idle read: the read ahead is stopped and the track
+  read at once at the normal priority. A read ahead that fails is not
+  tried ahead again for an hour, but a playback that asks for the track
+  always tries. Each read ahead logs "read a subtitle ahead" with `secs`, and
+  `spoolframe_subtitles_read_ahead_total{outcome}` counts them,
+  `spoolframe_subtitles_read_ahead_lookups_total` the items looked up
+  for them (at most two at once, at the lowest priority), and the
+  OCR metrics (`spoolframe_ocr_queued`, `spoolframe_ocr_total`) count
+  only playbacks' tracks.
+- Changed, server: converting a text subtitle (ASS or `mov_text` to
+  SubRip or WebVTT, say) logs "converted a subtitle to text" at INFO
+  with `secs`, as OCR logs "read a subtitle as text", so both show how
+  long a subtitle took.
+
 ## 0.19.0
 
 - Changed, server: Home and the "Recently played" row ask Plex less and

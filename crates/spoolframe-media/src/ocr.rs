@@ -21,7 +21,7 @@ use spoolframe_types::SubtitleFormat;
 
 use crate::bitmap::{Packet, Track};
 use crate::decode::CueTime;
-use crate::sandbox::{Command, Jail, Limits, Tool};
+use crate::sandbox::{Command, Jail, Limits, Priority, Tool};
 
 /// Cues per tesseract process: enough that loading the model is a small
 /// part of each run, few enough that the work spreads over every thread
@@ -173,7 +173,11 @@ impl Ocr {
     /// by side, which may read `pictures` and `work`. The lists of
     /// pictures go in `work`, which the caller owns and removes, and which
     /// the decoder may not write. `progress` is told how many cues are
-    /// done.
+    /// done. Each tesseract runs at `priority`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the call sites name each part; a struct would only repeat them"
+    )]
     pub async fn recognise(
         &self,
         pictures: &Path,
@@ -181,6 +185,7 @@ impl Ocr {
         work: &Path,
         language: &str,
         threads: usize,
+        priority: Priority,
         progress: &(dyn Fn(usize) + Sync),
     ) -> Result<Vec<String>, OcrError> {
         tokio::fs::create_dir_all(work).await?;
@@ -201,8 +206,15 @@ impl Ocr {
             let pictures = pictures.to_owned();
             runs.spawn(async move {
                 let _permit = permits.acquire_owned().await.expect("never closed");
-                let pages =
-                    read_pages(&tesseract, &list, &pictures, &language, listed.len()).await?;
+                let pages = read_pages(
+                    &tesseract,
+                    &list,
+                    &pictures,
+                    &language,
+                    listed.len(),
+                    priority,
+                )
+                .await?;
                 Ok::<_, OcrError>((first, pages))
             });
         }
@@ -228,6 +240,7 @@ async fn read_pages(
     pictures: &Path,
     language: &str,
     expected: usize,
+    priority: Priority,
 ) -> Result<Vec<String>, OcrError> {
     let mut jail = Jail::new(Limits::OCR).reads(pictures);
     if let Some(dir) = list.parent() {
@@ -241,6 +254,7 @@ async fn read_pages(
         // One thread each: the parallelism is the processes, and
         // tesseract's own threads only fight them for cores.
         .env("OMP_THREAD_LIMIT", "1");
+    priority.apply(&mut command);
     let output = succeeded(
         run(command, "tesseract", Feed::Nothing, MAX_TEXT, OCR_TIMEOUT).await?,
         "tesseract",
@@ -258,12 +272,13 @@ async fn read_pages(
 }
 
 /// Copies subtitle stream `index` (ffprobe's stream index) of `input` into
-/// a raw `.sup` file, without decoding it.
+/// a raw `.sup` file, without decoding it, at `priority`.
 pub async fn extract_sup(
     ffmpeg: &Tool,
     input: &Path,
     index: u32,
     out: &Path,
+    priority: Priority,
 ) -> Result<(), OcrError> {
     let jail = Jail::new(Limits::PASS).input(input);
     copy_stream(
@@ -273,6 +288,7 @@ pub async fn extract_sup(
         index,
         &["-c", "copy", "-f", "sup"],
         out,
+        priority,
     )
     .await
 }
@@ -291,7 +307,7 @@ pub async fn read_track(
     index: u32,
     from_file_start: bool,
 ) -> Result<Track, OcrError> {
-    let json = read_track_json(ffprobe, input, index).await?;
+    let json = read_track_json(ffprobe, input, index, Priority::Now).await?;
     track(&json, from_file_start).map_err(|reason| OcrError::Failed {
         program: "ffprobe".into(),
         reason,
@@ -304,8 +320,10 @@ pub async fn read_track_json(
     ffprobe: &Tool,
     input: &Path,
     index: u32,
+    priority: Priority,
 ) -> Result<Vec<u8>, OcrError> {
     let mut command = spawnable(ffprobe, Jail::new(Limits::PROBE).media(input)).await?;
+    priority.apply(&mut command);
     command
         .args(["-v", "error", "-select_streams", &index.to_string()])
         .args(["-show_data", "-show_entries"])
@@ -446,25 +464,20 @@ fn hexdump(text: &str) -> Vec<u8> {
 /// index; 0 for a subtitle file of its own) to `to`, SubRip or WebVTT,
 /// with ffmpeg. Not OCR, but the other way a track becomes the text a
 /// client takes: ASS, `mov_text` or SubRip to WebVTT, say. ASS styling is
-/// lost.
+/// lost. At `priority`: an embedded track's packets are spread through
+/// the whole film, so this reads all of it.
 pub async fn convert_text(
     ffmpeg: &Tool,
     input: &Path,
     index: u32,
     to: SubtitleFormat,
     out: &Path,
+    priority: Priority,
 ) -> Result<(), OcrError> {
     let (codec, format) = text_codec(to);
     let jail = Jail::new(Limits::PASS).input(input);
-    copy_stream(
-        ffmpeg,
-        jail,
-        input,
-        index,
-        &["-c:s", codec, "-f", format],
-        out,
-    )
-    .await
+    let args = ["-c:s", codec, "-f", format];
+    copy_stream(ffmpeg, jail, input, index, &args, out, priority).await
 }
 
 /// [`convert_text`] of a subtitle file of the server's own, in its
@@ -481,7 +494,16 @@ pub async fn convert_own_text(
         Some(dir) => Jail::new(Limits::PASS).reads(dir),
         None => Jail::new(Limits::PASS),
     };
-    copy_stream(ffmpeg, jail, input, 0, &["-c:s", codec, "-f", format], out).await
+    copy_stream(
+        ffmpeg,
+        jail,
+        input,
+        0,
+        &["-c:s", codec, "-f", format],
+        out,
+        Priority::Now,
+    )
+    .await
 }
 
 fn text_codec(to: SubtitleFormat) -> (&'static str, &'static str) {
@@ -493,7 +515,7 @@ fn text_codec(to: SubtitleFormat) -> (&'static str, &'static str) {
 
 /// Subtitle stream `index` of `input` written to `out` by ffmpeg in
 /// `jail`, with `codec_args` saying how: what [`extract_sup`] and
-/// [`convert_text`] both run.
+/// [`convert_text`] both run, at `priority`.
 async fn copy_stream(
     ffmpeg: &Tool,
     jail: Jail,
@@ -501,8 +523,10 @@ async fn copy_stream(
     index: u32,
     codec_args: &[&str],
     out: &Path,
+    priority: Priority,
 ) -> Result<(), OcrError> {
     let mut command = spawnable(ffmpeg, writing(jail, out)).await?;
+    priority.apply(&mut command);
     command
         .args(["-hide_banner", "-nostdin", "-y", "-v", "error", "-i"])
         .arg(input)

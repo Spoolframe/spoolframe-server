@@ -69,6 +69,7 @@ pub mod sharing;
 pub mod shows;
 pub mod store;
 pub mod subdl;
+pub mod subtitle_ahead;
 pub mod subtitle_downloads;
 pub mod subtitle_site;
 pub mod subtitle_sync;

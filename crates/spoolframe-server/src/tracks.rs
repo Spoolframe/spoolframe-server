@@ -10,11 +10,15 @@ pub async fn override_scope(catalog: &dyn Catalog, id: &MediaId) -> Result<Strin
     if id.kind() != MediaKind::Episode {
         return Ok(id.to_string());
     }
-    let found = catalog.item(id).await?;
-    Ok(match found.item {
+    Ok(scope_of(&catalog.item(id).await?.item))
+}
+
+/// [`override_scope`] of `item`, already read.
+pub fn scope_of(item: &Item) -> String {
+    match item {
         Item::Episode(e) => e.show_id.to_string(),
-        _ => id.to_string(),
-    })
+        other => other.id().to_string(),
+    }
 }
 
 #[cfg(test)]

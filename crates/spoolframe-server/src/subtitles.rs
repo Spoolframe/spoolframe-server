@@ -13,6 +13,20 @@
 //! a second track waits, rather than both taking twice as long. A text
 //! conversion is only ffmpeg reading the file, and waits for nothing.
 //!
+//! A track is also read ahead of any play ([`Subtitles::read_ahead`]):
+//! an embedded track's packets are spread through the whole film, so
+//! reading one reads all of it, and a bitmap one is then read with
+//! tesseract too: 68 s for a Blu-ray remux's PGS track on a disk pool.
+//! One track is read ahead at a time, server-wide, at the lowest CPU and
+//! I/O priority, into the same cache. A read ahead does not take the OCR
+//! turn: a playback's OCR never waits behind work no one waits on, and
+//! the read ahead, at its priority, gives it the CPU. A playback that
+//! asks for a track being read ahead, or waiting to be, takes it over:
+//! the read ahead is stopped (its tools killed) and the track read at
+//! once at the normal priority, so a playback never waits on an idle
+//! read on a busy disk. A read ahead that fails is not tried ahead again
+//! for [`AHEAD_FAILED_FOR`], but a playback asking always tries.
+//!
 //! A bitmap track's pictures are decoded by the server's own binary run
 //! again, confined as the tools are (finding 45, [`decode`]): never in
 //! this process, which holds only the cues' times.
@@ -24,7 +38,7 @@ use std::sync::Arc;
 
 use spoolframe_media::decode::{self, CueTime};
 use spoolframe_media::ocr::{self, Ocr};
-use spoolframe_media::sandbox::Tool;
+use spoolframe_media::sandbox::{Priority, Tool};
 use spoolframe_media::{SubtitleKind, SubtitleSource, SubtitleStream, codecs};
 use spoolframe_types::SubtitleFormat;
 
@@ -41,6 +55,23 @@ const MAX_MAKING: usize = 64;
 
 /// Tracks remembered as failed at once (review 2026-10-11 M14).
 const MAX_FAILED: usize = 4096;
+
+/// Tracks waiting to be read ahead, at most: a few details pages opened
+/// one after another. Past it, a next episode's takes the oldest details
+/// page's place, and anything else is skipped.
+const MAX_AHEAD_QUEUED: usize = 8;
+
+/// How long a track whose read ahead failed is not read ahead again. A
+/// playback asking for it tries all the same: the failure may be the
+/// moment's (a disk too busy for an idle read to finish in time).
+const AHEAD_FAILED_FOR: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// How long an item read ahead for a person is not looked at again
+/// ([`Subtitles::ahead_due`]).
+const AHEAD_AGAIN: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// The most items remembered as read ahead lately.
+const MAX_AHEAD_SEEN: usize = 4096;
 
 /// The most films whose start is kept ([`Subtitles::start_time`]).
 const MAX_STARTS: usize = 1024;
@@ -78,6 +109,131 @@ impl TextState {
     }
 }
 
+/// A read ahead's stop: a playback asking for its track takes it over.
+#[derive(Default)]
+struct AheadStop {
+    /// Woken when it is taken over, to stop it while it runs.
+    stop: tokio::sync::Notify,
+}
+
+impl AheadStop {
+    fn take_over(&self) {
+        self.stop.notify_one();
+    }
+}
+
+/// A track being made or waiting its turn.
+struct Making {
+    /// Its own, of every entry ever made: what tells a run's own entry
+    /// from the one a playback put in its place.
+    id: u64,
+    state: watch::Receiver<TextState>,
+    /// Its stop, when it is read ahead.
+    ahead: Option<Arc<AheadStop>>,
+}
+
+/// What a read ahead is for: a next episode's is read before any
+/// details page's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AheadFor {
+    /// The episode after one whose playback started.
+    NextEpisode,
+    /// An item whose details were opened.
+    Details,
+}
+
+/// A track waiting to be read ahead.
+struct Waiting {
+    key: String,
+    job: Job,
+    for_: AheadFor,
+    /// When it was asked for, as a count: the newest goes first.
+    asked: u64,
+}
+
+/// The tracks waiting to be read ahead, at most [`MAX_AHEAD_QUEUED`],
+/// and whether a worker reads them.
+#[derive(Default)]
+struct AheadQueue {
+    waiting: Vec<Waiting>,
+    asked: u64,
+    worker: bool,
+}
+
+impl AheadQueue {
+    /// `job`, making `key`, queued for `for_`. Asked again, it is newer,
+    /// and a next episode's if either was.
+    fn add(&mut self, key: String, job: Job, for_: AheadFor) -> ReadAhead {
+        self.asked += 1;
+        if let Some(waiting) = self.waiting.iter_mut().find(|w| w.key == key) {
+            waiting.asked = self.asked;
+            if for_ == AheadFor::NextEpisode {
+                waiting.for_ = for_;
+            }
+            return ReadAhead::Making;
+        }
+        if self.waiting.len() >= MAX_AHEAD_QUEUED {
+            let oldest_details = self
+                .waiting
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| w.for_ == AheadFor::Details)
+                .min_by_key(|(_, w)| w.asked)
+                .map(|(i, _)| i)
+                .filter(|_| for_ == AheadFor::NextEpisode);
+            let Some(oldest) = oldest_details else {
+                return ReadAhead::Skipped;
+            };
+            self.waiting.swap_remove(oldest);
+        }
+        self.waiting.push(Waiting {
+            key,
+            job,
+            for_,
+            asked: self.asked,
+        });
+        ReadAhead::Started
+    }
+
+    /// `key` no longer waits: a playback reads it.
+    fn remove(&mut self, key: &str) {
+        self.waiting.retain(|w| w.key != key);
+    }
+
+    /// The next to read: a next episode's before any other, the newest
+    /// first. None left, the worker ends.
+    fn next(&mut self) -> Option<(String, Job)> {
+        let at = self
+            .waiting
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, w)| (w.for_ == AheadFor::NextEpisode, w.asked))
+            .map(|(i, _)| i);
+        let Some(at) = at else {
+            self.worker = false;
+            return None;
+        };
+        let waiting = self.waiting.swap_remove(at);
+        Some((waiting.key, waiting.job))
+    }
+}
+
+/// What [`Subtitles::read_ahead`] did with a track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadAhead {
+    /// Queued to be read ahead.
+    Started,
+    /// Its text is in the cache already.
+    Cached,
+    /// Being made already, ahead or for a playback, or waiting to be read
+    /// ahead.
+    Making,
+    /// Not a track that is read ahead (a text file beside the film, read
+    /// in moments; a bitmap one in a language the server cannot read),
+    /// or one that failed before, or too many wait to be read ahead.
+    Skipped,
+}
+
 /// Where a track's text is, looked at without making it (P3-15).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TextPeek {
@@ -103,16 +259,35 @@ pub struct Subtitles {
     decoder: Tool,
     threads: usize,
     cache_dir: PathBuf,
-    making: Mutex<HashMap<String, watch::Receiver<TextState>>>,
+    making: Mutex<HashMap<String, Making>>,
+    /// The next [`Making::id`].
+    making_ids: std::sync::atomic::AtomicU64,
+    /// Tracks waiting to be read ahead ([`Subtitles::read_ahead`]).
+    ahead_queue: Mutex<AheadQueue>,
     /// Tracks whose text could not be made, and why, until a restart: a
     /// client asking again is told at once instead of running the
     /// extract, decode and OCR again on the one OCR turn. At most
     /// [`MAX_FAILED`].
     failed: Mutex<HashMap<String, String>>,
     one_track: Arc<Semaphore>,
+    ahead_done: Counter,
+    ahead_failed: Counter,
+    /// Items looked up to be read ahead ([`Subtitles::ahead_looked_up`]).
+    ahead_looked: Counter,
+    /// Tracks whose read ahead failed, and when: not read ahead again for
+    /// [`AHEAD_FAILED_FOR`]. Never [`Subtitles::failed`], which a
+    /// playback would be told at once. At most [`MAX_FAILED`].
+    ahead_failed_at: Mutex<HashMap<String, std::time::Instant>>,
+    /// Places for items looked up to be read ahead
+    /// ([`Subtitles::ahead_lookup`]).
+    ahead_lookups: Arc<Semaphore>,
+    /// What was read ahead lately, and when ([`Subtitles::ahead_due`]).
+    /// At most [`MAX_AHEAD_SEEN`].
+    ahead_seen: Mutex<HashMap<String, std::time::Instant>>,
     /// [`MAX_CONVERSIONS`] places for text conversions.
     conversions: Arc<Semaphore>,
-    /// Bitmap tracks waiting to be read or being read (P3-14).
+    /// Bitmap tracks waiting to be read or being read for a playback
+    /// (P3-14); not those read ahead.
     ocr_pending: std::sync::atomic::AtomicU64,
     ocr_done: Counter,
     ocr_failed: Counter,
@@ -127,7 +302,17 @@ pub struct Subtitles {
     starts: Mutex<HashMap<PathBuf, (String, std::time::Duration)>>,
 }
 
-/// Text recognition's work now, and since the server started (P3-14).
+/// Tracks read ahead since the server started.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AheadCounts {
+    pub done: u64,
+    pub failed: u64,
+    /// Items looked up (their file asked for, probed) to be read ahead.
+    pub looked: u64,
+}
+
+/// Text recognition's work for playbacks now, and since the server
+/// started (P3-14); what is read ahead is counted in [`AheadCounts`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OcrCounts {
     /// Tracks waiting their turn or being read: one is read at a time.
@@ -175,8 +360,16 @@ impl Subtitles {
             threads: settings.threads,
             cache_dir: settings.cache_dir.clone(),
             making: Mutex::new(HashMap::new()),
+            making_ids: Default::default(),
+            ahead_queue: Mutex::default(),
             failed: Mutex::new(HashMap::new()),
             one_track: Arc::new(Semaphore::new(1)),
+            ahead_done: Counter::default(),
+            ahead_failed: Counter::default(),
+            ahead_looked: Counter::default(),
+            ahead_seen: Mutex::new(HashMap::new()),
+            ahead_lookups: Arc::new(Semaphore::new(Self::MAX_AHEAD_LOOKUPS)),
+            ahead_failed_at: Mutex::new(HashMap::new()),
             conversions: Arc::new(Semaphore::new(MAX_CONVERSIONS)),
             ocr_pending: Default::default(),
             ocr_done: Counter::default(),
@@ -199,6 +392,15 @@ impl Subtitles {
             queued: self.ocr_pending.load(Ordering::Relaxed),
             done: self.ocr_done.get(),
             failed: self.ocr_failed.get(),
+        }
+    }
+
+    /// Tracks read ahead ([`Subtitles::read_ahead`]).
+    pub fn ahead_counts(&self) -> AheadCounts {
+        AheadCounts {
+            done: self.ahead_done.get(),
+            failed: self.ahead_failed.get(),
+            looked: self.ahead_looked.get(),
         }
     }
 
@@ -269,7 +471,7 @@ impl Subtitles {
             return TextPeek::Making(TextState::Failed(reason.clone()));
         }
         match self.making.lock().get(&key) {
-            Some(state) => TextPeek::Making(state.borrow().clone()),
+            Some(making) => TextPeek::Making(making.state.borrow().clone()),
             None => TextPeek::NotMade,
         }
     }
@@ -286,6 +488,20 @@ impl Subtitles {
             failed.remove(&any);
         }
         failed.insert(key.to_owned(), reason.to_owned());
+    }
+
+    /// `key`'s read ahead failed: not read ahead again for
+    /// [`AHEAD_FAILED_FOR`]. Past [`MAX_FAILED`], those older are
+    /// forgotten, then all.
+    fn remember_ahead_failed(&self, key: &str) {
+        let mut failed = self.ahead_failed_at.lock();
+        if failed.len() >= MAX_FAILED {
+            failed.retain(|_, at| at.elapsed() < AHEAD_FAILED_FOR);
+            if failed.len() >= MAX_FAILED {
+                failed.clear();
+            }
+        }
+        failed.insert(key.to_owned(), std::time::Instant::now());
     }
 
     /// The text of `source`: ready at once from the cache, or being made.
@@ -319,12 +535,22 @@ impl Subtitles {
             return failed(reason.clone());
         }
         let mut making = self.making.lock();
-        if let Some(state) = making.get(&key) {
-            return state.clone();
+        if let Some(entry) = making.get(&key) {
+            let Some(ahead) = &entry.ahead else {
+                return entry.state.clone();
+            };
+            // Read ahead, at the lowest priority: stopped, and read now
+            // at the normal priority in its place.
+            ahead.take_over();
+            making.remove(&key);
+            tracing::info!(input = %source.path.display(), "a subtitle read ahead is taken over by a playback");
         }
+        // Waiting to be read ahead: read now instead.
+        self.ahead_queue.lock().remove(&key);
         // Each waits as a task (PX-09 finding 15): a consumer asking for
         // every track of a library is told to try later past this many.
-        if making.len() >= MAX_MAKING {
+        // Only playbacks' count: the read ahead never keeps one out.
+        if making.values().filter(|m| m.ahead.is_none()).count() >= MAX_MAKING {
             drop(making);
             tracing::warn!(
                 tracks = MAX_MAKING,
@@ -333,34 +559,43 @@ impl Subtitles {
             return failed("the server is making too many subtitles; try again later".into());
         }
         let (tx, rx) = watch::channel(TextState::Waiting);
-        making.insert(key.clone(), rx.clone());
+        let id = self.making_id();
+        making.insert(
+            key.clone(),
+            Making {
+                id,
+                state: rx.clone(),
+                ahead: None,
+            },
+        );
         drop(making);
-
-        let job = Job {
-            subtitles: self.clone(),
-            input: source.path.to_owned(),
-            track: source.stream.source.clone(),
-            format: codecs::subtitle_format(&source.stream.codec),
-            how,
-            to: source.to,
-            work: self.cache_dir.join("work").join(&key),
-            text,
-        };
+        let job = self.job(&source, how, &key, text, None);
         let ocr = matches!(job.how, How::Ocr { .. });
         if ocr {
             self.ocr_pending
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        let subtitles = self.clone();
         tokio::spawn(async move {
-            let state = match job.run(&tx).await {
-                Ok(path) => TextState::Ready(path),
-                Err(reason) => {
-                    tracing::warn!(input = %job.input.display(), reason, "cannot make a subtitle's text");
-                    TextState::Failed(reason)
+            // Run in a task of its own: one that panics is a failure,
+            // its entry gone, not a track made forever.
+            let ran = tokio::spawn(job.run_owned(tx)).await;
+            let (job, tx, made) = match ran {
+                Ok(ran) => ran,
+                Err(e) => {
+                    subtitles.ended(&key, id, None);
+                    if ocr {
+                        subtitles.ocr_failed.inc();
+                        subtitles
+                            .ocr_pending
+                            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    tracing::warn!(error = %e, "making a subtitle's text panicked");
+                    return;
                 }
             };
+            let state = job.outcome(made);
             if ocr {
-                let subtitles = &job.subtitles;
                 match &state {
                     TextState::Ready(_) => subtitles.ocr_done.inc(),
                     _ => subtitles.ocr_failed.inc(),
@@ -371,12 +606,171 @@ impl Subtitles {
             }
             let _ = tokio::fs::remove_dir_all(&job.work).await;
             if let TextState::Failed(reason) = &state {
-                job.subtitles.remember_failed(&key, reason);
+                subtitles.remember_failed(&key, reason);
             }
-            let _ = tx.send(state);
-            job.subtitles.making.lock().remove(&key);
+            subtitles.ended(&key, id, Some((&tx, state)));
         });
         rx
+    }
+
+    /// A number no other entry of [`Subtitles::making`] has.
+    fn making_id(&self) -> u64 {
+        self.making_ids
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Entry `id` of `key` is done, as `told` (its sender and the state it
+    /// ended in), or with nothing to tell: gone from
+    /// [`Subtitles::making`], told only if it is still there. One taken
+    /// over has been replaced by the playback's own, which is left as it
+    /// is. Whether it was still there.
+    fn ended(
+        &self,
+        key: &str,
+        id: u64,
+        told: Option<(&watch::Sender<TextState>, TextState)>,
+    ) -> bool {
+        let mut making = self.making.lock();
+        if making.get(key).is_none_or(|entry| entry.id != id) {
+            return false;
+        }
+        making.remove(key);
+        if let Some((tx, state)) = told {
+            let _ = tx.send(state);
+        }
+        true
+    }
+
+    /// Read `source` ahead of any play, `for_` what: into the cache a
+    /// playback reads it from, at the lowest priority, one track at a
+    /// time. An embedded text track is converted; a bitmap track,
+    /// embedded or beside the film, is read with OCR. Nothing is done for
+    /// a track cached, being made or waiting to be, or that failed
+    /// before, nor for a text file beside the film, which is read in
+    /// moments.
+    ///
+    /// At most [`MAX_AHEAD_QUEUED`] wait; past that a next episode's
+    /// takes the place of the oldest details page's, and anything else
+    /// is skipped. Next episodes are read first, then the rest, each the
+    /// newest first: what was asked for last is likeliest to be played.
+    pub async fn read_ahead(self: &Arc<Self>, source: TextSource<'_>, for_: AheadFor) -> ReadAhead {
+        let how = match source.stream.kind {
+            SubtitleKind::Bitmap => {
+                let Some(language) = self.ocr.language_for(source.stream.language.as_deref())
+                else {
+                    return ReadAhead::Skipped;
+                };
+                How::Ocr { language }
+            }
+            SubtitleKind::Text
+                if matches!(source.stream.source, SubtitleSource::Embedded { .. }) =>
+            {
+                How::Convert
+            }
+            SubtitleKind::Text => return ReadAhead::Skipped,
+        };
+        let Ok(key) = key(&source, &how).await else {
+            return ReadAhead::Skipped;
+        };
+        let text = self
+            .cache_dir
+            .join(format!("{key}.{}", extension(source.to)));
+        if tokio::fs::try_exists(&text).await.unwrap_or(false) {
+            return ReadAhead::Cached;
+        }
+        if self.failed.lock().contains_key(&key)
+            || self
+                .ahead_failed_at
+                .lock()
+                .get(&key)
+                .is_some_and(|at| at.elapsed() < AHEAD_FAILED_FOR)
+        {
+            return ReadAhead::Skipped;
+        }
+        let making = self.making.lock();
+        if making.contains_key(&key) {
+            return ReadAhead::Making;
+        }
+        let mut queue = self.ahead_queue.lock();
+        let job = self.job(&source, how, &key, text, Some(Arc::default()));
+        let added = queue.add(key, job, for_);
+        drop(making);
+        if added == ReadAhead::Started && !queue.worker {
+            queue.worker = true;
+            tokio::spawn(ahead_worker(self.clone()));
+        }
+        added
+    }
+
+    /// An item is looked up to be read ahead: counted.
+    pub fn ahead_looked_up(&self) {
+        self.ahead_looked.inc();
+    }
+
+    /// Items looked up to be read ahead at once: each asks the catalog
+    /// for its file (Plex, uncached) and probes it.
+    pub const MAX_AHEAD_LOOKUPS: usize = 2;
+
+    /// A place to look an item up to be read ahead, held while it is:
+    /// waited for if `wait`, else `None` while all are taken.
+    pub async fn ahead_lookup(&self, wait: bool) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let lookups = self.ahead_lookups.clone();
+        if wait {
+            lookups.acquire_owned().await.ok()
+        } else {
+            lookups.try_acquire_owned().ok()
+        }
+    }
+
+    /// Whether `what` (an item, for a person on a device) is due to be
+    /// looked at for a read ahead: not in the last [`AHEAD_AGAIN`]. A
+    /// details page opened again, or an episode played twice, does not
+    /// ask the catalog for the file and probe it each time. Due, it is
+    /// marked looked at now.
+    pub fn ahead_due(&self, what: &str) -> bool {
+        let now = std::time::Instant::now();
+        let mut seen = self.ahead_seen.lock();
+        if seen
+            .get(what)
+            .is_some_and(|at| now.duration_since(*at) < AHEAD_AGAIN)
+        {
+            return false;
+        }
+        if seen.len() >= MAX_AHEAD_SEEN {
+            seen.retain(|_, at| now.duration_since(*at) < AHEAD_AGAIN);
+            if seen.len() >= MAX_AHEAD_SEEN {
+                seen.clear();
+            }
+        }
+        seen.insert(what.to_owned(), now);
+        true
+    }
+
+    fn job(
+        self: &Arc<Self>,
+        source: &TextSource<'_>,
+        how: How,
+        key: &str,
+        text: PathBuf,
+        ahead: Option<Arc<AheadStop>>,
+    ) -> Job {
+        // Its own work directory: one taken over may still be killed
+        // while the playback's read writes its own.
+        let work = match ahead {
+            Some(_) => format!("{key}.ahead"),
+            None => key.to_owned(),
+        };
+        Job {
+            subtitles: self.clone(),
+            input: source.path.to_owned(),
+            track: source.stream.source.clone(),
+            format: codecs::subtitle_format(&source.stream.codec),
+            how,
+            to: source.to,
+            work: self.cache_dir.join("work").join(work),
+            text,
+            ahead,
+        }
     }
 }
 
@@ -398,9 +792,40 @@ struct Job {
     to: SubtitleFormat,
     work: PathBuf,
     text: PathBuf,
+    /// Read ahead of any play, at the lowest priority: its stop.
+    ahead: Option<Arc<AheadStop>>,
 }
 
 impl Job {
+    /// [`Job::run`], owning itself and `tx`, so it can be a task of its
+    /// own: they come back with what it made.
+    async fn run_owned(
+        self,
+        tx: watch::Sender<TextState>,
+    ) -> (Self, watch::Sender<TextState>, Result<PathBuf, String>) {
+        let made = self.run(&tx).await;
+        (self, tx, made)
+    }
+
+    /// The state `made` leaves the track in; a failure logged.
+    fn outcome(&self, made: Result<PathBuf, String>) -> TextState {
+        match made {
+            Ok(path) => TextState::Ready(path),
+            Err(reason) => {
+                tracing::warn!(input = %self.input.display(), reason, "cannot make a subtitle's text");
+                TextState::Failed(reason)
+            }
+        }
+    }
+
+    /// What its tools run at: the lowest priority read ahead.
+    fn priority(&self) -> Priority {
+        match self.ahead {
+            Some(_) => Priority::Idle,
+            None => Priority::Now,
+        }
+    }
+
     /// The file ffmpeg or ffprobe reads for this track, and the track's
     /// stream in it. A sidecar is its own input, its one stream the track;
     /// never read through a symlink (PX-09 B-1).
@@ -432,6 +857,7 @@ impl Job {
                     .await
                     .expect("never closed");
                 let _ = state.send(TextState::Reading { done_percent: 0 });
+                let started = std::time::Instant::now();
                 let (input, index) = self.track_input().await?;
                 let own = self
                     .subtitles
@@ -442,9 +868,17 @@ impl Job {
                 if own {
                     ocr::convert_own_text(ffmpeg, input, self.to, &partial).await
                 } else {
-                    ocr::convert_text(ffmpeg, input, index, self.to, &partial).await
+                    let priority = self.priority();
+                    ocr::convert_text(ffmpeg, input, index, self.to, &partial, priority).await
                 }
                 .map_err(|e| e.to_string())?;
+                tracing::info!(
+                    input = %input.display(),
+                    stream = index,
+                    to = extension(self.to),
+                    secs = started.elapsed().as_secs_f32(),
+                    "converted a subtitle to text"
+                );
             }
         }
         // Written aside, then moved in: a half-written file in the cache
@@ -464,13 +898,19 @@ impl Job {
         language: &str,
         out: &Path,
     ) -> Result<(), String> {
-        let _turn = self
-            .subtitles
-            .one_track
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("never closed");
+        // A read ahead has a turn of its own, and runs at the lowest
+        // priority: a playback's track never waits behind it.
+        let _turn = match self.ahead {
+            Some(_) => None,
+            None => Some(
+                self.subtitles
+                    .one_track
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("never closed"),
+            ),
+        };
         let _ = state.send(TextState::Reading { done_percent: 0 });
         let started = std::time::Instant::now();
         // The decoder writes here and nowhere else; the lists tesseract
@@ -490,6 +930,7 @@ impl Job {
                 &self.work.join("lists"),
                 language,
                 self.subtitles.threads,
+                self.priority(),
                 &|done| {
                     let _ = state.send(TextState::Reading {
                         done_percent: (done * 100 / total) as u8,
@@ -529,7 +970,7 @@ impl Job {
             // An embedded track counts from the file's start; a file of its
             // own already does.
             let from_start = matches!(self.track, SubtitleSource::Embedded { .. });
-            let json = ocr::read_track_json(&self.subtitles.ffprobe, input, index)
+            let json = ocr::read_track_json(&self.subtitles.ffprobe, input, index, self.priority())
                 .await
                 .map_err(|e| e.to_string())?;
             let format = match self.format {
@@ -542,6 +983,7 @@ impl Job {
                 from_start,
                 decode::Input::Bytes(json),
                 pictures,
+                self.priority(),
             )
             .await
             .map_err(|e| e.to_string());
@@ -549,7 +991,8 @@ impl Job {
         let sup = match &self.track {
             SubtitleSource::Embedded { index } => {
                 let sup = self.work.join("track.sup");
-                ocr::extract_sup(&self.subtitles.ffmpeg, &self.input, *index, &sup)
+                let ffmpeg = &self.subtitles.ffmpeg;
+                ocr::extract_sup(ffmpeg, &self.input, *index, &sup, self.priority())
                     .await
                     .map_err(|e| e.to_string())?;
                 sup
@@ -571,10 +1014,129 @@ impl Job {
             false,
             decode::Input::File(file),
             pictures,
+            self.priority(),
         )
         .await
         .map_err(|e| e.to_string())
     }
+}
+
+/// Read the tracks waiting to be read ahead, one at a time, until none
+/// is left.
+async fn ahead_worker(subtitles: Arc<Subtitles>) {
+    loop {
+        let next = subtitles.ahead_queue.lock().next();
+        let Some((key, job)) = next else {
+            return;
+        };
+        subtitles.read_one_ahead(key, job).await;
+    }
+}
+
+impl Subtitles {
+    /// Read `job`, making `key`, ahead: listed in [`Subtitles::making`]
+    /// while it runs, so a playback asking takes it over. Taken over, its
+    /// run is dropped, which kills its tools, and its work directory is
+    /// removed once they are gone.
+    async fn read_one_ahead(self: &Arc<Self>, key: String, job: Job) {
+        let stop = job.ahead.clone().expect("a read ahead's job");
+        // Made meanwhile, by a playback.
+        if tokio::fs::try_exists(&job.text).await.unwrap_or(false) {
+            return;
+        }
+        let (tx, rx) = watch::channel(TextState::Waiting);
+        let id = self.making_id();
+        {
+            let mut making = self.making.lock();
+            if making.contains_key(&key) {
+                return;
+            }
+            making.insert(
+                key.clone(),
+                Making {
+                    id,
+                    state: rx,
+                    ahead: Some(stop.clone()),
+                },
+            );
+        }
+        let stopped = stop.stop.notified();
+        tokio::pin!(stopped);
+        stopped.as_mut().enable();
+        let (input, work) = (job.input.clone(), job.work.clone());
+        let started = std::time::Instant::now();
+        let mut run = tokio::spawn(job.run_owned(tx));
+        let ran = tokio::select! {
+            () = &mut stopped => {
+                run.abort();
+                let _ = (&mut run).await;
+                None
+            }
+            ran = &mut run => Some(ran),
+        };
+        let state = match ran {
+            // A playback put its own entry in its place.
+            None => {
+                remove_work(&work).await;
+                tracing::debug!(input = %input.display(), "a subtitle read ahead stopped for a playback");
+                return;
+            }
+            Some(Err(e)) => {
+                self.ended(&key, id, None);
+                remove_work(&work).await;
+                tracing::warn!(input = %input.display(), error = %e, "reading a subtitle ahead panicked");
+                TextState::Failed(e.to_string())
+            }
+            Some(Ok((job, tx, made))) => {
+                let state = job.outcome(made);
+                let _ = tokio::fs::remove_dir_all(&job.work).await;
+                // Taken over as it ended: the playback's read is the
+                // track's now.
+                if !self.ended(&key, id, Some((&tx, state.clone()))) {
+                    return;
+                }
+                state
+            }
+        };
+        match &state {
+            TextState::Ready(_) => self.ahead_done.inc(),
+            _ => {
+                self.ahead_failed.inc();
+                // Not read ahead again for a while; a playback tries.
+                self.remember_ahead_failed(&key);
+            }
+        }
+        tracing::info!(
+            input = %input.display(),
+            ok = matches!(state, TextState::Ready(_)),
+            secs = started.elapsed().as_secs_f32(),
+            "read a subtitle ahead"
+        );
+    }
+}
+
+/// Remove `work`, a read ahead's directory, once the tools it was taken
+/// over from are gone: killed, they may still be writing into it for a
+/// moment (tesseract's runs end as their tasks do). Removed again until
+/// it stays gone, a failure past that logged.
+async fn remove_work(work: &Path) {
+    const TRIES: u32 = 20;
+    const SETTLE: std::time::Duration = std::time::Duration::from_millis(100);
+    for _ in 0..TRIES {
+        match tokio::fs::remove_dir_all(work).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                tokio::time::sleep(SETTLE).await;
+                continue;
+            }
+        }
+        tokio::time::sleep(SETTLE).await;
+        if !tokio::fs::try_exists(work).await.unwrap_or(true) {
+            return;
+        }
+    }
+    tracing::warn!(work = %work.display(), "a subtitle read ahead's work directory cannot be removed");
 }
 
 /// A read of `text` from the cache: it is used now, so it goes last.
@@ -926,6 +1488,533 @@ kill -KILL $$
                 .iter()
                 .all(|s| matches!(*s.borrow(), TextState::Ready(_)))
         );
+    }
+
+    /// Embedded text track `index` of a film.
+    fn embedded(index: u32) -> SubtitleStream {
+        SubtitleStream {
+            source: SubtitleSource::Embedded { index },
+            codec: "ass".into(),
+            kind: SubtitleKind::Text,
+            language: Some("eng".into()),
+            title: None,
+            forced: false,
+            default: false,
+            role: SubtitleRole::Full,
+        }
+    }
+
+    /// Embedded track `index` of `film`, as WebVTT.
+    fn of<'a>(film: &'a Path, stream: &'a SubtitleStream) -> TextSource<'a> {
+        TextSource {
+            path: film,
+            stream,
+            to: SubtitleFormat::WebVtt,
+        }
+    }
+
+    /// Wait until `done` holds, polling, failing as `what` past 10 s.
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The stand-in runs marked running now.
+    fn running(marks: &Path) -> usize {
+        std::fs::read_dir(marks)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("running."))
+            .count()
+    }
+
+    /// The streams the stand-in ffmpeg was run for, in order.
+    fn streams_run(marks: &Path) -> Vec<String> {
+        std::fs::read_to_string(marks.join("runs"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                l.split_whitespace()
+                    .skip_while(|a| *a != "-map")
+                    .nth(1)
+                    .map(str::to_owned)
+            })
+            .collect()
+    }
+
+    /// How many times the stand-in ffmpeg ran, by the marks it leaves.
+    fn runs(marks: &Path) -> usize {
+        std::fs::read_to_string(marks.join("runs"))
+            .map(|r| r.lines().count())
+            .unwrap_or(0)
+    }
+
+    /// Subtitles converted by a stand-in ffmpeg that takes `secs`, counts
+    /// its runs and marks itself running, as [`converting`]'s does.
+    async fn counting(
+        test: &str,
+        secs: &str,
+    ) -> (
+        spoolframe_test_dir::TestDir,
+        Arc<Subtitles>,
+        PathBuf,
+        PathBuf,
+    ) {
+        let (tmp, _, film, marks) = converting(test, secs).await;
+        let dir = tmp.as_ref().to_path_buf();
+        let script = dir.join("bin").join("counting-ffmpeg");
+        crate::test_support::write_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nfor out; do :; done\necho \"run $*\" >> '{marks}/runs'\n\
+                 if [ -e '{marks}/fail-once' ]; then rm '{marks}/fail-once'; \
+                 echo 'cannot read the track' >&2; exit 1; fi\n\
+                 mark='{marks}'/running.$$\n: > \"$mark\"\nsleep {secs}\n\
+                 printf 'WEBVTT\\n\\n' > \"$out\"\nrm \"$mark\"\necho done >> '{marks}/done'\n",
+                marks = marks.display()
+            ),
+        );
+        let subtitles = Arc::new(
+            Subtitles::new(
+                Ocr::disabled(),
+                Tool::unconfined(script),
+                Tool::unconfined("ffprobe"),
+                Tool::unconfined("/nonexistent/spoolframe-server"),
+                &OcrSettings {
+                    enabled: false,
+                    threads: 1,
+                    cache_dir: dir.join("cache2"),
+                },
+            )
+            .unwrap(),
+        );
+        (tmp, subtitles, film, marks)
+    }
+
+    /// Wait until `done` tracks were read ahead.
+    async fn read_ahead_done(subtitles: &Subtitles, done: u64) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while subtitles.ahead_counts().done < done {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "not read ahead in time"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The text of `stream` as a playback asks for it, once made.
+    async fn asked(subtitles: &Arc<Subtitles>, film: &Path, stream: &SubtitleStream) -> TextState {
+        let mut state = subtitles.text(of(film, stream)).await;
+        tokio::time::timeout(Duration::from_secs(20), state.wait_for(TextState::finished))
+            .await
+            .expect("made in time")
+            .unwrap()
+            .clone()
+    }
+
+    /// A track read ahead is in the cache: a playback then has it at
+    /// once, and ffmpeg ran once.
+    #[tokio::test]
+    async fn a_track_read_ahead_is_ready_at_once_for_a_playback() {
+        let (_tmp, subtitles, film, marks) = counting("ahead-cached", "0").await;
+        let track = embedded(2);
+        assert_eq!(
+            subtitles
+                .read_ahead(of(&film, &track), AheadFor::Details)
+                .await,
+            ReadAhead::Started
+        );
+        read_ahead_done(&subtitles, 1).await;
+        let state = subtitles.text(of(&film, &track)).await;
+        assert!(
+            matches!(*state.borrow(), TextState::Ready(_)),
+            "{:?}",
+            *state.borrow()
+        );
+        assert_eq!(runs(&marks), 1);
+    }
+
+    /// A track in the cache is not read ahead again.
+    #[tokio::test]
+    async fn a_cached_track_is_not_read_ahead_again() {
+        let (_tmp, subtitles, film, marks) = counting("ahead-again", "0").await;
+        let track = embedded(2);
+        subtitles
+            .read_ahead(of(&film, &track), AheadFor::Details)
+            .await;
+        read_ahead_done(&subtitles, 1).await;
+        assert_eq!(
+            subtitles
+                .read_ahead(of(&film, &track), AheadFor::Details)
+                .await,
+            ReadAhead::Cached
+        );
+        assert_eq!(runs(&marks), 1);
+    }
+
+    /// Two triggers for one track, the second while the first reads,
+    /// make one read.
+    #[tokio::test]
+    async fn two_triggers_for_one_track_make_one_read() {
+        let (_tmp, subtitles, film, marks) = counting("ahead-twice", "0.5").await;
+        let track = embedded(2);
+        assert_eq!(
+            subtitles
+                .read_ahead(of(&film, &track), AheadFor::Details)
+                .await,
+            ReadAhead::Started
+        );
+        assert_eq!(
+            subtitles
+                .read_ahead(of(&film, &track), AheadFor::Details)
+                .await,
+            ReadAhead::Making
+        );
+        read_ahead_done(&subtitles, 1).await;
+        assert_eq!(runs(&marks), 1);
+    }
+
+    /// How many runs of the stand-in ffmpeg ran to their end.
+    fn finished(marks: &Path) -> usize {
+        std::fs::read_to_string(marks.join("done"))
+            .map(|r| r.lines().count())
+            .unwrap_or(0)
+    }
+
+    /// A playback asking for a track being read ahead does not wait on
+    /// that read, at the lowest priority: it is stopped, its ffmpeg
+    /// killed, and the track read again at the normal priority.
+    #[tokio::test]
+    async fn a_playback_takes_over_a_running_read_ahead() {
+        let (_tmp, subtitles, film, marks) = counting("ahead-running", "2").await;
+        let track = embedded(2);
+        subtitles
+            .read_ahead(of(&film, &track), AheadFor::Details)
+            .await;
+        until("the read ahead never ran", || running(&marks) == 1).await;
+        // Made at the normal priority, after the read ahead would have
+        // ended: it never does, killed.
+        let state = asked(&subtitles, &film, &track).await;
+        assert!(matches!(state, TextState::Ready(_)), "{state:?}");
+        assert_eq!(
+            (
+                runs(&marks),
+                finished(&marks),
+                subtitles.ahead_counts().done
+            ),
+            (2, 1, 0),
+            "the playback joined the read ahead, or it was not killed"
+        );
+    }
+
+    /// A read ahead that failed is not tried ahead again for a while,
+    /// but a playback asking for the track tries for real.
+    #[tokio::test]
+    async fn a_failed_read_ahead_does_not_fail_a_playback() {
+        let (_tmp, subtitles, film, marks) = counting("ahead-failed", "0").await;
+        std::fs::write(marks.join("fail-once"), b"").unwrap();
+        let track = embedded(2);
+        subtitles
+            .read_ahead(of(&film, &track), AheadFor::Details)
+            .await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while subtitles.ahead_counts().failed == 0 {
+            assert!(std::time::Instant::now() < deadline, "never failed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            subtitles
+                .read_ahead(of(&film, &track), AheadFor::Details)
+                .await,
+            ReadAhead::Skipped,
+            "read ahead again at once"
+        );
+        let state = asked(&subtitles, &film, &track).await;
+        assert!(matches!(state, TextState::Ready(_)), "{state:?}");
+        assert_eq!(runs(&marks), 2);
+    }
+
+    /// One track is read ahead at a time; a playback asking for one still
+    /// waiting its turn reads it at once in its place, not after the
+    /// other.
+    #[tokio::test]
+    async fn a_playback_takes_over_a_track_waiting_to_be_read_ahead() {
+        let (_tmp, subtitles, film, marks) = counting("ahead-take-over", "2").await;
+        let (first, second) = (embedded(2), embedded(3));
+        for track in [&first, &second] {
+            subtitles
+                .read_ahead(of(&film, track), AheadFor::Details)
+                .await;
+        }
+        until("nothing read ahead", || running(&marks) == 1).await;
+        assert_eq!(runs(&marks), 1, "two read ahead at once");
+        let mut state = subtitles.text(of(&film, &second)).await;
+        // Started while the other read ahead runs (2 s), not after it.
+        let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+        while running(&marks) < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the playback's track waits for the other read ahead"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::timeout(Duration::from_secs(20), state.wait_for(TextState::finished))
+            .await
+            .expect("made in time")
+            .unwrap();
+        assert!(matches!(*state.borrow(), TextState::Ready(_)));
+        read_ahead_done(&subtitles, 1).await;
+        assert_eq!(
+            streams_run(&marks),
+            ["0:2", "0:3"],
+            "the track taken over was read ahead too"
+        );
+    }
+
+    /// At most two items are looked up to be read ahead at once: a
+    /// details page's is skipped while both are taken, a next episode's
+    /// waits for one.
+    #[tokio::test]
+    async fn items_are_looked_up_to_be_read_ahead_two_at_a_time() {
+        let (_tmp, subtitles, _film, _marks) = counting("ahead-lookups", "0").await;
+        let first = subtitles.ahead_lookup(false).await.expect("a place");
+        let _second = subtitles.ahead_lookup(false).await.expect("a place");
+        assert!(
+            subtitles.ahead_lookup(false).await.is_none(),
+            "a third at once"
+        );
+        let waiting = tokio::spawn({
+            let subtitles = subtitles.clone();
+            async move { subtitles.ahead_lookup(true).await.is_some() }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "a next episode's did not wait");
+        drop(first);
+        assert!(waiting.await.unwrap());
+    }
+
+    /// Read aheads never keep a playback out: far more asked for than a
+    /// playback's [`MAX_MAKING`], at most [`MAX_AHEAD_QUEUED`] wait, and
+    /// a playback's track is made.
+    #[tokio::test]
+    async fn read_aheads_never_starve_a_playback() {
+        let (_tmp, subtitles, film, marks) = counting("ahead-starve", "30").await;
+        let tracks: Vec<SubtitleStream> = (0..MAX_MAKING as u32 + 8).map(embedded).collect();
+        subtitles
+            .read_ahead(of(&film, &tracks[0]), AheadFor::Details)
+            .await;
+        until("nothing read ahead", || running(&marks) == 1).await;
+        let mut started = 0;
+        for track in &tracks[1..] {
+            if subtitles
+                .read_ahead(of(&film, track), AheadFor::Details)
+                .await
+                == ReadAhead::Started
+            {
+                started += 1;
+            }
+        }
+        assert_eq!(started, MAX_AHEAD_QUEUED, "one runs, the rest wait");
+        let playback = embedded(1000);
+        let state = subtitles.text(of(&film, &playback)).await;
+        assert!(!state.borrow().finished(), "{:?}", *state.borrow());
+        until("the playback's track never started", || {
+            running(&marks) == 2
+        })
+        .await;
+    }
+
+    /// A next episode's read ahead goes before details pages', and the
+    /// newest of each first.
+    #[tokio::test]
+    async fn the_next_episode_is_read_ahead_first_then_the_newest() {
+        let (_tmp, subtitles, film, marks) = counting("ahead-order", "0.3").await;
+        let tracks: Vec<SubtitleStream> = (2..6).map(embedded).collect();
+        // 2 runs at once; 3 and 4 are details pages, 5 a next episode.
+        subtitles
+            .read_ahead(of(&film, &tracks[0]), AheadFor::Details)
+            .await;
+        until("nothing read ahead", || running(&marks) == 1).await;
+        for track in &tracks[1..3] {
+            subtitles
+                .read_ahead(of(&film, track), AheadFor::Details)
+                .await;
+        }
+        subtitles
+            .read_ahead(of(&film, &tracks[3]), AheadFor::NextEpisode)
+            .await;
+        read_ahead_done(&subtitles, 4).await;
+        assert_eq!(streams_run(&marks), ["0:2", "0:5", "0:4", "0:3"]);
+    }
+
+    /// Full of details pages, the queue takes a next episode's read ahead
+    /// in the oldest one's place, and skips another details page.
+    #[tokio::test]
+    async fn a_full_queue_takes_a_next_episode_in_a_details_page_s_place() {
+        let (_tmp, subtitles, film, marks) = counting("ahead-full", "30").await;
+        let tracks: Vec<SubtitleStream> = (2..20).map(embedded).collect();
+        subtitles
+            .read_ahead(of(&film, &tracks[0]), AheadFor::Details)
+            .await;
+        until("nothing read ahead", || running(&marks) == 1).await;
+        for track in &tracks[1..=MAX_AHEAD_QUEUED] {
+            assert_eq!(
+                subtitles
+                    .read_ahead(of(&film, track), AheadFor::Details)
+                    .await,
+                ReadAhead::Started
+            );
+        }
+        let more = &tracks[MAX_AHEAD_QUEUED + 1];
+        assert_eq!(
+            subtitles
+                .read_ahead(of(&film, more), AheadFor::Details)
+                .await,
+            ReadAhead::Skipped
+        );
+        let next = &tracks[MAX_AHEAD_QUEUED + 2];
+        assert_eq!(
+            subtitles
+                .read_ahead(of(&film, next), AheadFor::NextEpisode)
+                .await,
+            ReadAhead::Started
+        );
+        let queue = subtitles.ahead_queue.lock();
+        let streams: Vec<&str> = queue.waiting.iter().map(|w| w.key.as_str()).collect();
+        assert_eq!(streams.len(), MAX_AHEAD_QUEUED);
+        assert!(
+            queue
+                .waiting
+                .iter()
+                .any(|w| w.for_ == AheadFor::NextEpisode),
+            "the next episode was not queued"
+        );
+    }
+
+    /// A run that ends after a playback took its track over leaves the
+    /// playback's entry: only an entry's own run removes it. Else a
+    /// second playback would start a third run over the same work
+    /// directory.
+    #[tokio::test]
+    async fn a_run_taken_over_leaves_the_playback_s_entry() {
+        let (_tmp, subtitles, _film, _marks) = counting("ahead-ended", "0").await;
+        let (tx, rx) = watch::channel(TextState::Waiting);
+        let (ahead, playback) = (subtitles.making_id(), subtitles.making_id());
+        subtitles.making.lock().insert(
+            "track".into(),
+            Making {
+                id: playback,
+                state: rx,
+                ahead: None,
+            },
+        );
+        assert!(!subtitles.ended(
+            "track",
+            ahead,
+            Some((&tx, TextState::Failed("gone".into())))
+        ));
+        assert!(subtitles.making.lock().contains_key("track"));
+        assert_eq!(
+            *tx.borrow(),
+            TextState::Waiting,
+            "the playback was told the read ahead's end"
+        );
+        assert!(subtitles.ended("track", playback, None));
+        assert!(!subtitles.making.lock().contains_key("track"));
+    }
+
+    /// A read ahead's work directory, which its killed tools may still
+    /// write into for a moment, is removed until it stays gone.
+    #[tokio::test]
+    async fn a_read_ahead_s_work_directory_is_removed_once_its_tools_are_gone() {
+        let tmp = spoolframe_test_dir::TestDir::new("spoolframe-subtitles-ahead-work").await;
+        let work = tmp.as_ref().join("work").join("key.ahead");
+        std::fs::create_dir_all(&work).unwrap();
+        // A tool dying: it writes on for 600 ms.
+        let writer = {
+            let work = work.clone();
+            std::thread::spawn(move || {
+                let until = std::time::Instant::now() + Duration::from_millis(600);
+                let mut n = 0;
+                while std::time::Instant::now() < until {
+                    let _ = std::fs::create_dir_all(&work);
+                    let _ = std::fs::write(work.join(format!("{n}.pgm")), b"P5");
+                    n += 1;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        remove_work(&work).await;
+        writer.join().unwrap();
+        assert!(!work.exists(), "left behind");
+    }
+
+    /// A bitmap track read ahead does not take the OCR turn: a
+    /// playback's OCR of another track starts while it runs, rather
+    /// than waiting behind work no one waits on.
+    #[tokio::test]
+    async fn a_playback_s_ocr_does_not_wait_behind_a_read_ahead() {
+        let tmp = spoolframe_test_dir::TestDir::new("spoolframe-subtitles-ahead-ocr").await;
+        let dir = tmp.as_ref();
+        let marks = dir.join("marks");
+        std::fs::create_dir_all(&marks).unwrap();
+        let subtitles = decoding_with(
+            dir,
+            &format!(
+                "#!/bin/sh\nmark='{}'/running.$$\n: > \"$mark\"\nsleep 2\nrm \"$mark\"\n\
+                 echo 'not a subtitle stream' >&2\nexit 1\n",
+                marks.display()
+            ),
+        );
+        let film = dir.join("Film.mkv");
+        std::fs::write(&film, b"a film").unwrap();
+        let pgs = |name: &str| {
+            let sup = dir.join(name);
+            std::fs::write(&sup, b"PG").unwrap();
+            SubtitleStream {
+                source: SubtitleSource::External { path: sup },
+                codec: "hdmv_pgs_subtitle".into(),
+                kind: SubtitleKind::Bitmap,
+                language: Some("eng".into()),
+                title: None,
+                forced: false,
+                default: false,
+                role: SubtitleRole::Full,
+            }
+        };
+        let (ahead, played) = (pgs("Film.a.sup"), pgs("Film.b.sup"));
+        let source = |stream| TextSource {
+            path: &film,
+            stream,
+            to: SubtitleFormat::Srt,
+        };
+        assert_eq!(
+            subtitles
+                .read_ahead(source(&ahead), AheadFor::Details)
+                .await,
+            ReadAhead::Started
+        );
+        until("nothing read ahead", || running(&marks) == 1).await;
+        assert_eq!(
+            subtitles.ocr_counts().queued,
+            0,
+            "a read ahead counted in the playbacks' OCR queue"
+        );
+        let _state = subtitles.text(source(&played)).await;
+        // While the read ahead's decoder runs (2 s), not after.
+        let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+        while running(&marks) < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the playback's OCR waited for the read ahead"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(subtitles.ocr_counts().queued, 1);
     }
 
     /// Nor do they queue without end: past [`MAX_MAKING`] tracks being

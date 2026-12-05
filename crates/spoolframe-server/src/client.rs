@@ -13,7 +13,7 @@ use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointId};
 use spoolframe_catalog::{CatalogError, Page};
-use spoolframe_media::{MediaDescriptor, SubtitleSource, SubtitleStream, codecs};
+use spoolframe_media::{MediaDescriptor, SubtitleSource, SubtitleStream};
 use spoolframe_protocol::close;
 use spoolframe_protocol::codec::{self, write_frame};
 use spoolframe_protocol::device_sign_in::{
@@ -28,7 +28,6 @@ use spoolframe_protocol::streams::{bi, reset, uni};
 use spoolframe_protocol::{
     ArtworkRequest, ArtworkSize, BitmapSubtitles, ChosenTracks, ConvertedSubtitle, MAX_READ,
     MediaRead, MediaReadReply, PlaybackHandle, PlaybackPlan, SUBTITLE_CHUNK, Selection,
-    SubtitleAction,
 };
 use spoolframe_protocol::{
     AuthMethod, DeviceInfo, DeviceSignInRequest, Error, Event, FinishPasskeySignIn, Hello,
@@ -144,6 +143,15 @@ pub(crate) struct ClientProtocol {
     /// handle, with the connection that started them: told
     /// `PlaybackEnded` when one ends but by its own stop.
     remote_plays: RemotePlays,
+}
+
+/// What [`ClientProtocol::read_subtitles_ahead`] reads ahead.
+enum SubtitlesAheadOf {
+    /// This item, whose details are open, with what a track override
+    /// for it applies to, from the item the details show.
+    Item { id: MediaId, scope: String },
+    /// The show's next episode after this one, whose playback started.
+    NextAfter(crate::optimized::ahead::Played),
 }
 
 /// [`ClientProtocol::remote_plays`].
@@ -4021,6 +4029,30 @@ impl ClientProtocol {
                     },
                 )
                 .await?;
+                // A film or episode whose details are open may be played
+                // next: its subtitles read ahead for this device.
+                if matches!(id.kind(), MediaKind::Movie | MediaKind::Episode)
+                    && id.remote().is_none()
+                {
+                    let caps = PlayCaps::resolve(
+                        state,
+                        None,
+                        None,
+                        self.stream_cap(state, &who),
+                        None,
+                        None,
+                    );
+                    self.read_subtitles_ahead(
+                        state,
+                        &who,
+                        SubtitlesAheadOf::Item {
+                            id: id.clone(),
+                            scope: crate::tracks::scope_of(&found.item),
+                        },
+                        &caps,
+                        spoolframe_protocol::Quality::default(),
+                    );
+                }
                 // The one place a client looks at a single item: bring over
                 // any state it had under an earlier key.
                 let title = self.services.watch.title_key(&found).await;
@@ -4935,6 +4967,17 @@ impl ClientProtocol {
                         }
                         _ => None,
                     };
+                    // The next episode's subtitles, read ahead on this
+                    // device's plan while this one plays.
+                    if let Some(episode) = &binge {
+                        self.read_subtitles_ahead(
+                            state,
+                            &who,
+                            SubtitlesAheadOf::NextAfter(episode.clone()),
+                            &caps,
+                            quality,
+                        );
+                    }
                     let handle = self.services.playbacks.start(
                         handle,
                         Opened {
@@ -7030,6 +7073,69 @@ impl ClientProtocol {
             .await
     }
 
+    /// Read ahead, in the background, the subtitles a playback of `of` by
+    /// `who` on this connection would read as text
+    /// ([`crate::subtitle_ahead`]), planned with `caps` and `quality`.
+    fn read_subtitles_ahead(
+        &self,
+        state: &ConnectionState,
+        who: &Who,
+        of: SubtitlesAheadOf,
+        caps: &PlayCaps,
+        quality: spoolframe_protocol::Quality,
+    ) {
+        let sources = crate::subtitle_ahead::Sources {
+            catalog: self.services.catalog.clone(),
+            prober: self.services.prober.clone(),
+            store: self.store().clone(),
+            subtitles: self.services.subtitles.clone(),
+        };
+        let viewer = crate::subtitle_ahead::Viewer {
+            principal: who.principal(),
+            preferences: match who {
+                Who::Remote(remote) => Some(remote.preferences.clone().unwrap_or_default()),
+                _ => None,
+            },
+            device_language: device_language(state).map(str::to_owned),
+            caps: caps.caps.clone(),
+            share: caps.share,
+            wan: !on_lan(&state.path()),
+            quality,
+            encoders: crate::encode::planning_encoders(
+                &self.services.jobs,
+                &self.services.transcoding.detected(),
+            ),
+        };
+        // Served the catalog as the person's request is (P9-12).
+        tokio::spawn(crate::catalog::scope::carry(async move {
+            let target = match of {
+                SubtitlesAheadOf::Item { id, scope } => crate::subtitle_ahead::Target {
+                    id,
+                    scope,
+                    for_: crate::subtitles::AheadFor::Details,
+                },
+                SubtitlesAheadOf::NextAfter(played) => {
+                    match crate::optimized::ahead::next_episode(sources.catalog.as_ref(), &played)
+                        .await
+                    {
+                        // An episode's pick is the show's, which is known.
+                        Ok(Some(next)) => crate::subtitle_ahead::Target {
+                            id: next,
+                            scope: played.show_id.to_string(),
+                            for_: crate::subtitles::AheadFor::NextEpisode,
+                        },
+                        Ok(None) => return,
+                        Err(e) => {
+                            tracing::debug!(episode = %played.id, error = %e, "no next episode to read subtitles ahead of");
+                            return;
+                        }
+                    }
+                }
+            };
+            crate::subtitle_ahead::item(&sources, &viewer, &target).await;
+        }));
+    }
+
     /// The plan for a playback on this connection: off the LAN or not as
     /// its path is now, with `encoders` ([`crate::encode::planning_encoders`])
     /// and OCR as this server has them.
@@ -7269,8 +7375,9 @@ impl ClientProtocol {
                         let stream = &descriptor.subtitles[planned.index as usize];
                         // Planned as another format than its own: read
                         // as text (P2-07).
-                        if planned.format != codecs::subtitle_format(&stream.codec) {
-                            Some(self.read_as_text(path, stream, planned.format).await)
+                        if let Some((_, to)) = crate::subtitle_ahead::read_as_text(plan, descriptor)
+                        {
+                            Some(self.read_as_text(path, stream, to).await)
                         } else if let SubtitleSource::External { path } = &stream.source {
                             Some(Sidecar::File {
                                 // Synced or offset (PX-03), what it is
@@ -7320,35 +7427,12 @@ impl ClientProtocol {
                 // Text the client fetches beside the stream: read from
                 // pictures; or, for HLS, any text, as the WebVTT of
                 // its subtitle rendition (P2-07).
-                let text = match (delivery, subtitle) {
-                    (
-                        Delivery::Hls,
-                        Some(ConvertedSubtitle {
-                            index,
-                            action:
-                                SubtitleAction::Copy { .. }
-                                | SubtitleAction::Convert { .. }
-                                | SubtitleAction::Ocr { .. },
-                        }),
-                    ) => Some(
-                        self.read_as_text(
-                            path,
-                            &descriptor.subtitles[*index as usize],
-                            SubtitleFormat::WebVtt,
-                        )
-                        .await,
-                    ),
-                    (
-                        _,
-                        Some(ConvertedSubtitle {
-                            index,
-                            action: SubtitleAction::Ocr { to, .. },
-                        }),
-                    ) => Some(
-                        self.read_as_text(path, &descriptor.subtitles[*index as usize], *to)
+                let text = match crate::subtitle_ahead::read_as_text(plan, descriptor) {
+                    Some((index, to)) => Some(
+                        self.read_as_text(path, &descriptor.subtitles[index as usize], to)
                             .await,
                     ),
-                    _ => None,
+                    None => None,
                 };
                 // HLS of a copied video is cut at its keyframes: from the
                 // file's index where it lists them all (PX-25).

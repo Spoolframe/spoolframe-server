@@ -109,9 +109,15 @@ async fn a_pgs_track_reads_back_as_its_text_at_its_times() {
         ],
     );
     let sup = dir.join("extracted.sup");
-    ocr::extract_sup(&crate::sandbox::confined("ffmpeg"), &movie, 1, &sup)
-        .await
-        .unwrap();
+    ocr::extract_sup(
+        &crate::sandbox::confined("ffmpeg"),
+        &movie,
+        1,
+        &sup,
+        spoolframe_media::sandbox::Priority::Now,
+    )
+    .await
+    .unwrap();
     let cues = pgs::cues(&std::fs::read(&sup).unwrap()).unwrap();
 
     let ocr = Ocr::detect(&crate::sandbox::confined("tesseract")).await;
@@ -127,6 +133,7 @@ async fn a_pgs_track_reads_back_as_its_text_at_its_times() {
             &dir.join("work"),
             &language,
             2,
+            spoolframe_media::sandbox::Priority::Now,
             &|n| done.lock().push(n),
         )
         .await
@@ -158,7 +165,15 @@ async fn read(cues: &[spoolframe_media::bitmap::Cue], dir: &Path) -> Vec<(u64, u
     let ocr = Ocr::detect(&crate::sandbox::confined("tesseract")).await;
     let (pictures, times) = written(cues, dir);
     let texts = ocr
-        .recognise(&pictures, times.len(), &dir.join("work"), "eng", 2, &|_| {})
+        .recognise(
+            &pictures,
+            times.len(),
+            &dir.join("work"),
+            "eng",
+            2,
+            spoolframe_media::sandbox::Priority::Now,
+            &|_| {},
+        )
         .await
         .unwrap();
     ocr::text_cues(&times, texts)
@@ -229,7 +244,15 @@ async fn more_cues_than_one_run_takes_come_back_in_order() {
     let ocr = Ocr::detect(&crate::sandbox::confined("tesseract")).await;
     let (pictures, times) = written(&cues, dir);
     let texts = ocr
-        .recognise(&pictures, times.len(), &dir.join("work"), "eng", 2, &|_| {})
+        .recognise(
+            &pictures,
+            times.len(),
+            &dir.join("work"),
+            "eng",
+            2,
+            spoolframe_media::sandbox::Priority::Now,
+            &|_| {},
+        )
         .await
         .unwrap();
     let expected: Vec<_> = (0..90).map(|i| words[i % 4]).collect();
@@ -251,7 +274,15 @@ async fn a_language_without_data_fails_with_tesseract_s_reason() {
     let ocr = Ocr::detect(&crate::sandbox::confined("tesseract")).await;
     let (pictures, times) = written(&cues, dir);
     let err = ocr
-        .recognise(&pictures, times.len(), &dir.join("work"), "xyz", 1, &|_| {})
+        .recognise(
+            &pictures,
+            times.len(),
+            &dir.join("work"),
+            "xyz",
+            1,
+            spoolframe_media::sandbox::Priority::Now,
+            &|_| {},
+        )
         .await
         .unwrap_err();
     assert!(matches!(err, ocr::OcrError::Failed { .. }), "{err}");
@@ -316,6 +347,7 @@ async fn subrip_ass_and_mov_text_become_webvtt_with_the_same_times() {
             index,
             SubtitleFormat::WebVtt,
             &out,
+            spoolframe_media::sandbox::Priority::Now,
         )
         .await
         .unwrap();
