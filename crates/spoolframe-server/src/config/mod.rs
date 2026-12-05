@@ -2761,6 +2761,14 @@ impl NetworkConfig {
                 if !matches!(url.scheme(), "https" | "http") {
                     return Err(invalid(format!("{text:?}: a pkarr relay's URL is http(s)")));
                 }
+                // The `_spoolframe` TXT record names it (RFC-003), whose
+                // fields a `;` would end: an app would read another URL.
+                if !spoolframe_protocol::dns_record::is_record_pkarr(url.as_str()) {
+                    return Err(invalid(format!(
+                        "{text:?}: a pkarr relay's URL has no \";\", as the DNS record \
+                         that names it splits fields by it"
+                    )));
+                }
                 Pkarr::Custom(url)
             }
         })
@@ -5164,7 +5172,12 @@ mod tests {
 
     #[test]
     fn a_pkarr_setting_that_is_no_relay_is_refused() {
-        for bad in ["on", "dns.example.org", "ftp://dns.example.org/pkarr"] {
+        for bad in [
+            "on",
+            "dns.example.org",
+            "ftp://dns.example.org/pkarr",
+            "https://pkarr.example/api;v=2",
+        ] {
             assert!(
                 matches!(
                     pkarr(bad),

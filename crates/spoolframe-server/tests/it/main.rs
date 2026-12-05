@@ -17,6 +17,7 @@ mod confirm;
 mod connection_log;
 mod device_sign_in;
 mod diagnostics;
+mod dns_discovery;
 mod download_addons;
 mod downloads;
 mod downloads_wire;

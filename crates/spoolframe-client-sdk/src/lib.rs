@@ -34,6 +34,7 @@ mod federation;
 pub mod gate;
 mod home_network;
 pub use home_network::at_home;
+mod dns_discovery;
 mod held;
 mod invite_admin;
 mod invites;
@@ -108,12 +109,13 @@ pub use downloads::{
     LocalWatch, RunCancel, RunEnd, SyncedWatch, WATCHED_NEAR_END,
 };
 // Music offline, and its wire types.
+pub use dns_discovery::{DomainLookup, TxtError, TxtLookup};
 pub use downloads::{
     AlbumTrack, CacheSpace, DEFAULT_CACHE_MAX_BYTES, DownloadSettings, MusicDownload, MusicPhase,
     MusicQuality, MusicSynced, MusicTarget, NetworkKind, OfflineAlbum, OfflineArtist, OfflineMark,
     OfflineMusic, OfflinePlaylist, OfflinePlaylistEntry, OfflineTrack, SyncedPlay, TrackOnDevice,
 };
-pub use error::{ErrorKind, LookupFailure, SdkError};
+pub use error::{DnsFailure, ErrorKind, LookupFailure, SdkError};
 pub use experimental::{Experimental, HttpPlayback, HttpPlaybackRefusal};
 pub use gate::{Gate, Invited, On};
 pub use invite_admin::{

@@ -5,9 +5,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use spoolframe_client_sdk::{
-    self as sdk, ConnectionState, Experimental, FinishPasskeySignIn, InviteInfo, InviteLookup,
-    LanServerInfo, PasskeyRequest, Reachability, ServerEntry, ServerEvent, ServerLookup,
-    TrustedProfile, types::Platform,
+    self as sdk, ConnectionState, DomainLookup, Experimental, FinishPasskeySignIn, InviteInfo,
+    InviteLookup, LanServerInfo, PasskeyRequest, Reachability, ServerEntry, ServerEvent,
+    ServerLookup, TrustedProfile, types::Platform,
 };
 use tokio::sync::Mutex;
 
@@ -658,6 +658,22 @@ impl SpoolClient {
     pub async fn look_up_server(&self, address: String) -> Result<ServerLookup, SpoolError> {
         let client = self.client.clone();
         Ok(run(async move { client.look_up_server(&address).await }).await?)
+    }
+
+    /// Add a server by a domain whose operator published a
+    /// `_spoolframe.<domain>` TXT record: say its key, fingerprint and the
+    /// pkarr server the record names. Nothing is saved or dialled; go on
+    /// with `connect(endpoint_id)`, show the fingerprint, then
+    /// `pin(endpoint_id, verified)`, which keeps the domain. Errors:
+    /// `InvalidInput` (not a domain: an address with a scheme or path, an
+    /// IP address, an invite link or a key, each saying what to do
+    /// instead), `DomainLookupFailed` with its `reason` (`NoRecord`,
+    /// `Several`, `Malformed`, `NoAnswer`), and `IdentityChanged` when a
+    /// saved server looked up at this domain now has another key
+    /// (`trust_new_identity(saved, now)` approves it).
+    pub async fn look_up_domain(&self, domain: String) -> Result<DomainLookup, SpoolError> {
+        let client = self.client.clone();
+        Ok(run(async move { client.look_up_domain(&domain).await }).await?)
     }
 
     /// The servers heard on this network just now, saved or not, in

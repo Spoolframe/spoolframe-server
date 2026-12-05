@@ -307,11 +307,16 @@ pub(crate) struct Inner {
     pub(crate) looked_up: Mutex<HashMap<EndpointId, (String, spoolframe_protocol::invite::Invite)>>,
     /// Whether `http://` addresses may be looked up: only a test's.
     pub(crate) http_lookups: std::sync::atomic::AtomicBool,
+    /// What reads `_spoolframe` records in place of the endpoint's DNS
+    /// resolver: only a test's ([`Client::look_up_domain`]).
+    pub(crate) txt_lookup: Mutex<Option<Arc<dyn crate::TxtLookup>>>,
+    /// Domains with no Spoolframe record lately.
+    pub(crate) dns_misses: Mutex<crate::dns_discovery::Misses>,
     /// The plays holding each paired server's relays with a play token:
     /// its relays leave the relay map once none does.
     play_relays: Mutex<HashMap<EndpointId, usize>>,
     /// The pkarr relays servers are looked up at.
-    lookups: Mutex<std::collections::HashSet<String>>,
+    pub(crate) lookups: Mutex<std::collections::HashSet<String>>,
     /// Which servers are reached through relays: their choices, and
     /// the client's ([`Client::relays`]) for the rest.
     pub(crate) relay_policy: Arc<RelayPolicy>,
@@ -540,6 +545,8 @@ impl Client {
                 invite_relays: Mutex::default(),
                 looked_up: Mutex::default(),
                 http_lookups: std::sync::atomic::AtomicBool::new(false),
+                txt_lookup: Mutex::default(),
+                dns_misses: Mutex::default(),
                 play_relays: Mutex::default(),
                 lookups: Mutex::default(),
                 relay_policy,

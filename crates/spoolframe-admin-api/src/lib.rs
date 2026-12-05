@@ -954,6 +954,16 @@ pub struct ServerStatus {
     /// That key's fingerprint (P1-21), for checking a client's pin.
     #[serde(deserialize_with = "spoolframe_types::required::option")]
     pub fingerprint: Option<String>,
+    /// The pkarr server the server publishes its signed record at
+    /// (`network.pkarr`): n0's URL for `n0`, `None` when off.
+    #[serde(deserialize_with = "spoolframe_types::required::option")]
+    pub pkarr: Option<String>,
+    /// The TXT record an app finds the server by a domain with (RFC-003),
+    /// for the operator to publish at `_spoolframe.<their domain>`: its
+    /// value as a zone file writes it (quoted strings), naming the key
+    /// and [`Self::pkarr`]. `None` while the endpoint is starting.
+    #[serde(deserialize_with = "spoolframe_types::required::option")]
+    pub dns_record: Option<String>,
     /// The server id (PX-14): made once, kept when the key is replaced.
     /// The apps' passkeys for this server are made for
     /// `<server id>.`[`APP_RP_DOMAIN`], which the Server page shows as
@@ -5650,6 +5660,8 @@ mod required_field_tests {
                 revision: None,
                 endpoint_id: None,
                 fingerprint: None,
+                pkarr: None,
+                dns_record: None,
                 server_id: "abc".into(),
                 transcoding: TranscodingStatus {
                     video_encoders: Vec::new(),

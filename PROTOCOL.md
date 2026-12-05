@@ -26,7 +26,10 @@ be updated together. The changes per revision are in
 - [Connections and streams](#connections-and-streams): stream kinds,
   RPC framing, limits, events
 - [Mutation replay](#mutation-replay)
-- [The server id](#the-server-id) and [server addresses](#server-addresses)
+- [The server id](#the-server-id), [server addresses](#server-addresses)
+  and [finding a server](#finding-a-server): the LAN, an invite,
+  [a web address](#adding-a-server-by-its-address) or
+  [a domain](#adding-a-server-by-a-domain-dns)
 - Signing in: [pre-auth requests](#pre-auth-requests),
   [confirming it is you](#confirming-it-is-you),
   [a new password after a reset](#choosing-a-new-password-after-a-reset),
@@ -451,6 +454,34 @@ server's advertised addresses apart from every dial hint in `addrs`:
 `advertised_at` (to the second). They are empty and `None` until the
 server tells this device.
 
+## Finding a server
+
+Before a device has saved a server, it learns the server's key, and
+where to dial it, in one of these ways. Each is a hint: the QUIC
+handshake proves the key, and the SDK pins it with the server id at the
+first connect.
+
+- **The LAN.** A server with `network.mdns` on (the default) publishes
+  an mDNS record, `<endpoint id>._spoolframe._udp.local`
+  (`spoolframe_protocol::lan`). Its user data is the client ALPN, `;`,
+  and the server's name, cut to fit 245 bytes. A record without that
+  ALPN is passed over. `Client::servers()` lists the servers heard
+  beside the saved ones, and `Client::watch_servers()` tells each
+  change.
+- **An invite link**, with a code or without: [invites](#invites).
+- **The server's web address**, typed: the
+  [`.well-known/spoolframe` document](#adding-a-server-by-its-address).
+- **A domain**, typed: its
+  [`_spoolframe` TXT record](#adding-a-server-by-a-domain-dns)
+  (RFC-003).
+- **A phone that has it saved**:
+  [signing in with a phone](#signing-in-with-a-phone), or a guest's
+  [pairing](#pairing).
+
+Once saved, a server tells a signed-in device its addresses (above).
+With `network.pkarr`, it also publishes a signed record of where it is,
+which a device looks up by the key when nothing it knows reaches it.
+
 ## Pre-auth requests
 
 These are the only requests served without a session
@@ -667,9 +698,9 @@ code someone sent you is theirs. The SDK re-exports `DeviceAddress` and
 
 ## Signing in with a phone
 
-A TV learns of a server by LAN discovery, the lookup document or an
-invite; none of them helps a TV on another network than the server, or
-one whose server has no public URL. A phone that is signed in already
+A TV learns of a server on the LAN, or by an invite, a web address or
+a domain ([finding a server](#finding-a-server)). Off the server's LAN,
+each of those is typed with a remote. A phone that is signed in already
 has what the TV needs. "Sign in with phone" puts one QR code on the TV;
 the phone scans it, the person ticks which of the phone's servers to
 sign the TV in to, and the TV saves each and signs in there as the
@@ -1407,6 +1438,94 @@ A saved server may also have the user's own addresses
 (`set_server_addresses(endpoint_id, addrs)`), kept with it and dialled
 beside what the server tells, which never replaces them; empty clears
 them.
+
+### Adding a server by a domain (DNS)
+
+RFC-003. An operator who manages a domain's DNS publishes one TXT record,
+and an app finds the server by the domain alone, with no web document:
+
+```text
+_spoolframe.sf.example.org. 300 IN TXT "v=1;endpoint=3f9a…a0f1;pkarr=https://dns.iroh.link/pkarr"
+```
+
+The record (`spoolframe_protocol::dns_record`):
+
+- Fields are `key=value`, split by `;`; spaces around a field, around
+  its `=` and an empty field are nothing. Each key is there at most
+  once, or the record is refused.
+- `v` is required and is `1`; another version is refused with "update
+  the app".
+- `endpoint` is required: the server's key, 64 hex digits (read
+  lowercase).
+- `pkarr` is optional: the http(s) URL of the pkarr server (a lookup
+  service) the server publishes its signed record at, checked as an
+  invite's `lookup` is, and with no `;`, `"` or `\`. The server
+  refuses a `network.pkarr` URL with a `;`, so the record it writes
+  reads back the same.
+- Any other key is passed over, for a later version.
+- A record's character strings (a long record is split in strings of
+  at most 255 bytes) are joined before it is read; separate records
+  never are. A record a DNS provider kept with a zone file's quotes
+  pasted in (`"v=1;…"`, or `"…" "…"`) is read as those strings joined.
+- Only a record whose first field is `v=<digits>` is a Spoolframe
+  record; any other TXT record at the name is passed over. A zone whose
+  wildcard answers `_spoolframe.<anything>` with its apex's SPF record
+  (`v=spf1 …`) has no Spoolframe record there, not a malformed one. More
+  than one Spoolframe record is refused as ambiguous.
+
+The server writes the record for its operator: the web UI's Server page
+shows it with a copy button, and `spoolframe status` prints
+`dns record: _spoolframe.<your domain> TXT "v=1;…"`, with `pkarr` set
+from `network.pkarr` (n0's URL for `n0`; left out when off). The admin
+API's `serverStatus` has it as `dnsRecord`, beside `pkarr`. The server
+serves nothing for it: the operator publishes the record, and the
+server never sees the lookup.
+
+The SDK's `Client::look_up_domain(domain)` (FFI
+`SpoolClient::look_up_domain`):
+
+1. Reads the domain: trimmed, a trailing dot dropped, lowercased, an
+   internationalized name in its ASCII form. An address with a scheme
+   or a path, an IP address, a single label, an invite link or a key is
+   `InvalidInput`, saying what to do instead.
+2. Asks the endpoint's own DNS resolver for `_spoolframe.<domain>.` TXT,
+   fully qualified, so the network's search domains never answer for
+   it, in at most 5 s. The resolver keeps an answer for its TTL. A name with
+   no Spoolframe record is not asked again for 60 s (at most 256 names
+   are kept), as the resolver keeps no negative answers.
+3. Fails with `DomainLookupFailed { domain, reason }`, `reason` one of
+   `NoRecord` (none there, or only other TXT records), `Several
+   { count }`, `Malformed { reason }` (what to change in the record) and
+   `NoAnswer` (DNS did not answer now; a transport error, worth trying
+   again).
+4. Takes the record as an invite naming only the key and its lookup:
+   the `pkarr` URL joins the pkarr servers servers are looked up at, by
+   the same path an invite's or a server's told lookup takes (iroh's
+   `PkarrResolver` added to the endpoint's lookups, behind the device's
+   relay policy and the lookup cap). With no `pkarr`, and the device's
+   relays on, n0's pkarr server is asked, as for a saved server that names no
+   lookup.
+5. Answers `DomainLookup { domain, endpoint_id, fingerprint, pkarr }`.
+   Nothing is saved or dialled.
+
+The app then runs `connect(endpoint_id)` and `pin(endpoint_id,
+verified)`, as after `look_up_server`. Pinning keeps `dns:<domain>` as
+the address the server was looked up at, so a later record there
+naming another key is `IdentityChanged { saved, now, server_id }`
+before anything is dialled, which only `trust_new_identity(saved, now)`
+accepts. The pin is never replaced silently.
+
+The QUIC handshake proving the key is the security boundary. DNS only
+says which key to dial and which pkarr server to ask for its signed
+record; transport relays never come from DNS, only from that record, as
+for any server; an
+answer an attacker forged can only name a key that is not the user's
+server, which the fingerprint the user compares, and on later lookups
+the pin, catch. The pkarr URL a record names is treated as an invite's
+`lookup`: the RFC's extra hardening for it (an untrusted-URL
+fetcher with its own redirect and size rules, refusing private
+networks, and lookups scoped to the one server) is not adopted. No
+feature flag: the server takes no part.
 
 ## Relay access
 

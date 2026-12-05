@@ -1823,6 +1823,26 @@ fn ThisServer() -> Element {
                             None => rsx! { span { class: "text-ctp-subtext0", "starting…" } },
                         }
                     }
+                    // RFC-003: what the operator publishes for apps to
+                    // find the server by a domain. Not on a phone, as the
+                    // key beside it.
+                    Pair { label: "DNS record", class: "pair-stack max-md:hidden",
+                        match s.dns_record.clone() {
+                            Some(record) => rsx! {
+                                div { class: "flex items-start gap-2.5",
+                                    span { class: "mono-value min-w-0 break-all", "_spoolframe.<your domain> TXT {record}" }
+                                    CopyButton { text: record }
+                                }
+                                div { class: "mt-1 text-xs text-ctp-subtext0",
+                                    match &s.pkarr {
+                                        Some(pkarr) => rsx! { "Apps then find this server by the domain, and look it up at {pkarr}." },
+                                        None => rsx! { "Apps then find this server by the domain. network.pkarr is off, so they need its addresses some other way." },
+                                    }
+                                }
+                            },
+                            None => rsx! { span { class: "text-ctp-subtext0", "starting…" } },
+                        }
+                    }
                     // `transcode.max_jobs` and the caps beside it: what
                     // the conversions running take now.
                     if let Some(budget) = s.transcoding.budget {

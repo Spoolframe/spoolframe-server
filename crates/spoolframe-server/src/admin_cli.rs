@@ -978,6 +978,11 @@ pub async fn status(listen: SocketAddr) -> Result<()> {
         "fingerprint: {}",
         status.fingerprint.as_deref().unwrap_or("starting")
     );
+    println!("pkarr: {}", status.pkarr.as_deref().unwrap_or("off"));
+    match &status.dns_record {
+        Some(record) => println!("dns record: _spoolframe.<your domain> TXT {record}"),
+        None => println!("dns record: starting"),
+    }
     println!("server id: {}", status.server_id);
     println!(
         "passkey domain: {}.{}",

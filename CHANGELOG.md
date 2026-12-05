@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Added, SDK: a server is added by a domain (RFC-003). The operator
+  publishes `_spoolframe.<domain> TXT "v=1;endpoint=<key>[;pkarr=<url>]"`
+  and the app calls `Client::look_up_domain(domain)` (FFI
+  `SpoolClient::look_up_domain`), then `connect` and `pin` as after
+  `look_up_server`. It answers `DomainLookup { domain, endpoint_id,
+  fingerprint, pkarr }`; the server is looked up at the pkarr server it
+  names, as an invite's lookup is. Other TXT records at the name (a wildcard's SPF) are passed over.
+  New error `DomainLookupFailed { domain, reason }` with `DnsFailure`
+  (`NoRecord`, `Several`, `Malformed`, `NoAnswer`). A later record
+  naming another key is `IdentityChanged`, as for an address lookup.
+- Added, server: the Server page and `spoolframe status` show the
+  `_spoolframe` TXT record to publish, with `network.pkarr`; the admin
+  API's `serverStatus` has `pkarr` and `dnsRecord`. A `network.pkarr`
+  URL with a `;` is refused, as the record splits its fields by it.
+- Added, protocol: `dns_record`, the record's grammar, which the server
+  writes and the SDK reads.
 - Added, server: subtitles are read ahead of a play. Turning an
   embedded track into text reads the whole film, since its packets are
   spread through it, and a picture track (PGS, VobSub, DVB) is then read

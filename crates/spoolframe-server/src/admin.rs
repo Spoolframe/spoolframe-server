@@ -394,6 +394,21 @@ impl StatusSource {
             .and_then(|id| spoolframe_protocol::fingerprint::of_hex(id))
     }
 
+    /// The pkarr server the server publishes at, as devices are told it.
+    fn pkarr(&self) -> Option<String> {
+        self.told.get().and_then(|told| told.lookup())
+    }
+
+    /// The `_spoolframe` TXT record's value for this server (RFC-003).
+    fn dns_record(&self) -> Option<String> {
+        let endpoint = self.endpoint_id.get()?.clone();
+        let descriptor = spoolframe_protocol::dns_record::ConnectionDescriptor {
+            endpoint,
+            pkarr: self.pkarr(),
+        };
+        Some(descriptor.zone_value())
+    }
+
     fn status(&self) -> ServerStatus {
         let detected = self.transcoding.detected();
         let protocol = self.protocol();
@@ -407,6 +422,8 @@ impl StatusSource {
             revision: revision(BUILD_REVISION),
             endpoint_id: self.endpoint_id.get().cloned(),
             fingerprint: self.fingerprint(),
+            pkarr: self.pkarr(),
+            dns_record: self.dns_record(),
             server_id: self.server_id.to_string(),
             transcoding: TranscodingStatus {
                 video_encoders: encoders.video.iter().map(|e| e.name.clone()).collect(),

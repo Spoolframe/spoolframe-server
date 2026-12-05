@@ -482,7 +482,7 @@ impl Client {
 
 /// The saved server last looked up at `origin`, if `id` is not saved and
 /// it is under another key.
-fn key_changed<'a>(
+pub(crate) fn key_changed<'a>(
     saved: &'a [SavedServer],
     origin: &str,
     id: EndpointId,

@@ -1094,7 +1094,17 @@ async fn config_set_and_unset_change_the_running_server_through_its_admin_api() 
     let status = set(&["status"], "");
     assert!(status.contains("name: Den"), "{status}");
     // The server id and the passkey domain it names (PX-14).
-    let (_, server_id) = ids(&config);
+    let (endpoint_id, server_id) = ids(&config);
+    // The TXT record to publish (RFC-003): it names the key, and reads
+    // back as an app reads it; no pkarr server, network.pkarr being off.
+    assert!(status.lines().any(|l| l == "pkarr: off"), "{status}");
+    let record = status
+        .lines()
+        .find_map(|l| l.strip_prefix("dns record: _spoolframe.<your domain> TXT "))
+        .unwrap_or_else(|| panic!("no dns record line: {status}"));
+    let read = spoolframe_protocol::dns_record::select(&[record.trim_matches('"')]).unwrap();
+    assert_eq!(read.endpoint, endpoint_id);
+    assert_eq!(read.pkarr, None);
     assert!(
         status
             .lines()

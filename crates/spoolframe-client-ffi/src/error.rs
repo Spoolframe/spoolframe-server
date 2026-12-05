@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use spoolframe_client_sdk::types::QuotaOf;
 use spoolframe_client_sdk::{
-    self as sdk, CredentialError, ErrorKind, ItemKind, LookupFailure, PairingRefused,
+    self as sdk, CredentialError, DnsFailure, ErrorKind, ItemKind, LookupFailure, PairingRefused,
     RootSyncRefused, SdkError, SecurityKeyError, StateError,
 };
 
@@ -110,6 +110,12 @@ pub enum SpoolError {
         address: String,
         reason: LookupFailure,
     },
+    /// `look_up_domain`'s domain has no usable `_spoolframe` record, for
+    /// `reason`: `NoRecord` (publish one, or the domain is mistyped),
+    /// `Several`, `Malformed` (its `reason` says what to change), or
+    /// `NoAnswer` (DNS did not answer: worth trying again).
+    #[error("{domain}: {reason}")]
+    DomainLookupFailed { domain: String, reason: DnsFailure },
     /// `look_up_server`'s address answered with a document that can't be
     /// used; `reason` says why.
     #[error("the server's document cannot be read: {reason}")]
@@ -465,6 +471,9 @@ impl From<SdkError> for SpoolError {
             SdkError::NotASpoolframeServer { address } => Self::NotASpoolframeServer { address },
             SdkError::ServerLookupFailed { address, reason } => {
                 Self::ServerLookupFailed { address, reason }
+            }
+            SdkError::DomainLookupFailed { domain, reason } => {
+                Self::DomainLookupFailed { domain, reason }
             }
             SdkError::MalformedServerDocument { reason } => {
                 Self::MalformedServerDocument { reason }

@@ -62,6 +62,10 @@ fn every_variant() -> Vec<SdkError> {
         SdkError::MalformedServerDocument {
             reason: "no key".into(),
         },
+        SdkError::DomainLookupFailed {
+            domain: "sf.example.org".into(),
+            reason: sdk::DnsFailure::NoRecord,
+        },
         SdkError::NotAnInvite,
         SdkError::NotAnInviteCode,
         SdkError::InviteInvalid,

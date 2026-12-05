@@ -129,6 +129,12 @@ pub enum SdkError {
         address: String,
         reason: LookupFailure,
     },
+    /// The domain given to [`crate::Client::look_up_domain`] has no
+    /// usable `_spoolframe` record, for `reason` ([`DnsFailure`]), each
+    /// with what to tell the user or the server's operator. `domain` is
+    /// the name as it was asked for.
+    #[error("{domain}: {reason}")]
+    DomainLookupFailed { domain: String, reason: DnsFailure },
     /// The address typed for [`crate::Client::look_up_server`] answered
     /// with a Spoolframe document that cannot be used (a key that is not
     /// one, a field of the wrong type, too large); `reason` says which.
@@ -469,6 +475,33 @@ pub enum SdkError {
     Protocol(String),
 }
 
+/// Why a domain's `_spoolframe` record cannot be used
+/// ([`SdkError::DomainLookupFailed`]).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+pub enum DnsFailure {
+    /// No Spoolframe TXT record at `_spoolframe.<domain>`: none at all,
+    /// or only other records (a zone's wildcard answering with its SPF
+    /// record). Say the server's operator has to publish it, as its
+    /// Server page shows; or the domain was mistyped.
+    #[error(
+        "no Spoolframe record at _spoolframe.<domain>: the server's admin publishes it, as its Server page shows"
+    )]
+    NoRecord,
+    /// More than one Spoolframe record: the operator keeps one.
+    #[error(
+        "{count} Spoolframe records at _spoolframe.<domain>: the server's admin must keep exactly one"
+    )]
+    Several { count: u32 },
+    /// The record cannot be used; `reason` says what to change in it.
+    #[error("the Spoolframe record cannot be used: {reason}")]
+    Malformed { reason: String },
+    /// DNS did not answer now (no DNS server, a timeout): worth trying
+    /// again.
+    #[error("DNS did not answer")]
+    NoAnswer,
+}
+
 /// Why [`crate::Client::look_up_server`] got no answer from the address
 /// typed ([`SdkError::ServerLookupFailed`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -556,6 +589,10 @@ impl SdkError {
                 // worth trying again as it is.
                 | SdkError::ServerLookupFailed {
                     reason: LookupFailure::NoAnswer | LookupFailure::TimedOut,
+                    ..
+                }
+                | SdkError::DomainLookupFailed {
+                    reason: DnsFailure::NoAnswer,
                     ..
                 }
         )
