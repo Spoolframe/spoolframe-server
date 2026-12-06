@@ -1829,9 +1829,20 @@ fn ThisServer() -> Element {
                             None => rsx! { span { class: "text-ctp-subtext0", "starting…" } },
                         }
                     }
+                    // RFC-003 on a phone: the action alone, wide as Copy key
+                    // above. The dialog is a domain field and copy buttons,
+                    // which a phone handles as well as a desktop.
+                    div { class: "md:hidden",
+                        button {
+                            class: "btn w-full",
+                            disabled: !starting_done,
+                            onclick: move |_| generating.set(true),
+                            "Generate DNS discovery record"
+                        }
+                    }
                     // RFC-003: the record the operator publishes for apps
                     // to find the server by a domain, made for the domain
-                    // they type. Not on a phone, as the key beside it.
+                    // they type.
                     Pair { label: "DNS discovery", class: "pair-stack max-md:hidden",
                         div { class: "flex items-start gap-2.5",
                             span { class: "min-w-0 text-sm", {crate::dns_record::summary(s.pkarr.as_deref())} }
