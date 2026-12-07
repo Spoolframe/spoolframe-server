@@ -63,6 +63,13 @@ jobs:
         shell: devenv --no-tui shell --profile ci -- bash -eo pipefail {0}
         run: devenv --no-tui tasks run --profile ci ci:static
 
+      # ci:msrv: the published SDK crates build with the rustc their
+      # rust-version names (1.98, the GNOME Flatpak runtime's), while
+      # everything else here builds with the latest stable.
+      - name: ci:msrv
+        shell: devenv --no-tui shell --profile ci -- bash -eo pipefail {0}
+        run: devenv --no-tui tasks run --profile ci ci:msrv
+
       # scripts/publish-changed.sh and publish-pr.sh, which only the publish
       # jobs run, tested on every change: fixture workspaces against a fake
       # index.

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.20.2 (2026-12-07)
+
+- Changed, SDK: the published crates (spoolframe-client-sdk,
+  -client-ffi, -types, -protocol, -policy, -hls-bridge, -telemetry,
+  -test-dir) need rustc 1.98, not 1.99, so an app can build them with
+  the GNOME 51 Flatpak runtime's Rust. The API is 0.20.1's. The server
+  still needs 1.99 and is built with the latest stable; CI checks the
+  SDK crates with 1.98 on every change.
+
 ## 0.20.1 (2026-12-07)
 
 - Security, server and SDK: serde_json goes from 1.0.154 to 1.0.157,

@@ -387,6 +387,15 @@ in {
     # LLVM 22, so that package's tests fail and no cache serves it. Build it,
     # checks on, with one upstream Rust distribution and that distribution's tools.
     rustBin = inputs.rust-overlay.lib.mkRustBin {} pkgs.buildPackages;
+    # The published SDK crates' floor, from the one place it is written:
+    # "1.98" names rust-overlay's 1.98.0. The shell itself stays on the
+    # latest stable; only ci:msrv builds with this one.
+    sdkRustVersion = (builtins.fromTOML (builtins.readFile ./crates/spoolframe-client-sdk/Cargo.toml)).package.rust-version;
+    msrvRust = rustBin.stable.${
+      if builtins.length (builtins.splitVersion sdkRustVersion) == 2
+      then "${sdkRustVersion}.0"
+      else sdkRustVersion
+    }.minimal;
     coverageRust = rustBin.stable.${pkgs.rustc.version}.minimal.override {
       extensions = ["llvm-tools-preview"];
     };
@@ -430,6 +439,26 @@ in {
           set -euo pipefail
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo clippy --locked --target wasm32-unknown-unknown -p spoolframe-web --all-targets -- -D warnings
+        '';
+      };
+      # The published SDK crates (publish = ["crates-io", ...]) built with
+      # the oldest rustc they state, so an app on that rustc (the GNOME
+      # Flatpak runtime's) can build them. Their default features, as an app
+      # takes them; a target directory of its own, as another rustc's
+      # artifacts do not mix with the shell's.
+      "ci:msrv" = {
+        description = "The published SDK crates build with their rust-version (${sdkRustVersion})";
+        exec = ''
+          set -euo pipefail
+          export PATH="${msrvRust}/bin:$PATH"
+          rustc --version
+          packages=()
+          for manifest in crates/*/Cargo.toml; do
+            if grep -q '^publish = \["crates-io"' "$manifest"; then
+              packages+=(-p "$(basename "$(dirname "$manifest")")")
+            fi
+          done
+          CARGO_TARGET_DIR=target/msrv cargo check --locked "''${packages[@]}"
         '';
       };
       # JUnit (nextest's ci profile) at target/nextest/ci/junit.xml and lcov

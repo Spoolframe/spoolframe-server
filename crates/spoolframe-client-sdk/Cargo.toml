@@ -3,7 +3,11 @@ name = "spoolframe-client-sdk"
 description = "SDK for Spoolframe client apps: find and connect to servers over Iroh, sign in, browse and play media."
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# The SDK's own floor, below the server's (the workspace's): an app may
+# build with an older rustc than the server needs; the GNOME 51 Flatpak
+# runtime ships 1.98. Every published crate states the same; devenv.nix's
+# ci:msrv reads it from here and checks them with that rustc.
+rust-version = "1.98"
 authors.workspace = true
 repository.workspace = true
 license = "MIT OR Apache-2.0"
