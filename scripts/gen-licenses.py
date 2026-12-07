@@ -89,7 +89,7 @@ FONT_BUILDS = [os.path.join(ROOT, "devenv.nix"), os.path.join(ROOT, "nix", "pack
 # The Tailwind release scripts/licenses/tailwindcss.LICENSE was read from.
 # When the committed stylesheet's banner names another, --check fails until
 # the file is looked at again.
-TAILWIND = "4.3.4"
+TAILWIND = "4.3.5"
 
 # The programs the server runs, as read in nixpkgs at PROGRAMS_NIXPKGS, the
 # revision flake.lock pinned then: name, version, SPDX id as built, and the
@@ -106,7 +106,7 @@ TAILWIND = "4.3.4"
 # Intel's QSV dispatcher, linked on x86) is mit. Tesseract (tesseract5.nix)
 # is asl20. Intel's QSV runtime (vpl-gpu-rt), which libvpl loads, is a GPU
 # driver the image carries, as Mesa and iHD are: not listed.
-PROGRAMS_NIXPKGS = "e21fec321d73511849707a7585e4ea155ee4bf40"
+PROGRAMS_NIXPKGS = "9166c1c574e359658c018c4a8a852ded7e553a18"
 PROGRAMS = [
     ("FFmpeg", "9.0.2", "GPL-3.0-or-later", ["Copyright (c) 2000-2026 the FFmpeg developers"]),
     ("libplacebo", "7.387.0", "LGPL-2.1-or-later", []),
