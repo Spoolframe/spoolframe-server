@@ -1,6 +1,17 @@
 # Changelog
 
-## 0.20.0
+## 0.20.1 (2026-12-07)
+
+- Security, server and SDK: serde_json goes from 1.0.154 to 1.0.157,
+  which fixes RUSTSEC-2026-0650 (a `Value` parsed from untrusted input
+  can overflow the stack) and RUSTSEC-2026-0649 (a `RawValue` read from
+  a map skips its JSON check). The server parses JSON from Plex, from
+  apps and from the admin API. The crates now require serde_json
+  1.0.157 or later, so an app that updates to them gets the fix too.
+- Changed: pin-project-lite goes from 0.2.18, which was yanked, to
+  0.2.19.
+
+## 0.20.0 (2026-12-07)
 
 - Fixed, server: a subtitle file beside a film that is rewritten where
   it is (a fixed `.srt`, a new rip's `.sup` under the same name) is seen
