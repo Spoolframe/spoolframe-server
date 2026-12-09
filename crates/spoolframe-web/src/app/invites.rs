@@ -41,12 +41,6 @@ fn local(at: i64) -> i64 {
     at - (date.get_timezone_offset() * 60.0) as i64
 }
 
-fn copy(text: &str) {
-    if let Some(window) = web_sys::window() {
-        let _ = window.navigator().clipboard().write_text(text);
-    }
-}
-
 /// The browser's share sheet, where it has one (a phone): `navigator.share`
 /// is not in every browser, so it is looked up, not assumed.
 fn share_sheet() -> Option<js_sys::Function> {
@@ -312,7 +306,7 @@ fn ShareServer(on_show: EventHandler<ServerLink>) -> Element {
                             onclick: {
                                 let link = link.share_link.clone();
                                 move |_| {
-                                    copy(&link);
+                                    super::dom::copy_text(&link);
                                     copied.set(true);
                                 }
                             },
@@ -591,7 +585,7 @@ pub(super) fn InviteResult(created: InviteCreated, on_done: EventHandler<()>) ->
     let copy_link = {
         let link = link.clone();
         move |_| {
-            copy(&link);
+            super::dom::copy_text(&link);
             copied.set(true);
         }
     };
@@ -694,7 +688,7 @@ fn LinkDialog(link: String, share_link: String, on_done: EventHandler<()>) -> El
                         onclick: {
                             let link = share_link.clone();
                             move |_| {
-                                copy(&link);
+                                super::dom::copy_text(&link);
                                 copied.set(true);
                             }
                         },

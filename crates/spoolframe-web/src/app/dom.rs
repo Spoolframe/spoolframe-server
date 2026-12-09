@@ -1,5 +1,5 @@
 //! The few browser hooks the pages need beyond Dioxus' own events: a
-//! listener on the window, and scrolling to a field. Never `eval`: the
+//! listener on the window, scrolling to a field, and the clipboard. Never `eval`: the
 //! server's Content-Security-Policy (`script-src 'self'
 //! 'wasm-unsafe-eval'`) refuses JavaScript made from a string, so
 //! `document::eval` throws in every real deployment.
@@ -8,6 +8,13 @@ use std::cell::Cell;
 
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
+
+/// `text` put on the clipboard, where the browser lets the page.
+pub(super) fn copy_text(text: &str) {
+    if let Some(window) = web_sys::window() {
+        let _ = window.navigator().clipboard().write_text(text);
+    }
+}
 
 /// A listener on the window, removed when this is dropped: keep it in a
 /// hook, and it goes with the component.

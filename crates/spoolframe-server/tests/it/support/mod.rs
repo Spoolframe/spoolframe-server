@@ -13,6 +13,7 @@ pub use spoolframe_server::test_support::{
 };
 
 use parking_lot::Mutex;
+use std::io::{BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -2554,4 +2555,231 @@ pub async fn settled(client: &spoolframe_client_sdk::Client) {
     .await
     .expect("the downloads never settled")
     .unwrap();
+}
+
+// The server's binary as an operator runs it: the CLI tests' harness,
+// and the backup tests'.
+
+pub fn server() -> std::process::Command {
+    let mut cmd = std::process::Command::new(crate::support::server_binary());
+    for var in [
+        "SPOOLFRAME_CONFIG",
+        "SPOOLFRAME_STATE_DIR",
+        "STATE_DIRECTORY",
+        "XDG_STATE_HOME",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
+/// The server with the config `config_with_state` wrote, and its state
+/// directory beside it.
+pub fn server_with(config: &Path) -> std::process::Command {
+    let mut cmd = server();
+    cmd.arg("--config")
+        .arg(config)
+        .arg("--state-dir")
+        .arg(config.with_file_name("state"));
+    cmd
+}
+
+/// A config for a server whose state lives in a directory of the test's
+/// own, under a random name so runs at once never share one; the config
+/// file is in it too, beside `state/` ([`server_with`]). The directory goes when the first value is dropped.
+/// Its admin API is on a port of its own, so test servers never share one.
+pub async fn config_with_state(
+    name: &str,
+    plex_url: &str,
+) -> (spoolframe_test_dir::TestDir, std::path::PathBuf) {
+    let tmp = spoolframe_test_dir::TestDir::new(&format!("spoolframe-cli-{name}")).await;
+    let path = tmp.as_ref().join(format!("{name}.ucl"));
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+            schema = "spoolframe.server.v1";
+            plex {{ url = "{plex_url}"; }}
+            admin {{ listen = "127.0.0.1:{}"; }}
+            "#,
+            free_port()
+        ),
+    )
+    .unwrap();
+    (tmp, path)
+}
+
+pub fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// A port that was just free: nothing is listening on it.
+pub fn closed_port_url() -> String {
+    format!("http://127.0.0.1:{}", free_port())
+}
+
+/// A running server, stopped with SIGTERM when dropped, and everything it
+/// has logged.
+pub struct Running(
+    pub std::process::Child,
+    pub std::sync::Arc<parking_lot::Mutex<String>>,
+);
+
+impl Running {
+    /// Start a server and wait until both its endpoint and admin API are
+    /// up. Returns the log so far.
+    pub fn start(config: &Path) -> (Self, String) {
+        Self::start_with(config, &[])
+    }
+
+    /// [`Running::start`], with `env` set for the server.
+    pub fn start_with(config: &Path, env: &[(&str, &str)]) -> (Self, String) {
+        let mut command = server_with(config);
+        command.envs(env.iter().copied());
+        Self::start_command(command)
+    }
+
+    /// [`Running::start`] of `command`, a [`server_with`].
+    pub fn start_command(mut command: std::process::Command) -> (Self, String) {
+        let mut child = command
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("the binary runs");
+        let stderr = child.stderr.take().unwrap();
+        let mut log = String::new();
+        let mut lines = std::io::BufReader::new(stderr).lines();
+        for line in lines.by_ref() {
+            let line = line.unwrap();
+            log.push_str(&line);
+            log.push('\n');
+            if line.contains("listening") && line.contains("endpoint_id") {
+                break;
+            }
+        }
+        // Keep reading so the server never blocks on a full pipe.
+        let kept = std::sync::Arc::new(parking_lot::Mutex::new(log.clone()));
+        let more = kept.clone();
+        std::thread::spawn(move || {
+            for line in lines.map_while(Result::ok) {
+                let mut kept = more.lock();
+                kept.push_str(&line);
+                kept.push('\n');
+            }
+        });
+        (Self(child, kept), log)
+    }
+
+    /// Everything logged so far.
+    pub fn log(&self) -> String {
+        self.1.lock().clone()
+    }
+
+    /// Everything logged once `needle` is, waiting up to 10 seconds for
+    /// the line to be read.
+    pub fn log_with(&self, needle: &str) -> String {
+        for _ in 0..200 {
+            let log = self.log();
+            if log.contains(needle) {
+                return log;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("never logged {needle:?}: {}", self.log());
+    }
+
+    pub fn stop(mut self) -> std::process::ExitStatus {
+        let killed = std::process::Command::new("kill")
+            .args(["-TERM", &self.0.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(killed.success());
+        self.0.wait().unwrap()
+    }
+
+    /// [`Running::stop`], which must be clean (SIGTERM is not a failure).
+    /// Says how it ended, and the log, when it is not.
+    pub fn stop_cleanly(self) {
+        let log = self.1.clone();
+        let status = self.stop();
+        if !status.success() {
+            // Time for the reader thread to take the last lines.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            panic!("stopped with {status}:\n{}", log.lock());
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+    }
+}
+
+/// The setup code a fresh server printed in its log.
+pub fn setup_code(log: &str) -> String {
+    let marker = "the setup code is ";
+    let start = log
+        .find(marker)
+        .unwrap_or_else(|| panic!("no setup code in: {log}"))
+        + marker.len();
+    log[start..start + 14].to_owned()
+}
+
+/// Run a CLI command against `config`, with `stdin` and environment.
+pub fn cli(
+    config: &Path,
+    args: &[&str],
+    stdin: &str,
+    env: &[(&str, &str)],
+) -> std::process::Output {
+    let mut child = server_with(config)
+        .args(args)
+        .envs(env.iter().copied())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// What `spoolframe-server <command>` prints, trimmed.
+pub fn printed(config: &Path, command: &str) -> String {
+    let output = server_with(config).arg(command).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+/// What `spoolframe-server id` prints: the endpoint id, then the server
+/// id, each on its own line after its label.
+pub fn ids(config: &Path) -> (String, String) {
+    let printed = printed(config, "id");
+    let label = |line: Option<&str>, label: &str| {
+        line.and_then(|l| l.strip_prefix(label))
+            .map(|id| id.trim().to_owned())
+            .unwrap_or_else(|| panic!("no {label:?} line in {printed:?}"))
+    };
+    let mut lines = printed.lines();
+    let endpoint_id = label(lines.next(), "endpoint id:");
+    let server_id = label(lines.next(), "server id:");
+    assert_eq!(lines.next(), None, "{printed}");
+    (endpoint_id, server_id)
+}
+
+/// The admin API's address `config_with_state` gave the server.
+pub fn admin_addr(config: &Path) -> std::net::SocketAddr {
+    let text = std::fs::read_to_string(config).unwrap();
+    let start = text.find("listen = \"").unwrap() + "listen = \"".len();
+    let end = start + text[start..].find('"').unwrap();
+    text[start..end].parse().unwrap()
 }

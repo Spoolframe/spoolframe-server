@@ -1673,9 +1673,31 @@ pub fn Server() -> Element {
                 Plex {}
                 PathCheck {}
             }
+            BackupCard {}
             // Last, the whole width: the cards "This server"'s encode
             // budget is spent on, and where each conversion goes.
             super::gpus::Gpus {}
+        }
+    }
+}
+
+/// Server's two backup actions (RFC-012): a backup of everything, and
+/// the identity key's recovery phrase.
+#[component]
+fn BackupCard() -> Element {
+    rsx! {
+        section { class: "card",
+            div { class: "card-head",
+                icons::Key {}
+                h2 { "Backup and recovery" }
+            }
+            div { class: "card-body flex flex-col gap-3 text-sm",
+                p { class: "m-0", "A backup rebuilds this server on a new disk or machine. The recovery phrase brings back its identity alone, so apps need not pair again." }
+                div { class: "flex flex-wrap gap-2",
+                    Link { class: "btn-primary", to: Route::BackupPage {}, "Back up" }
+                    Link { class: "btn", to: Route::RecoverySheet {}, "Recovery phrase" }
+                }
+            }
         }
     }
 }

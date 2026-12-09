@@ -17,6 +17,31 @@ pub fn private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
 }
 
+/// `dir` and the directories above it made if missing, each only the
+/// server's user may enter; whether `dir` was made. Unlike
+/// [`private_dir`], one there already keeps its mode: the state directory
+/// may be a path someone else can swap, and is not one to chmod.
+pub fn make_private_dir(dir: &Path) -> std::io::Result<bool> {
+    let created = !dir.exists();
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    Ok(created)
+}
+
+/// `path` made new, mode 0600, open to read and write: an error if
+/// anything is there, a link above all.
+pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
 /// `dir` and its `making` directory, each private ([`private_dir`]), and
 /// `making` emptied of what a stopped server was writing there: whether
 /// it held anything. An error names the directory it is about.

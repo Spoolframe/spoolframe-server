@@ -468,6 +468,12 @@ fn router(
                 .layer(DefaultBodyLimit::disable()),
         )
         .route("/metrics", get(metrics_page))
+        // A HEAD would use the one download up and send nothing.
+        .route(
+            "/backup/download/{token}",
+            get(backup_download)
+                .head(|| async { (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")]) }),
+        )
         .route(spoolframe_protocol::well_known::PATH, get(server_document))
         .with_state(api)
         // The socket: `/jsonrpc` for the web UI, and any other path's
@@ -536,7 +542,11 @@ async fn security_headers(req: Request, next: Next) -> Response<Body> {
     // The server's own document names no one, and says it may be kept
     // a while ([`server_document`]).
     let public = path == spoolframe_protocol::well_known::PATH;
-    if path.starts_with("/auth/") || path == "/jsonrpc" || (json && !public) {
+    if path.starts_with("/auth/")
+        || path.starts_with("/backup/")
+        || path == "/jsonrpc"
+        || (json && !public)
+    {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     response
@@ -1254,6 +1264,93 @@ fn artwork_query(query: Option<&str>) -> Option<(String, spoolframe_protocol::Ar
         }
     }
     Some((id?, size))
+}
+
+/// A backup the caller made (RFC-012), downloaded once: the browser
+/// follows the link `backupCreate` gave, with its session cookie, within
+/// ten minutes of a sign-in. The file is removed as it is opened, so it
+/// is never served twice and nothing is left behind if the download
+/// stops; nobody keeps a copy (`no-store`, from [`security_headers`]).
+/// The key counts as saved only once the whole file was read out to the
+/// connection. A HEAD is refused by its route.
+async fn backup_download(
+    State(api): State<AdminApi>,
+    axum::extract::Path(token): axum::extract::Path<String>,
+    req: Request,
+) -> Response<Body> {
+    let ext = as_caller(&req);
+    let (taken, downloaded) = match api.backup_take(&ext, &token).await {
+        Ok(taken) => taken,
+        Err(e) => return refused(&api, "/backup/download", &ext, e).await,
+    };
+    let file = match tokio::fs::File::open(&taken.path).await {
+        Ok(file) => file,
+        Err(e) => {
+            tracing::error!(error = %e, "cannot open a backup made for download");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let _ = tokio::fs::remove_file(&taken.path).await;
+    // Its length is what says the whole file was sent.
+    let len = match file.metadata().await {
+        Ok(meta) => meta.len(),
+        Err(e) => {
+            tracing::error!(error = %e, "cannot read a backup made for download");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let sent = DownloadSent {
+        downloaded: Some(downloaded),
+        len,
+        sent: 0,
+    };
+    let body = futures_util::stream::unfold((file, sent), |(mut file, mut sent)| async move {
+        use tokio::io::AsyncReadExt as _;
+        let mut buf = bytes::BytesMut::with_capacity(64 * 1024);
+        match file.read_buf(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                sent.sent += n as u64;
+                Some((Ok(buf.freeze()), (file, sent)))
+            }
+            Err(e) => Some((Err::<bytes::Bytes, _>(e), (file, sent))),
+        }
+    });
+    let mut response = Body::from_stream(body).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/zip"),
+    );
+    if let Ok(disposition) =
+        HeaderValue::from_str(&format!("attachment; filename=\"{}\"", taken.file_name))
+    {
+        headers.insert(header::CONTENT_DISPOSITION, disposition);
+    }
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    response
+}
+
+/// A backup download's progress, which marks the key saved when it is
+/// dropped with every byte of the file handed to the connection. hyper
+/// stops polling a body with a length once that many bytes are out, so
+/// its end is never read: the last byte counts as the end. A download
+/// cut short, or that failed to read, marks nothing.
+struct DownloadSent {
+    downloaded: Option<crate::admin::BackupDownloaded>,
+    len: u64,
+    sent: u64,
+}
+
+impl Drop for DownloadSent {
+    fn drop(&mut self) {
+        if self.sent != self.len {
+            return;
+        }
+        if let Some(downloaded) = self.downloaded.take() {
+            tokio::spawn(downloaded.record());
+        }
+    }
 }
 
 /// Artwork for the catalog pages (P3-16), to admins only: an `<img>`

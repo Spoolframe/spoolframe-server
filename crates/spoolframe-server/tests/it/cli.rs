@@ -1,32 +1,12 @@
 //! The binary as an operator runs it.
 
-use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output};
 
-fn server() -> Command {
-    let mut cmd = Command::new(crate::support::server_binary());
-    for var in [
-        "SPOOLFRAME_CONFIG",
-        "SPOOLFRAME_STATE_DIR",
-        "STATE_DIRECTORY",
-        "XDG_STATE_HOME",
-    ] {
-        cmd.env_remove(var);
-    }
-    cmd
-}
-
-/// The server with the config `config_with_state` wrote, and its state
-/// directory beside it.
-fn server_with(config: &Path) -> Command {
-    let mut cmd = server();
-    cmd.arg("--config")
-        .arg(config)
-        .arg("--state-dir")
-        .arg(config.with_file_name("state"));
-    cmd
-}
+use crate::support::{
+    Running, admin_addr, cli, closed_port_url, config_with_state, free_port, ids, printed, server,
+    server_with, setup_code,
+};
 
 #[tokio::test]
 async fn version_names_the_binary_and_its_version() {
@@ -54,138 +34,6 @@ async fn version_names_the_binary_and_its_version() {
         String::from_utf8(short.stdout).unwrap().trim(),
         format!("spoolframe-server {}", env!("CARGO_PKG_VERSION"))
     );
-}
-
-/// A config for a server whose state lives in a directory of the test's
-/// own, under a random name so runs at once never share one; the config
-/// file is in it too, beside `state/` ([`server_with`]). The directory goes when the first value is dropped.
-/// Its admin API is on a port of its own, so test servers never share one.
-async fn config_with_state(
-    name: &str,
-    plex_url: &str,
-) -> (spoolframe_test_dir::TestDir, std::path::PathBuf) {
-    let tmp = spoolframe_test_dir::TestDir::new(&format!("spoolframe-cli-{name}")).await;
-    let path = tmp.as_ref().join(format!("{name}.ucl"));
-    std::fs::write(
-        &path,
-        format!(
-            r#"
-            schema = "spoolframe.server.v1";
-            plex {{ url = "{plex_url}"; }}
-            admin {{ listen = "127.0.0.1:{}"; }}
-            "#,
-            free_port()
-        ),
-    )
-    .unwrap();
-    (tmp, path)
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-/// A port that was just free: nothing is listening on it.
-fn closed_port_url() -> String {
-    format!("http://127.0.0.1:{}", free_port())
-}
-
-/// A running server, stopped with SIGTERM when dropped, and everything it
-/// has logged.
-struct Running(Child, std::sync::Arc<parking_lot::Mutex<String>>);
-
-impl Running {
-    /// Start a server and wait until both its endpoint and admin API are
-    /// up. Returns the log so far.
-    fn start(config: &Path) -> (Self, String) {
-        Self::start_with(config, &[])
-    }
-
-    /// [`Running::start`], with `env` set for the server.
-    fn start_with(config: &Path, env: &[(&str, &str)]) -> (Self, String) {
-        let mut command = server_with(config);
-        command.envs(env.iter().copied());
-        Self::start_command(command)
-    }
-
-    /// [`Running::start`] of `command`, a [`server_with`].
-    fn start_command(mut command: Command) -> (Self, String) {
-        let mut child = command
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("the binary runs");
-        let stderr = child.stderr.take().unwrap();
-        let mut log = String::new();
-        let mut lines = BufReader::new(stderr).lines();
-        for line in lines.by_ref() {
-            let line = line.unwrap();
-            log.push_str(&line);
-            log.push('\n');
-            if line.contains("listening") && line.contains("endpoint_id") {
-                break;
-            }
-        }
-        // Keep reading so the server never blocks on a full pipe.
-        let kept = std::sync::Arc::new(parking_lot::Mutex::new(log.clone()));
-        let more = kept.clone();
-        std::thread::spawn(move || {
-            for line in lines.map_while(Result::ok) {
-                let mut kept = more.lock();
-                kept.push_str(&line);
-                kept.push('\n');
-            }
-        });
-        (Self(child, kept), log)
-    }
-
-    /// Everything logged so far.
-    fn log(&self) -> String {
-        self.1.lock().clone()
-    }
-
-    /// Everything logged once `needle` is, waiting up to 10 seconds for
-    /// the line to be read.
-    fn log_with(&self, needle: &str) -> String {
-        for _ in 0..200 {
-            let log = self.log();
-            if log.contains(needle) {
-                return log;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        panic!("never logged {needle:?}: {}", self.log());
-    }
-
-    fn stop(mut self) -> std::process::ExitStatus {
-        let killed = Command::new("kill")
-            .args(["-TERM", &self.0.id().to_string()])
-            .status()
-            .unwrap();
-        assert!(killed.success());
-        self.0.wait().unwrap()
-    }
-
-    /// [`Running::stop`], which must be clean (SIGTERM is not a failure).
-    /// Says how it ended, and the log, when it is not.
-    fn stop_cleanly(self) {
-        let log = self.1.clone();
-        let status = self.stop();
-        if !status.success() {
-            // Time for the reader thread to take the last lines.
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            panic!("stopped with {status}:\n{}", log.lock());
-        }
-    }
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-    }
 }
 
 #[tokio::test]
@@ -490,35 +338,6 @@ async fn an_auto_sandbox_that_cannot_be_shown_to_confine_starts_and_says_so() {
     running.stop_cleanly();
 }
 
-/// The setup code a fresh server printed in its log.
-fn setup_code(log: &str) -> String {
-    let marker = "the setup code is ";
-    let start = log
-        .find(marker)
-        .unwrap_or_else(|| panic!("no setup code in: {log}"))
-        + marker.len();
-    log[start..start + 14].to_owned()
-}
-
-/// Run a CLI command against `config`, with `stdin` and environment.
-fn cli(config: &Path, args: &[&str], stdin: &str, env: &[(&str, &str)]) -> Output {
-    let mut child = server_with(config)
-        .args(args)
-        .envs(env.iter().copied())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
-    child.wait_with_output().unwrap()
-}
-
 #[tokio::test]
 async fn setup_then_manage_users_from_the_cli() {
     let (_tmp, config) = config_with_state("cli-users", &closed_port_url()).await;
@@ -798,13 +617,6 @@ async fn the_cli_says_when_the_server_is_not_running() {
     assert!(stderr.contains("is the server running?"), "{stderr}");
 }
 
-/// What `spoolframe-server <command>` prints, trimmed.
-fn printed(config: &Path, command: &str) -> String {
-    let output = server_with(config).arg(command).output().unwrap();
-    assert!(output.status.success(), "{output:?}");
-    String::from_utf8(output.stdout).unwrap().trim().to_owned()
-}
-
 #[tokio::test]
 async fn the_fingerprint_is_the_key_s_and_the_server_logs_it() {
     let (_tmp, config) = config_with_state("fingerprint", &closed_port_url()).await;
@@ -822,22 +634,6 @@ async fn the_fingerprint_is_the_key_s_and_the_server_logs_it() {
         "{log}"
     );
     running.stop_cleanly();
-}
-
-/// What `spoolframe-server id` prints: the endpoint id, then the server
-/// id, each on its own line after its label.
-fn ids(config: &Path) -> (String, String) {
-    let printed = printed(config, "id");
-    let label = |line: Option<&str>, label: &str| {
-        line.and_then(|l| l.strip_prefix(label))
-            .map(|id| id.trim().to_owned())
-            .unwrap_or_else(|| panic!("no {label:?} line in {printed:?}"))
-    };
-    let mut lines = printed.lines();
-    let endpoint_id = label(lines.next(), "endpoint id:");
-    let server_id = label(lines.next(), "server id:");
-    assert_eq!(lines.next(), None, "{printed}");
-    (endpoint_id, server_id)
 }
 
 #[tokio::test]
@@ -1254,14 +1050,6 @@ fn printed_args(config: &Path, args: &[&str]) -> String {
     let output = server_with(config).args(args).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     String::from_utf8(output.stdout).unwrap()
-}
-
-/// The admin API's address `config_with_state` gave the server.
-fn admin_addr(config: &Path) -> std::net::SocketAddr {
-    let text = std::fs::read_to_string(config).unwrap();
-    let start = text.find("listen = \"").unwrap() + "listen = \"".len();
-    let end = start + text[start..].find('"').unwrap();
-    text[start..end].parse().unwrap()
 }
 
 /// Linking a Plex account (P3-12), against a stand-in plex.tv, logs that

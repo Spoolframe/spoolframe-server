@@ -68,6 +68,7 @@ pub(crate) fn admin(auth: Auth, setup_code: Option<SetupCode>) -> Admin {
         federation: None,
         downloads: None,
         sharing: None,
+        backups: None,
     }
 }
 

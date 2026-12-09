@@ -19,7 +19,7 @@ pub struct SignedIn {
     pub password_change_required: bool,
 }
 
-async fn error_of(response: Response) -> ApiError {
+pub(super) async fn error_of(response: Response) -> ApiError {
     response
         .json::<ApiError>()
         .await

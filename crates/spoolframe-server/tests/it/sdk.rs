@@ -3575,8 +3575,7 @@ async fn the_bridge_master_of_an_external_pick_has_an_option_per_track() {
 /// The bridge's source over the SDK's managed playback, as the app's
 /// (`spoolframe_hls_bridge::SdkSource`) reads playlists and subtitle
 /// segments. Not that type itself: its `sdk` feature here would put the
-/// SDK, and the recovery phrase code, in the server's own build
-/// (`portable_root_boundary`). Media segments are not read through it.
+/// SDK in the server's own build. Media segments are not read through it.
 struct AppSource(spoolframe_client_sdk::ManagedPlayback);
 
 impl spoolframe_hls_bridge::Source for AppSource {

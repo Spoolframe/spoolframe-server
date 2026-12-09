@@ -35,6 +35,14 @@ reqwest = { workspace = true }
 rustls = { workspace = true }
 anyhow = { workspace = true }
 argon2 = { workspace = true }
+# A backup's sealing (RFC-012): AES-256-GCM-SIV in chunks.
+aws-lc-rs = { workspace = true }
+# The identity key's recovery phrase (RFC-012): 24 BIP-39 words.
+bip39 = { workspace = true }
+# A backup file: a zip around the sealed part, and the zip inside it.
+zip = { workspace = true }
+# Clears a backup's key, password and phrase once used.
+zeroize = { workspace = true }
 base64 = { workspace = true }
 blake3 = { workspace = true }
 # PKCE's S256 (PX-42): SHA-256, as RFC 7636 specifies.
@@ -116,7 +124,7 @@ spoolframe-client-sdk = { workspace = true, features = ["test-http-lookup"] }
 spoolframe-client-ffi = { path = "../spoolframe-client-ffi" }
 # The bridge as the Apple app serves a playback: `SdkSource` over the
 # SDK's managed playback. Tests only: the server's own bridge has no
-# `sdk` (portable_root_boundary).
+# `sdk`, so the server never builds the client SDK.
 spoolframe-hls-bridge = { workspace = true, features = ["http", "sdk"] }
 # Signs the portable credentials and states the store tests check (P7-02).
 ed25519-dalek = { workspace = true }
@@ -133,8 +141,6 @@ p256 = { workspace = true }
 chrono = { workspace = true }
 # A CP-1251 subtitle for the download tests (PX-02).
 encoding_rs = { workspace = true }
-# SubDL's archives, made in tests (PX-02).
-zip = { workspace = true }
 # PGS tracks for the OCR tests.
 spoolframe-media = { workspace = true, features = ["fixtures"] }
 # A self-signed certificate for the own relay's TLS from files (P6-04).

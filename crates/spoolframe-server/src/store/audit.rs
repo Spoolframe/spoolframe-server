@@ -30,20 +30,31 @@ pub struct AuditRecord {
     pub outcome: String,
 }
 
+/// Record `event` in `db`, done at `now`: [`Store::record_audit`], and
+/// the backup CLI's own connection.
+pub(crate) async fn record_audit(
+    db: impl sqlx::SqliteExecutor<'_>,
+    now: i64,
+    event: NewAuditEvent<'_>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO audit_events (at, actor, client, action, target, outcome) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )
+    .bind(now)
+    .bind(event.actor)
+    .bind(event.client)
+    .bind(event.action)
+    .bind(event.target)
+    .bind(event.outcome)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 impl Store {
     pub async fn record_audit(&self, event: NewAuditEvent<'_>) -> Result<(), StoreError> {
-        sqlx::query(
-            "INSERT INTO audit_events (at, actor, client, action, target, outcome) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        )
-        .bind(self.now())
-        .bind(event.actor)
-        .bind(event.client)
-        .bind(event.action)
-        .bind(event.target)
-        .bind(event.outcome)
-        .execute(&self.pool)
-        .await?;
+        record_audit(&self.pool, self.now(), event).await?;
         Ok(())
     }
 

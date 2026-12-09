@@ -75,6 +75,9 @@ its caches and the settings changed at run time. `config show` lists each
 setting and where it comes from. `config set` and `config unset` change a
 setting on the running server.
 
+To back up the server, see
+[Backup and recovery](https://spoolframe.app/docs/backup-and-recovery/).
+
 ## AI agents (MCP)
 
 The admin listener serves MCP at `/mcp`. It is off until you turn on

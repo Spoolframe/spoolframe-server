@@ -1394,6 +1394,86 @@ Remote user:    Server SB + authenticated federation connection
 A share goes to a portable person or to a server trust boundary, with
 possible later support for one specific remote user.
 
+## 61. Server Backup and Recovery Phrase
+
+RFC-012. An admin makes one file that rebuilds the server, from the web
+UI (Server › Back up) or the CLI (`spoolframe-server backup <file>`). It
+is restored only by the CLI (`spoolframe-server restore <file>`), with the
+server stopped.
+
+**What it holds:** what cannot be made again. The database, copied with
+`VACUUM INTO` so the server keeps running; `endpoint.key` and
+`server.id`; `secrets/`; `runtime.ucl`; and the playlist covers people
+uploaded (`images/playlists/`). Not the config file, relay certificates,
+caches, previews, artwork, optimized copies or subtitles.
+
+**The file** is a zip of two entries, neither with zip's own encryption:
+`README.txt` in the clear (what the file is, how to restore it, nothing
+about the server) and `backup.sealed`. `backup.sealed` holds an inner zip
+of the files and `manifest.json` (server version, last migration,
+endpoint id, server id, each file's size and BLAKE3 hash), sealed:
+
+```text
+"SFBACKUP" | version u16 = 1 | Argon2id memory KiB u32 | passes u32 |
+lanes u32 | chunk size u32 = 65536 | salt [16] | chunk 0 | chunk 1 | ...
+(big-endian)
+```
+
+- The key is Argon2id (v0x13) of the password and the salt, 32 bytes.
+  A backup is made with 256 MiB, 3 passes, 1 lane, and a fresh salt.
+- Each chunk is 64 KiB of the contents (the last one fewer, perhaps
+  none) sealed with AES-256-GCM-SIV (aws-lc-rs) and its 16-byte tag.
+- The whole header is every chunk's associated data. A chunk's nonce is
+  its number (8 bytes), three zero bytes, and 1 on the last chunk, else
+  0. A chunk dropped, reordered, taken from another backup, or a file cut
+  short fails to open.
+- A file asking for more than 1 GiB, 16 passes or 16 lanes is refused
+  before any key is made.
+
+**The version rule:** every later server reads every earlier format
+version. A change to the layout, the key derivation, the AEAD or the
+nonce is a new version; the old one is kept readable.
+
+**A restore** opens the backup into a staging directory inside the state
+directory and checks the password, every chunk and every file's hash
+before anything is moved into place. It never runs while a server holds
+the state directory's lock (`.lock`, held by a running server for its
+life, taken before it reads or makes anything there), and holds that
+lock itself to the end, so no server starts under it. It never writes
+over files without `--replace` (which moves them into a new
+`.before-restore-<random>`, made by one `mkdir` that fails on anything
+there), never renames the state directory itself (it may be a mount
+point), and refuses a backup whose database is at a later migration than
+the server knows. A rename that fails part way is undone, the state
+directory is fsynced after the renames, and a staging directory a crash
+left is removed under the lock. Run as root, the backup commands act as
+the state directory's owner (setresuid, saved id root) once the files
+root named are open, so links the server's user plants there lead
+nowhere they could not reach already.
+
+**Secrets go in unwrapped,** protected by the backup's password alone.
+When RFC-013 wraps them on disk under a master key sealed to the
+machine, a backup still holds them unwrapped, and a restore wraps them
+again for the machine it lands on.
+
+**The recovery phrase** is the 32-byte identity key as 24 words of
+BIP-39's English list, packed 11 bits a word as BIP-39 packs them, but
+with the last word's eight checksum bits XORed with a fixed non-zero
+byte. So it is never a valid BIP-39 mnemonic: an app, which makes a
+portable root (§43) from any valid words typed into it, refuses a
+server's phrase, and `identity restore` refuses a person's by name. The
+server takes only the word list from `bip39`, makes no mnemonic and no
+seed. The server id is not in the words and is shown beside them. The
+server names `bip39` in this one module only (`backup/phrase.rs`). A
+user's portable root stays on their devices (§43, P7-01) because the
+server has no API that takes a user's phrase or root: computing one there
+would need a new call on both the server and the apps.
+
+**The banner:** admins see "Back up your server's key" until a backup is
+downloaded or an admin confirms the phrase is saved. The database keeps
+when this happened, by the key's public half, so a new identity brings
+the banner back.
+
 ## 60. Final Architectural Summary
 
 > **Plex supplies metadata for now. Spoolframe owns playback. Iroh provides endpoint identity, encrypted transport, NAT traversal, and optional relays. Spoolframe owns local users and sessions. Portable users own their own cryptographic identities. Federation lets servers share metadata and delegated access without a central authority.**

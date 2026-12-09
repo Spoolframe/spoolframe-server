@@ -100,6 +100,10 @@ sqlx = { version = "0.9", default-features = false, features = ["sqlite", "runti
 # Passwords (Argon2id, PHC strings). Its default `getrandom` makes the
 # salts.
 argon2 = "0.6"
+# A backup's sealing (RFC-012): AES-256-GCM-SIV, from the aws-lc-rs that
+# rustls and iroh already build. No default features: only its `aead`,
+# with the C library they link.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 blake3 = "1"
 # Server key fingerprints (P1-21): SHA-256, as the format specifies.
 sha2 = "0.11"

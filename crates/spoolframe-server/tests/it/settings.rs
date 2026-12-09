@@ -228,6 +228,14 @@ async fn serve_parts(
             plex_sync: Some(sync),
             watch: Some(watch),
             wizard,
+            // Cheap keys: a test's backup opens like any other.
+            backups: Some(Arc::new(
+                spoolframe_server::backup::Backups::new(
+                    dir,
+                    spoolframe_server::backup::KdfParams::TEST,
+                )
+                .unwrap(),
+            )),
             ..admin(auth, Some(SetupCode::new(CODE)))
         },
         Origins::default(),

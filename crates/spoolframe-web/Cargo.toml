@@ -47,6 +47,8 @@ web-sys = { workspace = true, features = [
     "CredentialCreationOptions",
     "CredentialRequestOptions",
     # Server › Logs' Download: the lines shown, as a file (P3-14).
+    # Server › Back up's download, read into a blob, then saved.
+    "Response",
     "Blob",
     "BlobPropertyBag",
     "Url",

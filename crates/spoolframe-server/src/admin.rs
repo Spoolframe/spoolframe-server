@@ -40,6 +40,7 @@ use spoolframe_admin_api::{
     TrackPreferences, TrackPreferencesInfo,
 };
 use spoolframe_admin_api::{AuditEvent, AuditPage, ConnectedApp};
+use spoolframe_admin_api::{BackupMade, BackupNudge, KeySavedBy, RecoveryPhrase};
 use spoolframe_admin_api::{ConfigReload, UplinkMeasurement};
 use spoolframe_admin_api::{InviteCreated, InviteEntry, NewInvite, PortableGrant, ServerLink};
 use spoolframe_admin_api::{LookupStatus, MappingStatus};
@@ -647,6 +648,10 @@ pub struct Admin {
     /// Who each source is shared with (P9-12); `None` in tests without,
     /// where the sharing methods are `NOT_CONFIGURED`.
     pub sharing: Option<Arc<crate::sharing::Sharing>>,
+    /// Backups made in the web UI (RFC-012), and the state directory the
+    /// recovery phrase is read from; `None` in tests without, where their
+    /// methods are `NOT_CONFIGURED`.
+    pub backups: Option<Arc<crate::backup::Backups>>,
 }
 
 /// What the setup wizard reaches beyond the server (P3-10): plex.tv for
@@ -776,6 +781,7 @@ pub async fn serve(
         federation: admin.federation,
         downloads: admin.downloads,
         sharing: admin.sharing,
+        backups: admin.backups,
         optimized_titles: Arc::default(),
         checks,
         pins: Arc::default(),
@@ -821,6 +827,7 @@ pub(crate) struct AdminApi {
     federation: Option<Arc<crate::federation::Federation>>,
     downloads: Option<Arc<crate::downloads::Downloads>>,
     sharing: Option<Arc<crate::sharing::Sharing>>,
+    backups: Option<Arc<crate::backup::Backups>>,
     /// The optimized copies' items as the catalog named them, by media
     /// id: only those still in the pool (PX-37).
     optimized_titles: Arc<parking_lot::Mutex<optimized::Titles>>,
@@ -967,6 +974,67 @@ impl From<CeremonyError> for ErrorObjectOwned {
             CeremonyError::Passkey(e) => e.into(),
             CeremonyError::Internal(e) => internal(e),
         }
+    }
+}
+
+/// Record in `store`'s audit list what `actor` did in the web UI. A
+/// failure to record is logged: what was done stands.
+async fn audit_web_in(
+    store: &crate::store::Store,
+    actor: crate::store::users::LocalUserId,
+    action: &str,
+    target: Option<&str>,
+    outcome: &str,
+) {
+    let actor = actor.to_string();
+    let event = crate::store::audit::NewAuditEvent {
+        actor: &actor,
+        client: "web",
+        action,
+        target,
+        outcome,
+    };
+    if let Err(e) = store.record_audit(event).await {
+        tracing::error!(error = %e, action, "cannot record in the audit list");
+    }
+}
+
+/// What a backup's download, once sent in full, records: no more of the
+/// admin API than that.
+pub(crate) struct BackupDownloaded {
+    store: crate::store::Store,
+    /// The key the backup holds, read when it was taken.
+    endpoint_id: Result<Option<String>, crate::identity::IdentityError>,
+    user: crate::store::users::LocalUserId,
+    file_name: String,
+}
+
+impl BackupDownloaded {
+    /// The download sent in full: the key counts as saved, and the
+    /// download is in the audit list. A failure to mark is logged: the
+    /// file is sent, and the banner stays.
+    pub(crate) async fn record(self) {
+        match self.endpoint_id {
+            Ok(Some(id)) => {
+                if let Err(e) = self
+                    .store
+                    .mark_key_saved(&id, crate::store::key_saved::SavedBy::Backup)
+                    .await
+                {
+                    tracing::error!(error = %e, "cannot mark the server's key saved");
+                }
+            }
+            Ok(None) => {}
+            Err(e) => tracing::error!(error = %e, "cannot read the server's key"),
+        }
+        audit_web_in(
+            &self.store,
+            self.user,
+            "backup.download",
+            Some(&self.file_name),
+            "ok",
+        )
+        .await;
     }
 }
 
@@ -1170,17 +1238,17 @@ impl AdminApi {
     /// Record in the audit list what `actor` did in the web UI. A failure
     /// to record is logged; what was done stands.
     async fn audit_web(&self, actor: crate::store::users::LocalUserId, action: &str, target: &str) {
-        let actor = actor.to_string();
-        let event = crate::store::audit::NewAuditEvent {
-            actor: &actor,
-            client: "web",
-            action,
-            target: Some(target),
-            outcome: "ok",
-        };
-        if let Err(e) = self.auth.store().record_audit(event).await {
-            tracing::error!(error = %e, action, "cannot record in the audit list");
-        }
+        self.audit_web_as(actor, action, Some(target), "ok").await;
+    }
+
+    async fn audit_web_as(
+        &self,
+        actor: crate::store::users::LocalUserId,
+        action: &str,
+        target: Option<&str>,
+        outcome: &str,
+    ) {
+        audit_web_in(self.auth.store(), actor, action, target, outcome).await;
     }
 
     /// The caller's answer to the waiting request `id`: where to send
@@ -1372,6 +1440,50 @@ impl AdminApi {
             user: given.or(owner.map(|owner| owner.username)),
             reason: reason.to_owned(),
         });
+    }
+
+    /// The backups, where this server has them (RFC-012).
+    fn backups(&self) -> RpcResult<&Arc<crate::backup::Backups>> {
+        self.backups.as_ref().ok_or_else(|| {
+            error(
+                error_code::NOT_CONFIGURED,
+                "this server keeps no state to back up",
+            )
+        })
+    }
+
+    /// The identity key's public half, as the apps pin it; `None` before
+    /// the server has one.
+    fn endpoint_id(&self) -> RpcResult<Option<String>> {
+        self.backups()?.endpoint_id().map_err(internal)
+    }
+
+    /// The backup `token` names, taken for its one download by the admin
+    /// who made it, signed in recently (RFC-012): the file holds every
+    /// secret the server has, as `backupCreate` does. `NO_SUCH_LINK` for
+    /// one that is not there, another admin's, used or over. Nothing is
+    /// marked yet: [`BackupDownloaded::record`] does, once the whole file
+    /// was sent.
+    pub(crate) async fn backup_take(
+        &self,
+        ext: &Extensions,
+        token: &str,
+    ) -> RpcResult<(crate::backup::ready::Taken, BackupDownloaded)> {
+        let user = self.recent_admin(ext).await?;
+        let backups = self.backups()?;
+        let Some(taken) = backups.take(token, &user.user.to_string()) else {
+            return Err(error(
+                error_code::NO_SUCH_LINK,
+                "no such backup: each is downloaded once, within ten minutes, by the admin who made it",
+            ));
+        };
+        let downloaded = BackupDownloaded {
+            store: self.auth.store().clone(),
+            endpoint_id: backups.endpoint_id(),
+            user: user.user,
+            file_name: taken.file_name.clone(),
+        };
+        Ok((taken, downloaded))
     }
 
     /// The caller's live session, checked on every call so a revoked
@@ -3616,6 +3728,136 @@ impl AdminApiServer for AdminApi {
         })
     }
 
+    async fn backup_create(
+        &self,
+        ext: &Extensions,
+        password: Option<String>,
+    ) -> RpcResult<BackupMade> {
+        let user = self.recent_admin(ext).await?;
+        let backups = self.backups()?;
+        let given = match password {
+            Some(given) => {
+                let given = zeroize::Zeroizing::new(given);
+                if let Some(why) = crate::backup::archive::weak_password(&given) {
+                    return Err(error(error_code::INVALID_INPUT, why));
+                }
+                Some(given)
+            }
+            None => None,
+        };
+        // The same admin calling again (the web's call gave up waiting)
+        // gets the backup begun for them, and its generated password.
+        let made = backups
+            .make_or_join(&user.user.to_string(), &self.status.name.get(), given)
+            .await;
+        let made = match made {
+            Ok(made) => made,
+            Err(e @ crate::backup::BackupError::Busy) => {
+                return Err(error(error_code::UNAVAILABLE, e.to_string()));
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "cannot make a backup");
+                self.audit_web_as(user.user, "backup.create", None, &e.to_string())
+                    .await;
+                return Err(error(
+                    jsonrpsee::types::error::INTERNAL_ERROR_CODE,
+                    format!("cannot make the backup: {e}"),
+                ));
+            }
+        };
+        let crate::backup::ready::ForCall {
+            made,
+            generated,
+            again,
+        } = made;
+        if !again {
+            tracing::info!(by = %user.user, file = %made.file_name, size = made.size, "a backup was made");
+            self.audit_web(user.user, "backup.create", &made.file_name)
+                .await;
+        }
+        Ok(BackupMade {
+            download: made.download,
+            file_name: made.file_name,
+            size: made.size,
+            password: generated.map(|password| password.to_string()),
+        })
+    }
+
+    async fn backup_nudge(&self, ext: &Extensions) -> RpcResult<BackupNudge> {
+        let user = self.admin(ext).await?;
+        let store = self.auth.store();
+        let saved = match self.endpoint_id()? {
+            Some(id) => store.key_saved(&id).await.map_err(internal)?,
+            // No key yet: nothing to save.
+            None => {
+                return Ok(BackupNudge {
+                    show: false,
+                    saved_at: None,
+                    saved_by: None,
+                });
+            }
+        };
+        // Put off or not, a saved key shows no banner.
+        let show = match saved {
+            Some(_) => false,
+            None => !store
+                .nudge_put_off(&user.user.to_string())
+                .await
+                .map_err(internal)?,
+        };
+        Ok(BackupNudge {
+            show,
+            saved_at: saved.map(|s| s.at),
+            saved_by: saved.map(|s| match s.by {
+                crate::store::key_saved::SavedBy::Backup => KeySavedBy::Backup,
+                crate::store::key_saved::SavedBy::Phrase => KeySavedBy::Phrase,
+            }),
+        })
+    }
+
+    async fn backup_nudge_later(&self, ext: &Extensions) -> RpcResult<()> {
+        let user = self.admin(ext).await?;
+        self.auth
+            .store()
+            .nudge_later(&user.user.to_string())
+            .await
+            .map_err(internal)
+    }
+
+    async fn recovery_phrase(&self, ext: &Extensions) -> RpcResult<RecoveryPhrase> {
+        let user = self.recent_admin(ext).await?;
+        let backups = self.backups()?;
+        let key = crate::identity::load_existing(backups.state_dir())
+            .map_err(internal)?
+            .ok_or_else(|| error(error_code::NOT_CONFIGURED, "the server has no key yet"))?;
+        let words = crate::backup::phrase::words(&key);
+        self.audit_web(user.user, "recovery_phrase.show", &key.public().to_string())
+            .await;
+        Ok(RecoveryPhrase {
+            words: words.to_vec(),
+            server_id: self.status.server_id.to_string(),
+            fingerprint: crate::identity::fingerprint(&key),
+            endpoint_id: key.public().to_string(),
+            server_name: self.status.name.get(),
+        })
+    }
+
+    async fn recovery_phrase_saved(&self, ext: &Extensions) -> RpcResult<()> {
+        let user = self.recent_admin(ext).await?;
+        let id = self
+            .endpoint_id()?
+            .ok_or_else(|| error(error_code::NOT_CONFIGURED, "the server has no key yet"))?;
+        self.auth
+            .store()
+            .mark_key_saved(&id, crate::store::key_saved::SavedBy::Phrase)
+            .await
+            .map_err(internal)?;
+        tracing::info!(by = %user.user, "an admin confirmed the recovery phrase is saved");
+        self.audit_web(user.user, "recovery_phrase.saved", &id)
+            .await;
+        Ok(())
+    }
+
     async fn plex_watch_sync(
         &self,
         ext: &Extensions,
@@ -5653,6 +5895,7 @@ mod tests {
             federation: None,
             downloads: None,
             sharing: None,
+            backups: None,
             optimized_titles: Arc::default(),
             auth,
             setup_code: None,

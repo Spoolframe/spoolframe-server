@@ -3,6 +3,7 @@
 
 mod activity;
 mod admin;
+mod backup;
 mod catalog;
 mod catalog_debug;
 mod catalog_item;
@@ -49,6 +50,7 @@ use spoolframe_admin_api::{MeApiClient, PasswordChange, Role, UserInfo};
 
 use activity::ActivityPage;
 use admin::{Server, UserSessions, Users};
+use backup::{BackupPage, RecoverySheet};
 use catalog::CatalogLibrary;
 use catalog_item::CatalogItem;
 use connect::Connect;
@@ -150,6 +152,11 @@ mod route {
                 FederationPeer { id: String },
                 #[route("/server")]
                 Server {},
+                // Server › Back up and the recovery sheet (RFC-012).
+                #[route("/backup")]
+                BackupPage {},
+                #[route("/recovery-sheet")]
+                RecoverySheet {},
                 // Server's sub-pages (P3-14): what it does now, and its log.
                 #[route("/activity")]
                 ActivityPage {},
@@ -1474,6 +1481,8 @@ fn SignedIn(user: UserInfo) -> Element {
     use_context_provider(|| palette::SettingJump(setting_jump));
     let check_paths = use_signal(|| false);
     use_context_provider(|| palette::CheckPathsAsked(check_paths));
+    let key_saved = use_signal(|| false);
+    use_context_provider(|| backup::KeySavedHere(key_saved));
     // A settings area's unsaved edits: a link out asks first, and so
     // does closing the tab (WebSettingsStates 1).
     let mut unsaved = use_signal(|| 0usize);
@@ -1516,6 +1525,8 @@ fn SignedIn(user: UserInfo) -> Element {
         Route::AdminHome {} => "Overview",
         Route::Profile {} => "My profile",
         Route::Server {} => "Server",
+        Route::BackupPage {} => "Back up",
+        Route::RecoverySheet {} => "Recovery phrase",
         Route::Invites {} => "Invites",
         Route::Sharing {} => "Sharing",
         Route::Federation { .. } | Route::FederationPeer { .. } => "Federation",
@@ -1684,7 +1695,7 @@ fn SignedIn(user: UserInfo) -> Element {
             }
             main { class: "box-border min-w-0 flex-[1_1_600px] max-w-[1600px] p-3.5 md:px-10 md:py-8",
                 // The search box, top right; the phone bar has its icon.
-                div { class: "mb-4 hidden justify-end md:flex",
+                div { class: "no-print mb-4 hidden justify-end md:flex",
                     palette::PaletteBox {}
                 }
                 if plain {
@@ -1705,6 +1716,7 @@ fn SignedIn(user: UserInfo) -> Element {
                         Link { to: Route::Settings { tab: "sign-in".into() }, "Turn off" }
                     }
                 }
+                backup::BackupBanner {}
                 Outlet::<Route> {}
             }
             palette::PaletteHost { federation }
@@ -1795,6 +1807,11 @@ fn server_links(route: &Route) -> Element {
             Route::LogsPage {},
             "Logs",
             matches!(route, Route::LogsPage {}),
+        ),
+        (
+            Route::BackupPage {},
+            "Back up",
+            matches!(route, Route::BackupPage {} | Route::RecoverySheet {}),
         ),
         (
             Route::DiagnosticsPage {},

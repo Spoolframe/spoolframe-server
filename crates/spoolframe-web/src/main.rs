@@ -11,6 +11,8 @@ mod activity;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod approve;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod backup;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod browse;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod catalog;

@@ -2,6 +2,46 @@
 
 ## Unreleased
 
+- **Back up your server's key now.** Until it is saved, admins see a
+  banner in the web UI. A backup, or the recovery phrase confirmed as
+  saved, clears it. Sealing the server's secrets on disk (RFC-013)
+  starts only once the key is saved.
+- Added, server: backups (RFC-012). Server › Back up in the web UI, or
+  `spoolframe-server backup <file>`, makes one file that rebuilds the
+  server: the database, the identity key and server id, the own relay's
+  key (`relay.key`), the secrets, the run-time settings and uploaded
+  playlist covers. Not the config file,
+  relay certificates, images, subtitles or caches. The file is encrypted
+  under a password the admin chooses (12 characters or more) or the
+  server generates; only `spoolframe-server` opens it. Making one and
+  downloading it each need an admin who signed in in the last 10
+  minutes, and go in the audit list.
+- Added, server: `spoolframe-server restore <file>` restores a backup
+  with the server stopped. It checks the password and the whole file
+  before it writes anything, refuses a state directory with files in it
+  unless `--replace` (which moves them aside), and refuses a backup from
+  a newer server. A move that fails part way is put back. Run as root,
+  the backup commands work as the state directory's owner. `spoolframe-server backup open <file> <dir>` unpacks
+  one without restoring it.
+- Added, server: the recovery phrase. The server's identity key as 24
+  words, on a sheet to print in the web UI (Server › Recovery phrase) or
+  from `spoolframe-server identity phrase`.
+  `spoolframe-server identity restore` writes the key back from the
+  words and the server id: apps that paired connect again. The phrase
+  has no password: anyone who reads it can pose as the server. It uses
+  the same word list as a person's identity phrase but is not one: an
+  app refuses a server's phrase, and the server refuses a person's.
+- Added, admin API: `backupCreate`, `backupNudge`, `backupNudgeLater`,
+  `recoveryPhrase`, `recoveryPhraseSaved`, and `GET
+  /backup/download/<token>` on the admin listener.
+- Changed, server: a running server holds a lock on its state directory
+  (`.lock`), taken before it reads or makes anything there. A second
+  server on the same state directory does not start, and neither does
+  one while a restore runs.
+- Migration 0070 records when the identity key was saved. An older
+  server does not start on the migrated database; to go back, restore a
+  backup made before the upgrade.
+
 - Added, protocol (client-visible types): feature
   `spoolframe:catalog-changes` (`Feature::CatalogChanges`, also a new
   case of the FFI's `Feature` enum in Kotlin and Swift), the event

@@ -762,15 +762,21 @@ impl OidcConfig {
 
 /// See [`OidcConfig::secret_name`].
 pub fn oidc_secret_name(name: &str) -> String {
+    format!("oidc-{}", slug(name))
+}
+
+/// `name` lower-cased, each run of anything but ASCII letters and digits
+/// one `-`, none at either end: a name for a file or a secret.
+pub fn slug(name: &str) -> String {
     let mut slug = String::new();
-    for c in name.trim().chars() {
+    for c in name.chars() {
         if c.is_ascii_alphanumeric() {
             slug.push(c.to_ascii_lowercase());
         } else if !slug.ends_with('-') {
             slug.push('-');
         }
     }
-    format!("oidc-{}", slug.trim_matches('-'))
+    slug.trim_matches('-').to_owned()
 }
 
 impl AuthConfig {

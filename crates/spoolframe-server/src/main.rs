@@ -19,6 +19,8 @@ use spoolframe_server::admin::{self, Admin, CookiePolicy, SetupCode, StatusSourc
 use spoolframe_server::app_passkeys::AppPasskeys;
 use spoolframe_server::artwork::ArtworkCache;
 use spoolframe_server::auth::Auth;
+use spoolframe_server::backup::cli::{self as backup_cli, PasswordFrom};
+use spoolframe_server::backup::{Backups, KdfParams};
 use spoolframe_server::catalog::{Composite, LiveCatalog, PlexSource};
 use spoolframe_server::config::layers::{DEFAULTS, Layers, Locations};
 use spoolframe_server::config::secrets::Secrets;
@@ -238,6 +240,44 @@ enum Command {
         /// The domain apps will type, such as sf.example.com.
         domain: String,
     },
+    /// Back up the server (RFC-012) to FILE: its database, identity,
+    /// secrets, run-time settings and uploaded playlist covers, sealed
+    /// under a password. The server may be running. Restore it with
+    /// `restore`.
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
+    Backup {
+        #[command(subcommand)]
+        command: Option<BackupCommand>,
+        /// Where to write the backup; it must not exist yet.
+        #[arg(required = true)]
+        file: Option<PathBuf>,
+        /// Have the server make a long random password, and print it
+        /// once, instead of asking for one.
+        #[arg(long, conflicts_with = "password_stdin")]
+        generate_password: bool,
+        /// Read the password from standard input instead of prompting.
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Restore a backup (RFC-012) as the state directory, with the server
+    /// stopped. The password, the seal and every file are checked before
+    /// anything is written. A state directory with anything in it is
+    /// refused, unless --replace, which moves it aside. The config file is
+    /// not in a backup.
+    Restore {
+        file: PathBuf,
+        /// Move what is in the state directory aside, and restore.
+        #[arg(long)]
+        replace: bool,
+        /// Read the password from standard input instead of prompting.
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// The server's identity key as a recovery phrase (RFC-012).
+    Identity {
+        #[command(subcommand)]
+        command: IdentityCommand,
+    },
     /// Register the first admin on a server that has no users yet. The
     /// server must be running.
     Setup {
@@ -316,6 +356,39 @@ enum Command {
         /// Cue times count from the start of the file (an embedded track).
         #[arg(long)]
         from_file_start: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum IdentityCommand {
+    /// Print the identity key's 24-word recovery phrase, its server id and
+    /// fingerprint. Anyone who reads it can pose as the server.
+    Phrase,
+    /// Write the identity key back from its recovery phrase, with the
+    /// server stopped: the phrase and the server id are asked for. Apps
+    /// that pinned the server connect again; nothing else comes back.
+    Restore {
+        /// Write over a different key or server id, kept aside.
+        #[arg(long)]
+        replace: bool,
+        /// Read the phrase and then the server id from standard input, a
+        /// line each, instead of prompting.
+        #[arg(long)]
+        stdin: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum BackupCommand {
+    /// Unpack a backup into DIRECTORY, which must not exist yet, its
+    /// files checked, for taking one out by hand: no other tool opens
+    /// a backup. Nothing is restored.
+    Open {
+        file: PathBuf,
+        directory: PathBuf,
+        /// Read the password from standard input instead of prompting.
+        #[arg(long)]
+        password_stdin: bool,
     },
 }
 
@@ -730,6 +803,61 @@ async fn serve(cli: Cli, hardened: harden::Filter) -> Result<Option<RestartMode>
         Some(Command::DnsRecord { domain }) => {
             admin_cli::dns_record(config.admin.listen()?, domain).await
         }
+        Some(Command::Backup {
+            command:
+                Some(BackupCommand::Open {
+                    file,
+                    directory,
+                    password_stdin,
+                }),
+            ..
+        }) => backup_cli::open(&file, &directory, from(password_stdin)),
+        // Run as root, the commands below touch the state directory as its
+        // owner (RFC-012): what root asked for elsewhere, the backup file,
+        // is opened before and linked into place after, as root.
+        Some(Command::Backup {
+            command: None,
+            file,
+            generate_password,
+            password_stdin,
+        }) => {
+            let from = if generate_password {
+                PasswordFrom::Generate
+            } else {
+                from(password_stdin)
+            };
+            let file = file.expect("clap requires it without a subcommand");
+            let (password, generated) = backup_cli::new_password(from)?;
+            let shown = generated.then(|| password.clone());
+            let (partial, out) = backup_cli::partial(&file)?;
+            let made = {
+                let _owner = backup_cli::as_owner(state_dir)?;
+                backup_cli::create(state_dir, out, &file, password).await?
+            };
+            backup_cli::finish(partial, &file, &made, shown)
+        }
+        Some(Command::Restore {
+            file,
+            replace,
+            password_stdin,
+        }) => {
+            let password = backup_cli::password(from(password_stdin))?;
+            let backup = backup_cli::open_backup(&file)?;
+            let _owner = backup_cli::as_owner(state_dir)?;
+            backup_cli::restore(backup, &file, password.as_bytes(), state_dir, replace)
+        }
+        Some(Command::Identity {
+            command: IdentityCommand::Phrase,
+        }) => {
+            let _owner = backup_cli::as_owner(state_dir)?;
+            backup_cli::identity_phrase(state_dir)
+        }
+        Some(Command::Identity {
+            command: IdentityCommand::Restore { replace, stdin },
+        }) => {
+            let _owner = backup_cli::as_owner(state_dir)?;
+            backup_cli::identity_restore(state_dir, stdin, replace)
+        }
         Some(Command::Id) => {
             let key = identity::load_or_create(state_dir)?;
             let server_id = identity::load_or_create_server_id(state_dir)?;
@@ -782,6 +910,15 @@ async fn serve(cli: Cli, hardened: harden::Filter) -> Result<Option<RestartMode>
         }
     };
     done.map(|()| None)
+}
+
+/// Where a password is read from: standard input, or a prompt.
+fn from(stdin: bool) -> PasswordFrom {
+    if stdin {
+        PasswordFrom::Stdin
+    } else {
+        PasswordFrom::Prompt
+    }
 }
 
 /// Every Plex server and library, for the commands that read them
@@ -904,7 +1041,13 @@ async fn run(
     let shutdown = shutdown_signal()?;
     // SIGHUP too (PX-33): unhandled, it would end the process.
     let hangup = reload::listen();
-    // The key first: if it cannot be loaded nothing else should start.
+    // One server to a state directory, and no restore under it (RFC-012):
+    // taken before anything there is read or made, and held until the
+    // process ends. A first start makes the directory, as the key did.
+    spoolframe_server::files::make_private_dir(state_dir)
+        .with_context(|| format!("cannot make {}", state_dir.display()))?;
+    let _state_lock = spoolframe_server::backup::restore::lock_state(state_dir)?;
+    // The key next: if it cannot be loaded nothing else should start.
     let key = identity::load_or_create(state_dir)?;
     let server_id = identity::load_or_create_server_id(state_dir)?;
     let endpoint_id = key.public().to_string();
@@ -1494,6 +1637,11 @@ async fn run(
             federation: federation.clone(),
             downloads: Some(downloads.clone()),
             sharing: Some(sharing.clone()),
+            backups: Some(Arc::new(
+                Backups::new(state_dir, KdfParams::RECOMMENDED).with_context(|| {
+                    format!("cannot prepare the backups in {}", state_dir.display())
+                })?,
+            )),
         },
         admin_origins,
         admin_proxies,

@@ -229,9 +229,7 @@ pub fn return_host(redirect_uri: &str) -> String {
 
 /// A random secret: 32 bytes, hex.
 fn secret() -> String {
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).expect("the OS gives random bytes");
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    crate::random_hex(32)
 }
 
 /// What the store keys a code or a token by.

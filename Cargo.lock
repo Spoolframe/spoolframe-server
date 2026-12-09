@@ -7729,8 +7729,10 @@ dependencies = [
  "anyhow",
  "argon2 0.6.0",
  "async-trait",
+ "aws-lc-rs",
  "axum",
  "base64 0.23.1",
+ "bip39",
  "blake3",
  "bytes",
  "cargo_metadata",
@@ -7797,6 +7799,7 @@ dependencies = [
  "webauthn-rs",
  "webauthn-rs-proto",
  "wiremock",
+ "zeroize",
  "zip",
 ]
 

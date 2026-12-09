@@ -32,6 +32,7 @@ pub mod federation_tokens;
 pub mod grants;
 pub mod identities;
 pub mod invites;
+pub mod key_saved;
 pub mod oauth;
 pub mod optimized;
 pub mod passkeys;
@@ -415,6 +416,20 @@ impl Store {
 /// [`Store::server_time_of`], as of `now`.
 fn server_time_of(now: i64, at: i64, device_now: i64) -> i64 {
     now.saturating_sub(device_now.saturating_sub(at)).min(now)
+}
+
+/// A connection of its own to the database in `state_dir`, never made
+/// here: a backup's copy, and the backup CLI's record of it, beside a
+/// server that may be running.
+pub(crate) async fn connect_existing(
+    state_dir: &Path,
+) -> Result<sqlx::SqliteConnection, sqlx::Error> {
+    use sqlx::Connection as _;
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(state_dir.join(DB_FILE))
+        .create_if_missing(false)
+        .busy_timeout(Duration::from_secs(5));
+    sqlx::SqliteConnection::connect_with(&options).await
 }
 
 pub(crate) fn now() -> i64 {

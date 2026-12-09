@@ -5,9 +5,9 @@
 //! loaded. A key file that exists but cannot be used is a fatal error,
 //! never a reason to make a new one: that would silently break every pin.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use iroh::SecretKey;
@@ -77,6 +77,18 @@ pub fn load_or_create_at(state_dir: &Path, file: &str) -> Result<SecretKey, Iden
     }
 }
 
+/// The key in `state_dir`, if there is one: never made. What a backup
+/// and the recovery phrase read (RFC-012), which must not make a server
+/// an identity it never had.
+pub fn load_existing(state_dir: &Path) -> Result<Option<SecretKey>, IdentityError> {
+    let path = state_dir.join(KEY_FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => load_or_create(state_dir).map(Some),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(IdentityError::Read { path, source }),
+    }
+}
+
 /// The server id in `state_dir` ([`ServerId`]), made (with mode `0600`)
 /// if there is none yet. It is apart from the key, so a new key keeps it.
 /// A file that exists but cannot be used is fatal, as the key's is: a new
@@ -98,26 +110,32 @@ fn create_server_id(state_dir: &Path, path: &Path) -> Result<ServerId, IdentityE
         path: path.to_owned(),
         source,
     };
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(state_dir)
-        .map_err(failed)?;
+    crate::files::make_private_dir(state_dir).map_err(failed)?;
     let mut bytes = [0; SERVER_ID_BYTES];
     getrandom::fill(&mut bytes).expect("the OS gives random bytes");
     let id = ServerId::from_bytes(bytes);
-    // create_new: if another process made one in the meantime, fail
-    // rather than overwrite it.
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(failed)?;
-    file.write_all(id.as_str().as_bytes()).map_err(failed)?;
-    file.sync_all().map_err(failed)?;
+    // If another process made one in the meantime, fail rather than
+    // overwrite it.
+    write_new(path, id.as_str().as_bytes()).map_err(failed)?;
     tracing::info!(path = %path.display(), server_id = %id, "created the server id");
     Ok(id)
+}
+
+/// `bytes` written to `path`, a new file (mode 0600, never over anything
+/// there), and synced: how every key and server id is written, by the
+/// server and by `identity restore`. RFC-013 will wrap the key here.
+pub fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = crate::files::create_private(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// The server id in `state_dir` as its file says it, trimmed, never
+/// parsed or made: what a backup's manifest and `identity phrase` show.
+pub fn read_server_id_text(state_dir: &Path) -> Option<String> {
+    fs::read_to_string(state_dir.join(SERVER_ID_FILE))
+        .ok()
+        .map(|s| s.trim().to_owned())
 }
 
 /// The fingerprint a person compares with a client's before it pins this
@@ -146,22 +164,11 @@ fn create(state_dir: &Path, path: &Path) -> Result<SecretKey, IdentityError> {
         path: path.to_owned(),
         source,
     };
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(state_dir)
-        .map_err(failed)?;
+    crate::files::make_private_dir(state_dir).map_err(failed)?;
     let key = SecretKey::generate();
-    // create_new: if another process made the key in the meantime, fail
-    // rather than overwrite it.
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(failed)?;
-    file.write_all(&key.to_bytes()).map_err(failed)?;
-    file.sync_all().map_err(failed)?;
+    // If another process made the key in the meantime, fail rather than
+    // overwrite it.
+    write_new(path, &key.to_bytes()).map_err(failed)?;
     tracing::info!(path = %path.display(), endpoint_id = %key.public(), "created the server key");
     Ok(key)
 }
@@ -236,6 +243,13 @@ mod tests {
         assert!(err.to_string().contains("chmod 600"), "{err}");
     }
 
+        assert!(crate::sealing::is_wrapped(
+            &fs::read(dir.join(KEY_FILE)).unwrap()
+        ));
+            load_with(&dir, KEY_FILE, &master)
+                .unwrap()
+                .unwrap()
+                .public(),
     #[tokio::test]
     async fn a_new_server_id_is_created_private_and_kept() {
         let (_tmp, dir) = state_dir("server-id-create").await;

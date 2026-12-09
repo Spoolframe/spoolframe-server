@@ -319,6 +319,25 @@ pub mod invite {
     const DAY: u64 = 24 * 3600;
 }
 
+/// Server backup (RFC-012): what the server and the web UI both say and
+/// check.
+pub mod backup {
+    /// Said wherever the server's recovery phrase is shown, and printed
+    /// with it.
+    pub const PHRASE_WARNING: &str = "Anyone who reads this can pose as your server. Keep it \
+         on paper or on an encrypted drive. If you save it as a file, save it straight there, \
+         not to Downloads or a synced folder. This is the server's phrase, not a person's: do \
+         not mix the two up.";
+
+    /// What the admin is told before choosing a backup's password.
+    pub const PASSWORD_WARNING: &str = "Anyone who gets this file can try to guess its \
+         password. It contains your server's identity and your Plex access. Use a long \
+         password you use nowhere else, or generate one.";
+
+    /// The fewest characters a backup's own password may have.
+    pub const MIN_PASSWORD_CHARS: usize = 12;
+}
+
 /// MCP's sign-in (PX-42): the apps allowed to sign in.
 pub mod mcp {
     use serde::{Deserialize, Serialize};
@@ -936,6 +955,74 @@ pub struct DeviceSignIn {
     /// false the device is still on the server's own network (in its
     /// IPv6 prefix), and the page says "on your network (public IPv6)".
     pub public_ipv6: bool,
+}
+
+/// A backup made ([`AdminApiClient::backup_create`], RFC-012), waiting
+/// for its one download.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupMade {
+    /// The path on the admin listener it is downloaded from, once, by the
+    /// admin who made it, within ten minutes: `/backup/download/<token>`.
+    pub download: String,
+    /// `spoolframe-<server>-<date>.zip`.
+    pub file_name: String,
+    /// Bytes.
+    pub size: u64,
+    /// The password the server generated, when none was given: kept in
+    /// memory only, and shown again only to the same admin's call again,
+    /// until the backup is downloaded or its time is up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+}
+
+/// The server's recovery phrase (RFC-012), for the recovery sheet: its
+/// identity key as 24 words, and what is printed beside them.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryPhrase {
+    /// The 24 BIP-39 words, in order. They are the key: no password.
+    pub words: Vec<String>,
+    /// Not in the words, and needed with them: app passkeys are bound
+    /// to it.
+    pub server_id: String,
+    pub fingerprint: String,
+    pub endpoint_id: String,
+    pub server_name: String,
+}
+
+/// Never the words.
+impl fmt::Debug for RecoveryPhrase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecoveryPhrase")
+            .field("server_id", &self.server_id)
+            .field("endpoint_id", &self.endpoint_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How the server's identity key was last saved (RFC-012).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum KeySavedBy {
+    /// A backup was downloaded, or made with the CLI.
+    Backup,
+    /// An admin confirmed they saved the recovery phrase.
+    Phrase,
+}
+
+/// The admins' "Back up your server's key" banner (RFC-012).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupNudge {
+    /// Whether this admin sees it now: the key was never saved, and they
+    /// have not put it off with "Later" in the last 7 days.
+    pub show: bool,
+    /// When the key was last saved, in Unix seconds; `None` if never.
+    #[serde(deserialize_with = "spoolframe_types::required::option")]
+    pub saved_at: Option<i64>,
+    #[serde(deserialize_with = "spoolframe_types::required::option")]
+    pub saved_by: Option<KeySavedBy>,
 }
 
 /// What the server is and can do, for an admin.
@@ -4661,6 +4748,46 @@ pub trait AdminApi {
     /// to type; `UNAVAILABLE` while the endpoint is starting.
     #[method(name = "dnsRecord", with_extensions)]
     async fn dns_record(&self, domain: String) -> jsonrpsee::core::RpcResult<DnsRecord>;
+
+    /// Make a backup of the server (RFC-012) under `password`, or under
+    /// one the server generates and returns once when it is `None`. Admins
+    /// only, with a recent sign-in (`RECENT_SIGN_IN_REQUIRED`), one at a
+    /// time (`UNAVAILABLE` while another is made). The same admin calling
+    /// again with the same password, or again with none, gets the backup
+    /// being made for them, or made and not yet downloaded, with the same
+    /// generated password: a call that gave up waiting loses nothing.
+    /// `INVALID_INPUT` for a
+    /// password under 12 characters or of a few characters repeated.
+    /// Recorded in the audit list. The file is downloaded from
+    /// [`BackupMade::download`]; that download clears the backup banner.
+    /// `NOT_CONFIGURED` where the server has no state directory (tests).
+    #[method(name = "backupCreate", with_extensions)]
+    async fn backup_create(
+        &self,
+        password: Option<String>,
+    ) -> jsonrpsee::core::RpcResult<BackupMade>;
+
+    /// Whether this admin sees the "Back up your server's key" banner,
+    /// and when the key was last saved.
+    #[method(name = "backupNudge", with_extensions)]
+    async fn backup_nudge(&self) -> jsonrpsee::core::RpcResult<BackupNudge>;
+
+    /// "Later" on the banner: hidden from this admin for 7 days.
+    #[method(name = "backupNudgeLater", with_extensions)]
+    async fn backup_nudge_later(&self) -> jsonrpsee::core::RpcResult<()>;
+
+    /// The server's recovery phrase (RFC-012), for the recovery sheet.
+    /// Admins only, with a recent sign-in (`RECENT_SIGN_IN_REQUIRED`).
+    /// Recorded in the audit list; never logged. `NOT_CONFIGURED` before
+    /// the server has a key, or without a state directory (tests).
+    #[method(name = "recoveryPhrase", with_extensions)]
+    async fn recovery_phrase(&self) -> jsonrpsee::core::RpcResult<RecoveryPhrase>;
+
+    /// "I have saved this", from the recovery sheet: the key counts as
+    /// saved, which clears the backup banner for every admin. Admins only,
+    /// with a recent sign-in. Recorded in the audit list.
+    #[method(name = "recoveryPhraseSaved", with_extensions)]
+    async fn recovery_phrase_saved(&self) -> jsonrpsee::core::RpcResult<()>;
 
     /// Sync `username`'s watch state with their Plex account now, or
     /// every linked user's without one (P3-12), each in turn; with

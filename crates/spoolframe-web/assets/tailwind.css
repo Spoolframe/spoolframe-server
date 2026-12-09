@@ -3243,6 +3243,26 @@
   .banner b {
     color: var(--ctp-yellow);
   }
+  .recovery-words td {
+    padding: 4px 18px 4px 0;
+    white-space: nowrap;
+  }
+  .recovery-n {
+    display: inline-block;
+    min-width: 2.2em;
+    color: var(--ctp-subtext0);
+  }
+  @media print {
+    .sidebar, .phone-bar, .drawer, .banner, .no-print {
+      display: none !important;
+    }
+    .recovery-sheet {
+      border: none;
+      box-shadow: none;
+      background: #fff;
+      color: #000;
+    }
+  }
   .nav-sub {
     margin-left: 16px;
   }
