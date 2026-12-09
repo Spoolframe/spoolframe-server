@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.21.0 (2026-12-09)
 
 - **BREAKING, relay: `relay run` and `relay id` refuse a server's state
   directory** (one with `spoolframe.db`). A relay keeps a directory of
