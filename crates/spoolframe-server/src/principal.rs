@@ -125,6 +125,26 @@ pub struct Actor {
     pub federated: bool,
 }
 
+/// `principal` acting from this server's own clients, with their rights
+/// as the database says now: an admin if a local user whose role is.
+/// One that cannot be read is not an admin.
+pub async fn local_actor(store: &crate::store::Store, principal: Principal) -> Actor {
+    let admin = match principal {
+        Principal::LocalUser(id) => store
+            .user_by_id(id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|u| u.role == spoolframe_types::Role::Admin),
+        _ => false,
+    };
+    Actor {
+        principal,
+        admin,
+        federated: false,
+    }
+}
+
 /// Whose a live endpoint session is: a local user's, or a granted
 /// portable user's (P7-06). The tied case is a local user's: a credential
 /// for a tied identity signs in as the account (§58).

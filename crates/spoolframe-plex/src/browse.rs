@@ -40,12 +40,13 @@ use std::sync::Mutex;
 
 use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 
+use crate::changes::{Stamp, Stamped, Tag};
 use crate::wire::{Directory, MediaContainer, Metadata, SectionKey};
-use crate::{Call, Called, PlexCatalog, convert, kept, plex_key};
+use crate::{Call, Called, PlexCatalog, Source, convert, kept, plex_key};
 
 /// How long what a section sorts and filters by is kept: it changes only
 /// with the PMS's version.
-const KNOWN_FOR: Duration = Duration::from_secs(600);
+pub(crate) const KNOWN_FOR: Duration = Duration::from_secs(600);
 
 /// Items per request of a walk.
 const WALK_PAGE: u32 = 1_000;
@@ -78,10 +79,11 @@ type Fixed = (&'static str, &'static str);
 pub(crate) const FACETS_AT_ONCE: usize = 4;
 
 /// How long a section's filter values are kept. A film added shows in
-/// them within this; nothing tells this server a section changed. Five
+/// them within this, or at once when Plex's events say the section
+/// changed (RFC-007). Five
 /// minutes: they change only as a section does, and each library screen
 /// asks for them.
-const VALUES_KEPT_FOR: Duration = Duration::from_secs(300);
+pub(crate) const VALUES_KEPT_FOR: Duration = Duration::from_secs(300);
 
 /// How many sections' filter values are kept at most; the oldest goes
 /// first.
@@ -95,17 +97,27 @@ type ValuesKey = (String, LibraryKind);
 /// values it has to filter by.
 #[derive(Default)]
 pub(crate) struct Sorting {
-    sections: Mutex<HashMap<String, (Instant, Arc<Section>)>>,
+    sections: Mutex<HashMap<String, KnownSection>>,
     /// Each section's values, as Plex said them: never narrowed to a
     /// person, so they are the same for every caller whose view serves
     /// the section. A meta library still unions its sources per request.
-    values: Mutex<HashMap<ValuesKey, (Instant, Arc<ItemFilterValues>)>>,
+    values: Mutex<HashMap<ValuesKey, KeptValues>>,
     /// The values being asked for, so callers that miss together ask
     /// Plex once.
-    filling: Flights<ValuesKey, ItemFilterValues, CatalogError>,
+    /// Each with its read's stamp: a caller after its section changed
+    /// asks again rather than join it.
+    filling: Flights<ValuesKey, ItemFilterValues, CatalogError, Stamp>,
     /// Which items [`PlexCatalog::by_id`] read lately.
     recent: Recent,
 }
+
+/// What a section sorts and filters by: when it was asked for, on the
+/// clock and on the changes' counter.
+type KnownSection = (Instant, Stamp, Arc<Section>);
+
+/// A section's filter values: when they were asked for, on the clock and
+/// on the changes' counter.
+type KeptValues = Stamped<Arc<ItemFilterValues>>;
 
 /// How long an item read by id counts as read lately ([`Recent`]).
 const RECENT_FOR: Duration = Duration::from_secs(60);
@@ -196,45 +208,52 @@ impl Recent {
 impl Sorting {
     /// The sections known. A lock poisoned by a panic elsewhere still
     /// holds a whole map: each entry is inserted at once.
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (Instant, Arc<Section>)>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, KnownSection>> {
         self.sections
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The values kept, as [`Self::lock`] is.
-    fn values(
-        &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<ValuesKey, (Instant, Arc<ItemFilterValues>)>> {
+    fn values(&self) -> std::sync::MutexGuard<'_, HashMap<ValuesKey, KeptValues>> {
         self.values
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn kept_values(&self, key: &ValuesKey) -> Option<Arc<ItemFilterValues>> {
+    /// The values kept for `key`, unless past their time or their
+    /// section changed in Plex since they were asked for.
+    fn kept_values(&self, key: &ValuesKey, source: &Source) -> Option<Arc<ItemFilterValues>> {
+        let tags = source.with_server(source.section(&key.0));
         self.values()
             .get(key)
-            .filter(|(at, _)| at.elapsed() < VALUES_KEPT_FOR)
-            .map(|(_, values)| values.clone())
+            .filter(|kept| kept.usable(&source.changes, &tags, VALUES_KEPT_FOR))
+            .map(|kept| kept.value.clone())
     }
 
-    fn keep_values(&self, key: ValuesKey, values: Arc<ItemFilterValues>) {
-        self.keep_values_at(key, values, Instant::now());
+    fn keep_values(&self, key: ValuesKey, values: Arc<ItemFilterValues>, stamp: Stamp) {
+        self.keep_values_at(key, values, Instant::now(), stamp);
     }
 
     /// Keep `values` as if asked for `at`: a test's way to old ones.
-    fn keep_values_at(&self, key: ValuesKey, values: Arc<ItemFilterValues>, at: Instant) {
+    fn keep_values_at(
+        &self,
+        key: ValuesKey,
+        values: Arc<ItemFilterValues>,
+        at: Instant,
+        stamp: Stamp,
+    ) {
         let mut kept = self.values();
-        kept.retain(|_, (at, _)| at.elapsed() < VALUES_KEPT_FOR);
+        kept.retain(|_, kept| kept.at.elapsed() < VALUES_KEPT_FOR);
         if kept.len() >= VALUES_KEPT
             && let Some(oldest) = kept
                 .iter()
-                .min_by_key(|(_, (at, _))| *at)
+                .min_by_key(|(_, kept)| kept.at)
                 .map(|(k, _)| k.clone())
         {
             kept.remove(&oldest);
         }
-        kept.insert(key, (at, values));
+        kept.insert(key, Stamped::new(at, stamp, values));
     }
 }
 
@@ -466,13 +485,15 @@ impl PlexCatalog {
         fields(cache = tracing::field::Empty)
     )]
     async fn section_sorting(&self, key: &str) -> Result<Arc<Section>, CatalogError> {
-        if let Some((at, known)) = self.sorting.lock().get(key)
+        if let Some((at, stamp, known)) = self.sorting.lock().get(key)
             && at.elapsed() < KNOWN_FOR
+            && self.source.whole_fresh(*stamp)
         {
             tracing::Span::current().record("cache", "hit");
             return Ok(known.clone());
         }
         tracing::Span::current().record("cache", "miss");
+        let stamp = self.source.changes.stamp();
         let (sorts, filters) = futures_util::future::try_join(
             self.directory(key, "sorts"),
             self.directory(key, "filters"),
@@ -484,7 +505,7 @@ impl PlexCatalog {
         });
         self.sorting
             .lock()
-            .insert(key.to_owned(), (Instant::now(), section.clone()));
+            .insert(key.to_owned(), (Instant::now(), stamp, section.clone()));
         Ok(section)
     }
 
@@ -946,11 +967,19 @@ impl PlexCatalog {
         key.sort_unstable();
         key.dedup();
         let generation = self.items.generation();
+        // A read under way is joined only if none of its items changed
+        // since it began: its answer would be from before the change.
+        let stamp = self.source.changes.stamp();
+        let tags: Vec<Tag> = missed
+            .iter()
+            .map(|id| self.source.item(id.key()))
+            .chain([Tag::server(&self.source.server)])
+            .collect();
         // The fill owns what it reads with: it runs while any caller
         // waits, the first one gone or not.
         let reader = self.trying_paths(self.paths.clone());
         let fill = async move {
-            let at = reader.items.now();
+            let began = reader.items.began();
             let (answered, requests) = reader.metadata_batches(&missed).await?;
             let mut read = Vec::new();
             for (call, container) in answered {
@@ -959,14 +988,19 @@ impl PlexCatalog {
                     let section = m.library_section_id.as_ref().or(listed.as_ref()).cloned();
                     let item = convert::item(m).map_err(|e| reader.converted(&call, e));
                     if let Ok(item) = &item {
-                        reader.items.keep(generation, at, section.clone(), item);
+                        reader.items.keep(began, section.clone(), item);
                     }
                     read.push((section, item));
                 }
             }
             Ok(Arc::new((read, requests)))
         };
-        let (answer, role) = self.items.filling.run(key, generation, fill).await;
+        let joins = self.source.changes.joins(&tags);
+        let (answer, role) = self
+            .items
+            .filling
+            .run_from(key, generation, stamp, joins, fill)
+            .await;
         Ok((answer.map_err(CatalogError::from_shared)?, role))
     }
 
@@ -979,7 +1013,7 @@ impl PlexCatalog {
         call: &Call<'_>,
         key: &str,
         metadata: &[Metadata],
-        (generation, at): (u64, Instant),
+        began: kept::Began,
     ) -> Result<Vec<Item>, CatalogError> {
         let items = self.items_of(call, metadata)?;
         for (m, item) in metadata.iter().zip(&items) {
@@ -987,14 +1021,14 @@ impl PlexCatalog {
                 .library_section_id
                 .clone()
                 .unwrap_or_else(|| SectionKey(key.to_owned()));
-            self.items.keep(generation, at, Some(section), item);
+            self.items.keep(began, Some(section), item);
         }
         Ok(items)
     }
 
     /// When a listing began, for [`Self::items_listed`].
-    pub(crate) fn listing_began(&self) -> (u64, Instant) {
-        (self.items.generation(), self.items.now())
+    pub(crate) fn listing_began(&self) -> kept::Began {
+        self.items.began()
     }
 
     /// What `library`'s items have to filter by: genres, years and
@@ -1014,7 +1048,7 @@ impl PlexCatalog {
         let key = self.browsed_section(&library.id)?;
         let kept_by = (key.clone(), library.kind);
         let span = tracing::Span::current();
-        if let Some(values) = self.sorting.kept_values(&kept_by) {
+        if let Some(values) = self.sorting.kept_values(&kept_by, &self.source) {
             span.record("cache", "hit");
             return Ok((*values).clone());
         }
@@ -1025,13 +1059,20 @@ impl PlexCatalog {
         let plex = self.unrestricted();
         let sorting = self.sorting.clone();
         let (id, kind, keep_as) = (library.id.clone(), library.kind, kept_by.clone());
+        let stamp = self.source.changes.stamp();
+        let tags = self.source.with_server(self.source.section(&key));
         let fill = async move {
             let values = Arc::new(plex.asked_values(&key, &id, kind).await?);
-            sorting.keep_values(keep_as, values.clone());
+            sorting.keep_values(keep_as, values.clone(), stamp);
             Ok(values)
         };
         let fill = tracing::Instrument::in_current_span(fill);
-        let (answer, role) = self.sorting.filling.run(kept_by, 0, fill).await;
+        let joins = self.source.changes.joins(&tags);
+        let (answer, role) = self
+            .sorting
+            .filling
+            .run_from(kept_by, 0, stamp, joins, fill)
+            .await;
         span.record("flight", role.as_str());
         answer
             .map(|values| (*values).clone())
@@ -1434,14 +1475,32 @@ mod tests {
     #[test]
     fn filter_values_are_kept_five_minutes() {
         let sorting = Sorting::default();
+        let source = Source::default();
+        let stamp = source.changes.stamp();
         let key = |section: &str| (section.to_owned(), LibraryKind::Movies);
         let values = Arc::new(ItemFilterValues::default());
         let two_minutes_ago = Instant::now() - Duration::from_secs(120);
-        sorting.keep_values_at(key("1"), values.clone(), two_minutes_ago);
-        assert!(sorting.kept_values(&key("1")).is_some());
+        sorting.keep_values_at(key("1"), values.clone(), two_minutes_ago, stamp);
+        assert!(sorting.kept_values(&key("1"), &source).is_some());
         let past_five = Instant::now() - VALUES_KEPT_FOR - Duration::from_secs(1);
-        sorting.keep_values_at(key("2"), values, past_five);
-        assert!(sorting.kept_values(&key("2")).is_none());
+        sorting.keep_values_at(key("2"), values, past_five, stamp);
+        assert!(sorting.kept_values(&key("2"), &source).is_none());
+    }
+
+    /// RFC-007: a section that changed in Plex has its filter values
+    /// asked for again; another section's stay.
+    #[test]
+    fn filter_values_of_a_changed_section_are_not_used() {
+        let sorting = Sorting::default();
+        let source = Source::default();
+        let key = |section: &str| (section.to_owned(), LibraryKind::Movies);
+        let values = Arc::new(ItemFilterValues::default());
+        let stamp = source.changes.stamp();
+        sorting.keep_values(key("1"), values.clone(), stamp);
+        sorting.keep_values(key("2"), values, stamp);
+        source.changes.touch([source.section("1")]);
+        assert!(sorting.kept_values(&key("1"), &source).is_none());
+        assert!(sorting.kept_values(&key("2"), &source).is_some());
     }
 
     #[test]

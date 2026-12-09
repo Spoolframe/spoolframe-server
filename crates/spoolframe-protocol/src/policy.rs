@@ -264,6 +264,9 @@ pub fn retry_safe(request: &Request) -> bool {
         | Request::SendDiagnostics { .. }
         // A second offer is a second sign-in pending for the TV.
         | Request::OfferDeviceSignIn { .. }
+        // A second within ten seconds is refused, so a retry of one
+        // that was done would be told to wait.
+        | Request::FlushCatalog { .. }
         | Request::Unknown => false,
     }
 }

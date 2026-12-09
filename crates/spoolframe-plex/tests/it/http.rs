@@ -184,6 +184,35 @@ async fn an_album_s_tracks_come_with_their_format_and_the_album_s_count() {
     );
 }
 
+/// A track's edit names no album or artist, and a track is never kept
+/// by id: the album opened says whose its tracks are, so the edit
+/// changes what is under the album and the artist, not only the
+/// section.
+#[tokio::test]
+async fn a_track_s_edit_changes_what_is_under_its_album_once_the_album_was_opened() {
+    use spoolframe_plex::Tag;
+    use spoolframe_plex::events::{Follower, Frames, Parents, read};
+    let server = MockServer::start().await;
+    serve_catch(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/library/metadata/224630,224631,224632"))
+        .respond_with(json("metadata-tracks-catch"))
+        .mount(&server)
+        .await;
+    let catalog = catalog(&server);
+    catalog.item(&id(MediaKind::Album, "224629")).await.unwrap();
+    let edit = "event: timeline\ndata: {\"TimelineEntry\":{\"identifier\":\"com.plexapp.plugins.library\",\"sectionID\":\"12\",\"itemID\":\"224630\",\"type\":10,\"title\":\"Title\",\"state\":5,\"updatedAt\":1700000000}}\n\n";
+    let frames = Frames::default().push(edit.as_bytes()).unwrap();
+    let kept: &dyn Parents = catalog.kept_items();
+    let tags = Follower::new("plex").follow(&read(&frames[0]).unwrap(), Some(kept));
+    for parent in ["224629", "224303"] {
+        assert!(
+            tags.contains(&Tag::children("plex", parent)),
+            "{parent}: {tags:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn an_album_s_tracks_load_without_their_format_when_plex_cannot_give_it() {
     let server = MockServer::start().await;

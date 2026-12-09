@@ -4888,6 +4888,54 @@ fn watch_changed_has_its_wire_name() {
     round_trip(event);
 }
 
+/// `ContentChanged` names libraries and items, and leaves `every_item`
+/// out when false; one from a newer server without it reads as false.
+#[test]
+fn content_changed_has_its_wire_name() {
+    let film = MediaId::new(Namespace::Plex, MediaKind::Movie, "1").unwrap();
+    let library = LibraryId::new(Namespace::Plex, "2").unwrap();
+    let event = Event::ContentChanged {
+        libraries: vec![library],
+        items: vec![film],
+        every_item: false,
+    };
+    assert_eq!(
+        serde_json::to_value(&event).unwrap(),
+        serde_json::json!({
+            "type": "content_changed", "libraries": ["plex:2"], "items": ["plex:movie:1"],
+        })
+    );
+    round_trip(event);
+    round_trip(Event::ContentChanged {
+        libraries: Vec::new(),
+        items: Vec::new(),
+        every_item: true,
+    });
+}
+
+/// `FlushCatalog` is `spoolframe:catalog-changes`'s, is not sent again on
+/// a new connection, and a meta library in it is a meta library named.
+#[test]
+fn flush_catalog_is_gated_and_not_retried() {
+    let flush = |target| Request::FlushCatalog { target };
+    let everything = flush(crate::FlushTarget::Everything);
+    assert_eq!(everything.feature(), Some(crate::Feature::CatalogChanges));
+    assert!(!crate::policy::retry_safe(&everything));
+    assert_eq!(
+        serde_json::to_value(&everything).unwrap(),
+        serde_json::json!({"type": "flush_catalog", "target": {"type": "everything"}})
+    );
+    round_trip(everything);
+    let meta = flush(crate::FlushTarget::Library {
+        id: LibraryId::meta(spoolframe_types::LibraryKind::Movies),
+    });
+    assert!(crate::meta_libraries::names_meta(&meta));
+    let plex = flush(crate::FlushTarget::Library {
+        id: LibraryId::new(Namespace::Plex, "2").unwrap(),
+    });
+    assert!(!crate::meta_libraries::names_meta(&plex));
+}
+
 /// Only an address on the server's machine or network is local; a request
 /// the server couldn't place is not.
 #[test]

@@ -1370,3 +1370,31 @@ fn an_answer_is_paged_items_first_then_removals() {
         ]
     );
 }
+
+/// An answer cut into shared chunks (a walk's kept shows and artists) is
+/// paged as the same items in one list are: the cuts never show.
+#[test]
+fn an_answer_in_chunks_is_paged_as_one_list() {
+    let items: Vec<RemoteItem> = (0..MAX_PAGE_ITEMS * 2 + 3).map(film).collect();
+    let mut chunked = crate::Chunked::new();
+    for cut in [
+        &items[..1],
+        &items[1..1],
+        &items[1..MAX_PAGE_ITEMS + 2],
+        &items[MAX_PAGE_ITEMS + 2..],
+    ] {
+        chunked.push(cut.to_vec().into());
+    }
+    assert_eq!(chunked, crate::Chunked::from(items.clone()));
+    let paged = |items: crate::Chunked| -> Vec<Vec<String>> {
+        pages(SyncAnswer {
+            mode: SyncMode::Snapshot,
+            cursor: "c".into(),
+            items: Arc::new(items),
+            removed: Vec::new(),
+        })
+        .map(|p| p.items.into_iter().map(|i| i.id).collect())
+        .collect()
+    };
+    assert_eq!(paged(chunked), paged(items.into()));
+}

@@ -144,7 +144,19 @@ const MOST_AUTHORIZED: usize = 50_000;
 struct Authorized {
     /// The catalog change they were given under.
     change: u64,
+    /// One more for each flush of everything: a word asked for before
+    /// one is not kept after it.
+    flushes: u64,
     at: std::collections::HashMap<String, std::time::Instant>,
+}
+
+/// When a word of the catalog's was asked for: under which catalog
+/// change, and after how many flushes. It is kept only if both are the
+/// same when it comes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Asked {
+    change: u64,
+    flushes: u64,
 }
 
 /// Images asked for since the server started, and how many of them the
@@ -265,8 +277,38 @@ impl ArtworkCache {
             .is_some_and(|at| at.elapsed() < AUTHORIZED_FOR)
     }
 
-    fn remember_authorized(&self, id: &ArtworkId) {
+    /// Forget every word the catalog gave on which artwork is served: a
+    /// flush of everything (RFC-007). The images themselves are kept: an
+    /// image's id changes with the image.
+    /// A check under way began before it: what it says is not kept.
+    pub fn forget_authorized(&self) {
         let mut authorized = self.authorized.lock();
+        authorized.at.clear();
+        authorized.flushes += 1;
+    }
+
+    /// Now, for a word the catalog is asked for now.
+    fn asking(&self) -> Asked {
+        Asked {
+            change: self.changes.as_ref().map_or(0, |c| *c.borrow()),
+            flushes: self.authorized.lock().flushes,
+        }
+    }
+
+    /// Keep the catalog's word that `id` is served, asked for at
+    /// `asked`, unless the catalog changed or everything was flushed
+    /// since: else a check that read the old answer would be kept past
+    /// the flush that dropped it. The flushes are compared under the
+    /// same lock as the word is kept: a flush between a look and the
+    /// keeping would otherwise be passed over (review of PR #87). A
+    /// change of the catalog after the look is not: the next look finds
+    /// it and forgets every word.
+    fn remember_authorized(&self, id: &ArtworkId, asked: Asked) {
+        let change = self.changes.as_ref().map_or(0, |c| *c.borrow());
+        let mut authorized = self.authorized.lock();
+        if change != asked.change || authorized.flushes != asked.flushes {
+            return;
+        }
         if authorized.at.len() >= MOST_AUTHORIZED {
             authorized.at.clear();
         }
@@ -343,8 +385,9 @@ impl ArtworkCache {
         if id.namespace() == Namespace::Image {
             self.authorize_local(id).await?;
         } else if !self.authorized_lately(id) {
+            let asked = self.asking();
             self.catalog.authorize_artwork(id).await?;
-            self.remember_authorized(id);
+            self.remember_authorized(id, asked);
         }
         self.get_authorized(id, size).await
     }
@@ -362,8 +405,9 @@ impl ArtworkCache {
             Some(Local::Mosaic(parts)) => {
                 for part in &parts {
                     if !self.authorized_lately(part) {
+                        let asked = self.asking();
                         self.catalog.authorize_artwork(part).await?;
-                        self.remember_authorized(part);
+                        self.remember_authorized(part, asked);
                     }
                 }
                 Ok(())
@@ -688,6 +732,8 @@ mod tests {
         authorizations: AtomicUsize,
         denied: std::sync::atomic::AtomicBool,
         changed: tokio::sync::watch::Sender<u64>,
+        /// While true, a check waits.
+        holding: tokio::sync::watch::Sender<bool>,
     }
 
     impl Default for Counting {
@@ -697,6 +743,7 @@ mod tests {
                 authorizations: AtomicUsize::default(),
                 denied: Default::default(),
                 changed: tokio::sync::watch::Sender::new(0),
+                holding: tokio::sync::watch::Sender::new(false),
             }
         }
     }
@@ -741,6 +788,7 @@ mod tests {
             id: &spoolframe_types::ArtworkId,
         ) -> Result<(), CatalogError> {
             self.authorizations.fetch_add(1, Ordering::SeqCst);
+            let _ = self.holding.subscribe().wait_for(|held| !held).await;
             if self.denied.load(Ordering::SeqCst) {
                 return Err(CatalogError::NotServed(id.to_string()));
             }
@@ -919,6 +967,40 @@ mod tests {
         catalog.changed.send_modify(|n| *n += 1);
         cache.get(&id(1), ArtworkSize::Small).await.unwrap();
         assert_eq!(asked(), 2);
+    }
+
+    /// RFC-007: a flush of everything has the catalog asked again which
+    /// images are served, and keeps the images.
+    #[tokio::test]
+    async fn a_flush_of_everything_has_a_cached_image_authorized_again() {
+        let (cache, catalog, _dir) = cache("authorized-flushed", ROOMY).await;
+        let asked = || catalog.authorizations.load(Ordering::SeqCst);
+        cache.get(&id(1), ArtworkSize::Small).await.unwrap();
+        let fetched = fetches(&catalog);
+        cache.forget_authorized();
+        cache.get(&id(1), ArtworkSize::Small).await.unwrap();
+        assert_eq!(asked(), 2);
+        assert_eq!(fetches(&catalog), fetched, "the image itself is kept");
+    }
+
+    /// A check under way when everything is flushed: what it says is
+    /// not kept, and the next request asks the catalog again.
+    #[tokio::test]
+    async fn a_check_under_way_through_a_flush_is_not_kept() {
+        let (cache, catalog, _dir) = cache("authorized-across-flush", ROOMY).await;
+        let asked = || catalog.authorizations.load(Ordering::SeqCst);
+        catalog.holding.send_replace(true);
+        let image = id(1);
+        let (got, ()) = tokio::join!(cache.get(&image, ArtworkSize::Small), async {
+            while asked() == 0 {
+                tokio::task::yield_now().await;
+            }
+            cache.forget_authorized();
+            catalog.holding.send_replace(false);
+        });
+        got.unwrap();
+        cache.get(&id(1), ArtworkSize::Small).await.unwrap();
+        assert_eq!(asked(), 2, "kept past the flush");
     }
 
     #[tokio::test]

@@ -175,6 +175,11 @@ impl PlexCatalog {
             Some(call) => self.items_of(call, children)?,
             None => Vec::new(),
         };
+        // Whose each child is, for a Plex event of it, which names no
+        // parent: what is kept of this item's children goes with it.
+        for child in &children {
+            self.items.note_parents(child);
+        }
         Ok(ItemWithChildren {
             item: fetched.item.clone(),
             children,

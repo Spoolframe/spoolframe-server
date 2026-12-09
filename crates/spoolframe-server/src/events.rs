@@ -13,7 +13,7 @@
 //! the last frame a device gets is never older than the one before it.
 
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use iroh::endpoint::SendStream;
@@ -41,18 +41,55 @@ type Pushing = (EventStream, Arc<Backlog>);
 
 /// The most events waiting for one connection's stream: a client that
 /// never reads its events stream holds every write behind flow control,
-/// and each waiting event is a task. Past it, events are dropped.
+/// and each waiting event is a task. Past it, events are dropped, but a
+/// `ContentChanged` is owed instead ([`Backlog::owe`]).
 const MAX_WAITING: usize = 32;
 
-/// How many events wait for one stream.
+/// How many events wait for one stream, and the `ContentChanged` owed to
+/// it for those dropped.
 #[derive(Debug, Default)]
-pub(crate) struct Backlog(std::sync::atomic::AtomicUsize);
+pub(crate) struct Backlog {
+    waiting: std::sync::atomic::AtomicUsize,
+    owed: Mutex<Option<Event>>,
+}
 
 impl Backlog {
+    /// A `ContentChanged` dropped past [`MAX_WAITING`] is owed as one
+    /// naming everything of its libraries (`every_item`), merged with any
+    /// owed already, and written once the stream takes events again: an
+    /// app is never left unaware that something changed. False for any
+    /// other event, which is dropped.
+    fn owe(&self, event: &Event) -> bool {
+        let Event::ContentChanged { libraries, .. } = event else {
+            return false;
+        };
+        let mut owed = self.owed.lock();
+        let mut all = match owed.take() {
+            Some(Event::ContentChanged { libraries, .. }) => libraries,
+            _ => Vec::new(),
+        };
+        for library in libraries {
+            if !all.contains(library) {
+                all.push(library.clone());
+            }
+        }
+        *owed = Some(Event::ContentChanged {
+            libraries: all,
+            items: Vec::new(),
+            every_item: true,
+        });
+        true
+    }
+
+    /// The `ContentChanged` owed, taken.
+    fn take_owed(&self) -> Option<Event> {
+        self.owed.lock().take()
+    }
+
     /// A place in the backlog, or none when [`MAX_WAITING`] already wait.
     fn enter(self: &Arc<Self>) -> Option<Waiting> {
         use std::sync::atomic::Ordering;
-        self.0
+        self.waiting
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < MAX_WAITING).then_some(n + 1)
             })
@@ -66,7 +103,9 @@ struct Waiting(Arc<Backlog>);
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        self.0.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        self.0
+            .waiting
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -105,18 +144,46 @@ impl EventStreams {
             return;
         };
         let Some(waiting) = backlog.enter() else {
-            tracing::debug!(
-                max = MAX_WAITING,
-                "a client takes no events; one more is dropped"
-            );
+            if !backlog.owe(&event) {
+                tracing::debug!(
+                    max = MAX_WAITING,
+                    "a client takes no events; one more is dropped"
+                );
+                return;
+            }
+            // Every write waiting may have ended since it was found full,
+            // none then to write what is owed: one more does.
+            if let Some(waiting) = backlog.enter() {
+                Self::write(stream, backlog, waiting, None, held);
+            }
             return;
         };
+        Self::write(stream, backlog, waiting, Some(event), held);
+    }
+
+    /// Write `event` on `stream` in the background, then whatever is owed
+    /// to it once its place is given back: a send owing one after finding
+    /// the backlog full is then sure that some write takes it.
+    fn write(
+        stream: EventStream,
+        backlog: Arc<Backlog>,
+        waiting: Waiting,
+        event: Option<Event>,
+        held: impl Send + 'static,
+    ) {
         tokio::spawn(async move {
-            let _waiting = waiting;
             let _held = held;
             let mut stream = stream.lock().await;
-            if let Err(e) = write_frame(&mut *stream, &event).await {
+            if let Some(event) = event
+                && let Err(e) = write_frame(&mut *stream, &event).await
+            {
                 tracing::debug!(error = %e, "cannot push an event");
+            }
+            drop(waiting);
+            if let Some(owed) = backlog.take_owed()
+                && let Err(e) = write_frame(&mut *stream, &owed).await
+            {
+                tracing::debug!(error = %e, "cannot push the changes owed");
             }
         });
     }
@@ -320,41 +387,84 @@ pub(crate) async fn tell_playlist_news(
     }
 }
 
-/// The items each connection asked the tracks of or plays, by its stable
-/// id (PX-03): who to tell when one
-/// of their subtitles is timed anew. The items it asked about, it may
-/// see. At most [`MAX_WATCHED`] a connection, the oldest let go.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct SubtitleListeners(Arc<Mutex<HashMap<usize, Vec<MediaId>>>>);
+/// The items each connection asked about, by its stable id, newest last,
+/// each with what it was noted with (`P`): at most `CAP` a connection,
+/// the oldest let go.
+#[derive(Debug)]
+pub(crate) struct ItemsByConnection<P, const CAP: usize>(Arc<Mutex<HashMap<usize, Noted<P>>>>);
 
-/// The most items one connection is told of: a few screens of a browse.
-const MAX_WATCHED: usize = 64;
+/// One connection's items, newest last.
+type Noted<P> = VecDeque<(MediaId, P)>;
 
-impl SubtitleListeners {
-    pub(crate) fn note(&self, id: usize, item: &MediaId) {
+impl<P, const CAP: usize> Clone for ItemsByConnection<P, CAP> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<P, const CAP: usize> Default for ItemsByConnection<P, CAP> {
+    fn default() -> Self {
+        Self(Arc::default())
+    }
+}
+
+impl<P: Clone, const CAP: usize> ItemsByConnection<P, CAP> {
+    /// Connection `id` asked about `item`, noted `with`.
+    pub(crate) fn note(&self, id: usize, item: &MediaId, with: P) {
         let mut all = self.0.lock();
         let items = all.entry(id).or_default();
-        items.retain(|i| i != item);
-        if items.len() == MAX_WATCHED {
-            items.remove(0);
+        items.retain(|(i, _)| i != item);
+        if items.len() == CAP {
+            items.pop_front();
         }
-        items.push(item.clone());
+        items.push_back((item.clone(), with));
     }
 
+    /// Connection `id` closed.
     pub(crate) fn remove(&self, id: usize) {
         self.0.lock().remove(&id);
     }
 
+    /// Forget what each of `ids` asked about.
+    pub(crate) fn forget(&self, ids: impl IntoIterator<Item = usize>) {
+        let mut all = self.0.lock();
+        for id in ids {
+            all.remove(&id);
+        }
+    }
+
+    /// Forget what every connection asked about.
+    pub(crate) fn forget_all(&self) {
+        self.0.lock().clear();
+    }
+
     /// The connections that asked about `item`.
-    fn of(&self, item: &MediaId) -> Vec<usize> {
+    pub(crate) fn of_item(&self, item: &MediaId) -> Vec<usize> {
         self.0
             .lock()
             .iter()
-            .filter(|(_, items)| items.contains(item))
+            .filter(|(_, items)| items.iter().any(|(i, _)| i == item))
             .map(|(id, _)| *id)
             .collect()
     }
+
+    /// What connection `id` asked about, oldest first.
+    pub(crate) fn of_connection(&self, id: usize) -> Vec<(MediaId, P)> {
+        self.0
+            .lock()
+            .get(&id)
+            .map(|items| items.iter().cloned().collect())
+            .unwrap_or_default()
+    }
 }
+
+/// The items each connection asked the tracks of or plays (PX-03): who
+/// to tell when one of their subtitles is timed anew. The items it asked
+/// about, it may see.
+pub(crate) type SubtitleListeners = ItemsByConnection<(), MAX_WATCHED>;
+
+/// The most items one connection is told of: a few screens of a browse.
+const MAX_WATCHED: usize = 64;
 
 /// Tell each connection that asked about an item of its subtitles' timing
 /// changes, as they are made, until the news ends.
@@ -364,7 +474,7 @@ pub(crate) async fn tell_subtitle_news(
     streams: EventStreams,
 ) {
     while let Some(told) = next_news(&mut news, "subtitle timing changes").await {
-        for id in listeners.of(&told.id) {
+        for id in listeners.of_item(&told.id) {
             streams.send(
                 id,
                 Event::SubtitleTimingChanged {
@@ -445,15 +555,23 @@ pub(crate) async fn tell_sharing_news(
     users: ConnectionUsers,
     streams: EventStreams,
 ) {
-    use crate::sharing::Affected;
     while let Some(affected) = next_news(&mut news, "sharing changes").await {
-        let ids: HashSet<usize> = match affected {
-            Affected::Everyone => users.all().into_iter().collect(),
-            Affected::Some(people) => people.iter().flat_map(|p| users.of(p)).collect(),
-        };
-        for id in ids {
+        for id in affected_connections(&affected, &users) {
             streams.send(id, Event::LibrariesChanged);
         }
+    }
+}
+
+/// The connections whose libraries `affected` touched: every one that
+/// acts as someone, or those of the people named.
+pub(crate) fn affected_connections(
+    affected: &crate::sharing::Affected,
+    users: &ConnectionUsers,
+) -> HashSet<usize> {
+    use crate::sharing::Affected;
+    match affected {
+        Affected::Everyone => users.all().into_iter().collect(),
+        Affected::Some(people) => people.iter().flat_map(|p| users.of(p)).collect(),
     }
 }
 
@@ -688,10 +806,10 @@ mod tests {
         let users = ConnectionUsers::default();
         let listeners = DownloadListeners::new(users.clone());
         let (alice, bob) = (principal(1), principal(2));
-        users.note(1, &session(1), alice);
-        users.note(2, &session(2), bob);
-        users.note(2, &session(3), alice);
-        users.note(3, &session(4), alice);
+        users.note(1, &session(1), alice, false);
+        users.note(2, &session(2), bob, false);
+        users.note(2, &session(3), alice, false);
+        users.note(3, &session(4), alice, false);
         listeners.note(1);
         listeners.note(2);
         let mut of_alice = listeners.of(&alice);
@@ -708,10 +826,10 @@ mod tests {
         let users = ConnectionUsers::default();
         let listeners = PlaylistListeners::new(users.clone());
         let (alice, bob) = (principal(1), principal(2));
-        users.note(1, &session(1), alice);
+        users.note(1, &session(1), alice, false);
         listeners.note(1);
         users.forget(&session(1).0);
-        users.note(1, &session(2), bob);
+        users.note(1, &session(2), bob, false);
         let hers = crate::playlists::Seen::for_tests(alice, false, &[]);
         let changed = PlaylistNews::Playlist {
             id: "p".into(),
@@ -739,19 +857,19 @@ mod tests {
     #[test]
     fn subtitle_listeners_hear_of_the_items_they_asked_about() {
         let listeners = SubtitleListeners::default();
-        listeners.note(1, &item(1));
-        listeners.note(2, &item(1));
-        listeners.note(2, &item(2));
-        assert_eq!(listeners.of(&item(2)), [2]);
-        let mut both = listeners.of(&item(1));
+        listeners.note(1, &item(1), ());
+        listeners.note(2, &item(1), ());
+        listeners.note(2, &item(2), ());
+        assert_eq!(listeners.of_item(&item(2)), [2]);
+        let mut both = listeners.of_item(&item(1));
         both.sort();
         assert_eq!(both, [1, 2]);
         for n in 10..10 + MAX_WATCHED as u32 {
-            listeners.note(1, &item(n));
+            listeners.note(1, &item(n), ());
         }
-        assert!(listeners.of(&item(1)) == [2], "the oldest is let go");
+        assert!(listeners.of_item(&item(1)) == [2], "the oldest is let go");
         listeners.remove(2);
-        assert!(listeners.of(&item(2)).is_empty());
+        assert!(listeners.of_item(&item(2)).is_empty());
     }
 
     /// A stream with [`MAX_WAITING`] events waiting takes no more until
@@ -765,6 +883,32 @@ mod tests {
         assert!(backlog.enter().is_none());
         drop(held);
         assert!(backlog.enter().is_some());
+    }
+
+    /// A `ContentChanged` past [`MAX_WAITING`] is not lost: everything of
+    /// the libraries of those dropped is owed, once; any other event is
+    /// dropped.
+    #[test]
+    fn a_content_change_past_the_backlog_is_owed_as_everything() {
+        let backlog = Backlog::default();
+        let changed = |library: &str, item: &str| Event::ContentChanged {
+            libraries: vec![library.parse().unwrap()],
+            items: vec![item.parse().unwrap()],
+            every_item: false,
+        };
+        assert!(backlog.owe(&changed("plex:2", "plex:movie:1")));
+        assert!(backlog.owe(&changed("plex:3", "plex:movie:2")));
+        assert!(backlog.owe(&changed("plex:2", "plex:movie:3")));
+        assert!(!backlog.owe(&Event::ShuttingDown));
+        assert_eq!(
+            backlog.take_owed(),
+            Some(Event::ContentChanged {
+                libraries: vec!["plex:2".parse().unwrap(), "plex:3".parse().unwrap()],
+                items: Vec::new(),
+                every_item: true,
+            })
+        );
+        assert_eq!(backlog.take_owed(), None);
     }
 
     fn principal(n: u128) -> Principal {

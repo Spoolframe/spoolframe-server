@@ -787,7 +787,9 @@ async fn serve(cli: Cli, hardened: harden::Filter) -> Result<Option<RestartMode>
 /// Every Plex server and library, for the commands that read them
 /// directly.
 fn plex(config: &ServerConfig, layers: &Layers, state_dir: &Path) -> Result<Composite> {
-    match runtime::plex_catalog(config, layers, &Secrets::new(state_dir))? {
+    // Nothing tells these commands of changes: they read once.
+    let changes = spoolframe_plex::Changes::new();
+    match runtime::plex_catalog(config, layers, &Secrets::new(state_dir), &changes)? {
         Some(plex) => Ok(plex),
         None => bail!("this server is not set up: no Plex server is configured (plex.url)"),
     }
@@ -913,8 +915,15 @@ async fn run(
         %server_id,
         "server identity"
     );
-    let plex = runtime::plex_catalog(config, layers, &Secrets::new(state_dir))?.map(Arc::new);
-    let live = Arc::new(LiveCatalog::new(plex.clone()));
+    // What changed in Plex (RFC-007): the live catalog keeps following it
+    // through each catalog that replaces this one.
+    let plex_changes = spoolframe_plex::Changes::new();
+    let plex = runtime::plex_catalog(config, layers, &Secrets::new(state_dir), &plex_changes)?
+        .map(Arc::new);
+    // One clock for the catalog and the store.
+    let clock = spoolframe_server::clock::Clock::default();
+    let live = Arc::new(LiveCatalog::with_clock(plex.clone(), clock.clone()));
+    live.follow_plex_events();
     live.replies().set_limit(config.catalog.memory_bytes());
     live.set_items_limit(config.catalog.items_memory_bytes());
     let catalog: Arc<dyn Catalog> = live.clone();
@@ -1053,7 +1062,7 @@ async fn run(
         state_dir,
         ffmpeg.clone(),
     ));
-    let store = Store::open(state_dir).await?;
+    let store = Store::open(state_dir).await?.with_clock(clock);
     // Closed last, as the server stops.
     let database = store.clone();
     // P9-12: who may see each source, and rows for new ones as the
@@ -1219,12 +1228,15 @@ async fn run(
     let next_up =
         spoolframe_server::next_up::NextUpHook::new(vec![subtitles_ahead.clone(), warm_up.clone()]);
     let auth = Auth::new(store).with_trust_idle(config.auth.trust_idle()?);
-    let watch = Arc::new(Watch::new(
-        auth.store().clone(),
-        catalog.clone(),
-        prober.clone(),
-        config.watch.rules()?,
-    ));
+    let watch = Arc::new(
+        Watch::new(
+            auth.store().clone(),
+            catalog.clone(),
+            prober.clone(),
+            config.watch.rules()?,
+        )
+        .following_plex(live.plex_changes().clone()),
+    );
     // PX-52: the plays a server that stopped left open end as they stood.
     let closed = watch.close_open_plays().await?;
     if closed > 0 {
@@ -1363,19 +1375,22 @@ async fn run(
     // which pairs, and the catalog, which serves what the pairs share
     // from its cache (P8-02).
     let federation = config.experimental.federation().then(|| {
-        Arc::new(spoolframe_server::federation::Federation::new(
-            auth.clone(),
-            catalog.clone(),
-            server_id.clone(),
-            name.clone(),
-            spoolframe_server::federation::ReplicaSettings {
-                dir: state_dir.join("cache").join("federation"),
-                sync_every: config.federation.sync_every(),
-                cache_max_bytes: config.federation.cache_max_bytes(),
-                cache_total_bytes: config.federation.cache_total_bytes(),
-                limits: config.federation.limits(),
-            },
-        ))
+        Arc::new(
+            spoolframe_server::federation::Federation::new(
+                auth.clone(),
+                catalog.clone(),
+                server_id.clone(),
+                name.clone(),
+                spoolframe_server::federation::ReplicaSettings {
+                    dir: state_dir.join("cache").join("federation"),
+                    sync_every: config.federation.sync_every(),
+                    cache_max_bytes: config.federation.cache_max_bytes(),
+                    cache_total_bytes: config.federation.cache_total_bytes(),
+                    limits: config.federation.limits(),
+                },
+            )
+            .following_plex(live.plex_changes().clone()),
+        )
     });
     if let Some(federation) = &federation {
         live.set_peers(federation.peer_catalog());
@@ -1446,7 +1461,7 @@ async fn run(
             status: status.clone(),
             plex_sync: Some(plex_sync.clone()),
             accounts: Some(accounts.clone()),
-            plex: live,
+            plex: live.clone(),
             passkeys,
             cookies,
             settings: Some(settings.clone()),
@@ -1508,6 +1523,7 @@ async fn run(
             auth,
             catalog,
             catalog_changes: Some(catalog_changes),
+            live: Some(live.clone()),
             prober,
             artwork,
             playbacks: playbacks.clone(),

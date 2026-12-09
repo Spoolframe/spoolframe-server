@@ -824,6 +824,7 @@ impl Metrics {
         self.conversions(&mut families);
         self.reads(&mut families);
         self.plex(&mut families);
+        self.plex_events(&mut families);
         self.background(&mut families);
         self.telemetry(&mut families);
         self.process(&mut families);
@@ -1157,6 +1158,121 @@ impl Metrics {
             Kind::Counter,
             self.subtitle_reads.get() as f64,
         ));
+    }
+
+    /// RFC-007: each Plex server's event stream, and the cache entries
+    /// its events made out of date. Counts by server id, event type (a
+    /// fixed list) and tag kind only: never an item, a title or a path.
+    fn plex_events(&self, families: &mut Vec<Family>) {
+        let sources = self.sources.read();
+        let catalog = sources.catalog.as_ref();
+        let streams = catalog.map(|c| c.plex_events()).unwrap_or_default();
+        let mut events = Vec::new();
+        let mut unparsed = Vec::new();
+        let mut up = Vec::new();
+        let mut reconnects = Vec::new();
+        let mut too_long = Vec::new();
+        for (server, counts) in &streams {
+            let labels = [("server", server.as_str())];
+            events.extend(counts.events.iter().map(|(kind, n)| {
+                Sample::labelled(
+                    &[("server", server.as_str()), ("type", kind.as_str())],
+                    *n as f64,
+                )
+            }));
+            unparsed.push(Sample::labelled(&labels, counts.unparsed as f64));
+            up.push(Sample::labelled(
+                &labels,
+                f64::from(u8::from(counts.connected)),
+            ));
+            reconnects.push(Sample::labelled(&labels, counts.reconnects as f64));
+            too_long.push(Sample::labelled(&labels, counts.too_long as f64));
+        }
+        families.push(Family {
+            name: "spoolframe_plex_events_total",
+            help: "Events read from each Plex server's event stream, by server id and type \
+                 (timeline, activity, playing, progress, ping, status, reachability, account, \
+                 preference, background_processing_queue, transcode, other).",
+            kind: Kind::Counter,
+            samples: events,
+        });
+        families.push(Family {
+            name: "spoolframe_plex_events_unparsed_total",
+            help: "Events from each Plex server's stream that did not parse, and were left alone.",
+            kind: Kind::Counter,
+            samples: unparsed,
+        });
+        families.push(Family {
+            name: "spoolframe_plex_event_stream_up",
+            help: "Whether each Plex server's event stream is connected now (1) or not (0).",
+            kind: Kind::Gauge,
+            samples: up,
+        });
+        families.push(Family {
+            name: "spoolframe_plex_event_stream_reconnects_total",
+            help: "Times each Plex server's event stream was opened again after it dropped, ended \
+                 or said nothing for a minute. Each one makes everything read from that server out \
+                 of date.",
+            kind: Kind::Counter,
+            samples: reconnects,
+        });
+        families.push(Family {
+            name: "spoolframe_plex_event_stream_too_long_total",
+            help: "Times each Plex server's event stream was dropped for a line or an event of \
+                 more than 1 MiB.",
+            kind: Kind::Counter,
+            samples: too_long,
+        });
+        let flushes = catalog.map(|c| c.flushes().counts()).unwrap_or_default();
+        families.push(Family {
+            name: "spoolframe_plex_flushes_total",
+            help: "Flushes of what was kept from Plex that apps asked for, by target (item, \
+                 library, everything, other) and outcome (done, rate_limited, admin_required, \
+                 not_found, invalid, failed).",
+            kind: Kind::Counter,
+            samples: flushes
+                .iter()
+                .map(|(target, outcome, n)| {
+                    Sample::labelled(
+                        &[("target", target.as_str()), ("outcome", outcome.as_str())],
+                        *n as f64,
+                    )
+                })
+                .collect(),
+        });
+        let (told, capped) = catalog.map(|c| c.told().counts()).unwrap_or_default();
+        families.push(Family {
+            name: "spoolframe_plex_changes_told_total",
+            help: "ContentChanged events sent to apps for changes in Plex, a Plex event's or a \
+                 flush's.",
+            kind: Kind::Counter,
+            samples: vec![Sample::labelled(&[], told as f64)],
+        });
+        families.push(Family {
+            name: "spoolframe_plex_changes_told_capped_total",
+            help: "ContentChanged events that named too many items to list, and said every item \
+                 instead.",
+            kind: Kind::Counter,
+            samples: vec![Sample::labelled(&[], capped as f64)],
+        });
+        let stale = catalog.map(|c| c.plex_changes().stale_counts());
+        families.push(Family {
+            name: "spoolframe_plex_cache_out_of_date_total",
+            help: "Cached Plex reads found out of date because Plex's events said something they \
+                 were read from changed, by the kind of what changed (item, children, section, \
+                 recent, people, server).",
+            kind: Kind::Counter,
+            samples: spoolframe_plex::TagKind::ALL
+                .iter()
+                .map(|kind| {
+                    let n = stale
+                        .as_ref()
+                        .and_then(|s| s.iter().find(|(k, _)| k == kind))
+                        .map_or(0, |(_, n)| *n);
+                    Sample::labelled(&[("tag", kind.as_str())], n as f64)
+                })
+                .collect(),
+        });
     }
 
     fn plex(&self, families: &mut Vec<Family>) {
@@ -1543,6 +1659,7 @@ fn media_kind(kind: spoolframe_types::MediaKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::alone;
 
     #[test]
     fn metrics_are_off_and_for_loopback_until_set() {
@@ -1845,5 +1962,101 @@ mod tests {
                     .starts_with("spoolframe_plex_request_duration_seconds_sum{server=\"plex\"} ")),
             "{text}"
         );
+    }
+
+    /// RFC-007: the event stream's metrics and logs name the server by its
+    /// id, the event by its type and the tag by its kind; never a token,
+    /// an item or a title, though the events and the PMS's address carry
+    /// them.
+    #[tokio::test]
+    async fn plex_event_metrics_and_logs_name_no_token_id_or_title() {
+        if !alone(
+            module_path!(),
+            "plex_event_metrics_and_logs_name_no_token_id_or_title",
+        ) {
+            return;
+        }
+        use std::io::Write as _;
+        let captured = crate::test_support::Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish();
+        // Tests run on one thread: the listener's task logs here too.
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let pms = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = pms.local_addr().unwrap();
+        // A PMS that sends one edit of a film and then holds the stream.
+        tokio::spawn(async move {
+            let (mut socket, _) = pms.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut request).await;
+            let body = "event: timeline\ndata: {\"TimelineEntry\":{\"identifier\":\
+                        \"com.plexapp.plugins.library\",\"sectionID\":\"2\",\"itemID\":\"424242\",\
+                        \"title\":\"Secret Film Title\",\"state\":5}}\n\n\
+                        event: timeline\ndata: {\"TimelineEntry\":\"Unparsed Secret\"}\n\n";
+            let mut head = Vec::new();
+            write!(
+                head,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n{body}"
+            )
+            .unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut socket, &head)
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        });
+        let token = "secret-token-5678";
+        let plex = spoolframe_plex::PlexCatalog::new(
+            format!("http://{address}").parse().unwrap(),
+            Some(token.into()),
+        )
+        .unwrap();
+        let live = Arc::new(LiveCatalog::new(Some(Arc::new(
+            crate::catalog::Composite::single("Tower", plex),
+        ))));
+        live.follow_plex_events();
+        let metrics = Metrics::default();
+        metrics.observe_catalog(live.clone());
+        for _ in 0..500 {
+            if live.plex_events().iter().any(|(_, c)| c.unparsed == 1) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let text = prometheus::render(&metrics.families());
+        assert!(
+            text.contains("spoolframe_plex_events_total{server=\"plex\",type=\"timeline\"} 2"),
+            "{text}"
+        );
+        assert!(text.contains("spoolframe_plex_events_unparsed_total{server=\"plex\"} 1"));
+        // Review of PR #87: a help text lost its line continuations.
+        let runs: Vec<&str> = text
+            .lines()
+            .filter(|l| l.starts_with("# HELP") && l.contains("  "))
+            .collect();
+        assert!(runs.is_empty(), "runs of spaces: {runs:?}");
+        assert!(text.contains("spoolframe_plex_event_stream_up{server=\"plex\"} 1"));
+        assert!(text.contains("spoolframe_plex_cache_out_of_date_total{tag=\"item\"} 0"));
+        live.flushes().count(
+            crate::catalog::flush::Target::Library,
+            crate::catalog::flush::Outcome::RateLimited,
+        );
+        let text = prometheus::render(&metrics.families());
+        assert!(text.contains(
+            "spoolframe_plex_flushes_total{target=\"library\",outcome=\"rate_limited\"} 1"
+        ));
+        let logged = String::from_utf8_lossy(&captured.0.lock()).into_owned();
+        assert!(
+            logged.contains("following a Plex server's events"),
+            "{logged}"
+        );
+        assert!(logged.contains("did not parse"), "{logged}");
+        for secret in [token, "424242", "Secret"] {
+            assert!(!text.contains(secret), "{secret} in the metrics");
+            assert!(!logged.contains(secret), "{secret} in the log: {logged}");
+        }
+        assert!(!text.contains(&address.port().to_string()));
     }
 }

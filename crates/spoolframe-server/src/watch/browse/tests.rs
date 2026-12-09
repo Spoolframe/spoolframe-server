@@ -294,6 +294,8 @@ struct Harness {
     shelf: Arc<Shelf>,
     alice: Principal,
     bob: Principal,
+    /// What changed in Plex, which the walks follow.
+    changes: Arc<spoolframe_plex::Changes>,
     _dir: spoolframe_test_dir::TestDir,
 }
 
@@ -305,12 +307,11 @@ async fn harness(test: &str) -> Harness {
         Tool::unconfined(dir.join("no-ffprobe")),
         Prober::DEFAULT_TIMEOUT,
     ));
-    let watch = Arc::new(Watch::new(
-        store.clone(),
-        shelf.clone(),
-        prober,
-        WatchRules::default(),
-    ));
+    let changes = spoolframe_plex::Changes::new();
+    let watch = Arc::new(
+        Watch::new(store.clone(), shelf.clone(), prober, WatchRules::default())
+            .following_plex(changes.clone()),
+    );
     let mut users = Vec::new();
     for name in ["alice", "bob"] {
         let id = store
@@ -323,6 +324,7 @@ async fn harness(test: &str) -> Harness {
         watch,
         store,
         shelf,
+        changes,
         alice: users[0],
         bob: users[1],
         _dir: dir,
@@ -773,6 +775,7 @@ fn the_walks_kept_hold_at_most_so_many_ids_the_oldest_going_first() {
         Arc::new(Watched {
             ids: (1..=n).map(|k| movie_id(&k.to_string())).collect(),
             left_out: Vec::new(),
+            ..Watched::default()
         })
     };
     walks.keep(key("a"), ids(2), 0);
@@ -806,6 +809,7 @@ fn a_walk_past_its_minute_is_expired_not_missed() {
     let walk = Arc::new(Watched {
         ids: vec![movie_id("1")],
         left_out: Vec::new(),
+        ..Watched::default()
     });
     let long_ago = std::time::Instant::now() - WALK_FOR - std::time::Duration::from_secs(1);
     walks.keep_at(key.clone(), walk, long_ago);
@@ -833,6 +837,7 @@ fn a_walk_begun_before_a_change_is_not_kept() {
     let walk = Arc::new(Watched {
         ids: vec![movie_id("1")],
         left_out: Vec::new(),
+        ..Watched::default()
     });
     let begun = walks.generation(principal);
     walks.forget(principal);
@@ -840,6 +845,35 @@ fn a_walk_begun_before_a_change_is_not_kept() {
     assert_eq!(walks.find(&key).outcome(), "miss");
     walks.keep(key.clone(), walk, walks.generation(principal));
     assert_eq!(walks.find(&key).outcome(), "hit");
+}
+
+/// RFC-007: a walk whose section changed in Plex since it began is
+/// walked again; one of another section stays.
+#[test]
+fn a_walk_whose_section_changed_is_not_used() {
+    let changes = spoolframe_plex::Changes::new();
+    let walks = Walks::following(changes.clone());
+    let principal = Principal::LocalUser(crate::store::users::LocalUserId::generate());
+    let key = |library: &str| WalkKey {
+        principal,
+        scope: String::new(),
+        library: library.into(),
+        sort: ItemSort::DEFAULT,
+        filter: ItemFilter::default(),
+    };
+    let walk_of = |section: &str| {
+        Arc::new(Watched {
+            ids: vec![movie_id("1")],
+            left_out: Vec::new(),
+            stamp: changes.stamp(),
+            tags: crate::catalog::meta::source_tags(&[format!("plex:{section}")]),
+        })
+    };
+    walks.keep(key("plex:1"), walk_of("1"), 0);
+    walks.keep(key("plex:2"), walk_of("2"), 0);
+    changes.touch([spoolframe_plex::Tag::section("plex", "1")]);
+    assert_eq!(walks.find(&key("plex:1")).outcome(), "expired");
+    assert_eq!(walks.find(&key("plex:2")).outcome(), "hit");
 }
 
 /// A client's pages asked at once (each screen's first and second) wait
@@ -886,4 +920,30 @@ async fn a_walk_under_way_when_the_state_changes_is_not_kept() {
     let after = h.all(h.alice, &movies(), None, unwatched).await;
     assert_eq!(h.shelf.walks.load(Ordering::SeqCst), 2, "walked again");
     assert!(!after.contains(&"2".to_owned()), "{after:?}");
+}
+
+/// A page asked after the library changed in Plex, while a walk begun
+/// before is under way: it walks again rather than join, the walk under
+/// way having read the listing from before.
+#[tokio::test]
+async fn a_walk_under_way_when_the_library_changes_in_plex_is_not_joined() {
+    use futures_util::FutureExt as _;
+    let h = harness("plex-under-way").await;
+    let unwatched = watched(&[WatchedState::Unwatched]);
+    let all = Page {
+        offset: 0,
+        limit: 100,
+    };
+    let library = movies();
+    h.shelf.held.send_replace(true);
+    let mut first = Box::pin(h.page(h.alice, &library, None, unwatched.clone(), all));
+    assert!(first.as_mut().now_or_never().is_none());
+    h.changes
+        .touch([spoolframe_plex::Tag::section("plex", "1")]);
+    let mut second = Box::pin(h.page(h.alice, &library, None, unwatched, all));
+    assert!(second.as_mut().now_or_never().is_none());
+    assert_eq!(h.shelf.walks.load(Ordering::SeqCst), 2, "joined the walk");
+    h.shelf.held.send_replace(false);
+    first.await.unwrap();
+    second.await.unwrap();
 }

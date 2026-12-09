@@ -45,8 +45,7 @@ pub const CLIENT_REQUEST_DURATION: Spec = Spec {
     // 150 ms, so the share under it is read from a bucket, not guessed
     // between 0.1 and 0.25.
     bounds: &[
-        0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.15, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
-        30.0,
+        0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.15, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
     ],
 };
 

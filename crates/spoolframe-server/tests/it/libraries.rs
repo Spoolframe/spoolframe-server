@@ -263,8 +263,13 @@ impl Served {
         })
         .unwrap();
         let config = layers.config().unwrap();
-        let plex = spoolframe_server::runtime::plex_catalog(&config, &layers, &Secrets::new(&dir))
-            .unwrap();
+        let plex = spoolframe_server::runtime::plex_catalog(
+            &config,
+            &layers,
+            &Secrets::new(&dir),
+            &spoolframe_plex::Changes::new(),
+        )
+        .unwrap();
         let live = Arc::new(LiveCatalog::new(plex.map(Arc::new)));
         let settings = RuntimeSettings::new(
             layers,

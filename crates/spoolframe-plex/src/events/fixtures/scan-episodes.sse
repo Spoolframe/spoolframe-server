@@ -1,0 +1,26 @@
+# A scan of a shows section that adds three episodes, shaped as
+# production Plex sends them (2026-12-08): no timeline entry names a
+# parentItemID or a rootItemID. Episodes 2004 to 2006 are of season 2002
+# of show 2001, which only a read of them says.
+
+event: activity
+data: {"ActivityNotification":{"event":"started","uuid":"00000000-0000-0000-0000-000000000001","Activity":{"uuid":"00000000-0000-0000-0000-000000000001","type":"library.update.section","cancellable":false,"userID":1,"title":"Title","subtitle":"","progress":0}}}
+
+event: activity
+data: {"ActivityNotification":{"event":"updated","uuid":"00000000-0000-0000-0000-000000000001","Activity":{"uuid":"00000000-0000-0000-0000-000000000001","type":"library.update.section","cancellable":false,"userID":1,"title":"Title","subtitle":"","progress":0,"Context":{"librarySectionID":"3"}}}}
+
+event: timeline
+data: {"TimelineEntry":{"identifier":"com.plexapp.plugins.library","sectionID":"3","itemID":"2004","type":4,"title":"","state":5,"updatedAt":1700000000}}
+
+event: timeline
+data: {"TimelineEntry":{"identifier":"com.plexapp.plugins.library","sectionID":"3","itemID":"2005","type":4,"title":"","state":5,"updatedAt":1700000000}}
+
+event: timeline
+data: {"TimelineEntry":{"identifier":"com.plexapp.plugins.library","sectionID":"3","itemID":"2006","type":4,"title":"","state":5,"updatedAt":1700000000}}
+
+event: progress
+data: {"ProgressNotification":{"message":"Scanning Title"}}
+
+event: activity
+data: {"ActivityNotification":{"event":"ended","uuid":"00000000-0000-0000-0000-000000000001","Activity":{"uuid":"00000000-0000-0000-0000-000000000001","type":"library.update.section","cancellable":false,"userID":1,"title":"Title","subtitle":"","progress":0,"Context":{"librarySectionID":"3"}}}}
+

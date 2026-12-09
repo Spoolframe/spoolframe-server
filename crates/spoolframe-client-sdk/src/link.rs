@@ -434,6 +434,10 @@ impl Link {
                     return Err(self.closed_error());
                 }
                 self.set(Some(conn.clone()), ConnectionState::Connected);
+                // A link that replaced one (new addresses, relays) dials
+                // here, not in the supervisor: what the cache kept of the
+                // server through the old one is caught up all the same,
+                // by the supervisor, once it hears the server's events.
                 *supervisor = Some(tokio::spawn(supervise(
                     self.clone(),
                     Arc::downgrade(&client.inner),
@@ -564,7 +568,7 @@ async fn supervise(link: Arc<Link>, client: Weak<Inner>, mut conn: Arc<ServerCon
         if link.is_closed() {
             return;
         }
-        until_lost(&link, &conn.conn, &client).await;
+        until_lost(&link, &conn, &client).await;
         if link.is_closed() {
             return;
         }
@@ -590,6 +594,24 @@ async fn supervise(link: Arc<Link>, client: Weak<Inner>, mut conn: Arc<ServerCon
         }
         tracing::info!(server = %link.id, attempt, "reconnected");
         link.set(Some(conn.clone()), ConnectionState::Connected);
+    }
+}
+
+/// RFC-007: a server that says what changes in Plex said nothing to a
+/// device away from it, so every catalog read kept of it is marked
+/// stale, and those a screen shows are read again now. A server without
+/// `spoolframe:catalog-changes` is left as before: its reads go stale
+/// with age alone.
+fn caught_up(client: &Weak<Inner>, id: EndpointId, conn: &ServerConnection) {
+    if !conn
+        .info
+        .features
+        .contains(spoolframe_protocol::Feature::CatalogChanges)
+    {
+        return;
+    }
+    if let Some(catalog) = client.upgrade().and_then(|inner| inner.catalog.clone()) {
+        catalog.reconnected(&id.to_string());
     }
 }
 
@@ -708,7 +730,13 @@ async fn signed_out(link: &Link, client: &Weak<Inner>) {
 /// applied in full first, so saving the addresses is never stopped
 /// halfway. If the events stream cannot be read, waits for the
 /// connection to close instead.
-async fn until_lost(link: &Link, conn: &Connection, client: &Weak<Inner>) {
+///
+/// What the cache kept of the server is caught up ([`caught_up`]) once
+/// the events stream is open, not before: a change the server sent
+/// between the catch-up's re-reads and the stream's opening would be
+/// heard by nobody, and its entry left fresh though it changed.
+async fn until_lost(link: &Link, server: &ServerConnection, client: &Weak<Inner>) {
+    let conn = &server.conn;
     let stop = async {
         tokio::select! {
             _ = conn.closed() => {}
@@ -720,9 +748,14 @@ async fn until_lost(link: &Link, conn: &Connection, client: &Weak<Inner>) {
         () = &mut stop => return,
         recv = events(conn) => match recv {
             Some(recv) => recv,
-            None => return stop.await,
+            None => {
+                // No events will come: kept reads go stale all the same.
+                caught_up(client, link.id, server);
+                return stop.await;
+            }
         },
     };
+    caught_up(client, link.id, server);
     loop {
         let event = tokio::select! {
             () = &mut stop => return,
@@ -910,6 +943,23 @@ async fn apply(event: Event, id: EndpointId, client: &Weak<Inner>) -> std::ops::
                     server: id.to_string(),
                     items,
                 });
+            }
+        }
+        // RFC-007: what changed in Plex goes stale, and what a screen
+        // watches is read again; its screen hears of it as
+        // `CatalogChanged` when the answer differs.
+        Event::ContentChanged {
+            libraries,
+            items,
+            every_item,
+        } => {
+            if let Some(catalog) = client.upgrade().and_then(|inner| inner.catalog.clone()) {
+                let named = crate::catalog_cache::Named {
+                    libraries: libraries.into_iter().collect(),
+                    items: items.into_iter().collect(),
+                    every_item,
+                };
+                catalog.content_changed(&id.to_string(), &named);
             }
         }
         // For whoever shows the profile.

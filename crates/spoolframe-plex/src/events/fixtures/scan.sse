@@ -1,0 +1,26 @@
+# A scan of a shows section that adds three episodes. The scan's
+# activities are as production Plex sent them (2026-12-07); the
+# episodes' parentItemID and rootItemID are NOT YET SEEN LIVE (no
+# episode was added while recording), written as Tautulli reads them.
+
+event: activity
+data: {"ActivityNotification":{"event":"started","uuid":"00000000-0000-0000-0000-000000000001","Activity":{"uuid":"00000000-0000-0000-0000-000000000001","type":"library.update.section","cancellable":false,"userID":1,"title":"Title","subtitle":"","progress":0}}}
+
+event: activity
+data: {"ActivityNotification":{"event":"updated","uuid":"00000000-0000-0000-0000-000000000001","Activity":{"uuid":"00000000-0000-0000-0000-000000000001","type":"library.update.section","cancellable":false,"userID":1,"title":"Title","subtitle":"","progress":0,"Context":{"librarySectionID":"3"}}}}
+
+event: timeline
+data: {"TimelineEntry":{"identifier":"com.plexapp.plugins.library","sectionID":"3","itemID":"2004","parentItemID":"2002","rootItemID":"2001","type":4,"title":"","state":5,"updatedAt":1700000000}}
+
+event: timeline
+data: {"TimelineEntry":{"identifier":"com.plexapp.plugins.library","sectionID":"3","itemID":"2005","parentItemID":"2002","rootItemID":"2001","type":4,"title":"","state":5,"updatedAt":1700000000}}
+
+event: timeline
+data: {"TimelineEntry":{"identifier":"com.plexapp.plugins.library","sectionID":"3","itemID":"2006","parentItemID":"2002","rootItemID":"2001","type":4,"title":"","state":5,"updatedAt":1700000000}}
+
+event: progress
+data: {"ProgressNotification":{"message":"Scanning Title"}}
+
+event: activity
+data: {"ActivityNotification":{"event":"ended","uuid":"00000000-0000-0000-0000-000000000001","Activity":{"uuid":"00000000-0000-0000-0000-000000000001","type":"library.update.section","cancellable":false,"userID":1,"title":"Title","subtitle":"","progress":0,"Context":{"librarySectionID":"3"}}}}
+

@@ -248,6 +248,14 @@ impl Watch {
         }
     }
 
+    /// Its walks by watch state go out of date as `changes` says
+    /// (RFC-007): the catalog's.
+    #[must_use]
+    pub fn following_plex(mut self, changes: Arc<spoolframe_plex::Changes>) -> Self {
+        self.walks = Arc::new(browse::Walks::following(changes));
+        self
+    }
+
     /// Now, by its store's clock: what the throttle and the caches are
     /// timed by (PX-09).
     fn now(&self) -> Instant {

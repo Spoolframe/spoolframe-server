@@ -13,7 +13,7 @@ use spoolframe_protocol::codec::{CodecError, read_frame_within, write_frame, wri
 use spoolframe_protocol::federation::{
     AssertionRefused, MAX_ARTWORK_BYTES, MAX_PAGE_ITEMS, MAX_PAGE_REMOVED, MAX_REQUEST,
     PROTOCOL_VERSION, Paired, PairingRefused, PeerHello, PeerInfo, PeerReply, PeerRequest,
-    RemoteItem, Standing, SyncLibrary, SyncMode, SyncPage, reset,
+    Standing, SyncLibrary, SyncMode, SyncPage, reset,
 };
 use spoolframe_protocol::{ServerId, close};
 use tokio::time::Instant;
@@ -812,7 +812,9 @@ pub(crate) fn pages(answer: SyncAnswer) -> Paged {
         mode: answer.mode,
         cursor: answer.cursor,
         items: answer.items,
+        chunk: 0,
         at: 0,
+        paged: 0,
         removed: answer.removed.into_iter().peekable(),
         done: false,
     }
@@ -822,9 +824,12 @@ pub(crate) fn pages(answer: SyncAnswer) -> Paged {
 pub(crate) struct Paged {
     mode: SyncMode,
     cursor: String,
-    items: Arc<Vec<RemoteItem>>,
-    /// The first item not paged yet.
+    items: Arc<crate::Chunked>,
+    /// The first item not paged yet: its chunk, and where in it.
+    chunk: usize,
     at: usize,
+    /// How many items were paged.
+    paged: usize,
     removed: std::iter::Peekable<std::vec::IntoIter<String>>,
     done: bool,
 }
@@ -838,7 +843,12 @@ impl Iterator for Paged {
         }
         let mut items = Vec::new();
         let mut size = 0;
-        while let Some(item) = self.items.get(self.at) {
+        while let Some(chunk) = self.items.chunks().get(self.chunk) {
+            let Some(item) = chunk.get(self.at) else {
+                self.chunk += 1;
+                self.at = 0;
+                continue;
+            };
             let len = spoolframe_protocol::codec::encoded_len(item).unwrap_or(PAGE_BUDGET);
             if !items.is_empty() && (items.len() == MAX_PAGE_ITEMS || size + len > PAGE_BUDGET) {
                 break;
@@ -846,9 +856,10 @@ impl Iterator for Paged {
             size += len;
             items.push(item.clone());
             self.at += 1;
+            self.paged += 1;
         }
         // The ids gone follow the last page of items, on it.
-        let more_items = self.at < self.items.len();
+        let more_items = self.paged < self.items.len();
         let removed: Vec<String> = if more_items {
             Vec::new()
         } else {

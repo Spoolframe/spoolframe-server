@@ -41,6 +41,15 @@ impl Default for Clock {
 }
 
 impl Clock {
+    /// The system's clock, never moved, in this crate's tests too: for
+    /// what judges by the system's time wherever it runs.
+    pub fn system() -> Self {
+        Self {
+            ahead: Arc::default(),
+            base: None,
+        }
+    }
+
     /// Now, as an [`Instant`].
     pub fn now(&self) -> Instant {
         self.base.map_or_else(Instant::now, |(at, _)| at) + self.ahead()

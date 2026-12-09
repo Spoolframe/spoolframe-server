@@ -9,6 +9,7 @@
 //! [`messages`].
 
 pub mod artwork;
+pub mod catalog_changes;
 pub mod codec;
 pub mod device_sign_in;
 pub mod diagnostics;
@@ -51,6 +52,7 @@ pub mod well_known;
 uniffi::setup_scaffolding!();
 
 pub use artwork::{ArtworkFace, ArtworkReply, ArtworkRequest, ArtworkResponse, ArtworkSize};
+pub use catalog_changes::FlushTarget;
 pub use features::{Feature, Features};
 pub use home_view::{Featured, FeaturedLimits, FeaturedRow};
 pub use media::{MAX_READ, MediaRead, MediaReadReply, MediaReadResponse, PlaybackHandle};

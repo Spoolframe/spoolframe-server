@@ -52,13 +52,16 @@ pub enum Called {
     PreviewIndex,
     /// What the PMS calls itself.
     Identity,
+    /// The parents of items a Plex event named, at one go
+    /// ([`crate::listen`]).
+    Parents,
     /// Any other.
     Other,
 }
 
 impl Called {
     /// Every one, in the order they are counted in.
-    pub const ALL: [Called; 17] = [
+    pub const ALL: [Called; 18] = [
         Called::Item,
         Called::Details,
         Called::ExternalIds,
@@ -75,6 +78,7 @@ impl Called {
         Called::Watch,
         Called::PreviewIndex,
         Called::Identity,
+        Called::Parents,
         Called::Other,
     ];
 
@@ -96,6 +100,7 @@ impl Called {
             Called::Watch => "watch",
             Called::PreviewIndex => "preview_index",
             Called::Identity => "identity",
+            Called::Parents => "parents",
             Called::Other => "other",
         }
     }
@@ -125,11 +130,9 @@ impl Called {
         }
     }
 
+    /// Its place in [`Self::ALL`], which lists the calls in their order.
     fn index(self) -> usize {
-        Self::ALL
-            .iter()
-            .position(|&c| c == self)
-            .expect("every call is in ALL")
+        self as usize
     }
 }
 
@@ -225,6 +228,14 @@ impl RequestStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A call's index is its place in `ALL`, as the counts are kept.
+    #[test]
+    fn every_call_is_at_its_index_in_all() {
+        for (at, called) in Called::ALL.iter().enumerate() {
+            assert_eq!(called.index(), at, "{called:?}");
+        }
+    }
 
     #[test]
     fn buckets_are_cumulative_and_failures_counted_apart() {

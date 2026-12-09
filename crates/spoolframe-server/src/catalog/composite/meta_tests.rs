@@ -629,7 +629,8 @@ async fn walked_ago(ago: Duration) -> (MockServer, Composite, ItemPage) {
     let lookups::Lookup::Hit(walk) = both.walks.find(&both_key()) else {
         panic!("the walk was not kept");
     };
-    both.walks.keep_at(both_key(), walk, Instant::now() - ago);
+    both.walks
+        .keep_at(both_key(), walk, Instant::now() - ago, both.walks.stamp());
     (pms, both, first)
 }
 

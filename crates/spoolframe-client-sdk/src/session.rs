@@ -710,6 +710,48 @@ impl SessionParts {
     }
 }
 
+/// A [`Session`] that does not keep its client open: what a catalog
+/// cache entry reads itself again with. The cache is the client's, so
+/// a whole session there would keep the client from ever being dropped.
+#[derive(Clone)]
+struct WeakSession {
+    client: crate::WeakClient,
+    parts: SessionParts,
+    remembered: Option<bool>,
+    password_change_required: Arc<AtomicBool>,
+}
+
+impl WeakSession {
+    fn of(session: &Session) -> Self {
+        Self {
+            client: session.client.downgrade(),
+            parts: session.parts(),
+            remembered: session.remembered,
+            password_change_required: session.password_change_required.clone(),
+        }
+    }
+
+    /// The session, while any clone of its client is held, with its
+    /// user's newest token here: the one it was made with may have been
+    /// replaced by a resume or a sign-in since, and revoked.
+    fn upgrade(&self) -> Option<Session> {
+        let mut session = self.parts.clone().attach(self.client.upgrade()?);
+        let newest = session
+            .client
+            .inner
+            .newest_tokens
+            .lock()
+            .get(&(session.server, session.user.user_id.clone()))
+            .cloned();
+        if let Some(token) = newest {
+            session.token = token;
+        }
+        session.remembered = self.remembered;
+        session.password_change_required = self.password_change_required.clone();
+        Some(session)
+    }
+}
+
 impl Session {
     pub(crate) fn parts(&self) -> SessionParts {
         SessionParts {
@@ -1074,7 +1116,7 @@ impl Session {
         }
     }
 
-    fn clear_catalog(&self, clear: &crate::catalog_cache::Clear) {
+    pub(crate) fn clear_catalog(&self, clear: &crate::catalog_cache::Clear) {
         if let Some(catalog) = self.catalog() {
             catalog.clear(&self.catalog_scope(), clear);
         }
@@ -1091,7 +1133,7 @@ impl Session {
     /// different ([`crate::ClientOptions::catalog_cache`]): the screen
     /// showing one reads it again. Nothing comes with the cache off.
     pub fn catalog_changes(&self) -> crate::CatalogChanges {
-        crate::CatalogChanges::of(self.catalog_scope(), self.catalog().as_deref())
+        crate::CatalogChanges::of(self.catalog_scope(), self.catalog().as_ref())
     }
 
     /// `read` from the catalog cache, else `fetch`ed; with no cache,
@@ -1118,20 +1160,40 @@ impl Session {
     ) -> Result<T, SdkError>
     where
         // `Fn`: a read whose scope was cleared while it was in flight
-        // fetches again.
-        F: Fn(Session) -> Fut,
+        // fetches again; kept with the entry, to read it again when the
+        // server says it changed.
+        F: Fn(Session) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = Result<T, SdkError>> + Send + 'static,
     {
         let Some(catalog) = self.catalog() else {
             tracing::Span::current().record("cache", "disabled");
             return fetch(self.clone()).await;
         };
-        let session = self.clone();
-        let value = catalog
-            .read(&self.catalog_scope(), read, move || {
-                let fetching = fetch(session.clone());
+        let fetch = Arc::new(fetch);
+        // What this caller reads now is read with its own token: a
+        // session revoked, its user signed in again here since, is not
+        // answered with the newer session's authority (review of PR #87).
+        let now = {
+            let (fetch, caller) = (fetch.clone(), self.clone());
+            move || {
+                let fetching = fetch(caller.clone());
                 async move { fetching.await.map(wrap) }
-            })
+            }
+        };
+        // Weak: the re-read is kept with the entry, in the client's
+        // cache, and reads with the user's newest token.
+        let session = WeakSession::of(self);
+        let again = move || {
+            let fetching = session.upgrade().map(&*fetch);
+            async move {
+                match fetching {
+                    Some(fetching) => fetching.await.map(wrap),
+                    None => Err(SdkError::Unavailable("the client is closed".into())),
+                }
+            }
+        };
+        let value = catalog
+            .read_as(&self.catalog_scope(), read, now, again)
             .await?;
         unwrap(value).ok_or_else(|| SdkError::Protocol("the catalog kept another kind".into()))
     }

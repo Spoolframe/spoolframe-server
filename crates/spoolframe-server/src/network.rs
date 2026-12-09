@@ -799,7 +799,7 @@ async fn end_hidden_playbacks_on_sharing(
     catalog: Arc<dyn Catalog>,
     playbacks: Arc<Playbacks>,
 ) {
-    use crate::principal::{Actor, Principal};
+    use crate::principal::Principal;
     use crate::sharing::Affected;
     let mut news = sharing.changes();
     loop {
@@ -817,21 +817,8 @@ async fn end_hidden_playbacks_on_sharing(
             {
                 continue;
             }
-            let admin = match principal {
-                Principal::LocalUser(id) => auth
-                    .store()
-                    .user_by_id(id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some_and(|u| u.role == spoolframe_types::Role::Admin),
-                _ => false,
-            };
-            let hidden = sharing.hidden_from(&Actor {
-                principal,
-                admin,
-                federated: false,
-            });
+            let actor = crate::principal::local_actor(auth.store(), principal).await;
+            let hidden = sharing.hidden_from(&actor);
             if hidden.is_empty() {
                 continue;
             }
@@ -872,6 +859,10 @@ pub struct Services {
     /// ([`crate::catalog::LiveCatalog::changes`]); `None` for a catalog
     /// that never changes.
     pub catalog_changes: Option<tokio::sync::watch::Receiver<u64>>,
+    /// The live catalog `catalog` is, when it is one: what a flush
+    /// changes and what Plex's changes are told from (RFC-007). `None`
+    /// for a catalog that is not Plex's, which has neither.
+    pub live: Option<Arc<crate::catalog::LiveCatalog>>,
     pub prober: Arc<Prober>,
     pub artwork: Arc<ArtworkCache>,
     pub playbacks: Arc<Playbacks>,

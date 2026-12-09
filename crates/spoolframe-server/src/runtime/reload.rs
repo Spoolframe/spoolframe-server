@@ -143,7 +143,12 @@ impl RuntimeSettings {
         // A catalog the files cannot make refuses the reload, as it does
         // the start: the server goes on as it was (review 2026-10-11 M24).
         let plex = if plex_changed {
-            Plex::Made(plex_catalog(&config, &fresh, &self.secrets)?)
+            Plex::Made(plex_catalog(
+                &config,
+                &fresh,
+                &self.secrets,
+                self.live.catalog.plex_changes(),
+            )?)
         } else {
             Plex::Same
         };

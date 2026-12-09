@@ -54,6 +54,9 @@ pub struct FakeCatalog {
     old_keys: Mutex<HashMap<MediaId, OldKey>>,
     /// Each `item` and `external_ids` call: the method and the id.
     calls: Mutex<Vec<(&'static str, MediaId)>>,
+    /// Of those, the ones made in a read that takes no stale reply
+    /// ([`crate::catalog::replies::fresh_only`]).
+    fresh_calls: Mutex<Vec<(&'static str, MediaId)>>,
     /// Items taken out of the library: not found any more.
     removed: Mutex<Vec<MediaId>>,
     /// Items the library has not gained yet: not found, and not among
@@ -164,6 +167,7 @@ impl FakeCatalog {
             media,
             old_keys: Mutex::default(),
             calls: Mutex::default(),
+            fresh_calls: Mutex::default(),
             removed: Mutex::default(),
             ungained: Mutex::default(),
             rekeyed: Mutex::default(),
@@ -377,6 +381,15 @@ impl FakeCatalog {
 
     fn called(&self, method: &'static str, id: &MediaId) {
         self.calls.lock().push((method, id.clone()));
+        if crate::catalog::replies::fresh_only_now() {
+            self.fresh_calls.lock().push((method, id.clone()));
+        }
+    }
+
+    /// The calls made fresh only since the last time
+    /// ([`crate::catalog::replies::fresh_only`]).
+    pub fn take_fresh_calls(&self) -> Vec<(&'static str, MediaId)> {
+        std::mem::take(&mut *self.fresh_calls.lock())
     }
 
     fn old_key(&self, id: &MediaId) -> Option<OldKey> {
@@ -1097,4 +1110,58 @@ pub fn write_script(path: &Path, text: &str) {
         .status()
         .unwrap();
     assert!(status.success(), "install {} failed", path.display());
+}
+
+/// Marks the copy of a test that [`alone`] runs.
+pub const ALONE: &str = "SPOOLFRAME_TEST_ALONE";
+
+/// Run `test`, a test of `module` (its `module_path!()`), again in a
+/// process where no other test runs, and assert it passed there. `true`
+/// in that copy, which runs the body; `false` here.
+///
+/// For a test that reads the log through a subscriber of its own:
+/// tracing decides once per call site, for every thread, whether a line
+/// there is wanted at all. While that subscriber is the only one, a call
+/// site another test's thread reaches first is asked of that thread's
+/// subscriber, which is none, and stays off for this thread too.
+pub fn alone(module: &str, test: &str) -> bool {
+    if std::env::var_os(ALONE).is_some() {
+        return true;
+    }
+    let (_, module) = module.split_once("::").expect("a module of the crate");
+    let test = format!("{module}::{test}");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &test, "--nocapture"])
+        .env(ALONE, "1")
+        .output()
+        .unwrap();
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{test} alone:\n{log}");
+    assert!(log.contains("1 passed"), "{test} did not run:\n{log}");
+    false
+}
+
+/// What the log gets, as text: a `MakeWriter` for a test's subscriber.
+#[derive(Clone, Default)]
+pub struct Captured(pub Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Captured;
+    fn make_writer(&'a self) -> Captured {
+        self.clone()
+    }
 }

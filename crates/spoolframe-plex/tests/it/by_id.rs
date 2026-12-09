@@ -159,6 +159,41 @@ async fn the_same_items_asked_together_are_read_once() {
     assert_eq!(asked_keys(&pms).len(), 1, "{:?}", pms.seen());
 }
 
+/// A read under way that began before one of its items changed is not
+/// joined: its answer may be from before the change. The read after
+/// asks Plex itself.
+#[tokio::test]
+async fn a_read_under_way_before_an_item_changed_is_not_joined() {
+    let (pms, catalog) = held(2, films(None, None)).await;
+    let catalog = std::sync::Arc::new(catalog);
+    let first = tokio::spawn({
+        let catalog = catalog.clone();
+        async move { catalog.items_by_id(&ids(1..=2)).await }
+    });
+    while asked_keys(&pms).is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    catalog
+        .changes()
+        .touch([spoolframe_plex::Tag::item("plex", "1")]);
+    catalog.items_by_id(&ids(1..=2)).await.unwrap();
+    first.await.unwrap().unwrap();
+    assert_eq!(asked_keys(&pms).len(), 2, "{:?}", pms.seen());
+}
+
+/// A catalog nothing follows still has one table of changes: an item
+/// changed in it is read again by id, not served as it was kept.
+#[tokio::test]
+async fn an_item_changed_in_the_catalog_s_own_table_is_read_again() {
+    let (pms, catalog) = held(1, films(None, None)).await;
+    catalog.items_by_id(&ids(1..=2)).await.unwrap();
+    catalog
+        .changes()
+        .touch([spoolframe_plex::Tag::item("plex", "1")]);
+    catalog.items_by_id(&ids(1..=2)).await.unwrap();
+    assert_eq!(asked_keys(&pms), [vec![1, 2], vec![1]]);
+}
+
 /// A catalog replaced forgets what it kept.
 #[tokio::test]
 async fn forgotten_items_are_asked_for_again() {

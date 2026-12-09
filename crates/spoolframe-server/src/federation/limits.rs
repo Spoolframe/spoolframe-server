@@ -17,6 +17,11 @@ pub struct Limits {
     pub sync: SyncLimits,
     /// How long a library's walk answers every pair's sync (H2).
     pub walk_reuse: Duration,
+    /// The most items of shows and artists kept walked for the next walk
+    /// (seasons, episodes, albums, tracks), every library's together:
+    /// past it, those walked longest ago go, and are walked again when
+    /// next asked for.
+    pub branch_items: usize,
     /// The most streams one pair's connection is answered on at once (H2).
     pub max_streams: usize,
     /// Each pair's images in a burst, then a hundred a second (H2).
@@ -55,6 +60,8 @@ impl Default for Limits {
                 origin_bytes: 2 << 30,
             },
             walk_reuse: Duration::from_secs(60),
+            // A big music library's tracks: a few hundred MiB at most.
+            branch_items: 200_000,
             max_streams: spoolframe_federation::MAX_STREAMS,
             artwork_burst: 200,
             assertion_burst: 30,

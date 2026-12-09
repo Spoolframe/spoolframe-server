@@ -381,6 +381,16 @@ impl Store {
         Ok(self.users_where(Which::Name(username)).await?.pop())
     }
 
+    /// The enabled admins now: what is told to a user's open connections
+    /// follows a change of role at once, with no request of theirs.
+    pub async fn admins(&self) -> Result<std::collections::HashSet<LocalUserId>, UserError> {
+        let ids: Vec<LocalUserId> =
+            sqlx::query_scalar("SELECT id FROM users WHERE role = 'admin' AND disabled_at IS NULL")
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(ids.into_iter().collect())
+    }
+
     /// Whether an enabled admin has a password: the rule every change
     /// keeps once setup is finished, so the server is never left to
     /// passkeys and providers alone.

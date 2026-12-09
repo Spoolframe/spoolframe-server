@@ -356,6 +356,14 @@ impl Federation {
         }
     }
 
+    /// The walks kept for the pairs go out of date as `changes` says
+    /// (RFC-007): the catalog's.
+    #[must_use]
+    pub fn following_plex(mut self, changes: Arc<spoolframe_plex::Changes>) -> Self {
+        self.answering.follow(changes);
+        self
+    }
+
     /// What it counts, for the metrics (P3-14).
     pub fn stats(&self) -> &stats::Stats {
         &self.stats

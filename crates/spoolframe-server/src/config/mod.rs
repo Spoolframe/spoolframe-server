@@ -1897,7 +1897,8 @@ pub struct FederationConfig {
     #[ucl(default)]
     pub max_cached_metadata_mb: Option<u64>,
     /// Seconds one walk of a library answers every pair's sync; 60 if left
-    /// out, 10 at the least, a day at the most.
+    /// out, 10 at the least, six hours at the most
+    /// ([`FederationConfig::MAX_WALK_REUSE_SECS`]).
     #[ucl(default)]
     pub walk_reuse_secs: Option<u64>,
     /// Streams a pair's connection is answered on at once; 16 if left out,
@@ -1949,6 +1950,11 @@ impl FederationConfig {
     /// A week: past it a pair's sync is as good as never, and a time
     /// added to now stays far from overflowing.
     pub const MAX_SYNC_INTERVAL_SECS: u64 = 7 * 86_400;
+    /// Six hours: a walk reused longer could outlive the Plex changes
+    /// that made it out of date, which are remembered only a while past
+    /// [`spoolframe_plex::changes::LONGEST_KEPT`]. A setting above it is
+    /// held to it, as every limit here is to its ceiling.
+    pub const MAX_WALK_REUSE_SECS: u64 = spoolframe_plex::changes::LONGEST_KEPT.as_secs();
     pub const DEFAULT_CACHE_MAX_MB: u64 = 2048;
     pub const DEFAULT_CACHE_TOTAL_MB: u64 = 8192;
 
@@ -2007,8 +2013,10 @@ impl FederationConfig {
             walk_reuse: Duration::from_secs(within(
                 self.walk_reuse_secs,
                 d.walk_reuse.as_secs(),
-                (10, 86_400),
+                (10, Self::MAX_WALK_REUSE_SECS),
             )),
+            // Not a key of its own: a bound on memory, not a pace.
+            branch_items: d.branch_items,
             max_streams: usize::try_from(within(
                 self.max_streams,
                 d.max_streams as u64,
@@ -4255,7 +4263,7 @@ mod tests {
         assert_eq!(capped.sync.origin_items, 100_000_000);
         assert_eq!(capped.sync.bytes, 65_536 << 20);
         assert_eq!(capped.sync.origin_bytes, 262_144 << 20);
-        assert_eq!(capped.walk_reuse, Duration::from_secs(86_400));
+        assert_eq!(capped.walk_reuse, spoolframe_plex::changes::LONGEST_KEPT);
         assert_eq!(capped.max_streams, 1_024);
         assert_eq!(capped.artwork_burst, 100_000);
         assert_eq!(capped.assertion_burst, 10_000);

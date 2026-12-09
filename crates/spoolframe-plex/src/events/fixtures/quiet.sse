@@ -1,0 +1,27 @@
+# The events that change nothing, as production Plex sent them
+# (2026-12-07), values replaced; and one playing event, not recorded.
+
+event: ping
+data: {}
+
+event: progress
+data: {"ProgressNotification":{"message":"Scanning Title"}}
+
+event: status
+data: {"StatusNotification":{"title":"Scanning the \"Title\" section","description":"","notificationName":"LIBRARY_UPDATE"}}
+
+event: reachability
+data: {"ReachabilityNotification":{"reachability":true}}
+
+event: account
+data: {"AccountUpdateNotification":{"event":"mapping","hasPlexPass":true}}
+
+event: preference
+data: {"Setting":{"id":"Placeholder","label":"","summary":"","type":"text","default":"","value":"placeholder","hidden":true,"advanced":false,"group":""}}
+
+event: backgroundProcessingQueue
+data: {"BackgroundProcessingQueueEventNotification":{"queueID":1,"event":"queueRegenerated"}}
+
+event: playing
+data: {"PlaySessionStateNotification":{"sessionKey":"1","key":"/library/metadata/1001","ratingKey":"1001","state":"playing","viewOffset":0}}
+

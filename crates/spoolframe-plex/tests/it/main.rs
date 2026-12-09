@@ -6,6 +6,7 @@
 mod browse;
 mod by_id;
 mod check_paths;
+mod events;
 mod held;
 mod http;
 mod inspect;

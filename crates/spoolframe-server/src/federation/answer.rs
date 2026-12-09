@@ -1,18 +1,24 @@
 //! The sharing server's side of replication (P8-02): what it answers a
 //! pair's `Libraries`, `Sync` and `Artwork` with.
 //!
-//! There is no poller here, nor any change feed: Plex has none. A sync
-//! walks the library through the catalog when the pair asks, and diffs it
+//! There is no poller here. A sync walks the library through the catalog
+//! when the pair asks, and diffs it
 //! against what this server last gave that pair ([`crate::store::federation_sync`]).
 //! A library not shared with the pair, or no longer served, is refused as
 //! not shared, and the pair drops its cache of it.
+//!
+//! The walks kept between syncs are tagged with what they read (RFC-007):
+//! a library's walk with its section, a show's or artist's with the item
+//! and what is under it. One stamped before Plex's events say a tag
+//! changed is walked again.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use spoolframe_catalog::{CatalogError, Facts, Page};
-use spoolframe_federation::{Shares, SyncAnswer, Unshared};
+use spoolframe_federation::{Chunked, Shares, SyncAnswer, Unshared};
+use spoolframe_plex::{Changes, Stamped, Tag};
 use spoolframe_protocol::ServerId;
 use spoolframe_protocol::federation::{
     AssertUser, AssertionRefused, RemoteItem, RemoteLibraryKind, SharedLibrary,
@@ -66,10 +72,17 @@ const SNAPSHOTS: Bucket = Bucket {
 /// show's seasons and episodes and every artist's albums each time is
 /// most of the Plex reads a paired server costs. An edit to one episode
 /// or one track may not change its show's or artist's listing, so it
-/// reaches the pairs within this age at the latest. Once Plex's events
-/// are followed (RFC-007), a show's walk is dropped when it changes and
-/// this is only a backstop.
-const BRANCH_KEPT_FOR: Duration = Duration::from_secs(6 * 60 * 60);
+/// reaches the pairs within this age at the latest. Plex's events
+/// (RFC-007) drop a show's walk as soon as it or what is under it
+/// changes, so this is only a backstop for an event missed. The longest
+/// any cache that follows Plex's changes may keep an entry.
+const BRANCH_KEPT_FOR: Duration = spoolframe_plex::changes::LONGEST_KEPT;
+
+/// How long a kept show's or artist's walk is reused while its Plex
+/// server's event stream is down (RFC-007: today's limits): a change then
+/// drops nothing, so a walk is reused no longer than the replies it was
+/// built from are used as they are.
+const BRANCH_KEPT_WHILE_DOWN: Duration = crate::catalog::replies::KEPT_FOR;
 
 /// What a library's listing says of a show or an artist: walked again
 /// when any of it changes.
@@ -84,12 +97,11 @@ struct Listing {
     leaves: Option<u32>,
 }
 
-/// A show or an artist walked, with all below it, as sent; what its
-/// listing said then, and when it was walked.
+/// A show or an artist walked, with all below it, as sent, and what its
+/// listing said then. Kept stamped as its walk began.
 #[derive(Debug, Clone)]
 struct Branch {
     listing: Listing,
-    at: Instant,
     items: Arc<[RemoteItem]>,
 }
 
@@ -113,8 +125,10 @@ struct Details {
     dynamic_range: Option<spoolframe_types::DynamicRange>,
 }
 
-/// A library's items, walked: shared by the pairs it answers.
-type Walk = Arc<Vec<RemoteItem>>;
+/// A library's items, walked: shared by the pairs it answers. Its kept
+/// shows and artists are each a chunk of their own, shared with the
+/// branches kept ([`Branch`]).
+type Walk = Arc<Chunked>;
 
 /// What paces the pairs' asks (H2): one walk of a library at a time, kept
 /// for [`Limits::walk_reuse`]; one sync per pair and library at a time;
@@ -124,19 +138,22 @@ type Walk = Arc<Vec<RemoteItem>>;
 pub(crate) struct Answering {
     /// Held while a library is walked, by library.
     walking: KeyedLocks,
-    /// Each library's last walk, and when it was made.
-    walks: parking_lot::Mutex<HashMap<String, (Instant, Walk)>>,
+    /// Each library's last walk, when it was made, and when it began on
+    /// the changes' counter.
+    walks: parking_lot::Mutex<HashMap<String, Stamped<Walk>>>,
     /// Each library's shows and artists as last walked, by library, then
     /// by item: reused while its listing says the same, for up to
     /// [`BRANCH_KEPT_FOR`]. Kept in memory only: a restart walks each
     /// library whole once.
-    branches: parking_lot::Mutex<HashMap<String, HashMap<String, Branch>>>,
+    branches: parking_lot::Mutex<HashMap<String, HashMap<String, Stamped<Branch>>>>,
     /// Held while a pair's sync of a library is answered, by pair and
     /// library: its kept state is read and written by one at a time.
     syncing: KeyedLocks,
     /// Each pair's buckets, by its server id: images, then assertions,
     /// with the sizes they were made at.
     asks: parking_lot::Mutex<HashMap<String, Arc<PairBuckets>>>,
+    /// What changed in Plex, which the kept walks are checked against.
+    changes: Arc<Changes>,
 }
 
 /// A pair's buckets, and what they were made as: a change of a burst
@@ -227,33 +244,90 @@ impl Answering {
         }
     }
 
-    /// The walk of `library` made within `reuse`, if there is one.
-    fn reused(&self, library: &str, reuse: Duration) -> Option<Walk> {
+    /// Its kept walks go out of date as `changes` says.
+    pub(super) fn follow(&mut self, changes: Arc<Changes>) {
+        self.changes = changes;
+    }
+
+    /// The walk of `library` made within `reuse`, if there is one and its
+    /// section did not change since it began.
+    fn reused(&self, library: &LibraryId, reuse: Duration) -> Option<Walk> {
+        let tags = crate::catalog::meta::section_tags(library);
         self.walks
             .lock()
-            .get(library)
-            .filter(|(at, _)| at.elapsed() < reuse)
-            .map(|(_, walk)| walk.clone())
+            .get(&library.to_string())
+            .filter(|walk| walk.usable(&self.changes, &tags, reuse))
+            .map(|walk| walk.value.clone())
     }
 
     /// Let the walks past `reuse` go: at each replica tick, so one of a
     /// library no pair asks for again is not held.
     pub(super) fn prune_walks(&self, reuse: Duration) {
-        self.walks.lock().retain(|_, (at, _)| at.elapsed() < reuse);
+        self.walks
+            .lock()
+            .retain(|_, walk| walk.at.elapsed() < reuse);
     }
 
     /// The show or artist `item` of `library` as walked, if it is not
-    /// older than [`BRANCH_KEPT_FOR`] at `now` and its listing still says
-    /// `listing`.
-    fn branch(&self, library: &str, item: &str, listing: &Listing, now: Instant) -> Option<Branch> {
+    /// older than [`BRANCH_KEPT_FOR`] at `now` ([`BRANCH_KEPT_WHILE_DOWN`]
+    /// while its Plex server's event stream is not up), its listing still
+    /// says `listing`, and neither it nor anything under it changed in
+    /// Plex since it was walked.
+    fn branch(
+        &self,
+        library: &str,
+        item: &str,
+        listing: &Listing,
+        now: Instant,
+    ) -> Option<Stamped<Branch>> {
+        let tags = branch_tags(item);
+        let kept_for = match tags.iter().find_map(|tag| match tag {
+            Tag::Server(server) => Some(server),
+            _ => None,
+        }) {
+            Some(server) if self.changes.following(server) => BRANCH_KEPT_FOR,
+            _ => BRANCH_KEPT_WHILE_DOWN,
+        };
         self.branches
             .lock()
             .get(library)?
             .get(item)
             .filter(|b| {
-                b.listing == *listing && now.saturating_duration_since(b.at) < BRANCH_KEPT_FOR
+                b.value.listing == *listing && b.usable_at(&self.changes, &tags, now, kept_for)
             })
             .cloned()
+    }
+
+    /// Keep `walked` as `library`'s shows and artists; then, past `most`
+    /// items kept across every library, let go of those walked longest
+    /// ago until within it. A branch let go is walked again when asked.
+    fn keep_branches(&self, library: &str, walked: HashMap<String, Stamped<Branch>>, most: usize) {
+        let mut branches = self.branches.lock();
+        branches.insert(library.to_owned(), walked);
+        let size = |b: &Stamped<Branch>| b.value.items.len();
+        let mut kept: usize = branches.values().flat_map(|b| b.values()).map(size).sum();
+        if kept <= most {
+            return;
+        }
+        let mut oldest: Vec<(Instant, String, String, usize)> = branches
+            .iter()
+            .flat_map(|(library, items)| {
+                items
+                    .iter()
+                    .map(move |(id, b)| (b.at, library.clone(), id.clone(), size(b)))
+            })
+            .collect();
+        oldest.sort_by_key(|(at, ..)| *at);
+        for (_, library, id, items) in oldest {
+            if kept <= most {
+                break;
+            }
+            if let Some(of) = branches.get_mut(&library) {
+                of.remove(&id);
+            }
+            kept -= items;
+        }
+        branches.retain(|_, items| !items.is_empty());
     }
 
     /// Let go the libraries whose every kept show and artist is past
@@ -277,6 +351,27 @@ impl Answering {
                 .all(|bucket| bucket.full(now))
         });
     }
+}
+
+/// What a show's or artist's walk reads: the item, what is under it (an
+/// episode's or an album's event names its show or artist by the items
+/// kept, [`spoolframe_plex::events::Parents`]) and its server. Not its
+/// section, which Plex's idle rescans would drop it with every half
+/// hour: its listing ([`Listing`]) is checked first, and covers an event
+/// missed too.
+fn branch_tags(item: &str) -> Vec<Tag> {
+    let Ok(id) = item.parse::<spoolframe_types::MediaId>() else {
+        return Vec::new();
+    };
+    if id.namespace() != spoolframe_types::Namespace::Plex {
+        return Vec::new();
+    }
+    let (server, local) = crate::catalog::ids::media_local(&id);
+    vec![
+        Tag::item(server, local.key()),
+        Tag::children(server, local.key()),
+        Tag::server(server),
+    ]
 }
 
 fn library_kind(kind: LibraryKind) -> RemoteLibraryKind {
@@ -374,31 +469,49 @@ impl Federation {
     async fn walked(&self, library: &LibraryId) -> Result<Walk, CatalogError> {
         let key = library.to_string();
         let _walking = self.answering.walking.lock(&key).await;
-        if let Some(walk) = self.answering.reused(&key, self.limits().walk_reuse) {
+        if let Some(walk) = self.answering.reused(library, self.limits().walk_reuse) {
             return Ok(walk);
         }
-        let walk = Arc::new(self.walk(library).await?);
+        // Its age counts from its start, as its stamp does: never kept
+        // past what a change is remembered.
+        let (at, began) = (Instant::now(), self.answering.changes.stamp());
+        let walk = Arc::new(self.walk_chunks(library, at).await?);
         self.answering
             .walks
             .lock()
-            .insert(key, (Instant::now(), walk.clone()));
+            .insert(key, Stamped::new(at, began, walk.clone()));
         Ok(walk)
     }
 
-    /// Every item of `library` as federation/1 carries it: its top-level
-    /// items, a show's seasons and episodes, an artist's albums and their
-    /// tracks.
+    /// [`Federation::walk_chunks`] now, as one list: for tests.
+    #[cfg(test)]
     async fn walk(&self, library: &LibraryId) -> Result<Vec<RemoteItem>, CatalogError> {
         self.walk_at(library, Instant::now()).await
     }
 
-    /// [`Federation::walk`] at `now`: what a kept show's or artist's age
-    /// is judged by.
+    /// [`Federation::walk_chunks`] at `now`, as one list: for tests.
+    #[cfg(test)]
     async fn walk_at(
         &self,
         library: &LibraryId,
         now: Instant,
     ) -> Result<Vec<RemoteItem>, CatalogError> {
+        Ok(self
+            .walk_chunks(library, now)
+            .await?
+            .iter()
+            .cloned()
+            .collect())
+    }
+
+    /// Every item of `library` as federation/1 carries it: its top-level
+    /// items, a show's seasons and episodes, an artist's albums and their
+    /// tracks. `now` is what a kept show's or artist's age is judged by.
+    async fn walk_chunks(
+        &self,
+        library: &LibraryId,
+        now: Instant,
+    ) -> Result<Chunked, CatalogError> {
         // The external ids kept, read once for the walk; those read anew
         // are kept at its end, together.
         let mut ids = Ids {
@@ -425,7 +538,7 @@ impl Federation {
         library: &LibraryId,
         ids: &mut Ids,
         now: Instant,
-    ) -> Result<Vec<RemoteItem>, CatalogError> {
+    ) -> Result<Chunked, CatalogError> {
         // The top of the library, with what its listing says of each to
         // sort and filter by.
         let mut top = Vec::new();
@@ -451,13 +564,16 @@ impl Federation {
                 break;
             }
         }
-        let mut walked = Vec::new();
+        // Each kept show or artist is shared as its own chunk; the items
+        // between them are a chunk each run.
+        let mut walked = Chunked::new();
+        let mut leaves = Vec::new();
         // The shows and artists of this walk, kept for the next: those no
         // longer listed are not, so the map holds what the library has.
         let mut branches = HashMap::new();
         for (item, facts) in top {
             if !matches!(item, Item::Show(_) | Item::Artist(_)) {
-                walked.push(self.leaf(&item, &facts, ids).await?);
+                leaves.push(self.leaf(&item, &facts, ids).await?);
                 continue;
             }
             let id = item.id().to_string();
@@ -468,19 +584,24 @@ impl Federation {
             };
             let branch = match self.answering.branch(&ids.library, &id, &listing, now) {
                 Some(branch) => branch,
-                None => Branch {
-                    items: self.branch(&item, &facts, ids).await?.into(),
-                    listing,
-                    at: now,
-                },
+                None => {
+                    let stamp = self.answering.changes.stamp();
+                    // Kept for hours: built from no reply answered stale.
+                    let read = crate::catalog::replies::fresh_only(self.branch(&item, &facts, ids));
+                    let branch = Branch {
+                        items: read.await?.into(),
+                        listing,
+                    };
+                    Stamped::new(now, stamp, branch)
+                }
             };
-            walked.extend(branch.items.iter().cloned());
+            walked.push(std::mem::take(&mut leaves).into());
+            walked.push(branch.value.items.clone());
             branches.insert(id, branch);
         }
+        walked.push(leaves.into());
         self.answering
-            .branches
-            .lock()
-            .insert(ids.library.clone(), branches);
+            .keep_branches(&ids.library, branches, self.limits().branch_items);
         Ok(walked)
     }
 
@@ -642,7 +763,7 @@ impl Federation {
         Ok(SyncAnswer {
             mode: SyncMode::Changes,
             cursor,
-            items: Arc::new(changed),
+            items: Arc::new(changed.into()),
             removed,
         })
     }
@@ -972,6 +1093,32 @@ impl Federation {
 mod tests {
     use super::*;
 
+    /// Every cache that follows Plex's changes keeps an entry, from its
+    /// read's start, no longer than [`LONGEST_KEPT`], which a change is
+    /// remembered past: else an entry could outlive the change that made
+    /// it out of date, and be used again. A walk's reuse set higher is
+    /// held to it.
+    ///
+    /// [`LONGEST_KEPT`]: spoolframe_plex::changes::LONGEST_KEPT
+    #[test]
+    fn no_cache_keeps_an_entry_past_what_a_change_is_remembered() {
+        use crate::catalog::{meta, replies};
+        use spoolframe_plex::changes::{FORGOTTEN_AFTER, LONGEST_KEPT};
+        let walk_reuse = Duration::from_secs(crate::config::FederationConfig::MAX_WALK_REUSE_SECS);
+        for (what, kept) in [
+            ("a walk reused", walk_reuse),
+            ("a reply", replies::KEPT_FOR),
+            ("a stale reply", replies::STALE_FOR),
+            ("a missing reply", replies::MISSING_FOR),
+            ("a meta walk", meta::WALK_KEPT_FOR),
+            ("a stale meta walk", meta::WALK_STALE_FOR),
+            ("a Plex item", spoolframe_plex::ITEMS_KEPT_FOR),
+        ] {
+            assert!(kept <= LONGEST_KEPT, "{what}: {kept:?}");
+        }
+        assert!(LONGEST_KEPT < FORGOTTEN_AFTER);
+    }
+
     /// A pair's images come in a burst of the bucket's size, then at its
     /// pace; each pair has its own, and its assertions are paced apart.
     #[test]
@@ -1095,6 +1242,22 @@ mod tests {
             .collect()
     }
 
+    /// Past the most items kept walked, a show and an artist are let go,
+    /// and walked again at the next walk.
+    #[tokio::test]
+    async fn shows_past_the_most_kept_are_walked_again() {
+        let (_store, catalog, federation, library) = branching("fed-walk-budget").await;
+        federation.set_limits(Limits {
+            branch_items: 0,
+            ..Limits::default()
+        });
+        federation.walk(&library).await.unwrap();
+        assert!(asked_of(&catalog).contains("plex:show:10"));
+        federation.walk(&library).await.unwrap();
+        assert!(asked_of(&catalog).contains("plex:show:10"), "kept");
+        assert!(federation.answering.branches.lock().is_empty());
+    }
+
     /// A show and an artist whose listing says the same as at the last
     /// walk are sent as walked then: nothing of them is read again.
     #[tokio::test]
@@ -1147,7 +1310,10 @@ mod tests {
     /// one episode reaches the pairs within it.
     #[tokio::test]
     async fn a_kept_show_or_artist_is_read_again_past_its_age() {
-        let (_store, catalog, federation, library) = branching("fed-walk-aged").await;
+        let (_store, catalog, mut federation, library) = branching("fed-walk-aged").await;
+        let changes = Changes::new();
+        changes.set_following("plex", true);
+        federation.answering.follow(changes);
         let now = Instant::now();
         let first = federation.walk_at(&library, now).await.unwrap();
         catalog.take_every_call();
@@ -1162,6 +1328,146 @@ mod tests {
         assert!(asked.contains("plex:show:10"), "{asked:?}");
         assert!(asked.contains("plex:artist:30"), "{asked:?}");
         assert_eq!(past, first);
+    }
+
+    /// RFC-007: while its Plex server's event stream is down, a kept show
+    /// or artist is reused only as long as the replies it was built from
+    /// are used as they are: no change would drop it. Once the stream is
+    /// up, for [`BRANCH_KEPT_FOR`].
+    #[tokio::test]
+    async fn while_the_stream_is_down_a_kept_show_is_reused_only_within_today_s_limit() {
+        let (_store, catalog, mut federation, library) = branching("fed-walk-down").await;
+        let changes = Changes::new();
+        federation.answering.follow(changes.clone());
+        let now = Instant::now();
+        federation.walk_at(&library, now).await.unwrap();
+        catalog.take_every_call();
+        let within = now + BRANCH_KEPT_WHILE_DOWN - Duration::from_secs(1);
+        federation.walk_at(&library, within).await.unwrap();
+        assert_eq!(asked_of(&catalog), HashSet::new());
+        let past = now + BRANCH_KEPT_WHILE_DOWN;
+        federation.walk_at(&library, past).await.unwrap();
+        let asked = asked_of(&catalog);
+        assert!(asked.contains("plex:show:10"), "{asked:?}");
+        assert!(asked.contains("plex:artist:30"), "{asked:?}");
+        changes.set_following("plex", true);
+        federation
+            .walk_at(&library, past + BRANCH_KEPT_WHILE_DOWN)
+            .await
+            .unwrap();
+        assert_eq!(asked_of(&catalog), HashSet::new(), "the stream is up");
+        changes.set_following("plex", false);
+        federation
+            .walk_at(&library, past + BRANCH_KEPT_WHILE_DOWN)
+            .await
+            .unwrap();
+        assert!(asked_of(&catalog).contains("plex:show:10"), "down again");
+    }
+
+    /// A kept show or artist is built from fresh reads only: no reply
+    /// answered stale, up to ten minutes old, is kept for hours with it.
+    #[tokio::test]
+    async fn a_kept_show_or_artist_is_read_fresh_only() {
+        let (_store, catalog, federation, library) = branching("fed-walk-fresh").await;
+        federation.walk(&library).await.unwrap();
+        let fresh: HashSet<String> = catalog
+            .take_fresh_calls()
+            .into_iter()
+            .map(|(_, id)| id.to_string())
+            .collect();
+        for id in ["plex:show:10", "plex:artist:30"] {
+            assert!(fresh.contains(id), "{id} not read fresh: {fresh:?}");
+        }
+    }
+
+    /// RFC-007: an episode edited in Plex drops its show's kept walk at
+    /// once, by the show's `children` tag; the artist's stays kept.
+    #[tokio::test]
+    async fn a_change_under_a_kept_show_reads_it_again_at_once() {
+        let (_store, catalog, mut federation, library) = branching("fed-walk-event").await;
+        let changes = Changes::new();
+        federation.answering.follow(changes.clone());
+        let now = Instant::now();
+        federation.walk_at(&library, now).await.unwrap();
+        catalog.take_every_call();
+        changes.touch([Tag::item("plex", "11"), Tag::children("plex", "10")]);
+        federation.walk_at(&library, now).await.unwrap();
+        let asked = asked_of(&catalog);
+        assert!(asked.contains("plex:show:10"), "{asked:?}");
+        assert!(!asked.contains("plex:artist:30"), "{asked:?}");
+    }
+
+    /// A change of a kept show's section alone (another item edited, or a
+    /// rescan) leaves the show kept: its listing and its own tags say
+    /// whether it changed.
+    #[tokio::test]
+    async fn a_change_in_a_kept_show_s_section_leaves_it_kept() {
+        let (_store, catalog, mut federation, library) = branching("fed-walk-section").await;
+        let changes = Changes::new();
+        federation.answering.follow(changes.clone());
+        let now = Instant::now();
+        federation.walk_at(&library, now).await.unwrap();
+        catalog.take_every_call();
+        changes.touch([Tag::item("plex", "99"), Tag::section("plex", "1")]);
+        federation.walk_at(&library, now).await.unwrap();
+        let asked = asked_of(&catalog);
+        assert!(!asked.contains("plex:show:10"), "{asked:?}");
+        assert!(!asked.contains("plex:artist:30"), "{asked:?}");
+    }
+
+    /// Plex rescans each section every 20 to 45 minutes. One that finds
+    /// nothing changes nothing: the library's walk and its kept shows and
+    /// artists are reused through it.
+    #[tokio::test]
+    async fn a_rescan_that_changes_nothing_leaves_the_walks_kept() {
+        use spoolframe_plex::events::{Follower, Frames, read};
+        const SCAN: &str = include_str!("../../../spoolframe-plex/src/events/fixtures/scan.sse");
+        let (_store, catalog, mut federation, library) = branching("fed-walk-rescan").await;
+        let changes = Changes::new();
+        federation.answering.follow(changes.clone());
+        let now = Instant::now();
+        let first = federation.walked(&library).await.unwrap();
+        federation.walk_at(&library, now).await.unwrap();
+        catalog.take_every_call();
+        // The fixture's scan, of section 1, without its items.
+        let rescan: String = SCAN
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .split("\n\n")
+            .filter(|frame| frame.contains("event: activity"))
+            .map(|frame| {
+                format!(
+                    "{}\n\n",
+                    frame.replace(r#""librarySectionID":"3""#, r#""librarySectionID":"1""#)
+                )
+            })
+            .collect();
+        let mut follower = Follower::new("plex");
+        for frame in Frames::default().push(rescan.as_bytes()).unwrap() {
+            changes.touch(follower.follow(&read(&frame).unwrap(), None));
+        }
+        let again = federation.walked(&library).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &again), "the library walked again");
+        federation.walk_at(&library, now).await.unwrap();
+        let asked = asked_of(&catalog);
+        assert!(!asked.contains("plex:show:10"), "{asked:?}");
+    }
+
+    /// RFC-007: a library's walk is reused within its minute until its
+    /// section changes; then the next sync walks it again.
+    #[tokio::test]
+    async fn a_library_walk_is_not_reused_once_its_section_changed() {
+        let (_store, _catalog, mut federation, library) = branching("fed-walked-event").await;
+        let changes = Changes::new();
+        federation.answering.follow(changes.clone());
+        let first = federation.walked(&library).await.unwrap();
+        let again = federation.walked(&library).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &again), "reused");
+        changes.touch([Tag::section("plex", "1")]);
+        let after = federation.walked(&library).await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &after), "walked again");
     }
 
     /// A show no longer listed is not kept past the walk that found it
@@ -1349,14 +1655,18 @@ mod tests {
         let old = Instant::now()
             .checked_sub(Limits::default().walk_reuse + Duration::from_secs(1))
             .expect("the clock is past it");
-        answering
-            .walks
-            .lock()
-            .insert("plex:1".into(), (old, Walk::default()));
-        answering
-            .walks
-            .lock()
-            .insert("plex:2".into(), (Instant::now(), Walk::default()));
+        answering.walks.lock().insert(
+            "plex:1".into(),
+            Stamped::new(old, spoolframe_plex::Stamp::default(), Walk::default()),
+        );
+        answering.walks.lock().insert(
+            "plex:2".into(),
+            Stamped::new(
+                Instant::now(),
+                spoolframe_plex::Stamp::default(),
+                Walk::default(),
+            ),
+        );
         answering.prune_walks(Limits::default().walk_reuse);
         let left: Vec<String> = answering.walks.lock().keys().cloned().collect();
         assert_eq!(left, ["plex:2"]);

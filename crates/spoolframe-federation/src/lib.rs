@@ -221,6 +221,70 @@ fn not_answered() -> spoolframe_protocol::Error {
     }
 }
 
+/// Items in order, in shared chunks: a library's walk holds each kept
+/// show or artist as the chunk it was kept as, so a walk that reuses it
+/// shares it rather than copying it. Two are equal when their items are,
+/// however they are cut.
+#[derive(Debug, Clone, Default)]
+pub struct Chunked {
+    chunks: Vec<Arc<[RemoteItem]>>,
+    len: usize,
+}
+
+impl Chunked {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `chunk` after the items so far. An empty one is not kept.
+    pub fn push(&mut self, chunk: Arc<[RemoteItem]>) {
+        if !chunk.is_empty() {
+            self.len += chunk.len();
+            self.chunks.push(chunk);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Every item, in order.
+    pub fn iter(&self) -> impl Iterator<Item = &RemoteItem> + '_ {
+        self.chunks.iter().flat_map(|chunk| chunk.iter())
+    }
+
+    /// The chunks, in order.
+    pub fn chunks(&self) -> &[Arc<[RemoteItem]>] {
+        &self.chunks
+    }
+}
+
+impl PartialEq for Chunked {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.iter().eq(other.iter())
+    }
+}
+
+impl Eq for Chunked {}
+
+impl From<Vec<RemoteItem>> for Chunked {
+    fn from(items: Vec<RemoteItem>) -> Self {
+        let mut chunked = Self::new();
+        chunked.push(items.into());
+        chunked
+    }
+}
+
+impl FromIterator<RemoteItem> for Chunked {
+    fn from_iter<I: IntoIterator<Item = RemoteItem>>(items: I) -> Self {
+        items.into_iter().collect::<Vec<_>>().into()
+    }
+}
+
 /// A whole answer to a [`SyncLibrary`], before it is paged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncAnswer {
@@ -230,7 +294,7 @@ pub struct SyncAnswer {
     /// Added or changed items; every item, for a snapshot. Shared: a
     /// snapshot is the server's walk of the library, one copy for every
     /// request of it in hand.
-    pub items: Arc<Vec<RemoteItem>>,
+    pub items: Arc<Chunked>,
     /// Ids of items gone since the cursor.
     pub removed: Vec<String>,
 }

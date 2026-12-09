@@ -552,6 +552,31 @@ mod tests {
         }
     }
 
+    /// RFC-007: a paired server's session, of either token, cannot flush
+    /// what was kept from Plex, not even of its own item: it is
+    /// `Unauthenticated` as for no session.
+    #[test]
+    fn a_paired_server_s_session_cannot_flush() {
+        use spoolframe_protocol::FlushTarget;
+        for scope in [TokenScope::Play, TokenScope::Download] {
+            let session = RemoteSessionUser {
+                scope,
+                ..user("p", "plex:1")
+            };
+            for target in [
+                FlushTarget::Item {
+                    id: session.item.clone(),
+                },
+                FlushTarget::Library {
+                    id: "plex:1".parse().unwrap(),
+                },
+                FlushTarget::Everything,
+            ] {
+                assert_eq!(session.allows(&Request::FlushCatalog { target }), None);
+            }
+        }
+    }
+
     /// A session works from its endpoint alone, a lifetime past its last
     /// use, and not after.
     #[test]

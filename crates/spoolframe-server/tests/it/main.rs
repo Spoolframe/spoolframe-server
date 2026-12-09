@@ -12,6 +12,7 @@ mod admission;
 mod app_passkeys;
 mod artwork;
 mod catalog;
+mod catalog_changes;
 mod cli;
 mod confirm;
 mod connection_log;

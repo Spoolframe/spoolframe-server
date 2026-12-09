@@ -2,22 +2,138 @@
 
 ## Unreleased
 
+- Added, protocol (client-visible types): feature
+  `spoolframe:catalog-changes` (`Feature::CatalogChanges`, also a new
+  case of the FFI's `Feature` enum in Kotlin and Swift), the event
+  `Event::ContentChanged { libraries, items, every_item }`, the request
+  `Request::FlushCatalog { target }` and its target
+  `FlushTarget { Item, Library, Everything, Unknown }`
+  (`#[non_exhaustive]`), in the new module `catalog_changes` with
+  `GATHERED_FOR`, `MOST_ITEMS` and `FLUSH_EVERY`. `FlushCatalog` answers
+  `Done`; there is no new reply.
+- Added, server: an app with `spoolframe:catalog-changes` is told what
+  changed in Plex. After a Plex event or a flush, the server waits one
+  second and then sends one `ContentChanged`. It names the libraries
+  that changed, if the person may see them, and the items that changed,
+  if the server sent the app their details and the person may still see
+  their library. If a whole Plex server changed, or
+  more than 200 items, it says `every_item` instead of the items. Paired
+  servers get nothing, and an app without the feature gets nothing new.
+  Who may see what is checked when each event is sent, not at the
+  person's last request: an admin made a consumer, a profile locked by
+  its PIN on the device, and a library that is no longer served get
+  nothing. A change of a whole Plex server goes only to apps whose
+  person sees one of its libraries. An app that does not read its
+  events for a while (more than 32 events wait) is not left without
+  word: the `ContentChanged` events that could not wait are sent as one
+  with `every_item` and their libraries, when it reads again.
+- Added, server: `FlushCatalog` drops what the server kept from Plex of
+  one item, one library or everything, so the next read asks Plex. A
+  person may flush an item or a library that they see. Only an admin may
+  flush everything; that also forgets which images may be served, but
+  keeps the image files, and goes in the audit list. One account may
+  flush once in 10 seconds. A second flush gets `RateLimited` with the
+  time to wait. A flush of an item that was not found a short time ago
+  asks Plex again before it says `NotFound`. That flush uses the
+  account's turn even when it says `NotFound`, and drops nothing that
+  other people are served: only an item that is found and that the
+  person sees is dropped. The server remembers at most 50,000 changes;
+  past that, it treats each Plex server they name as changed. There is
+  no SDK call or app control for it.
+- Added, server: metrics `spoolframe_plex_flushes_total` (by `target` and
+  `outcome`), `spoolframe_plex_changes_told_total` and
+  `spoolframe_plex_changes_told_capped_total`. They show no item, title
+  or library.
+- Changed, SDK: with the catalog cache on, `ContentChanged` marks only
+  the entries it names as stale, and the meta libraries for a named
+  library. Home is marked only when the event names a library, sets
+  `every_item`, or names no item; an event that names only items does
+  not mark Home. It forgets nothing. An entry that a screen is watching
+  is read again at once: its session has `catalog_changes()` open and
+  read the entry in the last 5 minutes. Only the 20 entries read most
+  recently are read again at once, at most 4 at a time, so a reconnect
+  or `every_item` does not send thousands of reads. `CatalogChanged`
+  comes only when the new answer is different. Other entries are read
+  again the next time they are read. When the link to a server with the feature comes
+  back after a drop, the SDK marks all entries of that server as stale,
+  because it did not get the events sent while it was away. This also
+  happens when the link was replaced, for example after
+  `set_server_addresses`. A re-read that the server answers with
+  `NotFound` removes the entry and sends `CatalogChanged`, so the screen
+  reads it again and gets the error. A first read that was on the way
+  when a change came is read again at once if a screen is watching.
+  An `every_item` event that names no library (a server whose
+  libraries are not chosen) marks every library page. A resume of a
+  profile, or signing in again as the same user with the same role,
+  keeps that user's entries: they are read again with the newest
+  session's token. A new user here, or a change of role, removes them.
+  A re-read that fails for another reason is tried once more 5 seconds
+  later, if a screen still shows the entry. The SDK
+  names the feature by default; with an older server it works as before. Kotlin and Swift get no new call:
+  `watch_catalog()` already gives `CatalogChanged`.
 - Changed, server: `spoolframe_client_request_duration_seconds` has a
   new bucket at 0.15 s, between 0.1 s and 0.25 s. Browse, details,
   episodes and home must answer 95 % of requests in less than 150 ms,
   and this bucket measures that.
+- Changed, server: the server now follows each Plex server's event
+  stream. When Plex says that an item, a show's episodes or a library
+  changed, the server reads only those things again on the next read.
+  Before, an edit, an add or a delete could take up to 10 minutes to
+  show. Everything else stays cached. The time limits are the same as
+  before, so an event that does not arrive costs nothing. Plex does not
+  say which show or artist an episode, season or album is under, so the
+  server finds it in the items it read lately and reads that show's or
+  artist's episodes, seasons or albums again. When it has not read the
+  item lately (a new episode, or a track), it asks Plex for the item's
+  parents, then reads what is under them again. It asks for the items
+  that come within 2 seconds in one request, at most 100 in a request,
+  so a scan that adds 1,000 episodes in a minute costs 2 requests. If
+  Plex does not say the parents, it reads the library's lists again
+  instead. During a library scan, recently
+  added, people and the library's list are read again once, when the
+  scan ends, and only if the scan changed an item. Plex scans each
+  library every 20 to 45 minutes, and a scan that finds nothing changes
+  nothing. A scan that sends nothing for 10 minutes counts as ended.
+  When more than 200 items of one Plex server change in a minute, the
+  server reads everything from that Plex server again, as a reconnect
+  does: once at the 201st item, and once more when the minute ends if
+  more items changed. During a scan, it does this once, when the scan
+  ends. It does not ask Plex for the parents of these items.
+  When the stream connects again, everything from that Plex server is
+  read again. A paired server's next sync also reads a changed show
+  again at once, not after 6 hours, and keeps the shows and artists
+  that did not change for those 6 hours, through the library scans.
+- Added, server: metrics for the Plex event streams.
+  `spoolframe_plex_events_total` counts events by `server` and `type`,
+  `spoolframe_plex_events_unparsed_total` counts events that did not
+  parse, `spoolframe_plex_event_stream_up` says if a stream is connected,
+  `spoolframe_plex_event_stream_reconnects_total` counts reconnects, and
+  `spoolframe_plex_event_stream_too_long_total` counts streams dropped
+  because a line or an event was longer than 1 MiB.
+  `spoolframe_plex_cache_out_of_date_total` counts cached reads that were
+  not used because an event changed them, by `tag` (`item`, `children`,
+  `section`, `recent`, `people` or `server`). They
+  show no item, title or token.
 - Changed, server: a paired server's sync reads much less from Plex. A
   show or an artist whose entry in the library's list is the same as at
   the last sync (the same details, episode or track count, and time of
   the last change in Plex) is sent as it was read then, and its seasons,
   episodes, albums and tracks are not read again. Each one is read again
   at least every 6 hours, so an edit to one episode gets to the paired
-  servers in that time. A restart reads everything once.
+  servers in that time. This is so only while the Plex server's event
+  stream is connected; while it is not, a show or an artist is used
+  again for 1 minute at most, as before. What is kept is built only
+  from fresh reads, never from a cached reply that is up to 10 minutes
+  old. A restart reads everything once.
+- Changed, server: `federation.walk_reuse_secs` is now at most 6 hours
+  (21600), not a day. A higher value is used as 6 hours. A walk kept
+  longer could outlive the record of the Plex changes that make it out
+  of date.
 - Changed, server: `spoolframe_plex_requests_total` has a new `call`
   label that says what each Plex request was for (`item`, `details`,
   `external_ids`, `items_by_id`, `children`, `episodes`, `listing`,
   `search`, `find`, `sections`, `playlists`, `image`, `artwork_check`,
-  `watch`, `preview_index`, `identity` or `other`). A query that adds
+  `watch`, `preview_index`, `identity`, `parents` or `other`). A query that adds
   the series by `server` gives the same totals as before.
 - Changed, server: `spoolframe_cache_requests_total` for the
   `plex_replies` cache has a new result, `joined`: a read that did not

@@ -1,0 +1,18 @@
+# A film's metadata refreshed (an edit), as production Plex sent it
+# (2026-12-07): structure kept; titles, ids and uuids are placeholders.
+
+event: activity
+data: {"ActivityNotification":{"event":"started","uuid":"00000000-0000-0000-0000-000000000002","Activity":{"uuid":"00000000-0000-0000-0000-000000000002","type":"library.update.item.metadata","cancellable":false,"userID":1,"title":"Title","subtitle":"","progress":0}}}
+
+event: timeline
+data: {"TimelineEntry":{"identifier":"com.plexapp.plugins.library","sectionID":"2","itemID":"1001","type":1,"title":"Title","state":5,"metadataState":"processing","updatedAt":1700000000}}
+
+event: timeline
+data: {"TimelineEntry":{"identifier":"com.plexapp.plugins.library","sectionID":"2","itemID":"1001","type":1,"title":"Title","state":4,"metadataState":"loading","updatedAt":1700000000}}
+
+event: activity
+data: {"ActivityNotification":{"event":"ended","uuid":"00000000-0000-0000-0000-000000000002","Activity":{"uuid":"00000000-0000-0000-0000-000000000002","type":"library.update.item.metadata","cancellable":false,"userID":1,"title":"Title","subtitle":"","progress":0}}}
+
+event: timeline
+data: {"TimelineEntry":{"identifier":"com.plexapp.plugins.library","sectionID":"2","itemID":"1001","type":1,"title":"Title","state":5,"updatedAt":1700000000}}
+

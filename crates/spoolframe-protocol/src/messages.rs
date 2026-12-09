@@ -1404,6 +1404,26 @@ pub enum Request {
         preferences: crate::recently_played::RecentlyPlayedPreferences,
     },
 
+    /// Drop what the server kept from Plex of `target` (feature
+    /// `spoolframe:catalog-changes`, [`crate::catalog_changes`]): `Done`.
+    /// The next read of it asks Plex; nothing is read ahead, and image
+    /// files are kept. Connections with the feature are sent
+    /// `ContentChanged` for it.
+    ///
+    /// - An item or a library the person does not see is `NotFound`.
+    /// - A target that is not a Plex item or library (a meta library, a
+    ///   paired server's, an unknown one) is `InvalidInput`.
+    /// - `Everything` from someone who is not an admin is
+    ///   `AdminRequired`.
+    /// - A second flush by the same account within
+    ///   [`crate::catalog_changes::FLUSH_EVERY`] is `RateLimited`, with
+    ///   the time to wait.
+    /// - A paired server's session is `Unauthenticated`, as every
+    ///   request outside its token's reach.
+    FlushCatalog {
+        target: crate::catalog_changes::FlushTarget,
+    },
+
     /// A request type this build does not know; answered with
     /// [`Error::Unsupported`].
     #[serde(other)]
@@ -1474,6 +1494,7 @@ impl Request {
             Request::RecentlyPlayedRow { .. }
             | Request::RecentlyPlayedPreferences
             | Request::SetRecentlyPlayedPreferences { .. } => Some(Feature::RecentlyPlayedRow),
+            Request::FlushCatalog { .. } => Some(Feature::CatalogChanges),
             Request::Hello { .. }
             | Request::AuthMethods
             | Request::LoginPassword { .. }
@@ -3084,6 +3105,29 @@ pub enum Event {
     /// where the `spoolframe:october-2026` feature is on (both sides
     /// named it).
     WatchChanged { items: Vec<MediaId> },
+    /// What the server read from Plex changed (feature
+    /// `spoolframe:catalog-changes`, [`crate::catalog_changes`]): a
+    /// Plex notification, or a `FlushCatalog`. Drop what is kept of
+    /// these, and read again what a screen shows of them:
+    ///
+    /// - `libraries`: their pages and filter values, and the meta
+    ///   libraries and Home that take them in;
+    /// - `items`: each one's details and what is under it (a show's
+    ///   seasons and episodes);
+    /// - `every_item`: every item's details, when too many changed to
+    ///   name ([`crate::catalog_changes::MOST_ITEMS`]) or a whole Plex
+    ///   server did.
+    ///
+    /// Each names only what the connection's people may see; changes
+    /// are gathered for [`crate::catalog_changes::GATHERED_FOR`] and sent
+    /// as one. Sent only where the feature is on (both sides named it).
+    ContentChanged {
+        libraries: Vec<LibraryId>,
+        items: Vec<MediaId>,
+        /// Left out when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        every_item: bool,
+    },
     /// An event type this build does not know; ignore it.
     #[serde(other)]
     Unknown,

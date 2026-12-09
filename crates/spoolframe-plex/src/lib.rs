@@ -11,11 +11,14 @@
 pub mod account;
 mod bif;
 mod browse;
+pub mod changes;
 pub mod check;
 mod convert;
+pub mod events;
 pub mod gdm;
 pub mod inspect;
 mod kept;
+pub mod listen;
 pub mod paths;
 pub mod playlists;
 mod redirect;
@@ -43,8 +46,10 @@ use spoolframe_types::{
 };
 use url::Url;
 
+pub use crate::changes::{Changes, Stamp, Stamped, Tag, TagKind};
 pub use crate::check::{Failures, LibraryPaths, Scope};
-pub use crate::kept::KeptItems;
+pub use crate::kept::{KEPT_FOR as ITEMS_KEPT_FOR, KeptItems};
+pub use crate::listen::{EventCounts, EventStats, KeptLink, Listener, StreamTarget};
 pub use crate::paths::{PathMap, PathMapping};
 pub use crate::stats::{Called, RequestCounts, RequestStats};
 pub use crate::watch::PlexWatch;
@@ -88,7 +93,7 @@ pub mod fuzzing {
 /// How long one PMS call may take. Browsing waits on it, so a stuck PMS
 /// should fail fast rather than hang the client.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A [`Catalog`] backed by a Plex Media Server.
 pub struct PlexCatalog {
@@ -124,6 +129,52 @@ pub struct PlexCatalog {
     /// The items read lately ([`kept`]), shared with the views of it:
     /// each view checks it serves an item's section before it uses one.
     items: Arc<KeptItems>,
+    /// Which server this is, and what changed on it ([`changes`]).
+    source: Source,
+}
+
+/// What the server calls its first Plex server, whose ids carry no
+/// server: a catalog is that one until it is told otherwise
+/// ([`PlexCatalog::following`]).
+pub const FIRST_SERVER: &str = "plex";
+
+/// A Plex server as the caches tag what they read from it: its id, and
+/// the table of what changed ([`changes`]).
+#[derive(Debug, Clone)]
+pub(crate) struct Source {
+    pub(crate) changes: Arc<Changes>,
+    pub(crate) server: Arc<str>,
+}
+
+impl Default for Source {
+    fn default() -> Self {
+        Self {
+            changes: Changes::new(),
+            server: FIRST_SERVER.into(),
+        }
+    }
+}
+
+impl Source {
+    pub(crate) fn item(&self, key: &str) -> Tag {
+        Tag::item(&self.server, key)
+    }
+
+    pub(crate) fn section(&self, key: &str) -> Tag {
+        Tag::section(&self.server, key)
+    }
+
+    /// `tag`, and this server's own: what a read of it under `tag` was
+    /// built from.
+    pub(crate) fn with_server(&self, tag: Tag) -> [Tag; 2] {
+        [tag, Tag::server(&self.server)]
+    }
+
+    /// Whether what was read from this server as a whole, as stamped, may
+    /// be used.
+    pub(crate) fn whole_fresh(&self, stamp: Stamp) -> bool {
+        self.changes.fresh(stamp, &[Tag::server(&self.server)])
+    }
 }
 
 /// An item fetched by ID: as Plex sent it, converted, and the library it
@@ -209,9 +260,16 @@ impl PlexCatalog {
     pub fn new(base: Url, token: Option<String>) -> Result<Self, CatalogError> {
         let base = base.as_str().trim_end_matches('/').to_owned();
         let hosts = redirect::Outside::default();
+        // One table of changes for the items kept and everything else: a
+        // change goes to both, though nothing follows the catalog.
+        let source = Source::default();
         Ok(Self {
-            http: http_client(&base, None)?,
-            outside: http_client(&base, Some(redirect::PublicOnly(hosts)))?,
+            http: http_client(&base, None, Some(REQUEST_TIMEOUT))?,
+            outside: http_client(
+                &base,
+                Some(redirect::PublicOnly(hosts)),
+                Some(REQUEST_TIMEOUT),
+            )?,
             hosts,
             base,
             token,
@@ -220,8 +278,89 @@ impl PlexCatalog {
             stats: Arc::default(),
             sorting: Arc::default(),
             facets: Arc::new(tokio::sync::Semaphore::new(browse::FACETS_AT_ONCE)),
-            items: Arc::default(),
+            items: Arc::new(KeptItems::of(kept::DEFAULT_BYTES, source.clone())),
+            source,
         })
+    }
+
+    /// This catalog is the server's Plex server `server`, and what it
+    /// keeps goes out of date as `changes` says (RFC-007). Before any view
+    /// is made of it: its caches are made anew, for that server.
+    pub fn following(mut self, changes: Arc<Changes>, server: &str) -> Self {
+        self.source = Source {
+            changes,
+            server: server.into(),
+        };
+        self.items = Arc::new(KeptItems::of(self.items.limit(), self.source.clone()));
+        self.sorting = Arc::default();
+        self
+    }
+
+    /// The table of what changed that this catalog's caches follow.
+    pub fn changes(&self) -> &Arc<Changes> {
+        &self.source.changes
+    }
+
+    /// The server's id for this Plex server, as its caches tag it.
+    pub fn server_id(&self) -> &str {
+        &self.source.server
+    }
+
+    /// What this catalog's event stream is opened with.
+    pub fn stream_target(&self) -> StreamTarget {
+        StreamTarget {
+            server: self.source.server.to_string(),
+            base: self.base.clone(),
+            token: self.token.clone(),
+            changes: Arc::downgrade(&self.source.changes),
+        }
+    }
+
+    /// The parent and grandparent keys of each of `keys` Plex has, in one
+    /// request, each noted in the items kept: what a Plex event names no
+    /// parent of ([`events::Orphan`]). A key Plex does not list is left
+    /// out; a key not a number is not asked.
+    pub(crate) async fn read_parents(
+        &self,
+        keys: &[&str],
+    ) -> Result<HashMap<String, Vec<String>>, CatalogError> {
+        let keys: Vec<&str> = keys
+            .iter()
+            .copied()
+            .filter(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+            .collect();
+        if keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let call =
+            Call::get(format!("/library/metadata/{}", keys.join(","))).named(Called::Parents);
+        let container = match self.fetch(&call).await {
+            Err(CatalogError::NotFound(_)) => return Ok(HashMap::new()),
+            read => read?,
+        };
+        let mut found = HashMap::new();
+        for m in container.metadata {
+            let parents: Vec<String> = [m.parent_rating_key, m.grandparent_rating_key]
+                .into_iter()
+                .flatten()
+                .filter(|k| !k.is_empty())
+                .collect();
+            if parents.is_empty() {
+                continue;
+            }
+            self.items.note_parent_keys(&m.rating_key, &parents);
+            found.insert(m.rating_key, parents);
+        }
+        Ok(found)
+    }
+
+    /// Whether `target` is this server's stream: the same id, address,
+    /// token and table of changes. A listener of it serves this catalog.
+    pub fn same_stream(&self, target: &StreamTarget) -> bool {
+        *self.source.server == *target.server
+            && self.base == target.base
+            && self.token == target.token
+            && std::ptr::eq(Arc::as_ptr(&self.source.changes), target.changes.as_ptr())
     }
 
     /// An image's redirect off the PMS may go to any host, over HTTP too:
@@ -231,8 +370,12 @@ impl PlexCatalog {
     #[must_use]
     pub fn reaching_inner_hosts(mut self) -> Self {
         self.hosts = redirect::Outside { inner: true };
-        self.outside = http_client(&self.base, Some(redirect::PublicOnly(self.hosts)))
-            .expect("the client was built once already");
+        self.outside = http_client(
+            &self.base,
+            Some(redirect::PublicOnly(self.hosts)),
+            Some(REQUEST_TIMEOUT),
+        )
+        .expect("the client was built once already");
         self
     }
 
@@ -257,6 +400,7 @@ impl PlexCatalog {
             sorting: self.sorting.clone(),
             facets: self.facets.clone(),
             items: self.items.clone(),
+            source: self.source.clone(),
         }
     }
 
@@ -319,6 +463,13 @@ impl PlexCatalog {
     /// when Plex does not say.
     pub async fn section_of(&self, id: &MediaId) -> Result<Option<String>, CatalogError> {
         Ok(self.unrestricted().metadata(id, false).await?.section)
+    }
+
+    /// The key of the section `id` is in, as Plex said when a read since
+    /// the catalog was made last met it ([`KeptItems::section_of`]):
+    /// Plex is not asked. `None` for one not met.
+    pub fn known_section_of(&self, id: &MediaId) -> Option<String> {
+        Some(self.items.section_of(id.key())?.0)
     }
 
     /// Where the PMS is reached, as configured: no token, no trailing
@@ -560,6 +711,9 @@ impl PlexCatalog {
             .library_section_id
             .clone()
             .or(container.library_section_id);
+        if let Some(section) = &section {
+            self.items.note_section(id.key(), section);
+        }
         if !self.serves(section.as_ref()) {
             return Err(CatalogError::NotServed(id.to_string()));
         }
@@ -871,15 +1025,20 @@ impl PlexCatalog {
 /// (PX-09 B-2): reqwest keeps custom headers across hosts, so one would
 /// hand X-Plex-Token to wherever a PMS, or whoever answers as one,
 /// points. An image's are followed by hand ([`redirect`]), those off the
-/// PMS with a client whose names `resolver` resolves.
-fn http_client(
+/// PMS with a client whose names `resolver` resolves. A request takes
+/// at most `timeout` whole; with none, as long as it lasts (an event
+/// stream), its connection still within [`CONNECT_TIMEOUT`].
+pub(crate) fn http_client(
     base: &str,
     resolver: Option<redirect::PublicOnly>,
+    timeout: Option<Duration>,
 ) -> Result<reqwest::Client, CatalogError> {
     let mut builder = reqwest::Client::builder()
-        .timeout(REQUEST_TIMEOUT)
         .connect_timeout(CONNECT_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none());
+    if let Some(timeout) = timeout {
+        builder = builder.timeout(timeout);
+    }
     if let Some(resolver) = resolver {
         builder = builder.dns_resolver(resolver);
     }
@@ -1134,6 +1293,9 @@ impl Catalog for PlexCatalog {
             .into_iter()
             .filter(|e| matches!(e, Item::Episode(e) if e.show_id == *show))
             .collect();
+        for episode in &episodes {
+            self.items.note_parents(episode);
+        }
         let numbers = listed
             .iter()
             .filter_map(|m| {

@@ -336,6 +336,9 @@ pub(crate) struct Inner {
     /// What was last noted of each profile's user ([`Client::note_user`]),
     /// by server and username: noting the same again touches no storage.
     pub(crate) noted_users: parking_lot::Mutex<HashMap<(EndpointId, String), (bool, String)>>,
+    /// Each user's newest token, by server and user id: what the catalog
+    /// cache reads its entries again with, whichever session read them.
+    pub(crate) newest_tokens: parking_lot::Mutex<HashMap<(EndpointId, String), SessionId>>,
     revisions: Mutex<HashMap<PlaybackKey, RevisionState>>,
     progress_sequences: Mutex<HashMap<PlaybackKey, RevisionState>>,
     activating: tokio::sync::Mutex<()>,
@@ -556,6 +559,7 @@ impl Client {
                 saves: Mutex::default(),
                 saving: tokio::sync::Mutex::default(),
                 noted_users: Default::default(),
+                newest_tokens: Default::default(),
                 revisions: Mutex::default(),
                 progress_sequences: Mutex::default(),
                 activating: tokio::sync::Mutex::default(),
@@ -1701,6 +1705,10 @@ impl Client {
             return Err(SdkError::NotPinned(server.to_string()));
         }
         let mut stored = session::load(storage, &server).await?;
+        let was = stored
+            .iter()
+            .find(|s| s.username == user.username)
+            .map(|s| s.admin);
         let kept = StoredSession {
             token: Some(token.0.clone()),
             username: user.username.clone(),
@@ -1739,6 +1747,18 @@ impl Client {
             remembered: Some(remembered),
             password_change_required: Arc::default(),
         };
+        // What the cache kept for this user here is read again with the
+        // newest token ([`crate::session`]'s refetch), so the same user
+        // again, a resume or a sign-in, as admin or not as before, keeps
+        // it: what they may see is the same. A user not kept here before,
+        // or whose role changed, may see otherwise: theirs is let go.
+        self.inner.newest_tokens.lock().insert(
+            (server, session.user.user_id.clone()),
+            session.token.clone(),
+        );
+        if was != Some(session.user.role == spoolframe_types::Role::Admin) {
+            session.clear_catalog(&crate::catalog_cache::Clear::Everything);
+        }
         self.inner.downloads.session_made(&session);
         Ok(session)
     }
@@ -3413,6 +3433,211 @@ mod tests {
             }
         }
         assert!(gone, "the relay left the map");
+        client.close().await;
+    }
+
+    /// A user signed in again here gets a new token: what the catalog
+    /// cache kept for them, each entry with the old session to read it
+    /// again with, is let go, and read anew with the new one.
+    #[tokio::test]
+    async fn a_session_replaced_lets_go_what_the_cache_kept_with_the_old() {
+        let storage = Arc::new(MemoryStorage::default());
+        let options = ClientOptions {
+            lan_discovery: false,
+            catalog_cache: Some(Default::default()),
+            ..ClientOptions::default()
+        };
+        let client = Client::open_with_options(storage.clone(), device(), options)
+            .await
+            .unwrap();
+        let id = SecretKey::generate().public();
+        let pinned: SavedServer = serde_json::from_value(serde_json::json!({
+            "name": "Home",
+            "endpoint_id": id.to_string(),
+        }))
+        .unwrap();
+        servers::save(storage.as_ref(), &[pinned]).await.unwrap();
+        let catalog = client.inner.catalog.clone().unwrap();
+        let scope = crate::catalog_cache::Scope {
+            server: id.to_string(),
+            user: "local:1".into(),
+        };
+        let kept = catalog
+            .read(&scope, crate::CatalogKey::Libraries, || async {
+                Ok(crate::catalog_cache::Value::Libraries(Vec::new()))
+            })
+            .await;
+        assert!(kept.is_ok());
+        let user = serde_json::from_value(serde_json::json!({
+            "user_id": "local:1",
+            "username": "sam",
+            "display_name": "Sam",
+            "role": "user",
+            "locked": false,
+            "pin": null,
+            "portable": [],
+        }))
+        .unwrap();
+        client
+            .store_session(
+                id,
+                SessionId("a-new-token".into()),
+                spoolframe_protocol::WhoAmIReply {
+                    user,
+                    can_leave: true,
+                },
+                Some(SignInMethod::Password),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(catalog.len(), 0, "kept with the old token");
+        client.close().await;
+    }
+
+    /// A profile resumed here, or signed in again as the same user with
+    /// the same role, keeps what the catalog cache kept for them: they see
+    /// the same, and the entries are read again with the newest token. A
+    /// role changed lets them go.
+    #[tokio::test]
+    async fn the_same_user_again_keeps_what_the_cache_kept_and_a_new_role_does_not() {
+        let storage = Arc::new(MemoryStorage::default());
+        let options = ClientOptions {
+            lan_discovery: false,
+            catalog_cache: Some(Default::default()),
+            ..ClientOptions::default()
+        };
+        let client = Client::open_with_options(storage.clone(), device(), options)
+            .await
+            .unwrap();
+        let id = SecretKey::generate().public();
+        let pinned: SavedServer = serde_json::from_value(serde_json::json!({
+            "name": "Home",
+            "endpoint_id": id.to_string(),
+        }))
+        .unwrap();
+        servers::save(storage.as_ref(), &[pinned]).await.unwrap();
+        let catalog = client.inner.catalog.clone().unwrap();
+        let scope = crate::catalog_cache::Scope {
+            server: id.to_string(),
+            user: "local:1".into(),
+        };
+        let store = |token: &str, role: &str, method: Option<SignInMethod>| {
+            let user = serde_json::from_value(serde_json::json!({
+                "user_id": "local:1",
+                "username": "sam",
+                "display_name": "Sam",
+                "role": role,
+                "locked": false,
+                "pin": null,
+                "portable": [],
+            }))
+            .unwrap();
+            client.store_session(
+                id,
+                SessionId(token.into()),
+                spoolframe_protocol::WhoAmIReply {
+                    user,
+                    can_leave: true,
+                },
+                method,
+                true,
+                None,
+            )
+        };
+        store("first", "user", Some(SignInMethod::Password))
+            .await
+            .unwrap();
+        let kept = catalog
+            .read(&scope, crate::CatalogKey::Libraries, || async {
+                Ok(crate::catalog_cache::Value::Libraries(Vec::new()))
+            })
+            .await;
+        assert!(kept.is_ok());
+        store("resumed", "user", None).await.unwrap();
+        assert_eq!(catalog.len(), 1, "a resume let it go");
+        store("again", "user", Some(SignInMethod::Password))
+            .await
+            .unwrap();
+        assert_eq!(catalog.len(), 1, "the same user again let it go");
+        assert_eq!(
+            client
+                .inner
+                .newest_tokens
+                .lock()
+                .get(&(id, "local:1".to_owned())),
+            Some(&SessionId("again".into()))
+        );
+        store("admin", "admin", None).await.unwrap();
+        assert_eq!(catalog.len(), 0, "kept across a change of role");
+        client.close().await;
+    }
+
+    /// A session kept by the app after its user signed in again here (a
+    /// sign-out, then a sign-in): a read it makes that the cache cannot
+    /// answer asks with its own token, never the newer session's, so a
+    /// revoked one is refused as it is uncached (review of PR #87).
+    #[tokio::test]
+    async fn a_cold_read_asks_with_the_caller_s_own_token() {
+        let storage = Arc::new(MemoryStorage::default());
+        let options = ClientOptions {
+            lan_discovery: false,
+            catalog_cache: Some(Default::default()),
+            ..ClientOptions::default()
+        };
+        let client = Client::open_with_options(storage.clone(), device(), options)
+            .await
+            .unwrap();
+        let id = SecretKey::generate().public();
+        let pinned: SavedServer = serde_json::from_value(serde_json::json!({
+            "name": "Home",
+            "endpoint_id": id.to_string(),
+        }))
+        .unwrap();
+        servers::save(storage.as_ref(), &[pinned]).await.unwrap();
+        let store = |token: &str| {
+            let user = serde_json::from_value(serde_json::json!({
+                "user_id": "local:1",
+                "username": "sam",
+                "display_name": "Sam",
+                "role": "user",
+                "locked": false,
+                "pin": null,
+                "portable": [],
+            }))
+            .unwrap();
+            client.store_session(
+                id,
+                SessionId(token.into()),
+                spoolframe_protocol::WhoAmIReply {
+                    user,
+                    can_leave: true,
+                },
+                Some(SignInMethod::Password),
+                true,
+                None,
+            )
+        };
+        let old = store("revoked").await.unwrap();
+        store("replacement").await.unwrap();
+        let asked_with = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let asking = asked_with.clone();
+        old.cached(
+            crate::CatalogKey::Libraries,
+            move |s| {
+                asking.lock().push(s.token.0.clone());
+                async { Ok(Vec::new()) }
+            },
+            crate::catalog_cache::Value::Libraries,
+            |value| match value {
+                crate::catalog_cache::Value::Libraries(libraries) => Some(libraries),
+                _ => None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(*asked_with.lock(), ["revoked"]);
         client.close().await;
     }
 

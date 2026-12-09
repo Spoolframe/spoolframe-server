@@ -161,11 +161,14 @@ fn served(plex: &PlexConfig, libraries: &[LibraryConfig]) -> Result<Vec<Served>,
 
 /// The catalog `config` and the layers' tokens make, if `config` has
 /// Plex: every Plex server, each serving only its sections that are
-/// libraries (all of the first one's while `libraries` is left out).
+/// libraries (all of the first one's while `libraries` is left out). Its
+/// caches go out of date as `changes` says (RFC-007): the live catalog's
+/// own ([`crate::catalog::LiveCatalog::plex_changes`]).
 pub fn plex_catalog(
     config: &ServerConfig,
     layers: &Layers,
     secrets: &Secrets,
+    changes: &Arc<spoolframe_plex::Changes>,
 ) -> Result<Option<Composite>, ConfigError> {
     let Some(plex) = &config.plex else {
         return Ok(None);
@@ -190,10 +193,12 @@ pub fn plex_catalog(
             ),
         };
         let url = server.url()?;
-        let catalog = PlexCatalog::new(url, token).map_err(|e| ConfigError::Invalid {
-            key: "plex.url",
-            message: e.to_string(),
-        })?;
+        let catalog = PlexCatalog::new(url, token)
+            .map_err(|e| ConfigError::Invalid {
+                key: "plex.url",
+                message: e.to_string(),
+            })?
+            .following(changes.clone(), &server.id);
         sources.push(PlexSource {
             name: server.display_name(),
             named: server.name.is_some(),
@@ -424,7 +429,13 @@ impl RuntimeSettings {
         let plex = if plex_changed {
             let config = changed.config().map_err(SettingError::Invalid)?;
             Plex::Made(
-                plex_catalog(&config, &changed, &self.secrets).map_err(SettingError::Invalid)?,
+                plex_catalog(
+                    &config,
+                    &changed,
+                    &self.secrets,
+                    self.live.catalog.plex_changes(),
+                )
+                .map_err(SettingError::Invalid)?,
             )
         } else {
             Plex::Same
@@ -618,7 +629,12 @@ impl RuntimeSettings {
         let made = match plex {
             Plex::Same => return,
             Plex::Made(made) => made,
-            Plex::Remake => match plex_catalog(&config, layers, &self.secrets) {
+            Plex::Remake => match plex_catalog(
+                &config,
+                layers,
+                &self.secrets,
+                self.live.catalog.plex_changes(),
+            ) {
                 Ok(made) => made,
                 Err(e) => {
                     tracing::error!(error = %e, "cannot make the Plex catalog");
@@ -721,6 +737,7 @@ impl RuntimeSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::alone;
 
     async fn settings(file: Option<&str>) -> (RuntimeSettings, spoolframe_test_dir::TestDir) {
         let dir = spoolframe_test_dir::TestDir::new("spoolframe-runtime").await;
@@ -1217,43 +1234,12 @@ mod tests {
         assert!(!metrics.access().enabled());
     }
 
-    /// Marks the copy of a test that [`alone`] runs.
-    const ALONE: &str = "SPOOLFRAME_TEST_ALONE";
-
-    /// Run `test`, a test of this module, again in a process where no
-    /// other test runs, and assert it passed there. `true` in that copy,
-    /// which runs the body; `false` here.
-    ///
-    /// For a test that reads the log through a subscriber of its own:
-    /// tracing decides once per call site, for every thread, whether a
-    /// line there is wanted at all. While that subscriber is the only
-    /// one, a call site another test's thread reaches first is asked of
-    /// that thread's subscriber, which is none, and stays off for this
-    /// thread too.
-    fn alone(test: &str) -> bool {
-        if std::env::var_os(ALONE).is_some() {
-            return true;
-        }
-        let (_, module) = module_path!().split_once("::").unwrap();
-        let test = format!("{module}::{test}");
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &test, "--nocapture"])
-            .env(ALONE, "1")
-            .output()
-            .unwrap();
-        let log = format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(output.status.success(), "{test} alone:\n{log}");
-        assert!(log.contains("1 passed"), "{test} did not run:\n{log}");
-        false
-    }
-
     #[tokio::test]
     async fn otlp_headers_are_never_logged_shown_or_returned() {
-        if !alone("otlp_headers_are_never_logged_shown_or_returned") {
+        if !alone(
+            module_path!(),
+            "otlp_headers_are_never_logged_shown_or_returned",
+        ) {
             return;
         }
         let (settings, _dir) = settings(None).await;
@@ -1299,7 +1285,10 @@ mod tests {
     /// read in `apply` logs too, should the two ever part ways.
     #[tokio::test]
     async fn an_allowed_redirects_list_that_does_not_load_is_logged_and_kept() {
-        if !alone("an_allowed_redirects_list_that_does_not_load_is_logged_and_kept") {
+        if !alone(
+            module_path!(),
+            "an_allowed_redirects_list_that_does_not_load_is_logged_and_kept",
+        ) {
             return;
         }
         let file = r#"mcp { allowed_redirects = [{ name = "Agent"; pattern = "http://agent.example/cb"; }]; }"#;

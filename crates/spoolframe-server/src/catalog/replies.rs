@@ -12,7 +12,10 @@
 //!
 //! What can go stale is the library itself: an item added, edited or
 //! removed in Plex. A reply is used for [`KEPT_FOR`] after it was asked
-//! for. Up to [`STALE_FOR`], it is still answered at once, and asked for
+//! for, unless Plex's events say sooner that something it was built from
+//! changed (RFC-007): each read is given the tags of what it reads, and a
+//! reply stamped before a change of any of them is not used, nor answered
+//! stale ([`spoolframe_plex::changes`]). Up to [`STALE_FOR`], it is still answered at once, and asked for
 //! again in the background, once however many read it meanwhile: a new
 //! episode shows on Home the time after next. A replaced catalog (a
 //! library or Plex server added, removed or changed) forgets every reply,
@@ -22,6 +25,11 @@
 //! [`MISSING_FOR`]: Home and the recently played row ask for the same
 //! gone items more than once in one request. Any other failure is never
 //! kept. Callers that miss one reply together share one fetch.
+//!
+//! A read made [`fresh_only`] takes a reply only within [`KEPT_FOR`]:
+//! not one answered stale, nor a failure kept. A flush looks an item up
+//! so, past a miss kept a minute, and a paired server's kept show is
+//! built so, as it is reused far longer than a reply.
 //!
 //! Not kept: searches (each is typed once), files' paths (a playback
 //! checks the file), artwork and preview indexes (their own caches).
@@ -35,6 +43,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use spoolframe_catalog::flight::{Flights, Role};
 use spoolframe_catalog::{CatalogError, ItemPage, ItemWithChildren};
+use spoolframe_plex::{Changes, Stamp, Stamped, Tag};
 use spoolframe_types::{Item, Library, LibraryId};
 
 use crate::metrics::Counter;
@@ -49,6 +58,23 @@ pub const STALE_FOR: Duration = Duration::from_secs(600);
 
 /// How long an item not found, or not served, is answered so.
 pub const MISSING_FOR: Duration = Duration::from_secs(60);
+
+tokio::task_local! {
+    /// Set in a read made [`fresh_only`].
+    static FRESH_ONLY: ();
+}
+
+/// Run `f` with every kept reply it reads taken only within
+/// [`KEPT_FOR`]: one past it is read again, not answered stale, and a
+/// failure kept is asked again. What it reads is kept as any read's.
+pub async fn fresh_only<F: Future>(f: F) -> F::Output {
+    FRESH_ONLY.scope((), f).await
+}
+
+/// Whether this runs in [`fresh_only`].
+pub(crate) fn fresh_only_now() -> bool {
+    FRESH_ONLY.try_with(|_| ()).is_ok()
+}
 
 /// A catalog call, by what it asks for: ids as their text.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -66,7 +92,7 @@ pub enum Call {
 impl Call {
     /// Whether the call is about a paired server's `fed:` id: an item, a
     /// library or a person of theirs.
-    fn is_federated(&self) -> bool {
+    pub(super) fn is_federated(&self) -> bool {
         match self {
             Call::Libraries | Call::RecentlyAdded(_) => false,
             Call::Items(id, ..)
@@ -135,14 +161,16 @@ impl Missing {
     }
 }
 
-/// A reply or a failure kept, when it was asked for, and under which
-/// catalog.
+/// A reply or a failure kept, and under which catalog.
 #[derive(Debug)]
-struct Kept {
-    at: Instant,
+struct Answer {
     generation: u64,
     answer: Result<Arc<Reply>, Missing>,
 }
+
+/// An answer kept, when it was asked for, and as its read started on the
+/// changes' counter.
+type Kept = Stamped<Answer>;
 
 /// Replies let go of before the memory limit made them go: all of them
 /// as the catalog was replaced (counted once per replace), and each one
@@ -164,7 +192,9 @@ struct Inner {
     /// Bumped as the catalog is replaced: a reply of another is not used.
     generation: AtomicU64,
     /// The fetches under way, so callers that miss together fetch once.
-    fetching: Flights<Key, Reply, CatalogError>,
+    /// Each with its read's stamp: a caller whose tags changed since
+    /// starts its own.
+    fetching: Flights<Key, Reply, CatalogError, Stamp>,
     /// The stale replies being asked for again in the background, by the
     /// generation they were asked in: one of a replaced catalog does not
     /// hold back the new catalog's.
@@ -172,6 +202,8 @@ struct Inner {
     /// [`KEPT_FOR`], but in tests.
     kept_for: Duration,
     now: Clock,
+    /// What changed in Plex, which a reply's tags are checked against.
+    changes: Arc<Changes>,
     /// The limit last set: foyer says only the one it was built with.
     limit: AtomicU64,
     hits: Counter,
@@ -198,10 +230,16 @@ impl Replies {
     /// At most `bytes` of replies, about: a reply weighs as its items do
     /// as JSON.
     pub fn new(bytes: u64) -> Self {
-        Self::with_clock(bytes, KEPT_FOR, Arc::new(Instant::now))
+        Self::following(bytes, Changes::new())
     }
 
-    fn with_clock(bytes: u64, kept_for: Duration, now: Clock) -> Self {
+    /// At most `bytes` of replies, which go out of date as `changes`
+    /// says.
+    pub fn following(bytes: u64, changes: Arc<Changes>) -> Self {
+        Self::with_clock(bytes, KEPT_FOR, Arc::new(Instant::now), changes)
+    }
+
+    fn with_clock(bytes: u64, kept_for: Duration, now: Clock, changes: Arc<Changes>) -> Self {
         let evictions = Arc::new(Counter::default());
         let cache = foyer::CacheBuilder::new(bytes as usize)
             .with_name("plex-replies")
@@ -219,6 +257,7 @@ impl Replies {
                 refreshing: Mutex::default(),
                 kept_for,
                 now,
+                changes,
                 limit: AtomicU64::new(bytes),
                 hits: Counter::default(),
                 misses: Counter::default(),
@@ -279,7 +318,8 @@ impl Replies {
     }
 
     /// `call`'s reply in `scope`: kept, if it was asked for less than
-    /// [`KEPT_FOR`] ago under this catalog and that scope; kept and asked
+    /// [`KEPT_FOR`] ago under this catalog and that scope, and none of
+    /// `tags`, what it is built from, changed since; kept and asked
     /// for again in the background, up to [`STALE_FOR`]; otherwise
     /// `fetch`ed, once for every caller missing it together. It is kept
     /// if it succeeds whole: a meta library's page that left a source out
@@ -297,6 +337,7 @@ impl Replies {
         &self,
         scope: Option<&Arc<BTreeSet<LibraryId>>>,
         call: Call,
+        tags: &[Tag],
         of: fn(&Reply) -> Option<&T>,
         into: fn(T) -> Reply,
         fetch: M,
@@ -306,7 +347,7 @@ impl Replies {
         M: FnOnce() -> F,
         F: Future<Output = Result<T, CatalogError>> + Send + 'static,
     {
-        self.read_noted(scope, call, of, into, fetch).await.0
+        self.read_noted(scope, call, tags, of, into, fetch).await.0
     }
 
     /// [`Self::read`], and how it was answered, for a span's `cache`:
@@ -316,6 +357,7 @@ impl Replies {
         &self,
         scope: Option<&Arc<BTreeSet<LibraryId>>>,
         call: Call,
+        tags: &[Tag],
         of: fn(&Reply) -> Option<&T>,
         into: fn(T) -> Reply,
         fetch: M,
@@ -341,13 +383,17 @@ impl Replies {
             call,
         };
         let mut stale = None;
+        let any = !fresh_only_now();
+        // One that changed in Plex since its read started is not used,
+        // not even stale: it is a miss.
         if let Some(entry) = inner.cache.get(&key)
-            && entry.value().generation == generation
+            && entry.value().value.generation == generation
+            && inner.changes.fresh(entry.value().stamp, tags)
         {
             let kept = entry.value();
             let age = (inner.now)().saturating_duration_since(kept.at);
-            match &kept.answer {
-                Err(missing) if age < MISSING_FOR => {
+            match &kept.value.answer {
+                Err(missing) if any && age < MISSING_FOR => {
                     inner.hit();
                     return (Err(missing.error()), "missing");
                 }
@@ -356,21 +402,27 @@ impl Replies {
                         inner.hit();
                         return (Ok(value.clone()), "hit");
                     }
-                    Some(value) if age < STALE_FOR => stale = Some(value.clone()),
+                    Some(value) if any && age < STALE_FOR => stale = Some(value.clone()),
                     _ => {}
                 },
                 Err(_) => {}
             }
             inner.expired.inc();
         }
-        let fill = Inner::fill(inner.clone(), key.clone(), generation, fetch(), into);
+        // As the read begins: a fetch under way that began before a
+        // change of `tags` is not joined.
+        let stamp = inner.changes.stamp();
+        let fill = Inner::fill(inner.clone(), key.clone(), generation, stamp, fetch(), into);
         if let Some(value) = stale {
             inner.hit();
-            inner.refresh(key, generation, fill);
+            inner.refresh(key, generation, stamp, tags.to_vec(), fill);
             return (Ok(value), "stale");
         }
         crate::metrics::caches::record_hit(false);
-        let (answer, role) = inner.fetching.run(key, generation, fill).await;
+        let (answer, role) = inner
+            .fetching
+            .run_from(key, generation, stamp, inner.changes.joins(tags), fill)
+            .await;
         // Counted once the read knows whether it fetched: a miss is a
         // read of the catalog's own, a joined one is not.
         let outcome = if role == Role::Joined {
@@ -404,12 +456,14 @@ impl Inner {
         crate::metrics::caches::record_hit(true);
     }
 
-    /// `fetch`, its reply kept whole, or its failure kept when it is one
-    /// that is, unless the catalog was replaced since `generation`.
+    /// `fetch`, begun at `stamp`, its reply kept whole, or its failure
+    /// kept when it is one that is, unless the catalog was replaced since
+    /// `generation`.
     async fn fill<T, F>(
         inner: Arc<Self>,
         key: Key,
         generation: u64,
+        stamp: Stamp,
         fetch: F,
         into: fn(T) -> Reply,
     ) -> Result<Arc<Reply>, CatalogError>
@@ -426,14 +480,9 @@ impl Inner {
         if let Some(answer) = kept
             && inner.generation.load(Ordering::SeqCst) == generation
         {
-            inner.cache.insert(
-                key,
-                Kept {
-                    at,
-                    generation,
-                    answer,
-                },
-            );
+            inner
+                .cache
+                .insert(key, Stamped::new(at, stamp, Answer { generation, answer }));
         }
         answer
     }
@@ -444,6 +493,8 @@ impl Inner {
         self: &Arc<Self>,
         key: Key,
         generation: u64,
+        stamp: Stamp,
+        tags: Vec<Tag>,
         fill: impl Future<Output = Result<Arc<Reply>, CatalogError>> + Send + 'static,
     ) {
         let refreshing = (generation, key.clone());
@@ -460,7 +511,12 @@ impl Inner {
                 }
             }
             let _done = Done(inner.clone(), refreshing);
-            if let (Err(e), _) = inner.fetching.run(key, generation, fill).await {
+            let joins = inner.changes.joins(&tags);
+            if let (Err(e), _) = inner
+                .fetching
+                .run_from(key, generation, stamp, joins, fill)
+                .await
+            {
                 tracing::debug!(error = %e, "a stale catalog reply could not be asked for again");
             }
         });
@@ -480,7 +536,7 @@ fn weigh(key: &Key, kept: &Kept) -> usize {
             .map(|i| serde_json::to_vec(i).map_or(1024, |j| j.len()))
             .sum()
     };
-    let reply = match &kept.answer {
+    let reply = match &kept.value.answer {
         Err(Missing::NotFound(id) | Missing::NotServed(id)) => id.len(),
         Ok(reply) => match &**reply {
             Reply::Libraries(libraries) => libraries.len() * 256,
@@ -520,7 +576,12 @@ mod tests {
     fn clocked() -> (Replies, Arc<Mutex<Instant>>) {
         let at = Arc::new(Mutex::new(Instant::now()));
         let clock = at.clone();
-        let replies = Replies::with_clock(1 << 20, KEPT_FOR, Arc::new(move || *clock.lock()));
+        let replies = Replies::with_clock(
+            1 << 20,
+            KEPT_FOR,
+            Arc::new(move || *clock.lock()),
+            Changes::new(),
+        );
         (replies, at)
     }
 
@@ -537,7 +598,7 @@ mod tests {
     ) -> Result<Vec<String>, CatalogError> {
         let asked = asked.clone();
         replies
-            .read(None, call(), ids, Reply::Ids, move || async move {
+            .read(None, call(), &[], ids, Reply::Ids, move || async move {
                 asked.fetch_add(1, Ordering::SeqCst);
                 answer.map(|a| vec![a.to_owned()])
             })
@@ -659,7 +720,7 @@ mod tests {
         let wait = wait.shared();
         let read = |wait: futures_util::future::Shared<tokio::sync::oneshot::Receiver<()>>| {
             let asked = asked.clone();
-            replies.read(None, call(), ids, Reply::Ids, move || async move {
+            replies.read(None, call(), &[], ids, Reply::Ids, move || async move {
                 asked.fetch_add(1, Ordering::SeqCst);
                 let _ = wait.await;
                 Ok(vec!["one".to_owned()])
@@ -696,6 +757,7 @@ mod tests {
                 .read(
                     scope,
                     Call::Item("plex:movie:22".into()),
+                    &[],
                     ids,
                     Reply::Ids,
                     move || async move {
@@ -738,12 +800,13 @@ mod tests {
         // on its own, and the old answer is not kept.
         replies.forget();
         let (go, wait) = tokio::sync::oneshot::channel::<()>();
-        let mut old = Box::pin(
-            replies.read(None, call(), ids, Reply::Ids, move || async move {
-                let _ = wait.await;
-                Ok(vec!["old".to_owned()])
-            }),
-        );
+        let mut old =
+            Box::pin(
+                replies.read(None, call(), &[], ids, Reply::Ids, move || async move {
+                    let _ = wait.await;
+                    Ok(vec!["old".to_owned()])
+                }),
+            );
         assert!((&mut old).now_or_never().is_none());
         replies.forget();
         let new = ask_for(&replies, &asked, Ok("new")).await.unwrap();
@@ -766,7 +829,7 @@ mod tests {
         let (replies, _) = clocked();
         let served = Arc::new(Mutex::new("old"));
         let read = |served: Arc<Mutex<&'static str>>| {
-            replies.read(None, call(), ids, Reply::Ids, move || {
+            replies.read(None, call(), &[], ids, Reply::Ids, move || {
                 let catalog = *served.lock();
                 async move { Ok(vec![catalog.to_owned()]) }
             })
@@ -793,7 +856,7 @@ mod tests {
         *clock.lock() += KEPT_FOR;
         let (_hold, wait) = tokio::sync::oneshot::channel::<()>();
         let stale = replies
-            .read(None, call(), ids, Reply::Ids, move || async move {
+            .read(None, call(), &[], ids, Reply::Ids, move || async move {
                 let _ = wait.await;
                 Ok(vec!["never".to_owned()])
             })
@@ -809,5 +872,147 @@ mod tests {
             ["new"]
         );
         assert_eq!(replies.refreshing(), 2, "the new catalog's refresh");
+    }
+
+    /// A read made fresh only takes no reply past its minute, and no
+    /// failure kept: it waits for the catalog, and keeps what it read.
+    #[tokio::test]
+    async fn a_fresh_only_read_takes_neither_a_stale_reply_nor_a_kept_miss() {
+        let (replies, clock) = clocked();
+        let asked = Arc::default();
+        ask_for(&replies, &asked, Ok("old")).await.unwrap();
+        *clock.lock() += KEPT_FOR;
+        let read = fresh_only(ask_for(&replies, &asked, Ok("new"))).await;
+        assert_eq!(read.unwrap(), ["new"]);
+        assert_eq!(replies.refreshing(), 0, "answered stale");
+        let gone = || Err(CatalogError::NotFound("plex:movie:1".into()));
+        *clock.lock() += STALE_FOR;
+        assert!(ask_for(&replies, &asked, gone()).await.is_err());
+        let read = fresh_only(ask_for(&replies, &asked, Ok("back"))).await;
+        assert_eq!(read.unwrap(), ["back"]);
+        assert_eq!(ask(&replies, &asked).await.unwrap(), ["back"], "kept");
+        assert_eq!(asked.load(Ordering::SeqCst), 4);
+    }
+
+    /// Replies following `changes`, and a read of `call` tagged `tags`
+    /// that answers `answer` and counts its fetches in `asked`.
+    async fn tagged(
+        replies: &Replies,
+        call: Call,
+        tags: &[Tag],
+        asked: &Arc<AtomicUsize>,
+        answer: &'static str,
+    ) -> Vec<String> {
+        let asked = asked.clone();
+        replies
+            .read(None, call, tags, ids, Reply::Ids, move || async move {
+                asked.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![answer.to_owned()])
+            })
+            .await
+            .unwrap()
+    }
+
+    /// RFC-007: an item edited in Plex is read again at the next read,
+    /// within its minute; another item's reply stays kept.
+    #[tokio::test]
+    async fn a_reply_whose_item_changed_is_read_again_and_the_others_stay() {
+        let changes = Changes::new();
+        let replies = Replies::following(1 << 20, changes.clone());
+        let (one, two) = (Arc::default(), Arc::default());
+        let tags_of = |key: &str| [Tag::item("plex", key), Tag::server("plex")];
+        let call = |key: &str| Call::ExternalIds(format!("plex:movie:{key}"));
+        tagged(&replies, call("1"), &tags_of("1"), &one, "before").await;
+        tagged(&replies, call("2"), &tags_of("2"), &two, "kept").await;
+        changes.touch([Tag::item("plex", "1")]);
+        assert_eq!(
+            tagged(&replies, call("1"), &tags_of("1"), &one, "after").await,
+            ["after"]
+        );
+        assert_eq!(
+            tagged(&replies, call("2"), &tags_of("2"), &two, "again").await,
+            ["kept"]
+        );
+        assert_eq!(one.load(Ordering::SeqCst), 2);
+        assert_eq!(two.load(Ordering::SeqCst), 1);
+    }
+
+    /// RFC-007: a reply past its minute whose item changed is not
+    /// answered stale: the read waits for Plex.
+    #[tokio::test]
+    async fn a_changed_reply_is_not_answered_stale() {
+        let (replies, clock) = {
+            let at = Arc::new(Mutex::new(Instant::now()));
+            let clock = at.clone();
+            let changes = Changes::new();
+            (
+                Replies::with_clock(1 << 20, KEPT_FOR, Arc::new(move || *clock.lock()), changes),
+                at,
+            )
+        };
+        let tags = [Tag::Recent];
+        let asked = Arc::default();
+        tagged(&replies, Call::RecentlyAdded(5), &tags, &asked, "old").await;
+        *clock.lock() += KEPT_FOR;
+        replies.inner.changes.touch([Tag::Recent]);
+        assert_eq!(
+            tagged(&replies, Call::RecentlyAdded(5), &tags, &asked, "new").await,
+            ["new"]
+        );
+    }
+
+    /// RFC-007: a read under way as its item changes is answered, but
+    /// what it read is not kept: the next read asks Plex again.
+    #[tokio::test]
+    async fn a_read_under_way_as_its_item_changes_is_not_kept() {
+        let changes = Changes::new();
+        let replies = Replies::following(1 << 20, changes.clone());
+        let tags = [Tag::item("plex", "1"), Tag::server("plex")];
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        let mut under_way =
+            Box::pin(
+                replies.read(None, call(), &tags, ids, Reply::Ids, move || async move {
+                    let _ = wait.await;
+                    Ok(vec!["read before the edit".to_owned()])
+                }),
+            );
+        assert!((&mut under_way).now_or_never().is_none());
+        changes.touch([Tag::item("plex", "1")]);
+        go.send(()).unwrap();
+        assert_eq!(under_way.await.unwrap(), ["read before the edit"]);
+        let asked = Arc::default();
+        assert_eq!(
+            tagged(&replies, call(), &tags, &asked, "read after").await,
+            ["read after"]
+        );
+    }
+
+    /// A request after an event, while a read begun before it is under
+    /// way, does not join that read: its answer is already out of date.
+    /// The request reads Plex again, at once.
+    #[tokio::test]
+    async fn a_request_after_a_change_does_not_join_a_read_under_way() {
+        let changes = Changes::new();
+        let replies = Replies::following(1 << 20, changes.clone());
+        let tags = [Tag::item("plex", "1"), Tag::server("plex")];
+        let (_go, wait) = tokio::sync::oneshot::channel::<()>();
+        let mut under_way =
+            Box::pin(
+                replies.read(None, call(), &tags, ids, Reply::Ids, move || async move {
+                    let _ = wait.await;
+                    Ok(vec!["read before the edit".to_owned()])
+                }),
+            );
+        assert!((&mut under_way).now_or_never().is_none());
+        changes.touch([Tag::item("plex", "1")]);
+        let asked = Arc::default();
+        let second = tokio::time::timeout(
+            Duration::from_secs(5),
+            tagged(&replies, call(), &tags, &asked, "read after"),
+        )
+        .await
+        .expect("joined the read under way");
+        assert_eq!(second, ["read after"]);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 }

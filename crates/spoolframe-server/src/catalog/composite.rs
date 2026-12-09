@@ -26,7 +26,7 @@ use spoolframe_catalog::{
     ItemFile, ItemPage, ItemQuery, ItemWithChildren, LibraryCheck, Listed, MissingFile, Page,
     PreviewFrames, Reach, Row, RowPage, SearchQuery, Walk,
 };
-use spoolframe_plex::{Dated, PlexCatalog};
+use spoolframe_plex::{Dated, PlexCatalog, Stamp};
 use spoolframe_types::{
     ArtworkId, FilterPart, Item, ItemFilterValues, Library, LibraryId, LibraryKind, MediaId,
     MediaKind, Namespace, PersonId,
@@ -146,12 +146,13 @@ impl Composite {
             servers.first().is_some_and(|s| s.id == FIRST_PLEX_SERVER),
             "the first Plex server comes first"
         );
+        let changes = servers[0].catalog.changes().clone();
         Self {
             servers,
             libraries,
             default_sync: SyncDirection::Off,
             peers: None,
-            walks: Arc::default(),
+            walks: Arc::new(meta::Walks::following(changes)),
             own_names: Arc::default(),
         }
     }
@@ -529,10 +530,7 @@ impl Composite {
             }
             return Ok(walk);
         }
-        let walk = self.filling(key.clone(), sources, query.clone());
-        // No generation: what a merged walk reads changes with the
-        // sources, which are in its key.
-        let (answer, role) = self.walks.flights.run(key, 0, walk).await;
+        let (answer, role) = self.walk_shared(&key, sources, query.clone()).await;
         let counted = lookups::counted(WalkCache::Meta, lookups::after_flight(found, role));
         span.record("cache", counted.outcome());
         span.record("flight", role.as_str());
@@ -540,6 +538,29 @@ impl Composite {
         span.record("entries", walk.items.len());
         span.record("left_out", walk.left_out.len());
         Ok(walk)
+    }
+
+    /// `sources` walked and merged as `query` asks under `key`, begun now:
+    /// joined to a walk of it under way that nothing it reads changed
+    /// since, else a walk of its own ([`meta::Walks::flights`]).
+    async fn walk_shared(
+        &self,
+        key: &meta::WalkKey,
+        sources: Vec<Library>,
+        query: ItemQuery,
+    ) -> (
+        spoolframe_catalog::flight::Answer<Walk, CatalogError>,
+        spoolframe_catalog::flight::Role,
+    ) {
+        let began = self.walks.stamp();
+        let fill = self.filling(key.clone(), sources, query, began);
+        // No generation: what a merged walk reads changes with the
+        // sources, which are in its key.
+        let joins = |stamp: &Stamp| self.walks.unchanged_since(*stamp, key);
+        self.walks
+            .flights
+            .run_from(key.clone(), 0, began, joins, fill)
+            .await
     }
 
     /// `sources` walked and merged as `query` asks, and kept under `key`:
@@ -551,11 +572,13 @@ impl Composite {
         key: meta::WalkKey,
         sources: Vec<Library>,
         query: ItemQuery,
+        began: Stamp,
     ) -> impl Future<Output = Result<Arc<Walk>, CatalogError>> + Send + 'static {
         let this = self.clone();
         async move {
+            let at = Instant::now();
             let merged = this.merged_walk(sources, &query).await?;
-            this.walks.keep(key, merged.clone());
+            this.walks.keep_at(key, merged.clone(), at, began);
             Ok(merged)
         }
         .in_current_span()
@@ -587,8 +610,7 @@ impl Composite {
                     span.record("outcome", "fresh");
                     return;
                 }
-                let fill = this.filling(key.clone(), sources, query);
-                let (answer, role) = this.walks.flights.run(key, 0, fill).await;
+                let (answer, role) = this.walk_shared(&key, sources, query).await;
                 span.record("flight", role.as_str());
                 let answer = answer.map_err(CatalogError::from_shared);
                 span.record("outcome", outcome(&answer));
@@ -642,8 +664,38 @@ impl Composite {
         &self.servers
     }
 
+    /// What changed in Plex (RFC-007): the table its catalogs follow,
+    /// which every one of them is made with.
+    pub fn changes(&self) -> &Arc<spoolframe_plex::Changes> {
+        self.first().catalog.changes()
+    }
+
     pub fn server(&self, id: &str) -> Option<&PlexSource> {
         self.servers.iter().find(|s| s.id == id)
+    }
+
+    /// The library Plex item `id` is in, as Plex said when a read since
+    /// this catalog was made last met it: no request. `None` for an item
+    /// not met, of another namespace, or in no library served.
+    pub fn known_library_of(&self, id: &MediaId) -> Option<LibraryId> {
+        if id.namespace() != spoolframe_types::Namespace::Plex {
+            return None;
+        }
+        let (server, local) = ids::media_local(id);
+        let section = self.server(server)?.catalog.known_section_of(&local)?;
+        self.library_of_section(server, section)
+    }
+
+    /// Section `section` of Plex server `server`, as the library it is
+    /// here: none for a section that is not one.
+    fn library_of_section(&self, server: &str, section: String) -> Option<LibraryId> {
+        if self.libraries.is_none() {
+            return (server == FIRST_PLEX_SERVER)
+                .then(|| LibraryId::new(spoolframe_types::Namespace::Plex, section).ok())
+                .flatten();
+        }
+        self.served_library(server, &section)
+            .map(|s| s.library.id.clone())
     }
 
     /// The first Plex server: the one PX-04's watch sync is with.
@@ -1172,14 +1224,7 @@ impl Catalog for Composite {
         else {
             return Ok(None);
         };
-        if self.libraries.is_none() {
-            return Ok((server == FIRST_PLEX_SERVER)
-                .then(|| LibraryId::new(spoolframe_types::Namespace::Plex, section).ok())
-                .flatten());
-        }
-        Ok(self
-            .served_library(server, &section)
-            .map(|s| s.library.id.clone()))
+        Ok(self.library_of_section(server, section))
     }
 
     async fn search(&self, query: &SearchQuery) -> Result<Found, CatalogError> {

@@ -5,7 +5,9 @@
 //! artwork cache, watch state and the admin API at once.
 
 pub mod composite;
+pub mod flush;
 pub mod ids;
+pub mod listening;
 pub mod lookups;
 pub mod meta;
 pub mod replies;
@@ -22,7 +24,7 @@ use spoolframe_catalog::{
     Browsing, Catalog, CatalogError, Facts, Found, Image, ItemFile, ItemPage, ItemQuery,
     ItemWithChildren, Page, PreviewFrames, Reach, SearchQuery,
 };
-use spoolframe_plex::{KeptItems, PlexCatalog};
+use spoolframe_plex::{Changes, KeptItems, PlexCatalog, Tag};
 use spoolframe_types::{
     ArtworkId, Item, ItemFilterValues, Library, LibraryId, MediaId, MediaKind, Namespace, PersonId,
 };
@@ -61,6 +63,12 @@ struct Shared {
     hook: OnceLock<Hook>,
     /// Replies kept for a short while; forgotten at each replace.
     replies: Replies,
+    /// What changed in Plex (RFC-007): the composite's catalogs', which
+    /// each one that replaces it is made with.
+    changes: Arc<Changes>,
+    /// Each Plex server's event stream, once followed
+    /// ([`LiveCatalog::follow_plex_events`]).
+    listening: listening::Listening,
     /// The limit of each Plex server's items read lately
     /// ([`spoolframe_plex::KeptItems`]): set on each composite served.
     items_limit: AtomicU64,
@@ -68,6 +76,10 @@ struct Shared {
     /// far; cleared as `now` changes. Locked before `now` wherever both
     /// are, so a scope is never made of a composite already replaced.
     scoped: Mutex<HashMap<Arc<BTreeSet<LibraryId>>, Arc<Composite>>>,
+    /// Each account's last flush, and every flush's outcome (RFC-007).
+    flushes: flush::Flushes,
+    /// What apps were told of Plex's changes (RFC-007).
+    told: crate::content_changes::Told,
 }
 
 type Hook = Box<dyn Fn(&Composite) + Send + Sync>;
@@ -89,7 +101,20 @@ impl Default for LiveCatalog {
 }
 
 impl LiveCatalog {
+    /// Serving `now`, following its Plex catalogs' changes; without one, a
+    /// table of its own, which the catalogs that replace it are to be made
+    /// with ([`Self::plex_changes`]). Timed by a clock of its own: a
+    /// server gives its own ([`Self::with_clock`]).
     pub fn new(now: Option<Arc<Composite>>) -> Self {
+        Self::with_clock(now, crate::clock::Clock::default())
+    }
+
+    /// As [`Self::new`], with what it times (how often an account may
+    /// flush) by the server's `clock`.
+    pub fn with_clock(now: Option<Arc<Composite>>, clock: crate::clock::Clock) -> Self {
+        let changes = now
+            .as_ref()
+            .map_or_else(Changes::new, |c| c.changes().clone());
         let items_limit = crate::config::CatalogConfig::DEFAULT_ITEMS_MEMORY_MB << 20;
         if let Some(now) = &now {
             items_of(now, |items| items.set_limit(items_limit));
@@ -100,9 +125,16 @@ impl LiveCatalog {
                 peers: OnceLock::new(),
                 replaced: tokio::sync::watch::Sender::new(0),
                 hook: OnceLock::new(),
-                replies: Replies::new(crate::config::CatalogConfig::DEFAULT_MEMORY_MB << 20),
+                replies: Replies::following(
+                    crate::config::CatalogConfig::DEFAULT_MEMORY_MB << 20,
+                    changes.clone(),
+                ),
+                changes,
+                listening: listening::Listening::default(),
                 items_limit: AtomicU64::new(items_limit),
                 scoped: Mutex::default(),
+                flushes: flush::Flushes::new(clock),
+                told: crate::content_changes::Told::default(),
             }),
             hidden: None,
         }
@@ -142,6 +174,106 @@ impl LiveCatalog {
     /// The replies kept: their memory, their limit, their counts.
     pub fn replies(&self) -> &Replies {
         &self.shared.replies
+    }
+
+    /// What changed in Plex (RFC-007): every cache of the catalog follows
+    /// it, and a catalog that replaces this one is made with it.
+    pub fn plex_changes(&self) -> &Arc<Changes> {
+        &self.shared.changes
+    }
+
+    /// Drop what every cache kept from Plex of `flush`'s target
+    /// (RFC-007): its tags change now, so the next read of it asks Plex,
+    /// and a read of it in flight is not kept. Nothing is read ahead.
+    /// Nothing without a catalog.
+    pub fn flush(&self, flush: &flush::Flush) {
+        let Some(composite) = self.composite() else {
+            return;
+        };
+        let tags = flush.tags(&composite);
+        if !tags.is_empty() {
+            self.shared.changes.touch(tags);
+        }
+    }
+
+    /// Each account's last flush, and every flush's outcome.
+    pub fn flushes(&self) -> &flush::Flushes {
+        &self.shared.flushes
+    }
+
+    /// What apps were told of Plex's changes.
+    pub fn told(&self) -> &crate::content_changes::Told {
+        &self.shared.told
+    }
+
+    /// Follow each Plex server's event stream (RFC-007), now and through
+    /// each catalog that replaces this one, so an entry of any cache is
+    /// dropped as soon as Plex says what it was read from changed. Once:
+    /// call it as the server starts. Must run on a Tokio runtime.
+    pub fn follow_plex_events(&self) {
+        let shared = Arc::downgrade(&self.shared);
+        let mut replaced = self.shared.replaced.subscribe();
+        tokio::spawn(async move {
+            loop {
+                let Some(shared) = shared.upgrade() else {
+                    return;
+                };
+                let now = shared.now.read().clone();
+                shared.listening.follow(now.as_deref());
+                drop(shared);
+                if replaced.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// What each Plex server's event stream did, by server id.
+    pub fn plex_events(&self) -> Vec<(String, spoolframe_plex::EventCounts)> {
+        self.shared.listening.counts()
+    }
+
+    /// What `call`'s reply is built from (RFC-007), each tag naming its
+    /// Plex server.
+    /// None for a paired server's reply, which is not kept.
+    fn tags(&self, call: &Call) -> Vec<Tag> {
+        if call.is_federated() {
+            return Vec::new();
+        }
+        let composite = self.composite();
+        let every_server = || {
+            composite
+                .iter()
+                .flat_map(|c| c.servers())
+                .map(|s| Tag::server(&s.id))
+        };
+        let media = |id: &str| {
+            id.parse::<MediaId>()
+                .map(|id| media_tags(call, &id))
+                .unwrap_or_default()
+        };
+        match call {
+            Call::Libraries => every_server().collect(),
+            Call::RecentlyAdded(_) => std::iter::once(Tag::Recent).chain(every_server()).collect(),
+            Call::Items(library, ..) => library
+                .parse::<LibraryId>()
+                .map(|id| library_tags(composite.as_deref(), &id))
+                .unwrap_or_default(),
+            Call::Item(id) | Call::Episodes(id) | Call::ExternalIds(id) => media(id),
+            Call::PersonItems(id) => match id.parse::<PersonId>() {
+                Ok(id) => vec![Tag::People, Tag::server(ids::person_local(&id).0)],
+                Err(_) => vec![Tag::People],
+            },
+        }
+    }
+
+    /// What `call` about item `id` is built from, for a caller that holds
+    /// the id parsed; none for a paired server's.
+    fn item_tags(call: &Call, id: &MediaId) -> Vec<Tag> {
+        if call.is_federated() {
+            return Vec::new();
+        }
+        media_tags(call, id)
     }
 
     /// Show `hook` the composite now, and each one that replaces it before
@@ -282,6 +414,7 @@ impl Catalog for LiveCatalog {
             .read(
                 self.view().as_ref(),
                 Call::Libraries,
+                &self.tags(&Call::Libraries),
                 |r| match r {
                     Reply::Libraries(l) => Some(l),
                     _ => None,
@@ -296,11 +429,14 @@ impl Catalog for LiveCatalog {
     }
 
     async fn items(&self, library: &LibraryId, page: Page) -> Result<ItemPage, CatalogError> {
+        let call = Call::Items(library.to_string(), page.offset, page.limit);
+        let tags = self.tags(&call);
         self.shared
             .replies
             .read(
                 self.view().as_ref(),
-                Call::Items(library.to_string(), page.offset, page.limit),
+                call,
+                &tags,
                 |r| match r {
                     Reply::Page(p) => Some(p),
                     _ => None,
@@ -367,6 +503,7 @@ impl Catalog for LiveCatalog {
             cache = tracing::field::Empty
         );
         let call = Call::Item(id.to_string());
+        let tags = Self::item_tags(&call, id);
         let fetch = || {
             let (current, id) = (self.current(), id.clone());
             async move { current?.item(&id).await }.instrument(span.clone())
@@ -377,6 +514,7 @@ impl Catalog for LiveCatalog {
             .read_noted(
                 self.view().as_ref(),
                 call,
+                &tags,
                 |r| match r {
                     Reply::Item(i) => Some(i.as_ref()),
                     _ => None,
@@ -390,18 +528,14 @@ impl Catalog for LiveCatalog {
     }
 
     async fn episodes(&self, show: &MediaId) -> Result<Vec<Item>, CatalogError> {
+        let call = Call::Episodes(show.to_string());
+        let tags = Self::item_tags(&call, show);
         self.shared
             .replies
-            .read(
-                self.view().as_ref(),
-                Call::Episodes(show.to_string()),
-                list,
-                Reply::List,
-                || {
-                    let (current, show) = (self.current(), show.clone());
-                    async move { current?.episodes(&show).await }
-                },
-            )
+            .read(self.view().as_ref(), call, &tags, list, Reply::List, || {
+                let (current, show) = (self.current(), show.clone());
+                async move { current?.episodes(&show).await }
+            })
             .await
     }
 
@@ -420,11 +554,14 @@ impl Catalog for LiveCatalog {
     }
 
     async fn external_ids(&self, id: &MediaId) -> Result<Vec<String>, CatalogError> {
+        let call = Call::ExternalIds(id.to_string());
+        let tags = Self::item_tags(&call, id);
         self.shared
             .replies
             .read(
                 self.view().as_ref(),
-                Call::ExternalIds(id.to_string()),
+                call,
+                &tags,
                 |r| match r {
                     Reply::Ids(i) => Some(i),
                     _ => None,
@@ -554,6 +691,7 @@ impl Catalog for LiveCatalog {
             .read(
                 self.view().as_ref(),
                 Call::PersonItems(id.to_string()),
+                &self.tags(&Call::PersonItems(id.to_string())),
                 list,
                 Reply::List,
                 || {
@@ -582,6 +720,7 @@ impl Catalog for LiveCatalog {
             .read(
                 self.view().as_ref(),
                 Call::RecentlyAdded(limit),
+                &self.tags(&Call::RecentlyAdded(limit)),
                 list,
                 Reply::List,
                 || {
@@ -634,6 +773,44 @@ pub(crate) fn album_order(item: &Item) -> (bool, u32, bool, Option<u32>) {
         Item::Track(t) => (false, t.disc.unwrap_or(1), t.track.is_none(), t.track),
         _ => (true, 0, true, None),
     }
+}
+
+/// What a reply about item `id` is built from: the item, what is under
+/// it, or both, and its server. Not its section: Plex's events name no
+/// parent, so an episode's event changes its show's and season's
+/// children as the items kept say them
+/// ([`spoolframe_plex::events::Parents`]).
+fn media_tags(call: &Call, id: &MediaId) -> Vec<Tag> {
+    let (server, local) = ids::media_local(id);
+    let key = local.key();
+    let mut tags = match call {
+        Call::Item(_) => vec![Tag::item(server, key), Tag::children(server, key)],
+        Call::Episodes(_) => vec![Tag::children(server, key)],
+        _ => vec![Tag::item(server, key)],
+    };
+    tags.push(Tag::server(server));
+    tags
+}
+
+/// What a page of `library` is built from: its section, or a meta
+/// library's sections, each with its server. A meta library of a server
+/// whose libraries are not chosen yet has no sections to name: its pages
+/// go with its server only, and with their time.
+fn library_tags(composite: Option<&Composite>, library: &LibraryId) -> Vec<Tag> {
+    if let Some(kind) = library.meta_kind() {
+        let Some(composite) = composite else {
+            return Vec::new();
+        };
+        return match composite.configured() {
+            Some(served) => served
+                .iter()
+                .filter(|s| s.library.kind == kind)
+                .flat_map(|s| [Tag::section(&s.server, &s.section), Tag::server(&s.server)])
+                .collect(),
+            None => vec![Tag::server(&composite.first().id)],
+        };
+    }
+    meta::section_tags(library)
 }
 
 /// `apply` each Plex server's items read lately, in `composite`.
@@ -903,6 +1080,54 @@ mod tests {
         ))
     }
 
+    /// An item's reply goes with the item, what is under it and its
+    /// server, not its section: Plex rescans every section every 20 to
+    /// 45 minutes, and an episode's event names its show by the items
+    /// kept instead.
+    #[test]
+    fn an_item_s_reply_is_not_tagged_with_its_section() {
+        let served = |section: &str, kind| Served {
+            library: Library {
+                id: format!("plex:{section}").parse().unwrap(),
+                title: section.into(),
+                kind,
+                server: None,
+                sources: Vec::new(),
+            },
+            server: crate::config::FIRST_PLEX_SERVER.into(),
+            section: section.into(),
+            sync: spoolframe_admin_api::SyncDirection::Off,
+        };
+        let plex = PlexCatalog::new("http://127.0.0.1:9".parse().unwrap(), None).unwrap();
+        let live = LiveCatalog::new(Some(Arc::new(Composite::new(
+            vec![PlexSource {
+                id: crate::config::FIRST_PLEX_SERVER.into(),
+                name: "Tower".into(),
+                catalog: Arc::new(plex),
+                named: true,
+            }],
+            Some(vec![
+                served("2", spoolframe_types::LibraryKind::Movies),
+                served("3", spoolframe_types::LibraryKind::Shows),
+            ]),
+        ))));
+        let server = crate::config::FIRST_PLEX_SERVER;
+        for call in [
+            Call::Episodes("plex:show:10".into()),
+            Call::Episodes("plex:season:11".into()),
+            Call::Item("plex:show:10".into()),
+            Call::Item("plex:movie:1".into()),
+        ] {
+            let tags = live.tags(&call);
+            assert!(
+                tags.iter()
+                    .all(|t| t.kind() != spoolframe_plex::changes::TagKind::Section),
+                "{call:?}: {tags:?}"
+            );
+            assert!(tags.contains(&Tag::server(server)), "{call:?}: {tags:?}");
+        }
+    }
+
     async fn listed(catalog: &LiveCatalog) -> Vec<String> {
         catalog
             .libraries()
@@ -1115,5 +1340,247 @@ mod tests {
         assert_eq!(keys(&shown.children), ["c", "a", "d", "b"]);
         let (kept, _) = live.item_kept(&fed).await.unwrap();
         assert_eq!(keys(&kept.children), ["c", "a", "d", "b"]);
+    }
+
+    /// RFC-007's events, as production Plex sent them (fixtures of the
+    /// Plex crate: titles, ids and uuids replaced), followed into `live`'s
+    /// table of changes as the listener does.
+    mod plex_events {
+        use super::*;
+        use spoolframe_plex::events::{Follower, Frames, read};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        const ADD: &str = include_str!("../../../spoolframe-plex/src/events/fixtures/add.sse");
+        const EDIT: &str = include_str!("../../../spoolframe-plex/src/events/fixtures/edit.sse");
+        const DELETE: &str =
+            include_str!("../../../spoolframe-plex/src/events/fixtures/delete.sse");
+
+        /// Each event of `fixture` followed for server `plex`.
+        fn follow(live: &LiveCatalog, fixture: &str) {
+            let body: String = fixture
+                .lines()
+                .filter(|line| !line.starts_with('#'))
+                .map(|line| format!("{line}\n"))
+                .collect();
+            let mut follower = Follower::new("plex");
+            for frame in Frames::default().push(body.as_bytes()).unwrap() {
+                live.plex_changes()
+                    .touch(follower.follow(&read(&frame).unwrap(), None));
+            }
+        }
+
+        /// A PMS whose films are `titles` (a key without one is gone), all
+        /// in section 2, and the requests it was asked by path.
+        async fn pms(titles: Arc<Mutex<Vec<(&'static str, &'static str)>>>) -> MockServer {
+            let server = MockServer::start().await;
+            let film = |key: &str, title: &str| {
+                serde_json::json!({
+                    "ratingKey": key, "key": format!("/library/metadata/{key}"),
+                    "type": "movie", "title": title, "librarySectionID": 2,
+                })
+            };
+            Mock::given(wiremock::matchers::method("GET"))
+                .respond_with(move |request: &Request| {
+                    let titles = titles.lock().clone();
+                    let path = request.url.path();
+                    let listed: Vec<_> = if path == "/library/sections/2/all" {
+                        titles.iter().map(|(k, t)| film(k, t)).collect()
+                    } else if let Some(key) = path.strip_prefix("/library/metadata/") {
+                        titles
+                            .iter()
+                            .filter(|(k, _)| *k == key)
+                            .map(|(k, t)| film(k, t))
+                            .collect()
+                    } else {
+                        return ResponseTemplate::new(404);
+                    };
+                    if listed.is_empty() && path != "/library/sections/2/all" {
+                        return ResponseTemplate::new(404);
+                    }
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "MediaContainer": {
+                            "librarySectionID": 2, "totalSize": listed.len(),
+                            "size": listed.len(), "Metadata": listed,
+                        }
+                    }))
+                })
+                .mount(&server)
+                .await;
+            server
+        }
+
+        async fn asked(server: &MockServer, path: &str) -> usize {
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.url.path() == path)
+                .count()
+        }
+
+        fn title(found: &ItemWithChildren) -> String {
+            match &found.item {
+                Item::Movie(m) => m.title.clone(),
+                other => panic!("not a film: {other:?}"),
+            }
+        }
+
+        fn film(key: &str) -> MediaId {
+            format!("plex:movie:{key}").parse().unwrap()
+        }
+
+        fn live(server: &MockServer) -> LiveCatalog {
+            let plex = PlexCatalog::new(server.uri().parse().unwrap(), None).unwrap();
+            LiveCatalog::new(Some(Arc::new(Composite::single("Tower", plex))))
+        }
+
+        #[tokio::test]
+        async fn an_edit_shows_on_the_next_read_and_another_item_stays_kept() {
+            let titles = Arc::new(Mutex::new(vec![("1001", "Before"), ("7", "Other")]));
+            let server = pms(titles.clone()).await;
+            let live = live(&server);
+            assert_eq!(title(&live.item(&film("1001")).await.unwrap()), "Before");
+            live.item(&film("7")).await.unwrap();
+            titles.lock()[0].1 = "After";
+            follow(&live, EDIT);
+            assert_eq!(title(&live.item(&film("1001")).await.unwrap()), "After");
+            assert_eq!(title(&live.item(&film("7")).await.unwrap()), "Other");
+            assert_eq!(asked(&server, "/library/metadata/1001").await, 2);
+            assert_eq!(asked(&server, "/library/metadata/7").await, 1, "kept");
+        }
+
+        #[tokio::test]
+        async fn an_add_shows_on_the_next_page_read() {
+            let titles = Arc::new(Mutex::new(vec![("7", "Other")]));
+            let server = pms(titles.clone()).await;
+            let live = live(&server);
+            let library: LibraryId = "plex:2".parse().unwrap();
+            let page = Page {
+                offset: 0,
+                limit: 50,
+            };
+            assert_eq!(live.items(&library, page).await.unwrap().items.len(), 1);
+            titles.lock().push(("1001", "Added"));
+            assert_eq!(
+                live.items(&library, page).await.unwrap().items.len(),
+                1,
+                "kept within its minute"
+            );
+            follow(&live, ADD);
+            assert_eq!(live.items(&library, page).await.unwrap().items.len(), 2);
+        }
+
+        #[tokio::test]
+        async fn a_delete_shows_on_the_next_read() {
+            let titles = Arc::new(Mutex::new(vec![("2003", "Deleted soon")]));
+            let server = pms(titles.clone()).await;
+            let live = live(&server);
+            live.item(&film("2003")).await.unwrap();
+            titles.lock().clear();
+            follow(&live, DELETE);
+            assert!(matches!(
+                live.item(&film("2003")).await,
+                Err(CatalogError::NotFound(_))
+            ));
+        }
+
+        /// A flush of an item: its next read asks Plex, and another
+        /// item's stays kept.
+        #[tokio::test]
+        async fn a_flushed_item_is_read_again_and_another_stays_kept() {
+            let titles = Arc::new(Mutex::new(vec![("1001", "Before"), ("7", "Other")]));
+            let server = pms(titles.clone()).await;
+            let live = live(&server);
+            live.item(&film("1001")).await.unwrap();
+            live.item(&film("7")).await.unwrap();
+            titles.lock()[0].1 = "After";
+            live.flush(&flush::Flush::Item(film("1001")));
+            assert_eq!(title(&live.item(&film("1001")).await.unwrap()), "After");
+            live.item(&film("7")).await.unwrap();
+            assert_eq!(asked(&server, "/library/metadata/1001").await, 2);
+            assert_eq!(asked(&server, "/library/metadata/7").await, 1, "kept");
+        }
+
+        /// A flush of a library: its next page asks Plex, and an item's
+        /// details stay kept.
+        #[tokio::test]
+        async fn a_flushed_library_is_read_again_and_an_item_stays_kept() {
+            let titles = Arc::new(Mutex::new(vec![("7", "Other")]));
+            let server = pms(titles.clone()).await;
+            let live = live(&server);
+            let library: LibraryId = "plex:2".parse().unwrap();
+            let page = Page {
+                offset: 0,
+                limit: 50,
+            };
+            live.items(&library, page).await.unwrap();
+            live.item(&film("7")).await.unwrap();
+            titles.lock().push(("1001", "Added"));
+            live.flush(&flush::Flush::Library(library.clone()));
+            assert_eq!(live.items(&library, page).await.unwrap().items.len(), 2);
+            live.item(&film("7")).await.unwrap();
+            assert_eq!(asked(&server, "/library/sections/2/all").await, 2);
+            assert_eq!(asked(&server, "/library/metadata/7").await, 1, "kept");
+        }
+
+        /// A flush of everything: both an item and a page ask Plex again.
+        #[tokio::test]
+        async fn a_flush_of_everything_reads_every_entry_again() {
+            let titles = Arc::new(Mutex::new(vec![("7", "Other")]));
+            let server = pms(titles).await;
+            let live = live(&server);
+            let library: LibraryId = "plex:2".parse().unwrap();
+            let page = Page {
+                offset: 0,
+                limit: 50,
+            };
+            live.items(&library, page).await.unwrap();
+            live.item(&film("7")).await.unwrap();
+            live.flush(&flush::Flush::Everything);
+            live.items(&library, page).await.unwrap();
+            live.item(&film("7")).await.unwrap();
+            assert_eq!(asked(&server, "/library/sections/2/all").await, 2);
+            assert_eq!(asked(&server, "/library/metadata/7").await, 2);
+        }
+
+        /// One stream per Plex server, following the catalog as it is
+        /// replaced.
+        #[tokio::test]
+        async fn each_plex_server_is_followed_while_it_is_configured() {
+            let server = MockServer::start().await;
+            let changes = Changes::new();
+            let source = |id: &str| PlexSource {
+                id: id.into(),
+                name: id.into(),
+                named: true,
+                catalog: Arc::new(
+                    PlexCatalog::new(server.uri().parse().unwrap(), None)
+                        .unwrap()
+                        .following(changes.clone(), id),
+                ),
+            };
+            let two = Composite::new(
+                vec![source(crate::config::FIRST_PLEX_SERVER), source("cabin")],
+                None,
+            );
+            let live = LiveCatalog::new(Some(Arc::new(two)));
+            live.follow_plex_events();
+            let streams = async |n: usize| {
+                for _ in 0..500 {
+                    if live.shared.listening.streams() == n {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                panic!("never {n} streams");
+            };
+            streams(2).await;
+            let one = Composite::new(vec![source(crate::config::FIRST_PLEX_SERVER)], None);
+            live.replace(Some(Arc::new(one)));
+            streams(1).await;
+            live.replace(None);
+            streams(0).await;
+        }
     }
 }

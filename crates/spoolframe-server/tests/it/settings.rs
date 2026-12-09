@@ -131,10 +131,14 @@ async fn serve_parts(
     })
     .unwrap();
     let secrets = spoolframe_server::config::secrets::Secrets::new(dir);
-    let plex =
-        spoolframe_server::runtime::plex_catalog(&layers.config().unwrap(), &layers, &secrets)
-            .unwrap()
-            .map(Arc::new);
+    let plex = spoolframe_server::runtime::plex_catalog(
+        &layers.config().unwrap(),
+        &layers,
+        &secrets,
+        &spoolframe_plex::Changes::new(),
+    )
+    .unwrap()
+    .map(Arc::new);
     let catalog = Arc::new(LiveCatalog::new(plex));
     let cookies = CookiePolicy::default();
     let settings = RuntimeSettings::new(

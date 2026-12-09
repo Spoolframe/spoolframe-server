@@ -18,6 +18,12 @@
 //! answer is the fill's own job, and it checks the generation then: the
 //! flight does not know the cache.
 //!
+//! A flight may also keep when its read began, as the cache counts it
+//! (`S`: a Plex read's stamp on its table of changes). A caller that
+//! finds what it reads changed since ([`Flights::run_from`]'s `joins`
+//! says no) starts a read of its own: the one under way began before the
+//! change, and its answer is already out of date.
+//!
 //! The map's lock is never held across an await.
 
 use std::collections::HashMap;
@@ -60,17 +66,19 @@ impl Role {
     }
 }
 
-struct Flight<V, E> {
+struct Flight<V, E, S> {
     generation: u64,
+    /// When its read began.
+    began: S,
     fill: WeakShared<BoxFuture<'static, Answer<V, E>>>,
 }
 
-/// The fills running, by key.
-pub struct Flights<K, V, E> {
-    running: Mutex<HashMap<K, Flight<V, E>>>,
+/// The fills running, by key, each with when it began (`S`).
+pub struct Flights<K, V, E, S = ()> {
+    running: Mutex<HashMap<K, Flight<V, E, S>>>,
 }
 
-impl<K, V, E> Default for Flights<K, V, E> {
+impl<K, V, E, S> Default for Flights<K, V, E, S> {
     fn default() -> Self {
         Self {
             running: Mutex::new(HashMap::new()),
@@ -78,7 +86,7 @@ impl<K, V, E> Default for Flights<K, V, E> {
     }
 }
 
-impl<K, V, E> std::fmt::Debug for Flights<K, V, E> {
+impl<K, V, E, S> std::fmt::Debug for Flights<K, V, E, S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Flights")
             .field("running", &self.running.lock().len())
@@ -86,7 +94,7 @@ impl<K, V, E> std::fmt::Debug for Flights<K, V, E> {
     }
 }
 
-impl<K, V, E> Flights<K, V, E>
+impl<K, V, E, S> Flights<K, V, E, S>
 where
     K: Hash + Eq + Clone,
     V: Send + Sync + 'static,
@@ -98,8 +106,28 @@ where
     pub async fn run<F>(&self, key: K, generation: u64, fill: F) -> (Answer<V, E>, Role)
     where
         F: Future<Output = Result<Arc<V>, E>> + Send + 'static,
+        S: Default,
     {
-        let (shared, role) = match self.join_or_start(&key, generation, fill) {
+        self.run_from(key, generation, S::default(), |_| true, fill)
+            .await
+    }
+
+    /// [`Flights::run`], for a read that begins at `began`: the running
+    /// fill is joined only if `joins` says what it reads did not change
+    /// since that fill began. Otherwise `fill` starts, and takes its
+    /// place for the callers after.
+    pub async fn run_from<F>(
+        &self,
+        key: K,
+        generation: u64,
+        began: S,
+        joins: impl FnOnce(&S) -> bool,
+        fill: F,
+    ) -> (Answer<V, E>, Role)
+    where
+        F: Future<Output = Result<Arc<V>, E>> + Send + 'static,
+    {
+        let (shared, role) = match self.join_or_start(&key, generation, began, joins, fill) {
             Ok(found) => found,
             Err(fill) => return (fill.await.map_err(Arc::new), Role::Bypass),
         };
@@ -108,9 +136,17 @@ where
         (answer, role)
     }
 
-    /// The running fill for `key` in `generation`, or `fill` started as
-    /// it; `fill` back when there are too many to start one.
-    fn join_or_start<F>(&self, key: &K, generation: u64, fill: F) -> Result<(Fill<V, E>, Role), F>
+    /// The running fill for `key` in `generation`, if `joins` takes it,
+    /// or `fill` started as it; `fill` back when there are too many to
+    /// start one.
+    fn join_or_start<F>(
+        &self,
+        key: &K,
+        generation: u64,
+        began: S,
+        joins: impl FnOnce(&S) -> bool,
+        fill: F,
+    ) -> Result<(Fill<V, E>, Role), F>
     where
         F: Future<Output = Result<Arc<V>, E>> + Send + 'static,
     {
@@ -118,6 +154,7 @@ where
         if let Some(shared) = running
             .get(key)
             .filter(|f| f.generation == generation)
+            .filter(|f| joins(&f.began))
             .and_then(|f| f.fill.upgrade())
         {
             return Ok((shared, Role::Joined));
@@ -135,6 +172,7 @@ where
                 key.clone(),
                 Flight {
                     generation,
+                    began,
                     fill: weak,
                 },
             );
@@ -295,6 +333,30 @@ mod tests {
         let _first = started(&flights, &mut fills, 1).await;
         let (_, role) = flights.run("k", 1, async { Ok(Arc::new(2)) }).await;
         assert_eq!(role, Role::Leader);
+    }
+
+    /// A caller whose read changed since the running fill began starts
+    /// its own; one whose read did not joins it.
+    #[tokio::test]
+    async fn a_caller_after_a_change_since_the_fill_began_fills_again() {
+        let flights: Flights<&'static str, u32, String, u64> = Flights::default();
+        let (go, wait) = oneshot::channel::<()>();
+        let mut first = Box::pin(flights.run_from("k", 0, 3, |_| true, async move {
+            let _ = wait.await;
+            Ok(Arc::new(1))
+        }));
+        assert!(first.as_mut().now_or_never().is_none());
+        let mut same =
+            Box::pin(flights.run_from("k", 0, 3, |began| *began >= 3, async { Ok(Arc::new(9)) }));
+        assert!(same.as_mut().now_or_never().is_none(), "did not join");
+        // What it reads changed at 5: the fill begun at 3 is out of date.
+        let (answer, role) = flights
+            .run_from("k", 0, 5, |began| *began >= 5, async { Ok(Arc::new(2)) })
+            .await;
+        assert_eq!((answer.as_deref(), role), (Ok(&2), Role::Leader));
+        go.send(()).unwrap();
+        assert_eq!(first.await.0.as_deref(), Ok(&1));
+        assert_eq!(same.await, (Ok(Arc::new(1)), Role::Joined));
     }
 
     #[tokio::test]

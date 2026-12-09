@@ -1909,6 +1909,7 @@ mod admin {
             &layers.config().unwrap(),
             &layers,
             &spoolframe_server::config::secrets::Secrets::new(&dir),
+            &spoolframe_plex::Changes::new(),
         )
         .unwrap();
         std::mem::forget(dir);

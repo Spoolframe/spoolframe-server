@@ -459,6 +459,10 @@ pub struct ServerOptions {
     /// Serve from this catalog (Plex libraries, P3-11) instead of the fake
     /// one.
     pub catalog: Option<Arc<spoolframe_server::catalog::LiveCatalog>>,
+    /// The server's clock ([`TestServer::clock`]): one the test made
+    /// [`Self::catalog`] with, so both are moved on together. A clock of
+    /// its own when `None`.
+    pub clock: Option<Clock>,
     /// When and how frame previews are made (P3-13). Never, unless a test
     /// is about them: a playback would start making some.
     pub previews: PreviewSettings,
@@ -577,6 +581,7 @@ impl Default for ServerOptions {
             public_url: None,
             not_set_up: false,
             catalog: None,
+            clock: None,
             previews: PreviewSettings {
                 when: When::Never,
                 interval: Duration::from_secs(10),
@@ -975,7 +980,7 @@ impl TestServer {
     ) -> Result<Self, spoolframe_server::network::NetworkError> {
         let key = identity::load_or_create(&dir).unwrap();
         let server_id = identity::load_or_create_server_id(&dir).unwrap();
-        let clock = Clock::default();
+        let clock = options.clock.clone().unwrap_or_default();
         let store = Store::open(&dir).await.unwrap().with_clock(clock.clone());
         let media = dir.join("media").join("movie.mkv");
         let fake = Arc::new(FakeCatalog::new(media.clone()));
@@ -1247,6 +1252,7 @@ impl TestServer {
             watch: watch.clone(),
             catalog,
             catalog_changes: options.catalog.as_ref().map(|live| live.changes()),
+            live: options.catalog.clone(),
             prober,
             artwork: artwork.clone(),
             playbacks: Arc::new(

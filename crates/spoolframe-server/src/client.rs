@@ -85,6 +85,7 @@ pub(crate) fn features() -> Features {
         | Feature::RatingSources
         | Feature::MetaLibraries
         | Feature::ChangeAudio
+        | Feature::CatalogChanges
 }
 
 /// How long shutdown waits to deliver `ShuttingDown` to one client.
@@ -128,6 +129,9 @@ pub(crate) struct ClientProtocol {
     /// The items each connection asked the tracks of or plays, told of
     /// their subtitle timings (PX-03).
     subtitle_listeners: crate::events::SubtitleListeners,
+    /// The items each connection with `spoolframe:catalog-changes` asked
+    /// for, which it is told of as they change in Plex (RFC-007).
+    item_listeners: crate::content_changes::ItemListeners,
     /// The connections told of their users' downloads (PX-38) and likes
     /// (PX-51).
     download_listeners: crate::events::DownloadListeners,
@@ -682,6 +686,27 @@ impl ClientProtocol {
             features.clone(),
             addresses.streams.clone(),
         ));
+        // RFC-007: what changed in Plex, to connections with the feature.
+        let item_listeners = crate::content_changes::ItemListeners::default();
+        if let Some(live) = &services.live {
+            tokio::spawn(
+                crate::content_changes::Teller {
+                    live: Arc::downgrade(live),
+                    users: users.clone(),
+                    features: features.clone(),
+                    items: item_listeners.clone(),
+                    sharing: Arc::downgrade(&services.sharing),
+                    store: services.auth.store().clone(),
+                    streams: addresses.streams.clone(),
+                }
+                .tell(),
+            );
+        }
+        tokio::spawn(crate::content_changes::forget_on_sharing(
+            services.sharing.changes(),
+            users.clone(),
+            item_listeners.clone(),
+        ));
         services.auth.on_profile(crate::events::ProfileTeller {
             users: users.clone(),
             features: features.clone(),
@@ -725,6 +750,7 @@ impl ClientProtocol {
             users,
             playlist_listeners,
             subtitle_listeners,
+            item_listeners,
             download_listeners,
             federation_listeners,
             features,
@@ -1850,18 +1876,38 @@ impl ClientProtocol {
                 if matches!(who, Who::Local(_)) {
                     state.peer.note_local();
                 }
-                state.locks.lock().learn(&session, who.pin_required());
                 state.peer.note_signed_in(Some(&who.log_name()));
+                let mut locks = state.locks.lock();
+                locks.learn(&session, who.pin_required());
                 // Who the connection acts as, for every feature's events;
                 // not a session opened only to choose a new password.
+                // Noted under the locks, so a switch of profiles beside
+                // it is never undone by it.
                 if !who.password_change_only() {
-                    self.users
-                        .note(connection.stable_id(), &session, who.principal());
+                    self.users.note(
+                        connection.stable_id(),
+                        &session,
+                        who.principal(),
+                        locks.locked(&session),
+                    );
                 }
+                drop(locks);
                 Ok((session, who))
             }
             Ok(None) => Err(Error::Unauthenticated),
             Err(e) => Err(internal(e)),
+        }
+    }
+
+    /// Which of the sessions `locks` knows are locked on `connection`,
+    /// for what its people are told: a profile switched away from is
+    /// told nothing until its PIN is entered again. Called with the
+    /// locks held, so two changes beside each other are noted in order.
+    fn note_locks(&self, connection: &Connection, locks: &Locks) {
+        let id = connection.stable_id();
+        for session in locks.needs_pin.keys() {
+            self.users
+                .set_locked(id, session, locks.locked(&SessionId(session.clone())));
         }
     }
 
@@ -2894,6 +2940,112 @@ impl ClientProtocol {
         }
     }
 
+    /// `FlushCatalog` (RFC-007): drop what the server kept from Plex of
+    /// `target`, once the person may: an item or a library they see,
+    /// everything if an admin, once in ten seconds. Counted by target and
+    /// outcome; a flush of everything goes in the audit list. Neither
+    /// counts nor logs name what was flushed.
+    async fn flush_catalog(
+        &self,
+        who: &Who,
+        target: &spoolframe_protocol::FlushTarget,
+    ) -> Result<Reply, Error> {
+        use crate::catalog::flush::{Flush, Outcome, Target};
+        let Some(live) = &self.services.live else {
+            return Err(Error::NotSetUp);
+        };
+        let flushes = live.flushes();
+        let flush = match Flush::try_from(target) {
+            Ok(flush) => flush,
+            Err(e) => {
+                flushes.count(Target::Other, Outcome::Invalid);
+                return Err(Error::InvalidInput {
+                    message: e.to_string(),
+                });
+            }
+        };
+        let kind = flush.target();
+        let refused = |outcome: Outcome, error: Error| {
+            flushes.count(kind, outcome);
+            Err(error)
+        };
+        let actor = who.actor();
+        if flush == Flush::Everything && !actor.admin {
+            return refused(Outcome::AdminRequired, Error::AdminRequired);
+        }
+        // Admitted before the lookup below, which may ask Plex: a flush
+        // too soon reads nothing.
+        let account = actor.principal.to_string();
+        let turn = match flushes.admit(&account) {
+            Ok(turn) => turn,
+            Err(wait) => return refused(Outcome::RateLimited, rate_limited(wait)),
+        };
+        // Whether they see it, in the scope of this request. An item is
+        // looked up: Plex is asked only if it was not kept, and what that
+        // read keeps goes out of date with the flush below.
+        let look_up = |id| async move {
+            self.services
+                .catalog
+                .item(id)
+                .await
+                .map(drop)
+                .map_err(flush_lookup_error)
+        };
+        // Whether Plex was asked past what was kept: such a flush keeps
+        // its turn, found or not, so no loop of them reads Plex unpaced.
+        let mut asked_plex = false;
+        let seen = match &flush {
+            Flush::Everything => Ok(()),
+            Flush::Library(id) => self.library_named(None, id).await.map(drop),
+            Flush::Item(id) => match look_up(id).await {
+                // Not found may be a miss kept a minute, of an item back
+                // in Plex since with no event: the stale state a flush is
+                // for. Plex is asked again past it. No tag changes until
+                // the item is found and seen: a flush of what they cannot
+                // see changes nothing anyone else is served.
+                Err(Error::NotFound { .. }) => {
+                    asked_plex = true;
+                    crate::catalog::replies::fresh_only(look_up(id)).await
+                }
+                seen => seen,
+            },
+        };
+        if let Err(e) = seen {
+            // Unavailable may be Plex failing to answer the first lookup,
+            // with nothing kept: the turn is kept as well, so flushes at
+            // once do not ask a failing Plex again (review of PR #87).
+            let upstream = asked_plex || matches!(e, Error::Unavailable { .. });
+            if !upstream {
+                flushes.release(&account, turn);
+            }
+            let outcome = match e {
+                Error::NotFound { .. } => Outcome::NotFound,
+                _ => Outcome::Failed,
+            };
+            return refused(outcome, e);
+        }
+        live.flush(&flush);
+        if flush == Flush::Everything {
+            self.services.artwork.forget_authorized();
+            let event = crate::store::audit::NewAuditEvent {
+                actor: &account,
+                client: "app",
+                action: "catalog.flush",
+                target: Some(kind.as_str()),
+                outcome: "ok",
+            };
+            if let Err(e) = self.store().record_audit(event).await {
+                tracing::error!(error = %e, "cannot record a flush in the audit list");
+            }
+        }
+        flushes.count(kind, Outcome::Done);
+        tracing::info!(
+            target = kind.as_str(),
+            "what was kept from Plex was flushed"
+        );
+        Ok(Reply::Done)
+    }
+
     /// Fill in `principal`'s watch state on `items`, in one lookup.
     async fn fill(
         &self,
@@ -3019,8 +3171,15 @@ impl ClientProtocol {
         expected_revision: Option<u64>,
     ) -> Result<Reply, Error> {
         let hidden = self.services.sharing.hidden_from(&who.actor());
+        // RFC-007: an item the connection is told of when it changes in
+        // Plex, once it was served: one refused (a library hidden from
+        // its person) is not, or its changes would tell what it is.
+        let item = match &request {
+            Request::Item { id } => Some(id.clone()),
+            _ => None,
+        };
         // Boxed: the requests' future is large, and the scope holds it.
-        crate::catalog::scope::within(
+        let served = crate::catalog::scope::within(
             hidden,
             Box::pin(self.serve_scoped(
                 connection,
@@ -3032,7 +3191,25 @@ impl ClientProtocol {
                 expected_revision,
             )),
         )
-        .await
+        .await;
+        // Noted with its library, as the read just made placed it: no
+        // request now, and telling of it later needs none either. One
+        // not placed is not noted.
+        if let (Some(id), Ok(Reply::Item { .. })) = (&item, &served)
+            && self
+                .features
+                .has(connection.stable_id(), Feature::CatalogChanges)
+            && let Some(library) = self
+                .services
+                .live
+                .as_ref()
+                .and_then(|live| live.composite())
+                .and_then(|composite| composite.known_library_of(id))
+        {
+            self.item_listeners
+                .note(connection.stable_id(), id, library);
+        }
+        served
     }
 
     #[expect(
@@ -3104,7 +3281,7 @@ impl ClientProtocol {
         | Request::UseOriginalSubtitleTiming { id, .. }
         | Request::SetSubtitleOffset { id, .. } = &request
         {
-            self.subtitle_listeners.note(connection.stable_id(), id);
+            self.subtitle_listeners.note(connection.stable_id(), id, ());
         }
         // PX-38: downloads only on a platform that has them. A paired
         // server downloading for its user's device (P8-07) names the
@@ -3292,7 +3469,9 @@ impl ClientProtocol {
         }
         match request {
             Request::ActivateProfile => {
-                state.locks.lock().activate(&session);
+                let mut locks = state.locks.lock();
+                locks.activate(&session);
+                self.note_locks(connection, &locks);
                 Ok(Reply::Done)
             }
             Request::PlaybackProgressSequence { handle } => Ok(Reply::PlaybackProgressSequence {
@@ -3414,6 +3593,7 @@ impl ClientProtocol {
                     return Err(Error::ProfileLocked);
                 }
                 locks.unlock(&session);
+                self.note_locks(connection, &locks);
                 Ok(Reply::Done)
             }
             // Changing or removing the PIN needs a proof (the current PIN
@@ -3657,6 +3837,7 @@ impl ClientProtocol {
                     {
                         locks.unlock(&session);
                     }
+                    self.note_locks(connection, &locks);
                 }
                 // That device's connections, but this one: it knows.
                 told.tell(crate::events::ProfileNews::PinChanged {
@@ -4778,6 +4959,7 @@ impl ClientProtocol {
                     .map_err(internal)?;
                 Ok(Reply::Done)
             }
+            Request::FlushCatalog { target } => self.flush_catalog(&who, &target).await,
             Request::SetTrackOverride { id, selection } => {
                 let (_, descriptor) = self.describe(&id).await?;
                 let override_ = TrackOverride::from_selection(&descriptor.tracks(), selection);
@@ -6082,32 +6264,18 @@ impl ClientProtocol {
                     liked: likes,
                 })
             }
-            Request::Hello(_)
-            | Request::AuthMethods
-            | Request::LoginPassword(_)
-            | Request::Ping
-            | Request::BeginDeviceSignIn { .. }
-            | Request::AwaitDeviceSignIn { .. }
-            | Request::BeginPasskeySignIn { .. }
-            | Request::FinishPasskeySignIn { .. }
-            | Request::TrustedProfiles
-            | Request::ResumeProfile { .. }
-            | Request::RedeemInvite(_)
-            | Request::BeginInvitePasskey(_)
-            | Request::RedeemInviteWithPasskey(_)
-            | Request::LookupInvite(_)
-            | Request::BeginPortableSignIn
-            | Request::FinishPortableSignIn(_)
-            | Request::RedeemPortableInvite(_)
-            | Request::IdentityRecord { .. }
-            | Request::IdentityRecordByHandle { .. }
-            | Request::OfferPairing(_)
-            | Request::FetchPairing { .. }
-            | Request::AnswerPairing { .. }
-            | Request::CollectPairing { .. }
             | Request::RedeemPlayToken(_)
             | Request::Unknown => {
                 unreachable!("pre-auth and unknown requests are answered before the session check")
+            // The pre-auth requests (Hello, AuthMethods, the sign-ins,
+            // pairing, RedeemPlayToken), and those this server does not
+            // know, are answered before the session check. One added
+            // later and not answered here is refused, not a panic.
+            _ => {
+                tracing::warn!("a request reached the signed-in answers with no answer there");
+                Err(Error::Unsupported {
+                    request: "not answered after sign-in".into(),
+                })
             }
         }
     }
@@ -8665,6 +8833,7 @@ impl ProtocolHandler for ClientProtocol {
         self.addresses.streams.remove(id);
         self.playlist_listeners.remove(id);
         self.subtitle_listeners.remove(id);
+        self.item_listeners.remove(id);
         self.download_listeners.remove(id);
         self.federation_listeners.remove(id);
         self.features.remove(id);
@@ -10502,6 +10671,23 @@ async fn read_text(mut state: watch::Receiver<TextState>) -> Result<PathBuf, Err
         }),
         TextState::Waiting => Err(Error::SubtitleNotReady { done_percent: 0 }),
         TextState::Reading { done_percent } => Err(Error::SubtitleNotReady { done_percent }),
+    }
+}
+
+/// Why an item to flush was not found, for the client, naming no id
+/// and logging nothing: an item not there and one not served are both
+/// not found.
+fn flush_lookup_error(e: CatalogError) -> Error {
+    match e {
+        CatalogError::NotFound(_) | CatalogError::ForeignId(_) | CatalogError::NotServed(_) => {
+            Error::NotFound {
+                what: "that item".into(),
+            }
+        }
+        CatalogError::NotSetUp => Error::NotSetUp,
+        _ => Error::Unavailable {
+            message: "the library is unavailable".into(),
+        },
     }
 }
 

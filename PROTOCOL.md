@@ -59,6 +59,8 @@ be updated together. The changes per revision are in
   [playlist covers](#playlist-covers) and
   [up next in a playlist](#up-next-in-a-playlist)
 - [Sorting and filtering a library](#sorting-and-filtering-a-library)
+- [What changed in Plex](#what-changed-in-plex): the change event and
+  [flushing what the server kept](#flushing-what-the-server-kept)
 - [Meta libraries](#meta-libraries): sources, scope, offline sources
   and [show types](#show-types)
 - [Search groups](#search-groups)
@@ -2350,14 +2352,15 @@ it is off, with nothing sent. A request of a feature that went off since
 | `spoolframe:rating-sources` | `rating_source` and `audience_rating_source` in `merge` ([rating sources](#rating-sources)) |
 | `spoolframe:recently-played-row` | `recently_played_row`, `recently_played_preferences` and `set_recently_played_preferences` ([the recently played row](#the-recently-played-row)) |
 | `spoolframe:change-audio` | `change_audio`, another audio track for a playing playback, kept as the person's pick ([changing tracks mid-play](#changing-tracks-mid-play)) |
+| `spoolframe:catalog-changes` | `content_changed` on the events stream, and `flush_catalog` ([what changed in Plex](#what-changed-in-plex)) |
 | `spoolframe:meta-libraries` | `libraries` lists Movies, Shows and Music (`meta:movies`, `meta:shows`, `meta:music`), each with the `sources` the person may see, rather than each source as a library; `items`, `item_filter_values`, search and Home take a `meta:` id and merge its sources ([meta libraries](#meta-libraries)); `item`'s `show_type`, and `episode_order`, `set_episode_order` and `show_episodes` ([show types](#show-types)). Without it, a `meta:` id is `not_found`. The SDK names it only when the app opts in |
 
 The names are dated: a feature is what was added by its date. Later
 additions get a new dated name, and a name stays once added. Seven are
 not: `spoolframe:download-addons`, `spoolframe:diagnostics`,
 `spoolframe:phone-sign-in`, `spoolframe:recently-played-row`,
-`spoolframe:rating-sources`, `spoolframe:meta-libraries` and
-`spoolframe:change-audio` are named
+`spoolframe:rating-sources`, `spoolframe:meta-libraries`,
+`spoolframe:change-audio` and `spoolframe:catalog-changes` are named
 for what they bring, by the user's choice, so an app can name each on
 its own.
 
@@ -2376,6 +2379,87 @@ and `smart-crop`. A client names those it wants in
 names those it turned on, each by its setting. Unlike a regular
 feature, which a server that has it always names, an operator turns an
 experimental one on. They are outside the protocol's stability.
+
+## What changed in Plex
+
+The server follows each Plex server's notifications and drops what it
+kept of what changed (RFC-007). With feature `spoolframe:catalog-changes`
+on for the connection (both sides named it), the connection is also
+told what changed, so an app drops only that of what it keeps:
+
+```
+content_changed { libraries: [LibraryId], items: [MediaId], every_item: bool }
+```
+
+- `libraries`: their pages and filter values changed, and so did the
+  meta libraries that take one of them in. Only libraries one of the
+  connection's people may see are named.
+- `items`: each one's details, or what is under it (a show's seasons
+  and episodes, an album's tracks), changed. Only items the connection
+  was answered `item` of are named, and only while their library is one
+  of its people may see: an `item` refused is never named, and a change
+  to who sees which library forgets those noted for the people it
+  touches. What it holds of others it holds in a library's list, which
+  `libraries` covers.
+- `every_item`: every item's details may have changed. Sent when a whole
+  Plex server changed (its stream connected again, or a flush of
+  everything), or when more than 200 items changed
+  (`catalog_changes::MOST_ITEMS`); `items` is empty then. Left out when
+  false.
+- Home may have changed whenever one comes. Recently added changes with
+  no library to say whose are told to every connection, with both lists
+  empty.
+
+Changes are gathered for a second (`catalog_changes::GATHERED_FOR`) and
+sent as one event. A paired server's session is never sent one. Without
+the feature nothing is sent, and `libraries_changed` stays what it was:
+federation's.
+
+SDK: with the catalog cache on (`ClientOptions::catalog_cache`), the
+event marks the entries it names stale, and forgets nothing. Home is
+marked when the event names a library, sets `every_item`, or names no
+item; an event that names only items leaves it. An entry a screen is
+watching (its session has a `catalog_changes()` open, and read the entry
+in the last 5 minutes) is read again at once, if it is one of the 20
+entries read most recently, at most 4 at a time; `CatalogChanged` comes
+for each whose answer differs, as for any re-read. Others are read again
+behind their kept value when next read.
+An entry marked again while its re-read is in flight is read once more
+when that re-read lands, if a screen still shows it. Events sent while
+the device was away are not sent again: when the link to a server with
+the feature comes back, the SDK marks all of that server's entries
+stale, as if everything changed. FFI: nothing new; `SpoolSession.watch_catalog()` gives the same
+`CatalogChanged` keys.
+
+### Flushing what the server kept
+
+```
+flush_catalog { target: { type: "item", id } | { type: "library", id } | { type: "everything" } }
+```
+
+drops what the server kept from Plex of `target`: `done`. The next read
+of it asks Plex; nothing is read ahead, and image files are kept (an
+image's id changes with the image). Connections with the feature are
+then sent `content_changed` for it, as for a Plex notification.
+
+- An item: its details and what is under it. A library: its pages,
+  filter values, recently added and people. Either only if the person
+  sees it: otherwise `not_found`.
+- Everything: everything read from each Plex server, filter values and
+  sorts, and which images may be served. Admins only: `admin_required`.
+- A target that is not a Plex item or library (a meta library, a
+  paired server's, one this build does not know) is `invalid_input`.
+- One flush per account in 10 seconds (`catalog_changes::FLUSH_EVERY`):
+  another is `rate_limited` with `retry_after_ms`, the time left. A
+  refused flush does not count. It is not sent again on a new
+  connection.
+- A paired server's session is `unauthenticated`, as for every request
+  outside its token's reach.
+- A flush of everything is in the admin's audit list
+  (`catalog.flush`).
+
+There is no SDK call or app control for it yet: it is sent as a raw
+request.
 
 ## Faces in backdrops
 

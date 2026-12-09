@@ -40,6 +40,9 @@ pub fn names_meta(request: &Request) -> bool {
         Request::ItemFilterValues { library, scope } => meta(library) || scope.is_some(),
         Request::Search(search) => search.library.as_ref().is_some_and(meta),
         Request::ShareLibraries(share) => share.libraries.iter().any(meta),
+        Request::FlushCatalog {
+            target: crate::FlushTarget::Library { id },
+        } => meta(id),
         _ => false,
     }
 }

@@ -278,6 +278,12 @@ pub struct Store {
 }
 
 impl Store {
+    /// Its connections, for a test that holds them all.
+    #[cfg(test)]
+    pub(crate) fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
     /// Close every connection, once each is given back; SQLite
     /// checkpoints the WAL as the last one closes. Every clone of the
     /// store is closed with it: a call after this fails.

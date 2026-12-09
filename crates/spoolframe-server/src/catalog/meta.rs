@@ -12,7 +12,9 @@
 //!
 //! A merged walk is kept a minute for the sources seen and the query
 //! (review of P9-12), so paging through a meta library walks each source
-//! once, not once a page.
+//! once, not once a page. It is tagged with each source's section, and
+//! is not used once Plex's events say one changed since the walk began
+//! (RFC-007).
 //!
 //! A source whose Plex server cannot be reached is left out, logged, as
 //! a server that is down is from search, and named in the walk
@@ -36,8 +38,9 @@ use spoolframe_catalog::flight::Flights;
 use spoolframe_catalog::{
     Browsing, CatalogError, ItemQuery, Listed, Walk, WatchParts, merge_sorted,
 };
+use spoolframe_plex::{Changes, Stamp, Stamped, Tag};
 use spoolframe_types::{
-    Counted, ItemFilterValues, ItemSort, Library, LibraryId, LibraryKind, SortKey,
+    Counted, ItemFilterValues, ItemSort, Library, LibraryId, LibraryKind, Namespace, SortKey,
 };
 
 /// The name a meta library of `kind` goes by.
@@ -112,50 +115,99 @@ pub struct Walks {
     /// pages asked at once) walk every source once. The key holds the
     /// sources the person may see, so no one joins a walk of sources
     /// hidden from them.
-    pub flights: Flights<WalkKey, Walk, CatalogError>,
+    /// Each with its walk's stamp: a caller after a source's section
+    /// changed walks again rather than join it.
+    pub flights: Flights<WalkKey, Walk, CatalogError, Stamp>,
+    /// What changed in Plex, which a walk's sources are checked against.
+    changes: Arc<Changes>,
 }
 
 impl Default for Walks {
     fn default() -> Self {
-        Self {
-            kept: Mutex::default(),
-            hold: WALKS_HOLD,
-            flights: Flights::default(),
-        }
+        Self::following(Changes::new())
     }
 }
 
-/// A merged walk, and when it was made.
-type Kept = (Instant, Arc<Walk>);
+/// A merged walk, when it was made, and when it began on the changes'
+/// counter.
+type Kept = Stamped<Arc<Walk>>;
 
-fn fresh((at, walk): &Kept) -> bool {
-    at.elapsed() < walk.kept_for(WALK_KEPT_FOR)
+fn fresh(kept: &Kept) -> bool {
+    kept.at.elapsed() < kept.value.kept_for(WALK_KEPT_FOR)
 }
 
 /// Whether a walk past its time may still be answered with: a whole one
 /// under [`WALK_STALE_FOR`].
-fn stale((at, walk): &Kept) -> bool {
-    walk.left_out.is_empty() && at.elapsed() < WALK_STALE_FOR
+fn stale(kept: &Kept) -> bool {
+    kept.value.left_out.is_empty() && kept.at.elapsed() < WALK_STALE_FOR
+}
+
+/// What Plex library `library` is read from: its section and its server.
+/// Nothing for a library of no Plex server.
+pub fn section_tags(library: &LibraryId) -> Vec<Tag> {
+    if library.namespace() != Namespace::Plex {
+        return Vec::new();
+    }
+    let (server, local) = super::ids::library_local(library);
+    vec![Tag::section(server, local.key()), Tag::server(server)]
+}
+
+/// What a walk of `sources` is built from: each one's section and server.
+pub fn source_tags(sources: &[String]) -> Vec<Tag> {
+    sources
+        .iter()
+        .filter_map(|source| source.parse::<LibraryId>().ok())
+        .flat_map(|id| section_tags(&id))
+        .collect()
 }
 
 impl Walks {
+    /// Walks that go out of date as `changes` says.
+    pub fn following(changes: Arc<Changes>) -> Self {
+        Self {
+            kept: Mutex::default(),
+            hold: WALKS_HOLD,
+            flights: Flights::default(),
+            changes,
+        }
+    }
+
+    /// Whether nothing `key`'s walk reads changed since `stamp`: whether
+    /// a walk under way, begun then, may be joined. Not counted as out of
+    /// date: nothing kept was found so.
+    pub fn unchanged_since(&self, stamp: Stamp, key: &WalkKey) -> bool {
+        self.changes.quiet_since(stamp) || self.changes.joins(&source_tags(&key.sources))(&stamp)
+    }
+
+    /// Now on the changes' counter, for a walk that begins now.
+    pub fn stamp(&self) -> Stamp {
+        self.changes.stamp()
+    }
+
     /// The walk kept for `key`, or why there is none; not counted, as a
-    /// miss may turn out joined ([`super::lookups::after_flight`]).
+    /// miss may turn out joined ([`super::lookups::after_flight`]). One
+    /// whose sources changed since it began is expired, not stale.
     pub fn find(&self, key: &WalkKey) -> Lookup<Arc<Walk>> {
+        // Before the lock: no other caller waits on the tags' parsing.
+        let tags = source_tags(&key.sources);
         match self.kept.lock().get(key) {
             None => Lookup::Miss,
-            Some(kept) if fresh(kept) => Lookup::Hit(kept.1.clone()),
-            Some(kept) if stale(kept) => Lookup::Stale(kept.1.clone()),
+            Some(kept) if !self.changes.fresh(kept.stamp, &tags) => Lookup::Expired,
+            Some(kept) if fresh(kept) => Lookup::Hit(kept.value.clone()),
+            Some(kept) if stale(kept) => Lookup::Stale(kept.value.clone()),
             Some(_) => Lookup::Expired,
         }
     }
 
+    /// Keep `walk`, begun now.
     pub fn keep(&self, key: WalkKey, walk: Arc<Walk>) {
-        self.keep_at(key, walk, Instant::now());
+        self.keep_at(key, walk, Instant::now(), self.stamp());
     }
 
-    /// Keep `walk` as if it were made `at`: a test's way to an old one.
-    pub(super) fn keep_at(&self, key: WalkKey, walk: Arc<Walk>, at: Instant) {
+    /// Keep `walk`, begun `at` and at `stamp`: its age counts from its
+    /// start, as its stamp does, so it is never kept past what a change
+    /// is remembered ([`spoolframe_plex::changes::FORGOTTEN_AFTER`]).
+    pub fn keep_at(&self, key: WalkKey, walk: Arc<Walk>, at: Instant, stamp: Stamp) {
         let mut kept = self.kept.lock();
         kept.retain(|_, k| fresh(k) || stale(k));
         // The walk it replaces is not answered with either.
@@ -164,20 +216,20 @@ impl Walks {
         if size > self.hold {
             return;
         }
-        let mut held: usize = kept.values().map(|(_, w)| w.items.len()).sum();
+        let mut held: usize = kept.values().map(|k| k.value.items.len()).sum();
         while kept.len() >= WALKS_KEPT || held + size > self.hold {
             let Some(oldest) = kept
                 .iter()
-                .min_by_key(|(_, (at, _))| *at)
+                .min_by_key(|(_, k)| k.at)
                 .map(|(k, _)| k.clone())
             else {
                 break;
             };
-            if let Some((_, gone)) = kept.remove(&oldest) {
-                held -= gone.items.len();
+            if let Some(gone) = kept.remove(&oldest) {
+                held -= gone.value.items.len();
             }
         }
-        kept.insert(key, (at, walk));
+        kept.insert(key, Stamped::new(at, stamp, walk));
     }
 }
 
@@ -434,7 +486,12 @@ mod tests {
     fn a_walk_past_its_stale_time_is_expired() {
         let walks = Walks::default();
         let long_ago = Instant::now() - WALK_STALE_FOR - Duration::from_secs(1);
-        walks.keep_at(walk_key("meta:movies"), empty_walk(), long_ago);
+        walks.keep_at(
+            walk_key("meta:movies"),
+            empty_walk(),
+            long_ago,
+            walks.stamp(),
+        );
         assert_eq!(walks.find(&walk_key("meta:movies")).outcome(), "expired");
     }
 
@@ -444,7 +501,12 @@ mod tests {
     fn a_whole_walk_past_its_minute_is_stale() {
         let walks = Walks::default();
         let a_while_ago = Instant::now() - WALK_KEPT_FOR - Duration::from_secs(1);
-        walks.keep_at(walk_key("meta:movies"), empty_walk(), a_while_ago);
+        walks.keep_at(
+            walk_key("meta:movies"),
+            empty_walk(),
+            a_while_ago,
+            walks.stamp(),
+        );
         walks.keep(walk_key("meta:shows"), empty_walk());
         assert_eq!(walks.find(&walk_key("meta:movies")).outcome(), "stale");
     }
@@ -460,7 +522,7 @@ mod tests {
         });
         let a_while_ago =
             Instant::now() - spoolframe_catalog::PARTIAL_KEPT_FOR - Duration::from_secs(1);
-        walks.keep_at(walk_key("meta:movies"), partial, a_while_ago);
+        walks.keep_at(walk_key("meta:movies"), partial, a_while_ago, walks.stamp());
         assert_eq!(walks.find(&walk_key("meta:movies")).outcome(), "expired");
     }
 
@@ -488,9 +550,9 @@ mod tests {
             ..Walks::default()
         };
         let ago = |secs| Instant::now() - Duration::from_secs(secs);
-        walks.keep_at(walk_key("meta:a"), walk_of(4), ago(3));
-        walks.keep_at(walk_key("meta:b"), walk_of(4), ago(2));
-        walks.keep_at(walk_key("meta:c"), walk_of(4), ago(1));
+        walks.keep_at(walk_key("meta:a"), walk_of(4), ago(3), walks.stamp());
+        walks.keep_at(walk_key("meta:b"), walk_of(4), ago(2), walks.stamp());
+        walks.keep_at(walk_key("meta:c"), walk_of(4), ago(1), walks.stamp());
         assert_eq!(walks.find(&walk_key("meta:a")).outcome(), "miss");
         assert_eq!(walks.find(&walk_key("meta:b")).outcome(), "hit");
         assert_eq!(walks.find(&walk_key("meta:c")).outcome(), "hit");
@@ -664,5 +726,35 @@ mod tests {
             SourceSel::Only(Vec::new())
         );
         assert_eq!(resolve_sources(&[], true, &[]), SourceSel::Only(Vec::new()));
+    }
+
+    /// RFC-007: a merged walk whose source section changed in Plex is
+    /// walked again, neither hit nor stale; one of other sources stays.
+    #[test]
+    fn a_walk_whose_source_changed_is_not_used() {
+        let changes = Changes::new();
+        let walks = Walks::following(changes.clone());
+        let other = WalkKey {
+            library: "meta:shows".into(),
+            sources: vec!["plex:cabin:3".into()],
+            query: ItemQuery::plain(),
+        };
+        walks.keep(walk_key("meta:movies"), empty_walk());
+        walks.keep(other.clone(), empty_walk());
+        changes.touch([Tag::section("plex", "1")]);
+        assert_eq!(walks.find(&walk_key("meta:movies")).outcome(), "expired");
+        assert_eq!(walks.find(&other).outcome(), "hit");
+    }
+
+    /// RFC-007: a walk begun before its source changed is not used, though
+    /// it was kept after.
+    #[test]
+    fn a_walk_begun_before_a_change_is_not_used() {
+        let changes = Changes::new();
+        let walks = Walks::following(changes.clone());
+        let began = walks.stamp();
+        changes.touch([Tag::section("plex", "1")]);
+        walks.keep_at(walk_key("meta:movies"), empty_walk(), Instant::now(), began);
+        assert_eq!(walks.find(&walk_key("meta:movies")).outcome(), "expired");
     }
 }

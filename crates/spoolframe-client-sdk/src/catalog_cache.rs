@@ -20,6 +20,15 @@
 //! [`crate::Client::watch_changed`] the items it is given, their shows
 //! and Home. A read begun before a clear is not kept. Nothing is kept on
 //! disk.
+//!
+//! What changed in Plex (`ContentChanged`, `spoolframe:catalog-changes`)
+//! clears nothing: the entries it names ([`Named`]) are marked stale, so
+//! the next read shows them and reads them again behind. Those a screen
+//! is watching (a session with a [`CatalogChanges`] open, that read the
+//! entry in the last [`SHOWN_FOR`]) are read again at once, and a
+//! [`CatalogChanged`] comes for each whose answer differs. A link to such
+//! a server that comes back marks all of the server's entries stale: what
+//! it said while the device was away went unheard.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
@@ -149,17 +158,53 @@ pub struct CatalogChanged {
     pub key: CatalogKey,
 }
 
-/// A session's [`CatalogChanged`]s, as they come.
+/// A session's [`CatalogChanged`]s, as they come. While one is open,
+/// its session is watched: what a server says changed of it is read
+/// again at once.
 pub struct CatalogChanges {
     scope: Scope,
     changes: Option<broadcast::Receiver<(Scope, CatalogKey)>>,
+    _watching: Option<Watching>,
+}
+
+/// A scope watched, given back when its [`CatalogChanges`] goes.
+struct Watching {
+    cache: Weak<CatalogCache>,
+    scope: Scope,
+}
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        if let Some(cache) = self.cache.upgrade() {
+            let mut state = cache.state.lock();
+            if let Some(n) = state.watchers.get_mut(&self.scope) {
+                *n -= 1;
+                if *n == 0 {
+                    state.watchers.remove(&self.scope);
+                }
+            }
+        }
+    }
 }
 
 impl CatalogChanges {
-    pub(crate) fn of(scope: Scope, catalog: Option<&CatalogCache>) -> Self {
+    pub(crate) fn of(scope: Scope, catalog: Option<&Arc<CatalogCache>>) -> Self {
+        let watching = catalog.map(|cache| {
+            *cache
+                .state
+                .lock()
+                .watchers
+                .entry(scope.clone())
+                .or_default() += 1;
+            Watching {
+                cache: Arc::downgrade(cache),
+                scope: scope.clone(),
+            }
+        });
         Self {
             scope,
-            changes: catalog.map(CatalogCache::changes),
+            changes: catalog.map(|cache| cache.changes()),
+            _watching: watching,
         }
     }
 
@@ -257,6 +302,48 @@ impl Clear {
     }
 }
 
+/// What a server said changed in Plex (`ContentChanged`): the entries
+/// of its sessions it covers go stale.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Named {
+    pub(crate) libraries: HashSet<LibraryId>,
+    pub(crate) items: HashSet<MediaId>,
+    pub(crate) every_item: bool,
+}
+
+impl Named {
+    /// Whether `key`'s answer may have changed: a named library's pages
+    /// and filter values, a meta library's when any library is named (it
+    /// merges them), every library's when every item changed and no
+    /// library is named (a whole server whose libraries the server has
+    /// not chosen, which it cannot name), a named item's details or
+    /// every item's, and Home
+    /// when a library or every item changed, or recently added or people
+    /// alone (an event naming nothing): an edit of items alone leaves
+    /// Home's rows as they were.
+    fn covers(&self, key: &CatalogKey) -> bool {
+        use CatalogKey as K;
+        match key {
+            K::Home => !self.libraries.is_empty() || self.every_item || self.items.is_empty(),
+            K::Items { library, .. } | K::FilterValues { library, .. } => {
+                self.libraries.contains(library)
+                    || (library.meta_kind().is_some() && !self.libraries.is_empty())
+                    || (self.every_item && self.libraries.is_empty())
+            }
+            K::Item(id) => self.every_item || self.items.contains(id),
+            K::Libraries | K::Playlists | K::Playlist { .. } => false,
+        }
+    }
+}
+
+/// How lately an entry was read for a screen to be taken as showing it:
+/// one read before is read again only when next read.
+pub(crate) const SHOWN_FOR: Duration = Duration::from_secs(5 * 60);
+
+/// How long after a failed re-read of an entry a screen still shows it
+/// is read once more: a link that dropped a moment is likely back.
+pub(crate) const REREAD_RETRY_AFTER: Duration = Duration::from_secs(5);
+
 /// What `request` changes of what is kept, if anything.
 pub(crate) fn clears(request: &Request) -> Option<Clear> {
     use Request as R;
@@ -306,9 +393,48 @@ struct Entry {
     value: Arc<Value>,
     fetched: Instant,
     last_read: u64,
+    /// When it was last read, for whether a screen shows it.
+    read_at: Instant,
     /// A re-read of it is in flight.
     revalidating: bool,
+    /// How many times the server said it changed since it was kept.
+    marks: u64,
+    /// Of those, how many came before its value was read: while fewer,
+    /// it is stale, whatever its age. A re-read in flight when another
+    /// comes lands older than the change, and leaves it stale.
+    read_marks: u64,
+    /// How it is read again.
+    refetch: Refetch,
+    /// A re-read of it failed, and was tried once more: not again until
+    /// one succeeds.
+    retried: bool,
 }
+
+impl Entry {
+    /// The server said it changed since its value was read.
+    fn marked(&self) -> bool {
+        self.marks != self.read_marks
+    }
+}
+
+/// Whether a screen is taken as showing `entry` of `scope` now: a
+/// [`CatalogChanges`] of the scope is open and it was read within
+/// [`SHOWN_FOR`].
+fn shown(watchers: &HashMap<Scope, usize>, scope: &Scope, entry: &Entry, now: Instant) -> bool {
+    watchers.contains_key(scope) && now.saturating_duration_since(entry.read_at) < SHOWN_FOR
+}
+
+/// The most entries one change reads again at once: those a screen most
+/// likely shows, the ones read last. A reconnect or `every_item` marks
+/// every entry, and reading each again at once would ask the server for
+/// thousands; the rest stay marked, and are read again when next read.
+const REREAD_AT_ONCE: usize = 20;
+
+/// The most of those re-reads running at the same time.
+const REREADS_RUNNING: usize = 4;
+
+/// A read's fetch, made again for each re-read.
+type Refetch = Arc<dyn Fn() -> Fetching + Send + Sync>;
 
 /// The most cold reads coordinated at once; past it, a read fetches on
 /// its own.
@@ -357,6 +483,8 @@ enum Lookup {
     Kept {
         value: Arc<Value>,
         revalidate: bool,
+        /// Its marks when looked up: what a re-read begun now covers.
+        marks: u64,
     },
     /// A flight to await: `role` is `leader` or `joined`, as the span
     /// names it.
@@ -374,6 +502,14 @@ struct Stamp {
     scope: u64,
     server: u64,
     all: u64,
+}
+
+/// When a read began: what had been cleared, and how many times its
+/// server had said something changed.
+#[derive(Debug, Clone, Copy)]
+struct Begun {
+    stamp: Stamp,
+    marked: u64,
 }
 
 #[derive(Default)]
@@ -394,6 +530,11 @@ struct State {
     /// begun since the same clears.
     flights: HashMap<Key, Flight>,
     last_flight: u64,
+    /// The [`CatalogChanges`] open for each scope.
+    watchers: HashMap<Scope, usize>,
+    /// One more for each time a server said something changed: a cold
+    /// read begun before it is kept, but stale.
+    marked: HashMap<String, u64>,
 }
 
 impl State {
@@ -403,6 +544,11 @@ impl State {
             server: self.epochs.get(&scope.server).copied().unwrap_or(0),
             all: self.all,
         }
+    }
+
+    /// How many times `server` said something changed.
+    fn marked(&self, server: &str) -> u64 {
+        self.marked.get(server).copied().unwrap_or(0)
     }
 
     /// Every read of `server` begun before now is not kept.
@@ -444,6 +590,7 @@ impl State {
         if let Some(entry) = self.entries.get_mut(key) {
             self.by_read.remove(&entry.last_read);
             entry.last_read = tick;
+            entry.read_at = Instant::now();
             self.by_read.insert(tick, key.clone());
         }
     }
@@ -471,6 +618,8 @@ pub(crate) struct CatalogCache {
     changes: broadcast::Sender<(Scope, CatalogKey)>,
     runtime: tokio::runtime::Handle,
     capacity: usize,
+    /// A permit for each re-read a change starts ([`REREADS_RUNNING`]).
+    rereads: Arc<tokio::sync::Semaphore>,
 }
 
 impl CatalogCache {
@@ -480,6 +629,7 @@ impl CatalogCache {
             changes: broadcast::channel(64).0,
             runtime,
             capacity: config.capacity,
+            rereads: Arc::new(tokio::sync::Semaphore::new(REREADS_RUNNING)),
         })
     }
 
@@ -533,6 +683,107 @@ impl CatalogCache {
         }
     }
 
+    /// What `named` covers of `server`'s reads changed in Plex: marked
+    /// stale, so the next read of each is read again behind it, and
+    /// those a screen is watching ([`SHOWN_FOR`]) read again now, said
+    /// when their answer differs: the [`REREAD_AT_ONCE`] read last, at
+    /// most [`REREADS_RUNNING`] at a time. Each entry is marked on its own: a
+    /// re-read in flight is still kept, and read again once it lands if
+    /// marked meanwhile.
+    pub(crate) fn content_changed(self: &Arc<Self>, server: &str, named: &Named) {
+        self.mark(server, |key| named.covers(key));
+    }
+
+    /// The link to `server` came back, from a server that says what
+    /// changes: whatever it said while away went unheard, so all of its
+    /// reads are marked stale, as by a change of everything.
+    /// A first connection, with nothing kept of the server, marks
+    /// nothing.
+    pub(crate) fn reconnected(self: &Arc<Self>, server: &str) {
+        let kept = self
+            .state
+            .lock()
+            .entries
+            .keys()
+            .any(|(s, _)| s.server == server);
+        if kept {
+            self.mark(server, |_| true);
+        }
+    }
+
+    fn mark(self: &Arc<Self>, server: &str, covers: impl Fn(&CatalogKey) -> bool) {
+        let now = Instant::now();
+        let rereads = {
+            let mut guard = self.state.lock();
+            let state = &mut *guard;
+            *state.marked.entry(server.to_owned()).or_default() += 1;
+            let ours = |key: &Key| key.0.server == server && covers(&key.1);
+            for (_, entry) in state.entries.iter_mut().filter(|(key, _)| ours(key)) {
+                entry.marks += 1;
+            }
+            let shown_last: Vec<Key> = state
+                .by_read
+                .values()
+                .rev()
+                .filter(|key| ours(key))
+                .filter(|key| {
+                    state.entries.get(*key).is_some_and(|entry| {
+                        !entry.revalidating && shown(&state.watchers, &key.0, entry, now)
+                    })
+                })
+                .take(REREAD_AT_ONCE)
+                .cloned()
+                .collect();
+            let mut due = Vec::new();
+            for key in shown_last {
+                if let Some(entry) = state.entries.get_mut(&key) {
+                    entry.revalidating = true;
+                    due.push((key, entry.marks, entry.refetch.clone()));
+                }
+            }
+            due.into_iter()
+                .map(|(key, marks, refetch)| {
+                    let stamp = state.stamp(&key.0);
+                    (key, stamp, marks, refetch)
+                })
+                .collect::<Vec<_>>()
+        };
+        let span = tracing::Span::current();
+        for (key, stamp, marks, refetch) in rereads {
+            self.reread(key, stamp, marks, &refetch, &span);
+        }
+    }
+
+    /// [`Self::revalidate`] as a change asks for it: one of at most
+    /// [`REREADS_RUNNING`] at a time, a read again after another change
+    /// included.
+    fn reread(
+        self: &Arc<Self>,
+        key: Key,
+        stamp: Stamp,
+        marks: u64,
+        refetch: &Refetch,
+        span: &tracing::Span,
+    ) {
+        let (permits, fetching) = (self.rereads.clone(), refetch());
+        let fetching = async move {
+            // Never closed: a permit always comes.
+            let _running = permits.acquire_owned().await;
+            fetching.await
+        }
+        .boxed();
+        self.revalidate(key, stamp, marks, fetching, span);
+    }
+
+    #[cfg(test)]
+    fn marked(&self, scope: &Scope, key: &CatalogKey) -> bool {
+        self.state
+            .lock()
+            .entries
+            .get(&(scope.clone(), key.clone()))
+            .is_some_and(Entry::marked)
+    }
+
     /// Forget everything.
     pub(crate) fn clear_all(&self) {
         let mut state = self.state.lock();
@@ -543,7 +794,7 @@ impl CatalogCache {
     }
 
     #[cfg(test)]
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.state.lock().entries.len()
     }
 
@@ -554,16 +805,14 @@ impl CatalogCache {
 
     /// Start `fetching` as the flight of `key`, which later callers join;
     /// it keeps its value itself, whichever caller polls it to the end.
-    fn fly<Fut>(
+    fn fly(
         self: &Arc<Self>,
         state: &mut State,
         key: &Key,
-        stamp: Stamp,
-        fetching: Fut,
-    ) -> Shared<Fetching>
-    where
-        Fut: Future<Output = Result<Value, SdkError>> + Send + 'static,
-    {
+        begun: Begun,
+        fetching: Fetching,
+        refetch: Refetch,
+    ) -> Shared<Fetching> {
         state.last_flight += 1;
         let id = state.last_flight;
         let landing = Landing {
@@ -572,9 +821,9 @@ impl CatalogCache {
             id,
         };
         let flying = async move {
-            let fetched = fetching.await.map(Arc::new);
+            let fetched = fetching.await;
             if let (Ok(value), Some(cache)) = (&fetched, landing.cache.upgrade()) {
-                cache.keep(landing.key.clone(), stamp, value.clone());
+                cache.keep(landing.key.clone(), begun, value.clone(), refetch);
             }
             drop(landing);
             fetched
@@ -585,7 +834,7 @@ impl CatalogCache {
             state.flights.insert(
                 key.clone(),
                 Flight {
-                    stamp,
+                    stamp: begun.stamp,
                     id,
                     flying: weak,
                 },
@@ -605,6 +854,10 @@ impl CatalogCache {
     /// it reads again, once. That second answer is returned even if
     /// another clear came during it (bounded: a stream of clears cannot
     /// keep a read waiting), but it is not kept then.
+    ///
+    /// One fetch for both: what a session reads goes through
+    /// [`Self::read_as`], with its own token for its miss.
+    #[cfg(test)]
     pub(crate) async fn read<F, Fut>(
         self: &Arc<Self>,
         scope: &Scope,
@@ -612,26 +865,59 @@ impl CatalogCache {
         fetch: F,
     ) -> Result<Value, SdkError>
     where
-        F: Fn() -> Fut,
+        F: Fn() -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Value, SdkError>> + Send + 'static,
     {
+        let fetch = Arc::new(fetch);
+        let again = fetch.clone();
+        self.read_as(scope, read, move || fetch(), move || again())
+            .await
+    }
+
+    /// [`Self::read`], fetching with `now` what this caller reads now (a
+    /// miss, its own or begun by it), and with `again` what is read
+    /// again behind a kept value, with no caller: a fetch with the
+    /// caller's own authority, and one with whatever is kept's.
+    pub(crate) async fn read_as<N, NFut, A, AFut>(
+        self: &Arc<Self>,
+        scope: &Scope,
+        read: CatalogKey,
+        now: N,
+        again: A,
+    ) -> Result<Value, SdkError>
+    where
+        N: Fn() -> NFut + Send + Sync + 'static,
+        NFut: Future<Output = Result<Value, SdkError>> + Send + 'static,
+        A: Fn() -> AFut + Send + Sync + 'static,
+        AFut: Future<Output = Result<Value, SdkError>> + Send + 'static,
+    {
+        let fetch_now = move || now().map(|f| f.map(Arc::new)).boxed();
+        // Kept with the entry, so a server's word that it changed can
+        // read it again with no caller.
+        let refetch: Refetch = Arc::new(move || again().map(|f| f.map(Arc::new)).boxed());
         let key = (scope.clone(), read);
         let span = tracing::Span::current();
         let mut may_read_again = true;
         loop {
             let now = Instant::now();
-            let (lookup, stamp) = {
+            let (lookup, begun) = {
                 let mut state = self.state.lock();
                 state.touch(&key);
                 let stamp = state.stamp(scope);
+                let begun = Begun {
+                    stamp,
+                    marked: state.marked(&scope.server),
+                };
                 let lookup = match state.entries.get_mut(&key) {
                     Some(entry) => {
-                        let stale = now.duration_since(entry.fetched) >= entry.value.freshness();
+                        let stale = entry.marked()
+                            || now.duration_since(entry.fetched) >= entry.value.freshness();
                         let revalidate = stale && !entry.revalidating;
                         entry.revalidating |= revalidate;
                         Lookup::Kept {
                             value: entry.value.clone(),
                             revalidate,
+                            marks: entry.marks,
                         }
                     }
                     None => {
@@ -647,19 +933,30 @@ impl CatalogCache {
                             },
                             None if state.flights.len() >= FLIGHTS => Lookup::Bypass,
                             None => Lookup::Flying {
-                                flying: self.fly(&mut state, &key, stamp, fetch()),
+                                flying: self.fly(
+                                    &mut state,
+                                    &key,
+                                    begun,
+                                    fetch_now(),
+                                    refetch.clone(),
+                                ),
                                 role: "leader",
                             },
                         }
                     }
                 };
-                (lookup, stamp)
+                (lookup, begun)
             };
+            let stamp = begun.stamp;
             let fetched = match lookup {
-                Lookup::Kept { value, revalidate } => {
+                Lookup::Kept {
+                    value,
+                    revalidate,
+                    marks,
+                } => {
                     span.record("cache", if revalidate { "stale" } else { "fresh" });
                     if revalidate {
-                        self.revalidate(key, stamp, fetch(), &span);
+                        self.revalidate(key, stamp, marks, refetch(), &span);
                     }
                     return Ok(Value::clone(&value));
                 }
@@ -671,9 +968,9 @@ impl CatalogCache {
                 Lookup::Bypass => {
                     span.record("cache", "miss");
                     span.record("flight", "bypass");
-                    let fetched = fetch().await.map(Arc::new);
+                    let fetched = fetch_now().await;
                     if let Ok(value) = &fetched {
-                        self.keep(key.clone(), stamp, value.clone());
+                        self.keep(key.clone(), begun, value.clone(), refetch.clone());
                     }
                     fetched
                 }
@@ -687,16 +984,16 @@ impl CatalogCache {
         }
     }
 
-    /// Read `key` again behind its kept value, with `fetching`.
-    fn revalidate<Fut>(
+    /// Read `key` again behind its kept value, with `fetching`; begun
+    /// when the entry had `marks`.
+    fn revalidate(
         self: &Arc<Self>,
         key: Key,
         stamp: Stamp,
-        fetching: Fut,
+        marks: u64,
+        fetching: Fetching,
         read: &tracing::Span,
-    ) where
-        Fut: Future<Output = Result<Value, SdkError>> + Send + 'static,
-    {
+    ) {
         let cache = self.clone();
         // A root of its own, linked to the read: as its child it would
         // hold the read's span, and the app's above it, open until the
@@ -711,32 +1008,66 @@ impl CatalogCache {
         self.runtime.spawn(
             async move {
                 let fetched = fetching.await;
-                cache.revalidated(key, stamp, fetched);
+                cache.revalidated(key, stamp, marks, fetched);
             }
             .instrument(revalidating),
         );
     }
 
     /// Keep a value read now, unless its scope was cleared since the read
-    /// began.
-    fn keep(&self, key: Key, stamp: Stamp, value: Arc<Value>) {
+    /// began; stale, if its server said something changed since. A
+    /// screen watching its scope then reads it again at once, as a change
+    /// after it was kept would: the caller may hold the answer from
+    /// before the change, and no other word of it comes.
+    fn keep(self: &Arc<Self>, key: Key, begun: Begun, value: Arc<Value>, refetch: Refetch) {
         let mut state = self.state.lock();
-        if state.stamp(&key.0) != stamp {
+        if state.stamp(&key.0) != begun.stamp {
             return;
         }
+        // Whether the change covers it is not known here: stale all the
+        // same, so the next read reads it again.
+        let marks = u64::from(state.marked(&key.0.server) != begun.marked);
+        let watched = state.watchers.contains_key(&key.0);
+        let now = Instant::now();
         let entry = Entry {
             value,
-            fetched: Instant::now(),
+            fetched: now,
             last_read: 0,
+            read_at: now,
             revalidating: false,
+            marks,
+            read_marks: 0,
+            refetch,
+            retried: false,
         };
-        state.insert(key, entry, self.capacity);
+        state.insert(key.clone(), entry, self.capacity);
+        if marks == 0 || !watched {
+            return;
+        }
+        let Some(entry) = state.entries.get_mut(&key) else {
+            return;
+        };
+        entry.revalidating = true;
+        let refetch = entry.refetch.clone();
+        let stamp = state.stamp(&key.0);
+        drop(state);
+        self.reread(key, stamp, marks, &refetch, &tracing::Span::current());
     }
 
-    /// A re-read is in: kept, and said when it differs.
-    fn revalidated(&self, key: Key, stamp: Stamp, fetched: Result<Value, SdkError>) {
-        let changed = {
-            let mut state = self.state.lock();
+    /// A re-read begun at `marks` is in: kept, and said when it differs.
+    /// Marked again meanwhile, it may be older than the change: a screen
+    /// still showing it reads it again.
+    fn revalidated(
+        self: &Arc<Self>,
+        key: Key,
+        stamp: Stamp,
+        marks: u64,
+        fetched: Result<Arc<Value>, SdkError>,
+    ) {
+        let now = Instant::now();
+        let (changed, again, retry) = {
+            let mut guard = self.state.lock();
+            let state = &mut *guard;
             let current = state.stamp(&key.0) == stamp;
             let Some(entry) = state.entries.get_mut(&key) else {
                 return;
@@ -745,29 +1076,101 @@ impl CatalogCache {
             // again when next stale, not served stale until evicted.
             entry.revalidating = false;
             if !current {
-                // Read before a clear: neither kept nor said.
+                // Read before a clear: neither kept nor said. A screen
+                // still showing the entry, marked, would hear of the
+                // change no other way: it is read again, under a stamp
+                // of now.
+                let again = entry.marked() && shown(&state.watchers, &key.0, entry, now);
+                entry.revalidating = again;
+                if !again {
+                    return;
+                }
+                let refetch = entry.refetch.clone();
+                let marks = entry.marks;
+                let stamp = state.stamp(&key.0);
+                drop(guard);
+                self.reread(key, stamp, marks, &refetch, &tracing::Span::current());
                 return;
             }
             match fetched {
                 Ok(value) => {
-                    let changed = *entry.value != value;
-                    entry.value = Arc::new(value);
-                    entry.fetched = Instant::now();
-                    changed
+                    let changed = *entry.value != *value;
+                    entry.value = value;
+                    entry.fetched = now;
+                    entry.read_marks = marks;
+                    let again = entry.marked() && shown(&state.watchers, &key.0, entry, now);
+                    entry.revalidating = again;
+                    entry.retried = false;
+                    (
+                        changed,
+                        again.then(|| (entry.marks, entry.refetch.clone())),
+                        None,
+                    )
+                }
+                // Gone, or no longer theirs: the server's word, not a
+                // failure to ask it. Kept no more, and a screen showing
+                // it told, so that it reads it again and is told so.
+                Err(SdkError::NotFound(_)) => {
+                    let last_read = entry.last_read;
+                    state.entries.remove(&key);
+                    state.by_read.remove(&last_read);
+                    (true, None, None)
                 }
                 Err(error) => {
-                    // The kept value stays; the next read tries again.
+                    // The kept value stays; the next read tries again. A
+                    // screen still showing it has it read once more, a
+                    // while later: no other word of the change comes.
                     tracing::debug!(%error, read = ?key.1, "a catalog re-read failed");
-                    false
+                    let retry = !entry.retried
+                        && entry.marked()
+                        && shown(&state.watchers, &key.0, entry, now);
+                    entry.retried = retry;
+                    entry.revalidating = retry;
+                    (
+                        false,
+                        None,
+                        retry.then(|| (entry.marks, entry.refetch.clone())),
+                    )
                 }
             }
         };
         tracing::Span::current().record("changed", changed);
         if changed {
-            let (scope, read) = key;
             // Nobody listening is fine: nothing shows it.
-            let _ = self.changes.send((scope, read));
+            let _ = self.changes.send(key.clone());
         }
+        // At most one of them: a re-read that failed is not read again.
+        if let Some((marks, refetch)) = again {
+            self.reread(key, stamp, marks, &refetch, &tracing::Span::current());
+        } else if let Some((marks, refetch)) = retry {
+            self.retry(key, stamp, marks, refetch);
+        }
+    }
+
+    /// Read `key` again after [`REREAD_RETRY_AFTER`], under the same
+    /// permits as any re-read, if a screen still shows it then.
+    fn retry(self: &Arc<Self>, key: Key, stamp: Stamp, marks: u64, refetch: Refetch) {
+        let cache = Arc::downgrade(self);
+        let span = tracing::Span::current();
+        self.runtime.spawn(async move {
+            tokio::time::sleep(REREAD_RETRY_AFTER).await;
+            let Some(cache) = cache.upgrade() else {
+                return;
+            };
+            let shown_now = {
+                let mut state = cache.state.lock();
+                let state = &mut *state;
+                let Some(entry) = state.entries.get_mut(&key) else {
+                    return;
+                };
+                let shown_now = shown(&state.watchers, &key.0, entry, Instant::now());
+                entry.revalidating = shown_now;
+                shown_now
+            };
+            if shown_now {
+                cache.reread(key, stamp, marks, &refetch, &span);
+            }
+        });
     }
 }
 
@@ -809,23 +1212,45 @@ mod tests {
     struct Server {
         reads: AtomicUsize,
         title: Mutex<String>,
+        /// How long each answer takes to arrive, read when asked.
+        delay: Mutex<Duration>,
+        /// Answers that what was asked for is not found.
+        gone: std::sync::atomic::AtomicBool,
+        /// How many reads from now on fail as unreachable.
+        failing: AtomicUsize,
     }
 
     impl Server {
-        fn fetch(
-            self: &Arc<Self>,
-        ) -> impl Future<Output = Result<Value, SdkError>> + Send + 'static {
+        fn fetch(self: &Arc<Self>) -> impl Future<Output = Result<Value, SdkError>> + Send + use<> {
             let server = self.clone();
             async move {
                 server.reads.fetch_add(1, SeqCst);
-                Ok(libraries(&server.title.lock()))
+                if server.gone.load(SeqCst) {
+                    return Err(SdkError::NotFound("item".into()));
+                }
+                if server
+                    .failing
+                    .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    return Err(SdkError::Unreachable("srv".into()));
+                }
+                let answer = libraries(&server.title.lock());
+                let delay = *server.delay.lock();
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                Ok(answer)
             }
         }
     }
 
     async fn read(cache: &Arc<CatalogCache>, server: &Arc<Server>, who: &str) -> Value {
         cache
-            .read(&scope(who), CatalogKey::Libraries, || server.fetch())
+            .read(&scope(who), CatalogKey::Libraries, {
+                let server = server.clone();
+                move || server.fetch()
+            })
             .await
             .unwrap()
     }
@@ -1222,9 +1647,7 @@ mod tests {
         }
 
         /// The `n`th fetch answers `read n`.
-        fn fetch(
-            self: &Arc<Self>,
-        ) -> impl Future<Output = Result<Value, SdkError>> + Send + 'static {
+        fn fetch(self: &Arc<Self>) -> impl Future<Output = Result<Value, SdkError>> + Send + use<> {
             let server = self.clone();
             async move {
                 let n = server.reads.fetch_add(1, SeqCst) + 1;
@@ -1247,7 +1670,12 @@ mod tests {
         key: CatalogKey,
     ) -> impl Future<Output = Result<Value, SdkError>> + use<> {
         let (cache, server) = (cache.clone(), server.clone());
-        async move { cache.read(&scope("alice"), key, || server.fetch()).await }
+        async move {
+            let fetching = server.clone();
+            cache
+                .read(&scope("alice"), key, move || fetching.fetch())
+                .await
+        }
     }
 
     /// A re-read that lands after a clear which left its entry kept (a
@@ -1276,6 +1704,31 @@ mod tests {
             .unwrap();
         assert_eq!(answer, libraries("read 1"), "the re-read was not kept");
         until(|| server.reads.load(SeqCst) == 3).await;
+    }
+
+    /// A watched entry's re-read lands after a clear that left the entry
+    /// kept (a watch change keeps an item it does not name): not kept,
+    /// but read again at once, so its screen still hears of the change.
+    #[tokio::test(start_paused = true)]
+    async fn a_watched_re_read_across_a_clear_that_kept_its_entry_is_read_again() {
+        use spoolframe_types::MediaKind;
+        let cache = CatalogCache::new(tokio::runtime::Handle::current(), CacheConfig::default());
+        let mut watching = CatalogChanges::of(scope("alice"), Some(&cache));
+        let server = Arc::new(Server::default());
+        let a = id(MediaKind::Movie, "a");
+        let key = CatalogKey::Item(a.clone());
+        read_of(&cache, &server, "alice", key.clone()).await;
+        *server.delay.lock() = Duration::from_secs(2);
+        *server.title.lock() = "new".into();
+        cache.content_changed("srv", &named(&[], &[a]));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        cache.watch_changed("srv", &[]);
+        assert_eq!(cache.len(), 1, "the item stays kept");
+        let changed = tokio::time::timeout(Duration::from_secs(10), watching.recv()).await;
+        assert_eq!(changed.unwrap(), Some(CatalogChanged { key: key.clone() }));
+        assert!(!cache.marked(&scope("alice"), &key));
+        assert_eq!(kept_value(&cache, "alice", &key), Some(libraries("new")));
+        assert_eq!(server.reads.load(SeqCst), 3);
     }
 
     /// Yield until `done`; a failure, not a hang, when it never is.
@@ -1583,6 +2036,342 @@ mod tests {
             assert!(kept(&cache, who, &other));
             assert!(kept(&cache, who, &CatalogKey::Libraries));
         }
+    }
+
+    /// `key` read for `who` from `server`, whose answer the test sets.
+    async fn read_of(
+        cache: &Arc<CatalogCache>,
+        server: &Arc<Server>,
+        who: &str,
+        key: CatalogKey,
+    ) -> Value {
+        let server = server.clone();
+        cache
+            .read(&scope(who), key, move || server.fetch())
+            .await
+            .unwrap()
+    }
+
+    fn named(libraries: &[&str], items: &[MediaId]) -> Named {
+        Named {
+            libraries: libraries.iter().map(|l| l.parse().unwrap()).collect(),
+            items: items.iter().cloned().collect(),
+            every_item: false,
+        }
+    }
+
+    fn page_of(library: &str) -> CatalogKey {
+        CatalogKey::Items {
+            library: library.parse().unwrap(),
+            offset: 0,
+            limit: 50,
+            order: String::new(),
+        }
+    }
+
+    /// RFC-007: a change in Plex marks only what it names stale (and
+    /// Home, and the meta libraries that take a named one in); nothing
+    /// is forgotten.
+    #[tokio::test(start_paused = true)]
+    async fn a_content_change_marks_only_the_named_entries_stale() {
+        use spoolframe_types::MediaKind;
+        let cache = CatalogCache::new(tokio::runtime::Handle::current(), CacheConfig::default());
+        let (a, b) = (id(MediaKind::Movie, "a"), id(MediaKind::Movie, "b"));
+        let keys = [
+            CatalogKey::Item(a.clone()),
+            CatalogKey::Item(b),
+            page_of("plex:1"),
+            page_of("plex:3"),
+            page_of("meta:movies"),
+            CatalogKey::Libraries,
+            CatalogKey::Home,
+        ];
+        for key in &keys {
+            keep(&cache, "alice", key.clone(), libraries("kept")).await;
+        }
+        cache.content_changed("srv", &named(&["plex:1"], &[a]));
+        let marked: Vec<bool> = keys
+            .iter()
+            .map(|key| cache.marked(&scope("alice"), key))
+            .collect();
+        assert_eq!(marked, [true, false, true, false, true, false, true]);
+        assert_eq!(cache.len(), keys.len(), "nothing is forgotten");
+        cache.content_changed("other", &named(&["plex:3"], &[]));
+        assert!(
+            !cache.marked(&scope("alice"), &page_of("plex:3")),
+            "another server's"
+        );
+    }
+
+    /// What a watched session read lately is read again at once, and
+    /// said changed only when its answer differs.
+    #[tokio::test(start_paused = true)]
+    async fn a_watched_entry_is_read_again_and_said_only_when_it_differs() {
+        use spoolframe_types::MediaKind;
+        let cache = CatalogCache::new(tokio::runtime::Handle::current(), CacheConfig::default());
+        let mut watching = CatalogChanges::of(scope("alice"), Some(&cache));
+        let server = Arc::new(Server::default());
+        let a = id(MediaKind::Movie, "a");
+        let key = CatalogKey::Item(a.clone());
+        read_of(&cache, &server, "alice", key.clone()).await;
+        read_of(&cache, &server, "alice", page_of("plex:3")).await;
+        cache.content_changed("srv", &named(&[], std::slice::from_ref(&a)));
+        until(|| server.reads.load(SeqCst) == 3).await;
+        let quiet = tokio::time::timeout(Duration::from_secs(1), watching.recv()).await;
+        assert!(quiet.is_err(), "the same answer is no change: {quiet:?}");
+        *server.title.lock() = "new".into();
+        cache.content_changed("srv", &named(&[], &[a]));
+        assert_eq!(
+            watching.recv().await,
+            Some(CatalogChanged { key: key.clone() })
+        );
+        assert_eq!(server.reads.load(SeqCst), 4, "the page was not named");
+        assert_eq!(
+            read_of(&cache, &server, "alice", key).await,
+            libraries("new")
+        );
+        assert_eq!(server.reads.load(SeqCst), 4, "fresh again");
+    }
+
+    /// A watched entry's re-read that fails is tried once more a while
+    /// later, while a screen still shows it; a second failure is left to
+    /// the next read.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_re_read_of_a_watched_entry_is_tried_once_more() {
+        use spoolframe_types::MediaKind;
+        let cache = CatalogCache::new(tokio::runtime::Handle::current(), CacheConfig::default());
+        let mut watching = CatalogChanges::of(scope("alice"), Some(&cache));
+        let server = Arc::new(Server::default());
+        let a = id(MediaKind::Movie, "a");
+        let key = CatalogKey::Item(a.clone());
+        read_of(&cache, &server, "alice", key.clone()).await;
+        *server.title.lock() = "new".into();
+        server.failing.store(1, SeqCst);
+        cache.content_changed("srv", &named(&[], std::slice::from_ref(&a)));
+        until(|| server.reads.load(SeqCst) == 2).await;
+        let changed = tokio::time::timeout(REREAD_RETRY_AFTER * 2, watching.recv()).await;
+        assert_eq!(changed.unwrap(), Some(CatalogChanged { key }));
+        assert_eq!(server.reads.load(SeqCst), 3);
+        server.failing.store(2, SeqCst);
+        *server.title.lock() = "newer".into();
+        cache.content_changed("srv", &named(&[], &[a]));
+        let quiet = tokio::time::timeout(REREAD_RETRY_AFTER * 4, watching.recv()).await;
+        assert!(quiet.is_err(), "{quiet:?}");
+        assert_eq!(server.reads.load(SeqCst), 5, "tried once more, not again");
+    }
+
+    /// Two changes a second apart, the first's re-read still in flight
+    /// when the second comes: that re-read is kept and said, and read
+    /// again, being older than the second change; the entry the second
+    /// names is read and said too. Both end fresh, at the last answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_during_a_re_read_leaves_both_entries_fresh_and_said() {
+        use spoolframe_types::MediaKind;
+        let cache = CatalogCache::new(tokio::runtime::Handle::current(), CacheConfig::default());
+        let mut watching = CatalogChanges::of(scope("alice"), Some(&cache));
+        let server = Arc::new(Server::default());
+        let (a, b) = (id(MediaKind::Movie, "a"), id(MediaKind::Movie, "b"));
+        let (key_a, key_b) = (CatalogKey::Item(a.clone()), CatalogKey::Item(b.clone()));
+        read_of(&cache, &server, "alice", key_a.clone()).await;
+        read_of(&cache, &server, "alice", key_b.clone()).await;
+        *server.delay.lock() = Duration::from_secs(2);
+        *server.title.lock() = "first".into();
+        cache.content_changed("srv", &named(&[], std::slice::from_ref(&a)));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        *server.title.lock() = "second".into();
+        cache.content_changed("srv", &named(&[], &[a, b]));
+        let mut said = HashSet::new();
+        while said.len() < 2 {
+            let change = tokio::time::timeout(Duration::from_secs(10), watching.recv())
+                .await
+                .unwrap_or_else(|_| panic!("only {said:?} said"));
+            said.insert(change.unwrap().key);
+        }
+        assert_eq!(said, HashSet::from([key_a.clone(), key_b.clone()]));
+        // A's second re-read, two seconds long.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        for key in [&key_a, &key_b] {
+            assert!(!cache.marked(&scope("alice"), key), "{key:?} is stale");
+            assert_eq!(
+                kept_value(&cache, "alice", key),
+                Some(libraries("second")),
+                "{key:?}"
+            );
+        }
+    }
+
+    /// A watched entry the server says is gone on its re-read is kept no
+    /// more, and its screen told: it reads it again, and is refused.
+    #[tokio::test(start_paused = true)]
+    async fn a_re_read_that_finds_the_entry_gone_forgets_it_and_says_so() {
+        use spoolframe_types::MediaKind;
+        let cache = CatalogCache::new(tokio::runtime::Handle::current(), CacheConfig::default());
+        let mut watching = CatalogChanges::of(scope("alice"), Some(&cache));
+        let server = Arc::new(Server::default());
+        let a = id(MediaKind::Movie, "a");
+        let key = CatalogKey::Item(a.clone());
+        read_of(&cache, &server, "alice", key.clone()).await;
+        server.gone.store(true, SeqCst);
+        cache.content_changed("srv", &named(&[], &[a]));
+        let said = tokio::time::timeout(Duration::from_secs(5), watching.recv()).await;
+        assert_eq!(
+            said.ok().flatten(),
+            Some(CatalogChanged { key: key.clone() })
+        );
+        assert_eq!(kept_value(&cache, "alice", &key), None);
+    }
+
+    /// A screen's first read of an entry, in flight when a change named
+    /// it: the answer it gets may be from before the change, so it is
+    /// read again at once and the screen told of the new answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_watched_first_read_that_lands_after_a_change_is_read_again() {
+        use spoolframe_types::MediaKind;
+        let cache = CatalogCache::new(tokio::runtime::Handle::current(), CacheConfig::default());
+        let mut watching = CatalogChanges::of(scope("alice"), Some(&cache));
+        let server = Arc::new(Server::default());
+        *server.delay.lock() = Duration::from_secs(2);
+        let a = id(MediaKind::Movie, "a");
+        let key = CatalogKey::Item(a.clone());
+        let reading = tokio::spawn({
+            let (cache, server, key) = (cache.clone(), server.clone(), key.clone());
+            async move { read_of(&cache, &server, "alice", key).await }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        *server.title.lock() = "new".into();
+        cache.content_changed("srv", &named(&[], &[a]));
+        assert_eq!(
+            reading.await.unwrap(),
+            libraries(""),
+            "read before the change"
+        );
+        let said = tokio::time::timeout(Duration::from_secs(10), watching.recv()).await;
+        assert_eq!(
+            said.ok().flatten(),
+            Some(CatalogChanged { key: key.clone() })
+        );
+        assert_eq!(kept_value(&cache, "alice", &key), Some(libraries("new")));
+    }
+
+    /// A second change while the first one's re-reads are running and
+    /// queued: an entry read again after it waits its turn, so no more
+    /// than four run at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_again_after_a_second_change_waits_its_turn() {
+        use spoolframe_types::MediaKind;
+        let cache = CatalogCache::new(tokio::runtime::Handle::current(), CacheConfig::default());
+        let _watching = CatalogChanges::of(scope("alice"), Some(&cache));
+        let server = Arc::new(Gated::default());
+        let films: Vec<MediaId> = (0..8)
+            .map(|n| id(MediaKind::Movie, &n.to_string()))
+            .collect();
+        server.gate.add_permits(films.len());
+        for film in &films {
+            gated_read(&cache, &server, CatalogKey::Item(film.clone()))
+                .await
+                .unwrap();
+        }
+        let reads = || server.reads.load(SeqCst);
+        cache.content_changed("srv", &named(&[], &films));
+        until(|| reads() == 8 + REREADS_RUNNING).await;
+        cache.content_changed("srv", &named(&[], &films));
+        server.let_one();
+        // The one let go is read again after the second change; a queued
+        // one takes its turn first.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(reads(), 8 + REREADS_RUNNING + 1, "more than four at once");
+    }
+
+    /// After a reconnect, of a hundred entries a screen watches only the
+    /// twenty read last are read again at once, four at a time; the rest
+    /// are read again when next read.
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnect_reads_again_only_the_entries_read_last_a_few_at_a_time() {
+        use spoolframe_types::MediaKind;
+        let cache = CatalogCache::new(tokio::runtime::Handle::current(), CacheConfig::default());
+        let _watching = CatalogChanges::of(scope("alice"), Some(&cache));
+        let server = Arc::new(Gated::default());
+        let key = |n: usize| CatalogKey::Item(id(MediaKind::Movie, &n.to_string()));
+        server.gate.add_permits(100);
+        for n in 0..100 {
+            gated_read(&cache, &server, key(n)).await.unwrap();
+        }
+        let reads = || server.reads.load(SeqCst);
+        cache.reconnected("srv");
+        until(|| reads() == 100 + REREADS_RUNNING).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(reads(), 100 + REREADS_RUNNING, "four at a time");
+        server.open();
+        until(|| reads() == 100 + REREAD_AT_ONCE).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(reads(), 100 + REREAD_AT_ONCE, "only the twenty read last");
+        assert!(!cache.marked(&scope("alice"), &key(99)), "read again");
+        assert!(
+            cache.marked(&scope("alice"), &key(0)),
+            "left for its next read"
+        );
+        gated_read(&cache, &server, key(0)).await.unwrap();
+        until(|| !cache.marked(&scope("alice"), &key(0))).await;
+        assert_eq!(reads(), 100 + REREAD_AT_ONCE + 1);
+    }
+
+    /// A whole server's change naming no library (its libraries not
+    /// chosen) covers every library's pages and filter values; one that
+    /// names some covers those.
+    #[test]
+    fn a_whole_server_change_naming_no_library_covers_every_library_s_pages() {
+        let every = Named {
+            every_item: true,
+            ..Named::default()
+        };
+        assert!(every.covers(&page_of("plex:1")));
+        assert!(every.covers(&values_of("plex:1", None)));
+        let some = Named {
+            every_item: true,
+            ..named(&["plex:2"], &[])
+        };
+        assert!(!some.covers(&page_of("plex:1")), "plex:2 alone was named");
+    }
+
+    /// Home shows no single item's details: a change naming items alone
+    /// leaves it, and one naming a library, every item, or nothing (only
+    /// recently added or people) covers it.
+    #[test]
+    fn home_is_covered_by_libraries_every_item_or_lists_not_by_items_alone() {
+        let film: MediaId = "plex:movie:1".parse().unwrap();
+        let home = CatalogKey::Home;
+        assert!(!named(&[], std::slice::from_ref(&film)).covers(&home));
+        assert!(named(&["plex:1"], &[film]).covers(&home));
+        let every_item = Named {
+            every_item: true,
+            ..Named::default()
+        };
+        assert!(every_item.covers(&home));
+        assert!(Named::default().covers(&home), "recently added alone");
+    }
+
+    /// With no screen watching, a named entry is read again only when it
+    /// is next read: shown stale, read behind.
+    #[tokio::test(start_paused = true)]
+    async fn an_unwatched_entry_is_read_again_only_when_next_read() {
+        use spoolframe_types::MediaKind;
+        let cache = CatalogCache::new(tokio::runtime::Handle::current(), CacheConfig::default());
+        let server = Arc::new(Server::default());
+        let a = id(MediaKind::Movie, "a");
+        let key = CatalogKey::Item(a.clone());
+        read_of(&cache, &server, "alice", key.clone()).await;
+        let watching = CatalogChanges::of(scope("alice"), Some(&cache));
+        drop(watching);
+        *server.title.lock() = "new".into();
+        cache.content_changed("srv", &named(&[], &[a]));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(server.reads.load(SeqCst), 1);
+        assert_eq!(
+            read_of(&cache, &server, "alice", key.clone()).await,
+            libraries("")
+        );
+        until(|| server.reads.load(SeqCst) == 2).await;
+        until(|| !cache.marked(&scope("alice"), &key)).await;
     }
 
     #[tokio::test(start_paused = true)]

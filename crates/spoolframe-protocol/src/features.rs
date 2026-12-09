@@ -87,6 +87,13 @@ pub enum Feature {
     /// as the person's pick for the series or movie. Named for what it
     /// brings, as `spoolframe:diagnostics` is.
     ChangeAudio,
+    /// `spoolframe:catalog-changes` (RFC-007): `ContentChanged` on the
+    /// events stream, naming the libraries and items whose Plex data
+    /// changed, and `FlushCatalog`, which drops what the server kept from
+    /// Plex of an item, a library or everything
+    /// ([`crate::catalog_changes`]). Named for what it brings, as
+    /// `spoolframe:diagnostics` is.
+    CatalogChanges,
 }
 
 /// A set of features: [`Features::all`] is every one this build knows,
@@ -106,6 +113,7 @@ impl Feature {
             Feature::RatingSources => "spoolframe:rating-sources",
             Feature::MetaLibraries => "spoolframe:meta-libraries",
             Feature::ChangeAudio => "spoolframe:change-audio",
+            Feature::CatalogChanges => "spoolframe:catalog-changes",
         }
     }
 
@@ -232,6 +240,15 @@ mod tests {
         assert_eq!(
             Feature::of("spoolframe:change-audio"),
             Some(Feature::ChangeAudio)
+        );
+    }
+
+    /// The catalog changes' name is fixed: an app names it as it is.
+    #[test]
+    fn catalog_changes_is_named_as_the_apps_name_it() {
+        assert_eq!(
+            Feature::of("spoolframe:catalog-changes"),
+            Some(Feature::CatalogChanges)
         );
     }
 

@@ -1,0 +1,6 @@
+# NOT YET SEEN LIVE: an episode deleted, written from RFC-007's sources
+# (state 9, with parentItemID and rootItemID as Tautulli reads them).
+
+event: timeline
+data: {"TimelineEntry":{"identifier":"com.plexapp.plugins.library","sectionID":"3","itemID":"2003","parentItemID":"2002","rootItemID":"2001","type":4,"title":"","state":9,"updatedAt":1700000000}}
+

@@ -8,7 +8,8 @@
 //! one that does not (Plex), the library is walked in the order asked
 //! without them, that order filtered and reordered by the user's state
 //! here, and the result kept a while ([`Walks`]) for the pages that
-//! follow.
+//! follow. A walk is tagged with the sections it read, and is not used
+//! once Plex's events say one changed since it began (RFC-007).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -17,6 +18,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use spoolframe_catalog::flight::Flights;
 use spoolframe_catalog::{CatalogError, ItemPage, ItemQuery, Listed, Page, Viewer, WatchParts};
+use spoolframe_plex::{Changes, Stamp, Stamped, Tag};
 use spoolframe_types::{
     ItemFilter, ItemFilterValues, ItemSort, Library, LibraryId, MediaId, MediaKind, SortKey,
 };
@@ -52,6 +54,10 @@ struct WalkKey {
 pub(super) struct Watched {
     ids: Vec<MediaId>,
     left_out: Vec<LibraryId>,
+    /// When the walk began, on the changes' counter, and what it read:
+    /// the library's sections.
+    stamp: Stamp,
+    tags: Vec<Tag>,
 }
 
 impl Watched {
@@ -65,8 +71,9 @@ impl Watched {
     }
 }
 
-/// One walk kept: what was asked, when, and what it found.
-type Kept = (WalkKey, Instant, Arc<Watched>);
+/// One walk kept: what was asked, and what it found, stamped as its walk
+/// began and dated as it was kept.
+type Kept = (WalkKey, Stamped<Arc<Watched>>);
 
 /// The walks kept, oldest first, and each principal's generation: bumped
 /// when their watch state changes, so a walk begun before is not kept.
@@ -91,32 +98,46 @@ impl Held {
 pub(super) struct Walks {
     held: Mutex<Held>,
     hold: usize,
-    flights: Flights<WalkKey, Watched, WatchError>,
+    /// With when each began: one is joined only while nothing its tags
+    /// name changed since.
+    flights: Flights<WalkKey, Watched, WatchError, Stamp>,
+    /// What changed in Plex, which a walk's tags are checked against.
+    changes: Arc<Changes>,
 }
 
 impl Default for Walks {
     fn default() -> Self {
-        Self {
-            held: Mutex::default(),
-            hold: WALKS_HOLD,
-            flights: Flights::default(),
-        }
+        Self::following(Changes::new())
     }
 }
 
 impl Walks {
+    /// Walks that go out of date as `changes` says.
+    pub(super) fn following(changes: Arc<Changes>) -> Self {
+        Self {
+            held: Mutex::default(),
+            hold: WALKS_HOLD,
+            flights: Flights::default(),
+            changes,
+        }
+    }
+
     /// The walk kept for `key`, or why there is none; not counted, as a
     /// miss may turn out joined. Looked up before the expired are let go,
     /// so one past its time is told from one never kept.
     fn find(&self, key: &WalkKey) -> Lookup<Arc<Watched>> {
-        let fresh = |at: &Instant, walk: &Watched| at.elapsed() < walk.kept_for();
         let mut held = self.held.lock();
-        let found = match held.walks.iter().find(|(k, _, _)| k == key) {
+        let found = match held.walks.iter().find(|(k, _)| k == key) {
             None => Lookup::Miss,
-            Some((_, at, walk)) if fresh(at, walk) => Lookup::Hit(walk.clone()),
+            Some((_, kept))
+                if kept.usable(&self.changes, &kept.value.tags, kept.value.kept_for()) =>
+            {
+                Lookup::Hit(kept.value.clone())
+            }
             Some(_) => Lookup::Expired,
         };
-        held.walks.retain(|(_, at, walk)| fresh(at, walk));
+        held.walks
+            .retain(|(_, kept)| kept.at.elapsed() < kept.value.kept_for());
         found
     }
 
@@ -147,15 +168,16 @@ impl Walks {
             return;
         }
         let kept = &mut held.walks;
-        kept.retain(|(k, _, _)| *k != key);
-        let mut total: usize = kept.iter().map(|(_, _, w)| w.ids.len()).sum();
+        kept.retain(|(k, _)| *k != key);
+        let mut total: usize = kept.iter().map(|(_, w)| w.value.ids.len()).sum();
         while total + walk.ids.len() > self.hold {
-            let Some((_, _, gone)) = kept.pop_front() else {
+            let Some((_, gone)) = kept.pop_front() else {
                 break;
             };
-            total -= gone.ids.len();
+            total -= gone.value.ids.len();
         }
-        kept.push_back((key, at, walk));
+        let stamp = walk.stamp;
+        kept.push_back((key, Stamped::new(at, stamp, walk)));
     }
 
     /// Forget `principal`'s walks: their watch state changed. A walk of
@@ -164,7 +186,7 @@ impl Walks {
         {
             let mut held = self.held.lock();
             *held.generations.entry(principal).or_default() += 1;
-            held.walks.retain(|(k, _, _)| k.principal != principal);
+            held.walks.retain(|(k, _)| k.principal != principal);
         }
         self.flights.forget(|k| k.principal == principal);
     }
@@ -172,6 +194,21 @@ impl Walks {
     #[cfg(test)]
     fn len(&self) -> usize {
         self.held.lock().walks.len()
+    }
+}
+
+/// What a walk of `library` reads: its section, or a meta library's
+/// sources' sections, each with its server.
+fn walk_tags(library: &Library) -> Vec<Tag> {
+    use crate::catalog::meta::section_tags;
+    if library.sources.is_empty() {
+        section_tags(&library.id)
+    } else {
+        library
+            .sources
+            .iter()
+            .flat_map(|s| section_tags(&s.id))
+            .collect()
     }
 }
 
@@ -332,6 +369,11 @@ impl Watch {
             return Ok(walk);
         }
         let generation = self.walks.generation(principal);
+        let tags = walk_tags(library);
+        // As the walk begins: a walk under way that began before a change
+        // of its library is not joined, its listing being from before.
+        let stamp = self.walks.changes.stamp();
+        let joins_tags = tags.clone();
         // The walk is shared by requests that may each stop waiting, so
         // it owns what it reads with.
         let catalog = self.catalog.clone();
@@ -363,6 +405,8 @@ impl Watch {
             let walk = Arc::new(Watched {
                 ids: by_watch_state(walked.items, &seen, query.sort, &query.filter),
                 left_out: walked.left_out,
+                stamp,
+                tags,
             });
             tracing::debug!(
                 library = %library_id,
@@ -377,7 +421,12 @@ impl Watch {
             Ok(walk)
         }
         .in_current_span();
-        let (answer, role) = self.walks.flights.run(key, generation, walk).await;
+        let joins = self.walks.changes.joins(&joins_tags);
+        let (answer, role) = self
+            .walks
+            .flights
+            .run_from(key, generation, stamp, joins, walk)
+            .await;
         let counted = lookups::counted(WalkCache::Watch, lookups::after_flight(found, role));
         span.record("cache", counted.outcome());
         span.record("flight", role.as_str());

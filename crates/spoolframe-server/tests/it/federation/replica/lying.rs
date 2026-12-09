@@ -138,7 +138,7 @@ impl Shares for OneFilm {
         Ok(SyncAnswer {
             mode: SyncMode::Snapshot,
             cursor: "c".into(),
-            items: std::sync::Arc::new(vec![alien]),
+            items: std::sync::Arc::new(vec![alien].into()),
             removed: Vec::new(),
         })
     }
