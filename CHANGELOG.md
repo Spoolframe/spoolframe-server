@@ -10,6 +10,12 @@
   `/var/lib/spoolframe-relay`); the relay makes a new key there, so put
   its `relay id` in the server's `network.own_relays`. The relay also
   holds the directory's lock while it finds or makes its keys.
+- Fixed, NixOS: the `spoolframe` admin command takes the environment
+  files the `spoolframe` unit has (`EnvironmentFile=`, however the host
+  set them). A config or runtime setting that named a secret as
+  `${SF_ENV_…}` made every command that reads the config fail with "the
+  server has no environment variable". The values are read as systemd
+  reads them, never run as shell.
 - Changed, NixOS: the `spoolframe-seal` unit is tried again on failure,
   3 s apart, up to 5 starts in 2 minutes, before the server's start
   fails with it: a TPM that comes up a moment late at boot no longer

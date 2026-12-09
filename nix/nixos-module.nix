@@ -234,7 +234,29 @@
 
   # The admin CLI with this host's config, so `spoolframe user list` works
   # without remembering where the config is.
+  #
+  # It also takes the unit's environment files, whoever set them (a host
+  # adds `EnvironmentFile=` for its SF_ENV_* secrets): the config file and
+  # runtime.ucl may name `''${SF_ENV_…}`, and a command that reads them
+  # fails on a variable the server has and the shell does not. The files
+  # are read as systemd reads them, not sourced: a value is taken as it is
+  # written (one pair of surrounding quotes removed), never expanded or
+  # run. A file the unit may lack (`-`) and the CLI cannot read is left
+  # out, as systemd leaves it out.
   cli = pkgs.writeShellScriptBin "spoolframe" ''
+    files=$(${pkgs.systemd}/bin/systemctl show -P EnvironmentFiles spoolframe.service 2>/dev/null || true)
+    while read -r file _; do
+      [ -n "$file" ] && [ -r "$file" ] || continue
+      while IFS= read -r line || [ -n "$line" ]; do
+        line=''${line#export }
+        [[ $line =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
+        name=''${BASH_REMATCH[1]} value=''${BASH_REMATCH[2]}
+        if [[ $value =~ ^\"(.*)\"$ || $value =~ ^\'(.*)\'$ ]]; then
+          value=''${BASH_REMATCH[1]}
+        fi
+        export "$name=$value"
+      done < "$file"
+    done <<< "$files"
     exec ${cfg.package}/bin/spoolframe-server --config /etc/spoolframe/server.ucl --state-dir ${quote cfg.stateDir} "$@"
   '';
 in {

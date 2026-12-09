@@ -84,7 +84,16 @@ pkgs.testers.runNixOSTest {
     services.spoolframe = {
       enable = true;
       package = spoolframePackage;
+      # A secret named as the web UI names one, from an environment file
+      # the host gives the unit: the CLI must have it too.
+      extraConfig = ''
+        opensubtitles { username = "me"; password = "''${SF_ENV_OPENSUBTITLES_PASSWORD}"; }
+      '';
     };
+    environment.etc."spoolframe.env".text = ''
+      SF_ENV_OPENSUBTITLES_PASSWORD="os-pw"
+    '';
+    systemd.services.spoolframe.serviceConfig.EnvironmentFile = "-/etc/spoolframe.env";
   };
 
   testScript = ''
@@ -103,7 +112,11 @@ pkgs.testers.runNixOSTest {
     fresh.succeed("systemctl is-active spoolframe.service")
     site = fresh.wait_until_succeeds("curl -sf http://127.0.0.1:7421/auth/site")
     assert '"name":"fresh"' in site.replace(" ", ""), site
+    # The wrapper reads the unit's environment file, so a command that
+    # reads the config has the variable the server has.
     shown = fresh.succeed("spoolframe config show")
+    assert "os-pw" not in shown, shown
+    fresh.succeed("spoolframe id")
     assert "(locked)" in shown, shown
     assert "plex.url = (not set);" in shown, shown
     assert "network.plex_discovery_port = 32415;  # config file, locked" in shown, shown
