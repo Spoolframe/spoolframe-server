@@ -91,7 +91,7 @@ impl TryFrom<spoolframe_protocol::invite_admin::InviteKind> for InviteKind {
             Wire::CreateUser => Ok(InviteKind::CreateUser),
             Wire::PortableAccount => Ok(InviteKind::PortableAccount),
             Wire::Federation => Ok(InviteKind::Federation),
-            Wire::Unknown => Err(()),
+            _ => Err(()),
         }
     }
 }

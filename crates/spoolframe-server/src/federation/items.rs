@@ -188,7 +188,7 @@ pub fn kind(kind: RemoteKind) -> Option<MediaKind> {
         RemoteKind::Artist => MediaKind::Artist,
         RemoteKind::Album => MediaKind::Album,
         RemoteKind::Track => MediaKind::Track,
-        RemoteKind::Unknown => return None,
+        _ => return None,
     })
 }
 
@@ -231,7 +231,7 @@ fn local_artwork(origin: &str, artwork: &[RemoteArtwork]) -> Vec<Artwork> {
                     RemoteArtworkKind::Poster => ArtworkKind::Poster,
                     RemoteArtworkKind::Background => ArtworkKind::Background,
                     RemoteArtworkKind::Thumb => ArtworkKind::Thumb,
-                    RemoteArtworkKind::Unknown => return None,
+                    _ => return None,
                 },
             })
         })

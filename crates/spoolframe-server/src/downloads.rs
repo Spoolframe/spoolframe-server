@@ -231,7 +231,7 @@ impl DownloadState {
                     _ => FailureCause::Other,
                 },
             },
-            Wire::Unknown => return None,
+            _ => return None,
         })
     }
 

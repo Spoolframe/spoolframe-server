@@ -342,6 +342,7 @@ pub enum DeviceFrame {
 /// of them: it shows a new code to try again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Refusal {
     /// The device does not take portable sign-ins (its policy is off).
     #[error("this device does not allow sign-ins from other people's accounts")]

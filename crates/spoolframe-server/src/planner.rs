@@ -69,7 +69,7 @@ impl Bitmap {
         match requested {
             BitmapSubtitles::Text => Some(Bitmap::Text),
             BitmapSubtitles::BurnIn => Some(Bitmap::Preferred(BitmapPreference::Pictures)),
-            BitmapSubtitles::Auto | BitmapSubtitles::Unknown => None,
+            _ => None,
         }
     }
 }
@@ -205,7 +205,7 @@ pub fn with_quality(
             lower(link, share)
         }
         Quality::Bitrate { max_bitrate } => Some(max_bitrate),
-        Quality::Original | Quality::Unknown => None,
+        _ => None,
     };
     let mut caps = caps.clone();
     if let Some(chosen) = chosen {
@@ -1428,7 +1428,7 @@ impl Kind {
                 }
             }
             PlaybackPlan::Unsupported { .. } => Self::Unsupported,
-            PlaybackPlan::Unknown => Self::Unknown,
+            _ => Self::Unknown,
         }
     }
 
@@ -1478,7 +1478,7 @@ pub fn summary(plan: &PlaybackPlan) -> PlanSummary {
                 let from = match s.delivery {
                     SubtitleDelivery::Embedded => "embedded",
                     SubtitleDelivery::External => "external",
-                    SubtitleDelivery::Unknown => "unknown",
+                    _ => "unknown",
                 };
                 format!("{from}:{}", s.format)
             }),
@@ -1503,24 +1503,24 @@ pub fn summary(plan: &PlaybackPlan) -> PlanSummary {
                     "encode:{codec}:{height}p{}",
                     if tone_map { ":tonemap" } else { "" }
                 ),
-                ConvertedVideo::Unknown => "unknown".to_owned(),
+                _ => "unknown".to_owned(),
             }),
             audio: audio.map_or_else(none, |audio| match audio.action {
                 AudioAction::Copy { codec } => format!("copy:{codec}"),
                 AudioAction::Encode {
                     codec, channels, ..
                 } => format!("encode:{codec}:{channels}ch"),
-                AudioAction::Unknown => "unknown".to_owned(),
+                _ => "unknown".to_owned(),
             }),
             subtitle: subtitle.map_or_else(none, |subtitle| match subtitle.action {
                 SubtitleAction::Copy { format } => format!("copy:{format}"),
                 SubtitleAction::Convert { from, to } => format!("convert:{from}>{to}"),
                 SubtitleAction::BurnIn { format } => format!("burn_in:{format}"),
                 SubtitleAction::Ocr { from, to } => format!("ocr:{from}>{to}"),
-                SubtitleAction::Unknown => "unknown".to_owned(),
+                _ => "unknown".to_owned(),
             }),
         },
-        PlaybackPlan::Unsupported { .. } | PlaybackPlan::Unknown => PlanSummary {
+        _ => PlanSummary {
             kind: Kind::of(plan).as_str(),
             delivery: Delivery::Unknown,
             video: none(),

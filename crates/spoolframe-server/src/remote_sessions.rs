@@ -174,7 +174,7 @@ impl RemoteSessionUser {
                 | Request::Logout => Some(Reach::Held),
                 _ => None,
             },
-            TokenScope::Unknown => None,
+            _ => None,
         }
     }
 

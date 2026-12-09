@@ -297,9 +297,9 @@ impl<T: Clone> PlayQueue<T> {
     /// off again.
     pub fn cycle_repeat(&mut self) {
         self.repeat = match self.repeat {
-            Repeat::Off | Repeat::Unknown => Repeat::All,
             Repeat::All => Repeat::One,
             Repeat::One => Repeat::Off,
+            _ => Repeat::All,
         };
     }
 

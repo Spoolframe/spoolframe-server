@@ -94,7 +94,7 @@ fn source_columns(source: Option<&PlaySource>) -> (Option<&'static str>, Option<
         Some(PlaySource::Album { id }) => (Some("album"), Some(id.to_string())),
         Some(PlaySource::Playlist { id }) => (Some("playlist"), Some(id.clone())),
         Some(PlaySource::Queued) => (Some("queued"), None),
-        Some(PlaySource::Unknown) | None => (None, None),
+        _ => (None, None),
     }
 }
 

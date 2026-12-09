@@ -14,8 +14,8 @@ use spoolframe_protocol::{
     ConfirmPassword, DeviceInfo, DeviceSignInRequest, Feature, FinishPasskeyRegistration,
     FinishPasskeySignIn, HomeScreen, ManifestKind, MediaRead, MediaReadResponse, PasskeyCreation,
     PasskeyInfo, PasskeyRequest, PinProof, PlaybackHandle, PlaybackPlan, PlexLink, PortableTie,
-    Previews, Quality, Reply, Request, Response, SearchRequest, SearchResults, Selection,
-    SessionId, SessionInfo, TrackPreferencesInfo, UserSummary,
+    Previews, Quality, Reply, Request, SearchRequest, SearchResults, Selection, SessionId,
+    SessionInfo, TrackPreferencesInfo, UserSummary,
 };
 use spoolframe_types::{
     ArtworkId, AudioCodec, ClientCapabilities, Delivery, DisplayCapabilities, Item, ItemFilter,
@@ -952,7 +952,7 @@ impl Session {
         }
         let answer = self
             .client
-            .call(self.server, Some(&self.token), request)
+            .respond(self.server, Some(&self.token), request)
             .await
             .inspect_err(|e| {
                 if *e == SdkError::SignInRequired {
@@ -963,8 +963,8 @@ impl Session {
                 }
             })?;
         match answer {
-            Response::Ok(reply) => Ok(reply),
-            Response::Err(e) => Err(self.failed(e).await),
+            spoolframe_protocol::Response::Ok(reply) => Ok(reply),
+            spoolframe_protocol::Response::Err(e) => Err(self.failed(e).await),
         }
     }
 

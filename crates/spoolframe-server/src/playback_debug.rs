@@ -528,7 +528,7 @@ pub fn plan_view(
                         tone_map: false,
                         encoder: audio_encoder(codec),
                     },
-                    AudioAction::Unknown => Out::Unplayable,
+                    _ => Out::Unplayable,
                 };
                 row(K::Audio, Some(a.index), audio_source(d, a.index), out);
             }
@@ -548,7 +548,7 @@ pub fn plan_view(
                         from: from.to_string(),
                         to: to.to_string(),
                     },
-                    SubtitleAction::Unknown => Out::Unplayable,
+                    _ => Out::Unplayable,
                 };
                 row(K::Subtitle, Some(s.index), subtitle_label(d, s.index), out);
             }

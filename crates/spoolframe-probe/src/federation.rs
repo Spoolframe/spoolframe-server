@@ -277,7 +277,7 @@ fn plan_name(plan: &PlaybackPlan) -> &'static str {
         PlaybackPlan::Direct { .. } => "direct",
         PlaybackPlan::Converted { .. } => "converted",
         PlaybackPlan::Unsupported { .. } => "unsupported",
-        PlaybackPlan::Unknown => "unknown",
+        _ => "unknown",
     }
 }
 

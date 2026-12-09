@@ -41,9 +41,7 @@ impl PlaylistList {
                 (Some(_), _) => &mut sections.builtin,
                 (None, PlaylistOwnerKind::Mine) => &mut sections.mine,
                 (None, PlaylistOwnerKind::ServerWide) => &mut sections.server_wide,
-                (None, PlaylistOwnerKind::SharedWithMe | PlaylistOwnerKind::Unknown) => {
-                    &mut sections.shared_with_me
-                }
+                _ => &mut sections.shared_with_me,
             };
             group.push(playlist.clone());
         }

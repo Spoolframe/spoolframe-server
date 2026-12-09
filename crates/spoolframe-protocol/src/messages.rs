@@ -69,6 +69,7 @@ pub struct RequestEnvelope {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Request {
     // Pre-auth: the only requests served without a session.
     /// The first request on every connection.
@@ -1801,6 +1802,7 @@ impl fmt::Debug for LookupInvite {
 /// What an invite's code is (`InviteLookup`). Looking never uses it up.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum InviteLookupOutcome {
     /// It can be redeemed now: `kind` says how (`RedeemInvite` or
     /// `RedeemPortableInvite`), and a `create-user` one makes an account
@@ -1983,6 +1985,7 @@ impl TrackPreferencesInfo {
 /// How a user can log in to this server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum AuthMethod {
     Password,
     /// Approval on another signed-in device: `BeginDeviceSignIn`.
@@ -1992,7 +1995,9 @@ pub enum AuthMethod {
     Unknown,
 }
 
-/// The answer to one request.
+/// The answer to one request: a reply or an error. Exhaustive, unlike
+/// the other message enums: an envelope of two that will never grow, so
+/// a `match` on it needs no wildcard arm.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[expect(
@@ -2024,6 +2029,7 @@ impl From<Response> for Result<Reply, Error> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Reply {
     PlaybackProgressSequence {
         sequence: u64,
@@ -2422,6 +2428,7 @@ pub enum Reply {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ManifestKind {
     /// The top playlist, naming the variant.
     Multivariant,
@@ -2640,6 +2647,7 @@ pub struct DeviceAddress {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum AddressNetwork {
     /// The server's own machine: `127.0.0.0/8`, `::1`.
     Loopback,
@@ -2739,6 +2747,7 @@ pub struct ServerInfo {
 /// Why a request failed. Typed, so clients act on the kind, not on text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Error {
     #[error("progress belongs to an older playback or sequence")]
     StaleProgress,
@@ -2994,6 +3003,7 @@ pub enum Error {
 /// events stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Event {
     /// The server is stopping; the connection will close.
     ShuttingDown,

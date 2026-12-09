@@ -211,7 +211,7 @@ impl From<wire::InviteKind> for InviteKind {
             wire::InviteKind::CreateUser => InviteKind::CreateUser,
             wire::InviteKind::PortableAccount => InviteKind::PortableAccount,
             wire::InviteKind::Federation => InviteKind::Federation,
-            wire::InviteKind::Unknown => InviteKind::Unknown,
+            _ => InviteKind::Unknown,
         }
     }
 }
@@ -243,7 +243,7 @@ fn summary(invite: wire::InviteSummary, this_device: &str) -> InviteSummary {
             platform,
             this_device: endpoint_id.eq_ignore_ascii_case(this_device),
         },
-        wire::InviteOrigin::Unknown => InviteOrigin::Unknown,
+        _ => InviteOrigin::Unknown,
     };
     InviteSummary {
         id: invite.id,

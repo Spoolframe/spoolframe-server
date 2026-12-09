@@ -147,7 +147,7 @@ fn repeat_text(repeat: Repeat) -> &'static str {
     match repeat {
         Repeat::One => "one",
         Repeat::All => "all",
-        Repeat::Off | Repeat::Unknown => "off",
+        _ => "off",
     }
 }
 
@@ -239,7 +239,7 @@ fn builtin_text(builtin: Builtin) -> &'static str {
         Builtin::Liked => "liked",
         Builtin::All => "all",
         // Never made: the service makes Liked and All only.
-        Builtin::Unknown => "unknown",
+        _ => "unknown",
     }
 }
 
@@ -257,7 +257,7 @@ fn builtin_name(builtin: Builtin) -> &'static str {
     match builtin {
         Builtin::Liked => "Liked",
         Builtin::All => "All",
-        Builtin::Unknown => "Built-in",
+        _ => "Built-in",
     }
 }
 

@@ -60,7 +60,7 @@ pub fn map_selection(
             audio_stream: audio.is_some().then_some(0),
             subtitle: subtitle.map_or(SubtitleHandling::None, |s| converted_subtitle(&s)),
         },
-        PlaybackPlan::Unsupported { .. } | PlaybackPlan::Unknown => StreamPicks {
+        _ => StreamPicks {
             audio_stream: None,
             subtitle: SubtitleHandling::None,
         },
@@ -101,7 +101,7 @@ fn converted_subtitle(subtitle: &ConvertedSubtitle) -> SubtitleHandling {
         SubtitleAction::BurnIn { .. } => SubtitleHandling::Burned,
         SubtitleAction::Copy { .. } | SubtitleAction::Convert { .. } => SubtitleHandling::InOutput,
         SubtitleAction::Ocr { .. } => SubtitleHandling::AsFile,
-        SubtitleAction::Unknown => SubtitleHandling::None,
+        _ => SubtitleHandling::None,
     }
 }
 
@@ -147,7 +147,7 @@ pub fn offered_but_not_in_stream(tracks: &MediaTracks, plan: &PlaybackPlan) -> V
             let carried = subtitle.map(|s| s.index);
             all.filter(|&n| Some(n) != carried).collect()
         }
-        PlaybackPlan::Unsupported { .. } | PlaybackPlan::Unknown => all.collect(),
+        _ => all.collect(),
     }
 }
 

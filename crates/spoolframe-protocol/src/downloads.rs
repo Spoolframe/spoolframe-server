@@ -52,6 +52,7 @@ pub struct DownloadDevice {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum DownloadSource {
     /// Original quality: the file, converted only where the device needs
     /// it, at its resolution and with its HDR.
@@ -74,6 +75,7 @@ pub enum DownloadSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum DownloadTracks {
     /// Every track of the file: the only choice that may send the file
     /// as it is, byte for byte.
@@ -117,6 +119,7 @@ impl DownloadTracks {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum OriginalDownload {
     /// The file itself, byte for byte: the device plays it as it is.
     AsIs,
@@ -232,6 +235,7 @@ pub struct DownloadEstimate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum DownloadReadiness {
     /// Nothing to convert, or the server already keeps the conversion:
     /// the file is written at once.
@@ -247,6 +251,7 @@ pub enum DownloadReadiness {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum DownloadState {
     /// Waiting its turn: for its conversion, for room on the server, or
     /// for a place to write it.
@@ -284,6 +289,7 @@ pub enum DownloadState {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum DownloadFailure {
     /// The device has no room for it: `needed_bytes` more must be free.
     /// A device's own; a server never sends it.
@@ -412,6 +418,7 @@ pub struct OfflineWatch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum OfflineWatchOutcome {
     /// Written: it was newer than what the server had. A play is always
     /// written, once: sent again, it is `applied` and not counted twice.
@@ -436,6 +443,7 @@ pub const MAX_FOLLOWED: usize = 100;
 /// of it, as it is now.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Followed {
     /// Every track of every album of the artist, those it gains later
     /// included.
@@ -452,6 +460,7 @@ pub enum Followed {
 /// The tracks a followed thing holds, against the cursor asked with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum FollowedTracks {
     /// The same as at the cursor: nothing to do.
     Unchanged,

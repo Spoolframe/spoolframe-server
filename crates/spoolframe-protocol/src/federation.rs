@@ -156,6 +156,7 @@ pub struct PeerInfo {
 /// What the dialling server is to the one it dialled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Standing {
     /// No pair: it may redeem a pairing invite, and nothing else.
     Stranger,
@@ -209,6 +210,7 @@ pub struct Paired {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum PairingRefused {
     /// No invite has this code, or it was revoked: counted as a wrong
     /// guess.
@@ -369,6 +371,7 @@ pub struct PeerServer {
 /// A request on `spoolframe/federation/1`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum PeerRequest {
     /// The first request on every connection: `Info`.
     Hello(PeerHello),
@@ -419,6 +422,7 @@ pub enum PeerRequest {
 /// The answer to a [`PeerRequest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum PeerReply {
     Info(PeerInfo),
     Paired(Paired),

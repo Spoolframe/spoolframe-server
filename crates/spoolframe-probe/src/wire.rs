@@ -474,10 +474,9 @@ fn hello_full(
 
 /// A response, short enough for a line of evidence.
 pub fn describe(response: &Response) -> String {
-    let text = match response {
-        Response::Ok(reply) => format!("Ok({reply:?})"),
-        Response::Err(error) => format!("Err({error:?})"),
-    };
+    // Its own Debug: `Ok(…)` or `Err(…)`, and whatever a later
+    // protocol adds.
+    let text = format!("{response:?}");
     const MAX: usize = 160;
     match text.char_indices().nth(MAX) {
         Some((at, _)) => format!("{}…", &text[..at]),

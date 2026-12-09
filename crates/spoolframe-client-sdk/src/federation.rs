@@ -49,9 +49,7 @@ use spoolframe_protocol::federation::{
     PairServer, PeerServer, PlayTokenRedeemed, RedeemPlayToken, RemoteGranted, RemoteHints,
     ShareLibraries,
 };
-use spoolframe_protocol::{
-    Reply, Request, Response, SearchHit, SearchRequest, SearchResults, Selection,
-};
+use spoolframe_protocol::{Reply, Request, SearchHit, SearchRequest, SearchResults, Selection};
 use spoolframe_types::{LibraryId, MediaId, Namespace};
 
 use crate::session::unexpected;
@@ -353,9 +351,8 @@ impl Session {
             token: granted.token.clone(),
         });
         let redeemed = match self.client.call(origin, None, request).await? {
-            Response::Ok(Reply::PlayTokenRedeemed(redeemed)) => redeemed,
-            Response::Ok(other) => return Err(unexpected(other)),
-            Response::Err(e) => return Err(SdkError::from_server(e)),
+            Reply::PlayTokenRedeemed(redeemed) => redeemed,
+            other => return Err(unexpected(other)),
         };
         Ok(Opening::Reached(Box::new(Opened {
             session: self.on_paired_server(origin, redeemed.session.clone()),

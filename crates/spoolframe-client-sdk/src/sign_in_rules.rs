@@ -152,7 +152,7 @@ pub fn address_class(from: &DeviceAddress) -> AddressClass {
             Ok(IpAddr::V6(v6)) if crate::home_network::global(v6) => AddressClass::LocalPublicV6,
             _ => AddressClass::Local,
         },
-        AddressNetwork::Internet | AddressNetwork::Unknown => AddressClass::Internet,
+        _ => AddressClass::Internet,
     }
 }
 

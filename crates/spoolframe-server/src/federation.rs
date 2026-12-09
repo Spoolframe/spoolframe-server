@@ -722,9 +722,7 @@ impl Federation {
                 InviteLookupOutcome::Valid { .. } => Err(PairError::WrongKind),
                 InviteLookupOutcome::Expired { .. } => Err(refused(PairingRefused::InviteExpired)),
                 InviteLookupOutcome::Used => Err(refused(PairingRefused::InviteExhausted)),
-                InviteLookupOutcome::Revoked
-                | InviteLookupOutcome::NoMatch
-                | InviteLookupOutcome::Unknown => Err(refused(PairingRefused::InviteInvalid)),
+                _ => Err(refused(PairingRefused::InviteInvalid)),
             },
             Response::Err(ProtocolError::RateLimited { retry_after_ms }) => {
                 Err(refused(PairingRefused::RateLimited {
@@ -1295,7 +1293,7 @@ impl Peers for Federation {
                 Ok(Standing::Paired) => "paired",
                 Ok(Standing::KeyHeld) => "key_held",
                 Ok(Standing::Stranger) => "stranger",
-                Ok(Standing::Unknown) => "unknown",
+                Ok(_) => "unknown",
                 Err(refused) => refused_kind(refused),
             },
         );

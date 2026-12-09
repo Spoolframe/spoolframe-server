@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 /// download token opens one item's download.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum TokenScope {
     #[default]
     Play,
@@ -118,6 +119,7 @@ impl fmt::Debug for TokenGranted {
 /// pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum AssertionRefused {
     /// The item is in no library shared with the pair, or is not the
     /// item's server's own.

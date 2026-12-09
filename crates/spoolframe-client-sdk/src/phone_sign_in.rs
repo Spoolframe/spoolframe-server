@@ -59,7 +59,7 @@ impl From<Refusal> for PairingError {
         match refusal {
             Refusal::WrongCode => Self::WrongCode,
             Refusal::Expired => Self::Expired,
-            Refusal::Failed | Refusal::Unknown => Self::Failed,
+            _ => Self::Failed,
         }
     }
 }
@@ -246,7 +246,7 @@ impl Client {
                 conn.close(0u32.into(), b"refused");
                 Err(PairingError::from(reason).into())
             }
-            TvFrame::Done { .. } | TvFrame::Unknown => {
+            _ => {
                 conn.close(0u32.into(), b"out of turn");
                 Err(cut("the TV answered out of turn".into()))
             }
@@ -424,7 +424,7 @@ async fn held_until_confirmed(
             offers
         }
         PhoneFrame::Declined => return Err((None, PairingError::Declined.into())),
-        PhoneFrame::Hello { .. } | PhoneFrame::Unknown => {
+        _ => {
             return Err(aborted("the phone answered out of turn".into()));
         }
     };
@@ -808,7 +808,7 @@ impl SignInFailure {
             FailureKind::FeatureOff => Self::FeatureOff,
             FailureKind::Unreachable => Self::Unreachable,
             FailureKind::Expired => Self::Expired,
-            FailureKind::Refused | FailureKind::Unknown => Self::Refused(reason),
+            _ => Self::Refused(reason),
         }
     }
 }
@@ -1245,7 +1245,7 @@ impl SignInOffer {
                 conn.close(0u32.into(), b"done");
                 return Err(PairingError::from(reason).into());
             }
-            TvFrame::Device { .. } | TvFrame::Unknown => {
+            _ => {
                 conn.close(0u32.into(), b"done");
                 return Err(cut("the TV answered out of turn".into()));
             }
@@ -1261,9 +1261,9 @@ impl SignInOffer {
                     Some(OfferOutcome::Declined) => {
                         SignInOfferOutcome::Failed(SignInFailure::Declined)
                     }
-                    Some(OfferOutcome::Unknown) => SignInOfferOutcome::Failed(
-                        SignInFailure::Refused("the TV's answer is not known here".into()),
-                    ),
+                    Some(_) => SignInOfferOutcome::Failed(SignInFailure::Refused(
+                        "the TV's answer is not known here".into(),
+                    )),
                     None => SignInOfferOutcome::Failed(SignInFailure::Refused(
                         "the TV did not say".into(),
                     )),

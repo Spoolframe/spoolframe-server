@@ -1378,7 +1378,7 @@ fn playlist_json(p: &PlaylistSummary) -> Value {
                 "displayName": s.display_name,
             })).collect::<Vec<_>>(),
         }),
-        Visibility::Unknown => Value::Null,
+        _ => Value::Null,
     };
     json!({
         "id": p.id,

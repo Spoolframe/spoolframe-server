@@ -64,6 +64,7 @@ impl Kinds {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ItemKind {
     Movie,
     Show,
@@ -94,6 +95,7 @@ impl From<MediaKind> for ItemKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum PlaylistEdit {
     /// Add `id` before entry `before`, or at the end when `None` (or when
     /// that entry is gone by the time the edit is redone on a newer
@@ -134,6 +136,7 @@ impl PlaylistEdit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Visibility {
     /// Its owner alone.
     Personal,
@@ -184,6 +187,7 @@ impl PlaylistShare {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum UserKind {
     /// An account on this server: `local:<uuid>`.
     Local,
@@ -227,6 +231,7 @@ pub struct ShareCandidatePage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum PlaylistOwnerKind {
     /// Theirs, personal or shared by them.
     Mine,
@@ -243,6 +248,7 @@ pub enum PlaylistOwnerKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Builtin {
     /// The tracks the user liked (`Like`), newest first unless they
     /// moved them. Its entries change by `Like` and `Unlike`, and by
@@ -262,6 +268,7 @@ pub enum Builtin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Liked {
     All,
     Some,
@@ -448,6 +455,7 @@ pub struct PlaySettings {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Repeat {
     /// The end of the playlist ends it. (Each takes the Linux app's own
     /// name too, as its saved queues have it.)
@@ -542,6 +550,7 @@ pub struct PinNote {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum PinNoteReason {
     /// It is no longer shared with them.
     Unshared,

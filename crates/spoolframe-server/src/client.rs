@@ -6264,9 +6264,6 @@ impl ClientProtocol {
                     liked: likes,
                 })
             }
-            | Request::RedeemPlayToken(_)
-            | Request::Unknown => {
-                unreachable!("pre-auth and unknown requests are answered before the session check")
             // The pre-auth requests (Hello, AuthMethods, the sign-ins,
             // pairing, RedeemPlayToken), and those this server does not
             // know, are answered before the session check. One added
@@ -7866,7 +7863,7 @@ impl ClientProtocol {
                     message: "only a track is downloaded as AAC 256".into(),
                 });
             }
-            DownloadSource::Unknown => {
+            _ => {
                 return Err(Error::InvalidInput {
                     message: "a download source this server does not know".into(),
                 });
@@ -8088,7 +8085,7 @@ impl ClientProtocol {
                     message: "a track is downloaded in original or aac256, not a profile".into(),
                 });
             }
-            DownloadSource::Unknown => {
+            _ => {
                 return Err(Error::InvalidInput {
                     message: "a download source this server does not know".into(),
                 });

@@ -268,7 +268,7 @@ fn splitmix(state: &mut u64) -> u64 {
 pub fn builtin_access(builtin: Builtin, access: Access) -> Access {
     match builtin {
         Builtin::Liked => access.min(Access::Edit),
-        Builtin::All | Builtin::Unknown => access.min(Access::Read),
+        _ => access.min(Access::Read),
     }
 }
 
@@ -281,7 +281,7 @@ pub fn builtin_edit(builtin: Builtin, edit: &PlaylistEdit) -> bool {
             edit,
             PlaylistEdit::Remove { .. } | PlaylistEdit::Move { .. }
         ),
-        Builtin::All | Builtin::Unknown => false,
+        _ => false,
     }
 }
 

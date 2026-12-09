@@ -28,8 +28,8 @@ use spoolframe_protocol::codec::{
 use spoolframe_protocol::streams::bi;
 use spoolframe_protocol::{
     ArtworkRequest, ArtworkResponse, CLIENT_ALPN, Features, Hello, MAX_READ, MediaRead,
-    MediaReadResponse, PROTOCOL_VERSION, Reply, Request, RequestEnvelope, Response, ServerInfo,
-    SessionId, close,
+    MediaReadResponse, PROTOCOL_VERSION, Reply, Request, RequestEnvelope, ServerInfo, SessionId,
+    close,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
@@ -202,21 +202,23 @@ impl ServerConnection {
         };
         let instance = answer.server;
         let mut info = match answer.reply.response {
-            Response::Ok(Reply::ServerInfo(info)) => info,
-            Response::Ok(other) => {
+            spoolframe_protocol::Response::Ok(Reply::ServerInfo(info)) => info,
+            spoolframe_protocol::Response::Ok(other) => {
                 return Err(refusal(SdkError::Protocol(format!(
                     "Hello answered with {other:?}"
                 ))));
             }
             // The one `Hello` a server refuses is one of a revision it does
             // not speak; it does not say its own.
-            Response::Err(spoolframe_protocol::Error::Unsupported { .. }) => {
+            spoolframe_protocol::Response::Err(spoolframe_protocol::Error::Unsupported {
+                ..
+            }) => {
                 conn.close(0u32.into(), b"wrong protocol revision");
                 return Err(refusal(SdkError::UpdateRequired {
                     server_protocol: None,
                 }));
             }
-            Response::Err(e) => return Err(refusal(SdkError::from_server(e))),
+            spoolframe_protocol::Response::Err(e) => return Err(refusal(SdkError::from_server(e))),
         };
         info.web_url = crate::client::web_page(info.web_url.take());
         if info.protocol_version != PROTOCOL_VERSION {

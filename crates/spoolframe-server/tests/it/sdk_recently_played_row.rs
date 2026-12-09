@@ -154,7 +154,7 @@ async fn cards(session: &Session) -> Vec<String> {
             RecentCard::Album { album } => format!("album:{}", album.id),
             RecentCard::Playlist { playlist } => format!("playlist:{}", playlist.name),
             RecentCard::Track { track } => format!("track:{}", track.id),
-            RecentCard::Unknown => "unknown".into(),
+            _ => "unknown".into(),
         })
         .collect()
 }

@@ -18,6 +18,7 @@ use spoolframe_types::{Platform, Role};
 /// What redeeming an invite does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum InviteKind {
     /// Makes an account here.
     CreateUser,
@@ -70,6 +71,7 @@ pub struct InviteCreator {
 /// Where an invite was made.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum InviteOrigin {
     /// The web UI's admin pages. Also any invite made before the server
     /// recorded where invites come from, except the CLI's.

@@ -59,6 +59,7 @@ pub const MAX_REASON: usize = 200;
 /// What the phone sends.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum PhoneFrame {
     /// The code from the QR code, and what the phone calls itself
     /// ("Andrey's iPhone", its device name, cut to
@@ -100,6 +101,7 @@ pub struct Offer {
 /// What the TV sends.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum TvFrame {
     /// What the TV is: "Sign in Living Room TV?". The phone makes its
     /// offers for this.
@@ -128,6 +130,7 @@ pub struct OfferResult {
 /// Whether the TV is signed in to an offer's server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum OfferOutcome {
     /// The TV holds a session there now.
     SignedIn,
@@ -163,6 +166,7 @@ impl OfferOutcome {
 /// not sign it in.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum FailureKind {
     /// Too many sign-ins at once there, or too many waiting: the
     /// server's `rate_limited`.
@@ -200,6 +204,7 @@ impl FailureKind {
 /// shows a new one to try again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Refusal {
     /// The code is not the one shown, or was used.
     #[error("the sign-in code does not match")]

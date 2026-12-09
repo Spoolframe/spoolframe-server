@@ -1372,16 +1372,15 @@ impl Client {
         });
         let (token, remembered, password_change_required) =
             match self.call(server, None, login).await? {
-                Response::Ok(Reply::LoggedIn {
+                Reply::LoggedIn {
                     session,
                     remembered,
                     password_change_required,
                     ..
-                }) => (session, remembered, password_change_required),
-                Response::Ok(other) => {
+                } => (session, remembered, password_change_required),
+                other => {
                     return Err(SdkError::Protocol(format!("login answered {other:?}")));
                 }
-                Response::Err(e) => return Err(SdkError::from_server(e)),
             };
         let session = self
             .keep_session(server, token, Some(SignInMethod::Password), remembered)
@@ -1404,7 +1403,7 @@ impl Client {
         let server = parse_id(endpoint_id)?;
         self.require_pinned(server).await?;
         match self.call(server, None, Request::TrustedProfiles).await? {
-            Response::Ok(Reply::TrustedProfiles { profiles }) => {
+            Reply::TrustedProfiles { profiles } => {
                 // Whether each asks for their PIN here: what locks them
                 // offline.
                 for p in &profiles {
@@ -1416,10 +1415,9 @@ impl Client {
                 }
                 Ok(profiles)
             }
-            Response::Ok(other) => Err(SdkError::Protocol(format!(
+            other => Err(SdkError::Protocol(format!(
                 "TrustedProfiles answered {other:?}"
             ))),
-            Response::Err(e) => Err(SdkError::from_server(e)),
         }
     }
 
@@ -1441,17 +1439,16 @@ impl Client {
             user_id: user_id.to_owned(),
         };
         let (token, remembered) = match self.call(server, None, resume).await? {
-            Response::Ok(Reply::LoggedIn {
+            Reply::LoggedIn {
                 session,
                 remembered,
                 ..
-            }) => (session, remembered),
-            Response::Ok(other) => {
+            } => (session, remembered),
+            other => {
                 return Err(SdkError::Protocol(format!(
                     "ResumeProfile answered {other:?}"
                 )));
             }
-            Response::Err(e) => return Err(SdkError::from_server(e)),
         };
         // Not a sign-in: how they last signed in stays what it was.
         self.keep_session(server, token, None, remembered).await
@@ -1484,14 +1481,13 @@ impl Client {
             username: username.map(str::to_owned),
         };
         match self.call(server, None, begin).await? {
-            Response::Ok(Reply::PasskeySignInBegun(begun)) => {
+            Reply::PasskeySignInBegun(begun) => {
                 let server_id = self.pinned_server_id(server).await?;
                 Ok(begun.for_server(server.as_bytes(), &server_id))
             }
-            Response::Ok(other) => Err(SdkError::Protocol(format!(
+            other => Err(SdkError::Protocol(format!(
                 "BeginPasskeySignIn answered {other:?}"
             ))),
-            Response::Err(e) => Err(SdkError::from_server(e)),
         }
     }
 
@@ -1522,17 +1518,16 @@ impl Client {
             )
             .await?
         {
-            Response::Ok(Reply::LoggedIn {
+            Reply::LoggedIn {
                 session,
                 remembered,
                 ..
-            }) => (session, remembered),
-            Response::Ok(other) => {
+            } => (session, remembered),
+            other => {
                 return Err(SdkError::Protocol(format!(
                     "FinishPasskeySignIn answered {other:?}"
                 )));
             }
-            Response::Err(e) => return Err(SdkError::from_server(e)),
         };
         self.keep_session(server, token, Some(SignInMethod::Passkey), remembered)
             .await
@@ -1557,12 +1552,12 @@ impl Client {
             .call(server, None, Request::BeginDeviceSignIn { remember })
             .await?
         {
-            Response::Ok(Reply::DeviceSignInStarted {
+            Reply::DeviceSignInStarted {
                 request,
                 code,
                 expires_in_ms,
                 web_url,
-            }) => Ok(DeviceSignIn {
+            } => Ok(DeviceSignIn {
                 web_url: web_page(web_url),
                 server: server.to_string(),
                 link: device_sign_in::link(&server.to_string(), &code),
@@ -1572,10 +1567,9 @@ impl Client {
                 expires_in: Duration::from_millis(expires_in_ms),
                 remember,
             }),
-            Response::Ok(other) => Err(SdkError::Protocol(format!(
+            other => Err(SdkError::Protocol(format!(
                 "BeginDeviceSignIn answered {other:?}"
             ))),
-            Response::Err(e) => Err(SdkError::from_server(e)),
         }
     }
 
@@ -1618,22 +1612,21 @@ impl Client {
                 request: request.to_owned(),
             };
             match self.call_until(server, None, request, retry_until).await? {
-                Response::Ok(Reply::LoggedIn {
+                Reply::LoggedIn {
                     session,
                     remembered,
                     ..
-                }) => {
+                } => {
                     return self
                         .keep_session(server, session, Some(SignInMethod::Device), remembered)
                         .await;
                 }
-                Response::Ok(Reply::DeviceSignInPending) => {}
-                Response::Ok(other) => {
+                Reply::DeviceSignInPending => {}
+                other => {
                     return Err(SdkError::Protocol(format!(
                         "AwaitDeviceSignIn answered {other:?}"
                     )));
                 }
-                Response::Err(e) => return Err(SdkError::from_server(e)),
             }
         }
     }
@@ -1663,11 +1656,10 @@ impl Client {
         portable: Option<PortableUserId>,
     ) -> Result<Session, SdkError> {
         let who = match self.call(server, Some(&token), Request::WhoAmI).await? {
-            Response::Ok(Reply::WhoAmI(who)) => who,
-            Response::Ok(other) => {
+            Reply::WhoAmI(who) => who,
+            other => {
                 return Err(SdkError::Protocol(format!("WhoAmI answered {other:?}")));
             }
-            Response::Err(e) => return Err(SdkError::from_server(e)),
         };
         self.store_session(server, token, who, method, remembered, portable)
             .await
@@ -1825,21 +1817,13 @@ impl Client {
             // as one the server answers Unauthenticated for, and the list
             // goes on.
             let answer = if link.has_ended(&token) {
-                Response::Err(spoolframe_protocol::Error::Unauthenticated)
+                Err(SdkError::SignInRequired)
             } else {
                 asked = true;
-                match self.call(server, Some(&token), Request::WhoAmI).await {
-                    Err(SdkError::SignInRequired) => {
-                        Response::Err(spoolframe_protocol::Error::Unauthenticated)
-                    }
-                    answer => answer?,
-                }
+                self.call(server, Some(&token), Request::WhoAmI).await
             };
             match answer {
-                Response::Ok(Reply::WhoAmI(spoolframe_protocol::WhoAmIReply {
-                    user,
-                    can_leave,
-                })) => {
+                Ok(Reply::WhoAmI(spoolframe_protocol::WhoAmIReply { user, can_leave })) => {
                     if s.note_user(&user) {
                         noted.push(user.clone());
                     }
@@ -1855,7 +1839,8 @@ impl Client {
                     self.inner.downloads.session_made(&session);
                     profiles.push(session);
                 }
-                Response::Err(spoolframe_protocol::Error::Unauthenticated) => {
+                // Unauthenticated, as the server answers it.
+                Err(SdkError::SignInRequired) => {
                     tracing::info!(
                         user = s.username,
                         "a session has ended; keeping the profile"
@@ -1863,10 +1848,10 @@ impl Client {
                     self.end_session(server, &token).await?;
                     s.token = None;
                 }
-                Response::Ok(other) => {
+                Ok(other) => {
                     return Err(SdkError::Protocol(format!("WhoAmI answered {other:?}")));
                 }
-                Response::Err(e) => return Err(SdkError::from_server(e)),
+                Err(e) => return Err(e),
             }
         }
         // Every change the server told of, kept in one write. A note
@@ -1952,12 +1937,11 @@ impl Client {
             )
             .await?
         {
-            Response::Ok(Reply::Done) => {
+            Reply::Done => {
                 self.note_used(profile.server).await;
                 Ok(crate::ActiveProfile(profile.clone()))
             }
-            Response::Err(error) => Err(SdkError::from_server(error)),
-            Response::Ok(other) => Err(SdkError::Protocol(format!(
+            other => Err(SdkError::Protocol(format!(
                 "ActivateProfile answered {other:?}"
             ))),
         }
@@ -2198,17 +2182,47 @@ impl Client {
 
     /// One request to `server` in `session`, within its time limit
     /// ([`Timeouts`]); see [`Client::on_connection`] for a connection
-    /// that fails under it.
+    /// that fails under it. The server's error is an [`SdkError`]
+    /// ([`SdkError::from_server`]); [`Client::respond`] has it as sent.
     pub(crate) async fn call(
         &self,
         server: EndpointId,
         session: Option<&SessionId>,
         request: Request,
-    ) -> Result<Response, SdkError> {
+    ) -> Result<Reply, SdkError> {
         self.call_until(server, session, request, None).await
     }
 
-    /// [`Client::call`], asked again on a new connection, with the same
+    /// [`Client::call`], asked again until `retry_until` as
+    /// [`Client::respond_until`] is.
+    pub(crate) async fn call_until(
+        &self,
+        server: EndpointId,
+        session: Option<&SessionId>,
+        request: Request,
+        retry_until: Option<tokio::time::Instant>,
+    ) -> Result<Reply, SdkError> {
+        match self
+            .respond_until(server, session, request, retry_until)
+            .await?
+        {
+            Response::Ok(reply) => Ok(reply),
+            Response::Err(e) => Err(SdkError::from_server(e)),
+        }
+    }
+
+    /// [`Client::call`], the server's error as it sent it: for a caller
+    /// that acts on it first.
+    pub(crate) async fn respond(
+        &self,
+        server: EndpointId,
+        session: Option<&SessionId>,
+        request: Request,
+    ) -> Result<Response, SdkError> {
+        self.respond_until(server, session, request, None).await
+    }
+
+    /// [`Client::respond`], asked again on a new connection, with the same
     /// operation id, each time a connection fails under it, until
     /// `retry_until` (rather than once): the server runs it once, and
     /// replays its answer to every ask after. Past `retry_until`, the
@@ -2224,7 +2238,7 @@ impl Client {
         skip_all,
         fields(attempts = tracing::field::Empty, outcome = tracing::field::Empty)
     )]
-    pub(crate) async fn call_until(
+    pub(crate) async fn respond_until(
         &self,
         server: EndpointId,
         session: Option<&SessionId>,
@@ -2395,9 +2409,8 @@ impl Client {
                 )
                 .await?
             {
-                Response::Ok(Reply::PlaybackProgressSequence { sequence }) => sequence,
-                Response::Err(error) => return Err(SdkError::from_server(error)),
-                Response::Ok(other) => {
+                Reply::PlaybackProgressSequence { sequence } => sequence,
+                other => {
                     return Err(SdkError::Protocol(format!(
                         "PlaybackProgressSequence answered {other:?}"
                     )));

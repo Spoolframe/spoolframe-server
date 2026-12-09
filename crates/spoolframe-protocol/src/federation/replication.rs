@@ -73,6 +73,7 @@ pub struct ArtworkFetch {
 /// What a library holds, as a sharing server says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum RemoteLibraryKind {
     Movies,
     Shows,
@@ -107,6 +108,7 @@ pub struct SharedLibrary {
 /// What an item is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum RemoteKind {
     Movie,
     Show,
@@ -139,6 +141,7 @@ impl RemoteKind {
 /// The role a piece of artwork plays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum RemoteArtworkKind {
     Poster,
     Background,
@@ -329,6 +332,7 @@ impl RemoteItem {
 /// What a sync's pages hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum SyncMode {
     /// What changed since the cursor asked about: items added or changed,
     /// and the ids of those gone. What is not named is as it was.

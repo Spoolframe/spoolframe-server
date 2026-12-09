@@ -981,7 +981,7 @@ async fn apply(event: Event, id: EndpointId, client: &Weak<Inner>) -> std::ops::
                 crate::ProfileChange::PinChanged { user, required },
             );
         }
-        Event::Unknown => {}
+        _ => {}
     }
     std::ops::ControlFlow::Continue(())
 }

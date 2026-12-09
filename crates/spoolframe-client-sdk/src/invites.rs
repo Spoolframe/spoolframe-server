@@ -43,7 +43,7 @@ use spoolframe_protocol::relay_access::invite_token;
 use spoolframe_protocol::{
     BeginInvitePasskey, FinishPasskeyRegistration, InviteLookupOutcome, LookupInvite,
     PasskeyCreation, RedeemInvite, RedeemInviteWithPasskey, RedeemPortableInvite, Reply, Request,
-    Response, ServerId, fingerprint,
+    ServerId, fingerprint,
 };
 use spoolframe_types::Role;
 
@@ -196,7 +196,7 @@ fn outcome_of(outcome: InviteLookupOutcome) -> InviteOutcome {
         InviteLookupOutcome::Used => InviteOutcome::Used,
         InviteLookupOutcome::Revoked => InviteOutcome::Revoked,
         InviteLookupOutcome::NoMatch => InviteOutcome::NoMatch,
-        InviteLookupOutcome::Unknown => InviteOutcome::Unknown,
+        _ => InviteOutcome::Unknown,
     }
 }
 
@@ -498,11 +498,10 @@ impl Client {
     async fn look_up(&self, id: EndpointId, code: String) -> Result<InviteOutcome, SdkError> {
         let request = Request::LookupInvite(LookupInvite { code });
         match self.call(id, None, request).await? {
-            Response::Ok(Reply::InviteLookup { outcome }) => Ok(outcome_of(outcome)),
-            Response::Ok(other) => Err(SdkError::Protocol(format!(
+            Reply::InviteLookup { outcome } => Ok(outcome_of(outcome)),
+            other => Err(SdkError::Protocol(format!(
                 "LookupInvite answered {other:?}"
             ))),
-            Response::Err(e) => Err(SdkError::from_server(e)),
         }
     }
 
@@ -599,17 +598,16 @@ impl Client {
             password: password.to_owned(),
         });
         let (token, remembered) = match self.call(id, None, request).await? {
-            Response::Ok(Reply::LoggedIn {
+            Reply::LoggedIn {
                 session,
                 remembered,
                 ..
-            }) => (session, remembered),
-            Response::Ok(other) => {
+            } => (session, remembered),
+            other => {
                 return Err(SdkError::Protocol(format!(
                     "RedeemInvite answered {other:?}"
                 )));
             }
-            Response::Err(e) => return Err(SdkError::from_server(e)),
         };
         self.save_invite_server(link).await?;
         self.keep_session(id, token, Some(SignInMethod::Password), remembered)
@@ -885,13 +883,12 @@ impl Invited<October2026> {
             display_name: display_name.map(str::to_owned),
         });
         match client.call(id, None, request).await? {
-            Response::Ok(Reply::PasskeyRegistrationBegun(begun)) => {
+            Reply::PasskeyRegistrationBegun(begun) => {
                 Ok(begun.for_server(id.as_bytes(), &server_id))
             }
-            Response::Ok(other) => Err(SdkError::Protocol(format!(
+            other => Err(SdkError::Protocol(format!(
                 "BeginInvitePasskey answered {other:?}"
             ))),
-            Response::Err(e) => Err(SdkError::from_server(e)),
         }
     }
 
@@ -934,17 +931,16 @@ impl Invited<October2026> {
             remember,
         });
         let (token, remembered) = match client.call(id, None, request).await? {
-            Response::Ok(Reply::LoggedIn {
+            Reply::LoggedIn {
                 session,
                 remembered,
                 ..
-            }) => (session, remembered),
-            Response::Ok(other) => {
+            } => (session, remembered),
+            other => {
                 return Err(SdkError::Protocol(format!(
                     "RedeemInviteWithPasskey answered {other:?}"
                 )));
             }
-            Response::Err(e) => return Err(SdkError::from_server(e)),
         };
         client.save_invite_server(&self.link).await?;
         client

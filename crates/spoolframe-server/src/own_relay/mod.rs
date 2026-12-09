@@ -226,7 +226,7 @@ impl Gate {
         match tier {
             Tier::Owner => self.access.owner,
             Tier::Friend => self.access.friends,
-            Tier::Stranger | Tier::Unknown => self.access.everyone,
+            _ => self.access.everyone,
         }
     }
 

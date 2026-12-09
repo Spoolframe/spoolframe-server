@@ -33,6 +33,7 @@ pub struct Rung {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Quality {
     /// For the link: [`LINK_SHARE`] of what the device measured it
     /// carrying lately, bits per second; `None`: it has measured nothing.
@@ -81,6 +82,7 @@ pub struct Selection {
 /// burned in only when the client cannot draw them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum BitmapSubtitles {
     /// As the viewer's preference says (`TrackPreferences`'
     /// `subtitles.bitmap`): read as text if the server can, else drawn by
@@ -117,6 +119,7 @@ pub struct ChosenTracks {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum TrackReason {
     /// What the viewer picked for this series or movie.
     Override,
@@ -139,6 +142,7 @@ pub enum TrackReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum PlaybackPlan {
     /// The client plays the file as it is.
     Direct {
@@ -203,6 +207,7 @@ impl PlaybackPlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ConvertedVideo {
     /// Into the output as it is.
     Copy {
@@ -240,6 +245,7 @@ pub struct ConvertedAudio {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum AudioAction {
     Copy {
         codec: AudioCodec,
@@ -265,6 +271,7 @@ pub struct ConvertedSubtitle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum SubtitleAction {
     /// Into the output as it is.
     Copy { format: SubtitleFormat },
@@ -308,6 +315,7 @@ pub struct PlannedSubtitle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum SubtitleDelivery {
     /// A stream inside the media file it plays.
     Embedded,

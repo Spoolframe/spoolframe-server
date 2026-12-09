@@ -87,7 +87,7 @@ impl TryFrom<DownloadTracks> for Tracks {
         match tracks {
             DownloadTracks::All => Ok(Self::All),
             DownloadTracks::Chosen { audio, subtitles } => Ok(Self::Chosen { audio, subtitles }),
-            DownloadTracks::Unknown => Err(UnknownTracks),
+            _ => Err(UnknownTracks),
         }
     }
 }

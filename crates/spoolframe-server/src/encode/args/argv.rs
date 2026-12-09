@@ -223,7 +223,7 @@ pub(crate) fn input_video_args(spec: &EncodeSpec<'_>) -> Result<Vec<String>, Str
                     Output::Progressive { .. } => {}
                 }
             }
-            ConvertedVideo::Unknown => return Err(s("a video action this build does not know")),
+            _ => return Err(s("a video action this build does not know")),
         }
     }
     Ok(args)
@@ -397,7 +397,7 @@ fn output_args(spec: &EncodeSpec<'_>, args: &mut Vec<String>) -> Result<(), Stri
                     args.extend([s("-af"), filters.join(",")]);
                 }
             }
-            AudioAction::Unknown => return Err(s("an audio action this build does not know")),
+            _ => return Err(s("an audio action this build does not know")),
         }
     }
 
@@ -416,9 +416,7 @@ fn output_args(spec: &EncodeSpec<'_>, args: &mut Vec<String>) -> Result<(), Stri
                 _ => "srt",
             }),
             // Read as text by the server and fetched beside the stream.
-            SubtitleAction::BurnIn { .. }
-            | SubtitleAction::Ocr { .. }
-            | SubtitleAction::Unknown => None,
+            _ => None,
         };
         if let (Some(track), Some(codec)) = (track, codec) {
             let from = pictures_input(spec, &track.source)?;

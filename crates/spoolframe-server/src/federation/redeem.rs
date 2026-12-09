@@ -92,7 +92,7 @@ impl Federation {
             match user.scope {
                 TokenScope::Play => self.stats.played(Items::Ours),
                 TokenScope::Download => self.stats.downloaded(Items::Ours),
-                TokenScope::Unknown => {}
+                _ => {}
             }
         }
         super::record_outcome(&redeemed, PlayTokenError::kind);

@@ -1000,7 +1000,7 @@ async fn changes(
             Followed::Artist { id } => artists.push(id.clone()),
             Followed::Playlist { id } => playlists.push(id.clone()),
             Followed::Liked => liked = true,
-            Followed::Unknown => {}
+            _ => {}
         }
     }
     let request = Request::MusicDownloadChanges {
@@ -2018,7 +2018,7 @@ async fn refresh(
                     downloads.remove_music(&stored.key).await?;
                 }
                 // Asked in full next time.
-                FollowedTracks::Unknown => unknown = true,
+                _ => unknown = true,
             }
         }
     }

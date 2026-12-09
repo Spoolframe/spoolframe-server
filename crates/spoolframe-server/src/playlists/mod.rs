@@ -745,7 +745,7 @@ impl Playlists {
         rows.sort_by_key(|row| match row.builtin {
             Some(Builtin::Liked) => 0,
             Some(Builtin::All) => 1,
-            Some(Builtin::Unknown) => 2,
+            Some(_) => 2,
             None => 3,
         });
         let pins = self.store.pins(&principal).await?;
@@ -1193,7 +1193,7 @@ impl Playlists {
                 }
                 Ok((false, shares))
             }
-            Visibility::Unknown => Err(PlaylistsError::InvalidInput(
+            _ => Err(PlaylistsError::InvalidInput(
                 "a sharing this server does not know".into(),
             )),
         }
@@ -1316,7 +1316,7 @@ impl Playlists {
                 },
                 PlaylistEdit::Remove { entry } => EntryEdit::Remove(entry),
                 PlaylistEdit::Move { entry, before } => EntryEdit::Move { entry, before },
-                PlaylistEdit::Unknown => {
+                _ => {
                     return Err(PlaylistsError::InvalidInput(
                         "an edit this server does not know".into(),
                     ));

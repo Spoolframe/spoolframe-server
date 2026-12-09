@@ -68,7 +68,7 @@ pub(super) fn header_first(descriptor: &MediaDescriptor, audio: Option<Converted
             codec,
             AudioCodec::Aac | AudioCodec::Flac | AudioCodec::Alac | AudioCodec::Opus
         ),
-        Some(AudioAction::Unknown) => false,
+        _ => false,
     };
     record && sound
 }

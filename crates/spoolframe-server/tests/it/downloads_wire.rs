@@ -297,7 +297,7 @@ pub(crate) fn kinds(moves: &[DownloadState]) -> Vec<&'static str> {
             DownloadState::Writing { .. } => "writing",
             DownloadState::Ready { .. } => "ready",
             DownloadState::Failed { .. } => "failed",
-            DownloadState::Unknown => "unknown",
+            _ => "unknown",
         };
         if kinds.last() != Some(&kind) {
             kinds.push(kind);

@@ -233,6 +233,19 @@
   later, if a screen still shows the entry. The SDK
   names the feature by default; with an older server it works as before. Kotlin and Swift get no new call:
   `watch_catalog()` already gives `CatalogChanged`.
+- Changed, SDK (Rust): the protocol enums that can get new variants are
+  now `#[non_exhaustive]`. These are `Request`, `Event` and `Reply`, and
+  the 54 other public enums of `spoolframe-protocol` that
+  have an `Unknown` variant for values they do not know (for example
+  `Error`, `PlaybackPlan`, `AudioAction`, `SubtitleAction`,
+  `DownloadState`, `Repeat`, `Visibility` and the federation and sign-in
+  enums). Rust code in another crate that matches one of them needs a
+  `_ =>` arm, once. After that, a later protocol version can add a
+  variant in a patch release without breaking your build. `Response`
+  stays exhaustive: it is only `Ok` or `Err`, and will not get more
+  variants, so a match on it needs no wildcard arm. The wire format is
+  the same. Kotlin and Swift are not
+  changed.
 - Changed, server: `spoolframe_client_request_duration_seconds` has a
   new bucket at 0.15 s, between 0.1 s and 0.25 s. Browse, details,
   episodes and home must answer 95 % of requests in less than 150 ms,

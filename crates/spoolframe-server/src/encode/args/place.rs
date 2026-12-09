@@ -701,7 +701,7 @@ pub fn written_size(spec: &EncodeSpec<'_>) -> Option<(u32, u32)> {
                 .unwrap_or_else(|| scaled(stream.width, stream.height, height)),
         ),
         ConvertedVideo::Copy { .. } => Some((stream.width, stream.height)),
-        ConvertedVideo::Unknown => None,
+        _ => None,
     }
 }
 

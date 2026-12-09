@@ -54,6 +54,7 @@ pub fn turned_on(asked: &[String], on: &[&str]) -> Vec<String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum HttpPlaybackRefusal {
     /// The feature is not on for this connection: the server's HTTP
     /// playback port is off, or the client's `Hello` did not name it.

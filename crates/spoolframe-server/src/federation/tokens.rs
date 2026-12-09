@@ -90,7 +90,7 @@ fn refused_kind(refused: &AssertionRefused) -> &'static str {
         AssertionRefused::InvalidDevice => "invalid_device",
         AssertionRefused::InvalidScope => "invalid_scope",
         AssertionRefused::Unavailable => "unavailable",
-        AssertionRefused::Unknown => "unknown",
+        _ => "unknown",
     }
 }
 

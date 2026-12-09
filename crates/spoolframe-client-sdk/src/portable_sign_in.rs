@@ -18,7 +18,7 @@
 
 use iroh::EndpointId;
 use spoolframe_protocol::pairing::{MAX_ADDRS, MAX_PAIRED_SERVERS, MAX_RELAYS, PairedServer};
-use spoolframe_protocol::{PortableSignIn, Reply, Request, Response, SessionId};
+use spoolframe_protocol::{PortableSignIn, Reply, Request, SessionId};
 
 use crate::SdkError;
 use crate::client::{Client, parse_id, same_server};
@@ -83,13 +83,12 @@ impl Client {
             .call(server, None, Request::BeginPortableSignIn)
             .await?
         {
-            Response::Ok(Reply::PortableSignInBegun { nonce, .. }) => nonce,
-            Response::Ok(other) => {
+            Reply::PortableSignInBegun { nonce, .. } => nonce,
+            other => {
                 return Err(SdkError::Protocol(format!(
                     "BeginPortableSignIn answered {other:?}"
                 )));
             }
-            Response::Err(e) => return Err(SdkError::from_server(e)),
         };
         let portable = self.portable();
         // The id this device dialled, never one a server named.
@@ -222,22 +221,21 @@ fn add_relays(server: &mut SavedServer, relays: &[String]) {
 }
 
 /// The session a sign-in answered with.
-pub(crate) fn logged_in(response: Response) -> Result<SessionId, SdkError> {
-    Ok(logged_in_saying(response)?.0)
+pub(crate) fn logged_in(reply: Reply) -> Result<SessionId, SdkError> {
+    Ok(logged_in_saying(reply)?.0)
 }
 
 /// [`logged_in`], and whether the identity had access already
 /// (`RedeemPortableInvite`'s `already_granted`).
-pub(crate) fn logged_in_saying(response: Response) -> Result<(SessionId, bool), SdkError> {
-    match response {
-        Response::Ok(Reply::LoggedIn {
+pub(crate) fn logged_in_saying(reply: Reply) -> Result<(SessionId, bool), SdkError> {
+    match reply {
+        Reply::LoggedIn {
             session,
             already_granted,
             ..
-        }) => Ok((session, already_granted)),
-        Response::Ok(other) => Err(SdkError::Protocol(format!(
+        } => Ok((session, already_granted)),
+        other => Err(SdkError::Protocol(format!(
             "a portable sign-in answered {other:?}"
         ))),
-        Response::Err(e) => Err(SdkError::from_server(e)),
     }
 }

@@ -17,6 +17,7 @@ use crate::messages::{Error, SessionId};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ArtworkSize {
     /// 160 px wide.
     Thumb,

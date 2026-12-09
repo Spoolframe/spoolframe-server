@@ -27,6 +27,7 @@ pub const MAX_ROW: u32 = 50;
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum PlaySource {
     /// Playing album `id`, in order or shuffled.
     Album { id: MediaId },
@@ -46,6 +47,7 @@ pub enum PlaySource {
 #[serde(tag = "type", rename_all = "snake_case")]
 // Few cards a row; boxed, the apps' pattern would change for nothing.
 #[allow(clippy::large_enum_variant)]
+#[non_exhaustive]
 pub enum RecentCard {
     Movie {
         movie: Movie,

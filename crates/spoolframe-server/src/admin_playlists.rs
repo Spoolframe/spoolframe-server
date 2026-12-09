@@ -54,7 +54,7 @@ impl AdminApi {
             let builtin = match p.builtin {
                 Some(Builtin::Liked) => 0,
                 Some(Builtin::All) => 1,
-                Some(Builtin::Unknown) => 2,
+                Some(_) => 2,
                 None => 3,
             };
             (builtin, p.name.to_lowercase())
@@ -377,9 +377,7 @@ fn info(p: &PlaylistSummary) -> PlaylistInfo {
         owner: match p.owner_kind {
             PlaylistOwnerKind::Mine => PlaylistOwner::Mine,
             PlaylistOwnerKind::ServerWide => PlaylistOwner::ServerWide,
-            PlaylistOwnerKind::SharedWithMe | PlaylistOwnerKind::Unknown => {
-                PlaylistOwner::SharedWithMe
-            }
+            _ => PlaylistOwner::SharedWithMe,
         },
         sharing: match &p.visibility {
             Visibility::ServerWide => PlaylistSharing::ServerWide,
@@ -392,7 +390,7 @@ fn info(p: &PlaylistSummary) -> PlaylistInfo {
                     })
                     .collect(),
             },
-            Visibility::Personal | Visibility::Unknown => PlaylistSharing::Personal,
+            _ => PlaylistSharing::Personal,
         },
         can_edit: p.can_edit,
         can_manage: p.can_manage,
@@ -400,7 +398,7 @@ fn info(p: &PlaylistSummary) -> PlaylistInfo {
         builtin: p.builtin.and_then(|b| match b {
             Builtin::Liked => Some(PlaylistBuiltin::Liked),
             Builtin::All => Some(PlaylistBuiltin::All),
-            Builtin::Unknown => None,
+            _ => None,
         }),
         artwork: p.artwork.as_ref().map(ToString::to_string),
         custom_art: p.custom_art,

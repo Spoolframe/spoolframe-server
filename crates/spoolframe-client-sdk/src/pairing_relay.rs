@@ -24,7 +24,7 @@ use iroh::EndpointId;
 use spoolframe_protocol::pairing::{
     PairedServer, PairingAnswer, PairingOffer, RELAY_CODE_LEN, RELAY_TTL_SECS, RelayCode,
 };
-use spoolframe_protocol::{Reply, Request, Response};
+use spoolframe_protocol::{Reply, Request};
 
 use crate::SdkError;
 use crate::client::{Client, parse_id};
@@ -122,11 +122,10 @@ impl Client {
             .call(server, None, Request::IdentityRecord { user })
             .await?
         {
-            Response::Ok(Reply::IdentityRecord(record)) if record.user == user => Ok(record),
-            Response::Ok(other) => Err(SdkError::Protocol(format!(
+            Reply::IdentityRecord(record) if record.user == user => Ok(record),
+            other => Err(SdkError::Protocol(format!(
                 "IdentityRecord answered {other:?}"
             ))),
-            Response::Err(e) => Err(SdkError::from_server(e)),
         }
     }
 
@@ -147,11 +146,10 @@ impl Client {
             .call(server, None, Request::IdentityRecordByHandle { handle })
             .await?
         {
-            Response::Ok(Reply::IdentityRecord(record)) if names(&record, &handle) => Ok(record),
-            Response::Ok(other) => Err(SdkError::Protocol(format!(
+            Reply::IdentityRecord(record) if names(&record, &handle) => Ok(record),
+            other => Err(SdkError::Protocol(format!(
                 "IdentityRecordByHandle answered {other:?}"
             ))),
-            Response::Err(e) => Err(SdkError::from_server(e)),
         }
     }
 
@@ -303,13 +301,12 @@ impl Client {
             )
             .await?
         {
-            Response::Ok(Reply::PairingAnswered { answer }) => answer,
-            Response::Ok(other) => {
+            Reply::PairingAnswered { answer } => answer,
+            other => {
                 return Err(SdkError::Protocol(format!(
                     "CollectPairing answered {other:?}"
                 )));
             }
-            Response::Err(e) => return Err(SdkError::from_server(e)),
         };
         let Some(PairingAnswer {
             credential,
@@ -415,14 +412,13 @@ impl Client {
             .call(server, None, Request::FetchPairing { code: code.clone() })
             .await?
         {
-            Response::Ok(Reply::PairingOffered(offer)) if offer.code == code => Ok(RelayOffer {
+            Reply::PairingOffered(offer) if offer.code == code => Ok(RelayOffer {
                 server: endpoint_id.to_owned(),
                 offer,
             }),
-            Response::Ok(other) => Err(SdkError::Protocol(format!(
+            other => Err(SdkError::Protocol(format!(
                 "FetchPairing answered {other:?}"
             ))),
-            Response::Err(e) => Err(SdkError::from_server(e)),
         }
     }
 
@@ -462,11 +458,10 @@ impl Client {
     }
 }
 
-fn expect_done(response: Response) -> Result<(), SdkError> {
-    match response {
-        Response::Ok(Reply::Done) => Ok(()),
-        Response::Ok(other) => Err(SdkError::Protocol(format!("expected Done, got {other:?}"))),
-        Response::Err(e) => Err(SdkError::from_server(e)),
+fn expect_done(reply: Reply) -> Result<(), SdkError> {
+    match reply {
+        Reply::Done => Ok(()),
+        other => Err(SdkError::Protocol(format!("expected Done, got {other:?}"))),
     }
 }
 

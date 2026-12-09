@@ -485,7 +485,7 @@ fn stream_inf(
                 };
                 (codec, height, max_bitrate, None, depth)
             }
-            ConvertedVideo::Unknown => (VideoCodec::Unknown, source.height, None, None, 8),
+            _ => (VideoCodec::Unknown, source.height, None, None, 8),
         };
         let fast = source.frame_rate_millis.is_some_and(|rate| rate > 30_000);
         // A Dolby Vision copy the client shows as such (PGPU-06): profile
@@ -550,7 +550,7 @@ fn stream_inf(
                 (codec, Rate::varying(alone.unwrap_or(640_000)))
             }
             AudioAction::Encode { codec, bitrate, .. } => (codec, Rate::encoded(bitrate)),
-            AudioAction::Unknown => (AudioCodec::Unknown, Rate::default()),
+            _ => (AudioCodec::Unknown, Rate::default()),
         };
         if let Some(name) = audio_codec_string(codec) {
             codecs.push(name.to_owned());

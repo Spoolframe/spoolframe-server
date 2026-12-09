@@ -113,7 +113,7 @@ impl From<Refusal> for PairingError {
             Refusal::Expired => Self::Expired,
             Refusal::CredentialRefused => Self::CredentialRefused,
             Refusal::Rejected => Self::Rejected,
-            Refusal::Failed | Refusal::Unknown => Self::Failed,
+            _ => Self::Failed,
         }
     }
 }
