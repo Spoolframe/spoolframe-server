@@ -77,6 +77,11 @@ pub struct FakeCatalog {
     /// Agents' ids an item has besides its `test://` one (PX-02:
     /// `imdb://tt…`).
     more_ids: Mutex<HashMap<MediaId, Vec<String>>>,
+    /// Top-level items Movies lists after its film ([`FakeCatalog::list_too`]).
+    listed_too: Mutex<Vec<Item>>,
+    /// What a listing says of an item beyond its default facts
+    /// ([`FakeCatalog::set_listed_facts`]).
+    listed_facts: Mutex<HashMap<MediaId, spoolframe_catalog::Facts>>,
     /// Items moved to another library than their kind's.
     moved: Mutex<HashMap<MediaId, LibraryId>>,
     /// What `item` and `recently_added` pass before they answer.
@@ -169,6 +174,8 @@ impl FakeCatalog {
             failing_images: Mutex::default(),
             artwork_asks: std::sync::atomic::AtomicUsize::default(),
             more_ids: Mutex::default(),
+            listed_too: Mutex::default(),
+            listed_facts: Mutex::default(),
             moved: Mutex::default(),
             gate: Mutex::default(),
             newest: Mutex::default(),
@@ -190,6 +197,17 @@ impl FakeCatalog {
         if let Some(gate) = gate {
             gate.pass().await;
         }
+    }
+
+    /// List `items` at the top of Movies too, after its film: a library
+    /// that holds shows or artists as well, for a sync walk.
+    pub fn list_too(&self, items: Vec<Item>) {
+        *self.listed_too.lock() = items;
+    }
+
+    /// Item `id`'s listing says `facts` from now on.
+    pub fn set_listed_facts(&self, id: &MediaId, facts: spoolframe_catalog::Facts) {
+        self.listed_facts.lock().insert(id.clone(), facts);
     }
 
     /// Move item `id` to `library`, as an admin moves a file between a
@@ -335,6 +353,26 @@ impl FakeCatalog {
         let about = about.collect();
         calls.clear();
         about
+    }
+
+    /// Every `item`, `details`, `external_ids` and `media_path` call
+    /// since the last time, with the id it was about.
+    pub fn take_every_call(&self) -> Vec<(&'static str, MediaId)> {
+        std::mem::take(&mut *self.calls.lock())
+    }
+
+    /// How many episodes or tracks a show or an artist has now, as a
+    /// PMS's listing says (`leafCount`): one gained or removed changes
+    /// it. `None` for a film.
+    fn leaves_under(&self, id: &MediaId) -> Option<u32> {
+        fn count(fake: &FakeCatalog, id: &MediaId) -> u32 {
+            match fake.current(id) {
+                Some((Item::Episode(_) | Item::Track(_), _)) => 1,
+                Some((_, children)) => children.iter().map(|c| count(fake, c.id())).sum(),
+                None => 0,
+            }
+        }
+        matches!(id.kind(), MediaKind::Show | MediaKind::Artist).then(|| count(self, id))
     }
 
     fn called(&self, method: &'static str, id: &MediaId) {
@@ -650,6 +688,9 @@ impl Catalog for FakeCatalog {
             .map(|(item, _)| item)
             .into_iter()
             .collect();
+        if library.key() == "1" {
+            listed.extend(self.listed_too.lock().iter().cloned());
+        }
         if *self.posters.lock() {
             listed.iter_mut().for_each(with_poster);
         }
@@ -660,6 +701,31 @@ impl Catalog for FakeCatalog {
             Vec::new()
         };
         Ok(ItemPage::whole(items, total))
+    }
+
+    /// [`Catalog::items`], with what [`FakeCatalog::set_listed_facts`]
+    /// gave each item's listing.
+    async fn items_with_facts(
+        &self,
+        library: &LibraryId,
+        page: Page,
+    ) -> Result<(ItemPage, Vec<spoolframe_catalog::Facts>), CatalogError> {
+        let page = self.items(library, page).await?;
+        let listed = self.listed_facts.lock().clone();
+        let facts = page
+            .items
+            .iter()
+            .map(|item| {
+                listed
+                    .get(item.id())
+                    .cloned()
+                    .unwrap_or_else(|| spoolframe_catalog::Facts {
+                        leaves: self.leaves_under(item.id()),
+                        ..spoolframe_catalog::Facts::default()
+                    })
+            })
+            .collect();
+        Ok((page, facts))
     }
 
     /// Movies is sorted by title or by when the user last watched it, and

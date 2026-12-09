@@ -61,6 +61,38 @@ const SNAPSHOTS: Bucket = Bucket {
     refill_every: Duration::from_secs(600),
 };
 
+/// How long a show's or an artist's walk is reused while its listing
+/// says the same: a sync walks a library every hour, and walking every
+/// show's seasons and episodes and every artist's albums each time is
+/// most of the Plex reads a paired server costs. An edit to one episode
+/// or one track may not change its show's or artist's listing, so it
+/// reaches the pairs within this age at the latest. Once Plex's events
+/// are followed (RFC-007), a show's walk is dropped when it changes and
+/// this is only a backstop.
+const BRANCH_KEPT_FOR: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// What a library's listing says of a show or an artist: walked again
+/// when any of it changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Listing {
+    /// The hash of the item as its listing has it, as [`Federation::leaf`]
+    /// keeps.
+    shallow: String,
+    /// When the catalog last changed it.
+    updated_at: Option<i64>,
+    /// How many episodes or tracks it has.
+    leaves: Option<u32>,
+}
+
+/// A show or an artist walked, with all below it, as sent; what its
+/// listing said then, and when it was walked.
+#[derive(Debug, Clone)]
+struct Branch {
+    listing: Listing,
+    at: Instant,
+    items: Arc<[RemoteItem]>,
+}
+
 /// The external ids a walk knows: those kept, by item, with the hash of
 /// the rest of it then; and those it read anew.
 struct Ids {
@@ -94,6 +126,11 @@ pub(crate) struct Answering {
     walking: KeyedLocks,
     /// Each library's last walk, and when it was made.
     walks: parking_lot::Mutex<HashMap<String, (Instant, Walk)>>,
+    /// Each library's shows and artists as last walked, by library, then
+    /// by item: reused while its listing says the same, for up to
+    /// [`BRANCH_KEPT_FOR`]. Kept in memory only: a restart walks each
+    /// library whole once.
+    branches: parking_lot::Mutex<HashMap<String, HashMap<String, Branch>>>,
     /// Held while a pair's sync of a library is answered, by pair and
     /// library: its kept state is read and written by one at a time.
     syncing: KeyedLocks,
@@ -203,6 +240,31 @@ impl Answering {
     /// library no pair asks for again is not held.
     pub(super) fn prune_walks(&self, reuse: Duration) {
         self.walks.lock().retain(|_, (at, _)| at.elapsed() < reuse);
+    }
+
+    /// The show or artist `item` of `library` as walked, if it is not
+    /// older than [`BRANCH_KEPT_FOR`] at `now` and its listing still says
+    /// `listing`.
+    fn branch(&self, library: &str, item: &str, listing: &Listing, now: Instant) -> Option<Branch> {
+        self.branches
+            .lock()
+            .get(library)?
+            .get(item)
+            .filter(|b| {
+                b.listing == *listing && now.saturating_duration_since(b.at) < BRANCH_KEPT_FOR
+            })
+            .cloned()
+    }
+
+    /// Let go the libraries whose every kept show and artist is past
+    /// [`BRANCH_KEPT_FOR`] at `now`: their next walk reads them all
+    /// again anyway, and a library no pair syncs any more holds none.
+    pub(super) fn prune_branches(&self, now: Instant) {
+        self.branches.lock().retain(|_, items| {
+            items
+                .values()
+                .any(|b| now.saturating_duration_since(b.at) < BRANCH_KEPT_FOR)
+        });
     }
 
     /// Let the pairs' buckets that are full again go, at the same tick: a
@@ -327,6 +389,16 @@ impl Federation {
     /// items, a show's seasons and episodes, an artist's albums and their
     /// tracks.
     async fn walk(&self, library: &LibraryId) -> Result<Vec<RemoteItem>, CatalogError> {
+        self.walk_at(library, Instant::now()).await
+    }
+
+    /// [`Federation::walk`] at `now`: what a kept show's or artist's age
+    /// is judged by.
+    async fn walk_at(
+        &self,
+        library: &LibraryId,
+        now: Instant,
+    ) -> Result<Vec<RemoteItem>, CatalogError> {
         // The external ids kept, read once for the walk; those read anew
         // are kept at its end, together.
         let mut ids = Ids {
@@ -341,7 +413,7 @@ impl Federation {
                 }),
             read: Vec::new(),
         };
-        let walked = self.walk_with(library, &mut ids).await;
+        let walked = self.walk_with(library, &mut ids, now).await;
         if let Err(e) = self.store().keep_all_external_ids(&ids.read).await {
             tracing::warn!(error = %e, "cannot keep the external ids read");
         }
@@ -352,6 +424,7 @@ impl Federation {
         &self,
         library: &LibraryId,
         ids: &mut Ids,
+        now: Instant,
     ) -> Result<Vec<RemoteItem>, CatalogError> {
         // The top of the library, with what its listing says of each to
         // sort and filter by.
@@ -378,32 +451,68 @@ impl Federation {
                 break;
             }
         }
+        let mut walked = Vec::new();
+        // The shows and artists of this walk, kept for the next: those no
+        // longer listed are not, so the map holds what the library has.
+        let mut branches = HashMap::new();
+        for (item, facts) in top {
+            if !matches!(item, Item::Show(_) | Item::Artist(_)) {
+                walked.push(self.leaf(&item, &facts, ids).await?);
+                continue;
+            }
+            let id = item.id().to_string();
+            let listing = Listing {
+                shallow: remote(&item, Vec::new(), &facts).hash,
+                updated_at: facts.updated_at,
+                leaves: facts.leaves,
+            };
+            let branch = match self.answering.branch(&ids.library, &id, &listing, now) {
+                Some(branch) => branch,
+                None => Branch {
+                    items: self.branch(&item, &facts, ids).await?.into(),
+                    listing,
+                    at: now,
+                },
+            };
+            walked.extend(branch.items.iter().cloned());
+            branches.insert(id, branch);
+        }
+        self.answering
+            .branches
+            .lock()
+            .insert(ids.library.clone(), branches);
+        Ok(walked)
+    }
+
+    /// Show or artist `item`, listed with `facts`, read whole: its own
+    /// record, a show's seasons and episodes, an artist's albums and their
+    /// tracks.
+    async fn branch(
+        &self,
+        item: &Item,
+        facts: &Facts,
+        ids: &mut Ids,
+    ) -> Result<Vec<RemoteItem>, CatalogError> {
         let none = Facts::default();
         let mut walked = Vec::new();
-        for (item, facts) in top {
-            match item {
-                Item::Show(_) => {
-                    let show = self.catalog.item(item.id()).await?;
-                    walked.push(remote(&show.item, show.external_ids, &facts));
-                    for season in show.children {
-                        walked.push(remote(&season, Vec::new(), &none));
-                    }
-                    for episode in self.catalog.episodes(item.id()).await? {
-                        walked.push(self.leaf(&episode, &none, ids).await?);
-                    }
+        if let Item::Show(_) = item {
+            let show = self.catalog.item(item.id()).await?;
+            walked.push(remote(&show.item, show.external_ids, facts));
+            for season in show.children {
+                walked.push(remote(&season, Vec::new(), &none));
+            }
+            for episode in self.catalog.episodes(item.id()).await? {
+                walked.push(self.leaf(&episode, &none, ids).await?);
+            }
+        } else {
+            let artist = self.catalog.item(item.id()).await?;
+            walked.push(remote(&artist.item, artist.external_ids, facts));
+            for album in artist.children {
+                let album = self.catalog.item(album.id()).await?;
+                walked.push(remote(&album.item, album.external_ids, &none));
+                for track in album.children {
+                    walked.push(self.leaf(&track, &none, ids).await?);
                 }
-                Item::Artist(_) => {
-                    let artist = self.catalog.item(item.id()).await?;
-                    walked.push(remote(&artist.item, artist.external_ids, &facts));
-                    for album in artist.children {
-                        let album = self.catalog.item(album.id()).await?;
-                        walked.push(remote(&album.item, album.external_ids, &none));
-                        for track in album.children {
-                            walked.push(self.leaf(&track, &none, ids).await?);
-                        }
-                    }
-                }
-                _ => walked.push(self.leaf(&item, &facts, ids).await?),
             }
         }
         Ok(walked)
@@ -955,6 +1064,130 @@ mod tests {
         assert_eq!(catalog.take_calls(&film), ["details"]);
         federation.walk(&library).await.unwrap();
         assert_eq!(catalog.take_calls(&film), Vec::<&str>::new());
+    }
+
+    /// A library with the film, the show and the artist at its top, for
+    /// the walks of its shows and artists; and the store, which must
+    /// outlive the walks.
+    async fn branching(
+        test: &str,
+    ) -> (
+        crate::store::tests::TestStore,
+        Arc<crate::test_support::FakeCatalog>,
+        Federation,
+        LibraryId,
+    ) {
+        use super::super::tokens::tests::sharing_from;
+        use crate::test_support::{FakeCatalog, artist, show};
+        let catalog = Arc::new(FakeCatalog::new("/nowhere/movie.mkv".into()));
+        catalog.list_too(vec![show(), artist()]);
+        let (store, federation, _) = sharing_from(test, catalog.clone()).await;
+        (store, catalog, federation, "plex:1".parse().unwrap())
+    }
+
+    /// The ids of the items the catalog was asked of since the last
+    /// time.
+    fn asked_of(catalog: &crate::test_support::FakeCatalog) -> HashSet<String> {
+        catalog
+            .take_every_call()
+            .into_iter()
+            .map(|(_, id)| id.to_string())
+            .collect()
+    }
+
+    /// A show and an artist whose listing says the same as at the last
+    /// walk are sent as walked then: nothing of them is read again.
+    #[tokio::test]
+    async fn an_unchanged_show_or_artist_is_not_read_again() {
+        let (_store, catalog, federation, library) = branching("fed-walk-unchanged").await;
+        let first = federation.walk(&library).await.unwrap();
+        assert!(asked_of(&catalog).contains("plex:show:10"));
+        let again = federation.walk(&library).await.unwrap();
+        assert_eq!(asked_of(&catalog), HashSet::new());
+        assert_eq!(again, first);
+    }
+
+    /// A show whose listing has another episode count, or another time
+    /// it was changed, is read again; the artist beside it is not, and
+    /// what is sent is the same.
+    #[tokio::test]
+    async fn a_show_whose_listing_changed_is_read_again_alone() {
+        use crate::test_support::show;
+        let (_store, catalog, federation, library) = branching("fed-walk-changed").await;
+        let first = federation.walk(&library).await.unwrap();
+        catalog.take_every_call();
+        let changes = [
+            Facts {
+                leaves: Some(5),
+                ..Facts::default()
+            },
+            Facts {
+                leaves: Some(5),
+                updated_at: Some(1_700_000_000),
+                ..Facts::default()
+            },
+        ];
+        for facts in changes {
+            catalog.set_listed_facts(show().id(), facts);
+            let walked = federation.walk(&library).await.unwrap();
+            let asked = asked_of(&catalog);
+            assert!(asked.contains("plex:show:10"), "{asked:?}");
+            assert!(
+                asked
+                    .iter()
+                    .all(|id| !id.starts_with("plex:artist") && !id.starts_with("plex:album")),
+                "{asked:?}"
+            );
+            assert_eq!(walked, first);
+        }
+    }
+
+    /// A kept show or artist is read again once it is as old as
+    /// [`BRANCH_KEPT_FOR`], though its listing says the same: an edit to
+    /// one episode reaches the pairs within it.
+    #[tokio::test]
+    async fn a_kept_show_or_artist_is_read_again_past_its_age() {
+        let (_store, catalog, federation, library) = branching("fed-walk-aged").await;
+        let now = Instant::now();
+        let first = federation.walk_at(&library, now).await.unwrap();
+        catalog.take_every_call();
+        let within = now + BRANCH_KEPT_FOR - Duration::from_secs(1);
+        federation.walk_at(&library, within).await.unwrap();
+        assert_eq!(asked_of(&catalog), HashSet::new());
+        let past = federation
+            .walk_at(&library, now + BRANCH_KEPT_FOR)
+            .await
+            .unwrap();
+        let asked = asked_of(&catalog);
+        assert!(asked.contains("plex:show:10"), "{asked:?}");
+        assert!(asked.contains("plex:artist:30"), "{asked:?}");
+        assert_eq!(past, first);
+    }
+
+    /// A show no longer listed is not kept past the walk that found it
+    /// gone; a library walked no longer within the age goes at the tick.
+    #[tokio::test]
+    async fn kept_shows_go_with_the_listing() {
+        use crate::test_support::artist;
+        let (_store, catalog, federation, library) = branching("fed-walk-gone").await;
+        let now = Instant::now();
+        federation.walk_at(&library, now).await.unwrap();
+        catalog.list_too(vec![artist()]);
+        federation.walk_at(&library, now).await.unwrap();
+        let kept = |federation: &Federation| -> Vec<String> {
+            let branches = federation.answering.branches.lock();
+            let mut kept: Vec<String> = branches
+                .get("plex:1")
+                .map(|b| b.keys().cloned().collect())
+                .unwrap_or_default();
+            kept.sort();
+            kept
+        };
+        assert_eq!(kept(&federation), ["plex:artist:30"]);
+        federation.answering.prune_branches(now);
+        assert_eq!(kept(&federation), ["plex:artist:30"]);
+        federation.answering.prune_branches(now + BRANCH_KEPT_FOR);
+        assert_eq!(kept(&federation), Vec::<String>::new());
     }
 
     /// M8-02: a pair that names no cursor kept, again and again, is

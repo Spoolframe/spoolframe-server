@@ -175,7 +175,12 @@ struct Inner {
     /// The limit last set: foyer says only the one it was built with.
     limit: AtomicU64,
     hits: Counter,
+    /// Reads that fetched from the catalog themselves: each one a Plex
+    /// read.
     misses: Counter,
+    /// Reads that missed but joined a fetch already under way: no Plex
+    /// read of their own.
+    joined: Counter,
     evictions: Arc<Counter>,
     replaced: Counter,
     expired: Counter,
@@ -217,6 +222,7 @@ impl Replies {
                 limit: AtomicU64::new(bytes),
                 hits: Counter::default(),
                 misses: Counter::default(),
+                joined: Counter::default(),
                 evictions,
                 replaced: Counter::default(),
                 expired: Counter::default(),
@@ -260,6 +266,7 @@ impl Replies {
             disk_bytes: None,
             hits: inner.hits.get(),
             misses: inner.misses.get(),
+            joined: Some(inner.joined.get()),
             evictions: inner.evictions.get(),
         }
     }
@@ -341,12 +348,12 @@ impl Replies {
             let age = (inner.now)().saturating_duration_since(kept.at);
             match &kept.answer {
                 Err(missing) if age < MISSING_FOR => {
-                    inner.hit(true);
+                    inner.hit();
                     return (Err(missing.error()), "missing");
                 }
                 Ok(reply) => match of(reply) {
                     Some(value) if age < inner.kept_for => {
-                        inner.hit(true);
+                        inner.hit();
                         return (Ok(value.clone()), "hit");
                     }
                     Some(value) if age < STALE_FOR => stale = Some(value.clone()),
@@ -358,15 +365,19 @@ impl Replies {
         }
         let fill = Inner::fill(inner.clone(), key.clone(), generation, fetch(), into);
         if let Some(value) = stale {
-            inner.hit(true);
+            inner.hit();
             inner.refresh(key, generation, fill);
             return (Ok(value), "stale");
         }
-        inner.hit(false);
+        crate::metrics::caches::record_hit(false);
         let (answer, role) = inner.fetching.run(key, generation, fill).await;
+        // Counted once the read knows whether it fetched: a miss is a
+        // read of the catalog's own, a joined one is not.
         let outcome = if role == Role::Joined {
+            inner.joined.inc();
             "joined"
         } else {
+            inner.misses.inc();
             "miss"
         };
         let value = answer.map_err(CatalogError::from_shared).and_then(|reply| {
@@ -388,13 +399,9 @@ impl Replies {
 }
 
 impl Inner {
-    fn hit(&self, hit: bool) {
-        if hit {
-            self.hits.inc();
-        } else {
-            self.misses.inc();
-        }
-        crate::metrics::caches::record_hit(hit);
+    fn hit(&self) {
+        self.hits.inc();
+        crate::metrics::caches::record_hit(true);
     }
 
     /// `fetch`, its reply kept whole, or its failure kept when it is one
@@ -642,7 +649,8 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), 2);
     }
 
-    /// Two reads that miss together fetch once, and both have its answer.
+    /// Two reads that miss together fetch once, and both have its answer;
+    /// the one that joined is not counted as a miss.
     #[tokio::test]
     async fn reads_that_miss_together_fetch_once() {
         let (replies, _) = clocked();
@@ -659,7 +667,9 @@ mod tests {
         };
         let mut first = Box::pin(read(wait.clone()));
         assert!((&mut first).now_or_never().is_none());
-        let second = read(wait);
+        // Polled before the fetch ends, so it joins it.
+        let mut second = Box::pin(read(wait));
+        assert!((&mut second).now_or_never().is_none());
         go.send(()).unwrap();
         let (a, b) = tokio::join!(first, second);
         assert_eq!(
@@ -667,6 +677,9 @@ mod tests {
             (vec!["one".to_owned()], vec!["one".to_owned()])
         );
         assert_eq!(asked.load(Ordering::SeqCst), 1);
+        // One read of the catalog, so one miss; the other joined it.
+        let stats = replies.stats();
+        assert_eq!((stats.hits, stats.misses, stats.joined), (0, 1, Some(1)));
     }
 
     /// P9-12: a reply made for one scope is not served to another: the

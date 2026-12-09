@@ -1168,7 +1168,9 @@ impl Metrics {
             for server in composite.servers() {
                 let counts = server.catalog.request_counts();
                 let labels = [("server", server.id.as_str())];
-                requests.push(Sample::labelled(&labels, counts.requests as f64));
+                requests.extend(counts.by_call.iter().map(|(call, n)| {
+                    Sample::labelled(&[("server", server.id.as_str()), ("call", call)], *n as f64)
+                }));
                 errors.push(Sample::labelled(&labels, counts.errors as f64));
                 latency.push(Sample {
                     labels: vec![("server", server.id.clone())],
@@ -1182,8 +1184,11 @@ impl Metrics {
         }
         families.push(Family {
             name: "spoolframe_plex_requests_total",
-            help: "Requests to each Plex server, by its id. Counted from when its settings \
-                   last changed.",
+            help: "Requests to each Plex server, by its id and by what each was for (`call`: \
+                   item, details, external_ids, items_by_id, children, episodes, listing, \
+                   search, find, sections, playlists, image, artwork_check, watch, \
+                   preview_index, identity, other). Counted from when its settings last \
+                   changed.",
             kind: Kind::Counter,
             samples: requests,
         });
@@ -1471,10 +1476,13 @@ impl Metrics {
             ),
             (
                 "plex_replies",
-                sources
-                    .catalog
-                    .as_ref()
-                    .map_or_else(caches::CacheStats::default, |c| c.replies().stats()),
+                sources.catalog.as_ref().map_or_else(
+                    || caches::CacheStats {
+                        joined: Some(0),
+                        ..caches::CacheStats::default()
+                    },
+                    |c| c.replies().stats(),
+                ),
             ),
         ];
         caches::families(&caches, families);

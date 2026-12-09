@@ -907,7 +907,8 @@ async fn artwork_in_an_excluded_library_never_fetches_image_bytes() {
 }
 
 /// Every request is counted for the metrics (P3-14), from the catalog and
-/// every view made of it; a 404 is an answer, not an error.
+/// every view made of it, by what it was for; a 404 is an answer, not an
+/// error.
 #[tokio::test]
 async fn requests_and_their_failures_are_counted_across_views() {
     let server = MockServer::start().await;
@@ -924,9 +925,29 @@ async fn requests_and_their_failures_are_counted_across_views() {
         matches!(missing, Err(CatalogError::NotFound(_))),
         "{missing:?}"
     );
+    // The same route as the item's, counted as what it was for.
+    catalog
+        .external_ids(&id(MediaKind::Movie, "404"))
+        .await
+        .unwrap_err();
     let counts = catalog.request_counts();
-    assert_eq!((counts.requests, counts.errors), (3, 1));
-    assert_eq!(counts.buckets.last().unwrap().1, 3);
+    assert_eq!((counts.requests, counts.errors), (4, 1));
+    assert_eq!(counts.buckets.last().unwrap().1, 4);
+    let asked: Vec<(&str, u64)> = counts
+        .by_call
+        .iter()
+        .copied()
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            ("item", 1),
+            ("external_ids", 1),
+            ("sections", 1),
+            ("identity", 1)
+        ]
+    );
 }
 
 /// PX-09 finding 5 (B-2): a PMS that answers with a redirect to another

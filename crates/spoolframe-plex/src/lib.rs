@@ -46,7 +46,7 @@ use url::Url;
 pub use crate::check::{Failures, LibraryPaths, Scope};
 pub use crate::kept::KeptItems;
 pub use crate::paths::{PathMap, PathMapping};
-pub use crate::stats::{RequestCounts, RequestStats};
+pub use crate::stats::{Called, RequestCounts, RequestStats};
 pub use crate::watch::PlexWatch;
 
 use crate::convert::ConvertError;
@@ -161,6 +161,9 @@ struct Call<'a> {
     subject: Option<String>,
     /// Whether a redirect is followed ([`redirect`]): for an image only.
     redirects: bool,
+    /// What it is for, where its route does not tell
+    /// ([`Called::of_route`]).
+    called: Option<Called>,
 }
 
 impl<'a> Call<'a> {
@@ -171,7 +174,15 @@ impl<'a> Call<'a> {
             headers: Vec::new(),
             subject: None,
             redirects: false,
+            called: None,
         }
+    }
+
+    /// Counted as `called`, not as its route says: for a request that
+    /// shares its route with others.
+    fn named(mut self, called: Called) -> Self {
+        self.called = Some(called);
+        self
     }
 
     fn about(mut self, subject: impl ToString) -> Self {
@@ -366,11 +377,12 @@ impl PlexCatalog {
     ) -> Result<(Vec<u8>, Option<String>), CatalogError> {
         use tracing::Instrument as _;
         let (path, ids) = route(&call.path);
+        let called = call.called.unwrap_or_else(|| Called::of_route(&path, ids));
         let span = tracing::info_span!("plex request", path = %path, ids);
         let started = std::time::Instant::now();
         let result = self.send(call, accept, limit).instrument(span).await;
         let failed = matches!(&result, Err(e) if !matches!(e, CatalogError::NotFound(_)));
-        self.stats.record(started.elapsed(), failed);
+        self.stats.record(called, started.elapsed(), failed);
         result
     }
 
@@ -611,7 +623,9 @@ impl PlexCatalog {
         if keys.is_empty() {
             return;
         }
-        let call = Call::get(format!("/library/metadata/{}", keys.join(","))).about(album);
+        let call = Call::get(format!("/library/metadata/{}", keys.join(",")))
+            .about(album)
+            .named(Called::ItemsById);
         let full = match self.fetch(&call).await {
             Ok(container) => container.metadata,
             Err(e) => {
@@ -648,7 +662,8 @@ impl PlexCatalog {
         if keys.is_empty() {
             return HashMap::new();
         }
-        let call = Call::get(format!("/library/metadata/{}", keys.join(",")));
+        let call =
+            Call::get(format!("/library/metadata/{}", keys.join(","))).named(Called::ItemsById);
         let container = match self.fetch(&call).await {
             Ok(container) => container,
             Err(e) => {
@@ -885,7 +900,7 @@ fn origin(url: &Url) -> String {
 /// joined by commas (a batch of rating keys), becomes `{id}`, and a query
 /// is dropped; with how many ids there were. A trace names no item: a
 /// by-id batch's path alone held about 200 rating keys.
-fn route(path: &str) -> (String, usize) {
+pub(crate) fn route(path: &str) -> (String, usize) {
     let path = path.split(['?', '#']).next().unwrap_or_default();
     let mut ids = 0;
     let segments: Vec<&str> = path
@@ -1001,7 +1016,9 @@ impl Catalog for PlexCatalog {
     /// request, which also has every genre and its streams.
     async fn details(&self, id: &MediaId) -> Result<(Vec<String>, Facts), CatalogError> {
         let key = plex_key(id.namespace(), id.key(), id)?;
-        let call = Call::get(format!("/library/metadata/{key}")).about(id);
+        let call = Call::get(format!("/library/metadata/{key}"))
+            .about(id)
+            .named(Called::Details);
         let container = self.fetch(&call).await?;
         match container.metadata.first() {
             Some(m)
@@ -1149,7 +1166,9 @@ impl Catalog for PlexCatalog {
 
     async fn external_ids(&self, id: &MediaId) -> Result<Vec<String>, CatalogError> {
         let key = plex_key(id.namespace(), id.key(), id)?;
-        let call = Call::get(format!("/library/metadata/{key}")).about(id);
+        let call = Call::get(format!("/library/metadata/{key}"))
+            .about(id)
+            .named(Called::ExternalIds);
         let container = self.fetch(&call).await?;
         // Plex's keys are one sequence for all kinds: a key it gave to an
         // item of another kind since is not this item.
@@ -1250,7 +1269,9 @@ impl Catalog for PlexCatalog {
             return Err(CatalogError::NotFound(id.to_string()));
         }
         let key = id.key().split('/').nth(3).expect("validated image path");
-        let call = Call::get(format!("/library/metadata/{key}")).about(id);
+        let call = Call::get(format!("/library/metadata/{key}"))
+            .about(id)
+            .named(Called::ArtworkCheck);
         let container = self.fetch(&call).await?;
         let metadata = container
             .metadata

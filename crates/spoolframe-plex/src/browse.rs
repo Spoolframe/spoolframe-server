@@ -41,7 +41,7 @@ use std::sync::Mutex;
 use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 
 use crate::wire::{Directory, MediaContainer, Metadata, SectionKey};
-use crate::{Call, PlexCatalog, convert, kept, plex_key};
+use crate::{Call, Called, PlexCatalog, convert, kept, plex_key};
 
 /// How long what a section sorts and filters by is kept: it changes only
 /// with the PMS's version.
@@ -368,6 +368,8 @@ pub(crate) fn facts(m: &Metadata) -> Facts {
             }
         }),
         genres: m.genres.iter().map(|g| g.tag.clone()).collect(),
+        updated_at: m.updated_at,
+        leaves: m.leaf_count,
     }
 }
 
@@ -832,7 +834,9 @@ impl PlexCatalog {
                     .filter_map(|id| plex_key(id.namespace(), id.key(), id).ok())
                     .collect();
                 (!keys.is_empty()).then(|| {
-                    Call::get(format!("/library/metadata/{}", keys.join(","))).with_guids()
+                    Call::get(format!("/library/metadata/{}", keys.join(",")))
+                        .with_guids()
+                        .named(Called::ItemsById)
                 })
             })
             .collect();
@@ -1233,6 +1237,7 @@ mod tests {
             "titleSort": "Alien (1979)",
             "originallyAvailableAt": "1979-05-25",
             "addedAt": 1_700_000_000,
+            "updatedAt": 1_700_000_100,
             "rating": 9.8,
             "audienceRating": 9.4,
             "Genre": [{"tag": "Horror"}, {"tag": "Science Fiction"}],
@@ -1261,6 +1266,8 @@ mod tests {
                 resolution: Some(Resolution::FullHd),
                 dynamic_range: Some(DynamicRange::Sdr),
                 genres: vec!["Horror".into(), "Science Fiction".into()],
+                updated_at: Some(1_700_000_100),
+                leaves: None,
             }
         );
     }

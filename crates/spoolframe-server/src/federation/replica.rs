@@ -347,9 +347,11 @@ impl Federation {
         }
         // The walks past their reuse (H2), of libraries no pair asks for
         // again: a whole library's items each; and the pairs' buckets full
-        // again.
+        // again; and the kept shows and artists of libraries not walked
+        // within their age.
         self.answering.prune_walks(self.limits().walk_reuse);
         self.answering.prune_asks(std::time::Instant::now());
+        self.answering.prune_branches(std::time::Instant::now());
         // Downloads of the pairs' items that ended a while ago (P8-07), and
         // the sessions for reads relayed here that no read uses now.
         if let Err(e) = self

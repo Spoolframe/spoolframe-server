@@ -573,6 +573,8 @@ mod tests {
             resolution: Some(spoolframe_types::Resolution::Uhd),
             dynamic_range: Some(spoolframe_types::DynamicRange::Hdr),
             genres: vec!["Horror".into(), "Science Fiction".into()],
+            updated_at: Some(1_700_000_100),
+            leaves: Some(3),
         };
         let film = remote(&movie(), Vec::new(), &facts);
         assert_eq!(
@@ -600,6 +602,14 @@ mod tests {
             )
         );
         assert_eq!(film.hash, film.digest());
+        // When it was changed and how many leaves it has are the walk's
+        // own: not sent, and not in the hash.
+        let unsaid = Facts {
+            updated_at: None,
+            leaves: None,
+            ..facts.clone()
+        };
+        assert_eq!(remote(&movie(), Vec::new(), &unsaid), film);
         let tv = remote(&show(), Vec::new(), &facts);
         assert_eq!(
             (tv.added_at, tv.size, tv.resolution, tv.dynamic_range),

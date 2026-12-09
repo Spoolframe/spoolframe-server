@@ -18,6 +18,10 @@ pub struct CacheStats {
     /// Reads found in the cache, and not.
     pub hits: u64,
     pub misses: u64,
+    /// Reads not found that waited for another read's fetch rather than
+    /// fetch themselves: not in `misses`. `None` for a cache that does
+    /// not tell them apart.
+    pub joined: Option<u64>,
     /// Entries its memory tier evicted to stay within its limit.
     pub evictions: u64,
 }
@@ -93,15 +97,21 @@ pub fn families(caches: &[(&str, CacheStats)], families: &mut Vec<Family>) {
     });
     families.push(Family {
         name: "spoolframe_cache_requests_total",
-        help: "Reads of each cache: found in it (hit) or not (miss).",
+        help: "Reads of each cache: found in it (hit), not found and fetched (miss), or not \
+               found and waited for a fetch already under way (joined, plex_replies only).",
         kind: Kind::Counter,
         samples: caches
             .iter()
             .flat_map(|(cache, stats)| {
+                let joined = stats.joined.map(|joined| {
+                    Sample::labelled(&[("cache", cache), ("result", "joined")], joined as f64)
+                });
                 [
                     Sample::labelled(&[("cache", cache), ("result", "hit")], stats.hits as f64),
                     Sample::labelled(&[("cache", cache), ("result", "miss")], stats.misses as f64),
                 ]
+                .into_iter()
+                .chain(joined)
             })
             .collect(),
     });
@@ -144,6 +154,7 @@ mod tests {
             disk_bytes: None,
             hits: 3,
             misses: 1,
+            joined: Some(4),
             evictions: 2,
         };
         families(&[("plex_replies", stats)], &mut some);
@@ -153,6 +164,10 @@ mod tests {
         assert_eq!(
             requests.value(&[("cache", "plex_replies"), ("result", "miss")]),
             Some(1.0)
+        );
+        assert_eq!(
+            requests.value(&[("cache", "plex_replies"), ("result", "joined")]),
+            Some(4.0)
         );
         assert_eq!(some[3].value(&[("cache", "plex_replies")]), Some(2.0));
     }

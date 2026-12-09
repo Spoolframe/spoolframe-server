@@ -41,8 +41,12 @@ pub const CLIENT_REQUEST_DURATION: Spec = Spec {
     name: "spoolframe_client_request_duration_seconds",
     help: "How long the server took to answer each client request, by its type, from its \
            frame read to its answer made (the answer's sending not included).",
+    // 0.15: browse, details, episodes and home are held to p95 under
+    // 150 ms, so the share under it is read from a bucket, not guessed
+    // between 0.1 and 0.25.
     bounds: &[
-        0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
+        0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.15, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+        30.0,
     ],
 };
 
@@ -286,5 +290,23 @@ mod tests {
         assert_eq!(h.buckets[2], (0.005, 2));
         assert_eq!(h.buckets.last(), Some(&(30.0, 2)));
         assert_eq!(family.samples.len(), 2);
+    }
+
+    /// A client request's time is counted against 150 ms, the bar browse,
+    /// details, episodes and home are held to: 0.12 s is under it, 0.2 s
+    /// is not.
+    #[test]
+    fn client_requests_are_counted_under_150_ms() {
+        let histograms = Histograms::default();
+        let spec = &CLIENT_REQUEST_DURATION;
+        histograms.observe(spec, 0.12, &[("request", "items")]);
+        histograms.observe(spec, 0.2, &[("request", "items")]);
+        let family = histograms.family(spec);
+        let Value::Histogram(h) = &family.samples[0].value else {
+            panic!("{family:?}");
+        };
+        assert!(h.buckets.contains(&(0.1, 0)), "{:?}", h.buckets);
+        assert!(h.buckets.contains(&(0.15, 1)), "{:?}", h.buckets);
+        assert!(h.buckets.contains(&(0.25, 2)), "{:?}", h.buckets);
     }
 }

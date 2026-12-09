@@ -20,7 +20,7 @@ use spoolframe_types::{
 };
 
 use crate::wire::{Metadata, SectionKey};
-use crate::{Call, PlexCatalog, convert, plex_key};
+use crate::{Call, Called, PlexCatalog, convert, plex_key};
 
 /// Where Plex keeps items of `kind`: the kind of section, the `type`
 /// number its search takes, and the `type` its items carry. `None` for
@@ -111,7 +111,7 @@ impl PlexCatalog {
                     && tag.bytes().all(|b| b.is_ascii_digit())
             })
             .ok_or_else(|| CatalogError::NotFound(id.to_string()))?;
-        let mut call = Call::get("/library/all").about(id);
+        let mut call = Call::get("/library/all").about(id).named(Called::Find);
         call.query = vec![(role, tag)];
         let container = self.fetch(&call).await?;
         container

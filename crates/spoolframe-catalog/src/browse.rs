@@ -188,6 +188,13 @@ pub struct Facts {
     /// Every genre, in the catalog's order; a listing may have only the
     /// first few, its own record all of them.
     pub genres: Vec<String>,
+    /// When the catalog last changed it, Unix seconds. Not sent to a
+    /// paired server: a sync walk reads it, with [`Facts::leaves`], to
+    /// tell whether a show or an artist must be walked again.
+    pub updated_at: Option<i64>,
+    /// A show's episodes, an album's tracks: how many its listing says.
+    /// Not sent to a paired server either.
+    pub leaves: Option<u32>,
 }
 
 impl Facts {

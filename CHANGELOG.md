@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+- Changed, server: `spoolframe_client_request_duration_seconds` has a
+  new bucket at 0.15 s, between 0.1 s and 0.25 s. Browse, details,
+  episodes and home must answer 95 % of requests in less than 150 ms,
+  and this bucket measures that.
+- Changed, server: a paired server's sync reads much less from Plex. A
+  show or an artist whose entry in the library's list is the same as at
+  the last sync (the same details, episode or track count, and time of
+  the last change in Plex) is sent as it was read then, and its seasons,
+  episodes, albums and tracks are not read again. Each one is read again
+  at least every 6 hours, so an edit to one episode gets to the paired
+  servers in that time. A restart reads everything once.
+- Changed, server: `spoolframe_plex_requests_total` has a new `call`
+  label that says what each Plex request was for (`item`, `details`,
+  `external_ids`, `items_by_id`, `children`, `episodes`, `listing`,
+  `search`, `find`, `sections`, `playlists`, `image`, `artwork_check`,
+  `watch`, `preview_index`, `identity` or `other`). A query that adds
+  the series by `server` gives the same totals as before.
+- Changed, server: `spoolframe_cache_requests_total` for the
+  `plex_replies` cache has a new result, `joined`: a read that did not
+  find a reply and waited for a Plex read that another read had already
+  started. These reads were counted as `miss` before. Now `miss` counts
+  only the reads that went to Plex.
+
 ## 0.20.2 (2026-12-07)
 
 - Changed, SDK: the published crates (spoolframe-client-sdk,

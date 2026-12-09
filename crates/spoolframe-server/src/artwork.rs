@@ -307,6 +307,7 @@ impl ArtworkCache {
             disk_bytes: Some(crate::metrics::caches::disk_bytes(&self.dir)),
             hits: self.hits.get(),
             misses: self.misses.get(),
+            joined: None,
             evictions: self.evictions.get(),
         }
     }
