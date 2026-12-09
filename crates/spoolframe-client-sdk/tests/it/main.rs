@@ -9,6 +9,7 @@ mod closing;
 mod device_sign_in_replay;
 mod features;
 mod invite_lookup;
+mod key_exchange;
 mod lan_info;
 mod leave;
 mod noting;

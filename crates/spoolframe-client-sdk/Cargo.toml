@@ -58,8 +58,11 @@ parking_lot = { workspace = true }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 # Only its error type: a lookup's TLS failure is told apart by it
 # (`LookupFailure::Tls`). The same rustls as reqwest's and iroh's; no
-# provider of its own.
-rustls = { version = "0.23", default-features = false, features = ["std"] }
+# provider of its own. `prefer-post-quantum` is here so an app gets it
+# whatever else its build turns on: the endpoint's aws-lc-rs provider
+# (iroh's `presets::Minimal`) then offers X25519MLKEM768 first
+# (tests/it/key_exchange.rs).
+rustls = { version = "0.23", default-features = false, features = ["std", "prefer-post-quantum"] }
 tokio = { workspace = true }
 tracing = { workspace = true }
 # The offline database: playlists, hearts and the search index

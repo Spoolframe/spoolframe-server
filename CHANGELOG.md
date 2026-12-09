@@ -10,6 +10,12 @@
   `/var/lib/spoolframe-relay`); the relay makes a new key there, so put
   its `relay id` in the server's `network.own_relays`. The relay also
   holds the directory's lock while it finds or makes its keys.
+- **Changed, server and SDK: connections use post-quantum key
+  exchange.** The server and apps on this SDK agree on the hybrid
+  X25519MLKEM768 (X25519 with ML-KEM-768) instead of X25519 alone, so a
+  session recorded now cannot be opened later by breaking X25519 with a
+  quantum computer. Identities stay Ed25519. An app or server from before
+  0.21 still connects, on X25519. Each handshake is about 1.2 KB bigger.
 - Fixed, NixOS: the `spoolframe` admin command takes the environment
   files the `spoolframe` unit has (`EnvironmentFile=`, however the host
   set them). A config or runtime setting that named a secret as

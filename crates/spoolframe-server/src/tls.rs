@@ -31,12 +31,12 @@ mod tests {
     fn the_installed_provider_is_aws_lc_rs() {
         install_provider().expect("no provider is installed before this test");
         let installed = CryptoProvider::get_default().expect("a provider is installed");
-        // X25519MLKEM768 is aws-lc-rs's; ring has no ML-KEM.
-        assert!(
-            installed
-                .kx_groups
-                .iter()
-                .any(|group| group.name() == NamedGroup::X25519MLKEM768),
+        // X25519MLKEM768 is aws-lc-rs's; ring has no ML-KEM. First, with
+        // rustls's `prefer-post-quantum`: listed anywhere else, a peer with
+        // the same list agrees on X25519 instead.
+        assert_eq!(
+            installed.kx_groups.first().map(|group| group.name()),
+            Some(NamedGroup::X25519MLKEM768),
             "installed key exchanges: {:?}",
             installed.kx_groups
         );
