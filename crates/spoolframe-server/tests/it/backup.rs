@@ -1045,7 +1045,13 @@ async fn the_admin_api_s_phrase_is_the_key_s_and_needs_a_recent_admin() {
     assert_eq!(back.public(), key.public());
     assert_eq!(phrase.endpoint_id, key.public().to_string());
     assert_eq!(phrase.server_id, crate::admin::SERVER_ID);
-    assert!(!format!("{phrase:?}").contains(&phrase.words[0]) || phrase.words[0].len() < 4);
+    // Neither the phrase nor a word as Debug prints a string: a bare word
+    // such as "face" or "fade" can be in the endpoint id's hex by chance.
+    let shown = format!("{phrase:?}");
+    assert!(!shown.contains(&words), "{shown}");
+    for word in &phrase.words {
+        assert!(!shown.contains(&format!("\"{word}\"")), "{shown}");
+    }
 
     root.user_add(NewUser {
         username: "bob".into(),
