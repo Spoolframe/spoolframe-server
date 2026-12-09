@@ -277,6 +277,11 @@ fn host_ipv6_is_gone() -> ConfigError {
 /// the new key would change what an admin set.
 const OPTIMIZED_ENABLED: &str = "optimized.enabled";
 
+/// `secrets` (RFC-013's `secrets.sealing`): read from the provided file
+/// only. The runtime layer is the server user's file, and the seal unit
+/// runs as root: that user must not choose how root keeps the key.
+const FILE_ONLY: &str = "secrets";
+
 /// A layer's document as a table: `schema` checked and taken out, and the
 /// keys only the provided file may have refused anywhere else. A gone key
 /// in the provided file (`written_by_hand`) is refused; in the runtime
@@ -323,6 +328,12 @@ fn layer(
             host_ipv6_is_gone()
         );
     }
+    if !written_by_hand && table.remove(FILE_ONLY).is_some() {
+        tracing::warn!(
+            path = %path.display(),
+            "{FILE_ONLY} is read from the provided config file only; dropped from the runtime layer"
+        );
+    }
     match table.remove("schema") {
         None => {}
         Some(Value::String(s)) if s == ServerConfig::SCHEMA => {}
@@ -349,47 +360,123 @@ fn layer(
     Ok((table, locked))
 }
 
+fn read_file(path: &Path) -> Result<String, ConfigError> {
+    std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+/// The runtime layer at `path`, `None` if there is none yet. Read as
+/// every private file is ([`crate::files::read_private`]), so a FIFO put
+/// in its place does not hang a command for ever.
+fn read_runtime_at(path: &Path) -> Result<Option<String>, ConfigError> {
+    let read = crate::files::read_private(path, None).and_then(|bytes| {
+        bytes
+            .map(|bytes| {
+                String::from_utf8(bytes.to_vec())
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            })
+            .transpose()
+    });
+    read.map_err(|source| ConfigError::Read {
+        path: path.to_owned(),
+        source,
+    })
+}
+
 impl Layers {
-    /// Read the layers at `locations`. A missing runtime layer is an
-    /// empty one: the server has not changed anything yet.
+    /// The provided file at `locations`, if there is one, and its text:
+    /// read by whoever runs the command, root included (it is root's
+    /// file, or the operator's).
+    pub fn read_provided(locations: &Locations) -> Result<Option<(PathBuf, String)>, ConfigError> {
+        locations
+            .config
+            .as_deref()
+            .map(|path| read_file(path).map(|text| (path.to_owned(), text)))
+            .transpose()
+    }
+
+    /// `secrets.sealing` as the provided file at `locations` says it, and
+    /// nothing else of it read: what `secrets seal` runs on, in a unit of
+    /// its own that has none of the server's environment, so a setting
+    /// that names `${SF_ENV_…}` the server alone is given stops nothing.
+    /// No file, or no such key, is the default.
+    pub fn provided_sealing(locations: &Locations) -> Result<crate::sealing::Sealing, ConfigError> {
+        let Some((path, text)) = Self::read_provided(locations)? else {
+            return super::SecretsConfig::default().sealing();
+        };
+        let in_file = |source: ConfigError| ConfigError::File {
+            path: path.clone(),
+            source: Box::new(source),
+        };
+        let table = tree::parse(&text).map_err(|e| in_file(ConfigError::Ucl(e)))?;
+        let sealing = match tree::get(&table, "secrets.sealing") {
+            None => None,
+            Some(value) => {
+                let mut alone = Table::new();
+                tree::set(&mut alone, "secrets.sealing", value.clone());
+                let expanded = tree::expand_env(&alone, &|name| std::env::var(name).ok())
+                    .map_err(|(key, var)| in_file(ConfigError::EnvUnset { key, var }))?;
+                match tree::get(&expanded, "secrets.sealing") {
+                    Some(Value::String(text)) => Some(text.clone()),
+                    _ => {
+                        return Err(in_file(ConfigError::Invalid {
+                            key: "secrets.sealing",
+                            message: "must be a string".into(),
+                        }));
+                    }
+                }
+            }
+        };
+        super::SecretsConfig { sealing }.sealing().map_err(in_file)
+    }
+
+    /// The runtime layer in `state_dir`, `None` if there is none yet: the
+    /// server user's file, which a caller run as root reads as that user.
+    pub fn read_runtime(state_dir: &Path) -> Result<Option<String>, ConfigError> {
+        read_runtime_at(&state_dir.join(RUNTIME_FILE))
+    }
+
+    /// Read the layers at `locations`, as whoever runs this: never
+    /// changes ids. A missing runtime layer is an empty one: the server
+    /// has not changed anything yet.
     pub fn load(locations: &Locations) -> Result<Self, ConfigError> {
-        Self::read(
-            locations.config.as_deref(),
-            locations.state_dir.join(RUNTIME_FILE),
+        Self::from_parts(
+            Self::read_provided(locations)?,
+            Self::read_runtime(&locations.state_dir)?,
+            &locations.state_dir,
+        )
+    }
+
+    /// The layers from what was read: the provided file
+    /// ([`Self::read_provided`]) and the runtime layer of `state_dir`
+    /// ([`Self::read_runtime`]), which a caller reads as it must.
+    pub fn from_parts(
+        file: Option<(PathBuf, String)>,
+        runtime: Option<String>,
+        state_dir: &Path,
+    ) -> Result<Self, ConfigError> {
+        Self::from_texts(
+            file.as_ref().map(|(p, t)| (p.as_path(), t.as_str())),
+            runtime.as_deref(),
+            state_dir.join(RUNTIME_FILE),
         )
     }
 
     /// The same layers read again from their files (PX-33): the provided
-    /// file where it was, and the runtime layer.
+    /// file where it was, and the runtime layer. In a running server, as
+    /// itself: its ids never change.
     pub fn reread(&self) -> Result<Self, ConfigError> {
-        Self::read(self.file_path(), self.runtime_path.clone())
-    }
-
-    fn read(config: Option<&Path>, runtime_path: PathBuf) -> Result<Self, ConfigError> {
-        let file = match config {
-            None => None,
-            Some(path) => {
-                let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
-                    path: path.to_owned(),
-                    source,
-                })?;
-                Some((path.to_owned(), text))
-            }
-        };
-        let runtime = match std::fs::read_to_string(&runtime_path) {
-            Ok(text) => Some(text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(source) => {
-                return Err(ConfigError::Read {
-                    path: runtime_path,
-                    source,
-                });
-            }
-        };
+        let file = self
+            .file_path()
+            .map(|path| read_file(path).map(|text| (path.to_owned(), text)))
+            .transpose()?;
+        let runtime = read_runtime_at(&self.runtime_path)?;
         Self::from_texts(
             file.as_ref().map(|(p, t)| (p.as_path(), t.as_str())),
             runtime.as_deref(),
-            runtime_path,
+            self.runtime_path.clone(),
         )
     }
 
@@ -1069,6 +1156,10 @@ mod tests {
             bare.logs.buffer_lines().unwrap()
         );
         assert_eq!(
+            documented.secrets.sealing().unwrap(),
+            bare.secrets.sealing().unwrap()
+        );
+        assert_eq!(
             documented.telemetry.otlp.settings().unwrap(),
             bare.telemetry.otlp.settings().unwrap()
         );
@@ -1488,6 +1579,103 @@ mod tests {
             layers.with_set(PLEX_TOKEN, Value::String("abc".into())),
             Err(SettingError::Unknown(_))
         ));
+    }
+
+    /// RFC-013: the runtime layer is the server user's file; how root
+    /// keeps the master key is the provided file's alone.
+    #[test]
+    fn sealing_is_read_from_the_provided_file_only() {
+        use crate::sealing::Sealing;
+        let runtime = Some(r#"secrets { sealing = "off"; }"#);
+        let sealing = |layers: Layers| layers.config().unwrap().secrets.sealing().unwrap();
+        assert_eq!(sealing(layers(None, runtime).unwrap()), Sealing::Auto);
+        assert_eq!(
+            sealing(layers(Some(r#"secrets { sealing = "host"; }"#), runtime).unwrap()),
+            Sealing::Host
+        );
+    }
+
+    /// `secrets seal` reads no runtime layer at all.
+    #[tokio::test]
+    async fn the_file_only_layers_never_read_the_runtime_layer() {
+        let tmp = spoolframe_test_dir::TestDir::new("spoolframe-layers-file-only").await;
+        let dir = tmp.as_ref();
+        let file = dir.join("spoolframe.ucl");
+        std::fs::write(&file, r#"secrets { sealing = "host"; }"#).unwrap();
+        std::fs::write(dir.join(RUNTIME_FILE), "not ucl {").unwrap();
+        let locations = Locations {
+            state_dir: dir.to_owned(),
+            config: Some(file),
+        };
+        assert!(Layers::load(&locations).is_err());
+        let layers = Layers::from_parts(
+            Layers::read_provided(&locations).unwrap(),
+            None,
+            &locations.state_dir,
+        )
+        .unwrap();
+        assert_eq!(
+            layers.config().unwrap().secrets.sealing().unwrap(),
+            crate::sealing::Sealing::Host
+        );
+    }
+
+    /// `secrets seal` reads `secrets.sealing` alone: a setting elsewhere
+    /// that names a variable only the server is given, or that is wrong,
+    /// does not stop it.
+    #[tokio::test]
+    async fn the_seal_reads_secrets_sealing_alone() {
+        use crate::sealing::Sealing;
+        let tmp = spoolframe_test_dir::TestDir::new("spoolframe-layers-sealing-alone").await;
+        let dir = tmp.as_ref();
+        let file = dir.join("spoolframe.ucl");
+        let locations = Locations {
+            state_dir: dir.to_owned(),
+            config: Some(file.clone()),
+        };
+        std::fs::write(
+            &file,
+            r#"schema = "spoolframe.server.v1";
+            plex { url = "${SF_ENV_NOT_GIVEN_TO_THE_SEAL}"; }
+            secrets { sealing = "host"; }"#,
+        )
+        .unwrap();
+        assert_eq!(Layers::provided_sealing(&locations).unwrap(), Sealing::Host);
+        std::fs::write(&file, r#"schema = "spoolframe.server.v1";"#).unwrap();
+        assert_eq!(Layers::provided_sealing(&locations).unwrap(), Sealing::Auto);
+        std::fs::write(&file, r#"secrets { sealing = "sometimes"; }"#).unwrap();
+        assert!(Layers::provided_sealing(&locations).is_err());
+        let none = Locations {
+            state_dir: dir.to_owned(),
+            config: None,
+        };
+        assert_eq!(Layers::provided_sealing(&none).unwrap(), Sealing::Auto);
+    }
+
+    /// A FIFO in the runtime layer's place is refused at once: reading it
+    /// would wait for a writer for ever.
+    #[tokio::test]
+    async fn a_runtime_layer_that_is_not_a_regular_file_is_refused_without_waiting() {
+        let tmp = spoolframe_test_dir::TestDir::new("spoolframe-layers-fifo").await;
+        let dir = tmp.as_ref().to_owned();
+        let fifo =
+            std::ffi::CString::new(dir.join(RUNTIME_FILE).into_os_string().into_encoded_bytes())
+                .unwrap();
+        // SAFETY: mkfifo(3) reads the NUL-ended path, which outlives it.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let locations = Locations {
+                state_dir: dir,
+                config: None,
+            };
+            let _ = tx.send(Layers::load(&locations).map(|_| ()));
+        });
+        let loaded = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("Layers::load waited on the FIFO");
+        let err = loaded.unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
     }
 
     #[test]

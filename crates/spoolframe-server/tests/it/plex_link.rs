@@ -148,7 +148,7 @@ pub(crate) fn secret(dir: &std::path::Path) -> Option<String> {
         id.len() == 36 && id.split('-').count() == 5,
         "named by a UUID: {name}"
     );
-    Some(std::fs::read_to_string(path).unwrap())
+    Some(crate::support::read_secret(&path))
 }
 
 /// `forwardUrl` in Plex's sign-in page `auth_url`, if it has one.
@@ -403,11 +403,10 @@ async fn the_linked_account_lists_its_servers_and_a_server_is_added_with_its_tok
         .unwrap();
     assert!(added.status.reachable, "{added:?}");
     assert_eq!(
-        std::fs::read_to_string(
-            dir.as_ref()
+        crate::support::read_secret(
+            &dir.as_ref()
                 .join(format!("secrets/plex-token-{}", added.id))
-        )
-        .unwrap(),
+        ),
         "root-on-cabin"
     );
 }

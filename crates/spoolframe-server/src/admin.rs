@@ -542,6 +542,8 @@ impl StatusSource {
             protocol_version: protocol.version,
             features: names(&protocol.features),
             experimental_features: names(&protocol.experimental),
+            // Said by `server_status`, which reads whether the key is saved.
+            secret_sealing: None,
         }
     }
 }
@@ -1456,6 +1458,50 @@ impl AdminApi {
     /// the server has one.
     fn endpoint_id(&self) -> RpcResult<Option<String>> {
         self.backups()?.endpoint_id().map_err(internal)
+    }
+
+    /// How the server's secrets are kept on disk (RFC-013); `None` for a
+    /// server that keeps no state, or was not told.
+    async fn secret_sealing(&self) -> RpcResult<Option<spoolframe_admin_api::SecretSealing>> {
+        self.secret_sealing_given(None).await
+    }
+
+    /// [`Self::secret_sealing`], with whether the key is saved when the
+    /// caller read it already: the store is asked only when it matters,
+    /// a plain key that `auto` would seal on a machine with systemd.
+    async fn secret_sealing_given(
+        &self,
+        saved: Option<bool>,
+    ) -> RpcResult<Option<spoolframe_admin_api::SecretSealing>> {
+        let Some(backups) = &self.backups else {
+            return Ok(None);
+        };
+        let Some(at_start) = backups.sealing() else {
+            return Ok(None);
+        };
+        let matters = at_start.source.is_none()
+            && at_start.setting == crate::sealing::Sealing::Auto
+            && at_start.systemd;
+        let saved = match saved {
+            Some(saved) => saved,
+            None if !matters => false,
+            None => match self.endpoint_id()? {
+                Some(id) => self
+                    .auth
+                    .store()
+                    .key_saved(&id)
+                    .await
+                    .map_err(internal)?
+                    .is_some(),
+                None => false,
+            },
+        };
+        Ok(Some(crate::sealing::status(
+            at_start.source,
+            at_start.setting,
+            at_start.systemd,
+            saved,
+        )))
     }
 
     /// The backup `token` names, taken for its one download by the admin
@@ -3705,7 +3751,9 @@ impl AdminApiServer for AdminApi {
 
     async fn server_status(&self, ext: &Extensions) -> RpcResult<ServerStatus> {
         self.admin(ext).await?;
-        Ok(self.status.status())
+        let mut status = self.status.status();
+        status.secret_sealing = self.secret_sealing().await?;
+        Ok(status)
     }
 
     async fn dns_record(&self, ext: &Extensions, domain: String) -> RpcResult<DnsRecord> {
@@ -3787,15 +3835,21 @@ impl AdminApiServer for AdminApi {
         let user = self.admin(ext).await?;
         let store = self.auth.store();
         let saved = match self.endpoint_id()? {
-            Some(id) => store.key_saved(&id).await.map_err(internal)?,
+            Some(id) => Some(store.key_saved(&id).await.map_err(internal)?),
+            None => None,
+        };
+        let sealing_waits = self
+            .secret_sealing_given(Some(saved.flatten().is_some()))
+            .await?
+            == Some(spoolframe_admin_api::SecretSealing::WaitingForKeySaved);
+        let Some(saved) = saved else {
             // No key yet: nothing to save.
-            None => {
-                return Ok(BackupNudge {
-                    show: false,
-                    saved_at: None,
-                    saved_by: None,
-                });
-            }
+            return Ok(BackupNudge {
+                show: false,
+                saved_at: None,
+                saved_by: None,
+                sealing_waits,
+            });
         };
         // Put off or not, a saved key shows no banner.
         let show = match saved {
@@ -3812,6 +3866,7 @@ impl AdminApiServer for AdminApi {
                 crate::store::key_saved::SavedBy::Backup => KeySavedBy::Backup,
                 crate::store::key_saved::SavedBy::Phrase => KeySavedBy::Phrase,
             }),
+            sealing_waits,
         })
     }
 
@@ -3827,7 +3882,7 @@ impl AdminApiServer for AdminApi {
     async fn recovery_phrase(&self, ext: &Extensions) -> RpcResult<RecoveryPhrase> {
         let user = self.recent_admin(ext).await?;
         let backups = self.backups()?;
-        let key = crate::identity::load_existing(backups.state_dir())
+        let key = crate::identity::load_existing(backups.state_dir(), backups.keys())
             .map_err(internal)?
             .ok_or_else(|| error(error_code::NOT_CONFIGURED, "the server has no key yet"))?;
         let words = crate::backup::phrase::words(&key);

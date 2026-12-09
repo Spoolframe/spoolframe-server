@@ -674,6 +674,14 @@ async fn a_server_with_this_server_s_id_does_not_pair() {
     )
     .await
     .unwrap();
+    // A key of its own beside the id: a start makes no key beside an id.
+    spoolframe_server::identity::write_key(
+        &dir,
+        spoolframe_server::identity::KEY_FILE,
+        &iroh::SecretKey::generate(),
+        &Default::default(),
+    )
+    .unwrap();
     let sa = TestServer::start_with(
         dir,
         ServerOptions {

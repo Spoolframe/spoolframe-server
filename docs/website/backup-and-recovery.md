@@ -1,7 +1,8 @@
 # Website text for RFC-012: backup and recovery
 
 Text for the website repository (`site/pages/`), to go out with 0.21.
-The first part is a new page. The parts after it go into existing pages.
+RFC-013's sealing adds to it: see `sealed-secrets.md`. The first part is
+a new page. The parts after it go into existing pages.
 
 ---
 
@@ -164,6 +165,32 @@ The server id is printed beside the words. It is not secret, and it is
 not in the phrase. App passkeys need it, so `identity restore` asks for
 it.
 
+### A server that lost its key
+
+The server makes a new identity key only in a new state directory. If
+`endpoint.key` is gone, but the state directory has a server id or a
+database with users, the server does not start, and says so. It makes
+nothing: a new key would be a new server, and every app that paired
+would refuse it. Choose one way back, with the server stopped:
+
+- **A backup:** `spoolframe-server restore <file> --replace`. Everything
+  comes back.
+- **The recovery phrase:** `spoolframe-server identity restore`. The
+  identity comes back; apps connect again.
+- **Neither:** `spoolframe-server identity new --replace`. The server
+  keeps its accounts, watch state, settings and server id, under a new
+  identity key. The old key file, if there is one, is kept beside it.
+  Then:
+  - Apps that paired see that the server's identity changed, and ask
+    you to approve the new one.
+  - Paired servers must pair again.
+  - Secrets that cannot be opened without the old master key are kept
+    aside in `unsealable-<time>/`. Set them again (the Plex sign-in, OIDC
+    client secrets).
+  - The new key is not saved yet: the banner comes back. Make a backup.
+
+Without `--replace`, `identity new` changes nothing.
+
 ### The banner
 
 Until the server's key is saved, admins see a banner: **Back up your
@@ -207,11 +234,13 @@ volume.
 
 ### Backup and restore on NixOS
 
-Make a backup as the service's user. The server can continue to run:
+Make a backup as root. The server can continue to run. As root, the
+command opens the sealed master key (see "Secrets sealed to the
+machine"), then works as the owner of the state directory; as the
+service's user it cannot open the sealed key:
 
 ```sh
-sudo -u spoolframe spoolframe-server --state-dir /var/lib/spoolframe \
-  backup /var/lib/spoolframe/backup.zip
+sudo spoolframe backup /root/spoolframe-backup.zip
 ```
 
 Restore with the service stopped:
@@ -224,7 +253,8 @@ sudo systemctl start spoolframe
 
 Run as root, the restore works as the owner of the state directory: the
 restored files are theirs, and it does nothing there that they cannot
-do. The backup file itself is read as root.
+do. The backup file itself is read as root. The restore makes a new
+master key for this machine; `spoolframe-seal` seals it at the start.
 
 ## Add to `docs-3-settings.html`
 

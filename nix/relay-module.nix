@@ -73,7 +73,13 @@ in {
     stateDir = lib.mkOption {
       type = lib.types.str;
       default = "/var/lib/spoolframe-relay";
-      description = "Where the relay keeps its key and an ACME certificate.";
+      description = ''
+        Where the relay keeps its key and an ACME certificate. The key
+        (`relay.key`) is wrapped as the server's secrets are (RFC-013),
+        but under a master key kept plain beside it (`master.key`): no
+        unit seals it, so the wrapping protects nothing here. Anyone who
+        can read this directory can read the key.
+      '';
     };
 
     server = {

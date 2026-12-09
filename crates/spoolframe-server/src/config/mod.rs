@@ -164,6 +164,10 @@ pub struct ServerConfig {
     /// OpenTelemetry export (P3-14): off without an endpoint.
     #[ucl(default)]
     pub telemetry: TelemetryConfig,
+    /// How the master key that wraps the server's secrets is kept
+    /// (RFC-013).
+    #[ucl(default)]
+    pub secrets: SecretsConfig,
     /// The setup wizard's progress (P3-10): the server's own, kept in the
     /// runtime layer, not a setting.
     #[ucl(default)]
@@ -874,6 +878,27 @@ impl LogsConfig {
                 message: format!("{n} is not between 1 and {}", Self::MAX_LINES),
             }),
         }
+    }
+}
+
+/// `secrets { sealing = "auto"; }` (RFC-013), optional: read by
+/// `spoolframe-server secrets seal` before each start, which seals the
+/// master key or keeps it plain; and by the server, to say which.
+#[derive(Debug, Clone, Default, Uclicious)]
+#[ucl(skip_builder, deny_unknown_fields)]
+pub struct SecretsConfig {
+    /// `auto` (the default), `host` or `off`.
+    #[ucl(default)]
+    pub sealing: Option<String>,
+}
+
+impl SecretsConfig {
+    pub fn sealing(&self) -> Result<crate::sealing::Sealing, ConfigError> {
+        let text = self.sealing.as_deref().unwrap_or("auto").trim();
+        crate::sealing::Sealing::parse(text).ok_or_else(|| ConfigError::Invalid {
+            key: "secrets.sealing",
+            message: format!("{text:?}: {}", crate::sealing::Sealing::CHOICES.join(", ")),
+        })
     }
 }
 
@@ -3349,6 +3374,7 @@ impl ServerConfig {
         parsed.previews.settings()?;
         parsed.areas(Path::new("/"))?;
         parsed.logs.buffer_lines()?;
+        parsed.secrets.sealing()?;
         parsed.telemetry.otlp.settings()?;
         parsed.http_playback.settings()?;
         parsed.mcp.allowed_redirects()?;
@@ -3882,6 +3908,25 @@ mod tests {
 
     #[test]
     fn five_thousand_log_lines_are_kept_unless_set() {
+        assert_eq!(
+            plex("").unwrap().secrets.sealing().unwrap(),
+            crate::sealing::Sealing::Auto
+        );
+        assert_eq!(
+            plex(r#"secrets { sealing = "host"; }"#)
+                .unwrap()
+                .secrets
+                .sealing()
+                .unwrap(),
+            crate::sealing::Sealing::Host
+        );
+        assert!(matches!(
+            plex(r#"secrets { sealing = "tpm"; }"#),
+            Err(ConfigError::Invalid {
+                key: "secrets.sealing",
+                ..
+            })
+        ));
         assert_eq!(plex("").unwrap().logs.buffer_lines().unwrap(), 5000);
         let set = plex("logs { buffer_lines = 200; }").unwrap();
         assert_eq!(set.logs.buffer_lines().unwrap(), 200);

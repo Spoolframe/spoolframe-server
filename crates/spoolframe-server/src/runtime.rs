@@ -251,6 +251,14 @@ impl RuntimeSettings {
         }
     }
 
+    /// The secrets it keeps are `secrets`: the running server's, opened
+    /// with the master key found at its start.
+    #[must_use]
+    pub fn with_secrets(mut self, secrets: Secrets) -> Self {
+        self.secrets = secrets;
+        self
+    }
+
     /// The layers now.
     pub fn layers(&self) -> Layers {
         self.layers.lock().clone()

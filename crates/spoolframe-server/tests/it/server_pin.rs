@@ -57,6 +57,14 @@ async fn dir_with_the_id_of(test: &str, server: &TestServer) -> StateDir {
     let dir = fresh_dir(test).await;
     std::fs::create_dir_all(&*dir).unwrap();
     std::fs::write(dir.join(SERVER_ID_FILE), server.server_id.as_str()).unwrap();
+    // A key of its own beside the id: a start makes no key beside an id.
+    spoolframe_server::identity::write_key(
+        &dir,
+        spoolframe_server::identity::KEY_FILE,
+        &iroh::SecretKey::generate(),
+        &Default::default(),
+    )
+    .unwrap();
     dir
 }
 

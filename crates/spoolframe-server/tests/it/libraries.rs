@@ -1489,7 +1489,7 @@ async fn a_second_plex_server_is_added_with_its_own_token_and_removed_with_its_l
     assert!(added.status.reachable && added.token_set);
     assert_eq!(added.status.unsupported[0].title, "Photos");
     let secret = dir.as_ref().join("secrets").join("plex-token-cabin");
-    assert_eq!(std::fs::read_to_string(&secret).unwrap().trim(), "t0k");
+    assert_eq!(crate::support::read_secret(&secret), "t0k");
     let twice = root.plex_server_add(cabin.uri(), Some("t0k".into())).await;
     assert_eq!(code(twice.unwrap_err()), error_code::INVALID_INPUT);
 

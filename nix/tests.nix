@@ -4,7 +4,8 @@
 # prints a setup code, takes its first admin and users through the CLI,
 # listens on its UDP port, finds only software encoders without a GPU,
 # reads subtitles with the tesseract languages it was given, and keeps its
-# key over a restart, all under the unit's sandbox, which
+# key over a restart, its master key sealed to the host key by the
+# spoolframe-seal unit at that restart (RFC-013), all under the unit's sandbox, which
 # `systemd-analyze security` scores; ffmpeg, ffprobe and tesseract
 # confine themselves inside it with Landlock and seccomp, and a confined
 # ffprobe can neither read the state directory nor connect to the admin
@@ -36,6 +37,9 @@ pkgs.testers.runNixOSTest {
       enable = true;
       package = spoolframePackage;
       name = "Test server";
+      # RFC-013: the VM has no TPM; the host key seals the master key from
+      # the second start on.
+      secretSealing = "host";
       # Nothing listens here: the server only warns, and serves the rest.
       plex.url = "http://127.0.0.1:32400";
       plex.pathMappings = [
@@ -112,6 +116,12 @@ pkgs.testers.runNixOSTest {
     fresh.wait_until_succeeds("journalctl -u spoolframe.service | grep -q 'the media tools are confined: a test ffprobe was refused reading /var/lib/spoolframe'")
     # Its state where the module says, the service's own.
     fresh.succeed("test -s /var/lib/spoolframe/endpoint.key")
+    # RFC-013: wrapped under the master key, under its old name, so an
+    # older server refuses it; auto keeps the master key plain until the
+    # server's key is saved.
+    assert fresh.succeed("stat -c %s /var/lib/spoolframe/endpoint.key").strip() != "32"
+    assert fresh.succeed("stat -c '%U %a' /var/lib/spoolframe/master.key").strip() == "spoolframe 600"
+    fresh.fail("test -e /etc/credstore.encrypted/spoolframe-master-key")
     fresh.succeed("test -s /var/lib/spoolframe/spoolframe.db")
     assert fresh.succeed("stat -c '%U %a' /var/lib/spoolframe").strip() == "spoolframe 700"
     # PX-11 finding 35: the database and the caches are its user's alone.
@@ -195,6 +205,16 @@ pkgs.testers.runNixOSTest {
     )
     assert re.findall(r"endpoint_id=([0-9a-f]{64})", journal())[-1] == key
     assert journal().count("setup code is") == 1
+    # RFC-013: spoolframe-seal ran as root before this start and sealed
+    # the master key to the host key; systemd gave it to the server, and
+    # the plain one is gone. The same key opened the same identity.
+    server.succeed("test -s /etc/credstore.encrypted/spoolframe-master-key")
+    server.fail("test -e /var/lib/spoolframe/master.key")
+    seal_log = server.succeed("journalctl -u spoolframe-seal.service")
+    assert "sealed to the host key" in seal_log, seal_log
+    assert "master_key=Sealed(Host)" in journal(), journal()
+    # As root, the CLI opens the sealed key before it acts as the owner.
+    assert key in server.succeed("spoolframe id")
     users = server.succeed(f"{admin} spoolframe user list")
     assert "alice" in users, users
 

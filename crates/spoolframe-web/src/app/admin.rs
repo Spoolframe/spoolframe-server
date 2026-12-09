@@ -1819,6 +1819,18 @@ fn ThisServer() -> Element {
                             None => rsx! { span { class: "text-ctp-subtext0", "starting…" } },
                         }
                     }
+                    // RFC-013: how its secrets are kept on disk.
+                    if let Some(sealing) = s.secret_sealing {
+                        Pair { label: "Secrets on disk", class: "pair-stack",
+                            {
+                                let (said, line) = crate::backup::sealing_line(sealing);
+                                rsx! {
+                                    span { "{said}" }
+                                    div { class: "mt-1 text-xs text-ctp-subtext0 max-md:hidden", "{line}" }
+                                }
+                            }
+                        }
+                    }
                     // The apps' passkeys for this server (PX-14): what a
                     // password manager lists them under.
                     Pair { label: "Passkey domain", class: "pair-stack",

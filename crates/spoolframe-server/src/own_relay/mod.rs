@@ -602,8 +602,42 @@ async fn hear_revoked(
     }
 }
 
+/// Refuse a state directory that holds a server's database: the relay
+/// keeps its own, apart from the server's. Its master key, lock and
+/// sealing are the state directory's, and a server's there would be
+/// shared with a process that never seals it, and could not run beside
+/// it under one lock.
+pub fn refuse_server_state_dir(state_dir: &std::path::Path) -> Result<(), String> {
+    let db = state_dir.join(crate::store::DB_FILE);
+    match std::fs::symlink_metadata(&db) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot look for {}: {e}", db.display())),
+        Ok(_) => Err(format!(
+            "{} holds a Spoolframe server's database ({}): a relay keeps a state directory of \
+             its own, apart from the server's. Give it a folder of its own with --state-dir \
+             (the NixOS module's services.spoolframe-relay uses /var/lib/spoolframe-relay). \
+             It makes a new relay key there: put its `relay id` in the server's \
+             network.own_relays",
+            state_dir.display(),
+            crate::store::DB_FILE
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// A server's state directory is refused, and one of the relay's own
+    /// is not.
+    #[tokio::test]
+    async fn a_server_s_state_directory_is_refused() {
+        let tmp = spoolframe_test_dir::TestDir::new("spoolframe-relay-own-dir").await;
+        let dir = tmp.as_ref();
+        super::refuse_server_state_dir(dir).unwrap();
+        std::fs::write(dir.join(crate::store::DB_FILE), b"").unwrap();
+        let refused = super::refuse_server_state_dir(dir).unwrap_err();
+        assert!(refused.contains("a folder of its own"), "{refused}");
+    }
     use super::*;
 
     fn key(n: u8) -> Asked {

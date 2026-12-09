@@ -447,7 +447,8 @@ async fn behind_own_relay(
 ) -> (TestServer, iroh_relay::server::Server, url::Url) {
     let (server, relay, url) = support::retry_on_port_race(|| async {
         let dir = support::fresh_dir(test).await;
-        let server_key = spoolframe_server::identity::load_or_create(&dir).unwrap();
+        let server_key =
+            spoolframe_server::identity::load_or_create(&dir, &Default::default()).unwrap();
         let port = support::free_udp_port();
         let (relay, url, relay_key) = own_relay(server_key.public(), port, everyone).await;
         let options = ServerOptions {

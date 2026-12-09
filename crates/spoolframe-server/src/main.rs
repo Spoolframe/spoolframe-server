@@ -44,6 +44,7 @@ use spoolframe_server::plex_accounts::{PlexAccounts, configured_owner};
 use spoolframe_server::plex_sync::{StartedAfter, WatchSync};
 use spoolframe_server::previews::{self, PreviewSources, Previews};
 use spoolframe_server::runtime::{self, Live, RuntimeSettings, reload};
+use spoolframe_server::sealing::Keyring;
 use spoolframe_server::store::Store;
 use spoolframe_server::subtitle_downloads::SubtitleDownloads;
 use spoolframe_server::subtitle_sync::{FfmpegSpeech, SubtitleTimings};
@@ -184,6 +185,13 @@ struct Cli {
     #[arg(long, global = true)]
     state_dir: Option<PathBuf>,
 
+    /// Where the sealed master key is kept (RFC-013), outside the state
+    /// directory: what `secrets seal` writes, and what the commands run as
+    /// root open. The same for each, as systemd's
+    /// `LoadCredentialEncrypted=` is for the server.
+    #[arg(long, global = true, default_value_os_t = spoolframe_server::sealing::default_credential())]
+    credential: PathBuf,
+
     /// Increase log verbosity (-v = debug, -vv = trace).
     #[arg(short, long, action = clap::ArgAction::Count, global = true)]
     verbose: u8,
@@ -277,6 +285,11 @@ enum Command {
     Identity {
         #[command(subcommand)]
         command: IdentityCommand,
+    },
+    /// The master key that wraps the server's secrets (RFC-013).
+    Secrets {
+        #[command(subcommand)]
+        command: SecretsCommand,
     },
     /// Register the first admin on a server that has no users yet. The
     /// server must be running.
@@ -376,6 +389,26 @@ enum IdentityCommand {
         #[arg(long)]
         stdin: bool,
     },
+    /// Give the server a new identity key, with the server stopped,
+    /// keeping its data and its server id: for a key lost with no backup
+    /// or phrase. Apps that pinned it are asked to approve the change,
+    /// and paired servers must pair again. The old key is kept aside.
+    New {
+        /// Required: this replaces the server's identity.
+        #[arg(long)]
+        replace: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SecretsCommand {
+    /// Seal the master key to this machine with systemd-creds (the TPM2
+    /// if there is one, else the host key), or keep it a plain file, as
+    /// `secrets.sealing` says; and wrap secrets still in the clear. Run
+    /// as root, with the server stopped, before it starts: the NixOS
+    /// module's spoolframe-seal unit does. The server is given the sealed
+    /// key by `LoadCredentialEncrypted=spoolframe-master-key`.
+    Seal,
 }
 
 #[derive(Subcommand)]
@@ -635,11 +668,35 @@ fn decode_subtitle(format: decode::Format, pictures: &Path, from_file_start: boo
 /// how it is to start again.
 /// `relay run` or `relay id` (P6-04): a relay of the operator's own,
 /// from its `config` file, as the key in `state_dir`.
-async fn relay(command: RelayCommand, config: Option<PathBuf>, state_dir: &Path) -> Result<()> {
+/// Run as root, `owner` acts as the state directory's owner while the key
+/// is read or made there, and is left before the relay runs.
+async fn relay(
+    command: RelayCommand,
+    config: Option<PathBuf>,
+    state_dir: &Path,
+    owner: Option<spoolframe_server::backup::owner::AsOwner>,
+) -> Result<()> {
     use spoolframe_server::own_relay;
     std::fs::create_dir_all(state_dir)
         .with_context(|| format!("cannot make {}", state_dir.display()))?;
-    let key = identity::load_or_create_at(state_dir, identity::RELAY_KEY_FILE)?;
+    // A state directory of its own: never a server's.
+    own_relay::refuse_server_state_dir(state_dir).map_err(anyhow::Error::msg)?;
+    // Held while the master key and the relay's key are found or made, so
+    // no other process makes either meanwhile.
+    let lock = spoolframe_server::backup::restore::lock_state(state_dir)?;
+    // Its key is wrapped as the server's are (RFC-013), under the master
+    // key of the state directory it is given.
+    let master = spoolframe_server::sealing::prepare(
+        state_dir,
+        &spoolframe_server::sealing::Delivery::from_credentials_directory()?,
+    )?;
+    let key = identity::load_or_create_at(
+        state_dir,
+        identity::RELAY_KEY_FILE,
+        &Keyring::Known(Arc::new(master)),
+    )?;
+    drop(lock);
+    drop(owner);
     if matches!(command, RelayCommand::Id) {
         println!("{}", key.public());
         return Ok(());
@@ -678,7 +735,7 @@ async fn relay(command: RelayCommand, config: Option<PathBuf>, state_dir: &Path)
     Ok(())
 }
 
-async fn serve(cli: Cli, hardened: harden::Filter) -> Result<Option<RestartMode>> {
+async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartMode>> {
     let level = match cli.verbose {
         0 => "info",
         1 => "debug",
@@ -727,16 +784,157 @@ async fn serve(cli: Cli, hardened: harden::Filter) -> Result<Option<RestartMode>
         print!("{DEFAULTS}");
         return Ok(None);
     }
+    let access = cli.command.as_ref().map_or(Access::Server, Command::access);
     // A relay reads no server config: its own file, and its key.
-    if let Some(Command::Relay { command }) = cli.command {
-        let locations = Locations::from_env(cli.state_dir, None)?;
-        relay(command, cli.config, &locations.state_dir).await?;
-        return Ok(None);
+    let locations = if matches!(cli.command, Some(Command::Relay { .. })) {
+        Locations::from_env(cli.state_dir, None)?
+    } else {
+        Locations::from_env(cli.state_dir, cli.config.clone())?
+    };
+    // A server run as root over a folder another user owns stops before
+    // it touches it, saying how to fix it: root makes nothing there, and
+    // would otherwise fail on the first file it made.
+    if cli.command.is_none() {
+        spoolframe_server::backup::owner::refuse_root_server(&locations.state_dir)
+            .map_err(anyhow::Error::msg)?;
     }
-    let locations = Locations::from_env(cli.state_dir, cli.config)?;
-    let layers = Layers::load(&locations)?;
+    // `secrets seal` under `off`, with no sealed key to take out of use,
+    // has nothing to do in the state directory: the server keeps its key
+    // plain and wraps what is in the clear itself. So it is not refused
+    // for a state directory under a folder that is not root's alone (a
+    // home directory), as it would be below, failing the seal unit and
+    // with it the server's start.
+    if let Some(Command::Secrets {
+        command: SecretsCommand::Seal,
+    }) = &cli.command
+    {
+        let mode = Layers::provided_sealing(&locations)?;
+        if spoolframe_server::sealing::seal::nothing_to_do(mode, &cli.credential)
+            .with_context(|| format!("cannot look for {}", cli.credential.display()))?
+        {
+            println!(
+                "secrets.sealing = off, and there is no sealed master key at {}: nothing to do.",
+                cli.credential.display()
+            );
+            return Ok(None);
+        }
+    }
+    // Root acts on the state directory only by a path no one but root
+    // can change (RFC-012): its real one, every directory above it
+    // root's alone. Who owns it, and so who root acts as, is decided
+    // there.
+    let state_dir = &match access {
+        Access::StateDir { .. } | Access::RootOnly if spoolframe_server::files::is_root() => {
+            spoolframe_server::backup::owner::pinned(&locations.state_dir)
+                .with_context(|| format!("cannot act on {}", locations.state_dir.display()))?
+        }
+        _ => locations.state_dir.clone(),
+    };
+    // Root's steps first, as root: for a command that opens the secrets,
+    // the sealed master key (RFC-013), from root's own store through
+    // systemd-creds' pipes. Not run as root, it cannot open it, and says
+    // so where that matters (identity restore). The server is given it
+    // by systemd.
+    let credential = cli.credential.clone();
+    let sealed = match access {
+        Access::StateDir {
+            opens_master_key: true,
+        } if spoolframe_server::files::is_root() => spoolframe_server::sealing::give_from(
+            &credential,
+            &spoolframe_server::sealing::sealer::SystemdCreds,
+        ),
+        Access::StateDir {
+            opens_master_key: true,
+        } => spoolframe_server::sealing::look_for(&credential),
+        _ => spoolframe_server::sealing::Delivery::Absent,
+    };
+    // Then, once, the state directory's owner (RFC-012), for every
+    // command that touches it: nothing there is followed as root. A
+    // root step after this is an explicit `as_root`.
+    let mut owner = match access {
+        Access::StateDir { .. } => Some(backup_cli::as_owner(state_dir)?),
+        _ => None,
+    };
+    // What recovers a server, or seals its key before each start, reads
+    // no layer it does not need: a runtime layer that does not load is
+    // what a restore replaces, and the seal unit has none of the
+    // server's environment.
+    match cli.command {
+        Some(Command::Backup {
+            command:
+                Some(BackupCommand::Open {
+                    file,
+                    directory,
+                    password_stdin,
+                }),
+            ..
+        }) => return backup_cli::open(&file, &directory, from(password_stdin)).map(|()| None),
+        Some(Command::Restore {
+            file,
+            replace,
+            password_stdin,
+        }) => {
+            let password = backup_cli::password(from(password_stdin))?;
+            let owner = owner.as_mut().expect("entered for a restore");
+            let backup = as_root(owner, || backup_cli::open_backup(&file))??;
+            backup_cli::restore(
+                backup,
+                &file,
+                password.as_bytes(),
+                state_dir,
+                replace,
+                &credential,
+            )?;
+            return Ok(None);
+        }
+        Some(Command::Secrets {
+            command: SecretsCommand::Seal,
+        }) => {
+            let mode = Layers::provided_sealing(&locations)?;
+            let outcome = spoolframe_server::sealing::seal::seal(
+                state_dir,
+                &credential,
+                mode,
+                &spoolframe_server::sealing::sealer::SystemdCreds,
+            )
+            .await
+            .with_context(|| format!("cannot seal the secrets of {}", state_dir.display()))?;
+            println!("secrets.sealing = {}: {outcome}.", mode.as_str());
+            return Ok(None);
+        }
+        Some(Command::Relay { command }) => {
+            relay(command, cli.config, state_dir, owner).await?;
+            return Ok(None);
+        }
+        command => cli.command = command,
+    }
+    // The provided file, as whoever runs this (root's, or the
+    // operator's).
+    let provided = Layers::read_provided(&locations)?;
+    // One server to a state directory, and no restore under it (RFC-012):
+    // taken before the runtime layer is read, so a server never starts on
+    // settings a restore then replaced, and held until the process ends.
+    // A first start makes the directory, as the key did.
+    let state_lock = match cli.command {
+        None => {
+            spoolframe_server::files::make_private_dir(state_dir)
+                .with_context(|| format!("cannot make {}", state_dir.display()))?;
+            Some(spoolframe_server::backup::restore::lock_state(state_dir)?)
+        }
+        Some(_) => None,
+    };
+    // The runtime layer is the owner's file: read as the owner; the
+    // server and the admin API's clients only read it, then go back.
+    let runtime = match access {
+        Access::RootOnly => None,
+        Access::StateDir { .. } => Layers::read_runtime(state_dir)?,
+        Access::Server | Access::AdminApi | Access::None => {
+            let _owner = backup_cli::as_owner(state_dir)?;
+            Layers::read_runtime(state_dir)?
+        }
+    };
+    let layers = Layers::from_parts(provided, runtime, state_dir)?;
     let config = layers.config()?;
-    let state_dir = &locations.state_dir;
     tracing::info!(
         state_dir = %state_dir.display(),
         config = ?locations.config,
@@ -745,14 +943,25 @@ async fn serve(cli: Cli, hardened: harden::Filter) -> Result<Option<RestartMode>
     // The locked file's shadows and the retired keys, as a
     // reload logs them again.
     reload::shadowed_warnings(&layers);
-
+    let keys = Keyring::Find(sealed.clone());
     let done = match cli.command {
-        None => return run(&config, &layers, state_dir, ring, swap, tracer).await,
+        None => {
+            let lock = state_lock.expect("taken for the server");
+            return run(&config, &layers, state_dir, lock, ring, swap, tracer).await;
+        }
         Some(Command::Config {
             command: ConfigCommand::Defaults,
         }) => unreachable!("printed before the layers are read"),
         Some(Command::DecodeSubtitle { .. }) => unreachable!("decoded before the runtime starts"),
-        Some(Command::Relay { .. }) => unreachable!("run before the config is read"),
+        Some(
+            Command::Relay { .. }
+            | Command::Restore { .. }
+            | Command::Secrets { .. }
+            | Command::Backup {
+                command: Some(BackupCommand::Open { .. }),
+                ..
+            },
+        ) => unreachable!("run before the config is read"),
         Some(Command::Config {
             command: ConfigCommand::Show,
         }) => {
@@ -803,15 +1012,6 @@ async fn serve(cli: Cli, hardened: harden::Filter) -> Result<Option<RestartMode>
         Some(Command::DnsRecord { domain }) => {
             admin_cli::dns_record(config.admin.listen()?, domain).await
         }
-        Some(Command::Backup {
-            command:
-                Some(BackupCommand::Open {
-                    file,
-                    directory,
-                    password_stdin,
-                }),
-            ..
-        }) => backup_cli::open(&file, &directory, from(password_stdin)),
         // Run as root, the commands below touch the state directory as its
         // owner (RFC-012): what root asked for elsewhere, the backup file,
         // is opened before and linked into place after, as root.
@@ -829,37 +1029,29 @@ async fn serve(cli: Cli, hardened: harden::Filter) -> Result<Option<RestartMode>
             let file = file.expect("clap requires it without a subcommand");
             let (password, generated) = backup_cli::new_password(from)?;
             let shown = generated.then(|| password.clone());
-            let (partial, out) = backup_cli::partial(&file)?;
-            let made = {
-                let _owner = backup_cli::as_owner(state_dir)?;
-                backup_cli::create(state_dir, out, &file, password).await?
-            };
-            backup_cli::finish(partial, &file, &made, shown)
-        }
-        Some(Command::Restore {
-            file,
-            replace,
-            password_stdin,
-        }) => {
-            let password = backup_cli::password(from(password_stdin))?;
-            let backup = backup_cli::open_backup(&file)?;
-            let _owner = backup_cli::as_owner(state_dir)?;
-            backup_cli::restore(backup, &file, password.as_bytes(), state_dir, replace)
+            let owner = owner.as_mut().expect("entered for a backup");
+            let (partial, out) = as_root(owner, || backup_cli::partial(&file))??;
+            let made = backup_cli::create(state_dir, &keys, out, &file, password).await?;
+            as_root(owner, || backup_cli::finish(partial, &file, &made, shown))??;
+            // Only a backup in place, its password said, counts the key
+            // as saved: `auto` seals the key on that alone.
+            backup_cli::record(state_dir, &made, &file).await;
+            Ok(())
         }
         Some(Command::Identity {
             command: IdentityCommand::Phrase,
-        }) => {
-            let _owner = backup_cli::as_owner(state_dir)?;
-            backup_cli::identity_phrase(state_dir)
-        }
+        }) => backup_cli::identity_phrase(state_dir, &keys),
         Some(Command::Identity {
             command: IdentityCommand::Restore { replace, stdin },
-        }) => {
-            let _owner = backup_cli::as_owner(state_dir)?;
-            backup_cli::identity_restore(state_dir, stdin, replace)
-        }
+        }) => backup_cli::identity_restore(state_dir, stdin, replace, &sealed).await,
+        Some(Command::Identity {
+            command: IdentityCommand::New { replace },
+        }) => backup_cli::identity_new(state_dir, replace, &sealed),
+        // Run as root, these read (and `id` may make) the keys as the state
+        // directory's owner, as the server would: a key root made there
+        // would stop the next start.
         Some(Command::Id) => {
-            let key = identity::load_or_create(state_dir)?;
+            let key = identity::load_or_create(state_dir, &keys)?;
             let server_id = identity::load_or_create_server_id(state_dir)?;
             println!("endpoint id: {}", key.public());
             println!("server id:   {server_id}");
@@ -868,13 +1060,19 @@ async fn serve(cli: Cli, hardened: harden::Filter) -> Result<Option<RestartMode>
         Some(Command::Fingerprint) => {
             println!(
                 "{}",
-                identity::fingerprint(&identity::load_or_create(state_dir)?)
+                identity::fingerprint(&identity::load_or_create(state_dir, &keys)?)
             );
             Ok(())
         }
         Some(Command::Plex {
             command: PlexCommand::CheckPaths { library },
-        }) => check_paths(&plex(&config, &layers, state_dir)?, library.as_deref()).await,
+        }) => {
+            check_paths(
+                &plex(&config, &layers, state_dir, &keys)?,
+                library.as_deref(),
+            )
+            .await
+        }
         Some(Command::Plex {
             command: PlexCommand::SyncWatch { user, dry_run },
         }) => admin_cli::plex_sync(config.admin.listen()?, user, dry_run).await,
@@ -902,7 +1100,7 @@ async fn serve(cli: Cli, hardened: harden::Filter) -> Result<Option<RestartMode>
             command: MediaCommand::Probe { id },
         }) => {
             probe(
-                &plex(&config, &layers, state_dir)?,
+                &plex(&config, &layers, state_dir, &keys)?,
                 &id,
                 Tool::new(config.media.ffprobe(), media_sandbox(&config, state_dir)?),
             )
@@ -910,6 +1108,83 @@ async fn serve(cli: Cli, hardened: harden::Filter) -> Result<Option<RestartMode>
         }
     };
     done.map(|()| None)
+}
+
+/// `f` run as root, a step root was asked for outside the state
+/// directory, while the command otherwise acts as its owner.
+fn as_root<T>(
+    owner: &mut spoolframe_server::backup::owner::AsOwner,
+    f: impl FnOnce() -> T,
+) -> Result<T> {
+    owner
+        .as_root(f)
+        .context("cannot act as the state directory's owner again")
+}
+
+/// Who a command acts as (RFC-012, RFC-013): the one place that decides
+/// what runs as root and what as the state directory's owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    /// The server itself: it reads its runtime layer as the owner, then
+    /// runs as whoever started it (its own user, under systemd).
+    Server,
+    /// Talks to the running server's admin API: reads the runtime layer
+    /// as the owner (for the API's address), and nothing else there.
+    AdminApi,
+    /// Reads or writes the state directory, as its owner throughout;
+    /// `opens_master_key`: run as root, opens the sealed master key
+    /// first, as root.
+    StateDir { opens_master_key: bool },
+    /// `secrets seal`: takes turns at root's store and the owner's state
+    /// directory itself, and reads no runtime layer.
+    RootOnly,
+    /// Touches no state directory (`backup open`, `config defaults`).
+    None,
+}
+
+impl Command {
+    fn access(&self) -> Access {
+        let state = |opens_master_key| Access::StateDir { opens_master_key };
+        match self {
+            Self::Plex {
+                command: PlexCommand::CheckPaths { .. },
+            }
+            | Self::Media { .. }
+            | Self::Id
+            | Self::Fingerprint
+            | Self::Identity { .. }
+            | Self::Backup { command: None, .. } => state(true),
+            // `config show` says which secrets are set; `relay` makes its
+            // key, and a master key of its own, never sealed; `restore`
+            // writes a new master key.
+            Self::Config {
+                command: ConfigCommand::Show,
+            }
+            | Self::Relay { .. }
+            | Self::Restore { .. } => state(false),
+            Self::Secrets { .. } => Access::RootOnly,
+            Self::Backup {
+                command: Some(BackupCommand::Open { .. }),
+                ..
+            }
+            | Self::Config {
+                command: ConfigCommand::Defaults,
+            }
+            | Self::DecodeSubtitle { .. } => Access::None,
+            Self::Plex { .. }
+            | Self::Status
+            | Self::DnsRecord { .. }
+            | Self::Setup { .. }
+            | Self::User { .. }
+            | Self::Invite { .. }
+            | Self::Grant { .. }
+            | Self::Source { .. }
+            | Self::Show { .. }
+            | Self::Playlist { .. }
+            | Self::Subtitle { .. }
+            | Self::Config { .. } => Access::AdminApi,
+        }
+    }
 }
 
 /// Where a password is read from: standard input, or a prompt.
@@ -923,10 +1198,16 @@ fn from(stdin: bool) -> PasswordFrom {
 
 /// Every Plex server and library, for the commands that read them
 /// directly.
-fn plex(config: &ServerConfig, layers: &Layers, state_dir: &Path) -> Result<Composite> {
+fn plex(
+    config: &ServerConfig,
+    layers: &Layers,
+    state_dir: &Path,
+    keys: &Keyring,
+) -> Result<Composite> {
     // Nothing tells these commands of changes: they read once.
     let changes = spoolframe_plex::Changes::new();
-    match runtime::plex_catalog(config, layers, &Secrets::new(state_dir), &changes)? {
+    let secrets = Secrets::with_keys(state_dir, keys.clone());
+    match runtime::plex_catalog(config, layers, &secrets, &changes)? {
         Some(plex) => Ok(plex),
         None => bail!("this server is not set up: no Plex server is configured (plex.url)"),
     }
@@ -1030,10 +1311,14 @@ async fn run(
     config: &ServerConfig,
     layers: &Layers,
     state_dir: &Path,
+    state_lock: spoolframe_server::backup::restore::StateLock,
     logs: Arc<LogRing>,
     swap: Swap,
     tracer: telemetry::Tracer,
 ) -> Result<Option<RestartMode>> {
+    // One server to a state directory (RFC-012): taken by `serve` before
+    // the runtime layer was read, and held until the process ends.
+    let _state_lock = state_lock;
     logs.set_capacity(config.logs.buffer_lines()?);
     // Before anything is logged: whatever waits for "listening" (a service
     // manager, the CLI tests) may send SIGTERM the moment it sees it, and a
@@ -1041,14 +1326,33 @@ async fn run(
     let shutdown = shutdown_signal()?;
     // SIGHUP too (PX-33): unhandled, it would end the process.
     let hangup = reload::listen();
-    // One server to a state directory, and no restore under it (RFC-012):
-    // taken before anything there is read or made, and held until the
-    // process ends. A first start makes the directory, as the key did.
-    spoolframe_server::files::make_private_dir(state_dir)
-        .with_context(|| format!("cannot make {}", state_dir.display()))?;
-    let _state_lock = spoolframe_server::backup::restore::lock_state(state_dir)?;
+    // The secrets next (RFC-013): none others can read, the master key
+    // that opens them, and any still in the clear wrapped under it. Wrapped
+    // secrets and no key stop the server: no new identity is made.
+    // The master key is found once, here: every secret is opened with it.
+    // A state directory a server ran in, its key gone, makes nothing: not
+    // a new identity, nor a master key for one.
+    identity::refuse_lost(state_dir)?;
+    let master = Arc::new(spoolframe_server::sealing::prepare(
+        state_dir,
+        &spoolframe_server::sealing::Delivery::from_credentials_directory()?,
+    )?);
+    let sealing = config.secrets.sealing()?;
+    // Said as before the key came back from `prepare`: `Plain`, or
+    // `Sealed(<what>)`, which the NixOS test reads.
+    let master_key = match master.sealed_with() {
+        Some(with) => format!("Sealed({with:?})"),
+        None => "Plain".to_owned(),
+    };
+    tracing::info!(
+        master_key = %master_key,
+        sealing = sealing.as_str(),
+        "the server's secrets are wrapped"
+    );
+    let keys = Keyring::Known(master.clone());
+    let secrets = Secrets::with_keys(state_dir, keys.clone());
     // The key next: if it cannot be loaded nothing else should start.
-    let key = identity::load_or_create(state_dir)?;
+    let key = identity::load_or_create(state_dir, &keys)?;
     let server_id = identity::load_or_create_server_id(state_dir)?;
     let endpoint_id = key.public().to_string();
     // What a person compares with a client's screen before pinning (P1-21).
@@ -1061,8 +1365,7 @@ async fn run(
     // What changed in Plex (RFC-007): the live catalog keeps following it
     // through each catalog that replaces this one.
     let plex_changes = spoolframe_plex::Changes::new();
-    let plex = runtime::plex_catalog(config, layers, &Secrets::new(state_dir), &plex_changes)?
-        .map(Arc::new);
+    let plex = runtime::plex_catalog(config, layers, &secrets, &plex_changes)?.map(Arc::new);
     // One clock for the catalog and the store.
     let clock = spoolframe_server::clock::Clock::default();
     let live = Arc::new(LiveCatalog::with_clock(plex.clone(), clock.clone()));
@@ -1387,7 +1690,7 @@ async fn run(
     }
     let wizard = wizard()?;
     let accounts = Arc::new(PlexAccounts::new(
-        Secrets::new(state_dir),
+        secrets.clone(),
         auth.store().clone(),
         wizard.plex_site(),
         configured_owner(config, auth.store()).await?,
@@ -1470,10 +1773,7 @@ async fn run(
     );
     passkeys.log_orphans(auth.store()).await?;
     // Single sign-on (P3-04): its providers are a live setting.
-    let oidc = Arc::new(Oidc::new(
-        public_url.as_deref(),
-        Some(Secrets::new(state_dir)),
-    ));
+    let oidc = Arc::new(Oidc::new(public_url.as_deref(), Some(secrets.clone())));
     oidc.set_providers(&config.auth.oidc);
     if !config.auth.oidc.is_empty() {
         tracing::info!(providers = oidc.names().join(", "), "single sign-on");
@@ -1540,33 +1840,36 @@ async fn run(
         federation.attach_downloads(downloads.clone());
         federation.attach_subtitle_downloads(subtitle_downloads.clone());
     }
-    let settings = Arc::new(RuntimeSettings::new(
-        layers.clone(),
-        state_dir,
-        Live {
-            uplink: Some(uplink.clone()),
-            name: Some(name.clone()),
-            catalog: live.clone(),
-            cookies: cookies.clone(),
-            watch: Some(watch.clone()),
-            jobs: Some(jobs.clone()),
-            previews: Some(previews.clone()),
-            index_ahead: Some(index_ahead.clone()),
-            subtitles: Some(subtitles.clone()),
-            subtitles_ahead: Some(subtitles_ahead.clone()),
-            warm_up: Some(warm_up.clone()),
-            artwork: Some(artwork_cache.clone()),
-            oidc: Some(oidc.clone()),
-            metrics: Some(metrics.clone()),
-            logs: Some(logs.clone()),
-            telemetry: Some(telemetry.clone()),
-            transcoding: Some(transcoding.clone()),
-            mcp: mcp.clone(),
-            subtitle_downloads: Some(subtitle_downloads.clone()),
-            federation: federation.clone(),
-        },
-        restart_mode,
-    ));
+    let settings = Arc::new(
+        RuntimeSettings::new(
+            layers.clone(),
+            state_dir,
+            Live {
+                uplink: Some(uplink.clone()),
+                name: Some(name.clone()),
+                catalog: live.clone(),
+                cookies: cookies.clone(),
+                watch: Some(watch.clone()),
+                jobs: Some(jobs.clone()),
+                previews: Some(previews.clone()),
+                index_ahead: Some(index_ahead.clone()),
+                subtitles: Some(subtitles.clone()),
+                subtitles_ahead: Some(subtitles_ahead.clone()),
+                warm_up: Some(warm_up.clone()),
+                artwork: Some(artwork_cache.clone()),
+                oidc: Some(oidc.clone()),
+                metrics: Some(metrics.clone()),
+                logs: Some(logs.clone()),
+                telemetry: Some(telemetry.clone()),
+                transcoding: Some(transcoding.clone()),
+                mcp: mcp.clone(),
+                subtitle_downloads: Some(subtitle_downloads.clone()),
+                federation: federation.clone(),
+            },
+            restart_mode,
+        )
+        .with_secrets(secrets.clone()),
+    );
     if let Some(hangup) = hangup {
         reload::on_hangup(hangup, settings.clone());
     }
@@ -1638,9 +1941,11 @@ async fn run(
             downloads: Some(downloads.clone()),
             sharing: Some(sharing.clone()),
             backups: Some(Arc::new(
-                Backups::new(state_dir, KdfParams::RECOMMENDED).with_context(|| {
-                    format!("cannot prepare the backups in {}", state_dir.display())
-                })?,
+                Backups::new(state_dir, KdfParams::RECOMMENDED)
+                    .with_context(|| {
+                        format!("cannot prepare the backups in {}", state_dir.display())
+                    })?
+                    .with_sealing(master.clone(), sealing),
             )),
         },
         admin_origins,
@@ -1940,6 +2245,46 @@ fn examples(out: &mut String, what: &str, failures: &Failures) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where the sealed master key is kept is one setting for every
+    /// command: the ones run as root that open it read the place `secrets
+    /// seal` wrote it to.
+    #[test]
+    fn every_command_takes_the_sealed_key_s_place() {
+        let at = |args: &[&str]| {
+            Cli::try_parse_from(std::iter::once("spoolframe-server").chain(args.iter().copied()))
+                .unwrap()
+                .credential
+        };
+        let custom = PathBuf::from("/srv/creds/spoolframe-master-key");
+        for args in [
+            &[
+                "secrets",
+                "seal",
+                "--credential",
+                "/srv/creds/spoolframe-master-key",
+            ][..],
+            &["--credential", "/srv/creds/spoolframe-master-key", "id"],
+            &[
+                "identity",
+                "phrase",
+                "--credential",
+                "/srv/creds/spoolframe-master-key",
+            ],
+            &[
+                "backup",
+                "out.zip",
+                "--credential",
+                "/srv/creds/spoolframe-master-key",
+            ],
+        ] {
+            assert_eq!(at(args), custom, "{args:?}");
+        }
+        assert_eq!(
+            at(&["id"]),
+            spoolframe_server::sealing::default_credential()
+        );
+    }
 
     /// A shutdown step that never ends is given up on after its limit,
     /// not waited for (review 2026-10-11 L34).

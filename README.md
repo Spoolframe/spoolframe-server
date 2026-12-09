@@ -24,6 +24,10 @@ Open the address from the log and enter the setup code to start the setup
 wizard.
 
 - The server runs as uid 1000 and keeps its state in `/var/lib/spoolframe`.
+- To run it as root (`--user 0`), the volume must belong to root: over a
+  folder another user owns, the server does not start. Either
+  `chown -R root:root` the folder, or run as its owner with
+  `--user <uid>:<gid>` (and `--group-add` for the GPU's render group).
 - Clients connect on UDP 7420. The web UI and admin API are on 7421.
 - The config is `/etc/spoolframe/server.ucl`. Mount your own file there to
   replace it, then `docker kill -s HUP spoolframe` to reload it. Live
@@ -77,6 +81,12 @@ setting on the running server.
 
 To back up the server, see
 [Backup and recovery](https://spoolframe.app/docs/backup-and-recovery/).
+
+The server keeps its secrets encrypted on disk under a master key.
+`secrets.sealing` says how that key is kept: sealed to the machine's TPM2
+or host key with `systemd-creds` (`auto`, once the server's key is saved,
+or `host`), or a plain file (`off`, and always without systemd). See
+[Configuration](https://spoolframe.app/docs/configuration/).
 
 ## AI agents (MCP)
 

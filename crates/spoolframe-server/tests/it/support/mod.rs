@@ -979,7 +979,7 @@ impl TestServer {
         dir: StateDir,
         options: ServerOptions,
     ) -> Result<Self, spoolframe_server::network::NetworkError> {
-        let key = identity::load_or_create(&dir).unwrap();
+        let key = identity::load_or_create(&dir, &Default::default()).unwrap();
         let server_id = identity::load_or_create_server_id(&dir).unwrap();
         let clock = options.clock.clone().unwrap_or_default();
         let store = Store::open(&dir).await.unwrap().with_clock(clock.clone());
@@ -2782,4 +2782,19 @@ pub fn admin_addr(config: &Path) -> std::net::SocketAddr {
     let start = text.find("listen = \"").unwrap() + "listen = \"".len();
     let end = start + text[start..].find('"').unwrap();
     text[start..end].parse().unwrap()
+}
+
+/// The secret kept in the file at `path`, under a state directory's
+/// `secrets/`: unwrapped (RFC-013) with that state directory's master
+/// key, as the server reads it.
+pub fn read_secret(path: &Path) -> String {
+    let state = path
+        .parent()
+        .and_then(Path::parent)
+        .expect("a file in a state directory's secrets/");
+    let name = path.file_name().unwrap().to_string_lossy();
+    spoolframe_server::config::secrets::Secrets::new(state)
+        .get(&name)
+        .unwrap()
+        .unwrap_or_default()
 }

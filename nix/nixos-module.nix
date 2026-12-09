@@ -184,6 +184,9 @@
       ${lib.optionalString (cfg.admin.trustedProxies != []) "trusted_proxies = ${quote cfg.admin.trustedProxies};"}
       ${lib.optionalString cfg.admin.notProxied "not_proxied = true;"}
     }
+    secrets {
+      sealing = ${quote cfg.secretSealing};
+    }
     transcode {
       ${lib.optionalString (cfg.transcode.gpus != null || oldSet) "gpus = ${quote (map gpuEntry gpus)};"}
       scratch_dir = "/var/cache/spoolframe/transcode";
@@ -225,6 +228,9 @@
     ''}
     ${cfg.extraConfig}
   '';
+  # The server as both units run it: the seal unit adds `secrets seal`,
+  # so the two never read different files or state directories.
+  serverCommand = "${cfg.package}/bin/spoolframe-server --config ${configFile} --state-dir ${utils.escapeSystemdExecArg cfg.stateDir}";
 
   # The admin CLI with this host's config, so `spoolframe user list` works
   # without remembering where the config is.
@@ -1008,6 +1014,41 @@ in {
       description = "Groups the server joins to read the media files.";
     };
 
+    secretSealing = lib.mkOption {
+      type = lib.types.enum ["auto" "host" "off"];
+      default = "auto";
+      description = ''
+        How the master key that wraps the server's secrets (its identity
+        key, its own relay's key, the tokens it keeps) is kept (RFC-013,
+        the server's `secrets.sealing`). `auto`: sealed with systemd-creds
+        to the TPM2 if there is one, else to the host key
+        (/var/lib/systemd/credential.secret), once the server's key has
+        been saved (a backup downloaded, or the recovery phrase confirmed
+        saved); a plain file until then. `host`: the host key, never the
+        TPM. `off`: a plain file, mode 0600, in the state directory: the
+        same protection as before. Never bound to PCRs, so kernel and
+        firmware updates do not stop the server starting.
+
+        The `spoolframe-seal` unit, run as root before each start of the
+        server, seals the key (to /etc/credstore.encrypted), puts it back
+        plain, and wraps secrets still in the clear; systemd gives the
+        sealed key to the server (`LoadCredentialEncrypted=`). A change
+        takes effect at the next start. Change away from the TPM before
+        replacing it: a sealed key opens only on the TPM it was sealed to,
+        and after that only a backup restores everything.
+
+        /etc/credstore.encrypted (the sealed key, and any earlier one kept
+        as `spoolframe-master-key.<time>.old`) and, for `host` or `auto`
+        without a TPM, /var/lib/systemd/credential.secret must persist
+        across boots: on an impermanent root, add both to what is kept.
+        Under `auto`, a store that cannot be written leaves the key plain,
+        with a warning, and so does a store (or, sealing to the host key,
+        /var/lib/systemd) on a file system kept in memory (tmpfs, ramfs),
+        where the sealed key would be gone at the next boot; under `host`
+        the seal unit fails then, and the server does not start.
+      '';
+    };
+
     extraConfig = lib.mkOption {
       type = lib.types.lines;
       default = "";
@@ -1123,6 +1164,54 @@ in {
     };
     users.groups.spoolframe = {};
 
+    # RFC-013: the master key sealed to this machine, or kept plain, as
+    # secretSealing says, before each start of the server. Sealing needs
+    # root (the TPM, the host key), and a service cannot start while it
+    # waits for its credential, so it is a unit of its own. The server's
+    # `secrets seal` acts as the state directory's owner there, and as
+    # root only on /etc/credstore.encrypted and systemd-creds' pipes. A
+    # first boot has no state directory yet: the server makes its key
+    # plain, and the next start seals it.
+    systemd.services.spoolframe-seal = {
+      description = "Seal the Spoolframe server's master key to this machine";
+      before = ["spoolframe.service"];
+      requiredBy = ["spoolframe.service"];
+      # Not ordered after tpm2.target: pulled in by a unit of
+      # multi-user.target, it held the whole boot of a machine without a
+      # TPM (the module's VM test never reached its shell). The unit runs
+      # after basic.target, by when the kernel has found a TPM there is;
+      # `auto` without one seals to the host key.
+      path = [config.systemd.package];
+      unitConfig = {
+        ConditionPathIsDirectory = cfg.stateDir;
+        RequiresMountsFor = [cfg.stateDir];
+      };
+      # Tried again a few times, a few seconds apart, before the server's
+      # start fails with it: a TPM whose device (/dev/tpmrm0) comes up a
+      # moment after the unit runs, at boot, opens on a later try. The
+      # server's start waits meanwhile: its job stays queued while a
+      # oneshot it requires restarts (systemd 244 and later).
+      startLimitBurst = 5;
+      startLimitIntervalSec = 120;
+      serviceConfig = {
+        Type = "oneshot";
+        Restart = "on-failure";
+        RestartSec = "3s";
+        # A TPM that does not answer, or anything else that hangs it,
+        # fails the start instead of holding the server for ever.
+        TimeoutStartSec = "2min";
+        ExecStart = "${serverCommand} secrets seal";
+        UMask = "0077";
+        PrivateNetwork = true;
+        PrivateTmp = true;
+        ProtectHome = true;
+        NoNewPrivileges = true;
+        ProtectKernelTunables = true;
+        ProtectKernelModules = true;
+        ProtectControlGroups = true;
+      };
+    };
+
     systemd.services.spoolframe = {
       description = "Spoolframe media server";
       wantedBy = ["multi-user.target"];
@@ -1135,7 +1224,7 @@ in {
       serviceConfig = {
         # The state directory quoted (G-13), as the CLI wrapper's is:
         # systemd splits on whitespace, and expands % and $.
-        ExecStart = "${cfg.package}/bin/spoolframe-server --config ${configFile} --state-dir ${utils.escapeSystemdExecArg cfg.stateDir}";
+        ExecStart = serverCommand;
         # `systemctl reload spoolframe` (PX-33): the server reads its
         # config file and runtime settings again, applies the live
         # settings, and detects the encoders again.
@@ -1151,6 +1240,12 @@ in {
         LoadCredential =
           lib.optional (cfg.plex.tokenFile != null) "plex-token:${cfg.plex.tokenFile}"
           ++ lib.imap0 (i: p: "oidc-${toString i}:${p.clientSecretFile}") cfg.auth.oidc;
+        # The master key, sealed by spoolframe-seal (RFC-013), opened by
+        # systemd into /run/credentials, which is in memory. Named
+        # without a path, systemd looks for it in /etc/credstore.encrypted
+        # and starts the server without it when it is not there: plain
+        # (secretSealing off, or auto before the key is saved).
+        LoadCredentialEncrypted = ["spoolframe-master-key"];
         # Also how the web UI's "Restart now" (P3-10) brings the server
         # back: with SPOOLFRAME_SUPERVISED it exits with 75 when asked to
         # restart, for systemd to start it again. Without it, the server

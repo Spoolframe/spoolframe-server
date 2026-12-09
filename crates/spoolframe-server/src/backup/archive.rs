@@ -11,11 +11,12 @@
 //! artwork, which the server makes again or which live outside the state
 //! directory.
 //!
-//! Secrets go in as they are on disk, protected by the backup's password
-//! alone. RFC-013 will wrap them on disk under a master key sealed to the
-//! machine; a backup must then hold them unwrapped ([`STATE_FILES`] is
-//! where they are read), and a restore wraps them again for the machine
-//! it lands on.
+//! Secrets go in unwrapped, protected by the backup's password alone. On
+//! disk they are wrapped under the master key (RFC-013,
+//! [`crate::sealing`]), sealed to the machine, which would open nothing
+//! anywhere else: the master key, its sealed credential and the wrapped
+//! files are never in a backup, and a restore wraps the secrets again
+//! under a new master key for the machine it lands on.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -108,6 +109,10 @@ pub enum BackupError {
     Exists(PathBuf),
     #[error("a backup is being made already; try again when it is done")]
     Busy,
+    #[error(transparent)]
+    Identity(#[from] crate::identity::IdentityError),
+    #[error(transparent)]
+    Sealing(#[from] crate::sealing::SealingError),
 }
 
 fn at(path: &Path) -> impl FnOnce(io::Error) -> BackupError + '_ {
@@ -210,18 +215,28 @@ impl Drop for WorkDir {
     }
 }
 
+/// What a backup reads the server's secrets with: the master key from
+/// `keys`, and the identity key's public half, when it is known already
+/// (else read from the key file).
+#[derive(Debug, Clone)]
+pub struct Secrets {
+    pub keys: crate::sealing::Keyring,
+    pub endpoint_id: Option<String>,
+}
+
 /// Make a backup of the server whose state is in `state_dir` at `out`,
 /// sealed under `password` with `params`. `out` is written under another
 /// name ([`Partial`]) and linked into place once whole, mode 0600, and
 /// never over a file that is there.
 pub async fn create(
     state_dir: &Path,
+    secrets: Secrets,
     out: &Path,
     password: Zeroizing<String>,
     params: KdfParams,
 ) -> Result<Made, BackupError> {
     let (partial, file) = Partial::new(out)?;
-    let made = create_into(state_dir, file, out, password, params).await?;
+    let made = create_into(state_dir, secrets, file, out, password, params).await?;
     partial.finish()?;
     Ok(made)
 }
@@ -245,7 +260,7 @@ impl Partial {
             .file_name()
             .map_or_else(|| "backup".to_owned(), |n| n.to_string_lossy().into_owned());
         let path = out.with_file_name(format!(".{name}.{}.partial", crate::random_hex(8)));
-        let file = crate::files::create_private(&path).map_err(at(&path))?;
+        let file = crate::files::create_private_where_asked(&path).map_err(at(&path))?;
         Ok((
             Self {
                 path,
@@ -285,16 +300,22 @@ impl Drop for Partial {
 /// whatever happens.
 pub async fn create_into(
     state_dir: &Path,
+    secrets: Secrets,
     file: File,
     path: &Path,
     password: Zeroizing<String>,
     params: KdfParams,
 ) -> Result<Made, BackupError> {
-    let key = crate::identity::load_existing(state_dir)
-        .map_err(|_| BackupError::NoKey(state_dir.to_owned()))?
-        .ok_or_else(|| BackupError::NoKey(state_dir.to_owned()))?;
-    let endpoint_id = key.public().to_string();
-    drop(key);
+    let Secrets { keys, endpoint_id } = secrets;
+    let endpoint_id = match endpoint_id {
+        Some(id) => id,
+        // A key that cannot be opened says why: a sealed master key this
+        // process was not given is not "no key".
+        None => crate::identity::load_existing(state_dir, &keys)?
+            .ok_or_else(|| BackupError::NoKey(state_dir.to_owned()))?
+            .public()
+            .to_string(),
+    };
     // The key first: it takes a second or so and 256 MiB, and nothing of
     // the server's is out in the clear yet while it does.
     let seal_key = tokio::task::spawn_blocking(move || {
@@ -353,7 +374,14 @@ pub async fn create_into(
             made_at: crate::store::now(),
             files: Vec::new(),
         };
-        let size = write_archive(file, &path, &files, manifest, seal_key)?;
+        // Once, for every secret.
+        let master = keys.find(&state_dir)?;
+        let open = |from: &Path, label: &str, bytes| match &master {
+            Some(master) => master.open(from, label, bytes),
+            // Nothing wrapped, or why it does not open.
+            None => keys.open(&state_dir, from, label, bytes),
+        };
+        let size = write_archive(file, &path, &files, manifest, seal_key, open)?;
         drop(work);
         Ok(Made { size, endpoint_id })
     })
@@ -423,20 +451,34 @@ pub(crate) async fn snapshot_database(state_dir: &Path, dest: &Path) -> Result<i
     Ok(migration.unwrap_or(0))
 }
 
+/// One file a backup holds: where it is read from, and, for a secret,
+/// what it is wrapped as on disk ([`crate::sealing`]), so it goes in
+/// unwrapped.
+struct Source {
+    path: PathBuf,
+    wrapped_as: Option<&'static str>,
+}
+
 /// What goes in, by its path in the state directory: the database's
 /// copy at `db`, and the rest from `state_dir`. Only regular files: a
-fn files_of(state_dir: &Path, db: &Path) -> Result<BTreeMap<String, PathBuf>, BackupError> {
 /// link in the secrets could point anywhere. The identity key must be
 /// there. What each secret is wrapped as follows from where it is, in
 /// the one pass that lists it: a secret made meanwhile never goes in
 /// still wrapped.
+fn files_of(state_dir: &Path, db: &Path) -> Result<BTreeMap<String, Source>, BackupError> {
     let mut files = BTreeMap::new();
-    files.insert(DB_FILE.to_owned(), db.to_owned());
+    files.insert(
+        DB_FILE.to_owned(),
+        Source {
+            path: db.to_owned(),
+            wrapped_as: None,
+        },
+    );
     for name in STATE_FILES {
         let path = state_dir.join(name);
-        if regular(&path)? {
-            files.insert(name.to_owned(), path);
+        if crate::files::regular_file(&path).map_err(at(&path))? {
             let wrapped_as = crate::sealing::label_of(name);
+            files.insert(name.to_owned(), Source { path, wrapped_as });
         } else if name == KEY_FILE {
             return Err(BackupError::NoKey(state_dir.to_owned()));
         }
@@ -454,24 +496,23 @@ fn files_of(state_dir: &Path, db: &Path) -> Result<BTreeMap<String, PathBuf>, Ba
                 continue;
             };
             // A secret's partial write (`.<name>.<pid>.<n>.new`).
-            if !plain_name(&name) || !regular(&entry.path())? {
+            if !plain_name(&name)
+                || !crate::files::regular_file(&entry.path()).map_err(at(&dir_path))?
+            {
                 continue;
             }
-            files.insert(format!("{dir}/{name}"), entry.path());
             let path = format!("{dir}/{name}");
             let wrapped_as = crate::sealing::label_of(&path);
+            files.insert(
                 path,
+                Source {
+                    path: entry.path(),
+                    wrapped_as,
+                },
+            );
         }
     }
     Ok(files)
-}
-
-fn regular(path: &Path) -> Result<bool, BackupError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => Ok(meta.is_file()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(at(path)(e)),
-    }
 }
 
 /// A file name a backup holds: one component, not hidden.
@@ -528,12 +569,19 @@ fn copy_buffer() -> Zeroizing<Vec<u8>> {
 /// compress.
 const STORED_DIR: &str = "images/";
 
+/// The backup, written to `file`: each of `files`, a secret opened with
+/// `open`, and the manifest last.
 fn write_archive(
     file: File,
     partial: &Path,
-    files: &BTreeMap<String, PathBuf>,
+    files: &BTreeMap<String, Source>,
     mut manifest: Manifest,
     key: SealKey,
+    open: impl Fn(
+        &Path,
+        &str,
+        Zeroizing<Vec<u8>>,
+    ) -> Result<Zeroizing<Vec<u8>>, crate::sealing::SealingError>,
 ) -> Result<u64, BackupError> {
     let zip_error = |e: zip::result::ZipError| BackupError::Io {
         path: partial.to_owned(),
@@ -555,15 +603,22 @@ fn write_archive(
         .large_file(true);
     let kept = stored.large_file(true);
     let mut buf = copy_buffer();
-    for (path, from) in files {
+    for (path, source) in files {
         let options = if path.starts_with(STORED_DIR) {
             kept
         } else {
             deflated
         };
+        let from = &source.path;
         inner.start_file(path, options).map_err(zip_error)?;
-        let mut source = File::open(from).map_err(at(from))?;
-        let (size, hash) = copy_hashed(&mut source, &mut inner, &mut buf).map_err(|e| match e {
+        let copied = match source.wrapped_as {
+            // A secret: small, opened in memory, and in the clear only
+            // there and inside the seal.
+            Some(label) => {
+                let bytes = crate::files::read_private(from, None)
+                    .and_then(|bytes| bytes.ok_or_else(|| io::ErrorKind::NotFound.into()))
+                    .map_err(at(from))?;
+                let plain = open(from, label, bytes)?;
                 // The manifest names the key the archive holds, these
                 // bytes: one that differs (replaced while the server ran)
                 // would make a backup no restore opens.
@@ -579,6 +634,14 @@ fn write_archive(
                         });
                     }
                 }
+                copy_hashed(&mut plain.as_slice(), &mut inner, &mut buf)
+            }
+            None => {
+                let mut file = File::open(from).map_err(at(from))?;
+                copy_hashed(&mut file, &mut inner, &mut buf)
+            }
+        };
+        let (size, hash) = copied.map_err(|e| match e {
             CopyError::Read(e) => at(from)(e),
             CopyError::Write(e) => at(partial)(e),
         })?;
@@ -803,6 +866,27 @@ mod tests {
             "spoolframe.db-wal",
         ] {
             assert!(!allowed(path), "{path}");
+        }
+    }
+
+    /// Each file the sealing lists as a secret goes into a backup opened,
+    /// as what it is wrapped as: the two lists never drift apart.
+    #[tokio::test]
+    async fn every_secret_the_sealing_lists_goes_in_unwrapped() {
+        let tmp = spoolframe_test_dir::TestDir::new("spoolframe-backup-secret-list").await;
+        let dir = tmp.as_ref();
+        let keys = crate::sealing::Keyring::default();
+        crate::identity::load_or_create(dir, &keys).unwrap();
+        crate::identity::load_or_create_at(dir, RELAY_KEY_FILE, &keys).unwrap();
+        crate::config::secrets::Secrets::new(dir)
+            .set("plex-token", "abc")
+            .unwrap();
+        let files = files_of(dir, &dir.join("copy.db")).unwrap();
+        let listed = crate::sealing::secret_files(dir).unwrap();
+        assert_eq!(listed.len(), 3);
+        for (path, label) in listed {
+            let name = path.strip_prefix(dir).unwrap().to_str().unwrap();
+            assert_eq!(files[name].wrapped_as, Some(label), "{name}");
         }
     }
 

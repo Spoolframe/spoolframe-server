@@ -94,9 +94,69 @@ pub fn sheet_rows(words: &[String]) -> Vec<Vec<(usize, String)>> {
         .collect()
 }
 
+/// The banner's line while sealing waits for the key to be saved
+/// (RFC-013).
+pub const SEALING_WAITS: &str = "Until then, the server's secrets are not sealed to this machine.";
+
+/// How the server's secrets are kept on disk (RFC-013), for the Server
+/// page: what is in use, and a line under it.
+pub fn sealing_line(sealing: spoolframe_admin_api::SecretSealing) -> (&'static str, &'static str) {
+    use spoolframe_admin_api::SecretSealing as S;
+    match sealing {
+        S::Tpm2 => (
+            "Sealed to the TPM",
+            "A copied state directory or disk does not open elsewhere.",
+        ),
+        S::Host => (
+            "Sealed to the host key",
+            "A copied state directory does not open elsewhere; a whole disk does.",
+        ),
+        S::Systemd => (
+            "Sealed by systemd",
+            "The master key is given to the server by systemd.",
+        ),
+        S::Off => (
+            "Not sealed",
+            "The master key is a file beside the secrets, as secrets.sealing = off asks.",
+        ),
+        S::WaitingForKeySaved => (
+            "Not sealed yet",
+            "Sealed to this machine at the start after the server's key is saved.",
+        ),
+        S::NextStart => (
+            "Sealed at the next start",
+            "The master key is a file until then.",
+        ),
+        S::NoSystemd => (
+            "Not sealed",
+            "Without systemd the master key is a file beside the secrets: encrypt the disk.",
+        ),
+        _ => ("Unknown", ""),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_way_of_keeping_the_secrets_has_its_line() {
+        use spoolframe_admin_api::SecretSealing as S;
+        for sealing in [
+            S::Tpm2,
+            S::Host,
+            S::Systemd,
+            S::Off,
+            S::WaitingForKeySaved,
+            S::NextStart,
+            S::NoSystemd,
+        ] {
+            let (said, line) = sealing_line(sealing);
+            assert_ne!(said, "Unknown", "{sealing:?}");
+            assert!(!line.is_empty(), "{sealing:?}");
+        }
+        assert_eq!(sealing_line(S::WaitingForKeySaved).0, "Not sealed yet");
+    }
 
     #[test]
     fn an_own_password_needs_twelve_characters_typed_twice() {

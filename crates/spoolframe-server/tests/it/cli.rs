@@ -1700,7 +1700,7 @@ async fn signing_in_with_plex_from_the_cli_keeps_the_server_s_own_token() {
     assert!(printed.contains("allow Spoolframe"), "{printed}");
     assert!(!printed.contains("tok-tower"), "{printed}");
     let kept =
-        std::fs::read_to_string(config.with_file_name("state").join("secrets/plex-token")).unwrap();
+        crate::support::read_secret(&config.with_file_name("state").join("secrets/plex-token"));
     assert_eq!(kept, "tok-tower");
     let servers = ran(&config, &["plex", "servers"], &admin);
     assert_eq!(servers.trim(), "plex  Tower  reachable  token set");

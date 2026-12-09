@@ -11,10 +11,13 @@
 //! backup file is open ([`super::owner::AsOwner`]): the directory is
 //! theirs to fill with links, and what is written is then theirs.
 //!
-//! RFC-013 will wrap the secrets on disk under a master key sealed to
-//! this machine. A restore must then make a new master key here and
-//! wrap the restored secrets with it before the rename, in the staging
-//! directory, and so run as root where sealing is on.
+//! The backup holds the secrets unwrapped (RFC-013). They are wrapped in
+//! the staging directory, before anything is moved, under a new master
+//! key kept there in the clear (`master.key`): the restore runs as the
+//! state directory's owner and never calls `systemd-creds`, which needs
+//! root. Where sealing is on, the next start seals the new key to this
+//! machine (`spoolframe-server secrets seal`, the NixOS module's one-shot
+//! unit), in place of whatever sealed key was there before.
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -98,6 +101,8 @@ pub enum RestoreError {
     NewerServer { theirs: i64, ours: i64 },
     #[error(transparent)]
     Backup(#[from] BackupError),
+    #[error(transparent)]
+    Sealing(#[from] crate::sealing::SealingError),
     #[error(transparent)]
     CutOff(LockError),
     #[error("{path}: {source}")]
@@ -376,11 +381,6 @@ fn entries(dir: &Path, skip: &[&str]) -> io::Result<Vec<std::ffi::OsString>> {
     Ok(names)
 }
 
-/// `dir`'s renames on disk.
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
-}
-
 fn restore_into(
     backup: File,
     file: &Path,
@@ -399,9 +399,8 @@ fn restore_into(
             ours,
         });
     }
-    // RFC-013: the restored secrets get wrapped here, in the staging
-    // directory, under a new master key sealed to this machine.
     staged_database(staging.path(), &manifest)?;
+    crate::sealing::wrap_under_new_key(staging.path())?;
     // On disk before any is moved into place.
     for entry in &manifest.files {
         let path = staging.path().join(&entry.path);
@@ -470,7 +469,7 @@ fn restore_into(
             .iter()
             .rev()
             .all(|(from, to)| fs::rename(to, from).is_ok());
-        let _ = sync_dir(state_dir);
+        let _ = crate::files::sync_dir(state_dir);
         if undone {
             if let Some(aside) = &aside {
                 let _ = fs::remove_dir(aside);
@@ -489,9 +488,9 @@ fn restore_into(
             undone,
         });
     }
-    sync_dir(state_dir).map_err(at(state_dir))?;
+    crate::files::sync_dir(state_dir).map_err(at(state_dir))?;
     if let Some(aside) = &aside {
-        sync_dir(aside).map_err(at(aside))?;
+        crate::files::sync_dir(aside).map_err(at(aside))?;
     }
     // Every move on disk: the restore is done, and nothing to put back.
     fs::remove_file(&journal_path).map_err(at(&journal_path))?;

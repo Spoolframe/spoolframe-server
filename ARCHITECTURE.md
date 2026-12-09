@@ -28,6 +28,7 @@ are later additions to §24.
 | Portable users | §42–§49, §54 |
 | Sharing | §50–§53, §55, §59 |
 | Licensing | §56, §57 |
+| Backup and secrets at rest | §61, §62 |
 | Summaries and rules | §38, §39, §58, §60 |
 | Build order | §37 |
 
@@ -1451,10 +1452,10 @@ the state directory's owner (setresuid, saved id root) once the files
 root named are open, so links the server's user plants there lead
 nowhere they could not reach already.
 
-**Secrets go in unwrapped,** protected by the backup's password alone.
-When RFC-013 wraps them on disk under a master key sealed to the
-machine, a backup still holds them unwrapped, and a restore wraps them
-again for the machine it lands on.
+**Secrets go in unwrapped,** protected by the backup's password alone
+(§62). A backup never holds the master key, its sealed credential or the
+wrapped files, which open nothing on another machine; a restore wraps
+the secrets again under a new master key for the machine it lands on.
 
 **The recovery phrase** is the 32-byte identity key as 24 words of
 BIP-39's English list, packed 11 bits a word as BIP-39 packs them, but
@@ -1473,6 +1474,76 @@ would need a new call on both the server and the apps.
 downloaded or an admin confirms the phrase is saved. The database keeps
 when this happened, by the key's public half, so a new identity brings
 the banner back.
+
+## 62. Server Secrets Sealed at Rest
+
+RFC-013. **One master key wraps every server secret** in the state
+directory: the identity key (`endpoint.key`), the own relay's key
+(`relay.key`) and each token under `secrets/` (`crate::sealing`). A
+wrapped file is `\0SFW`, version 1, a random 12-byte nonce, and the
+AES-256-GCM-SIV (aws-lc-rs) ciphertext and tag; the associated data is
+the header and the file's label (`endpoint.key`, `relay.key`, or
+`secrets` for every token, which keeps a token's rename possible). Keys
+in memory are `Zeroizing`.
+
+**The wrapped identity key keeps the name `endpoint.key`.** A server
+older than RFC-013 reads exactly 32 bytes there; the wrapped file is 65,
+so that server refuses to start instead of finding no key and making a
+new identity, which would break every app's pin. A plain 32-byte key, an
+older server's, is still read, and wrapped at the next start.
+
+**The master key** (`SFMK`, version, what it was sealed to, 32 bytes) is
+kept one of two ways:
+
+- **Plain**, `master.key` in the state directory, mode 0600:
+  `secrets.sealing = off`; without systemd; and under `auto` until the
+  server's key is saved (RFC-012's `identity_key_saved`), so nobody is
+  sealed without a way back.
+- **Sealed** by `systemd-creds` to the TPM2 if there is one, else to the
+  host key, in `/etc/credstore.encrypted/spoolframe-master-key`, and
+  given to the server by `LoadCredentialEncrypted=spoolframe-master-key`
+  in the RAM-only `/run/credentials`. Named without a path, a missing
+  credential does not stop the unit. **No PCR binding:** the key is
+  `--with-key=tpm2` or `host`, never `auto`, which would also bind a
+  signed PCR policy when `/etc/systemd/tpm2-pcr-public-key.pem` exists.
+
+A plain `master.key` always wins over a sealed one: it is the newer (a
+restore's, or sealing turned off), and the next seal replaces the old.
+
+**Sealing needs root** and the server runs as its own user, so a
+separate step does it: `spoolframe-server secrets seal`, the NixOS
+module's `spoolframe-seal` one-shot unit, ordered before
+`spoolframe.service` and required by it. It reads `secrets.sealing`,
+seals the key (or puts it back plain), and wraps what is still in the
+clear. Root and the state directory's owner take turns (§61's
+`AsOwner`): root touches only its credential store and `systemd-creds`'
+pipes; everything in the state directory is done as its owner, so root
+never follows a link the server's user planted. A restore and `identity
+restore` stay the owner's, never call `systemd-creds`, and leave a new
+plain master key for the next seal. A command run as root from a shell
+opens the sealed key the same way before it acts as the owner. One
+classification in `main.rs` (`Command::access`) decides, per command,
+what runs as root and what as the owner, and the owner is entered once,
+before dispatch; a root step after that (a backup file root named) is an
+explicit `as_root`. As a last guard, root refuses to make a private file
+or directory in a directory it does not own.
+
+**At start**, under the state lock and before the identity is loaded,
+the server refuses a key, master key or token file (0600) or a
+`secrets/` directory (0700) others can read, finds the master key,
+checks that it opens `endpoint.key`, and wraps what is in the clear.
+**Wrapped files and no master key stop it**: no master key and no
+identity are ever made in their place. The error says that a backup
+restores everything and the recovery phrase the identity alone.
+
+| Setup | Protects against | Does not protect against |
+|---|---|---|
+| With a TPM | a copied state directory, a copied or stolen disk | root on this machine, another system booted on it |
+| Without a TPM | a copy of the state directory alone | a stolen disk or a whole-system copy: the host key is on it |
+| Docker, or no systemd | nothing new | the master key is a plain file beside the data |
+
+The own relay's ACME certificate keys (`relay-acme/`) are not wrapped:
+iroh-relay keeps them through its own directory cache.
 
 ## 60. Final Architectural Summary
 

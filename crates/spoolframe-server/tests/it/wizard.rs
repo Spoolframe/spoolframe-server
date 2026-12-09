@@ -249,7 +249,7 @@ async fn signing_in_with_plex_keeps_the_token_and_never_hands_it_out() {
     // Kept as the secret, and used for the account's own server, as
     // plex.tv lists it: never for a URL the account does not reach
     // (PX-09 B-2).
-    let secret = std::fs::read_to_string(dir.as_ref().join("secrets/plex-token")).unwrap();
+    let secret = crate::support::read_secret(&dir.as_ref().join("secrets/plex-token"));
     assert_eq!(secret, "tok-123");
     let port = pms.address().port();
     Mock::given(method("GET"))
@@ -492,7 +492,7 @@ async fn after_signing_in_with_plex_the_wizard_offers_the_account_s_servers_with
     assert!(probed.reachable, "{probed:?}");
     // Chosen: that token is the one kept.
     root.plex_account_token_use(lan).await.unwrap();
-    let secret = std::fs::read_to_string(dir.as_ref().join("secrets/plex-token")).unwrap();
+    let secret = crate::support::read_secret(&dir.as_ref().join("secrets/plex-token"));
     assert_eq!(secret, "tok-tower");
     // The account does not reach this one.
     assert_eq!(
@@ -551,7 +551,7 @@ async fn signing_in_with_plex_to_add_another_server_takes_its_own_token_and_keep
         }
     );
     // The first server keeps its token.
-    let first = std::fs::read_to_string(dir.as_ref().join("secrets/plex-token")).unwrap();
+    let first = crate::support::read_secret(&dir.as_ref().join("secrets/plex-token"));
     assert_eq!(first, "tok-first");
     assert!(root.plex_status().await.unwrap().reachable);
 
@@ -566,13 +566,12 @@ async fn signing_in_with_plex_to_add_another_server_takes_its_own_token_and_keep
     let added = root.plex_server_add(lan, None).await.unwrap();
     assert_eq!(added.name, "Cabin");
     assert!(added.status.reachable, "{:?}", added.status);
-    let kept = std::fs::read_to_string(
-        dir.as_ref()
+    let kept = crate::support::read_secret(
+        &dir.as_ref()
             .join(format!("secrets/plex-token-{}", added.id)),
-    )
-    .unwrap();
+    );
     assert_eq!(kept, "tok-cabin");
-    let first = std::fs::read_to_string(dir.as_ref().join("secrets/plex-token")).unwrap();
+    let first = crate::support::read_secret(&dir.as_ref().join("secrets/plex-token"));
     assert_eq!(first, "tok-first");
 }
 
@@ -658,7 +657,7 @@ async fn signing_in_with_plex_on_a_server_s_token_row_keeps_its_own_token() {
         ),
         error_code::NOT_CONFIGURED
     );
-    let kept = std::fs::read_to_string(dir.as_ref().join("secrets/plex-token")).unwrap();
+    let kept = crate::support::read_secret(&dir.as_ref().join("secrets/plex-token"));
     assert_eq!(kept, "tok-tower");
     assert!(root.plex_status().await.unwrap().reachable);
     let shown = serde_json::to_string(&root.libraries().await.unwrap()).unwrap();

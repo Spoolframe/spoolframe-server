@@ -57,6 +57,8 @@
   # PX-49: the HTTP playback port's failed assertions, and what it opens.
   httpFailed = httpPlayback: map (a: a.message) (lib.filter (a: !a.assertion && lib.hasPrefix "services.spoolframe.httpPlayback" a.message) (evaluatedWith {inherit httpPlayback;}).config.assertions);
   firewall = httpPlayback: (evaluatedWith {inherit httpPlayback;}).config.networking.firewall;
+  # RFC-013: the units with secretSealing set.
+  sealedWith = secretSealing: (evaluatedWith {inherit secretSealing;}).config.systemd.services;
   publicUrl = "https://media.example.org";
   # The relay module evaluated with `settings` set (P6-04, P6-07).
   relayWith = settings:
@@ -320,5 +322,31 @@ in
   assert check "an HTTP playback listen address that is a name is refused" (httpFailed {listen = "media:7422";} != []);
   assert check "opening an HTTP playback port that is off is refused" (httpFailed {openFirewall = true;} != []);
   assert check "an HTTP playback port set alone is accepted" (httpFailed {listen = "0.0.0.0:7422";} == []);
+  assert check "secretSealing is auto by default" (lib.hasInfix ''sealing = "auto";'' (rendered {}));
+  assert check "secretSealing is written as secrets.sealing" (lib.hasInfix ''sealing = "host";'' (rendered {secretSealing = "host";}));
+  assert check "the seal unit runs as root before the server, which needs it" (let
+    seal = (sealedWith "auto").spoolframe-seal;
+  in
+    seal.serviceConfig.Type == "oneshot"
+    && !(seal.serviceConfig ? User)
+    && lib.elem "spoolframe.service" seal.before
+    && lib.elem "spoolframe.service" seal.requiredBy
+    && lib.hasSuffix "secrets seal" seal.serviceConfig.ExecStart);
+  assert check "the seal unit waits for the state directory's mount, never for tpm2.target, and gives up in time" (let
+    seal = (sealedWith "auto").spoolframe-seal;
+  in
+    !(lib.elem "tpm2.target" seal.after)
+    && !(lib.elem "tpm2.target" seal.wants)
+    && lib.elem "/var/lib/spoolframe" seal.unitConfig.RequiresMountsFor
+    && seal.serviceConfig.TimeoutStartSec == "2min");
+  assert check "the seal unit is tried again a few times, a few seconds apart, before the server's start fails" (let
+    seal = (sealedWith "auto").spoolframe-seal;
+  in
+    seal.serviceConfig.Restart == "on-failure"
+    && seal.serviceConfig.RestartSec == "3s"
+    && seal.startLimitBurst == 5
+    && seal.startLimitIntervalSec == 120);
+  assert check "the seal unit is there with sealing off, to put a sealed key back plain" ((sealedWith "off") ? spoolframe-seal);
+  assert check "the server is given the sealed key by name, which is not fatal when missing" ((sealedWith "off").spoolframe.serviceConfig.LoadCredentialEncrypted == ["spoolframe-master-key"]);
   assert check "the relay's memory is bounded" ((relayWith {}).systemd.services.spoolframe-relay.serviceConfig.MemoryMax == "1G");
     pkgs.runCommand "spoolframe-module-assertions" {} "touch $out"

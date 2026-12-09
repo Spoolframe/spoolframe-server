@@ -55,6 +55,47 @@ pub(crate) async fn mark_key_saved(
     Ok(())
 }
 
+/// Whether `conn`'s database has the table of saved keys: one an older
+/// server left has not.
+async fn has_table(conn: &mut sqlx::SqliteConnection) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master \
+         WHERE type = 'table' AND name = 'identity_key_saved')",
+    )
+    .fetch_one(conn)
+    .await
+}
+
+/// Whether the key `endpoint_id` was saved, through a connection of its
+/// own (`secrets seal`, with the server stopped): a database without the
+/// table says not.
+pub(crate) async fn key_saved_conn(
+    conn: &mut sqlx::SqliteConnection,
+    endpoint_id: &str,
+) -> Result<bool, sqlx::Error> {
+    if !has_table(conn).await? {
+        return Ok(false);
+    }
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM identity_key_saved WHERE endpoint_id = ?1)")
+        .bind(endpoint_id)
+        .fetch_one(conn)
+        .await
+}
+
+/// [`mark_key_saved`] through a connection of its own (the backup CLI);
+/// a database an older server left, without the table, is left as it is.
+pub(crate) async fn mark_key_saved_if_table(
+    conn: &mut sqlx::SqliteConnection,
+    endpoint_id: &str,
+    by: SavedBy,
+    now: i64,
+) -> Result<(), sqlx::Error> {
+    if has_table(conn).await? {
+        mark_key_saved(conn, endpoint_id, by, now).await?;
+    }
+    Ok(())
+}
+
 /// How long "Later" hides the banner for an admin: 7 days.
 pub const LATER_SECS: i64 = 7 * 24 * 60 * 60;
 

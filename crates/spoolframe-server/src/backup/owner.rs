@@ -10,7 +10,7 @@ use std::path::Path;
 
 /// Who owns `state_dir`, or the nearest directory above it that exists:
 /// the user a command acts as there.
-fn owner_of(state_dir: &Path) -> io::Result<(u32, u32)> {
+pub(crate) fn owner_of(state_dir: &Path) -> io::Result<(u32, u32)> {
     let mut at = state_dir;
     loop {
         match std::fs::metadata(at) {
@@ -22,6 +22,48 @@ fn owner_of(state_dir: &Path) -> io::Result<(u32, u32)> {
             Err(e) => return Err(e),
         }
     }
+}
+
+/// Refuse to run the server as root on a state directory another user
+/// owns (or, where it is not made yet, the nearest directory above it
+/// that is): a Docker volume of uid 1000 under `--user 0`, say. Root
+/// makes nothing in another user's directory, so such a server would
+/// fail part way into its start, on whatever file it made first. Checked
+/// first, before anything touches the state directory. The message says
+/// both ways out.
+pub fn refuse_root_server(state_dir: &Path) -> Result<(), String> {
+    if !crate::files::is_root() {
+        return Ok(());
+    }
+    let (uid, gid) = owner_of(state_dir)
+        .map_err(|e| format!("cannot tell who owns {}: {e}", state_dir.display()))?;
+    match root_server_refusal(0, (uid, gid), state_dir) {
+        Some(refused) => Err(refused),
+        None => Ok(()),
+    }
+}
+
+/// Why a server run as `euid` does not start on `state_dir`, which user
+/// and group `owner` own: only root, over a directory not root's.
+pub(crate) fn root_server_refusal(
+    euid: u32,
+    (uid, gid): (u32, u32),
+    state_dir: &Path,
+) -> Option<String> {
+    if euid != 0 || uid == 0 {
+        return None;
+    }
+    let dir = state_dir.display();
+    Some(format!(
+        "the server runs as root, and its state directory {dir} (or the folder it is to be \
+         made in) belongs to user {uid}, group {gid}. Root makes nothing in another user's \
+         folder, so the server stops here and changes nothing. Do one of these:\n\
+         - To keep the server running as root, give the folder to root: \
+         `chown -R root:root {dir}`.\n\
+         - Or run the server as the folder's owner: in Docker, `--user {uid}:{gid}`, and for a \
+         GPU at /dev/dri add the render node's group with `--group-add` (often `render`); \
+         under systemd, `User=` and `Group=`."
+    ))
 }
 
 /// `state_dir` as root may act on it: its real path, no link in it, and
@@ -103,14 +145,32 @@ fn check(result: libc::c_int) -> io::Result<()> {
 
 impl AsOwner {
     pub fn enter(state_dir: &Path) -> io::Result<Self> {
-        // SAFETY: geteuid(2) only reads the process's effective user id.
-        if unsafe { libc::geteuid() } != 0 {
+        if !crate::files::is_root() {
             return Ok(Self(None));
         }
         let (uid, gid) = owner_of(state_dir)?;
         if uid == 0 {
             return Ok(Self(None));
         }
+        Self::enter_ids(uid, gid)
+    }
+
+    /// `f` run as root, as this process was before it acted as the
+    /// owner; then the owner again. For what root was asked to read or
+    /// write outside the state directory (a backup file).
+    pub fn as_root<T>(&mut self, f: impl FnOnce() -> T) -> io::Result<T> {
+        if self.0.is_none() {
+            return Ok(f());
+        }
+        // SAFETY: reads only.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        self.leave();
+        let done = f();
+        *self = Self::enter_ids(uid, gid)?;
+        Ok(done)
+    }
+
+    fn enter_ids(uid: libc::uid_t, gid: libc::gid_t) -> io::Result<Self> {
         let saved = saved()?;
         // Groups first, then the group, then the user: each needs root.
         // SAFETY: setgroups(2) with no groups reads no memory.
@@ -175,6 +235,30 @@ fn saved() -> io::Result<Saved> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A server run as root over a folder of uid 1000 stops, and says
+    /// both ways out: give the folder to root, or run as its owner.
+    #[test]
+    fn root_over_another_user_s_folder_is_refused_naming_both_fixes() {
+        let dir = std::path::Path::new("/var/lib/spoolframe");
+        let refused = super::root_server_refusal(0, (1000, 100), dir).expect("refused");
+        assert!(
+            refused.contains("chown -R root:root /var/lib/spoolframe"),
+            "{refused}"
+        );
+        assert!(refused.contains("--user 1000:100"), "{refused}");
+        assert!(refused.contains("--group-add"), "{refused}");
+        assert!(!refused.contains("run as root"), "{refused}");
+    }
+
+    /// Root over its own folder, and anyone but root, start.
+    #[test]
+    fn root_over_its_own_folder_and_a_user_over_any_start() {
+        let dir = std::path::Path::new("/var/lib/spoolframe");
+        assert_eq!(super::root_server_refusal(0, (0, 0), dir), None);
+        assert_eq!(super::root_server_refusal(1000, (0, 0), dir), None);
+        assert_eq!(super::root_server_refusal(1000, (1000, 100), dir), None);
+    }
     use super::*;
 
     #[tokio::test]
@@ -211,8 +295,7 @@ mod tests {
     /// Run as anyone but root, nothing changes.
     #[tokio::test]
     async fn acting_as_the_owner_is_nothing_but_for_root() {
-        // SAFETY: reads only.
-        if unsafe { libc::geteuid() } == 0 {
+        if crate::files::is_root() {
             return;
         }
         let tmp = spoolframe_test_dir::TestDir::new("spoolframe-owner-plain").await;

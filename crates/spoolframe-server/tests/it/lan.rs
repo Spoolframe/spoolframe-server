@@ -304,6 +304,14 @@ async fn a_new_key_with_a_saved_server_id_is_an_identity_change() {
         server_id.as_str(),
     )
     .unwrap();
+    // A key of its own beside the id: a start makes no key beside an id.
+    spoolframe_server::identity::write_key(
+        &dir,
+        spoolframe_server::identity::KEY_FILE,
+        &iroh::SecretKey::generate(),
+        &Default::default(),
+    )
+    .unwrap();
     let second = TestServer::start_with(dir, on_lan("Home Media")).await;
     let new = second.server.id().to_string();
     let changed = SdkError::IdentityChanged {

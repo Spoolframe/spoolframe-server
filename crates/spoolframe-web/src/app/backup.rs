@@ -34,6 +34,10 @@ pub(super) fn BackupBanner() -> Element {
         .read()
         .as_ref()
         .is_some_and(|n| n.as_ref().is_ok_and(|n| n.show));
+    let sealing_waits = nudge
+        .read()
+        .as_ref()
+        .is_some_and(|n| n.as_ref().is_ok_and(|n| n.sealing_waits));
     if !show || saved_here() || later() {
         return rsx! {};
     }
@@ -43,6 +47,7 @@ pub(super) fn BackupBanner() -> Element {
             span {
                 b { "Back up your server's key. " }
                 "Without it, a failed disk or machine means every app has to pair again."
+                if sealing_waits { " {crate::backup::SEALING_WAITS}" }
             }
             Link { to: Route::BackupPage {}, "Back up" }
             Link { to: Route::RecoverySheet {}, "Show recovery phrase" }

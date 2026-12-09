@@ -891,7 +891,7 @@ async fn a_sign_in_provider_s_client_secret_is_kept_as_a_secret() {
         .await
         .unwrap();
     let kept = dir.as_ref().join("secrets").join("oidc-pocket-id");
-    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "s3cr3t-client");
+    assert_eq!(crate::support::read_secret(&kept), "s3cr3t-client");
     assert_eq!(
         std::fs::metadata(&kept).unwrap().permissions().mode() & 0o777,
         0o600

@@ -2,10 +2,132 @@
 
 ## Unreleased
 
+- **BREAKING, relay: `relay run` and `relay id` refuse a server's state
+  directory** (one with `spoolframe.db`). A relay keeps a directory of
+  its own: its master key, lock and sealing are that directory's. A
+  setup that gave the relay the server's directory must give it a
+  folder of its own (`--state-dir`; the NixOS module already uses
+  `/var/lib/spoolframe-relay`); the relay makes a new key there, so put
+  its `relay id` in the server's `network.own_relays`. The relay also
+  holds the directory's lock while it finds or makes its keys.
+- Changed, NixOS: the `spoolframe-seal` unit is tried again on failure,
+  3 s apart, up to 5 starts in 2 minutes, before the server's start
+  fails with it: a TPM that comes up a moment late at boot no longer
+  stops the server. `secrets seal` under `off`, with no sealed key to
+  take out of use, does nothing and succeeds, so a state directory under
+  a folder that is not root's alone no longer fails the unit.
+- Changed, server: `secrets seal` never seals the master key into a
+  directory kept in memory (tmpfs, ramfs): `/etc/credstore.encrypted`,
+  or, sealing to the host key, `/var/lib/systemd`. On an impermanent
+  root that does not keep them, the sealed key would be gone at the next
+  boot, with every secret. Under `auto` the key stays plain, with a
+  warning; under `host` the seal unit fails and says which directory to
+  keep.
+- **BREAKING, server: run as root, the server does not start on a state
+  directory another user owns.** A 0.20 setup that ran the server as
+  root (Docker `--user 0`) over a volume of uid 1000 now stops at once,
+  before it changes anything, and says what to do. Either keep running
+  as root and give the folder to root (`chown -R root:root <dir>`), or
+  run the server as the folder's owner (Docker `--user <uid>:<gid>`,
+  with `--group-add` for the GPU's render group at `/dev/dri`).
+- **Changed, server: the server makes a new identity only in a new
+  state directory.** If `endpoint.key` is gone but the state directory
+  has a server id or a database with users, the server does not start:
+  it makes no key and no master key, and says how to go on: restore a
+  backup (`spoolframe-server restore`), restore the key from the
+  recovery phrase (`spoolframe-server identity restore`), or keep the
+  data under a new identity (`identity new --replace`). `id` and
+  `fingerprint` refuse the same way. Before, the server made a new key,
+  and every app that paired refused the server.
+- Added, server: `spoolframe-server identity new --replace`, run with the
+  server stopped, gives the server a new identity key and keeps its
+  data and its server id. The old key is kept beside it, never removed;
+  secrets that cannot be opened without the old master key are kept in
+  `unsealable-<time>/`, and a new master key is made. The new key is
+  not saved yet, so the backup banner comes back. Apps ask to approve
+  the new identity, and paired servers must pair again. Without
+  `--replace` it changes nothing.
+- Fixed, server: `identity restore --replace` puts the new key and
+  server id in place in one step. Before, a crash between removing the
+  old key and writing the new one left no key.
+- Fixed, server: a restore cut off part way, whose putting back was cut
+  off too, is put back whole at the next start. Before, the old key and
+  database could be lost.
+
 - **Back up your server's key now.** Until it is saved, admins see a
   banner in the web UI. A backup, or the recovery phrase confirmed as
   saved, clears it. Sealing the server's secrets on disk (RFC-013)
   starts only once the key is saved.
+- **Changed, server: the server's secrets are encrypted on disk
+  (RFC-013). Back up first.** One master key encrypts the identity key
+  (`endpoint.key`), the own relay's key (`relay.key`) and every token in
+  `secrets/`; the first start of 0.21 encrypts what is there.
+  **A server older than 0.21 does not start on the encrypted keys**: it
+  stops, and makes no new identity. To go back, restore a backup made
+  before the upgrade.
+- Added, server: `secrets.sealing` (`auto`, the default; `host`; `off`)
+  and, on NixOS, `services.spoolframe.secretSealing`. With `auto` the
+  master key is sealed with `systemd-creds` to the TPM2 (or, without one,
+  to the host key) **at the first start after the server's key is
+  saved** (a backup downloaded, or the recovery phrase confirmed); until
+  then it is a plain file, and the backup banner says sealing waits for
+  it. `host` seals to the host key only; `off` keeps a plain file, mode
+  0600: the same protection as before. Never bound to PCRs: kernel and
+  firmware updates do not stop the server. Without systemd (Docker) the
+  key stays a plain file. A change takes effect at the next start. The
+  Server page shows which is in use. `secrets.sealing` is read from the
+  config file only; the runtime settings cannot set it. On an
+  impermanent root, keep `/etc/credstore.encrypted` and
+  `/var/lib/systemd/credential.secret` across boots. The own relay's
+  master key is never sealed: its `relay.key` is no better protected
+  than before.
+- Added, server: `spoolframe-server secrets seal`, run as root with the
+  server stopped, seals or unseals the master key as `secrets.sealing`
+  says. The NixOS module runs it before each start in a new
+  `spoolframe-seal` unit (with the state directory's mount, and a
+  two-minute start limit), keeps the sealed key in
+  `/etc/credstore.encrypted`, and gives it to the server with
+  `LoadCredentialEncrypted=`. Run as root, the backup and identity
+  commands open the sealed key before they act as the state directory's
+  owner; as the server's user they cannot. Run as root, `id`,
+  `fingerprint`, `plex check-paths`, `media probe`, `config show` and
+  `relay run`/`relay id` (while they read or make the relay's key) act
+  as that owner too, and every command reads the runtime settings as the
+  owner, never a file that is not a regular one. Run as root, the server
+  and every command refuse to make a key, the master key or a private
+  directory in a directory root does not own, and say so: root never
+  leaves a file there that would stop the next start. The server and every command read
+  the keys, the master key, the tokens and the runtime settings only
+  from a regular file in their place: a link or a FIFO there is an
+  error, never followed or waited on. Sealing never removes the
+  only key that opens the secrets: a master key that does not open the
+  identity key is refused before anything changes, a sealed key that is
+  not the one in use (after a restore) is kept beside it as
+  `spoolframe-master-key.<time>.old`, and each new copy is on disk before
+  an old one goes. Under `auto`, a key once sealed stays sealed, and when
+  the database cannot be read, or `/etc/credstore.encrypted` cannot be
+  written, the key stays as it was and the server starts.
+- Changed, server: the server does not start if a key file, the master
+  key, a token file or the `secrets/` directory can be read by group or
+  others; the error names the `chmod` to run. Before, only `endpoint.key`
+  was checked, and token files were only warned about.
+- Changed, server: a backup holds the secrets decrypted (under its
+  password), never the master key. A restore makes a new master key for
+  the machine it runs on, sealed at the next start, so a backup restores
+  on new hardware. If the sealed key cannot be opened (a cleared or
+  replaced TPM, a lost host key), the server and every command say so,
+  with why it did not open: only a backup restores everything, the
+  recovery phrase the identity alone. A file a newer server wrote says
+  so, never "another server's": `identity restore` leaves such a key as
+  it is, even with `--replace`.
+  `identity restore --replace` then keeps the secrets it cannot open
+  aside, in `unsealable-<time>/`, only when there is no sealed key: run
+  as root with a sealed key that does not open, it changes nothing and
+  says to move that key out of `/etc/credstore.encrypted` first (keep
+  it); run as another user with one there, it says to run as root.
+  `restore --replace` says which key opens the copy it keeps aside.
+- Added, admin API: `ServerStatus.secretSealing`,
+  `BackupNudge.sealingWaits`.
 - Added, server: backups (RFC-012). Server › Back up in the web UI, or
   `spoolframe-server backup <file>`, makes one file that rebuilds the
   server: the database, the identity key and server id, the own relay's

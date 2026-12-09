@@ -2,6 +2,10 @@
 //! directory's `secrets/`, readable by the server's user only. Never in a
 //! config layer, never shown, never logged: `config show` and the admin
 //! API say only whether one is set.
+//!
+//! Each is wrapped under the server's master key (RFC-013,
+//! [`crate::sealing`]). One an older server wrote in the clear is read as
+//! it is, and wrapped at the next start.
 
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -10,50 +14,88 @@ use std::path::{Path, PathBuf};
 /// The secrets of the server whose state is in `state_dir`.
 #[derive(Debug, Clone)]
 pub struct Secrets {
-    dir: PathBuf,
+    state_dir: PathBuf,
+    /// Where the master key that wraps them comes from.
+    keys: crate::sealing::Keyring,
 }
 
 impl Secrets {
+    /// The secrets in `state_dir`, wrapped under its plain master key.
     pub fn new(state_dir: &Path) -> Self {
+        Self::with_keys(state_dir, crate::sealing::Keyring::default())
+    }
+
+    /// The secrets in `state_dir`, wrapped under the master key `keys`
+    /// gives: the running server's, known since its start.
+    pub fn with_keys(state_dir: &Path, keys: crate::sealing::Keyring) -> Self {
         Self {
-            dir: state_dir.join("secrets"),
+            state_dir: state_dir.to_owned(),
+            keys,
         }
+    }
+
+    /// The secrets directory.
+    fn dir(&self) -> PathBuf {
+        self.state_dir.join(crate::sealing::SECRETS_DIR)
     }
 
     /// The file secret `name` is kept in.
     pub fn path(&self, name: &str) -> PathBuf {
-        self.dir.join(name)
+        self.dir().join(name)
     }
 
     /// Secret `name`, without surrounding whitespace; `None` when it is not
     /// set.
     pub fn get(&self, name: &str) -> std::io::Result<Option<String>> {
-        warn_if_open(&self.path(name));
-        match std::fs::read_to_string(self.path(name)) {
-            Ok(text) => Ok(Some(text.trim().to_owned()).filter(|t| !t.is_empty())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
+        let path = self.path(name);
+        warn_if_open(&path);
+        let Some(bytes) = self.read(name)? else {
+            return Ok(None);
+        };
+        let plain = self
+            .keys
+            .open(&self.state_dir, &path, crate::sealing::SECRET_LABEL, bytes)
+            .map_err(std::io::Error::other)?;
+        let text = std::str::from_utf8(&plain)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        Ok(Some(text.trim().to_owned()).filter(|t| !t.is_empty()))
     }
 
+    /// Secret `name`'s file as it is on disk; `None` when it is not set.
+    fn read(&self, name: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+        crate::files::read_private(&self.path(name), None)
+    }
+
+    /// Whether secret `name` is set: a wrapped one is, without opening
+    /// it, so `config show` says so where the master key is sealed away
+    /// from the shell.
     pub fn is_set(&self, name: &str) -> bool {
-        self.get(name).ok().flatten().is_some()
+        match self.read(name) {
+            Ok(Some(bytes)) if crate::sealing::is_wrapped(&bytes) => true,
+            Ok(Some(_)) => self.get(name).ok().flatten().is_some(),
+            _ => false,
+        }
     }
 
     /// Keep `value` as secret `name`: written to a new file (0600) that
     /// then replaces the old one, so a crash leaves one or the other.
     pub fn set(&self, name: &str, value: &str) -> std::io::Result<()> {
+        let master = self
+            .keys
+            .key_or_create(&self.state_dir)
+            .map_err(std::io::Error::other)?;
+        let wrapped = master.wrap(crate::sealing::SECRET_LABEL, value.as_bytes());
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(&self.dir)?;
+            .create(self.dir())?;
         let path = self.path(name);
         // Its own partial file: two writes of one secret at once must not
         // rename each other's (review 2026-10-11 L40).
         static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let partial = self
-            .dir
+            .dir()
             .join(format!(".{name}.{}.{n}.new", std::process::id()));
         let mut file = std::fs::OpenOptions::new()
             .write(true)
@@ -61,7 +103,7 @@ impl Secrets {
             .truncate(true)
             .mode(0o600)
             .open(&partial)?;
-        file.write_all(value.as_bytes())?;
+        file.write_all(&wrapped)?;
         file.sync_all()?;
         std::fs::rename(&partial, &path)
     }
@@ -138,8 +180,23 @@ mod tests {
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&secrets.path("plex-token")), 0o600);
         assert_eq!(mode(&dir.as_ref().join("secrets")), 0o700);
+        // Wrapped on disk (RFC-013).
+        let on_disk = std::fs::read(secrets.path("plex-token")).unwrap();
+        assert!(crate::sealing::is_wrapped(&on_disk));
+        assert!(!on_disk.windows(6).any(|w| w == b"abc123"));
         assert!(secrets.remove("plex-token").unwrap());
         assert!(!secrets.is_set("plex-token"));
+    }
+
+    /// A token an older server wrote in the clear is read as it is.
+    #[tokio::test]
+    async fn an_older_server_s_plain_secret_is_read() {
+        let dir = spoolframe_test_dir::TestDir::new("spoolframe-secrets-plain").await;
+        let secrets = Secrets::new(dir.as_ref());
+        std::fs::create_dir(dir.as_ref().join("secrets")).unwrap();
+        std::fs::write(secrets.path("plex-token"), "plain\n").unwrap();
+        assert_eq!(secrets.get("plex-token").unwrap().as_deref(), Some("plain"));
+        assert!(secrets.is_set("plex-token"));
     }
 
     /// A token file made with the default 0644 is noticed.

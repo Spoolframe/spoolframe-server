@@ -1011,6 +1011,29 @@ pub enum KeySavedBy {
     Phrase,
 }
 
+/// How the server's secrets are kept on disk (RFC-013): wrapped under a
+/// master key that is sealed to this machine, or kept in a plain file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum SecretSealing {
+    /// Sealed to this machine's TPM2.
+    Tpm2,
+    /// Sealed to this machine's host key.
+    Host,
+    /// Sealed by other means, opened by systemd.
+    Systemd,
+    /// A plain file, as `secrets.sealing = off` asks.
+    Off,
+    /// `auto`, waiting for the server's key to be saved (a backup, or
+    /// the recovery phrase confirmed): a plain file until then.
+    WaitingForKeySaved,
+    /// To be sealed at the next start.
+    NextStart,
+    /// No systemd to seal with (Docker): a plain file.
+    NoSystemd,
+}
+
 /// The admins' "Back up your server's key" banner (RFC-012).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1023,6 +1046,10 @@ pub struct BackupNudge {
     pub saved_at: Option<i64>,
     #[serde(deserialize_with = "spoolframe_types::required::option")]
     pub saved_by: Option<KeySavedBy>,
+    /// Whether sealing the server's secrets to this machine waits for
+    /// the key to be saved (RFC-013, `secrets.sealing = auto`): the
+    /// banner says so.
+    pub sealing_waits: bool,
 }
 
 /// What the server is and can do, for an admin.
@@ -1097,6 +1124,10 @@ pub struct ServerStatus {
     /// The experimental features turned on here, each by its setting
     /// (`http-playback` by `http_playback.listen`).
     pub experimental_features: Vec<String>,
+    /// How its secrets are kept on disk (RFC-013); `None` for a server
+    /// that keeps no state.
+    #[serde(deserialize_with = "spoolframe_types::required::option")]
+    pub secret_sealing: Option<SecretSealing>,
 }
 
 /// The DNS discovery record for a domain ([`AdminApiClient::dns_record`]):
@@ -5850,6 +5881,7 @@ mod required_field_tests {
                 protocol_version: 1,
                 features: Vec::new(),
                 experimental_features: Vec::new(),
+                secret_sealing: Some(SecretSealing::WaitingForKeySaved),
             },
             &[
                 "endpointId",
@@ -5859,6 +5891,7 @@ mod required_field_tests {
                 "protocolVersion",
                 "features",
                 "experimentalFeatures",
+                "secretSealing",
             ],
         );
         assert_each_required(

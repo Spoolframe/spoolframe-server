@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use jsonrpsee::ws_client::WsClient;
 use spoolframe_admin_api::{AdminApiClient, KeySavedBy, MeApiClient, NewUser, Role, error_code};
 use spoolframe_server::backup::{KdfParams, archive};
-use spoolframe_server::identity;
+use spoolframe_server::config::secrets::Secrets;
 use spoolframe_server::store::Store;
+use spoolframe_server::{identity, sealing};
 use zeroize::Zeroizing;
 
 use crate::admin::{CODE, anonymous, code, creds, setup, with_token};
@@ -24,22 +25,35 @@ pub(crate) const PASSWORD: &str = "a long backup password";
 /// backup holds, and what it leaves out.
 pub(crate) async fn lived_in(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
+    // The identity first, as a server's first start makes it: once a
+    // user is there, no key is made beside them.
+    identity::load_or_create(dir, &Default::default()).unwrap();
+    identity::load_or_create_server_id(dir).unwrap();
     let store = Store::open(dir).await.unwrap();
     store
         .add_user("alice", None, "phc", Role::Admin)
         .await
         .unwrap();
     store.close().await;
-    identity::load_or_create(dir).unwrap();
-    identity::load_or_create_server_id(dir).unwrap();
-    identity::load_or_create_at(dir, identity::RELAY_KEY_FILE).unwrap();
+    identity::load_or_create_at(dir, identity::RELAY_KEY_FILE, &Default::default()).unwrap();
     let write = |path: &str, bytes: &[u8]| {
         let path = dir.join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, bytes).unwrap();
     };
     write("runtime.ucl", b"watch { watched_percent = 85; }\n");
+    // In the clear, as a server older than RFC-013 left it, and as
+    // private as the server keeps its secrets.
     write("secrets/plex-token", b"plex-secret-token");
+    let private = |path: &str, mode: u32| {
+        std::fs::set_permissions(
+            dir.join(path),
+            std::os::unix::fs::PermissionsExt::from_mode(mode),
+        )
+        .unwrap();
+    };
+    private("secrets", 0o700);
+    private("secrets/plex-token", 0o600);
     write("images/playlists/0a1b2c.jpg", b"an uploaded cover");
     // What the server makes again, or keeps outside a backup.
     write("cache/artwork/poster.jpg", b"cached");
@@ -58,7 +72,17 @@ async fn backup_with(
     out: &Path,
     params: KdfParams,
 ) -> Result<archive::Made, spoolframe_server::backup::BackupError> {
-    archive::create(dir, out, Zeroizing::new(PASSWORD.to_owned()), params).await
+    archive::create(
+        dir,
+        archive::Secrets {
+            keys: Default::default(),
+            endpoint_id: None,
+        },
+        out,
+        Zeroizing::new(PASSWORD.to_owned()),
+        params,
+    )
+    .await
 }
 
 /// A backup of `dir`, made as the CLI makes one but with cheap keys.
@@ -156,6 +180,41 @@ async fn a_backup_holds_the_state_and_no_caches_images_or_subtitles() {
     );
 }
 
+/// RFC-013: a backup holds the secrets unwrapped, under its password
+/// alone, and never the master key: it would open nothing elsewhere.
+#[tokio::test]
+async fn a_backup_holds_the_secrets_unwrapped_and_no_master_key() {
+    let tmp = spoolframe_test_dir::TestDir::new("spoolframe-backup-unwrapped").await;
+    let state = tmp.as_ref().join("state");
+    lived_in(&state).await;
+    Secrets::new(&state)
+        .set("subdl-key", "wrapped-token")
+        .unwrap();
+    sealing::prepare(&state, &sealing::Delivery::Absent).unwrap();
+    let key = identity::load_or_create(&state, &Default::default()).unwrap();
+    let file = tmp.as_ref().join("backup.zip");
+    backup_of(&state, &file).await;
+
+    let opened = tmp.as_ref().join("opened");
+    std::fs::create_dir(&opened).unwrap();
+    archive::open(&file, PASSWORD.as_bytes(), &opened).unwrap();
+    let files = files_under(&opened);
+    assert!(!files.iter().any(|f| f.contains("master")), "{files:?}");
+    assert_eq!(
+        std::fs::read(opened.join("secrets/subdl-key")).unwrap(),
+        b"wrapped-token"
+    );
+    assert_eq!(
+        std::fs::read(opened.join("secrets/plex-token")).unwrap(),
+        b"plex-secret-token"
+    );
+    assert_eq!(
+        std::fs::read(opened.join("endpoint.key")).unwrap(),
+        key.to_bytes()
+    );
+    assert_eq!(std::fs::read(opened.join("relay.key")).unwrap().len(), 32);
+}
+
 /// Without the password nothing about the server is readable: not a
 /// file's name, a key or a setting.
 #[tokio::test]
@@ -166,7 +225,10 @@ async fn nothing_in_a_backup_reads_without_its_password() {
     let file = tmp.as_ref().join("backup.zip");
     backup_of(&state, &file).await;
     let bytes = std::fs::read(&file).unwrap();
-    let key = std::fs::read(state.join("endpoint.key")).unwrap();
+    // The key itself, not its wrapped file.
+    let key = identity::load_or_create(&state, &Default::default())
+        .unwrap()
+        .to_bytes();
     for needle in [
         b"plex-secret-token".as_slice(),
         b"secrets/plex-token",
@@ -207,7 +269,7 @@ async fn a_backup_s_key_is_made_before_the_database_is_read() {
     let tmp = spoolframe_test_dir::TestDir::new("spoolframe-backup-key-first").await;
     let state = tmp.as_ref().join("state");
     std::fs::create_dir_all(&state).unwrap();
-    identity::load_or_create(&state).unwrap();
+    identity::load_or_create(&state, &Default::default()).unwrap();
     let no_key = KdfParams {
         lanes: 0,
         ..KdfParams::TEST
@@ -327,7 +389,7 @@ async fn served_backups(
     test: &str,
 ) -> (SocketAddr, WsClient, String, spoolframe_test_dir::TestDir) {
     let (addr, dir) = served_with(test, "", Default::default()).await;
-    identity::load_or_create(dir.as_ref()).unwrap();
+    identity::load_or_create(dir.as_ref(), &Default::default()).unwrap();
     let token = anonymous(addr)
         .await
         .setup(setup(CODE, "root", "correct horse"))
@@ -667,7 +729,11 @@ async fn a_restored_backup_starts_as_the_same_server() {
     lived_in(&server.state).await;
     let id = server.id();
     let file = tmp.as_ref().join("backup.zip");
-    let relay_key = std::fs::read(server.state.join("relay.key")).unwrap();
+    let relay_key =
+        identity::load_or_create_at(&server.state, identity::RELAY_KEY_FILE, &Default::default())
+            .unwrap()
+            .public();
+    let master_key = std::fs::read(server.state.join(sealing::MASTER_KEY_FILE)).unwrap();
     backup_of(&server.state, &file).await;
     std::fs::remove_dir_all(&server.state).unwrap();
 
@@ -682,12 +748,28 @@ async fn a_restored_backup_starts_as_the_same_server() {
         std::fs::read(state.join("images/playlists/0a1b2c.jpg")).unwrap(),
         b"an uploaded cover"
     );
+    // RFC-013: the secrets are wrapped again, under a new master key.
+    assert_ne!(
+        std::fs::read(state.join(sealing::MASTER_KEY_FILE)).unwrap(),
+        master_key
+    );
+    for wrapped in ["secrets/plex-token", "relay.key", "endpoint.key"] {
+        assert!(
+            sealing::is_wrapped(&std::fs::read(state.join(wrapped)).unwrap()),
+            "{wrapped}"
+        );
+    }
     assert_eq!(
-        std::fs::read(state.join("secrets/plex-token")).unwrap(),
-        b"plex-secret-token"
+        Secrets::new(state).get("plex-token").unwrap().as_deref(),
+        Some("plex-secret-token")
     );
     // The own relay's key, as private as the server's.
-    assert_eq!(std::fs::read(state.join("relay.key")).unwrap(), relay_key);
+    assert_eq!(
+        identity::load_or_create_at(state, identity::RELAY_KEY_FILE, &Default::default())
+            .unwrap()
+            .public(),
+        relay_key
+    );
     let relay_mode = std::fs::metadata(state.join("relay.key"))
         .unwrap()
         .permissions();
@@ -955,7 +1037,9 @@ async fn the_recovery_phrase_restores_the_same_identity() {
 async fn the_admin_api_s_phrase_is_the_key_s_and_needs_a_recent_admin() {
     let (addr, root, _token, dir) = served_backups("backup-phrase-api").await;
     let phrase = root.recovery_phrase().await.unwrap();
-    let key = identity::load_existing(dir.as_ref()).unwrap().unwrap();
+    let key = identity::load_existing(dir.as_ref(), &Default::default())
+        .unwrap()
+        .unwrap();
     let words = phrase.words.join(" ");
     let back = spoolframe_server::backup::phrase::key(&words).unwrap();
     assert_eq!(back.public(), key.public());
@@ -1159,8 +1243,16 @@ async fn a_restore_that_fails_part_way_is_undone() {
     lived_in(&state).await;
     let file = tmp.as_ref().join("backup.zip");
     backup_of(&state, &file).await;
+    // Another key than the backup's, written as `identity restore`
+    // would: a start no longer makes one beside a server's data.
     std::fs::remove_file(state.join("endpoint.key")).unwrap();
-    identity::load_or_create(&state).unwrap();
+    identity::write_key(
+        &state,
+        identity::KEY_FILE,
+        &iroh::SecretKey::generate(),
+        &Default::default(),
+    )
+    .unwrap();
     let key = std::fs::read(state.join("endpoint.key")).unwrap();
     // A directory cannot move to another parent without write access to
     // it, and it moves last: everything before it has moved.
@@ -1238,8 +1330,52 @@ async fn identity_restore_holds_the_state_directory_s_lock() {
     let out = child.wait_with_output().unwrap();
     assert!(held);
     assert!(out.status.success(), "{out:?}");
+    // Wrapped (RFC-013), and the same key.
+    let on_disk = std::fs::read(server.state.join("endpoint.key")).unwrap();
+    assert!(sealing::is_wrapped(&on_disk));
     assert_eq!(
-        std::fs::read(server.state.join("endpoint.key")).unwrap(),
-        key.to_bytes()
+        identity::load_or_create(&server.state, &Default::default())
+            .unwrap()
+            .public(),
+        key.public()
+    );
+}
+
+/// `secrets seal` (RFC-013) with `secrets.sealing = off` and no sealed
+/// key to take out of use has nothing to do, and does nothing: no master
+/// key, no sealed key, the secrets as they were. The server keeps its key
+/// plain and wraps what is in the clear at its own start. So it needs
+/// neither systemd-creds nor a state directory root alone may change.
+#[tokio::test]
+async fn secrets_seal_with_sealing_off_and_no_sealed_key_does_nothing() {
+    use std::io::Write as _;
+    let (tmp, server) = binary("seal-off").await;
+    lived_in(&server.state).await;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&server.config)
+        .unwrap()
+        .write_all(b"\nsecrets { sealing = \"off\"; }\n")
+        .unwrap();
+    let credential = tmp.as_ref().join("credstore").join("spoolframe-master-key");
+    let token = std::fs::read(server.state.join("secrets/plex-token")).unwrap();
+    let out = server.run(
+        &[
+            "secrets",
+            "seal",
+            "--credential",
+            credential.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("nothing to do"),
+        "{out:?}"
+    );
+    assert!(!credential.exists());
+    assert_eq!(
+        std::fs::read(server.state.join("secrets/plex-token")).unwrap(),
+        token
     );
 }

@@ -39,6 +39,13 @@ pub struct Backups {
     /// The identity key's public half, once read: it never changes while
     /// the server runs, but may be made after the backups are.
     endpoint_id: OnceLock<String>,
+    /// Where the master key that wraps the secrets comes from: the
+    /// running server's, known since its start ([`Self::with_sealing`]),
+    /// else the plain one in the state directory.
+    keys: crate::sealing::Keyring,
+    /// What the status and the banner say about sealing (RFC-013), known
+    /// at start. `None` where nothing said.
+    sealing: Option<SealingAtStart>,
 }
 
 #[derive(Debug)]
@@ -126,6 +133,17 @@ fn forget_latest(latest: &parking_lot::Mutex<Option<Latest>>, token: &str) {
     }
 }
 
+/// How the master key was kept when the server started (RFC-013).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SealingAtStart {
+    /// What the master key came sealed with (`None`: plain).
+    pub source: Option<crate::sealing::SealedWith>,
+    /// What `secrets.sealing` says.
+    pub setting: crate::sealing::Sealing,
+    /// Whether the machine runs systemd: without it nothing seals.
+    pub systemd: bool,
+}
+
 /// A backup made, for its admin.
 #[derive(Debug, Clone)]
 pub struct Made {
@@ -182,7 +200,36 @@ impl Backups {
             making: Arc::new(tokio::sync::Mutex::new(())),
             ready_for: READY_FOR,
             endpoint_id: OnceLock::new(),
+            keys: crate::sealing::Keyring::default(),
+            sealing: None,
         })
+    }
+
+    /// The server's master key, found at start, and `secrets.sealing` is
+    /// `setting` (RFC-013).
+    #[must_use]
+    pub fn with_sealing(
+        mut self,
+        master: Arc<crate::sealing::MasterKey>,
+        setting: crate::sealing::Sealing,
+    ) -> Self {
+        self.sealing = Some(SealingAtStart {
+            source: master.sealed_with(),
+            setting,
+            systemd: crate::sealing::systemd_booted(),
+        });
+        self.keys = crate::sealing::Keyring::Known(master);
+        self
+    }
+
+    /// What [`Self::with_sealing`] said.
+    pub fn sealing(&self) -> Option<SealingAtStart> {
+        self.sealing
+    }
+
+    /// Where the master key that wraps the secrets comes from.
+    pub fn keys(&self) -> &crate::sealing::Keyring {
+        &self.keys
     }
 
     /// How long a backup waits for its download, [`READY_FOR`] but in
@@ -203,7 +250,7 @@ impl Backups {
         if let Some(id) = self.endpoint_id.get() {
             return Ok(Some(id.clone()));
         }
-        let Some(key) = crate::identity::load_existing(&self.state_dir)? else {
+        let Some(key) = crate::identity::load_existing(&self.state_dir, &self.keys)? else {
             return Ok(None);
         };
         Ok(Some(
@@ -300,6 +347,11 @@ impl Backups {
             .clone()
             .try_lock_owned()
             .map_err(|_| BackupError::Busy)?;
+        // The key's public half is known by now, but on a first start.
+        let secrets = archive::Secrets {
+            keys: self.keys.clone(),
+            endpoint_id: self.endpoint_id()?,
+        };
         let token = crate::random_hex(32);
         if let Some(generated) = remembered {
             *self.latest.lock() = Some(Latest {
@@ -320,7 +372,6 @@ impl Backups {
         let server = server.to_owned();
         Ok(tokio::spawn(async move {
             let _making = making;
-            let made = archive::create(&state_dir, &path, password, params).await?;
             let made = match archive::create(&state_dir, secrets, &path, password, params).await {
                 Ok(made) => made,
                 Err(e) => {

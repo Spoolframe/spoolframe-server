@@ -628,6 +628,20 @@ logs {
   buffer_lines = 5000;
 }
 
+# How the master key that wraps the server's secrets (its identity key,
+# the own relay's key, the tokens it keeps) is kept on disk (RFC-013).
+# "auto": sealed by systemd-creds to the TPM2 if there is one, else to the
+# host key, once the server's key has been saved (a backup downloaded, or
+# the recovery phrase confirmed saved); a plain file until then. "host":
+# sealed to the host key, never the TPM. "off": a plain file, mode 0600,
+# beside the secrets: the same protection as before. Sealing is done by
+# `spoolframe-server secrets seal`, run as root before each start (the
+# NixOS module does); without systemd the key stays plain whatever this
+# says. A change takes effect at the next start.
+secrets {
+  sealing = "auto";
+}
+
 # OpenTelemetry export: the server's spans, log records and metrics over
 # OTLP, to a collector (an OpenTelemetry Collector, Grafana Alloy). Off
 # without an endpoint. A live setting. What is exported never carries a

@@ -23,6 +23,9 @@ pub fn private_dir(dir: &Path) -> std::io::Result<()> {
 /// may be a path someone else can swap, and is not one to chmod.
 pub fn make_private_dir(dir: &Path) -> std::io::Result<bool> {
     let created = !dir.exists();
+    if created {
+        refuse_root_in_theirs(dir)?;
+    }
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -31,8 +34,17 @@ pub fn make_private_dir(dir: &Path) -> std::io::Result<bool> {
 }
 
 /// `path` made new, mode 0600, open to read and write: an error if
-/// anything is there, a link above all.
+/// anything is there, a link above all. Run as root, refused in a
+/// directory root does not own ([`refuse_root_in_theirs`]).
 pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    refuse_root_in_theirs(path)?;
+    create_private_where_asked(path)
+}
+
+/// [`create_private`] for a file root was asked to write where it is,
+/// outside the state directory (a backup's output): made as whoever runs
+/// this, in a directory of anyone's.
+pub fn create_private_where_asked(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt as _;
     std::fs::OpenOptions::new()
         .read(true)
@@ -61,6 +73,161 @@ pub fn fresh_making_dir(
     };
     private_dir(making).map_err(at(making))?;
     Ok(removed)
+}
+
+/// Refuse, run as root, to make `path` in a directory someone else owns
+/// (the nearest one above it that exists): a command that forgot to act
+/// as the state directory's owner (RFC-012) fails here, at once, rather
+/// than leave a file of root's that stops the server's next start.
+fn refuse_root_in_theirs(path: &Path) -> std::io::Result<()> {
+    if !is_root() {
+        return Ok(());
+    }
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    let (uid, _) = crate::backup::owner::owner_of(parent)?;
+    root_may_write(0, uid, path)
+}
+
+/// Whether a process of `euid` may make `path` in a directory `owner`
+/// owns: anyone but root may, and root only in its own.
+fn root_may_write(euid: u32, owner: u32, path: &Path) -> std::io::Result<()> {
+    if euid == 0 && owner != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "will not make {} as root in a directory user {owner} owns: run as root, a \
+                 command acts as the state directory's owner there",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether this process runs as root (its effective user id is 0).
+pub fn is_root() -> bool {
+    // SAFETY: geteuid(2) only reads the process's effective user id.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// What [`read_private`] refuses: a file others have a mode bit on, which
+/// may already be someone else's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("readable by others (mode {mode:o}; want {want:o})")]
+pub struct Exposed {
+    pub mode: u32,
+    pub want: u32,
+}
+
+impl Exposed {
+    /// The [`Exposed`] an error from [`read_private`] carries, if it is one.
+    pub fn of(e: &std::io::Error) -> Option<Self> {
+        e.get_ref()?.downcast_ref::<Self>().copied()
+    }
+}
+
+/// `path` opened to read, `None` if nothing is there: its last component
+/// never followed as a link, never waited on (a FIFO), close-on-exec, and
+/// refused unless what was opened is a regular file. With `want_mode`,
+/// refused ([`Exposed`]) when others have any mode bit on it. Checked on
+/// the open file, so nothing can be swapped in between.
+pub fn open_private(path: &Path, want_mode: Option<u32>) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if let Some(want) = want_mode
+        && mode & 0o077 != 0
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            Exposed { mode, want },
+        ));
+    }
+    Ok(Some(file))
+}
+
+/// What [`open_private`] opens, read whole, zeroed when dropped: how every
+/// secret, key and the runtime layer are read.
+pub fn read_private(
+    path: &Path,
+    want_mode: Option<u32>,
+) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+    use std::io::Read as _;
+    let Some(mut file) = open_private(path, want_mode)? else {
+        return Ok(None);
+    };
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+/// Whether `path` is a regular file itself, not a link: `false` when
+/// nothing is there.
+pub fn regular_file(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.is_file()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// `dir`'s new, renamed and removed names on disk.
+pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// A name beside `path`, in its directory: `name` given `path`'s own file
+/// name.
+pub fn sibling(path: &Path, name: impl FnOnce(&str) -> String) -> std::path::PathBuf {
+    let own = path
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    path.with_file_name(name(&own))
+}
+
+/// `bytes` in place as `path`, mode 0600: written beside it and renamed
+/// over it, so a crash leaves the old file or the new one; the directory
+/// synced after.
+pub fn replace_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    replace_private_unsynced(path, bytes)?;
+    match path.parent() {
+        Some(dir) => sync_dir(dir),
+        None => Ok(()),
+    }
+}
+
+/// [`replace_private`] but for the directory's sync, which the caller does
+/// once for many files: the file itself is on disk before the rename.
+pub fn replace_private_unsynced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let partial = sibling(path, |name| format!(".{name}.{}.new", crate::random_hex(8)));
+    let written = (|| {
+        let mut file = create_private(&partial)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&partial, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    written
 }
 
 /// `path`, made empty if missing, as only the server's user may read or
@@ -164,6 +331,21 @@ pub fn hash_parts(parts: &[String]) -> blake3::Hash {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Root makes nothing in a directory another user owns; anyone else,
+    /// and root in its own, may.
+    #[test]
+    fn root_makes_private_files_only_in_its_own_directories() {
+        let path = Path::new("/var/lib/spoolframe/master.key");
+        let err = root_may_write(0, 1000, path).unwrap_err();
+        assert!(
+            err.to_string().contains("/var/lib/spoolframe/master.key"),
+            "{err}"
+        );
+        assert!(root_may_write(0, 0, path).is_ok());
+        assert!(root_may_write(1000, 1000, path).is_ok());
+        assert!(root_may_write(1000, 0, path).is_ok());
+    }
 
     #[tokio::test]
     async fn media_that_is_not_a_regular_file_is_not_opened() {
