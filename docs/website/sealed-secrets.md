@@ -138,7 +138,8 @@ these:
   container that mounts the volume).
 - Or run the server as the folder's owner: `--user 1000:1000` (the
   owner's uid and gid). For a GPU at `/dev/dri`, add the render node's
-  group with `--group-add` (often `render`).
+  group by number, as the image's `/etc/group` has no render group:
+  `--group-add "$(stat -c %g /dev/dri/renderD128)"`.
 
 ## Add to "Backup and recovery"
 

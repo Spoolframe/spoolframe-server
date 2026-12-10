@@ -61,8 +61,9 @@ pub(crate) fn root_server_refusal(
          - To keep the server running as root, give the folder to root: \
          `chown -R root:root {dir}`.\n\
          - Or run the server as the folder's owner: in Docker, `--user {uid}:{gid}`, and for a \
-         GPU at /dev/dri add the render node's group with `--group-add` (often `render`); \
-         under systemd, `User=` and `Group=`."
+         GPU at /dev/dri add the render node's group by number, \
+         `--group-add \"$(stat -c %g /dev/dri/renderD128)\"` (the image's /etc/group has \
+         no render group); under systemd, `User=` and `Group=`."
     ))
 }
 
@@ -247,7 +248,11 @@ mod tests {
             "{refused}"
         );
         assert!(refused.contains("--user 1000:100"), "{refused}");
-        assert!(refused.contains("--group-add"), "{refused}");
+        assert!(
+            refused.contains(r#"--group-add "$(stat -c %g /dev/dri/renderD128)""#),
+            "{refused}"
+        );
+        assert!(!refused.contains("often `render`"), "{refused}");
         assert!(!refused.contains("run as root"), "{refused}");
     }
 

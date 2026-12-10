@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Fixed, server: run as root over a state directory another user owns,
+  the server's advice for a GPU at `/dev/dri` is now the render node's
+  group by number, `--group-add "$(stat -c %g /dev/dri/renderD128)"`,
+  not `--group-add` "(often `render`)". The image's `/etc/group` has no
+  render group, so Docker cannot find it by name, and `--group-add
+  render` fails with "unable to find group render". The number works
+  whatever the host calls the group. The README and the sealed secrets
+  page say the same.
+
 ## 0.21.3 (2026-12-13)
 
 - Security, server: fixes in preview sheets and subtitle downloads.

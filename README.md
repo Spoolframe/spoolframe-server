@@ -51,7 +51,8 @@ to stay on one.
 | `:0.21.3-cpu` | No GPU. The same image as `-nvidia`. | ~500 MiB |
 
 **AMD or Intel:** pass the render node with `--device /dev/dri/renderD128`
-and add its group with `--group-add` (often `render`).
+and add its group by number, as the image's `/etc/group` has no render
+group: `--group-add "$(stat -c %g /dev/dri/renderD128)"`.
 
 **NVIDIA:** install the NVIDIA Container Toolkit and pass `--gpus all` (or
 `--device nvidia.com/gpu=all` with CDI). Every tag works.
