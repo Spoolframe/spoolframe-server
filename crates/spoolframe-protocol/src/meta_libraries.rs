@@ -10,11 +10,16 @@
 //!
 //! A client that did not name the feature gets the sources as libraries,
 //! as before, only those it may see; a `meta:` id from it is `NotFound`
-//! ([`names_meta`]). A paired server's libraries stay apart, one per
-//! server, and are never merged into a meta library.
+//! ([`names_meta`]). A paired server's libraries are still their own
+//! rows in `libraries`, one per server.
 //!
-//! Reserved: `ItemFilter.sources`, for a meta library filtered by its
-//! sources later. No server reads or sends it yet.
+//! `ItemFilter.sources` keeps a meta library's items from any of the
+//! sources it names, OR'd as genres are. With `federation` named too,
+//! `ItemFilter.scope` ([`spoolframe_types::MetaScope`]) takes in the
+//! paired servers' libraries of its kind: `Home` (or `None`) is this
+//! server's own sources, `Federated` the paired servers' only, `All`
+//! both. A request whose filter names `sources` or `scope` needs the
+//! feature, as a `meta:` id does.
 
 use spoolframe_types::{LibraryId, Namespace};
 
