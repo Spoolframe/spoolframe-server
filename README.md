@@ -39,7 +39,7 @@ wizard.
 The tags share every layer except the GPU drivers. `:0.21.3` and
 `:0.21.3-slim` are for x86-64 and arm64 (Docker picks the host's);
 `-nvidia` and `-cpu` are x86-64 only.
-`:0.18` follows the newest 0.18 release and `:latest` the newest
+`:0.21` follows the newest 0.21 release and `:latest` the newest
 release (each also with `-slim`, `-nvidia` and `-cpu`); pin `:0.21.3`
 to stay on one.
 

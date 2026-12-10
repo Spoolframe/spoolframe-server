@@ -423,7 +423,7 @@
   `restore --replace` says which key opens the copy it keeps aside.
 - Added, admin API: `ServerStatus.secretSealing`,
   `BackupNudge.sealingWaits`.
-- Added, server: backups (RFC-012). Server › Back up in the web UI, or
+- Added, server: backups (RFC-012). Server › Backup in the web UI, or
   `spoolframe-server backup <file>`, makes one file that rebuilds the
   server: the database, the identity key and server id, the own relay's
   key (`relay.key`), the secrets, the run-time settings and uploaded
