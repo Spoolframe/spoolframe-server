@@ -67,7 +67,7 @@ pub enum IdentityError {
 
 /// The key of a relay of the operator's own (P6-04): its identity, apart
 /// from the server's, in a state directory of the relay's own (a server's
-/// is refused: [`crate::own_relay::refuse_server_state_dir`]).
+/// is refused: [`crate::own_relay::key_in`]).
 pub const RELAY_KEY_FILE: &str = "relay.key";
 
 /// The key in `state_dir`, made (with mode `0600`) if there is none yet,

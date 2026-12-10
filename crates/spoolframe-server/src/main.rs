@@ -674,33 +674,39 @@ async fn relay(
     command: RelayCommand,
     config: Option<PathBuf>,
     state_dir: &Path,
-    owner: Option<spoolframe_server::backup::owner::AsOwner>,
+    mut owner: Option<spoolframe_server::backup::owner::AsOwner>,
 ) -> Result<()> {
+    use spoolframe_server::backup::owner::OpenedDir;
     use spoolframe_server::own_relay;
     // Key preparation does file and directory I/O, and syncs: on the
     // blocking pool. The owner's ids are the process's, not a thread's.
     let key = {
         let state_dir = state_dir.to_owned();
         tokio::task::spawn_blocking(move || -> Result<_> {
-            std::fs::create_dir_all(&state_dir)
-                .with_context(|| format!("cannot make {}", state_dir.display()))?;
-            // A state directory of its own: never a server's.
-            own_relay::refuse_server_state_dir(&state_dir).map_err(anyhow::Error::msg)?;
-            // Held while the master key and the relay's key are found or
-            // made, so no other process makes either meanwhile.
-            let lock = spoolframe_server::backup::restore::lock_state(&state_dir)?;
-            // Its key is wrapped as the server's are (RFC-013), under the
-            // master key of the state directory it is given.
-            let master = spoolframe_server::sealing::prepare(
-                &state_dir,
-                &spoolframe_server::sealing::Delivery::from_credentials_directory()?,
+            // Acting as another user, root opens the directory first, and
+            // the owner works in it through that: the owner may not pass
+            // through the directories above it. A DynamicUser unit's state
+            // directory is under /var/lib/private, root's with mode 0700.
+            // It is the owner's, so it is there already, and nothing is
+            // made as root.
+            let dir = if let Some(owner) = owner.as_mut()
+                && let Some(uid) = owner.acting_as()
+            {
+                owner
+                    .as_root(|| OpenedDir::for_owner(&state_dir, uid))?
+                    .with_context(|| format!("cannot open {}", state_dir.display()))?
+            } else {
+                std::fs::create_dir_all(&state_dir)
+                    .with_context(|| format!("cannot make {}", state_dir.display()))?;
+                OpenedDir::by_path(&state_dir)
+            };
+            // A state directory of its own, never a server's, is checked
+            // there.
+            let key = own_relay::key_in(
+                &dir,
+                spoolframe_server::sealing::Delivery::from_credentials_directory,
             )?;
-            let key = identity::load_or_create_at(
-                &state_dir,
-                identity::RELAY_KEY_FILE,
-                &Keyring::Known(Arc::new(master)),
-            )?;
-            drop(lock);
+            drop(dir);
             drop(owner);
             Ok(key)
         })
@@ -859,6 +865,18 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
     // Then, once, the state directory's owner (RFC-012), for every
     // command that touches it: nothing there is followed as root. A
     // root step after this is an explicit `as_root`.
+    // `relay run` as root over another user's directory is refused
+    // first, from the pinned directory's owner, before root tries to act
+    // as anyone: the relay would serve as root.
+    if let Some(Command::Relay {
+        command: RelayCommand::Run,
+    }) = &cli.command
+    {
+        let acting_as = spoolframe_server::backup::owner::acts_as(state_dir)
+            .with_context(|| format!("cannot tell who owns {}", state_dir.display()))?;
+        spoolframe_server::own_relay::refuse_root_run(state_dir, acting_as)
+            .map_err(anyhow::Error::msg)?;
+    }
     let mut owner = match access {
         Access::StateDir { .. } => Some(backup_cli::as_owner(state_dir)?),
         _ => None,

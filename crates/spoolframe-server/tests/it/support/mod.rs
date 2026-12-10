@@ -855,7 +855,7 @@ pub async fn start_with_own_relay(
     options: ServerOptions,
     key: &iroh::SecretKey,
     access: spoolframe_server::own_relay::Access,
-) -> (TestServer, iroh_relay::server::Server, url::Url) {
+) -> (TestServer, spoolframe_server::own_relay::OwnRelay, url::Url) {
     use spoolframe_server::own_relay::{self, RelayConfig, Serve};
     retry_on_port_race(|| {
         let options = options.clone();

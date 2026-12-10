@@ -87,39 +87,106 @@ pub enum RelayError {
     Stopped(String),
 }
 
-/// Run `server` until `stop`, then stop it. One that stops on its own
-/// first, a listener failed, is an error, so the process ends and its
-/// service manager can start it again, rather than staying up with
-/// nothing listening.
+/// Run `relay` until `stop`, then stop it ([`OwnRelay::shutdown`]). One
+/// that stops on its own first, a listener failed, is an error, so the
+/// process ends and its service manager can start it again, rather than
+/// staying up with nothing listening.
 pub async fn run_until(
-    mut server: Server,
+    mut relay: OwnRelay,
+    stop: impl std::future::Future<Output = ()>,
+) -> Result<(), RelayError> {
+    serve_until(&mut relay.server, stop).await?;
+    tracing::info!("relay stopping");
+    relay.shutdown().await.map_err(RelayError::Stop)
+}
+
+/// Wait for `stop`, or for `server` to stop on its own first, which is
+/// an error ([`run_until`]).
+async fn serve_until(
+    server: &mut Server,
     stop: impl std::future::Future<Output = ()>,
 ) -> Result<(), RelayError> {
     tokio::select! {
-        () = stop => {}
+        () = stop => Ok(()),
         stopped = server.join() => {
             let why = match stopped {
                 Ok(Ok(())) => "a task ended".to_owned(),
                 Ok(Err(e)) => e.to_string(),
                 Err(e) => e.to_string(),
             };
-            return Err(RelayError::Stopped(why));
+            Err(RelayError::Stopped(why))
         }
     }
-    tracing::info!("relay stopping");
-    server
-        .shutdown()
-        .await
-        .map_err(|e| RelayError::Stop(e.to_string()))
+}
+
+/// The most [`OwnRelay::shutdown`] waits for the endpoint that asks the
+/// main server to close: a close that hangs does not hold up the stop.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
+
+/// A running relay of the operator's own. Dropping it stops it, without
+/// closing its endpoint: [`OwnRelay::shutdown`] stops it cleanly.
+#[derive(Debug)]
+pub struct OwnRelay {
+    server: Server,
+    gate: Arc<Gate>,
+    /// The [`recheck`] task, ended before the endpoint closes: it may
+    /// ask the main server through it meanwhile.
+    recheck: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl OwnRelay {
+    /// Where it serves HTTP, if it does.
+    pub fn http_addr(&self) -> Option<std::net::SocketAddr> {
+        self.server.http_addr()
+    }
+
+    /// Where it serves HTTPS, if it does.
+    pub fn https_addr(&self) -> Option<std::net::SocketAddr> {
+        self.server.https_addr()
+    }
+
+    /// Stop serving, then close the endpoint that asks the main server,
+    /// waiting [`CLOSE_WAIT`] at most. An endpoint dropped without
+    /// closing aborts its connections, and iroh logs that as an error
+    /// ("Endpoint dropped without calling `Endpoint::close`").
+    pub async fn shutdown(self) -> Result<(), String> {
+        self.shutdown_closing(|endpoint| async move { endpoint.close().await })
+            .await
+    }
+
+    /// [`OwnRelay::shutdown`], with `close` closing the endpoint: what a
+    /// test watches to see what has ended by then.
+    async fn shutdown_closing<C: std::future::Future<Output = ()>>(
+        self,
+        close: impl FnOnce(Endpoint) -> C,
+    ) -> Result<(), String> {
+        let served = self.server.shutdown().await.map_err(|e| e.to_string());
+        if let Some(recheck) = self.recheck {
+            recheck.abort();
+            // Ends at its next await: aborted, it asks nothing more.
+            let _ = recheck.await;
+        }
+        let endpoint = self.gate.asker.endpoint.clone();
+        if tokio::time::timeout(CLOSE_WAIT, close(endpoint))
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                secs = CLOSE_WAIT.as_secs(),
+                "the endpoint that asks the main server did not close in time"
+            );
+        }
+        served
+    }
 }
 
 /// Start the relay `config` describes, as `key`, keeping what the ACME
-/// server gives it under `state_dir`. Dropping the server stops it.
+/// server gives it under `state_dir`.
 pub async fn spawn(
     config: &RelayConfig,
     key: SecretKey,
     state_dir: &Path,
-) -> Result<Server, RelayError> {
+) -> Result<OwnRelay, RelayError> {
     let gate = Arc::new(Gate::new(config, key).await?);
     let mut relay = IrohRelay::new(config.http);
     relay.tls = tls(&config.serve, state_dir).await?;
@@ -133,15 +200,23 @@ pub async fn spawn(
     // Always there, for a server spawned with a relay; if it were not,
     // carried endpoints would never be cut, so it is said, not skipped
     // (review 2026-10-11 L51).
-    match server.relay_service() {
-        Some(service) => {
-            tokio::spawn(recheck(Arc::downgrade(&gate), service.clients().clone()));
+    let recheck = match server.relay_service() {
+        Some(service) => Some(tokio::spawn(recheck(
+            Arc::downgrade(&gate),
+            service.clients().clone(),
+        ))),
+        None => {
+            tracing::error!(
+                "the relay has no relay service: endpoints it carries are not cut when revoked"
+            );
+            None
         }
-        None => tracing::error!(
-            "the relay has no relay service: endpoints it carries are not cut when revoked"
-        ),
-    }
-    Ok(server)
+    };
+    Ok(OwnRelay {
+        server,
+        gate,
+        recheck,
+    })
 }
 
 /// Ask again, every [`RECHECK`], about each endpoint `gate` carries, and
@@ -708,23 +783,105 @@ async fn hear_revoked(
     }
 }
 
+/// The relay's key in the state directory `dir` reaches, found or made.
+/// It is wrapped as the server's keys are (RFC-013), under the master key
+/// of that directory. The state lock is held meanwhile, so no other
+/// process makes either key. A server's state directory is refused
+/// first, before anything is made there, and before `delivery` loads
+/// the master key systemd gave the process: a credential that does not
+/// load does not hide the refusal.
+///
+/// An error names `dir` by the path it was opened by. The steps' own
+/// log lines (a plain master key removed, say) name the path they were
+/// given, which for [`OpenedDir::for_owner`](crate::backup::owner::OpenedDir::for_owner)
+/// is `/proc/self/fd/N`.
+pub fn key_in(
+    dir: &crate::backup::owner::OpenedDir,
+    delivery: impl FnOnce() -> Result<crate::sealing::Delivery, crate::sealing::SealingError>,
+) -> anyhow::Result<SecretKey> {
+    let at = dir.through();
+    refuse_server_state_dir(at, dir.path()).map_err(anyhow::Error::msg)?;
+    let delivery = delivery()?;
+    let made = || -> anyhow::Result<SecretKey> {
+        let lock = crate::backup::restore::lock_state(at)?;
+        let master = crate::sealing::prepare(at, &delivery)?;
+        let key = crate::identity::load_or_create_at(
+            at,
+            crate::identity::RELAY_KEY_FILE,
+            &crate::sealing::Keyring::Known(Arc::new(master)),
+        )?;
+        drop(lock);
+        Ok(key)
+    };
+    made().map_err(|e| {
+        let said = named_by_path(&format!("{e:#}"), at, dir.path());
+        anyhow::anyhow!(
+            "in the relay's state directory {}: {said}",
+            dir.path().display()
+        )
+    })
+}
+
+/// `text` with each mention of the directory `at` (and of the files in
+/// it) put as `path`: `/proc/self/fd/7`, not `/proc/self/fd/70`.
+fn named_by_path(text: &str, at: &Path, path: &Path) -> String {
+    let (at, path) = (at.to_string_lossy(), path.to_string_lossy());
+    if at == path {
+        return text.to_owned();
+    }
+    let mut named = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(found) = rest.find(&*at) {
+        let after = &rest[found + at.len()..];
+        named.push_str(&rest[..found]);
+        if after.starts_with(|c: char| c.is_ascii_digit()) {
+            named.push_str(&at);
+        } else {
+            named.push_str(&path);
+        }
+        rest = after;
+    }
+    named.push_str(rest);
+    named
+}
+
+/// `relay run` as root over a state directory user `acting_as` owns is
+/// refused. The relay would serve as root, and with ACME make its
+/// certificate cache as root in that user's directory, which the user
+/// could then not renew. `relay id` reads or makes the key as the owner
+/// and is not refused.
+pub fn refuse_root_run(state_dir: &Path, acting_as: Option<u32>) -> Result<(), String> {
+    match acting_as {
+        None => Ok(()),
+        Some(uid) => Err(format!(
+            "relay run as root over {}, which belongs to user {uid}: the relay would serve as \
+             root and make files as root in that user's directory. Run it as the directory's \
+             owner, or through its systemd unit (on NixOS, `systemctl start \
+             spoolframe-relay`). `relay id` as root works there",
+            state_dir.display()
+        )),
+    }
+}
+
 /// Refuse a state directory that holds a server's database: the relay
 /// keeps its own, apart from the server's. Its master key, lock and
 /// sealing are the state directory's, and a server's there would be
 /// shared with a process that never seals it, and could not run beside
-/// it under one lock.
-pub fn refuse_server_state_dir(state_dir: &std::path::Path) -> Result<(), String> {
-    let db = state_dir.join(crate::store::DB_FILE);
-    match std::fs::symlink_metadata(&db) {
+/// it under one lock. `at` reaches the directory; `shown` names it.
+fn refuse_server_state_dir(at: &std::path::Path, shown: &std::path::Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(at.join(crate::store::DB_FILE)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("cannot look for {}: {e}", db.display())),
+        Err(e) => Err(format!(
+            "cannot look for {}: {e}",
+            shown.join(crate::store::DB_FILE).display()
+        )),
         Ok(_) => Err(format!(
             "{} holds a Spoolframe server's database ({}): a relay keeps a state directory of \
              its own, apart from the server's. Give it a folder of its own with --state-dir \
              (the NixOS module's services.spoolframe-relay uses /var/lib/spoolframe-relay). \
              It makes a new relay key there: put its `relay id` in the server's \
              network.own_relays",
-            state_dir.display(),
+            shown.display(),
             crate::store::DB_FILE
         )),
     }
@@ -739,10 +896,195 @@ mod tests {
     async fn a_server_s_state_directory_is_refused() {
         let tmp = spoolframe_test_dir::TestDir::new("spoolframe-relay-own-dir").await;
         let dir = tmp.as_ref();
-        super::refuse_server_state_dir(dir).unwrap();
+        super::refuse_server_state_dir(dir, dir).unwrap();
         std::fs::write(dir.join(crate::store::DB_FILE), b"").unwrap();
-        let refused = super::refuse_server_state_dir(dir).unwrap_err();
+        let refused = super::refuse_server_state_dir(dir, dir).unwrap_err();
         assert!(refused.contains("a folder of its own"), "{refused}");
+    }
+
+    /// A relay over plain HTTP on a free port, for a main server that
+    /// does not answer, keeping its state in `dir`.
+    async fn spawned(dir: &Path) -> OwnRelay {
+        let server = SecretKey::generate().public();
+        let config = RelayConfig::parse(&format!(
+            r#"schema = "spoolframe.relay.v1";
+               server {{ key = "{server}"; addrs = ["127.0.0.1:9"]; }}
+               access {{ everyone = "deny"; }}
+               tls {{ mode = "proxy"; }}
+               http = "127.0.0.1:0";"#
+        ))
+        .unwrap();
+        spawn(&config, SecretKey::generate(), dir).await.unwrap()
+    }
+
+    /// On `relay run`'s SIGTERM or SIGINT, the relay closes the endpoint
+    /// that asks the main server, rather than drop it: dropped, iroh
+    /// aborts its connections and logs "Endpoint dropped without calling
+    /// `Endpoint::close`" as an error (seen on 0.20.2 at systemd stop).
+    #[tokio::test]
+    async fn a_shutdown_closes_the_endpoint_that_asks_the_main_server() {
+        let tmp = spoolframe_test_dir::TestDir::new("spoolframe-relay-close").await;
+        let relay = spawned(tmp.as_ref()).await;
+        let endpoint = relay.gate.asker.endpoint.clone();
+        assert!(!endpoint.is_closed());
+        relay.shutdown().await.unwrap();
+        assert!(endpoint.is_closed());
+    }
+
+    /// The task that asks the main server again about carried endpoints
+    /// has ended by the time the endpoint closes: it cannot ask through
+    /// an endpoint being closed.
+    #[tokio::test]
+    async fn a_shutdown_ends_the_recheck_task_before_the_endpoint_closes() {
+        let tmp = spoolframe_test_dir::TestDir::new("spoolframe-relay-recheck").await;
+        let relay = spawned(tmp.as_ref()).await;
+        let recheck = relay
+            .recheck
+            .as_ref()
+            .expect("a relay service")
+            .abort_handle();
+        assert!(!recheck.is_finished());
+        let ended_at_close = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ended = ended_at_close.clone();
+        relay
+            .shutdown_closing(move |endpoint| {
+                ended.store(recheck.is_finished(), std::sync::atomic::Ordering::SeqCst);
+                async move { endpoint.close().await }
+            })
+            .await
+            .unwrap();
+        assert!(ended_at_close.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// A state directory reached through `/proc/self/fd` as its owner:
+    /// the test's own, opened as [`OpenedDir::for_owner`] opens it.
+    fn opened(dir: &Path) -> crate::backup::owner::OpenedDir {
+        // SAFETY: reads only.
+        let me = unsafe { libc::geteuid() };
+        crate::backup::owner::OpenedDir::for_owner(dir, me).unwrap()
+    }
+
+    /// No master key from systemd: what a relay run by hand has.
+    fn absent() -> Result<crate::sealing::Delivery, crate::sealing::SealingError> {
+        Ok(crate::sealing::Delivery::Absent)
+    }
+
+    /// A server's state directory is refused as such even when the
+    /// master key systemd gave does not load: the refusal says what to
+    /// do, the credential's error would not.
+    #[tokio::test]
+    async fn a_server_s_state_directory_is_refused_before_the_credential_is_loaded() {
+        let tmp = spoolframe_test_dir::TestDir::new("spoolframe-relay-server-dir-cred").await;
+        let state = tmp.as_ref();
+        std::fs::write(state.join(crate::store::DB_FILE), b"").unwrap();
+        let unloadable = || {
+            Err(crate::sealing::SealingError::NotAKey {
+                path: "/run/credentials/spoolframe-relay.service/master-key".into(),
+            })
+        };
+        let refused = key_in(&opened(state), unloadable).unwrap_err();
+        let refused = format!("{refused:#}");
+        assert!(refused.contains("a folder of its own"), "{refused}");
+    }
+
+    /// `relay run` as root over another user's directory is refused,
+    /// saying how to run it; run as that user, or by root over root's
+    /// own, it is not.
+    #[test]
+    fn relay_run_as_root_over_another_user_s_directory_is_refused() {
+        let dir = Path::new("/var/lib/private/spoolframe-relay");
+        let refused = refuse_root_run(dir, Some(61234)).unwrap_err();
+        assert!(refused.contains("user 61234"), "{refused}");
+        assert!(refused.contains("as the directory's owner"), "{refused}");
+        assert!(refused.contains("systemd unit"), "{refused}");
+        assert_eq!(refuse_root_run(dir, None), Ok(()));
+    }
+
+    /// Through `/proc/self/fd`, a server's state directory is refused
+    /// before anything is made there: no lock, master key or relay key.
+    #[tokio::test]
+    async fn a_server_s_state_directory_is_refused_through_the_opened_directory_making_nothing() {
+        let tmp = spoolframe_test_dir::TestDir::new("spoolframe-relay-server-dir").await;
+        let state = tmp.as_ref();
+        std::fs::write(state.join(crate::store::DB_FILE), b"").unwrap();
+        let refused = key_in(&opened(state), absent).unwrap_err();
+        let refused = format!("{refused:#}");
+        assert!(refused.contains("a folder of its own"), "{refused}");
+        for file in [
+            crate::identity::RELAY_KEY_FILE,
+            crate::sealing::MASTER_KEY_FILE,
+            crate::backup::restore::LOCK_FILE,
+        ] {
+            assert!(!state.join(file).exists(), "{file} was made");
+        }
+    }
+
+    /// An error from a step names the directory by its path, never by
+    /// the `/proc/self/fd` link it was reached through.
+    #[tokio::test]
+    async fn an_error_through_the_opened_directory_names_its_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = spoolframe_test_dir::TestDir::new("spoolframe-relay-named").await;
+        let state = tmp.as_ref();
+        let key = state.join(crate::identity::RELAY_KEY_FILE);
+        std::fs::write(&key, [0u8; 32]).unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let failed = key_in(&opened(state), absent).unwrap_err();
+        let failed = format!("{failed:#}");
+        assert!(!failed.contains("/proc/self/fd"), "{failed}");
+        assert!(failed.contains(&key.display().to_string()), "{failed}");
+    }
+
+    #[test]
+    fn only_the_opened_directory_s_own_link_is_named_by_its_path() {
+        let named = named_by_path(
+            "cannot read /proc/self/fd/7/relay.key; /proc/self/fd/70; /proc/self/fd/7",
+            Path::new("/proc/self/fd/7"),
+            Path::new("/var/lib/r"),
+        );
+        assert_eq!(
+            named,
+            "cannot read /var/lib/r/relay.key; /proc/self/fd/70; /var/lib/r"
+        );
+    }
+
+    /// A systemd unit with `DynamicUser=` has its state directory under
+    /// /var/lib/private, root's with mode 0700. `relay id` run as root
+    /// opens the directory as root, then acts as the unit's user, who
+    /// cannot pass through /var/lib/private: the key is still found or
+    /// made, through the opened directory (0.21.1 stopped with
+    /// "Permission denied"). Modelled as the test's own user: the
+    /// directory is opened, then the one above it is closed to everyone.
+    #[tokio::test]
+    async fn the_key_is_made_and_read_through_a_directory_opened_before_the_one_above_closed() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        if crate::files::is_root() {
+            // Root passes through any directory: nothing is modelled.
+            return;
+        }
+        let tmp = spoolframe_test_dir::TestDir::new("spoolframe-relay-private").await;
+        let private = tmp.as_ref().join("private");
+        let state = private.join("spoolframe-relay");
+        std::fs::create_dir_all(&state).unwrap();
+        let mode = |dir: &Path, mode| {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(&state, 0o700);
+        let dir = opened(&state);
+        mode(&private, 0o000);
+        let by_path = std::fs::metadata(state.join(crate::identity::RELAY_KEY_FILE));
+        let made = key_in(&dir, absent);
+        let read = key_in(&dir, absent);
+        mode(&private, 0o700);
+        assert_eq!(
+            by_path.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "the directory above is closed"
+        );
+        let made = made.unwrap();
+        assert_eq!(read.unwrap().public(), made.public());
+        let on_disk = std::fs::metadata(state.join(crate::identity::RELAY_KEY_FILE)).unwrap();
+        assert_eq!(on_disk.mode() & 0o777, 0o600);
     }
     use super::*;
 
@@ -1262,10 +1604,10 @@ mod tests {
     #[tokio::test]
     async fn a_relay_whose_server_stops_on_its_own_ends_in_an_error() {
         // A server with nothing to serve: its supervisor ends at once.
-        let server = Server::spawn(ServerConfig::default()).await.unwrap();
+        let mut server = Server::spawn(ServerConfig::default()).await.unwrap();
         let ran = tokio::time::timeout(
             Duration::from_secs(10),
-            run_until(server, std::future::pending()),
+            serve_until(&mut server, std::future::pending()),
         )
         .await
         .expect("ends");

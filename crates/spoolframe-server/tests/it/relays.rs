@@ -415,7 +415,11 @@ async fn own_relay(
     server: iroh::EndpointId,
     port: u16,
     everyone: &str,
-) -> (iroh_relay::server::Server, url::Url, iroh::EndpointId) {
+) -> (
+    spoolframe_server::own_relay::OwnRelay,
+    url::Url,
+    iroh::EndpointId,
+) {
     let dir = support::fresh_dir(&format!("own-relay-{port}")).await;
     let config = spoolframe_server::own_relay::RelayConfig::parse(&format!(
         r#"schema = "spoolframe.relay.v1";
@@ -444,7 +448,7 @@ async fn own_relay(
 async fn behind_own_relay(
     test: &str,
     everyone: &str,
-) -> (TestServer, iroh_relay::server::Server, url::Url) {
+) -> (TestServer, spoolframe_server::own_relay::OwnRelay, url::Url) {
     let (server, relay, url) = support::retry_on_port_race(|| async {
         let dir = support::fresh_dir(test).await;
         let server_key =

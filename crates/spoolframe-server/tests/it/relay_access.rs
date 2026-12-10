@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use iroh::endpoint::{Connection, presets};
 use iroh::{Endpoint, RelayMode, SecretKey};
-use iroh_relay::server::Server as RelayServer;
 use spoolframe_client_sdk::{Client, ClientOptions, Device, MemoryStorage, SdkError};
 use spoolframe_protocol::codec::{read_frame, write_frame};
 use spoolframe_protocol::invite::Invite;
@@ -17,7 +16,7 @@ use spoolframe_protocol::relay_access::{
 };
 use spoolframe_protocol::{RedeemInvite, Reply, Request, Response};
 use spoolframe_server::invites::InviteCode;
-use spoolframe_server::own_relay::{self, Access};
+use spoolframe_server::own_relay::{self, Access, OwnRelay as RelayServer};
 use spoolframe_server::store::invites::{InviteKind, InviteOrigin, NewInvite};
 use spoolframe_types::Role;
 

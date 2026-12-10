@@ -10,6 +10,30 @@
   render` fails with "unable to find group render". The number works
   whatever the host calls the group. The README and the sealed secrets
   page say the same.
+- Fixed, relay: `sudo spoolframe-server relay id --state-dir
+  /var/lib/spoolframe-relay` works again on the NixOS relay's state
+  directory. Outside the unit, root's default state directory is the
+  server's (`/var/lib/spoolframe`), so `--state-dir` is needed; a unit
+  given another `services.spoolframe-relay.stateDir` takes that path.
+  The unit uses `DynamicUser=`, so the directory is under
+  `/var/lib/private`, which is root's with mode 0700. Since 0.21, root
+  acts as the directory's owner there, and that user
+  cannot pass through `/var/lib/private`, so the command stopped with
+  "cannot make /var/lib/private/spoolframe-relay: Permission denied".
+  Root now opens the directory first, and the owner makes and reads the
+  key through it. What is made there is still made as the owner, and a
+  server's state directory is still refused.
+- Changed, relay: `relay run` as root over a state directory another
+  user owns is refused before it reads or makes anything. The relay
+  would serve as root and, with ACME, make its certificate cache as
+  root in that user's directory, which the user could then not renew.
+  Run it as the directory's owner, or through its systemd unit.
+- Fixed, relay: when `relay run` stops (SIGTERM from systemd, or
+  SIGINT), it closes the endpoint it asks the main server through
+  rather than dropping it. A clean close no longer logs "ERROR
+  iroh::socket: Endpoint dropped without calling Endpoint::close". It
+  waits 5 seconds at most: a close that takes longer is warned of and
+  the endpoint dropped, and iroh may still log that error then.
 
 ## 0.21.3 (2026-12-13)
 

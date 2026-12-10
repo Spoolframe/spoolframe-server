@@ -24,6 +24,23 @@ pub(crate) fn owner_of(state_dir: &Path) -> io::Result<(u32, u32)> {
     }
 }
 
+/// The user [`AsOwner::enter`] would act as over `state_dir`: `Some`
+/// only run as root, over a directory another user owns. Asked without
+/// switching users, for what root refuses before it acts as anyone.
+pub fn acts_as(state_dir: &Path) -> io::Result<Option<u32>> {
+    Ok(other_owner(state_dir)?.map(|(uid, _)| uid))
+}
+
+/// The ids of `state_dir`'s owner when root would act as them: run as
+/// root, over a directory another user owns.
+fn other_owner(state_dir: &Path) -> io::Result<Option<(u32, u32)>> {
+    if !crate::files::is_root() {
+        return Ok(None);
+    }
+    let (uid, gid) = owner_of(state_dir)?;
+    Ok((uid != 0).then_some((uid, gid)))
+}
+
 /// Refuse to run the server as root on a state directory another user
 /// owns (or, where it is not made yet, the nearest directory above it
 /// that is): a Docker volume of uid 1000 under `--user 0`, say. Root
@@ -117,6 +134,91 @@ pub fn pinned(state_dir: &Path) -> io::Result<std::path::PathBuf> {
     Ok(pinned)
 }
 
+/// A state directory a command works in: by its path, or, when root
+/// acts as another user there, through the directory root opened.
+///
+/// Root opens it, by the [`pinned`] path, before it acts as the owner.
+/// The owner then needs search permission on the directory itself only,
+/// not on the directories above it. A systemd unit with `DynamicUser=`
+/// keeps its `StateDirectory=` under `/var/lib/private`, which is root's
+/// with mode 0700. The unit's own user cannot pass through it, and
+/// systemd lets only the unit's own processes reach the directory.
+/// What the owner then makes there is still the owner's, made as the
+/// owner, and nothing above the directory is followed: the pinned path
+/// has no link in it, and only root may change a directory above it.
+#[derive(Debug)]
+pub struct OpenedDir {
+    path: std::path::PathBuf,
+    through: std::path::PathBuf,
+    _dir: Option<std::fs::File>,
+}
+
+impl OpenedDir {
+    /// `dir` by its own path, nothing opened: for whoever can reach it
+    /// so, as a user in a directory of their own, or root in root's.
+    pub fn by_path(dir: &Path) -> Self {
+        Self {
+            path: dir.to_owned(),
+            through: dir.to_owned(),
+            _dir: None,
+        }
+    }
+
+    /// `dir`, opened now (as root), for user `owner` to work in through
+    /// `/proc/self/fd`. Refused unless `dir` is a directory, not a link,
+    /// and `owner`'s: what root opens is what it acts in as that user.
+    pub fn for_owner(dir: &Path, owner: u32) -> io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::os::unix::io::AsRawFd as _;
+        // O_PATH: pinned and fstat'ed, never read, so it needs no read
+        // permission on the directory. A container's root may have
+        // CAP_SETUID without CAP_DAC_OVERRIDE, and the owner's directory
+        // is mode 0700. (std needs an access mode; with O_PATH the
+        // kernel ignores it.)
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(dir)?;
+        let meta = opened.metadata()?;
+        if meta.uid() != owner {
+            return Err(io::Error::other(format!(
+                "{} belongs to user {}, not to user {owner}, whom root acts as there",
+                dir.display(),
+                meta.uid()
+            )));
+        }
+        // The kernel opens this link to the open directory itself, and
+        // asks no permission of the directories above it. Without /proc
+        // it is not there, or is something else.
+        let through = Path::new("/proc/self/fd").join(opened.as_raw_fd().to_string());
+        match std::fs::metadata(&through) {
+            Ok(there) if (there.dev(), there.ino()) == (meta.dev(), meta.ino()) => {}
+            _ => {
+                return Err(io::Error::other(format!(
+                    "cannot reach {} through /proc/self/fd (is /proc mounted?)",
+                    dir.display()
+                )));
+            }
+        }
+        Ok(Self {
+            path: dir.to_owned(),
+            through,
+            _dir: Some(opened),
+        })
+    }
+
+    /// The path the directory was opened by, for messages.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The path to join file names to while it is open: its own path,
+    /// or for [`OpenedDir::for_owner`] the open directory's.
+    pub fn through(&self) -> &Path {
+        &self.through
+    }
+}
+
 /// Acting as a state directory's owner, run as root, until dropped. Run
 /// as anyone else, or over a directory root owns, it changes nothing.
 ///
@@ -146,14 +248,17 @@ fn check(result: libc::c_int) -> io::Result<()> {
 
 impl AsOwner {
     pub fn enter(state_dir: &Path) -> io::Result<Self> {
-        if !crate::files::is_root() {
-            return Ok(Self(None));
+        match other_owner(state_dir)? {
+            Some((uid, gid)) => Self::enter_ids(uid, gid),
+            None => Ok(Self(None)),
         }
-        let (uid, gid) = owner_of(state_dir)?;
-        if uid == 0 {
-            return Ok(Self(None));
-        }
-        Self::enter_ids(uid, gid)
+    }
+
+    /// The user it acts as: `Some` only run as root, over a directory
+    /// another user owns.
+    pub fn acting_as(&self) -> Option<u32> {
+        // SAFETY: reads only.
+        self.0.as_ref().map(|_| unsafe { libc::geteuid() })
     }
 
     /// `f` run as root, as this process was before it acted as the
@@ -295,6 +400,88 @@ mod tests {
             pinned(Path::new("/no-such-dir-here/state")).unwrap(),
             Path::new("/no-such-dir-here/state")
         );
+    }
+
+    /// Opened for its owner, a directory is reached through
+    /// `/proc/self/fd`, and a file made there is in it.
+    #[tokio::test]
+    async fn a_directory_opened_for_its_owner_is_reached_through_proc() {
+        let tmp = spoolframe_test_dir::TestDir::new("spoolframe-owner-opened").await;
+        let dir = tmp.as_ref();
+        let me = std::fs::metadata(dir).unwrap().uid();
+        let opened = OpenedDir::for_owner(dir, me).unwrap();
+        assert!(opened.through().starts_with("/proc/self/fd"));
+        assert_eq!(opened.path(), dir);
+        std::fs::write(opened.through().join("made"), b"x").unwrap();
+        assert!(dir.join("made").exists());
+        let plain = OpenedDir::by_path(dir);
+        assert_eq!(plain.through(), dir);
+    }
+
+    /// Root pins the directory without reading it: one its owner may
+    /// only search (here mode 0100, as a mode-0700 directory is to a
+    /// root without CAP_DAC_OVERRIDE or CAP_DAC_READ_SEARCH, in a
+    /// container) is still opened, and reached through `/proc`.
+    #[tokio::test]
+    async fn a_directory_that_cannot_be_read_is_still_opened_for_its_owner() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if crate::files::is_root() {
+            // Root reads any directory: nothing is modelled.
+            return;
+        }
+        let tmp = spoolframe_test_dir::TestDir::new("spoolframe-owner-unreadable").await;
+        let dir = tmp.as_ref().join("state");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("kept"), b"x").unwrap();
+        let me = std::fs::metadata(&dir).unwrap().uid();
+        let mode = |mode| {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o100);
+        let opened = OpenedDir::for_owner(&dir, me);
+        let read = opened.as_ref().map(|opened| {
+            (
+                opened.through().starts_with("/proc/self/fd"),
+                std::fs::read(opened.through().join("kept")),
+            )
+        });
+        mode(0o700);
+        let (through_proc, kept) = read.unwrap();
+        assert!(through_proc);
+        assert_eq!(kept.unwrap(), b"x");
+    }
+
+    /// Root opens only a directory of the user it acts as: one of
+    /// another user's, or a link, is refused.
+    #[tokio::test]
+    async fn a_directory_not_the_owner_s_or_a_link_is_not_opened_for_them() {
+        let tmp = spoolframe_test_dir::TestDir::new("spoolframe-owner-not-theirs").await;
+        let dir = tmp.as_ref().join("state");
+        std::fs::create_dir(&dir).unwrap();
+        let me = std::fs::metadata(&dir).unwrap().uid();
+        let refused = OpenedDir::for_owner(&dir, me + 1).unwrap_err();
+        assert!(
+            refused.to_string().contains("whom root acts as"),
+            "{refused}"
+        );
+        let link = tmp.as_ref().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        let refused = OpenedDir::for_owner(&link, me).unwrap_err();
+        // O_NOFOLLOW with O_DIRECTORY: Linux says ENOTDIR, others ELOOP.
+        assert!(
+            matches!(refused.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)),
+            "{refused}"
+        );
+    }
+
+    /// Run as anyone but root, `relay run` is never refused as root's:
+    /// no one is acted as, whoever owns the directory.
+    #[test]
+    fn only_root_acts_as_a_directory_s_owner() {
+        if crate::files::is_root() {
+            return;
+        }
+        assert_eq!(acts_as(Path::new("/")).unwrap(), None);
     }
 
     /// Run as anyone but root, nothing changes.
