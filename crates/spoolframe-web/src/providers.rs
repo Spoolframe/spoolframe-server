@@ -2,7 +2,8 @@
 //! and back. The setting is one list, saved whole. A provider's client
 //! secret comes from an environment variable (`${SF_ENV_…}`, all the
 //! settings file holds), a secret pasted here (which the server keeps
-//! apart from the settings, unencrypted), or a file on the server.
+//! apart from the settings, encrypted under its master key), or a file on
+//! the server.
 
 use serde_json::{Map, Value};
 

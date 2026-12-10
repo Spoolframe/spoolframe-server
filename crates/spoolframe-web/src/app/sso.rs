@@ -383,8 +383,8 @@ fn ProviderForm(
                             div { class: "alert alert-warning", role: "note",
                                 icons::ShieldAlert {}
                                 span {
-                                    b { "A pasted secret is saved unencrypted" }
-                                    "The server saves it as plain text, in a file in its state directory on its disk. Anyone who can read that directory, or a backup of it, can read the secret. An environment variable is strongly recommended instead."
+                                    b { "A pasted secret is kept on the server's disk" }
+                                    "The server encrypts it under its master key, in a file in its state directory. While a plain master.key is in the state directory (no systemd as in Docker, secrets.sealing off, or before sealing has happened), a copy of that directory holds everything needed to read the secret. A backup holds it too, under the backup's password. An environment variable is strongly recommended instead."
                                 }
                             }
                             // In a form of its own, as browsers expect of a
