@@ -1,5 +1,7 @@
 # Changelog
 
+## Unreleased
+
 ## 0.21.3 (2026-12-13)
 
 - Security, server: fixes in preview sheets and subtitle downloads.

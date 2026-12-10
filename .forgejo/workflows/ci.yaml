@@ -7,9 +7,13 @@ on:
   pull_request:
     branches:
       - master
+      # The long-lived release branch: its PRs land one at a time, and it
+      # merges into master with a merge commit when 0.22 ships.
+      - "0.22"
   push:
     branches:
       - master
+      - "0.22"
 
 env:
   CI: "true"
