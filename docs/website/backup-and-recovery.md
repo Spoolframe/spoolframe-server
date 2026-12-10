@@ -247,7 +247,7 @@ Restore with the service stopped:
 
 ```sh
 sudo systemctl stop spoolframe
-sudo spoolframe-server --state-dir /var/lib/spoolframe restore --replace backup.zip
+sudo spoolframe restore --replace backup.zip
 sudo systemctl start spoolframe
 ```
 
