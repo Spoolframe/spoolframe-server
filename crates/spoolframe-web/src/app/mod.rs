@@ -152,7 +152,7 @@ mod route {
                 FederationPeer { id: String },
                 #[route("/server")]
                 Server {},
-                // Server › Back up and the recovery sheet (RFC-012).
+                // Server › Backup and the recovery sheet (RFC-012).
                 #[route("/backup")]
                 BackupPage {},
                 #[route("/recovery-sheet")]
@@ -1525,7 +1525,7 @@ fn SignedIn(user: UserInfo) -> Element {
         Route::AdminHome {} => "Overview",
         Route::Profile {} => "My profile",
         Route::Server {} => "Server",
-        Route::BackupPage {} => "Back up",
+        Route::BackupPage {} => "Backup",
         Route::RecoverySheet {} => "Recovery phrase",
         Route::Invites {} => "Invites",
         Route::Sharing {} => "Sharing",
@@ -1810,7 +1810,7 @@ fn server_links(route: &Route) -> Element {
         ),
         (
             Route::BackupPage {},
-            "Back up",
+            "Backup",
             matches!(route, Route::BackupPage {} | Route::RecoverySheet {}),
         ),
         (

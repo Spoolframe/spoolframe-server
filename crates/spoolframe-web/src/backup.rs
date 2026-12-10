@@ -1,4 +1,4 @@
-//! Server › Back up and the recovery sheet (RFC-012): what the pages
+//! Server › Backup and the recovery sheet (RFC-012): what the pages
 //! decide, kept apart from the pages so the host tests it.
 
 use spoolframe_admin_api::backup::MIN_PASSWORD_CHARS;

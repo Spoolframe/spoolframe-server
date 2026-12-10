@@ -1,4 +1,4 @@
-//! Server › Back up, the recovery sheet, and the admins' banner until
+//! Server › Backup, the recovery sheet, and the admins' banner until
 //! the server's key is saved (RFC-012).
 
 use dioxus::prelude::*;
@@ -67,7 +67,7 @@ pub(super) fn BackupBanner() -> Element {
     }
 }
 
-/// Server › Back up: a password generated or the admin's own, then one
+/// Server › Backup: a password generated or the admin's own, then one
 /// download.
 #[component]
 pub fn BackupPage() -> Element {
@@ -144,7 +144,7 @@ pub fn BackupPage() -> Element {
     rsx! {
         div { class: "flex max-w-[720px] flex-col gap-[22px]",
             div { class: "page-head",
-                h1 { class: "page-title page-title-admin", "Back up" }
+                h1 { class: "page-title page-title-admin", "Backup" }
             }
             if let Some(text) = plain {
                 Notice { "{text}" }

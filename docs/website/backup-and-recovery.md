@@ -35,7 +35,7 @@ A backup does not hold:
 
 ### Make a backup in the web UI
 
-1. Go to **Server › Back up**. Only an admin can do this. If you signed
+1. Go to **Server › Backup**. Only an admin can do this. If you signed
    in more than 10 minutes ago, the server asks you to confirm who you
    are.
 2. Select **Generate a password** (recommended) or **Use my own**. Your
