@@ -2075,7 +2075,8 @@ kill -KILL $$
     }
 
     /// Subtitles converted by a stand-in ffmpeg that takes `secs`, counts
-    /// its runs and marks itself running, as [`converting`]'s does.
+    /// its runs and marks itself running, as [`converting`]'s does. While
+    /// a `hold` file is in the marks, a run does not end.
     async fn counting(
         test: &str,
         secs: &str,
@@ -2095,6 +2096,7 @@ kill -KILL $$
                  if [ -e '{marks}/fail-once' ]; then rm '{marks}/fail-once'; \
                  echo 'cannot read the track' >&2; exit 1; fi\n\
                  mark='{marks}'/running.$$\n: > \"$mark\"\nsleep {secs}\n\
+                 while [ -e '{marks}/hold' ]; do sleep 0.02; done\n\
                  printf 'WEBVTT\\n\\n' > \"$out\"\nrm \"$mark\"\necho done >> '{marks}/done'\n",
                 marks = marks.display()
             ),
@@ -2266,25 +2268,32 @@ kill -KILL $$
     /// other.
     #[tokio::test]
     async fn a_playback_takes_over_a_track_waiting_to_be_read_ahead() {
-        let (_tmp, subtitles, film, marks) = counting("ahead-take-over", "2").await;
+        let (_tmp, subtitles, film, marks) = counting("ahead-take-over", "0").await;
+        // No run ends until the playback's has started.
+        std::fs::write(marks.join("hold"), b"").unwrap();
         let (first, second) = (embedded(2), embedded(3));
-        for track in [&first, &second] {
-            subtitles
-                .read_ahead(of(&film, track), AheadFor::Details)
-                .await;
-        }
+        // The second is asked for once the first runs: asked for together,
+        // the newest is read first, and the second would be running, not
+        // waiting, when the playback asks.
+        subtitles
+            .read_ahead(of(&film, &first), AheadFor::Details)
+            .await;
         until("nothing read ahead", || running(&marks) == 1).await;
+        assert_eq!(
+            subtitles
+                .read_ahead(of(&film, &second), AheadFor::Details)
+                .await,
+            ReadAhead::Started
+        );
         assert_eq!(runs(&marks), 1, "two read ahead at once");
         let mut state = subtitles.text(of(&film, &second)).await;
-        // Started while the other read ahead runs (2 s), not after it.
-        let deadline = std::time::Instant::now() + Duration::from_millis(1500);
-        while running(&marks) < 2 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the playback's track waits for the other read ahead"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        // Started while the other read ahead is held running, not after.
+        until(
+            "the playback's track waits for the other read ahead",
+            || running(&marks) == 2,
+        )
+        .await;
+        std::fs::remove_file(marks.join("hold")).unwrap();
         tokio::time::timeout(Duration::from_secs(20), state.wait_for(TextState::finished))
             .await
             .expect("made in time")
