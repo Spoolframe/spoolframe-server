@@ -136,9 +136,9 @@ zeroize = "1"
 # `danger-allow-state-serialisation` lets an app passkey ceremony's state
 # take the challenge made from the server's id and nonce (PX-10): webauthn-rs
 # only makes random ones. The states still never leave the server.
-webauthn-rs = { version = "0.6.2", features = ["conditional-ui", "danger-allow-state-serialisation"] }
+webauthn-rs = { version = "0.6.3", features = ["conditional-ui", "danger-allow-state-serialisation"] }
 # For the option types webauthn-rs does not re-export.
-webauthn-rs-proto = "0.6.2"
+webauthn-rs-proto = "0.6.3"
 # User ids (P3-20): UUIDv7, time-ordered so they still sort by creation.
 # Already in the build through webauthn-rs.
 uuid = { version = "1.27", default-features = false, features = ["std", "v7"] }
@@ -151,7 +151,7 @@ openidconnect = { version = "4", default-features = false }
 # The stand-in provider's ID token times, in tests (openidconnect's own).
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # The software authenticator the passkey tests sign with.
-webauthn-authenticator-rs = { version = "0.6.2", default-features = false, features = ["softtoken"] }
+webauthn-authenticator-rs = { version = "0.6.3", default-features = false, features = ["softtoken"] }
 
 # The admin API: JSON-RPC over WebSocket, as kiln and scribe
 # serve theirs. Crates opt into server/client features.
@@ -294,8 +294,8 @@ uniffi = { version = "0.32.2", default-features = false }
 uniffi_bindgen = { version = "0.32.2", default-features = false }
 # This device's addresses, for the FFI's at_home_here and
 # default_quality_here on Apple and Linux (getifaddrs): the version iroh's
-# netwatch already builds, so no second copy (0.48 is out).
-netdev = "0.47"
+# netwatch already builds, so no second copy.
+netdev = "0.48.1"
 # The FFI's `android` feature: the app's Context, through JNI, for
 # ndk-context. jni 0.22, the version iroh's DNS resolver (hickory,
 # n0-dns-resolver) already builds; netdev still brings 0.21. ndk-context

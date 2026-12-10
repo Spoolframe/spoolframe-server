@@ -9,6 +9,11 @@
   holds no P-521 private key, so the server was not exposed; the update
   keeps the audit clean. serde, serde_core and serde_derive go from the
   yanked 1.0.229 to 1.0.230. No code changes, and the API is 0.21.0's.
+- Changed, server and SDK: dependencies updated to their latest
+  compatible versions, among them webauthn-rs 0.6.3, iroh 1.6.0,
+  rustls 0.23.48, netdev 0.48.1 (the same as iroh's netwatch, so one
+  copy), hyper 1.13.1 and zip 9.9.0. The SDK still builds with rustc
+  1.98.
 
 ## 0.21.0 (2026-12-09)
 
