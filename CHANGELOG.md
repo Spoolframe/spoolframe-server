@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.21.1 (2026-12-09)
+
+- Security, server: p521 goes from 0.14.0 to 0.14.1 (RUSTSEC-2026-0662,
+  a private key could leak when signing through its digest or prehash
+  APIs), and ecdsa from 0.17.0 to 0.17.1. Both come only through passkey
+  sign-in (webauthn-rs), which checks signatures with public keys and
+  holds no P-521 private key, so the server was not exposed; the update
+  keeps the audit clean. serde, serde_core and serde_derive go from the
+  yanked 1.0.229 to 1.0.230. No code changes, and the API is 0.21.0's.
+
 ## 0.21.0 (2026-12-09)
 
 - **BREAKING, relay: `relay run` and `relay id` refuse a server's state

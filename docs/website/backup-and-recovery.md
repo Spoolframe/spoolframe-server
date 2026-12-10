@@ -223,7 +223,7 @@ Restore into a new, empty volume, with the server stopped:
 
 ```sh
 docker run --rm -it -v spoolframe-new:/var/lib/spoolframe -v "$PWD":/backup \
-  ghcr.io/spoolframe/spoolframe-server:0.21.0 restore /backup/backup.zip
+  ghcr.io/spoolframe/spoolframe-server:0.21.1 restore /backup/backup.zip
 ```
 
 Then start the server on the new volume. Docker keeps the data volume
