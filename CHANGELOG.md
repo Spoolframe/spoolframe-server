@@ -20,7 +20,7 @@
   copies with the same external ids (a paired server's, a second
   library's). A run ends, for good, only with an episode finished after
   the remove, by when it was finished. The per-card remove
-  (`HideFromContinueWatching`) works as before. Migration 0071 adds
+  (`HideFromContinueWatching`) works as before. Migration 0073 adds
   their tables, and `show_external_ids`, each show's ids as its episodes
   are saved, which Home matches the show's copies by without asking
   Plex.
