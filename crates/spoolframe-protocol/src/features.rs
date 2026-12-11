@@ -94,6 +94,14 @@ pub enum Feature {
     /// ([`crate::catalog_changes`]). Named for what it brings, as
     /// `spoolframe:diagnostics` is.
     CatalogChanges,
+    /// `spoolframe:next-up-remove`: `HideShowFromNextUp` and
+    /// `UnhideShowFromNextUp`, a show's current run taken off the
+    /// person's Next up until they finish another of its episodes, and
+    /// `BlockShowFromNextUp`, `UnblockShowFromNextUp` and
+    /// `ShowsBlockedFromNextUp`, a show kept off it for good
+    /// ([`crate::next_up`]). Named for what it brings, as
+    /// `spoolframe:diagnostics` is.
+    NextUpRemove,
 }
 
 /// A set of features: [`Features::all`] is every one this build knows,
@@ -114,6 +122,7 @@ impl Feature {
             Feature::MetaLibraries => "spoolframe:meta-libraries",
             Feature::ChangeAudio => "spoolframe:change-audio",
             Feature::CatalogChanges => "spoolframe:catalog-changes",
+            Feature::NextUpRemove => "spoolframe:next-up-remove",
         }
     }
 
@@ -240,6 +249,15 @@ mod tests {
         assert_eq!(
             Feature::of("spoolframe:change-audio"),
             Some(Feature::ChangeAudio)
+        );
+    }
+
+    /// Next up's removals' name is fixed: an app names it as it is.
+    #[test]
+    fn next_up_remove_is_named_as_the_apps_name_it() {
+        assert_eq!(
+            Feature::of("spoolframe:next-up-remove"),
+            Some(Feature::NextUpRemove)
         );
     }
 

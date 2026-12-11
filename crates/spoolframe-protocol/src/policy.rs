@@ -81,6 +81,12 @@ pub fn retry_safe(request: &Request) -> bool {
         | Request::ShowEpisodes { .. }
         // Sets the order to a value: twice is once.
         | Request::SetEpisodeOrder { .. }
+        // Each sets whether a show is off Next up: sent again, it sets the
+        // same.
+        | Request::UnhideShowFromNextUp { .. }
+        | Request::BlockShowFromNextUp { .. }
+        | Request::UnblockShowFromNextUp { .. }
+        | Request::ShowsBlockedFromNextUp
         | Request::Search(_)
         | Request::PersonItems { .. }
         | Request::Tracks { .. }
@@ -267,6 +273,11 @@ pub fn retry_safe(request: &Request) -> bool {
         // A second within ten seconds is refused, so a retry of one
         // that was done would be told to wait.
         | Request::FlushCatalog { .. }
+        // A hide starts its run at its own time: sent again later, an
+        // episode finished between the two would count as part of the
+        // run. It goes with an operation id, and the server replays the
+        // first answer to a retry.
+        | Request::HideShowFromNextUp { .. }
         | Request::Unknown => false,
     }
 }

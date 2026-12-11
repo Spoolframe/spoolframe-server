@@ -734,6 +734,35 @@ pub enum Request {
     UnhideFromContinueWatching {
         id: MediaId,
     },
+    /// "Remove from Next up" (feature `spoolframe:next-up-remove`,
+    /// [`crate::next_up`]): show `show`'s current run leaves the session
+    /// user's Next up, whichever of its episodes is there. It comes back
+    /// once they finish an episode of it after this. Progress and
+    /// watched state stay. An id that is not a show's is `InvalidInput`.
+    /// `Done`.
+    HideShowFromNextUp {
+        show: MediaId,
+    },
+    /// Undo `HideShowFromNextUp` (an "Undo" toast): `Done`.
+    UnhideShowFromNextUp {
+        show: MediaId,
+    },
+    /// "Never in Next up" (feature `spoolframe:next-up-remove`): show
+    /// `show` stays off the session user's Next up whatever they watch,
+    /// until `UnblockShowFromNextUp`. An id that is not a show's is
+    /// `InvalidInput`. `Done`.
+    BlockShowFromNextUp {
+        show: MediaId,
+    },
+    /// Undo `BlockShowFromNextUp`, from an "Undo" toast or the list of
+    /// blocked shows: `Done`.
+    UnblockShowFromNextUp {
+        show: MediaId,
+    },
+    /// The shows the session user keeps off Next up (feature
+    /// `spoolframe:next-up-remove`): `ShowsBlockedFromNextUp`, the most
+    /// recently blocked first.
+    ShowsBlockedFromNextUp,
     /// The session user's home screen.
     Home,
     /// How the session user wants tracks chosen.
@@ -1496,6 +1525,11 @@ impl Request {
             | Request::RecentlyPlayedPreferences
             | Request::SetRecentlyPlayedPreferences { .. } => Some(Feature::RecentlyPlayedRow),
             Request::FlushCatalog { .. } => Some(Feature::CatalogChanges),
+            Request::HideShowFromNextUp { .. }
+            | Request::UnhideShowFromNextUp { .. }
+            | Request::BlockShowFromNextUp { .. }
+            | Request::UnblockShowFromNextUp { .. }
+            | Request::ShowsBlockedFromNextUp => Some(Feature::NextUpRemove),
             Request::Hello { .. }
             | Request::AuthMethods
             | Request::LoginPassword { .. }
@@ -2091,6 +2125,11 @@ pub enum Reply {
     RecentlyPlayedPreferences {
         preferences: crate::recently_played::RecentlyPlayedPreferences,
     },
+    /// The shows the user keeps off Next up (`ShowsBlockedFromNextUp`),
+    /// the most recently blocked first.
+    ShowsBlockedFromNextUp {
+        shows: Vec<crate::next_up::BlockedShow>,
+    },
     /// What an invite's code is (`LookupInvite`).
     InviteLookup {
         outcome: InviteLookupOutcome,
@@ -2508,6 +2547,7 @@ impl Reply {
             Self::OfflineWatchSynced { .. } => "OfflineWatchSynced",
             Self::MusicDownloadChanges { .. } => "MusicDownloadChanges",
             Self::OfflinePlaysSynced { .. } => "OfflinePlaysSynced",
+            Self::ShowsBlockedFromNextUp { .. } => "ShowsBlockedFromNextUp",
         }
     }
 }

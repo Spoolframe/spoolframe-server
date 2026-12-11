@@ -5235,3 +5235,54 @@ fn a_pre_0_20_servers_text_reads_as_text() {
     assert!(info.reads_as_text());
     assert_eq!(info.bitmap_choice(), Some(P::AsText));
 }
+
+/// Removing a show from Next up (`spoolframe:next-up-remove`): each
+/// request names the show and belongs to the feature; all but the hide
+/// may be sent again as they are; the list answers each blocked show,
+/// with the show itself when the server can say.
+#[test]
+fn next_up_requests_belong_to_next_up_remove() {
+    let show: MediaId = "plex:show:3".parse().unwrap();
+    let hide = Request::HideShowFromNextUp { show: show.clone() };
+    assert_eq!(
+        serde_json::to_value(&hide).unwrap(),
+        serde_json::json!({"type": "hide_show_from_next_up", "show": "plex:show:3"})
+    );
+    assert_eq!(
+        serde_json::to_value(Request::ShowsBlockedFromNextUp).unwrap(),
+        serde_json::json!({"type": "shows_blocked_from_next_up"})
+    );
+    for request in [
+        hide,
+        Request::UnhideShowFromNextUp { show: show.clone() },
+        Request::BlockShowFromNextUp { show: show.clone() },
+        Request::UnblockShowFromNextUp { show: show.clone() },
+        Request::ShowsBlockedFromNextUp,
+    ] {
+        round_trip(request.clone());
+        assert_eq!(request.feature(), Some(crate::Feature::NextUpRemove));
+        // A hide sent again would start its run at the second's time: it
+        // goes with an operation id, and a retry replays the first.
+        let hide = matches!(request, Request::HideShowFromNextUp { .. });
+        assert_eq!(crate::policy::retry_safe(&request), !hide, "{request:?}");
+    }
+    let blocked = Reply::ShowsBlockedFromNextUp {
+        shows: vec![crate::next_up::BlockedShow {
+            id: show,
+            show: None,
+            blocked_at: spoolframe_types::serde_time::unix_seconds::from_wire(1_700_000_000),
+        }],
+    };
+    assert_eq!(
+        serde_json::to_value(&blocked).unwrap(),
+        serde_json::json!({
+            "type": "shows_blocked_from_next_up",
+            "shows": [{"id": "plex:show:3", "show": null, "blocked_at": 1_700_000_000}],
+        })
+    );
+    round_trip(blocked);
+    // `show` is required, as null when the server cannot say.
+    let without: Result<crate::next_up::BlockedShow, _> =
+        serde_json::from_value(serde_json::json!({"id": "plex:show:3", "blocked_at": 1}));
+    assert!(without.is_err());
+}
