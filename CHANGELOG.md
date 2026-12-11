@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- Added, protocol (client-visible types): feature
+  `spoolframe:next-up-remove` (`Feature::NextUpRemove`, also a new case
+  of the FFI's `Feature` enum in Kotlin and Swift), the requests
+  `Request::HideShowFromNextUp { show }`, `UnhideShowFromNextUp { show
+  }`, `BlockShowFromNextUp { show }`, `UnblockShowFromNextUp { show }`
+  and `ShowsBlockedFromNextUp`, the reply
+  `Reply::ShowsBlockedFromNextUp { shows }`, and `BlockedShow { id,
+  show, blocked_at }` in the new module `next_up`. All but
+  `HideShowFromNextUp` are retry-safe; a hide goes with an operation id,
+  and a retry is answered as the first was.
+- Added, server: a person can take a show off their Next up. "Remove
+  from Next up" removes the show's current run: it is back with the
+  next episode once they finish another episode of it. "Never in Next
+  up" keeps it off until they unblock it. Each has its undo, the blocks
+  are listed, and both are per person. Both apply to the show's other
+  copies with the same external ids (a paired server's, a second
+  library's). A run ends, for good, only with an episode finished after
+  the remove, by when it was finished. The per-card remove
+  (`HideFromContinueWatching`) works as before. Migration 0071 adds
+  their tables, and `show_external_ids`, each show's ids as its episodes
+  are saved, which Home matches the show's copies by without asking
+  Plex.
+- Added, web UI: My profile has a "Next up" card listing the shows kept
+  out of Next up, each with "Unhide" (`me.nextUpBlocks`,
+  `me.unblockNextUp`).
+- Added, SDK: `On<NextUpRemove>` with `hide_show`, `unhide_show`,
+  `block_show`, `unblock_show` and `blocked_shows`, and
+  `SpoolSession.next_up_remove()` (`NextUpRemoveApi`) over UniFFI. Each
+  change drops the kept Home.
+
 - Changed, SDK: dropping a `PlaybackController` drops its futures on
   the app's `LocalSpawn` at once, on the thread that drops it: the one
   that follows the playback's changes, and a restart under way, whose
@@ -13,6 +43,7 @@
   drops its controller on its own thread before it ends the playback,
   and no longer has to end those futures itself. The docs of
   `PlaybackController` and `PlayerSession::end` say so.
+
 - Fixed, server: run as root over a state directory another user owns,
   the server's advice for a GPU at `/dev/dri` is now the render node's
   group by number, `--group-add "$(stat -c %g /dev/dri/renderD128)"`,

@@ -50,6 +50,7 @@ be updated together. The changes per revision are in
 - Watch state: [marking watched](#marking-watched),
   [watch events](#watch-events),
   [Home rows and "Remove"](#home-rows-and-remove),
+  [removing a show from Next up](#removing-a-show-from-next-up),
   [the next episode](#the-next-episode),
   [when an item was last viewed](#when-an-item-was-last-viewed),
   [play history](#play-history)
@@ -2266,6 +2267,56 @@ back.
 - Playing or marking the removed item brings it back. Playing another
   episode of the show does not.
 
+## Removing a show from Next up
+
+With feature `spoolframe:next-up-remove`, a person takes a whole show
+off their Next up, not one card. Each request takes the show's id
+(`show`); an episode's card has it as `show_id`. Another kind of id is
+`invalid_input`; removing or blocking a show the server does not have
+is `not_found`. Each change answers `done` and is told to the person's
+other devices as `watch_changed` with the show's id. Every request but
+`hide_show_from_next_up` may be sent again on a new connection as it
+is; a hide goes with an operation id, and a retry is answered as the
+first was, since a hide sent later would start the run at its own time.
+None changes progress, watched state or Continue watching.
+
+- `hide_show_from_next_up { show }` ("Remove from Next up") removes the
+  show's current run. The show stays off Next up until the person
+  finishes an episode of it after the remove, by playing it to the end
+  or marking it watched; then a new run starts, and the episode after
+  that one is in Next up again. What counts is when the episode was
+  finished: one finished before the remove that reaches the server
+  after it (an offline device, a Plex sync) does not end the run.
+  Neither does starting an episode, nor playing or marking again one
+  watched already. A run once ended stays ended, though the episode
+  that ended it is marked unwatched later.
+- `unhide_show_from_next_up { show }` puts the run back (an "Undo"
+  toast).
+- `block_show_from_next_up { show }` ("Never in Next up") keeps the
+  show off Next up whatever the person watches.
+- `unblock_show_from_next_up { show }` lifts the block, from an "Undo"
+  toast or a list of blocks. The web UI's My profile lists them too,
+  each with "Unhide".
+- `shows_blocked_from_next_up` answers `shows_blocked_from_next_up {
+  shows }`, the most recently blocked first. Each is `{ id, show,
+  blocked_at }`: `show` is the show as the catalog has it now, or
+  `null` when the server cannot say (it is gone, or its server is
+  down), and `blocked_at` is Unix seconds.
+
+A remove and a block are of the show, not of one copy of it: another
+copy with the same external ids (a paired server's, a second library's)
+stays off Next up too. They are kept apart, and each undo lifts only
+its own.
+A blocked show leaves room in Next up for another show. Neither is a
+card remove: `hide_from_continue_watching` still removes one card, as
+[before](#home-rows-and-remove), for apps without the feature.
+
+SDK: `Session::feature::<NextUpRemove>()` gives `hide_show`,
+`unhide_show`, `block_show`, `unblock_show` and `blocked_shows`; each
+change drops the Home the SDK kept. FFI: `SpoolSession.next_up_remove()`
+gives `NextUpRemoveApi` with the same calls, or `None` with the feature
+off.
+
 ## Leaving a server
 
 `LeaveServer` takes the session's user off this server: `Done`, and every
@@ -2353,15 +2404,16 @@ it is off, with nothing sent. A request of a feature that went off since
 | `spoolframe:recently-played-row` | `recently_played_row`, `recently_played_preferences` and `set_recently_played_preferences` ([the recently played row](#the-recently-played-row)) |
 | `spoolframe:change-audio` | `change_audio`, another audio track for a playing playback, kept as the person's pick ([changing tracks mid-play](#changing-tracks-mid-play)) |
 | `spoolframe:catalog-changes` | `content_changed` on the events stream, and `flush_catalog` ([what changed in Plex](#what-changed-in-plex)) |
+| `spoolframe:next-up-remove` | `hide_show_from_next_up`, `unhide_show_from_next_up`, `block_show_from_next_up`, `unblock_show_from_next_up` and `shows_blocked_from_next_up` ([removing a show from Next up](#removing-a-show-from-next-up)) |
 | `spoolframe:meta-libraries` | `libraries` lists Movies, Shows and Music (`meta:movies`, `meta:shows`, `meta:music`), each with the `sources` the person may see, rather than each source as a library; `items`, `item_filter_values`, search and Home take a `meta:` id and merge its sources ([meta libraries](#meta-libraries)); `item`'s `show_type`, and `episode_order`, `set_episode_order` and `show_episodes` ([show types](#show-types)). Without it, a `meta:` id is `not_found`. The SDK names it only when the app opts in |
 
 The names are dated: a feature is what was added by its date. Later
-additions get a new dated name, and a name stays once added. Seven are
+additions get a new dated name, and a name stays once added. Nine are
 not: `spoolframe:download-addons`, `spoolframe:diagnostics`,
 `spoolframe:phone-sign-in`, `spoolframe:recently-played-row`,
 `spoolframe:rating-sources`, `spoolframe:meta-libraries`,
-`spoolframe:change-audio` and `spoolframe:catalog-changes` are named
-for what they bring, by the user's choice, so an app can name each on
+`spoolframe:change-audio`, `spoolframe:catalog-changes` and
+`spoolframe:next-up-remove` are named for what they bring, by the user's choice, so an app can name each on
 its own.
 
 A new reply field needs neither, unless an app built before it should
