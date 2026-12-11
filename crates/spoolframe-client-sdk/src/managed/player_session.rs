@@ -130,6 +130,16 @@ impl PlayerSession {
 
     /// Stop what plays, after its last report; a start still being asked
     /// is ended as its answer comes.
+    ///
+    /// The future is `Send`, and where it is polled (a Tokio thread) the
+    /// last [`ManagedPlayback`] can be dropped, and its watch channels'
+    /// senders with it ([`ManagedPlayback::changes`]). That wakes whatever
+    /// still waits on them, from that thread. An app on GLib (GTK), or any
+    /// executor that must not be woken from another thread once it is
+    /// gone, ties no waker of its own to those channels past this call:
+    /// drop its [`crate::PlaybackController`] on its own thread first,
+    /// which drops the controller's futures there, and end its own
+    /// futures that wait on the playback the same way.
     pub fn end(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
         let mine = self.0.asked.fetch_add(1, Ordering::SeqCst) + 1;
         let this = self.clone();
