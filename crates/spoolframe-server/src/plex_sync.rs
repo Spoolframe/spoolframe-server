@@ -509,6 +509,14 @@ pub enum StartedAfter {
 }
 
 impl StartedAfter {
+    /// The watch state the server runs, when it is the live one's.
+    fn watch(&self) -> Option<&Arc<crate::watch::Watch>> {
+        match self {
+            Self::Fixed(_) => None,
+            Self::Rules(watch) => Some(watch),
+        }
+    }
+
     fn get(&self) -> Duration {
         match self {
             Self::Fixed(started) => *started,
@@ -1380,7 +1388,7 @@ impl WatchSync {
                     .show
                     .as_ref()
                     .map(|s| ids::media(server, s.clone()).to_string());
-                return Ok(self
+                let saved = self
                     .accounts
                     .store()
                     .save_watch_unless_changed(
@@ -1389,6 +1397,7 @@ impl WatchSync {
                             media_id: &media_id,
                             show_id: show.as_deref(),
                             external_ids: &w.external_ids,
+                            show_ids: &[],
                             position_ms: w.position_ms.map(|p| p as i64),
                             duration_ms: w.duration_ms.map(|d| d as i64),
                             watched: w.watched,
@@ -1398,18 +1407,26 @@ impl WatchSync {
                         w.last_viewed_at.unwrap_or(0),
                         seen.get(media_id.as_str()).copied(),
                     )
-                    .await?);
+                    .await?;
+                // A finish from Plex may end a removed Next up run: the
+                // person's kept Next up goes, and their devices are told,
+                // with nothing to sync back.
+                if saved && let Some(watch) = self.started.watch() {
+                    watch.pulled(principal, &ids::media(server, id.clone()));
+                }
+                return Ok(saved);
             }
             Action::Clear { id } => {
                 let media_id = ids::media(server, id.clone()).to_string();
                 let store = self.accounts.store();
-                return Ok(store
+                let saved = store
                     .save_watch_unless_changed(
                         principal,
                         WatchUpdate {
                             media_id: &media_id,
                             show_id: None,
                             external_ids: &[],
+                            show_ids: &[],
                             position_ms: None,
                             duration_ms: None,
                             watched: false,
@@ -1419,7 +1436,14 @@ impl WatchSync {
                         store.now(),
                         seen.get(media_id.as_str()).copied(),
                     )
-                    .await?);
+                    .await?;
+                // An unwatch from Plex changes Next up as a finish does:
+                // the kept walk goes and the devices are told, with
+                // nothing to sync back.
+                if saved && let Some(watch) = self.started.watch() {
+                    watch.pulled(principal, &ids::media(server, id.clone()));
+                }
+                return Ok(saved);
             }
             Action::PushWatched { id } => plex.set_watched(id, true).await?,
             Action::PushUnwatched { id } => plex.set_watched(id, false).await?,
@@ -1823,6 +1847,7 @@ mod tests {
                     media_id: &media_id,
                     show_id: None,
                     external_ids: &[],
+                    show_ids: &[],
                     position_ms: Some(position_ms),
                     duration_ms: Some(3_600_000),
                     watched: false,
@@ -1881,6 +1906,7 @@ mod tests {
             media_id: &media_id,
             show_id: None,
             external_ids: &[],
+            show_ids: &[],
             position_ms: Some(3_300_000),
             duration_ms: Some(3_600_000),
             watched: true,

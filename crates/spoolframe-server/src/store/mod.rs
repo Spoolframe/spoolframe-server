@@ -33,6 +33,7 @@ pub mod grants;
 pub mod identities;
 pub mod invites;
 pub mod key_saved;
+pub mod next_up;
 pub mod oauth;
 pub mod optimized;
 pub mod passkeys;

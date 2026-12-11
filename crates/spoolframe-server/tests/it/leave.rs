@@ -25,6 +25,7 @@ async fn watched(server: &TestServer, principal: Principal) {
                 media_id: "plex:movie:1",
                 show_id: None,
                 external_ids: &[],
+                show_ids: &[],
                 position_ms: Some(60_000),
                 duration_ms: Some(6_000_000),
                 watched: false,

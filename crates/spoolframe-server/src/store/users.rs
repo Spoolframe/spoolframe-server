@@ -942,7 +942,8 @@ async fn user_id(tx: &mut sqlx::SqliteConnection, name: &str) -> Result<LocalUse
 }
 
 /// Delete what `principal` (a user, local or portable, as text) kept here,
-/// in `tx`: watch state, plays (PX-52), hidden rows, track preferences and
+/// in `tx`: watch state, plays (PX-52), hidden rows and the shows kept off
+/// Next up, track preferences and
 /// overrides, their playlists, pins, notes and places, and when they liked
 /// what (PX-51). Whoever pinned a playlist of theirs gets a note, as for
 /// any playlist deleted.
@@ -969,6 +970,8 @@ pub(super) async fn delete_principal_rows(
         "DELETE FROM plays WHERE principal = ?1",
         "DELETE FROM continue_hidden_ids WHERE principal = ?1",
         "DELETE FROM continue_hidden WHERE principal = ?1",
+        "DELETE FROM next_up_hidden_ids WHERE principal = ?1",
+        "DELETE FROM next_up_hidden WHERE principal = ?1",
         "DELETE FROM track_overrides WHERE principal = ?1",
         "DELETE FROM track_preferences WHERE principal = ?1",
         "DELETE FROM recently_played_preferences WHERE principal = ?1",
@@ -1516,6 +1519,16 @@ mod tests {
             (
                 "INSERT INTO continue_hidden_ids (principal, media_id, external_id) \
                  VALUES (?1, 'm', 'x')",
+                vec![&p],
+            ),
+            (
+                "INSERT INTO next_up_hidden (principal, media_id, blocked_at) \
+                 VALUES (?1, 'plex:show:1', 0)",
+                vec![&p],
+            ),
+            (
+                "INSERT INTO next_up_hidden_ids (principal, media_id, external_id) \
+                 VALUES (?1, 'plex:show:1', 'x')",
                 vec![&p],
             ),
             (

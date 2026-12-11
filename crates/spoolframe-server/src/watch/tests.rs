@@ -122,7 +122,13 @@ async fn harness(test: &str) -> Harness {
         .with_clock(clock.clone());
     let media = dir.join("media").join("movie.mkv");
     let catalog = Arc::new(FakeCatalog::new(media.clone()));
-    let ffprobe = fake_ffprobe(dir.as_ref(), "mkv-forced-subs.json");
+    // Files written and `install` waited on: off the test's runtime.
+    let ffprobe = {
+        let dir = dir.as_ref().to_path_buf();
+        tokio::task::spawn_blocking(move || fake_ffprobe(&dir, "mkv-forced-subs.json"))
+            .await
+            .unwrap()
+    };
     let prober = Arc::new(Prober::new(
         Tool::unconfined(ffprobe),
         Prober::DEFAULT_TIMEOUT,
@@ -157,9 +163,15 @@ impl Harness {
     /// `who` played `id` up to `secs`, as a progress report says: its
     /// file written first, as a playback needs it.
     async fn progress(&self, who: Principal, id: &MediaId, secs: u64) {
-        std::fs::create_dir_all(self.media.parent().unwrap()).unwrap();
-        std::fs::write(&self.media, b"stand-in").unwrap();
-        write_episode(&self.media, id.key());
+        // The fixtures' files, off the test's runtime.
+        let (media, key) = (self.media.clone(), id.key().to_owned());
+        tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(media.parent().unwrap()).unwrap();
+            std::fs::write(&media, b"stand-in").unwrap();
+            write_episode(&media, &key);
+        })
+        .await
+        .unwrap();
         self.watch
             .progress(who, id, Duration::from_secs(secs), None)
             .await
@@ -694,6 +706,7 @@ async fn started_under_the_old_key(h: &Harness) {
                 media_id: &old_key().to_string(),
                 show_id: None,
                 external_ids: &external_ids,
+                show_ids: &[],
                 position_ms: Some(600_000),
                 duration_ms: Some(7_020_000),
                 watched: false,
@@ -935,6 +948,7 @@ async fn a_show_in_progress_past_the_row_is_kept_out_of_next_up() {
                     media_id: &media_id,
                     show_id: None,
                     external_ids: &[],
+                    show_ids: &[],
                     position_ms: Some(600_000),
                     duration_ms: Some(7_000_000),
                     watched: false,
@@ -1174,4 +1188,385 @@ async fn a_playback_ended_however_it_ends_closes_its_play() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert!(rows[0].closed, "{rows:?}");
     assert_eq!(rows[0].media_id, movie().id().to_string());
+}
+
+// Taking a show off Next up (`spoolframe:next-up-remove`).
+
+fn the_show() -> MediaId {
+    show().id().clone()
+}
+
+/// The show as the paired server [`FED_ORIGIN`] shares it: the same
+/// external ids as this server's copy.
+fn the_show_s_fed_copy() -> MediaId {
+    MediaId::federated(FED_ORIGIN, &the_show()).unwrap()
+}
+
+/// Episode `media_id` of show `show_id`, watched, as a sync or another
+/// device writes it: no ids, no position.
+fn watched_episode<'a>(media_id: &'a str, show_id: &'a str) -> WatchUpdate<'a> {
+    WatchUpdate {
+        media_id,
+        show_id: Some(show_id),
+        external_ids: &[],
+        show_ids: &[],
+        position_ms: None,
+        duration_ms: None,
+        watched: true,
+        unhide: true,
+    }
+}
+
+/// Alice finished episode 12, so Next up offers 13.
+async fn alice_finished_12(test: &str) -> Harness {
+    let h = alice_watched_12(test).await;
+    assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:13"]);
+    h.clock.advance(Duration::from_secs(2));
+    h
+}
+
+/// Progress on an episode watched already, in its credits, rewrites its
+/// row as watched; so does marking it watched again. Neither is another
+/// episode finished: the run stays removed.
+#[tokio::test]
+async fn a_rewrite_of_a_watched_episode_does_not_end_a_removed_run() {
+    let h = alice_finished_12("next-up-rewrite").await;
+    h.watch.hide_show(h.alice, &the_show(), None).await.unwrap();
+    let twelve = episode("12", "11", 1, 1).id().clone();
+
+    h.clock
+        .advance(h.watch.rules().throttle + Duration::from_secs(2));
+    // The stand-in probe makes an episode 1309 s long: 1300 s is watched.
+    h.progress(h.alice, &twelve, 1300).await;
+    assert!(h.state_of(h.alice, &twelve).await.watched);
+    assert_eq!(ids(&h.home(h.alice).await.next_up), Vec::<String>::new());
+    h.clock.advance(Duration::from_secs(2));
+    h.mark(h.alice, &twelve, true).await;
+
+    assert_eq!(ids(&h.home(h.alice).await.next_up), Vec::<String>::new());
+}
+
+/// An episode finished before the remove but written after it (a Plex
+/// sync, an offline device) is not one finished after the remove.
+#[tokio::test]
+async fn a_watch_dated_before_the_remove_does_not_end_the_run() {
+    let h = alice_finished_12("next-up-late-write").await;
+    let before = h.store.clock().unix_secs() - 1;
+    h.watch.hide_show(h.alice, &the_show(), None).await.unwrap();
+    h.clock.advance(Duration::from_secs(2));
+
+    let thirteen = episode("13", "11", 1, 2).id().to_string();
+    let show = the_show().to_string();
+    let synced = WatchUpdate {
+        unhide: false,
+        ..watched_episode(&thirteen, &show)
+    };
+    h.store
+        .save_watch_at(h.alice, synced, before)
+        .await
+        .unwrap();
+
+    assert_eq!(ids(&h.home(h.alice).await.next_up), Vec::<String>::new());
+}
+
+/// An episode finished after the remove does end the run: the one after
+/// it is offered.
+#[tokio::test]
+async fn an_episode_finished_after_the_remove_ends_the_run() {
+    let h = alice_finished_12("next-up-new-run").await;
+    h.watch.hide_show(h.alice, &the_show(), None).await.unwrap();
+    h.clock.advance(Duration::from_secs(2));
+    h.mark(h.alice, episode("13", "11", 1, 2).id(), true).await;
+    assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:15"]);
+}
+
+/// A block on a paired server's copy of the show keeps this server's
+/// copy out too: the person blocked the show, whichever copy they saw.
+#[tokio::test]
+async fn a_block_on_another_copy_keeps_the_show_out() {
+    let h = alice_finished_12("next-up-block-copy").await;
+    h.watch
+        .block_show(h.alice, &the_show_s_fed_copy(), None)
+        .await
+        .unwrap();
+    assert_eq!(ids(&h.home(h.alice).await.next_up), Vec::<String>::new());
+    h.watch
+        .unblock_show(h.alice, &the_show_s_fed_copy(), None)
+        .await
+        .unwrap();
+    assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:13"]);
+}
+
+/// So does a remove on another copy, until an episode is finished after
+/// it, on either copy.
+#[tokio::test]
+async fn a_remove_on_another_copy_takes_the_show_s_run_out() {
+    let h = alice_finished_12("next-up-hide-copy").await;
+    h.watch
+        .hide_show(h.alice, &the_show_s_fed_copy(), None)
+        .await
+        .unwrap();
+    assert_eq!(ids(&h.home(h.alice).await.next_up), Vec::<String>::new());
+    h.clock.advance(Duration::from_secs(2));
+    h.mark(h.alice, episode("13", "11", 1, 2).id(), true).await;
+    assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:15"]);
+}
+
+/// A block kept under the show's earlier key moves to its key now when
+/// an episode of it is saved, as its state would.
+#[tokio::test]
+async fn a_block_follows_the_show_to_its_new_key() {
+    let h = harness("next-up-relink").await;
+    let ids_now = h.catalog.external_ids(&the_show()).await.unwrap();
+    h.store
+        .block_next_up(h.alice, "plex:show:9", &ids_now)
+        .await
+        .unwrap();
+
+    h.mark(h.alice, episode("12", "11", 1, 1).id(), true).await;
+
+    let blocked: Vec<String> = h
+        .store
+        .next_up_blocks(h.alice)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(show, _)| show)
+        .collect();
+    assert_eq!(blocked, [the_show().to_string()]);
+}
+
+/// Shows kept out leave room: with more shows watched lately than Next
+/// up walks, the blocked ones do not crowd out one that is not.
+#[tokio::test]
+async fn blocked_shows_leave_room_in_next_up() {
+    // Home not read before the rows are made: nothing kept.
+    let h = alice_watched_12("next-up-room").await;
+    h.clock.advance(Duration::from_secs(2));
+    for n in 0..NEXT_UP_SHOWS {
+        let show = format!("plex:show:{}", 200 + n);
+        let episode = format!("plex:episode:{}", 400 + n);
+        h.store
+            .save_watch(h.alice, watched_episode(&episode, &show))
+            .await
+            .unwrap();
+        h.store.block_next_up(h.alice, &show, &[]).await.unwrap();
+    }
+    assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:13"]);
+}
+
+/// Alice finished episode 12; Home not read yet, so nothing is kept.
+async fn alice_watched_12(test: &str) -> Harness {
+    let h = harness(test).await;
+    h.mark(h.alice, episode("12", "11", 1, 1).id(), true).await;
+    h
+}
+
+/// The end of a removed run is for good: the episode that ended it
+/// marked unwatched again does not bring the old remove back.
+#[tokio::test]
+async fn a_run_once_ended_stays_ended() {
+    let h = alice_finished_12("next-up-ended").await;
+    h.watch.hide_show(h.alice, &the_show(), None).await.unwrap();
+    h.clock.advance(Duration::from_secs(2));
+    let thirteen = episode("13", "11", 1, 2).id().clone();
+    h.mark(h.alice, &thirteen, true).await;
+    h.mark(h.alice, &thirteen, false).await;
+    assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:13"]);
+}
+
+/// Within one second: an episode finished after the remove ends it; a
+/// remove after the finish takes the new run. Order is by the writes.
+#[tokio::test]
+async fn a_finish_and_a_remove_in_the_same_second_go_by_their_order() {
+    let h = alice_finished_12("next-up-same-second").await;
+    h.watch.hide_show(h.alice, &the_show(), None).await.unwrap();
+    h.mark(h.alice, episode("13", "11", 1, 2).id(), true).await;
+    assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:15"]);
+
+    h.watch.hide_show(h.alice, &the_show(), None).await.unwrap();
+    assert_eq!(ids(&h.home(h.alice).await.next_up), Vec::<String>::new());
+}
+
+/// A block on one copy keeps its ids when another copy is removed and put
+/// back: the block still holds the show.
+#[tokio::test]
+async fn a_block_keeps_its_ids_when_another_copy_is_removed() {
+    let h = alice_finished_12("next-up-block-ids").await;
+    h.watch
+        .block_show(h.alice, &the_show_s_fed_copy(), None)
+        .await
+        .unwrap();
+    h.watch.hide_show(h.alice, &the_show(), None).await.unwrap();
+    h.watch
+        .unhide_show(h.alice, &the_show(), None)
+        .await
+        .unwrap();
+    assert_eq!(ids(&h.home(h.alice).await.next_up), Vec::<String>::new());
+}
+
+/// A block kept under a key Plex gave to another show, whose ids differ,
+/// does not hold that show.
+#[tokio::test]
+async fn a_block_does_not_hold_another_show_under_its_old_key() {
+    let h = alice_watched_12("next-up-key-reused").await;
+    h.store
+        .block_next_up(
+            h.alice,
+            &the_show().to_string(),
+            &["tvdb://elsewhere".to_owned()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:13"]);
+}
+
+/// Home asks the catalog nothing more to judge which shows are kept out:
+/// a show's ids are the ones kept as its episodes were saved.
+#[tokio::test]
+async fn home_asks_the_catalog_nothing_to_keep_shows_out() {
+    let h = alice_watched_12("next-up-no-lookups").await;
+    h.store
+        .block_next_up(h.alice, "plex:show:77", &["tvdb://77".to_owned()])
+        .await
+        .unwrap();
+    let unknown = watched_episode("plex:episode:300", "plex:show:300");
+    h.store.save_watch(h.alice, unknown).await.unwrap();
+    h.catalog.take_every_call();
+    h.home(h.alice).await;
+    let asked: Vec<_> = h
+        .catalog
+        .take_every_call()
+        .into_iter()
+        .filter(|(method, _)| *method == "external_ids")
+        .collect();
+    assert_eq!(asked, []);
+}
+
+/// Removing or blocking a show takes its ids from the lookup that found
+/// it: one catalog call.
+#[tokio::test]
+async fn a_remove_looks_the_show_up_once() {
+    let h = harness("next-up-one-lookup").await;
+    h.catalog.take_calls(&the_show());
+    h.watch.hide_show(h.alice, &the_show(), None).await.unwrap();
+    assert_eq!(h.catalog.take_calls(&the_show()), ["item"]);
+}
+
+/// The row stays full when the shows kept out outnumber the rows that
+/// keep them: one block holding two copies, more shows behind them.
+#[tokio::test]
+async fn next_up_walks_past_every_show_kept_out() {
+    let h = alice_watched_12("next-up-refill").await;
+    h.clock.advance(Duration::from_secs(2));
+    let blocked_ids = ["tvdb://blocked".to_owned()];
+    h.store
+        .block_next_up(h.alice, "plex:show:500", &blocked_ids)
+        .await
+        .unwrap();
+    // Newest first: two copies of the blocked show, then shows enough to
+    // fill the row but one.
+    let mut keys: Vec<(String, String, Vec<String>)> = (0..NEXT_UP_SHOWS - 1)
+        .map(|n| {
+            (
+                format!("plex:show:{}", 200 + n),
+                format!("plex:episode:{}", 400 + n),
+                Vec::new(),
+            )
+        })
+        .collect();
+    keys.push((
+        "plex:show:501".into(),
+        "plex:episode:601".into(),
+        blocked_ids.to_vec(),
+    ));
+    keys.push((
+        "plex:show:500".into(),
+        "plex:episode:600".into(),
+        blocked_ids.to_vec(),
+    ));
+    for (show, episode, show_ids) in &keys {
+        h.clock.advance(Duration::from_secs(1));
+        // Saved with the show's ids, which keeps them as the show's.
+        let watched = WatchUpdate {
+            show_ids,
+            ..watched_episode(episode, show)
+        };
+        h.store.save_watch(h.alice, watched).await.unwrap();
+    }
+    assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:13"]);
+}
+
+/// A walk begun before a show was blocked, and done after, is not kept:
+/// the next Home has the block.
+#[tokio::test]
+async fn a_walk_from_before_a_change_is_not_kept() {
+    let h = alice_watched_12("next-up-stale-walk").await;
+    let gate = crate::test_support::Gate::new(3);
+    h.catalog.hold(gate.clone());
+    let watch = h.watch.clone();
+    let alice = h.alice;
+    let walking = tokio::spawn(async move { watch.home(alice).await.unwrap() });
+    while gate.most() < 2 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    h.store
+        .block_next_up(h.alice, &the_show().to_string(), &[])
+        .await
+        .unwrap();
+    h.watch.next_up_changed(h.alice, &the_show(), None);
+    walking.await.unwrap();
+    assert_eq!(ids(&h.home(h.alice).await.next_up), Vec::<String>::new());
+}
+
+/// A finish Plex's sync brings in ends a removed run on the next Home,
+/// though Home was read since the remove; it is told as shown, not as a
+/// state to sync back.
+#[tokio::test]
+async fn a_finish_pulled_from_plex_ends_the_run_at_once() {
+    let h = alice_finished_12("next-up-pulled").await;
+    h.watch.hide_show(h.alice, &the_show(), None).await.unwrap();
+    assert_eq!(ids(&h.home(h.alice).await.next_up), Vec::<String>::new());
+    let mut told = h.watch.changes();
+    h.clock.advance(Duration::from_secs(2));
+    let thirteen = episode("13", "11", 1, 2).id().clone();
+    let key = thirteen.to_string();
+    let show = the_show().to_string();
+    let pulled = WatchUpdate {
+        unhide: false,
+        ..watched_episode(&key, &show)
+    };
+    h.store
+        .save_watch_at(h.alice, pulled, h.store.clock().unix_secs())
+        .await
+        .unwrap();
+    h.watch.pulled(h.alice, &thirteen);
+    assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:15"]);
+    let change = told.try_recv().unwrap();
+    assert!(change.shown && !change.written, "{change:?}");
+}
+
+/// A connection without the federation feature is not listed a paired
+/// server's show it blocked elsewhere.
+#[tokio::test]
+async fn a_paired_server_s_block_is_listed_only_to_a_federated_connection() {
+    let h = harness("next-up-list-fed").await;
+    h.watch
+        .block_show(h.alice, &the_show_s_fed_copy(), None)
+        .await
+        .unwrap();
+    let listed = |federated| {
+        let h = &h;
+        async move {
+            h.watch
+                .blocked_shows(h.alice, federated)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|b| b.id)
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(listed(false).await, []);
+    assert_eq!(listed(true).await, [the_show_s_fed_copy()]);
 }

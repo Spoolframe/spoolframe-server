@@ -23,6 +23,7 @@ pub use spoolframe_policy::watch::WatchRules;
 use spoolframe_policy::watch::credits_to_end;
 
 mod browse;
+mod next_up;
 mod plays;
 pub use plays::{OfflinePlay, Plays};
 
@@ -72,6 +73,27 @@ const CATALOG_FETCHES: usize = 8;
 /// [`crate::catalog::scope::key_now`]).
 type NextUpKey = (Principal, bool, String);
 
+/// Next up's walks, kept briefly, and how many times each person's
+/// changed: a walk is kept only if no change came while it ran, so one
+/// begun before a remove, a block or a save never outlives it.
+#[derive(Default)]
+struct NextUpWalks {
+    kept: HashMap<NextUpKey, (Instant, Vec<Item>)>,
+    changes: HashMap<Principal, u64>,
+}
+
+impl NextUpWalks {
+    /// `principal`'s Next up may differ now.
+    fn forget(&mut self, principal: Principal) {
+        self.kept.retain(|(cached, ..), _| *cached != principal);
+        *self.changes.entry(principal).or_default() += 1;
+    }
+
+    fn changes_of(&self, principal: Principal) -> u64 {
+        self.changes.get(&principal).copied().unwrap_or_default()
+    }
+}
+
 pub struct Watch {
     store: Store,
     catalog: Arc<dyn Catalog>,
@@ -81,7 +103,7 @@ pub struct Watch {
     /// Each (principal, item)'s last progress write, while it is still
     /// within the throttle.
     written: Mutex<HashMap<(Principal, String), Written>>,
-    next_up: Mutex<HashMap<NextUpKey, (Instant, Vec<Item>)>>,
+    next_up: Mutex<NextUpWalks>,
     /// (Another key, an item): when the catalog last said that the key
     /// holds a copy of the item, so its state is not the item's to take.
     copies: Mutex<HashMap<(String, String), Instant>>,
@@ -704,8 +726,20 @@ impl Watch {
     ) -> Result<Option<Saved>, WatchError> {
         let media_id = id.to_string();
         let title = self.title_key(found).await;
-        // Bring over any state this item had under an earlier key first.
+        // Bring over any state this item had under an earlier key first,
+        // and for an episode its show's place off Next up.
         self.relink(principal, id, &title).await?;
+        // The show's ids, asked once a while (title_key asked them just
+        // now): what moves its place off Next up, kept as the show's, and
+        // what a finish ends the removed runs of its other copies by.
+        let show_ids = match &found.item {
+            Item::Episode(e) => {
+                let ids = self.show_ids(&e.show_id).await.unwrap_or_default();
+                self.relink_next_up(principal, &e.show_id, &ids).await?;
+                ids
+            }
+            _ => Vec::new(),
+        };
         // One state per title (P8-03): a paired server's copy writes the
         // state of this server's own copy, when the user has one; the
         // title's other states on paired servers' keys are folded into
@@ -731,6 +765,7 @@ impl Watch {
             // a paired server says of its copy changes nothing of it.
             show_id: show_id.as_deref().filter(|_| own),
             external_ids: if own { &title } else { &[] },
+            show_ids: &show_ids,
             position_ms: position.map(ms),
             duration_ms: duration.map(ms).filter(|_| own),
             watched,
@@ -745,9 +780,7 @@ impl Watch {
         };
         // What is next up may have changed, and what a filter by watch
         // state keeps.
-        self.next_up
-            .lock()
-            .retain(|(cached, ..), _| *cached != principal);
+        self.next_up.lock().forget(principal);
         self.walks.forget(principal);
         let rules = self.rules();
         let seen = |state: PlaybackState| (state.position.is_some(), state.watched);
@@ -1256,20 +1289,18 @@ impl Watch {
         federated: bool,
     ) -> Result<Vec<Item>, WatchError> {
         let key = (principal, federated, crate::catalog::scope::key_now());
-        if let Some((at, items)) = self.next_up.lock().get(&key)
-            && self.since(*at) < self.rules().next_up_cache
-        {
-            tracing::Span::current().record("kept", true);
-            return Ok(items.clone());
-        }
+        let changes = {
+            let walks = self.next_up.lock();
+            if let Some((at, items)) = walks.kept.get(&key)
+                && self.since(*at) < self.rules().next_up_cache
+            {
+                tracing::Span::current().record("kept", true);
+                return Ok(items.clone());
+            }
+            walks.changes_of(principal)
+        };
         let since = self.store.now() - self.rules().next_up_window.as_secs() as i64;
-        let shows: Vec<MediaId> = self
-            .store
-            .active_shows(principal, since, NEXT_UP_SHOWS, federated)
-            .await?
-            .into_iter()
-            .filter_map(|show| show.parse::<MediaId>().ok())
-            .collect();
+        let shows = self.next_up_shows(principal, since, federated).await?;
         tracing::Span::current().record("shows", shows.len());
         let mut next = Vec::new();
         let mut found = stream::iter(shows)
@@ -1288,7 +1319,13 @@ impl Watch {
                 Err(e) => return Err(e),
             }
         }
-        self.next_up.lock().insert(key, (self.now(), next.clone()));
+        // Kept only if nothing changed while it ran: a walk begun before a
+        // change would hold the old row for the cache's whole life.
+        let mut walks = self.next_up.lock();
+        if walks.changes_of(principal) == changes {
+            walks.kept.insert(key, (self.now(), next.clone()));
+        }
+        drop(walks);
         Ok(next)
     }
 

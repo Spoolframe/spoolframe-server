@@ -86,6 +86,7 @@ pub(crate) fn features() -> Features {
         | Feature::MetaLibraries
         | Feature::ChangeAudio
         | Feature::CatalogChanges
+        | Feature::NextUpRemove
 }
 
 /// How long shutdown waits to deliver `ShuttingDown` to one client.
@@ -4793,6 +4794,50 @@ impl ClientProtocol {
                     .map_err(watch_error)?;
                 Ok(Reply::Done)
             }
+            Request::HideShowFromNextUp { show } => {
+                not_a_show(&show)?;
+                self.services
+                    .watch
+                    .hide_show(principal, &show, Some(connection.stable_id()))
+                    .await
+                    .map_err(watch_error)?;
+                Ok(Reply::Done)
+            }
+            Request::UnhideShowFromNextUp { show } => {
+                not_a_show(&show)?;
+                self.services
+                    .watch
+                    .unhide_show(principal, &show, Some(connection.stable_id()))
+                    .await
+                    .map_err(watch_error)?;
+                Ok(Reply::Done)
+            }
+            Request::BlockShowFromNextUp { show } => {
+                not_a_show(&show)?;
+                self.services
+                    .watch
+                    .block_show(principal, &show, Some(connection.stable_id()))
+                    .await
+                    .map_err(watch_error)?;
+                Ok(Reply::Done)
+            }
+            Request::UnblockShowFromNextUp { show } => {
+                not_a_show(&show)?;
+                self.services
+                    .watch
+                    .unblock_show(principal, &show, Some(connection.stable_id()))
+                    .await
+                    .map_err(watch_error)?;
+                Ok(Reply::Done)
+            }
+            Request::ShowsBlockedFromNextUp => Ok(Reply::ShowsBlockedFromNextUp {
+                shows: self
+                    .services
+                    .watch
+                    .blocked_shows(principal, federation.is_some())
+                    .await
+                    .map_err(watch_error)?,
+            }),
             Request::Home => {
                 let mut home = self
                     .services

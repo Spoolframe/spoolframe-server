@@ -64,6 +64,7 @@ fn progress<'a>(media_id: &'a str, ids: &'a [String]) -> WatchUpdate<'a> {
         media_id,
         show_id: None,
         external_ids: ids,
+        show_ids: &[],
         position_ms: Some(1_000),
         duration_ms: Some(7_000_000),
         watched: false,

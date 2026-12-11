@@ -1974,6 +1974,7 @@ pub(super) mod tests {
                     media_id: id,
                     show_id: None,
                     external_ids: &[],
+                    show_ids: &[],
                     position_ms: Some(60_000),
                     duration_ms: None,
                     watched: false,

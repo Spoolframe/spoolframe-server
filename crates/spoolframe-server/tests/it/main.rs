@@ -47,6 +47,7 @@ mod mcp;
 mod metrics;
 mod music_downloads;
 mod next_episode;
+mod next_up;
 mod not_set_up;
 mod nvdec;
 mod oauth;

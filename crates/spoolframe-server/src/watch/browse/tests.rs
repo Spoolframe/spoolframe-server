@@ -363,6 +363,7 @@ impl Harness {
                     media_id: &id.to_string(),
                     show_id: show.as_deref(),
                     external_ids: &[],
+                    show_ids: &[],
                     position_ms,
                     duration_ms: Some(7_200_000),
                     watched,

@@ -222,6 +222,7 @@ async fn seen_here_as(store: &Store, username: &str, key: &str, at: i64, externa
                 media_id: &media_id,
                 show_id: None,
                 external_ids,
+                show_ids: &[],
                 position_ms: None,
                 duration_ms: Some(3_600_000),
                 watched: true,

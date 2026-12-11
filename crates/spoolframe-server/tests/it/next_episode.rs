@@ -26,7 +26,7 @@ fn show() -> MediaId {
 }
 
 /// A server over the show's PMS, with alice.
-async fn server(test: &str) -> (TestServer, MockServer) {
+pub(crate) async fn server(test: &str) -> (TestServer, MockServer) {
     let pms = crate::watch::pms_with_a_show().await;
     let plex = PlexCatalog::new(pms.uri().parse().unwrap(), None).unwrap();
     let live = LiveCatalog::new(Some(Arc::new(Composite::single("fulcrum-ng", plex))));
@@ -166,6 +166,7 @@ async fn show_next_is_in_progress_else_first_unwatched() {
         media_id: &key,
         show_id: None,
         external_ids: &[],
+        show_ids: &[],
         position_ms: Some(600_000),
         duration_ms: Some(1_200_000),
         watched: false,

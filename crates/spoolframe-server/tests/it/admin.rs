@@ -297,7 +297,8 @@ async fn an_admin_sees_the_server_s_status_and_a_user_does_not() {
             "spoolframe:rating-sources",
             "spoolframe:meta-libraries",
             "spoolframe:change-audio",
-            "spoolframe:catalog-changes"
+            "spoolframe:catalog-changes",
+            "spoolframe:next-up-remove"
         ]
     );
     assert_eq!(status.experimental_features, ["http-playback"]);

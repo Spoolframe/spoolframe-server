@@ -90,6 +90,11 @@ pub struct WatchUpdate<'a> {
     pub media_id: &'a str,
     pub show_id: Option<&'a str>,
     pub external_ids: &'a [String],
+    /// For an episode, its show's external ids, as the catalog gives them:
+    /// kept as `show_id`'s (`store::next_up::keep_show_ids`), and what finds the
+    /// rows of the show's other copies a finish ends the run of
+    /// (`spoolframe:next-up-remove`). None for a movie, or not known.
+    pub show_ids: &'a [String],
     pub position_ms: Option<i64>,
     pub duration_ms: Option<i64>,
     pub watched: bool,
@@ -645,25 +650,28 @@ impl Store {
     }
 
     /// Shows with an episode watched or in progress since `since` (Unix
-    /// seconds), the most recently active first; a paired server's
+    /// seconds), the most recently active first, a page of `limit` from
+    /// `offset`; a paired server's
     /// (`fed:`) only with `federated` (P8-02).
     pub async fn active_shows(
         &self,
         principal: Principal,
         since: i64,
         limit: u32,
+        offset: u32,
         federated: bool,
     ) -> Result<Vec<String>, StoreError> {
         Ok(sqlx::query_scalar(concat!(
             "SELECT show_id FROM watch_state \
              WHERE principal = ?1 AND show_id IS NOT NULL AND updated_at >= ?2 AND ",
             own_item!("show_id", unless "?4"),
-            " GROUP BY show_id ORDER BY max(updated_at) DESC LIMIT ?3"
+            " GROUP BY show_id ORDER BY max(updated_at) DESC, show_id LIMIT ?3 OFFSET ?5"
         ))
         .bind(principal.to_string())
         .bind(since)
         .bind(limit)
         .bind(federated)
+        .bind(offset)
         .fetch_all(&self.pool)
         .await?)
     }
@@ -700,13 +708,30 @@ async fn clear_hidden<'e>(
     Ok(())
 }
 
-/// Write one item's state, with its external ids, in `tx`.
+/// Write one item's state, with its external ids, in `tx`. An episode
+/// turning watched here ends the removed runs of its show
+/// ([`super::next_up::end_runs`]), as of `updated_at`, in the same
+/// transaction: written after a remove, it ends it, whatever the second.
 async fn write_watch(
     tx: &mut sqlx::Transaction<'_, Sqlite>,
     principal: &str,
     update: &WatchUpdate<'_>,
     updated_at: i64,
 ) -> Result<(), StoreError> {
+    // What the row was, for a write of watched only: whether it turns
+    // watched now, and its show when the write does not name one
+    // (another copy's write, P8-03). A progress write reads nothing.
+    let before: Option<(bool, Option<String>)> = if update.watched {
+        sqlx::query_as(
+            "SELECT watched, show_id FROM watch_state WHERE principal = ?1 AND media_id = ?2",
+        )
+        .bind(principal)
+        .bind(update.media_id)
+        .fetch_optional(&mut **tx)
+        .await?
+    } else {
+        None
+    };
     sqlx::query(
         "INSERT INTO watch_state \
            (principal, media_id, show_id, position_ms, duration_ms, watched, updated_at) \
@@ -746,6 +771,16 @@ async fn write_watch(
     }
     if update.unhide {
         clear_hidden(&mut **tx, principal, update.media_id).await?;
+    }
+    if let Some(show) = update.show_id {
+        super::next_up::keep_show_ids(tx, show, update.show_ids).await?;
+    }
+    let (was_watched, kept_show) = before.unwrap_or_default();
+    if update.watched
+        && !was_watched
+        && let Some(show) = update.show_id.map(str::to_owned).or(kept_show)
+    {
+        super::next_up::end_runs(tx, principal, &show, update.show_ids, updated_at).await?;
     }
     Ok(())
 }
@@ -789,6 +824,7 @@ mod tests {
             media_id,
             show_id: None,
             external_ids: ids,
+            show_ids: &[],
             position_ms: Some(position_ms),
             duration_ms: Some(7_000_000),
             watched: false,
