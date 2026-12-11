@@ -51,6 +51,12 @@
   async call's future is dropped, which aborts the app, is not in
   0.33.0, only in its unreleased changes; the SDK takes 0.33.1 when it
   ships. The SDK still builds with rustc 1.98.
+- Changed, server: subtitle sync finds speech with earshot 2.0.0, a new
+  voice model, in place of 1.2. It reads the same 16 ms frames of 16 kHz
+  audio and calls a frame speech at the same score. On ten minutes of
+  test speech it is about seven times faster (0.024 s, from 0.178 s, in
+  a release build), and a subtitle shifted by 3.2 s or by 1.75 s was
+  put back to within 0.1 s, as with 1.2.
 
 ## 0.21.3 (2026-12-13)
 

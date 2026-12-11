@@ -15,14 +15,11 @@ use tokio::io::AsyncReadExt as _;
 use super::{Span, SyncError};
 use crate::sandbox::{Jail, Limits, Memory, Tool, low_priority, spawn_off_thread};
 
-/// The sample rate the detector takes.
-const RATE: u64 = 16_000;
+/// The sample rate the detector takes: 16 kHz.
+const RATE: u64 = earshot::SAMPLE_RATE as u64;
 
 /// The detector's frame: 256 samples, 16 ms.
-const FRAME: usize = 256;
-
-/// A frame scored at least this is speech: earshot's own suggestion.
-const VOICED: f32 = 0.5;
+const FRAME: usize = earshot::FRAME_SIZE;
 
 /// Silence this short between two runs of speech is a breath, not a gap:
 /// the runs are one span. In frames.
@@ -101,7 +98,8 @@ impl SpeechDetector {
             self.pending.extend_from_slice(&samples[..take]);
             samples = &samples[take..];
             if self.pending.len() == FRAME {
-                let voiced = self.detector.predict_i16(&self.pending) >= VOICED;
+                // Speech at a score of 0.5 or more, earshot's own line.
+                let voiced = self.detector.predict(self.pending.as_slice()).is_voice();
                 self.pending.clear();
                 self.frame(voiced);
             }

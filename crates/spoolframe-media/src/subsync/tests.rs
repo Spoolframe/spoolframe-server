@@ -332,28 +332,85 @@ fn silence_has_no_speech() {
     assert!(detector.finish().is_empty());
 }
 
+/// A voice, as a detector hears one: a pulse train at a speaking pitch
+/// (100 to 160 Hz, wavering) through three formant resonators, vowel by
+/// vowel, each syllable rising and falling. `on` gives the samples (at
+/// 16 kHz) that speak; the rest is near silence. A plain tone is not
+/// speech to earshot 2.0.
+fn voice(len: usize, on: impl Fn(usize) -> bool, rng: &mut Rng) -> Vec<i16> {
+    use std::f64::consts::PI;
+    const RATE: f64 = earshot::SAMPLE_RATE as f64;
+    // F1, F2, F3 of a, i, e, o, u.
+    const VOWELS: [[f64; 3]; 5] = [
+        [730.0, 1090.0, 2440.0],
+        [270.0, 2290.0, 3010.0],
+        [530.0, 1840.0, 2480.0],
+        [570.0, 840.0, 2410.0],
+        [300.0, 870.0, 2240.0],
+    ];
+    const SYLLABLE: usize = 3_200;
+    let mut voiced = Vec::with_capacity(len);
+    let mut phase = 0.0;
+    // Each resonator's last two outputs.
+    let mut state = [[0.0f64; 2]; 3];
+    let (mut vowel, mut pitch) = (0, 120.0);
+    // Each resonator's pole radius: a 100 Hz bandwidth.
+    let r = (-PI * 100.0 / RATE).exp();
+    for i in 0..len {
+        if i % SYLLABLE == 0 {
+            vowel = rng.range(0, VOWELS.len() as i64) as usize;
+            pitch = rng.range(100, 160) as f64;
+        }
+        let mut sample = 0.0;
+        if on(i) {
+            let wobble = 1.0 + 0.03 * (2.0 * PI * 5.0 * i as f64 / RATE).sin();
+            phase += pitch * wobble / RATE;
+            let mut x = if phase >= 1.0 {
+                phase -= 1.0;
+                1.0
+            } else {
+                0.0
+            };
+            for (formant, [y1, y2]) in VOWELS[vowel].iter().zip(&mut state) {
+                let y = x + 2.0 * r * (2.0 * PI * formant / RATE).cos() * *y1 - r * r * *y2;
+                (*y1, *y2) = (y, *y1);
+                x = y;
+            }
+            let envelope = (PI * (i % SYLLABLE) as f64 / SYLLABLE as f64).sin();
+            sample = x * envelope;
+        }
+        voiced.push(sample);
+    }
+    // Loud speech: a peak of about a third of full scale.
+    let peak = voiced.iter().fold(0.0f64, |m, s| m.max(s.abs())).max(1e-9);
+    voiced
+        .iter()
+        .map(|s| (s / peak * 12_000.0 + rng.range(-50, 50) as f64) as i16)
+        .collect()
+}
+
 /// Samples split anywhere between feeds, a byte apart even, are read as
 /// one stream: the same spans as one feed of it all.
 #[test]
 fn samples_cut_between_feeds_are_joined() {
     let mut rng = Rng(5);
-    let bytes: Vec<u8> = (0..16_000 * 4)
-        .flat_map(|i: i64| {
-            // A tone that comes and goes, with a little noise.
-            let on = (i / 8_000) % 2 == 0;
-            let tone = if on {
-                ((i as f64 * 0.07).sin() * 8_000.0) as i16
-            } else {
-                0
-            };
-            (tone + rng.range(-50, 50) as i16).to_le_bytes()
-        })
-        .collect();
+    // Six seconds: a second of voice, a second of quiet, three times.
+    let samples = voice(16_000 * 6, |i| (i / 16_000) % 2 == 0, &mut rng);
+    let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
     let mut whole = SpeechDetector::new();
     whole.push_bytes(&bytes);
     let mut pieces = SpeechDetector::new();
     for piece in bytes.chunks(777) {
         pieces.push_bytes(piece);
     }
-    assert_eq!(pieces.finish(), whole.finish());
+    let whole = whole.finish();
+    // Found where it speaks, so the comparison is of real spans: one per
+    // second of voice, from its start, ending a little after it (the
+    // detector holds on for a few frames).
+    assert_eq!(whole.len(), 3, "{whole:?}");
+    for (span, second) in whole.iter().zip([0, 2_000, 4_000]) {
+        assert!((span.start_ms - second).abs() <= 100, "{span:?}");
+        assert!((span.end_ms - (second + 1_000)).abs() <= 300, "{span:?}");
+    }
+    assert_eq!(pieces.finish(), whole);
 }
