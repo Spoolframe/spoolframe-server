@@ -273,6 +273,7 @@ impl Covers {
                 let _ = pause.reached.send(());
                 let _ = pause.go.recv();
             }
+            #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
             std::fs::remove_file(path)
         })
         .await

@@ -450,6 +450,10 @@ async fn settle_subtitle(
         && store.find(&m.key).is_none()
     {
         // Deleted while it was fetched: what was written goes too.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "BLOCKING-ON-ASYNC: async settle_subtitle (downloads/addons.rs) calls it"
+        )]
         let _ = std::fs::remove_dir_all(store.dir(m));
     }
     updated.map(|_| ())
@@ -466,6 +470,10 @@ async fn subtitle(
 ) -> Result<String, SdkError> {
     let text = session.read_track_subtitle(id, place).await?;
     let path = DownloadAddon::file(AddonKind::Subtitle, place, AddonFormat::WebVtt);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: async subtitle (downloads/addons.rs) calls it"
+    )]
     crate::storage::files::write(&store.dir(m).join(&path), text.as_bytes()).map_err(disk)?;
     Ok(path)
 }
@@ -658,6 +666,10 @@ async fn transferring(
     let to = store.dir(m).join(&path);
     // Its bytes until it is whole: `addons/audio-<place>.part`.
     let part = to.with_extension("part");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: async transferring (downloads/addons.rs) calls it"
+    )]
     std::fs::create_dir_all(to.parent().expect("under the download's directory")).map_err(disk)?;
     let mut writer = BlockWriter::open(&part, size, addon.addon.received)
         .await

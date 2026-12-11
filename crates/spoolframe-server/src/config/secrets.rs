@@ -86,6 +86,10 @@ impl Secrets {
 
     /// Keep `value` as secret `name`: written to a new file (0600) that
     /// then replaces the old one, so a crash leaves one or the other.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: async code calls this without spawn_blocking"
+    )]
     pub fn set(&self, name: &str, value: &str) -> std::io::Result<()> {
         let master = self
             .keys
@@ -131,6 +135,10 @@ impl Secrets {
     }
 
     /// Forget secret `name`; whether it was set.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: async code calls this without spawn_blocking"
+    )]
     pub fn remove(&self, name: &str) -> std::io::Result<bool> {
         match std::fs::remove_file(self.path(name)) {
             Ok(()) => Ok(true),
@@ -143,6 +151,10 @@ impl Secrets {
 /// Whether users other than the server's may read or write `path`: a
 /// token file made by hand with the default 0644. `false` for one that is
 /// not there.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: warn_if_open (config/secrets.rs) calls it"
+)]
 pub(crate) fn open_to_others(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o077 != 0)

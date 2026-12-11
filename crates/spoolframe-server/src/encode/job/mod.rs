@@ -109,6 +109,10 @@ impl Measured {
     /// The segments `listed` in `dir`'s ffmpeg playlist past
     /// [`Measured::through`] counted in: their files' sizes and listed durations. A segment
     /// whose file is gone already is passed over, not counted.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "called only inside spawn_blocking (measure_and_count)"
+    )]
     fn count_segments(&mut self, dir: &Path, listed: &[(u32, u64)]) {
         for &(n, ms) in listed {
             if self.through.is_some_and(|through| n <= through) {
@@ -308,6 +312,10 @@ impl Jobs {
     /// the scratch directory is emptied: whatever is there is a previous
     /// run's. Nothing else in the scratch directory is touched: it may be
     /// a directory other things are kept in.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: run (main.rs) calls it"
+    )]
     pub fn new(limits: JobLimits, ffmpeg: Tool) -> std::io::Result<Self> {
         let dir = limits.scratch_dir.join(JOBS_DIR);
         match std::fs::remove_dir_all(&dir) {
@@ -575,6 +583,10 @@ impl Jobs {
     #[expect(
         clippy::too_many_arguments,
         reason = "one caller, which names each part"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: async code calls this without spawn_blocking"
     )]
     pub fn start(
         &self,

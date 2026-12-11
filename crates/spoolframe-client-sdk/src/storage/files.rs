@@ -17,6 +17,10 @@ static WRITES: AtomicU64 = AtomicU64::new(0);
 
 /// Write `bytes` to `path`, whole, made durable before it returns. Its
 /// directory is made if it is not there.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: subtitle (downloads/addons.rs) calls it"
+)]
 pub fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = parent(path);
     fs::create_dir_all(dir)?;
@@ -38,6 +42,10 @@ pub fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Remove `path`, made durable before it returns; one not there is fine.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "FileStorage's write, through Bridge's spawn_blocking, is its only caller"
+)]
 pub fn remove(path: &Path) -> std::io::Result<()> {
     match fs::remove_file(path) {
         Ok(()) => sync_dir(parent(path)),
@@ -52,6 +60,10 @@ pub fn remove(path: &Path) -> std::io::Result<()> {
 /// storage on the same directory, as an Android Activity made again
 /// while the old client still writes), and are left. A name from
 /// [`file_name`] never starts with `.`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "FileStorage::new, on the app's own thread, is its only caller"
+)]
 pub fn remove_temporaries(dir: &Path) -> std::io::Result<()> {
     let ours = format!(".{}.", std::process::id());
     for entry in fs::read_dir(dir)? {
@@ -89,6 +101,10 @@ fn parent(path: &Path) -> &Path {
 }
 
 /// Make the renames, removals and new directories in `dir` durable.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: write (storage/files.rs) calls it"
+)]
 pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
     fs::File::open(dir)?.sync_all()
 }

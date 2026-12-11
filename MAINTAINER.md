@@ -20,6 +20,109 @@ crates.io.
 | `ci:style` | rustfmt, and a check that the committed Tailwind stylesheet is fresh |
 | `ci:test` | nextest under llvm-cov. The LAN tests need unprivileged user namespaces (`unshare`). |
 
+## Blocking I/O
+
+A call that waits on the disk or on a child process holds its thread
+until it returns. On a Tokio worker that is every task on the worker, and
+on a stalled mount or a FIFO it can be forever. Neither rustc nor clippy's
+defaults tell a sync call from an async one, so `clippy.toml` bans the
+blocking calls everywhere (`disallowed-methods`), and `ci:static` fails on
+a new one:
+
+- `std::fs`'s functions, and opening a `File`, `OpenOptions` or
+  `DirBuilder`;
+- what is done through an open `File` or a `DirEntry` that reaches the
+  disk: `metadata`, `sync_all`, `set_len`, `lock`, `set_permissions`,
+  `set_modified`, `DirEntry::metadata` and `file_type`, and the others;
+- `Path`'s queries of the filesystem: `exists`, `is_file`, `is_dir`,
+  `metadata`, `canonicalize`, `read_dir` and the others;
+- `std::process::Command`'s `output`, `status` and `spawn`, and waiting on
+  a `Child`;
+- `std::thread::sleep`, `std::io::stdin` and `rpassword::prompt_password`;
+- `libc::statvfs`, `libc::statfs` and `libc::getaddrinfo`;
+- `rusqlite::Connection::open`, `open_with_flags` and
+  `open_with_flags_and_vfs`;
+- our own helpers that block by design, such as
+  `spoolframe_media::sidecar_stamp`, `KeyframeStore`'s reads and writes,
+  `opensubtitles::movie_hash` and the `sync_dir`s: their callers say where
+  they run them.
+
+On an async task, use `tokio::fs` or `tokio::process` for ordinary files
+and processes, and `tokio::time::sleep`; or move the work into
+`tokio::task::spawn_blocking`. `tokio::fs` runs the same blocking calls on
+the blocking pool, so a call that can wait forever still waits there, even
+through the runtime's shutdown. A file meant to be a FIFO is read with
+`tokio::net::unix::pipe` or a non-blocking `AsyncFd` instead. A task in
+`spawn_blocking` cannot be cancelled: it protects the worker, not the
+call.
+
+Code that is on a blocking thread says so where it is, on the smallest
+item that holds the calls: the statement, the function or the module.
+Inside a `spawn_blocking` closure the escape goes on the statement in the
+closure, so the async code around it is still checked:
+
+```rust
+tokio::task::spawn_blocking(move || {
+    #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
+    let found = external::find_stamped(&media);
+    found
+})
+```
+
+A sync function that only blocking threads call takes the escape on the
+function, and its reason names the caller:
+
+```rust
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only inside spawn_blocking (create_into)"
+)]
+fn files_of(state_dir: &Path, db: &Path) -> Result<BTreeMap<String, Source>, BackupError> {
+```
+
+Blocking threads are: inside a `spawn_blocking` closure, a thread of its
+own (`std::thread`), `main` before the runtime starts or after it stops,
+and the CLI's code that runs with no runtime. Use `expect`, not `allow`:
+an escape whose calls are moved or removed then fails, and is removed with
+them. Tests (`tests/`, `#[cfg(test)]` modules) and `spoolframe-test-dir`
+allow the calls at module or crate level.
+
+A blocking call that is still on an async thread, and not fixed yet, is
+marked so: its reason starts with `BLOCKING-ON-ASYNC:` and names the
+async function, or the caller on the way to one, that makes the call. In
+an async function, the escape is on the statement, so that a new call in
+the body is still caught. In a sync function that async code calls, it is
+on the function. Fix one by moving the call off the async thread. When the
+fix is a `spawn_blocking` inside the same item, the escape can still be
+fulfilled: change its reason to say where it runs now, or move it onto the
+statement in the closure. To list what is left:
+
+```bash
+rg -n 'reason = "BLOCKING-ON-ASYNC' crates
+```
+
+What the lint does not see:
+
+- calls it cannot name without banning them everywhere: the `Read`,
+  `Write` and `Seek` methods of a `File` (the ban is on opening it), and
+  iterating a `ReadDir` (the ban is on `read_dir`);
+- waiting on a thread rather than on I/O: `std::sync::mpsc`'s `recv` and
+  `recv_timeout` and `JoinHandle::join` are used in too many places, on
+  dedicated threads too, to ban;
+- blocking inside a function it does not list: a dependency's own I/O,
+  libc and other FFI calls beyond the three above;
+- whether a sync function's caller is async: a sync function escaped as
+  on a blocking thread and later called from async code is for review to
+  catch;
+- code neither clippy pass compiles: `ci:static` lints the host with its
+  default features and `spoolframe-web` for wasm32, so a feature-gated
+  item such as `embed-web`'s is not checked.
+
+`ci:static` also fails when `clippy.toml` names a path that does not
+exist: clippy only warns of it, and the ban would then be on nothing. A
+path that exists on one target only, as `std::os::unix::fs`'s do not on
+wasm32, is marked `allow-invalid = true`.
+
 ## Web UI
 
 `crates/spoolframe-web` is a Dioxus app. It is bundled to wasm and embedded

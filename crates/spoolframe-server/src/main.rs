@@ -621,6 +621,10 @@ fn restart_in_place(exe: std::io::Result<PathBuf>, args: &[std::ffi::OsString]) 
 /// Reap the media tools killed as the runtime stopped, waiting up to two
 /// seconds for them to go: after the exec nothing would, and each would
 /// stay a zombie.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs after the runtime is shut down, before the exec"
+)]
 fn reap_children() {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
@@ -640,6 +644,10 @@ fn reap_children() {
 /// `decode-subtitle`: the track on standard input decoded within the
 /// default budget, its pictures written, its index printed. A failure is
 /// one line on stderr, which the server reports, and exit status 1.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the decode-subtitle child, before any runtime starts"
+)]
 fn decode_subtitle(format: decode::Format, pictures: &Path, from_file_start: bool) -> ! {
     let decoded = decode::decode(
         format,
@@ -696,6 +704,7 @@ async fn relay(
                     .as_root(|| OpenedDir::for_owner(&state_dir, uid))?
                     .with_context(|| format!("cannot open {}", state_dir.display()))?
             } else {
+                #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
                 std::fs::create_dir_all(&state_dir)
                     .with_context(|| format!("cannot make {}", state_dir.display()))?;
                 OpenedDir::by_path(&state_dir)
@@ -1001,6 +1010,10 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
                 (Some(value), false) => value,
                 (None, true) => {
                     let mut line = String::new();
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "BLOCKING-ON-ASYNC: async serve (main.rs) calls it"
+                    )]
                     std::io::stdin().read_line(&mut line)?;
                     line.trim_end_matches(['\r', '\n']).to_owned()
                 }

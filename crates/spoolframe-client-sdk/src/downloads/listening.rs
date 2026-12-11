@@ -122,6 +122,10 @@ struct PartSink {
 
 impl PartSink {
     /// Remove the part.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: async code calls this without spawn_blocking"
+    )]
     fn abort(&self) {
         let _ = std::fs::remove_file(&self.part);
     }
@@ -683,7 +687,12 @@ impl Keeper {
         let size = {
             let mut writer = writer;
             writer.sync().await.map_err(super::disk)?;
-            std::fs::metadata(&part).map_err(super::disk)?.len()
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "BLOCKING-ON-ASYNC: async kept (downloads/listening.rs) calls it"
+            )]
+            let written = std::fs::metadata(&part).map_err(super::disk)?;
+            written.len()
         };
         let detail = session.item(&self.id).await?;
         let Item::Track(track) = &detail.item else {
@@ -736,7 +745,15 @@ impl Keeper {
         let media = store.media(&m).expect("a kept track has its container");
         {
             let _writing = shared.manifests.lock().await;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "BLOCKING-ON-ASYNC: async kept (downloads/listening.rs) calls it"
+            )]
             std::fs::create_dir_all(store.dir(&m)).map_err(super::disk)?;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "BLOCKING-ON-ASYNC: async kept (downloads/listening.rs) calls it"
+            )]
             std::fs::rename(&part, &media).map_err(super::disk)?;
             store.write(&m).map_err(super::disk)?;
         }

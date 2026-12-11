@@ -430,6 +430,7 @@ impl Pool {
         let (emptied, gone, strays) = tokio::task::spawn_blocking({
             let (dir, making) = (dir.clone(), making.clone());
             move || {
+                #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
                 let in_use = ready.iter().any(|id| {
                     std::fs::symlink_metadata(track_file(&dir, id)).is_ok_and(|m| m.is_file())
                 });
@@ -440,6 +441,7 @@ impl Pool {
                     in_use,
                     making_name,
                 )?;
+                #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
                 let (kept, gone): (Vec<String>, Vec<String>) = ready
                     .into_iter()
                     .partition(|id| track_file(&dir, id).exists());
@@ -727,6 +729,10 @@ fn files_of(dir: &Path, tracks: &[TrackRow]) -> CopyFiles {
 /// (the ready tracks' file names) does not hold: how many. Only a name
 /// the pool gives (an id, [`made_name`]) is its: `optimized.dir` set to
 /// a media folder must not cost the media.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only inside spawn_blocking (start_with)"
+)]
 fn remove_strays(dir: &Path, named: &HashSet<String>) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
@@ -1148,6 +1154,10 @@ impl Inner {
         self.store.optimized_track_making(id).await?;
         // Room for it, before it is written.
         self.sweep_logged().await;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "BLOCKING-ON-ASYNC: async make (optimized.rs) calls it"
+        )]
         let input = std::fs::read_link(link).unwrap_or_else(|_| media.to_path_buf());
         let mut attempt = run.first;
         let mut software = run.software;
@@ -1179,6 +1189,10 @@ impl Inner {
                 status: Ok(status), ..
             } if status.success() => {
                 let file = track_file(&self.dir, id);
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "BLOCKING-ON-ASYNC: async make (optimized.rs) calls it"
+                )]
                 let kept = std::fs::rename(part, &file).and_then(|()| std::fs::metadata(&file));
                 match kept {
                     Ok(meta) => {
@@ -1393,6 +1407,10 @@ impl Inner {
 /// What track `recipe` of `media` is expected to grow to: its bitrate
 /// over the film's length, a tenth more for the container; the file's
 /// own size for a video at the encoder's own bitrate.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: try_make (optimized.rs) calls it"
+)]
 fn reserve(recipe: &Recipe, descriptor: &MediaDescriptor, media: &Path) -> u64 {
     let rate = match recipe {
         Recipe::Video(video) => video.max_bitrate,

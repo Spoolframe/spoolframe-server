@@ -273,6 +273,10 @@ impl Visit for Message {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 mod tests {
     use std::sync::Mutex;
     use std::sync::mpsc::{Sender, channel};

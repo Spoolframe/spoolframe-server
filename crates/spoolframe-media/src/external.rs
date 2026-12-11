@@ -65,6 +65,10 @@ fn parse(stem: &str, file_name: &str) -> Option<NameTags> {
 /// read, and a symlink could name any file the server can read. A symlink
 /// to a regular file in the same directory is kept, under its target's
 /// path, so that reading it never follows a link.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reached only through find_stamped, inside spawn_blocking (probe.rs; ahead.rs via sidecar_stamp)"
+)]
 pub fn find(media: &Path) -> Vec<ExternalFile> {
     let (Some(dir), Some(stem)) = (media.parent(), media.file_stem().and_then(|s| s.to_str()))
     else {
@@ -109,6 +113,10 @@ impl Sidecars {
 /// [`find`], and [`Sidecars`] for what it found: one listing of the
 /// directory, and one stat of each subtitle file (a network mount's
 /// listing usually brings those along).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only inside spawn_blocking (probe.rs; ahead.rs via sidecar_stamp)"
+)]
 pub fn find_stamped(media: &Path) -> (Vec<ExternalFile>, Sidecars) {
     let found = find(media);
     let stamp = found
@@ -127,6 +135,10 @@ pub fn find_stamped(media: &Path) -> (Vec<ExternalFile>, Sidecars) {
 
 /// `entry`'s path if it is a regular file, or a symlink to a regular file
 /// in `dir` itself; that file's path then.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reached only through find_stamped, inside spawn_blocking (probe.rs; ahead.rs via sidecar_stamp)"
+)]
 fn regular_file_in(dir: &Path, entry: &std::fs::DirEntry) -> Option<PathBuf> {
     // Of the entry itself: a symlink is not followed here.
     let kind = entry.file_type().ok()?;

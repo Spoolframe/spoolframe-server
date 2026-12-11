@@ -119,6 +119,10 @@ type Credential = Option<Result<MasterKey, String>>;
 /// `off`, and there is no sealed key at `credential` to take out of use.
 /// The server keeps its master key plain then, and wraps what is in the
 /// clear at its start.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: serve (main.rs) calls it"
+)]
 pub fn nothing_to_do(mode: Sealing, credential: &Path) -> io::Result<bool> {
     if mode != Sealing::Off {
         return Ok(false);
@@ -152,6 +156,10 @@ pub async fn seal(
             state_dir.display()
         )));
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: async seal (sealing/seal.rs) calls it"
+    )]
     if !state_dir.is_dir() {
         return Ok(Outcome::NothingYet);
     }
@@ -504,6 +512,10 @@ fn write_credential(
 /// The sealed key at `credential` out of use, once the plain one is on
 /// disk: removed, and kept aside first if it is not `current`. Whether
 /// one was there, and where it was kept.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: keep_plain (sealing/seal.rs) calls it"
+)]
 fn retire_credential(
     credential: &Path,
     sealed: &Credential,
@@ -538,6 +550,10 @@ fn displace_credential(
 /// A second name for the sealed key at `credential`,
 /// `<credential>.<time>.old` beside it, on disk before the first name is
 /// written over or removed. Never over another file.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: displace_credential (sealing/seal.rs) calls it"
+)]
 fn keep_aside(credential: &Path) -> Result<PathBuf, SealingError> {
     let now = crate::store::now();
     let mut kept = crate::files::sibling(credential, |name| format!("{name}.{now}.old"));

@@ -758,6 +758,10 @@ async fn read_all(remote: &RemotePlayback, play: &Play) -> Result<(u64, bool), F
     let size = remote.playback.size;
     let limit = play.max_bytes.map_or(size, |max| max.min(size));
     let read_size = play.read_size.map_or(MAX_READ, |n| n.clamp(1, MAX_READ));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: async read_all (federation.rs) calls it"
+    )]
     let mut out =
         match &play.out {
             Some(path) => Some(std::fs::File::create(path).map_err(|e| {

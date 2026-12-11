@@ -218,6 +218,10 @@ impl Resolved {
 }
 
 /// `name`'s addresses, by the system's `getaddrinfo`, blocking.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only inside spawn_blocking (server_lookup.rs)"
+)]
 fn getaddrinfo(name: &str) -> Resolved {
     let Ok(host) = std::ffi::CString::new(name) else {
         // A name with a NUL in it names nothing.

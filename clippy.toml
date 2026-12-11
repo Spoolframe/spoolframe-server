@@ -1,0 +1,101 @@
+# clippy's configuration for the whole workspace.
+#
+# Blocking I/O on async threads (MAINTAINER.md, Blocking I/O): a call that
+# waits on the disk or a child process holds its Tokio worker for as long as
+# it waits, and on a stalled mount or a FIFO that is forever. Neither rustc
+# nor clippy's defaults tell a sync call from an async one, so these are
+# banned everywhere, and each use that is in fact on a blocking thread says
+# so with `#[expect(clippy::disallowed_methods, reason = "...")]`. A use
+# still on an async thread, not yet fixed, says `BLOCKING-ON-ASYNC:` in its
+# reason.
+disallowed-methods = [
+  # std::fs functions; std::os::unix::fs's are invalid paths on wasm32
+  # (spoolframe-web), hence allow-invalid.
+  { path = "std::fs::canonicalize", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::copy", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::create_dir", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::create_dir_all", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::exists", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::hard_link", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::metadata", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::read", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::read_dir", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::read_link", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::read_to_string", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::remove_dir", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::remove_dir_all", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::remove_file", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::rename", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::set_permissions", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::soft_link", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::symlink_metadata", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::write", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::set_times", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::set_times_nofollow", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::os::unix::fs::symlink", allow-invalid = true, reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::os::unix::fs::chown", allow-invalid = true, reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::os::unix::fs::fchown", allow-invalid = true, reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::os::unix::fs::lchown", allow-invalid = true, reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  # Opening a std::fs::File; its Read and Write are trait methods, which this list cannot name.
+  { path = "std::fs::File::open", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::File::create", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::File::create_new", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::File::metadata", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::File::sync_all", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::File::sync_data", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::File::set_len", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::File::lock", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::File::lock_shared", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::File::set_permissions", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::File::set_times", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::File::set_modified", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::OpenOptions::open", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::DirBuilder::create", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  # A directory entry's: each may stat the entry.
+  { path = "std::fs::DirEntry::metadata", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::fs::DirEntry::file_type", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  # Path's queries of the filesystem; PathBuf derefs to Path, so they cover it.
+  { path = "std::path::Path::exists", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::path::Path::try_exists", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::path::Path::is_file", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::path::Path::is_dir", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::path::Path::is_symlink", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::path::Path::metadata", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::path::Path::symlink_metadata", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::path::Path::canonicalize", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::path::Path::read_dir", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::path::Path::read_link", reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  # Running a child process and waiting on it.
+  { path = "std::process::Command::output", reason = "blocks the thread on a child process: on an async task use tokio::process::Command or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::process::Command::status", reason = "blocks the thread on a child process: on an async task use tokio::process::Command or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::process::Command::spawn", reason = "blocks the thread on a child process: on an async task use tokio::process::Command or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::process::Child::wait", reason = "blocks the thread on a child process: on an async task use tokio::process::Command or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "std::process::Child::wait_with_output", reason = "blocks the thread on a child process: on an async task use tokio::process::Command or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  # Waiting on a person at the terminal.
+  { path = "rpassword::prompt_password", reason = "waits on the terminal: on an async task use tokio::task::spawn_blocking, or ask before the runtime starts (MAINTAINER.md, Blocking I/O)" },
+  # libc's filesystem and name-service calls the code makes directly.
+  { path = "libc::statvfs", allow-invalid = true, reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "libc::statfs", allow-invalid = true, reason = "blocks the thread on the filesystem: on an async task use tokio::fs or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "libc::getaddrinfo", allow-invalid = true, reason = "blocks the thread on the resolver: on an async task use tokio::net::lookup_host or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  # Sleeping the thread.
+  { path = "std::thread::sleep", reason = "blocks the thread: on an async task use tokio::time::sleep (MAINTAINER.md, Blocking I/O)" },
+  # Reading the terminal.
+  { path = "std::io::stdin", reason = "reading it blocks the thread: on an async task use tokio::io::stdin or tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  # The SDK's SQLite: rusqlite is sync throughout. Opening is the one call
+  # every use starts from; the queries on an open connection are not listed.
+  { path = "rusqlite::Connection::open", reason = "rusqlite blocks the thread on the disk: keep a connection on a thread of its own, as the SDK's local_db does, or in tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "rusqlite::Connection::open_with_flags_and_vfs", reason = "rusqlite blocks the thread on the disk: keep a connection on a thread of its own, as the SDK's local_db does, or in tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "rusqlite::Connection::open_with_flags", reason = "rusqlite blocks the thread on the disk: keep a connection on a thread of its own, as the SDK's local_db does, or in tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  # Our own helpers that are blocking by design: their callers run them
+  # off the async workers, and say so.
+  { path = "spoolframe_media::external::find_stamped", reason = "does blocking I/O by design: call it inside tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "spoolframe_media::sidecar_stamp", reason = "does blocking I/O by design: call it inside tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "spoolframe_media::keyframe_store::KeyframeStore::get", reason = "does blocking I/O by design: call it inside tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "spoolframe_media::keyframe_store::KeyframeStore::has", reason = "does blocking I/O by design: call it inside tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "spoolframe_media::keyframe_store::KeyframeStore::put", reason = "does blocking I/O by design: call it inside tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "spoolframe_media::keyframe_store::KeyframeStore::forget", reason = "does blocking I/O by design: call it inside tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "spoolframe_server::opensubtitles::movie_hash", reason = "does blocking I/O by design: call it inside tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "spoolframe_server::files::sync_dir", reason = "does blocking I/O by design: call it inside tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "spoolframe_client_sdk::storage::files::write", reason = "does blocking I/O by design: call it inside tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "spoolframe_client_sdk::storage::files::sync_dir", reason = "does blocking I/O by design: call it inside tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+]

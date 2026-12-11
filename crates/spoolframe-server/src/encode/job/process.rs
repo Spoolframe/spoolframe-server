@@ -148,6 +148,10 @@ pub(crate) fn jail(
 }
 
 /// A run's files removed; one already gone is fine.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called inside spawn_blocking, or with no runtime left"
+)]
 pub(super) fn remove_run_dir(dir: &Path) {
     if let Err(e) = std::fs::remove_dir_all(dir)
         && e.kind() != std::io::ErrorKind::NotFound
@@ -203,6 +207,10 @@ pub(crate) async fn stopped(stop: &mut watch::Receiver<bool>) {
 }
 
 /// `link` made to lead to `target` (made absolute).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: relink (encode/job/process.rs) calls it"
+)]
 pub(crate) fn link(target: &Path, link: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(std::path::absolute(target)?, link)
 }
@@ -214,6 +222,10 @@ pub(crate) fn relink(target: &Path, at: &Path) -> std::io::Result<()> {
 }
 
 /// `path` removed; one already gone is fine.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: relink (encode/job/process.rs) calls it"
+)]
 pub(crate) fn remove_file(path: &Path) {
     if let Err(e) = std::fs::remove_file(path)
         && e.kind() != std::io::ErrorKind::NotFound
@@ -240,6 +252,10 @@ pub(crate) fn exit_blames_gpu(status: &std::io::Result<std::process::ExitStatus>
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};

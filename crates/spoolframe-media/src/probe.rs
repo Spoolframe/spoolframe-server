@@ -322,13 +322,16 @@ impl Prober {
         // directory makes it probe again. File-system work, on a network
         // mount at that: off the async workers (review 2026-10-11 L60).
         let media = path.to_owned();
-        let (external, sidecars) =
-            tokio::task::spawn_blocking(move || external::find_stamped(&media))
-                .await
-                .unwrap_or_else(|e| {
-                    tracing::warn!(error = %e, "looking for subtitle files did not finish");
-                    Default::default()
-                });
+        let (external, sidecars) = tokio::task::spawn_blocking(move || {
+            #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
+            let found = external::find_stamped(&media);
+            found
+        })
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "looking for subtitle files did not finish");
+            Default::default()
+        });
         if let Some(hit) = self.cached(path, stamp, &sidecars) {
             return Ok(hit);
         }
@@ -480,7 +483,11 @@ impl Prober {
             self.keyframes.lock().remove(path);
             if let Some(store) = self.store.clone() {
                 let path = path.to_owned();
-                let _ = tokio::task::spawn_blocking(move || store.forget(&path)).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
+                    store.forget(&path);
+                })
+                .await;
             }
         }
         stamped
@@ -492,10 +499,14 @@ impl Prober {
         let store = self.store.clone()?;
         let made = Made::of(stamp.size, stamp.modified)?;
         let path = path.to_owned();
-        tokio::task::spawn_blocking(move || store.get(&path, made))
-            .await
-            .ok()
-            .flatten()
+        tokio::task::spawn_blocking(move || {
+            #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
+            let kept = store.get(&path, made);
+            kept
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// Whether a list is kept for `path` as `stamp` says it is.
@@ -505,9 +516,13 @@ impl Prober {
             return false;
         };
         let path = path.to_owned();
-        tokio::task::spawn_blocking(move || store.has(&path, made))
-            .await
-            .unwrap_or(false)
+        tokio::task::spawn_blocking(move || {
+            #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
+            let has = store.has(&path, made);
+            has
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// Keep `times` for `path` as `stamp` says it is: whether it was.
@@ -517,10 +532,14 @@ impl Prober {
             return false;
         };
         let (owned, times) = (path.to_owned(), times.clone());
-        let kept = tokio::task::spawn_blocking(move || store.put(&owned, made, &times))
-            .await
-            .map_err(std::io::Error::other)
-            .and_then(|kept| kept);
+        let kept = tokio::task::spawn_blocking(move || {
+            #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
+            let put = store.put(&owned, made, &times);
+            put
+        })
+        .await
+        .map_err(std::io::Error::other)
+        .and_then(|kept| kept);
         match kept {
             Ok(()) => true,
             Err(e) => {
@@ -774,7 +793,9 @@ async fn read_index(path: &Path) -> Result<keyframe_index::Indexed, String> {
     tokio::task::spawn_blocking(move || {
         // Unbuffered: the reader asks for what it reads, a header or a
         // whole element, and seeks between.
+        #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
         let mut file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+        #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
         let len = file.metadata().map_err(|e| e.to_string())?.len();
         keyframe_index::read(&mut file, len).map_err(|e| e.to_string())
     })

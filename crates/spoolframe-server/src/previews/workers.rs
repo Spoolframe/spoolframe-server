@@ -77,6 +77,10 @@ pub fn choose(physical: Option<usize>, available: usize) -> DefaultWorkers {
 /// The physical cores under `cpus` (sysfs' `devices/system/cpu`): the
 /// different sets of CPUs that share a core. `None` when sysfs does not
 /// say.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: default_workers (previews/workers.rs) calls it"
+)]
 pub fn physical_cores(cpus: &Path) -> Option<usize> {
     let mut cores = HashSet::new();
     for entry in std::fs::read_dir(cpus).ok()?.flatten() {

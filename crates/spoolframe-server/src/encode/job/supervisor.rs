@@ -861,6 +861,10 @@ impl Supervisor {
 
     /// How the job ended, said once ffmpeg will not run again; its span
     /// ends with it.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: run (encode/job/supervisor.rs) calls it"
+    )]
     fn conclude(&self, ended: Ended) {
         let outcome = match &ended {
             Ended::Exited(Ok(status)) => {
@@ -1289,6 +1293,10 @@ const WALK_EVERY: Duration = Duration::from_secs(30);
 /// reader, the oldest first, until it is (P2-03). The segment before the
 /// one asked for last stays: a reader may still be fetching it. Also the
 /// bytes of the segments removed.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only inside spawn_blocking (Supervisor::make_room)"
+)]
 fn make_room(scratch: &Path, limit: u64, hls: bool, shared: &Shared, dir: &Path) -> (bool, u64) {
     let mut total = dir_size(scratch);
     let mut removed = 0u64;
@@ -1327,6 +1335,10 @@ pub(super) fn measure(written: &Written, dir: &Path) -> (u64, Option<u32>) {
 
 /// Bytes `written` in `dir`, and for HLS each segment ffmpeg's playlist
 /// lists as finished, with its duration (ms).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: measure (encode/job/supervisor.rs) calls it"
+)]
 fn measure_listed(written: &Written, dir: &Path) -> (u64, Vec<(u32, u64)>) {
     match written {
         Written::Progressive { file } => {
@@ -1354,6 +1366,10 @@ fn measure_listed(written: &Written, dir: &Path) -> (u64, Vec<(u32, u64)>) {
 
 /// The bytes under `dir`, one level of subdirectories deep per handle and
 /// epoch: `<jobs>/<handle>/<epoch>/…`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reached only through make_room, inside spawn_blocking (Supervisor::make_room)"
+)]
 fn dir_size(dir: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;

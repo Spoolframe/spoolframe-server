@@ -164,6 +164,10 @@ pub(crate) struct WorkDir(PathBuf, Option<File>);
 /// anything there already: an error if the name is taken, by a link
 /// above all. Its mode is never changed after: a path someone else can
 /// swap is not one to chmod.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: create_into (backup/archive.rs) calls it"
+)]
 pub(crate) fn new_private_dir(dir: &Path) -> io::Result<()> {
     fs::DirBuilder::new().mode(0o700).create(dir)
 }
@@ -190,6 +194,10 @@ impl WorkDir {
 
     /// Whether the work directory `dir` is held by whoever made it: a
     /// running backup's, which nobody else removes.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: clear_abandoned (backup/ready.rs) calls it"
+    )]
     pub(crate) fn held(dir: &Path) -> bool {
         let Ok(file) = File::open(dir.join(WORK_LOCK)) else {
             return false;
@@ -210,6 +218,10 @@ impl WorkDir {
 }
 
 impl Drop for WorkDir {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: dropped on async tasks"
+    )]
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
@@ -252,6 +264,10 @@ pub struct Partial {
 impl Partial {
     /// The partial file for `out`, made (mode 0600, never over anything)
     /// and open to write. An error if `out` exists.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: create (backup/archive.rs) calls it"
+    )]
     pub fn new(out: &Path) -> Result<(Self, File), BackupError> {
         if out.exists() {
             return Err(BackupError::Exists(out.to_owned()));
@@ -272,6 +288,10 @@ impl Partial {
 
     /// The whole file, in place, its name on disk; not over a file that
     /// appeared meanwhile.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: create (backup/archive.rs) calls it"
+    )]
     pub fn finish(self) -> Result<(), BackupError> {
         fs::hard_link(&self.path, &self.out).map_err(|e| match e.kind() {
             io::ErrorKind::AlreadyExists => BackupError::Exists(self.out.clone()),
@@ -287,6 +307,10 @@ impl Partial {
 }
 
 impl Drop for Partial {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: dropped on async tasks"
+    )]
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
     }
@@ -341,6 +365,10 @@ pub async fn create_into(
     // copy names must be in the list, or the copy is made again.
     let mut tries = 0;
     let (migration, files) = loop {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "BLOCKING-ON-ASYNC: async create_into (backup/archive.rs) calls it"
+        )]
         match fs::remove_file(&db) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(at(&db)(e)),
             _ => {}
@@ -431,6 +459,10 @@ async fn covers_named(dir: &Path) -> Result<Vec<String>, BackupError> {
 /// its last migration.
 pub(crate) async fn snapshot_database(state_dir: &Path, dest: &Path) -> Result<i64, BackupError> {
     let path = state_dir.join(DB_FILE);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: async snapshot_database (backup/archive.rs) calls it"
+    )]
     if !path.exists() {
         return Err(BackupError::Io {
             path,
@@ -465,6 +497,10 @@ struct Source {
 /// there. What each secret is wrapped as follows from where it is, in
 /// the one pass that lists it: a secret made meanwhile never goes in
 /// still wrapped.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only inside spawn_blocking (create_into)"
+)]
 fn files_of(state_dir: &Path, db: &Path) -> Result<BTreeMap<String, Source>, BackupError> {
     let mut files = BTreeMap::new();
     files.insert(
@@ -571,6 +607,10 @@ const STORED_DIR: &str = "images/";
 
 /// The backup, written to `file`: each of `files`, a secret opened with
 /// `open`, and the manifest last.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only inside spawn_blocking (create_into)"
+)]
 fn write_archive(
     file: File,
     partial: &Path,
@@ -669,6 +709,10 @@ fn write_archive(
 /// else. The seal is checked in full before any file is written. On an
 /// error `into` may hold part of the backup: the caller removes it.
 /// Nothing is synced: a restore syncs what it keeps.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: async code calls this without spawn_blocking"
+)]
 pub fn open(file: &Path, password: &[u8], into: &Path) -> Result<Manifest, BackupError> {
     open_file(File::open(file).map_err(at(file))?, file, password, into)
 }
@@ -676,6 +720,10 @@ pub fn open(file: &Path, password: &[u8], into: &Path) -> Result<Manifest, Backu
 /// [`open`] of the backup `file`, open already as `outer_file`: a restore
 /// run as root opens the file as root, then acts as the state
 /// directory's owner.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: open (backup/archive.rs) calls it"
+)]
 pub fn open_file(
     outer_file: File,
     file: &Path,
@@ -783,6 +831,10 @@ pub fn open_file(
 }
 
 /// The entries of the backup `file`'s outer zip, which anyone can read.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the integration tests are its only caller"
+)]
 pub fn list(file: &Path) -> Result<Vec<String>, BackupError> {
     let outer = ZipArchive::new(File::open(file).map_err(at(file))?)
         .map_err(|e| BackupError::NotABackup(e.to_string()))?;

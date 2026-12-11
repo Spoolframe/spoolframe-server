@@ -446,6 +446,10 @@ impl Delivery {
 /// a lost host key, not a master key). Root's, read as root: it is
 /// outside the state directory, and passes through a pipe. One that says
 /// nothing of how it was sealed was sealed by other means.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: give_from (sealing/mod.rs) calls it"
+)]
 pub(crate) fn read_credential(
     credential: &Path,
     sealer: &dyn sealer::Sealer,
@@ -493,6 +497,10 @@ pub fn give_from(credential: &Path, sealer: &dyn sealer::Sealer) -> Delivery {
 /// Whether a sealed master key is at `credential`, for a command not run
 /// as root, which cannot open it: [`Delivery::Absent`] only when it is
 /// known not to be there.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: serve (main.rs) calls it"
+)]
 pub fn look_for(credential: &Path) -> Delivery {
     match fs::symlink_metadata(credential) {
         Err(e) if e.kind() == ErrorKind::NotFound => Delivery::Absent,
@@ -579,6 +587,10 @@ fn read_private(
 
 /// Refuse `path`, a file or directory, if others have a mode bit on it:
 /// nothing there is fine.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: check_permissions (sealing/mod.rs) calls it"
+)]
 fn refuse_exposed(path: &Path, want: u32) -> Result<(), SealingError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -682,6 +694,10 @@ fn new_key(state_dir: &Path) -> Result<MasterKey, SealingError> {
 /// `key` written as `state_dir`'s plain master key: a new file, mode
 /// 0600, never over one there. Written whole under another name and
 /// linked into place, so whoever finds it there reads all of it.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: new_key (sealing/mod.rs) calls it"
+)]
 pub fn write_plain(state_dir: &Path, key: &MasterKey) -> Result<(), SealingError> {
     crate::files::make_private_dir(state_dir).map_err(at(state_dir))?;
     let path = state_dir.join(MASTER_KEY_FILE);
@@ -701,6 +717,10 @@ pub fn write_plain(state_dir: &Path, key: &MasterKey) -> Result<(), SealingError
 /// each is wrapped as: the two keys, and each token under `secrets/`.
 /// Only regular files with plain names: a secret's partial write is
 /// `.<name>…`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: wrapped_files (sealing/mod.rs) calls it"
+)]
 pub fn secret_files(state_dir: &Path) -> Result<Vec<(PathBuf, &'static str)>, SealingError> {
     let mut files = Vec::new();
     for name in [KEY_FILE, RELAY_KEY_FILE] {
@@ -823,6 +843,10 @@ pub(super) fn read_secret(path: &Path) -> Result<Zeroizing<Vec<u8>>, SealingErro
 /// Remove `state_dir`'s plain master key, now `replacement` holds it
 /// sealed: only when it is the same key, so the one key that opens the
 /// secrets is never what goes. One that is not is kept, and said.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: prepare_given (sealing/mod.rs) calls it"
+)]
 pub fn retire_plain(state_dir: &Path, replacement: &MasterKey) -> Result<(), SealingError> {
     let path = state_dir.join(MASTER_KEY_FILE);
     match plain(state_dir)? {
@@ -842,6 +866,10 @@ pub fn retire_plain(state_dir: &Path, replacement: &MasterKey) -> Result<(), Sea
 /// Wrap with `key` every secret file in `state_dir` still in the clear:
 /// what a server older than RFC-013 wrote, or a restore put back. Says
 /// which.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: wrap_under_new_key (sealing/mod.rs) calls it"
+)]
 pub fn wrap_plain(state_dir: &Path, key: &MasterKey) -> Result<Vec<PathBuf>, SealingError> {
     let mut wrapped = Vec::new();
     for (path, label) in secret_files(state_dir)? {
@@ -970,6 +998,10 @@ pub fn status(
 
 /// Whether this machine runs systemd (`sd_booted`): without it nothing
 /// seals the master key.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: with_sealing (backup/ready.rs) calls it"
+)]
 pub fn systemd_booted() -> bool {
     Path::new("/run/systemd/system").is_dir()
 }

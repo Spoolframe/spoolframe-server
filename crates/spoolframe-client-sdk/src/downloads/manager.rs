@@ -54,7 +54,12 @@ pub(super) async fn run(client: Weak<Inner>, shared: Arc<Shared>) {
         }
         // Tracks being kept as they played when the client stopped: none
         // is whole, and a part is not gone on with.
-        if let Err(e) = std::fs::remove_dir_all(store.listening_parts())
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "BLOCKING-ON-ASYNC: async run (downloads/manager.rs) calls it"
+        )]
+        let removed = std::fs::remove_dir_all(store.listening_parts());
+        if let Err(e) = removed
             && e.kind() != std::io::ErrorKind::NotFound
         {
             tracing::warn!(error = %e, "tracks part kept from listening not removed");
@@ -474,6 +479,10 @@ pub(super) async fn fetch_artwork(
                         continue;
                     }
                 };
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "BLOCKING-ON-ASYNC: async fetch_artwork (downloads/manager.rs) calls it"
+                )]
                 let written =
                     std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &bytes));
                 if let Err(e) = written {
@@ -500,6 +509,10 @@ pub(super) fn art_file_name(id: &str) -> String {
 
 /// `to` is the picture at `from` too: a hard link to it, else a copy.
 /// False when `from` is gone (its entry removed): it is fetched again.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: fetch_artwork (downloads/manager.rs) calls it"
+)]
 fn reuse(from: &Path, to: &Path) -> bool {
     if from == to {
         return from.exists();
@@ -603,8 +616,12 @@ async fn transferring(
         return to_prepare(shared, &m.key, false).await;
     };
     // Kept before its manifest said so (a crash between the two).
-    if let Some(media) = store.media(&m)
-        && media.exists()
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: async transferring (downloads/manager.rs) calls it"
+    )]
+    let kept_already = store.media(&m).filter(|media| media.exists());
+    if let Some(media) = kept_already
         && sha256_file(&media).await.map_err(disk)? == sha256
     {
         return finish(shared, session, &m, &id, size).await;
@@ -617,6 +634,10 @@ async fn transferring(
         && let (Some(from), Some(to)) = (store.media(&kept), store.media(&m))
         && music::kept_is(&kept, &from, &sha256).await
     {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "BLOCKING-ON-ASYNC: async transferring (downloads/manager.rs) calls it"
+        )]
         let moved = {
             let _writing = shared.manifests.lock().await;
             std::fs::create_dir_all(store.dir(&m))

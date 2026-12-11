@@ -114,6 +114,10 @@ impl FileStorage {
     /// writes under way of another storage on `root` (an Android Activity
     /// made again while the old client still writes), are left.
     #[uniffi::constructor]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the app's constructor through UniFFI, on the app's own thread; the SDK never calls it"
+    )]
     pub fn new(root: String, cipher: Arc<dyn SecretCipher>) -> Result<Arc<Self>, StorageFailure> {
         let root = PathBuf::from(root);
         let data = root.join("data");
@@ -132,6 +136,10 @@ impl FileStorage {
 }
 
 impl FileStorage {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "CoreStorage's calls reach it only through Bridge's spawn_blocking"
+    )]
     fn read(&self, dir: &Path, key: &str) -> Result<Option<Vec<u8>>, StorageFailure> {
         let path = dir.join(files::file_name(key));
         match fs::read(&path) {
@@ -141,6 +149,10 @@ impl FileStorage {
         }
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "CoreStorage's calls reach it only through Bridge's spawn_blocking"
+    )]
     fn write(&self, dir: &Path, key: &str, value: Option<&[u8]>) -> Result<(), StorageFailure> {
         let path = dir.join(files::file_name(key));
         match value {

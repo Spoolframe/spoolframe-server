@@ -167,6 +167,10 @@ enum Outcome {
 impl SubtitleTimings {
     /// Syncing with `ffmpeg` and the speech `speech` finds, as
     /// `settings` say. Work a stopped server left half done is removed.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: run (main.rs) calls it"
+    )]
     pub fn new(
         store: Store,
         ffmpeg: Tool,

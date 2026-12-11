@@ -175,6 +175,10 @@ enum Prepared {
 /// pool: made if missing (0700), and, for a cache that starts empty, its
 /// `store` made again and the server's own files beside it removed.
 fn prepare(dir: &Path, layout: &str) -> std::io::Result<Prepared> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "called only inside spawn_blocking (open)"
+    )]
     let laid_out = match std::fs::read_to_string(dir.join(LAYOUT)) {
         Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -371,6 +375,10 @@ fn remove_files(dir: &rustix::fd::OwnedFd, own: fn(&str) -> bool) -> std::io::Re
 
 /// Directory `path` removed if empty: one that holds what is not the
 /// server's stays. `rmdir` never follows a link.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only inside spawn_blocking (clear_work and clear_tiles, from previews/mod.rs)"
+)]
 fn remove_dir_if_empty(path: &Path) -> std::io::Result<()> {
     match std::fs::remove_dir(path) {
         Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(()),

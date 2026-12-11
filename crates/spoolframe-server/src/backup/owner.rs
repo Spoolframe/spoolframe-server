@@ -10,6 +10,10 @@ use std::path::Path;
 
 /// Who owns `state_dir`, or the nearest directory above it that exists:
 /// the user a command acts as there.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: other_owner (backup/owner.rs) calls it"
+)]
 pub(crate) fn owner_of(state_dir: &Path) -> io::Result<(u32, u32)> {
     let mut at = state_dir;
     loop {
@@ -89,6 +93,10 @@ pub(crate) fn root_server_refusal(
 /// but root can swap a part of it for a link between now and what root
 /// does there. Who owns it, and so who root acts as, is then decided on
 /// the directory it acts on. The part not made yet is made under that.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: serve (main.rs) calls it"
+)]
 pub fn pinned(state_dir: &Path) -> io::Result<std::path::PathBuf> {
     let mut there = state_dir;
     let mut rest = Vec::new();
@@ -167,6 +175,10 @@ impl OpenedDir {
     /// `dir`, opened now (as root), for user `owner` to work in through
     /// `/proc/self/fd`. Refused unless `dir` is a directory, not a link,
     /// and `owner`'s: what root opens is what it acts in as that user.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: relay (main.rs) calls it"
+    )]
     pub fn for_owner(dir: &Path, owner: u32) -> io::Result<Self> {
         use std::os::unix::fs::OpenOptionsExt as _;
         use std::os::unix::io::AsRawFd as _;

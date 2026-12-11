@@ -85,6 +85,10 @@ pub fn load_or_create(state_dir: &Path, keys: &Keyring) -> Result<SecretKey, Ide
 /// or its phrase, or replaced on purpose (`identity new --replace`). A
 /// state directory with nothing of a server's in it is new, and is given
 /// a key. Run before anything is made at start, the master key included.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: run (main.rs) calls it"
+)]
 pub fn refuse_lost(state_dir: &Path) -> Result<(), IdentityError> {
     let lost = |why: String| IdentityError::Lost {
         state_dir: state_dir.to_owned(),
@@ -229,6 +233,10 @@ pub(crate) fn secret_key(path: &Path, bytes: &[u8]) -> Result<SecretKey, Identit
 /// A file that exists but cannot be used is fatal, as the key's is: a new
 /// id would leave every app passkey behind. It is no secret (it goes
 /// wherever the passkeys sync), but it is written as privately as the key.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: serve (main.rs) calls it"
+)]
 pub fn load_or_create_server_id(state_dir: &Path) -> Result<ServerId, IdentityError> {
     sweep_partials(state_dir);
     let path = state_dir.join(SERVER_ID_FILE);
@@ -287,6 +295,10 @@ pub fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// which fails as creating it would if `path` is there. Whoever finds `path` reads
 /// all of it: a write that fails part way, the disk full, leaves nothing
 /// there to be taken for a key at the next start.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: write_new (identity.rs) calls it"
+)]
 fn write_new_with(
     path: &Path,
     write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
@@ -326,6 +338,10 @@ impl Placing {
 /// taken: by `renameat2` where there is one, else a hard link (after
 /// which `from` stays for the caller to remove), else a rename after a
 /// check that `to` is free, which a file made in between can beat.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: write_new_with (identity.rs) calls it"
+)]
 fn place_new(from: &Path, to: &Path, placing: Placing) -> std::io::Result<()> {
     if placing.rename_noreplace {
         match rename_noreplace(from, to) {
@@ -393,6 +409,10 @@ fn partial_beside(path: &Path) -> PathBuf {
 /// Remove the files a cut left in `dir`: the hidden `.<name>.<hex>.new`
 /// that [`write_new_with`] and [`replace_keeping`] write beside a file
 /// before it takes its name. Run at start, when none is being written.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: load_or_create_server_id (identity.rs) calls it"
+)]
 fn sweep_partials(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -414,6 +434,10 @@ fn sweep_partials(dir: &Path) {
 
 /// `bytes` written to the new partial file `path` and synced, for
 /// [`replace_keeping`] to link into place.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: replace_keeping (identity.rs) calls it"
+)]
 fn write_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut file = crate::files::create_private(path)?;
     file.write_all(bytes)?;
@@ -426,6 +450,10 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// then the new one renamed over it and the directory synced. At no
 /// point is `path` missing, so a cut leaves the old file there, or the
 /// new one. Where the old one was kept.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: write_identity (backup/cli.rs) calls it"
+)]
 pub fn replace_keeping(path: &Path, bytes: &[u8], kept: PathBuf) -> std::io::Result<PathBuf> {
     let partial = partial_beside(path);
     let replaced = (|| {
@@ -445,6 +473,10 @@ pub fn replace_keeping(path: &Path, bytes: &[u8], kept: PathBuf) -> std::io::Res
 
 /// A second name for `path`: `kept`, or, if that is taken, a name beside
 /// it no one has; never over a file there, as a rename would be.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: replace_keeping (identity.rs) calls it"
+)]
 fn link_beside(path: &Path, mut kept: PathBuf) -> std::io::Result<PathBuf> {
     loop {
         match fs::hard_link(path, &kept) {
@@ -461,6 +493,10 @@ fn link_beside(path: &Path, mut kept: PathBuf) -> std::io::Result<PathBuf> {
 
 /// The server id in `state_dir` as its file says it, trimmed, never
 /// parsed or made: what a backup's manifest and `identity phrase` show.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: identity_phrase (backup/cli.rs) calls it"
+)]
 pub fn read_server_id_text(state_dir: &Path) -> Option<String> {
     fs::read_to_string(state_dir.join(SERVER_ID_FILE))
         .ok()

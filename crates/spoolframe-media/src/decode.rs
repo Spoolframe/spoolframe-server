@@ -122,6 +122,10 @@ pub fn decode(
 
 /// Each cue's picture as `{i}.pgm` in `dir`, which must hold none yet:
 /// a file there already is an error, not written through.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the decode-subtitle child (server main), before any runtime starts"
+)]
 pub fn write_pictures(cues: &[Cue], dir: &Path) -> std::io::Result<Vec<CueTime>> {
     for (i, cue) in cues.iter().enumerate() {
         std::fs::OpenOptions::new()

@@ -147,6 +147,10 @@ impl Local {
         self.open.get_mut(&key)
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Local's methods run on the offline-db thread (Dbs::start)"
+    )]
     fn open_db(&self, server: &str, user_id: &str) -> Option<Connection> {
         let dir = self.store.user_dir(server, user_id);
         if let Err(e) = std::fs::create_dir_all(&dir) {
@@ -236,6 +240,10 @@ impl Local {
 
     /// Close and delete `server`'s databases: every user's, or with
     /// `username` only theirs; with their covers. The users whose were.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Local's methods run on the offline-db thread (Dbs::start)"
+    )]
     pub fn forget(&mut self, server: &str, username: Option<&str>) -> Vec<String> {
         let mut gone = Vec::new();
         for user in self.users_with_db(server) {
@@ -379,6 +387,10 @@ pub(super) const PLAYLIST_KIND: &str = "playlists";
 
 /// `m` is one `user_id` sees here whole: theirs (or kept from listening),
 /// finished, and a track's file on the disk.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called by best_of from the offline-db thread only"
+)]
 fn shown_to(store: &Store, user_id: &str, m: &Manifest) -> bool {
     m.is_for(user_id)
         && m.phase == DownloadPhase::Done
@@ -1200,6 +1212,10 @@ pub(super) fn art_dir(store: &Store, server: &str, user_id: &str) -> PathBuf {
 }
 
 /// Remove the covers in `dir` no kept playlist names.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "takes the connection, so runs on the offline-db thread only"
+)]
 pub(super) fn sweep_art(conn: &Connection, dir: &Path) -> rusqlite::Result<()> {
     let mut stmt =
         conn.prepare_cached("SELECT cover_file FROM playlists WHERE cover_file IS NOT NULL")?;

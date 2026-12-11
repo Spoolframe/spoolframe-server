@@ -304,6 +304,10 @@ static TITLES_WRITE: Mutex<()> = Mutex::new(());
 
 /// The titles kept in `path`. A file that is missing or does not read is
 /// none: the next answer from each server fills them in again.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only inside spawn_blocking (libraries.rs)"
+)]
 fn read_titles(path: &Path) -> SectionTitles {
     match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
@@ -318,6 +322,10 @@ fn read_titles(path: &Path) -> SectionTitles {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only inside spawn_blocking (libraries.rs)"
+)]
 fn write_titles(path: &Path, titles: &SectionTitles) -> std::io::Result<()> {
     let _one = TITLES_WRITE.lock();
     let partial = path.with_extension("json.partial");

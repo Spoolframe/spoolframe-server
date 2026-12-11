@@ -1526,6 +1526,10 @@ impl Shared {
     }
 
     /// Free bytes in the downloads directory.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: transferring (downloads/manager.rs) calls it"
+    )]
     fn available(&self, store: &Store) -> Result<u64, SdkError> {
         if let Some(available) = *self.free_space.lock() {
             return Ok(available);
@@ -1571,6 +1575,10 @@ async fn joined<T>(task: tokio::task::JoinHandle<Result<T, SdkError>>) -> Result
 mod watch_tests;
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 #[path = "release_tests.rs"]
 mod release_tests;
 

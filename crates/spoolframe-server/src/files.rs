@@ -9,6 +9,10 @@ use std::path::Path;
 /// `dir`, made if missing, as only the server's user may enter it
 /// (PX-11 finding 35): a cache holds what users watch. One an older
 /// server made open to everyone is closed.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: run (main.rs) calls it"
+)]
 pub fn private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -21,6 +25,10 @@ pub fn private_dir(dir: &Path) -> std::io::Result<()> {
 /// server's user may enter; whether `dir` was made. Unlike
 /// [`private_dir`], one there already keeps its mode: the state directory
 /// may be a path someone else can swap, and is not one to chmod.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: serve (main.rs) calls it"
+)]
 pub fn make_private_dir(dir: &Path) -> std::io::Result<bool> {
     let created = !dir.exists();
     if created {
@@ -44,6 +52,10 @@ pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
 /// [`create_private`] for a file root was asked to write where it is,
 /// outside the state directory (a backup's output): made as whoever runs
 /// this, in a directory of anyone's.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: create_private (files.rs) calls it"
+)]
 pub fn create_private_where_asked(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt as _;
     std::fs::OpenOptions::new()
@@ -64,6 +76,10 @@ pub const OWNED_MARK: &str = ".spoolframe-owned";
 /// or empty, and one from before the mark: `in_use` (a file the store
 /// names is in it), or its `making` holds only names `ours` takes. Any
 /// other is someone else's folder, refused untouched, saying what to do.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reached only inside spawn_blocking (fresh_making_dir, from optimized.rs and downloads.rs at start)"
+)]
 fn claim_area(
     dir: &Path,
     making: &Path,
@@ -102,6 +118,10 @@ fn claim_area(
 }
 
 /// Whether `making` is a directory whose every entry `ours` takes.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reached only inside spawn_blocking (fresh_making_dir, from optimized.rs and downloads.rs at start)"
+)]
 fn holds_only(making: &Path, ours: impl Fn(&str) -> bool) -> bool {
     if !std::fs::symlink_metadata(making).is_ok_and(|m| m.is_dir()) {
         return false;
@@ -116,6 +136,10 @@ fn holds_only(making: &Path, ours: impl Fn(&str) -> bool) -> bool {
 /// `dir` claimed ([`claim_area`]) and its `making` directory private and
 /// emptied of what a stopped server was writing there: whether it held
 /// anything. An error names the directory it is about.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only inside spawn_blocking (optimized.rs and downloads.rs, at start)"
+)]
 pub fn fresh_making_dir(
     dir: &Path,
     making: &Path,
@@ -195,6 +219,10 @@ impl Exposed {
 /// refused unless what was opened is a regular file. With `want_mode`,
 /// refused ([`Exposed`]) when others have any mode bit on it. Checked on
 /// the open file, so nothing can be swapped in between.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: read_private (files.rs) calls it"
+)]
 pub fn open_private(path: &Path, want_mode: Option<u32>) -> std::io::Result<Option<std::fs::File>> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let file = match std::fs::OpenOptions::new()
@@ -242,6 +270,10 @@ pub fn read_private(
 
 /// Whether `path` is a regular file itself, not a link: `false` when
 /// nothing is there.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: files_of (backup/archive.rs) calls it"
+)]
 pub fn regular_file(path: &Path) -> std::io::Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => Ok(meta.is_file()),
@@ -251,6 +283,10 @@ pub fn regular_file(path: &Path) -> std::io::Result<bool> {
 }
 
 /// `dir`'s new, renamed and removed names on disk.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: replace_private (files.rs) calls it"
+)]
 pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
@@ -267,6 +303,10 @@ pub fn sibling(path: &Path, name: impl FnOnce(&str) -> String) -> std::path::Pat
 /// `bytes` in place as `path`, mode 0600: written beside it and renamed
 /// over it, so a crash leaves the old file or the new one; the directory
 /// synced after.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: write_credential (sealing/seal.rs) calls it"
+)]
 pub fn replace_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     replace_private_unsynced(path, bytes)?;
     match path.parent() {
@@ -277,6 +317,10 @@ pub fn replace_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// [`replace_private`] but for the directory's sync, which the caller does
 /// once for many files: the file itself is on disk before the rename.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: replace_private (files.rs) calls it"
+)]
 pub fn replace_private_unsynced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     let partial = sibling(path, |name| format!(".{name}.{}.new", crate::random_hex(8)));
@@ -294,6 +338,10 @@ pub fn replace_private_unsynced(path: &Path, bytes: &[u8]) -> std::io::Result<()
 
 /// `path`, made empty if missing, as only the server's user may read or
 /// write it; one made open to everyone is closed.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: open (store/mod.rs) calls it"
+)]
 pub fn private_file(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt as _;
     std::fs::OpenOptions::new()

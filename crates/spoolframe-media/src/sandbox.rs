@@ -141,6 +141,10 @@ pub enum SandboxError {
 /// symlinked parent is still matched. Any error but a missing component
 /// (a parent that cannot be searched, a path through a file, a loop) is
 /// returned.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: showing (sandbox.rs) calls it"
+)]
 fn resolve_dir(dir: &Path) -> std::io::Result<PathBuf> {
     let dir = std::path::absolute(dir)?;
     let mut missing = Vec::new();
@@ -446,6 +450,10 @@ impl GpuDevices {
     /// One NVIDIA card's: the nodes every NVIDIA run opens and
     /// `/dev/nvidia<minor>`, and CUDA shown that card alone (`index`, its
     /// place in PCI order among NVIDIA cards). Those of `dev` that exist.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: devices (gpus.rs) calls it"
+    )]
     pub fn nvidia_card(dev: &Path, minor: u32, index: u32) -> Self {
         let mut nvidia = nvidia_shared(dev);
         nvidia.push(dev.join(format!("nvidia{minor}")));
@@ -480,6 +488,10 @@ pub fn gpu_devices(vaapi: Option<&Path>, nvidia: bool) -> GpuDevices {
 }
 
 /// [`gpu_devices`] with NVIDIA's nodes looked for in `dev`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the server calls neither it nor gpu_devices; only tests do"
+)]
 fn gpu_devices_in(dev: &Path, vaapi: Option<&Path>, nvidia: bool) -> GpuDevices {
     let mut devices = GpuDevices {
         vaapi: vaapi.map(Path::to_path_buf).into_iter().collect(),
@@ -738,6 +750,10 @@ impl Vulkan {
 /// The PCI vendor and device ids of the GPU whose render node is `node`,
 /// from `drm`'s (`/sys/class/drm`) `<node>/device/vendor` and `device`:
 /// `0x1002`, `0x744c`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: on (sandbox.rs) calls it"
+)]
 fn pci_ids(drm: &Path, node: &Path) -> Option<(u16, u16)> {
     let node = std::fs::canonicalize(node).unwrap_or_else(|_| node.to_path_buf());
     let device = drm.join(node.file_name()?).join("device");
@@ -1353,6 +1369,10 @@ fn environment_from(
 /// `program` as a real path: looked up in `PATH` if it is a bare name,
 /// then with symlinks resolved, so the rule that lets it run names the
 /// file itself.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: command (sandbox.rs) calls it"
+)]
 fn resolve(program: &Path) -> std::io::Result<PathBuf> {
     let found = if program.components().count() == 1 && !program.is_absolute() {
         std::env::var_os("PATH")
@@ -1485,6 +1505,10 @@ struct Rules {
 impl Rules {
     /// `access` beneath `path`; a `path` that does not exist is an error
     /// only when it `must`.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: ruleset (sandbox.rs) calls it"
+    )]
     fn allow(
         &mut self,
         path: &Path,
@@ -1511,6 +1535,10 @@ impl Rules {
     /// `access` beneath what `file` is open on: that inode, whatever path
     /// leads to it later. A file that is not a directory gets only the
     /// rights a file can have.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: ruleset (sandbox.rs) calls it"
+    )]
     fn allow_file(&mut self, file: File, access: BitFlags<AccessFs>) -> std::io::Result<()> {
         let mut access = access & self.all;
         if !file.metadata()?.is_dir() {
@@ -1527,6 +1555,10 @@ impl Rules {
 }
 
 /// `path`, opened to be read in a run; `None` if it does not exist.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: command (sandbox.rs) calls it"
+)]
 fn open_input(path: &Path, sandbox: &Inner, jail: &Jail) -> std::io::Result<Option<File>> {
     let refused = |why: String| {
         std::io::Error::new(

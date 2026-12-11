@@ -59,6 +59,10 @@ impl<K: 'static, V: 'static> foyer::EventListener for Evictions<K, V> {
 /// The space the files directly in `dir` take on disk: the blocks they
 /// have, not their length, as foyer's are made at their full size and
 /// filled as they are written.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: stats (previews/cache.rs) calls it"
+)]
 pub fn disk_bytes(dir: &Path) -> u64 {
     use std::os::unix::fs::MetadataExt as _;
     std::fs::read_dir(dir)

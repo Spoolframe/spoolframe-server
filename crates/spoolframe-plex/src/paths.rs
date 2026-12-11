@@ -161,6 +161,10 @@ fn longest_match<'m>(
 /// Why `local` cannot be served, or `None` if it is a readable file.
 /// Opened without waiting: a FIFO's open would wait for a writer, holding
 /// its thread; what is opened is checked to be a regular file after.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reached only inside spawn_blocking (resolve and the readable check in lib.rs, the path check)"
+)]
 pub fn unreadable(local: &Path) -> Option<String> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let opened = std::fs::OpenOptions::new()
@@ -212,6 +216,10 @@ pub fn suggest(plex: &Path, bases: &[PathBuf]) -> Option<PathMapping> {
 /// Where to look for media files that are not at their Plex paths: the
 /// usual mount points and the directories in them, one level down
 /// (`/mnt/nas`, `/media/usb`), in that order.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: async code calls this without spawn_blocking"
+)]
 pub fn usual_bases() -> Vec<PathBuf> {
     let tops = [
         "/mnt", "/media", "/srv", "/data", "/storage", "/nas", "/volume1",

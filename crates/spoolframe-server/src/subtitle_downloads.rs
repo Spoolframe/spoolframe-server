@@ -1472,7 +1472,12 @@ impl SubtitleDownloads {
             return hash.clone();
         }
         let path = media.to_owned();
-        let hash = match tokio::task::spawn_blocking(move || opensubtitles::movie_hash(&path)).await
+        let hash = match tokio::task::spawn_blocking(move || {
+            #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
+            let hash = opensubtitles::movie_hash(&path);
+            hash
+        })
+        .await
         {
             Ok(Ok(hash)) => hash,
             Ok(Err(e)) => {

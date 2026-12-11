@@ -828,6 +828,10 @@ enum Cover {
 /// Write cover `art_id`'s `bytes` in `dir`: its artwork id and file;
 /// `None` when it cannot be. Only on the database thread, once the
 /// profile's generation was found current.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs on the offline-db thread, from on_db"
+)]
 fn keep_cover(dir: &Path, art_id: String, bytes: &[u8]) -> Option<(String, String)> {
     let file = super::manager::art_file_name(&art_id);
     match crate::storage::files::write(&dir.join(&file), bytes) {

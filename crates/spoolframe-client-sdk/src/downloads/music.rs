@@ -1473,6 +1473,10 @@ impl Shared {
     }
 
     /// `m` as a track to play offline: `None` until its file is here.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: music_of (downloads/music.rs) calls it"
+    )]
     fn offline_track(&self, m: &Manifest) -> Option<OfflineTrack> {
         let view = self.view(m);
         let file_path = view.file_path.filter(|p| p.exists())?;
@@ -1595,6 +1599,10 @@ impl Shared {
                             hearts.insert(item.id().clone(), liked);
                         }
                     }
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "on the offline-db thread, inside Dbs::call"
+                    )]
                     let cover = kept
                         .cover
                         .as_ref()

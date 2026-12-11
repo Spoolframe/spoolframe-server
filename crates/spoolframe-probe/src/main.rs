@@ -316,6 +316,10 @@ async fn main() -> anyhow::Result<ExitCode> {
 
 /// The password in `file`, without one trailing newline. Errors name the
 /// file, never its contents.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: main (main.rs) calls it"
+)]
 fn password(file: &Path) -> anyhow::Result<String> {
     let mut text = std::fs::read_to_string(file)
         .with_context(|| format!("cannot read the password file {}", file.display()))?;

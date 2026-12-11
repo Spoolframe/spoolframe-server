@@ -215,6 +215,10 @@ impl AmdgpuDevInfo {
 
     /// Asks the amdgpu driver through `render`, a render node: the same
     /// `DRM_IOCTL_AMDGPU_INFO` Mesa and libdrm ask at start.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: host_cards (gpus.rs) calls it"
+    )]
     pub fn read(render: &Path) -> std::io::Result<Self> {
         use std::os::fd::AsRawFd as _;
 
@@ -325,6 +329,10 @@ impl Default for HostRoots {
 /// Every GPU this host has, in PCI order: each DRM render node's device,
 /// and each PCI device the `nvidia` driver is bound to (one with
 /// `nvidia-drm` has a render node too, and is one card).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: run (spoolframe-server main.rs) calls it"
+)]
 pub fn host_cards(roots: &HostRoots) -> Vec<HostCard> {
     let mut cards: Vec<HostCard> = Vec::new();
     let mut renders: Vec<(u32, String)> = std::fs::read_dir(roots.sys.join("class/drm"))
@@ -458,6 +466,10 @@ fn pci_address(device: &Path) -> Option<String> {
 }
 
 /// A PCI device's vendor and device ids, 0 where unreadable.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: host_cards (gpus.rs) calls it"
+)]
 fn pci_ids(device: &Path) -> (u16, u16) {
     let read = |file: &str| {
         std::fs::read_to_string(device.join(file))
@@ -469,6 +481,10 @@ fn pci_ids(device: &Path) -> (u16, u16) {
 }
 
 /// The driver bound to a device: its `driver` link's name.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: host_cards (gpus.rs) calls it"
+)]
 fn driver(device: &Path) -> String {
     std::fs::read_link(device.join("driver"))
         .ok()
@@ -559,6 +575,10 @@ pub struct Missing {
 /// NVIDIA's cards for `nvenc`, the other render nodes for `vaapi`, and
 /// Intel's for `qsv` (Quick Sync is Intel's alone); `dgpu` and `igpu` by
 /// [`classify`]. A `device` takes the card it names, whatever it is.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: detect_now (spoolframe-server transcode.rs) calls it"
+)]
 pub fn select(entries: &[GpuEntry], host: &[HostCard]) -> (Vec<Card>, Vec<Missing>) {
     let mut cards: Vec<Card> = Vec::new();
     let mut missing = Vec::new();
@@ -867,6 +887,10 @@ impl Ffmpeg for Remembered<'_> {
         if !same_everywhere {
             return self.inner.succeeds(args, scratch, gpu).await;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "BLOCKING-ON-ASYNC: async succeeds (gpus.rs) calls it"
+        )]
         if let Some(known) = self.memo.runs.lock().get(args).cloned()
             && (known.is_err() || writes.is_none_or(Path::exists))
         {

@@ -490,6 +490,10 @@ impl Subtitles {
     /// tracks with ffmpeg and ffprobe, and their pictures decoded by
     /// `decoder` (the server's own binary). Work a stopped server left
     /// half done is removed.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: run (main.rs) calls it"
+    )]
     pub fn new(
         ocr: Ocr,
         ffmpeg: Tool,
@@ -1529,10 +1533,12 @@ async fn remove_work(work: &Path) {
 async fn touch(text: &Path) {
     let text = text.to_path_buf();
     let _ = tokio::task::spawn_blocking(move || {
-        std::fs::File::options()
+        #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
+        let touched = std::fs::File::options()
             .append(true)
             .open(&text)
-            .and_then(|f| f.set_modified(std::time::SystemTime::now()))
+            .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        touched
     })
     .await;
 }
@@ -1540,6 +1546,10 @@ async fn touch(text: &Path) {
 /// Remove the least recently used texts of `dir` (its files; the work
 /// directory is not one) until they take at most `limit` bytes. An entry
 /// that cannot be read is left alone and logged. The bytes left.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: run (subtitles.rs) calls it"
+)]
 fn trim(dir: &Path, limit: u64) -> u64 {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;

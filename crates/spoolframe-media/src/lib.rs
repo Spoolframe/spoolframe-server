@@ -37,6 +37,10 @@ pub use keyframe_store::KeyframeStore;
 /// was added, rewritten or removed. A directory listing and a stat of
 /// each: call it off the async workers. Kept in memory only; not stable
 /// across builds.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only inside spawn_blocking (ahead.rs)"
+)]
 pub fn sidecar_stamp(media: &std::path::Path) -> u64 {
     external::find_stamped(media).1.hash64()
 }

@@ -109,6 +109,10 @@ impl Probe {
         let began = Instant::now();
         let file = dir.join(PROBE_FILE);
         let read = self.read(dir, &file).await;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "BLOCKING-ON-ASYNC: async run (encode/mod.rs) calls it"
+        )]
         let _ = std::fs::remove_dir_all(dir);
         let took_ms = began.elapsed().as_millis() as u64;
         match read {
@@ -124,6 +128,10 @@ impl Probe {
     }
 
     async fn read(&self, dir: &Path, file: &Path) -> Result<CodecString, String> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "BLOCKING-ON-ASYNC: async read (encode/mod.rs) calls it"
+        )]
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let mut args = self.args.clone();
         *args.last_mut().ok_or("no arguments")? = file.display().to_string();
@@ -132,6 +140,10 @@ impl Probe {
             timeout: PROBE_TIMEOUT,
         };
         ffmpeg.succeeds(&args, dir, self.gpu.into()).await?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "BLOCKING-ON-ASYNC: async read (encode/mod.rs) calls it"
+        )]
         let bytes = std::fs::read(file).map_err(|e| e.to_string())?;
         spoolframe_media::codec_string_of_mp4(&bytes).ok_or_else(|| "no record in it".to_owned())
     }
@@ -348,6 +360,10 @@ pub struct ConversionSource<'a> {
 
 impl Conversion {
     /// Start converting `source` at `start`, as epoch `source.first_epoch`.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: prepare (client.rs) calls it"
+    )]
     pub fn start(
         jobs: Arc<Jobs>,
         source: ConversionSource<'_>,
@@ -1032,6 +1048,10 @@ impl Conversion {
     /// do not share. A player that reads the init again gets the new
     /// run's; one holding the old may fail to decode, which beats a card
     /// that would crash the run.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: follow_move (encode/mod.rs) calls it"
+    )]
     fn forget_kept_inits(&self) {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return;
@@ -1095,6 +1115,10 @@ impl Conversion {
     /// as it was, the player's next segment came before it and a second
     /// run started there, two ffmpeg starts before the player had a
     /// picture (an iPhone gave up on the init after 6 s).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: segment_range (client.rs) calls it"
+    )]
     pub fn init_for(&self, rung: u32) -> Result<Init, JobError> {
         let segments = self.hls_rung(rung)?;
         let kept = self.kept_init(rung);
@@ -1148,6 +1172,10 @@ impl Conversion {
     /// Keep `job`'s init as `rung`'s, once it has written a segment (its
     /// init is whole then), if none is kept yet. Copied, then renamed into
     /// place: a reader never opens half of one.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: init_for (encode/mod.rs) calls it"
+    )]
     fn keep_init(&self, rung: u32, job: &EncodeJob) {
         let kept = self.kept_init(rung);
         if job.written().is_none() || kept.exists() {
@@ -1371,6 +1399,10 @@ impl Conversion {
 }
 
 impl Drop for Conversion {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: dropped on async tasks"
+    )]
     fn drop(&mut self) {
         let current = self.current.lock();
         current.job.stop();

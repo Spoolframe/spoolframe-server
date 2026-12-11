@@ -630,6 +630,10 @@ impl Downloads {
             let file = Path::new(file);
             // Outside the area, the file is the media file itself.
             let as_is = !file.starts_with(&dir);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "BLOCKING-ON-ASYNC: async start (downloads.rs) calls it"
+            )]
             let (cause, why) = if !file.exists() {
                 let cause = if as_is {
                     FailureCause::SourceMissing
@@ -1167,6 +1171,10 @@ impl Downloads {
     /// same content), being made, or made from now as `job` says.
     async fn begin(&self, row: &DownloadRow, job: Job) -> Result<DownloadState, DownloadError> {
         let inner = &self.inner;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "BLOCKING-ON-ASYNC: async begin (downloads.rs) calls it"
+        )]
         if let StoredState::Ready { file, .. } = &row.state
             && Path::new(file).exists()
         {
@@ -1175,6 +1183,10 @@ impl Downloads {
         if let Some(making) = inner.state.lock().making.get_mut(&row.content_key) {
             return Ok(making.join());
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "BLOCKING-ON-ASYNC: async begin (downloads.rs) calls it"
+        )]
         let shared = inner
             .store
             .downloads_of_content(&row.content_key)
@@ -1495,6 +1507,10 @@ impl Inner {
                 made = self.made(&job, &mut cancelled) => made,
                 () = stopped(&mut stop) => Err(Ended::Stopped),
             };
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "BLOCKING-ON-ASYNC: async make (downloads.rs) calls it"
+            )]
             let _ = std::fs::remove_dir_all(self.making.join(&job.key));
             if !matches!(ended, Err(Ended::Stopped)) || *stop.borrow() {
                 break ended;
@@ -1618,6 +1634,10 @@ impl Inner {
             self.set(&job.key, DownloadState::Writing { progress: None })
                 .await?;
             let sha256 = self.hash_as_is(&job.media, &job.stamp).await?;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "BLOCKING-ON-ASYNC: async made (downloads.rs) calls it"
+            )]
             let size = std::fs::metadata(&job.media).map_or(0, |m| m.len());
             return Ok(StoredState::Ready {
                 file: job.media.display().to_string(),
@@ -1641,6 +1661,10 @@ impl Inner {
                 vobsub: false,
             });
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "BLOCKING-ON-ASYNC: async made (downloads.rs) calls it"
+        )]
         let media_size = std::fs::metadata(&job.media).map_or(0, |m| m.len());
         let expected = media_size + stored_size;
         if expected > self.max_size {
@@ -1693,6 +1717,10 @@ impl Inner {
             .map_err(|e| Ended::other(format!("the file cannot be read back: {e}")))?;
         let ext = job.writes.extension();
         let file = self.dir.join(format!("{}.{ext}", job.key));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "BLOCKING-ON-ASYNC: async made (downloads.rs) calls it"
+        )]
         std::fs::rename(&part, &file)
             .map_err(|e| Ended::other(format!("cannot keep the file: {e}")))?;
         tracing::info!(key = job.key, bytes = size, "a download's file is ready");
@@ -2000,9 +2028,18 @@ impl Inner {
         let busy = |key: &str| self.state.lock().busy(key);
         let mut removed = false;
         // A file no download names: cancelled, or a key no longer asked.
-        if let Ok(entries) = std::fs::read_dir(&self.dir) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "BLOCKING-ON-ASYNC: async sweep (downloads.rs) calls it"
+        )]
+        let listed = std::fs::read_dir(&self.dir);
+        if let Ok(entries) = listed {
             for entry in entries.flatten() {
                 let path = entry.path();
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "BLOCKING-ON-ASYNC: async sweep (downloads.rs) calls it"
+                )]
                 if !entry.file_type().is_ok_and(|t| t.is_file()) {
                     continue;
                 }
@@ -2306,6 +2343,10 @@ impl DeviceClass {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 mod tests {
     use super::*;
 

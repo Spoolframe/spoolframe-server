@@ -61,6 +61,10 @@ pub struct KeyframeStore {
 impl KeyframeStore {
     /// Lists kept in `dir`, made if missing, only the server's user may
     /// read it.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: run (spoolframe-server main.rs) calls it"
+    )]
     pub fn open(dir: &Path) -> std::io::Result<Self> {
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -78,12 +82,20 @@ impl KeyframeStore {
     }
 
     /// `path`'s list, if one is kept for the file as `made`.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "called only inside spawn_blocking (Prober)"
+    )]
     pub(crate) fn get(&self, path: &Path, made: Made) -> Option<KeyframeTimes> {
         let bytes = std::fs::read(self.file(path)).ok()?;
         parse(&bytes, path, made)
     }
 
     /// Whether a list is kept for `path` as `made`, reading only its head.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "called only inside spawn_blocking (Prober)"
+    )]
     pub(crate) fn has(&self, path: &Path, made: Made) -> bool {
         use std::io::Read as _;
         let Ok(file) = std::fs::File::open(self.file(path)) else {
@@ -99,6 +111,10 @@ impl KeyframeStore {
 
     /// Keep `times` as `path`'s list for the file as `made`: written aside
     /// and renamed over the old one, so a list is never read half written.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "called only inside spawn_blocking (Prober)"
+    )]
     pub(crate) fn put(
         &self,
         path: &Path,
@@ -121,6 +137,10 @@ impl KeyframeStore {
     }
 
     /// Drop `path`'s list: its file is gone.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "called only inside spawn_blocking (Prober)"
+    )]
     pub(crate) fn forget(&self, path: &Path) {
         let _ = std::fs::remove_file(self.file(path));
     }

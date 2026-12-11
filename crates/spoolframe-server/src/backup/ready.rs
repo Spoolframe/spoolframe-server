@@ -61,6 +61,10 @@ struct Ready {
 
 /// `dir`, in `cache`, made private if missing and emptied of all but the
 /// work directories a running backup holds ([`archive::WorkDir::held`]).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: new (backup/ready.rs) calls it"
+)]
 fn clear_abandoned(cache: &Path, dir: &Path) -> std::io::Result<()> {
     for d in [cache, dir] {
         match archive::new_private_dir(d) {
@@ -335,6 +339,10 @@ impl Backups {
     /// Begin making a backup, in a task of its own; with `remembered`
     /// (whether its password was generated), it is the latest for a
     /// call again to join ([`Self::make_or_join`]).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: make (backup/ready.rs) calls it"
+    )]
     fn begin(
         &self,
         user_id: &str,

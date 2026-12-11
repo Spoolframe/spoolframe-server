@@ -151,6 +151,10 @@ fn at(path: &Path) -> impl FnOnce(io::Error) -> RestoreError + '_ {
 
 /// Lock `state_dir`, which exists, for a server about to run there, or a
 /// restore; [`LockError::Running`] if another one holds it.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: serve (main.rs) calls it"
+)]
 pub fn lock_state(state_dir: &Path) -> Result<StateLock, LockError> {
     let path = state_dir.join(LOCK_FILE);
     let failed = |source| LockError::Io {
@@ -199,6 +203,10 @@ fn plain_component(name: &str) -> bool {
 /// The journal goes before staging does: a staging directory left by a
 /// cut here is a marked one, which the next restore removes
 /// ([`remove_stale_staging`]).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: lock_state (backup/restore.rs) calls it"
+)]
 fn recover(state_dir: &Path) -> Result<(), (PathBuf, io::Error)> {
     let journal_path = state_dir.join(JOURNAL_FILE);
     let failed = |path: &Path| {
@@ -314,6 +322,10 @@ pub struct Restored {
 /// is moved into `.before-restore-<random>`; then the opened files are
 /// moved up. A state directory this made is removed again if the restore
 /// fails.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: restore (backup/cli.rs) calls it"
+)]
 pub fn restore(
     backup: File,
     file: &Path,
@@ -345,6 +357,10 @@ pub fn restore(
 /// ([`STAGING_MARK`]) or empty; anything else is the operator's, and is
 /// left to the check for an empty state directory. Under the lock, so
 /// never a restore that is running.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: restore (backup/restore.rs) calls it"
+)]
 fn remove_stale_staging(state_dir: &Path) -> Result<(), RestoreError> {
     for entry in fs::read_dir(state_dir).map_err(at(state_dir))? {
         let entry = entry.map_err(at(state_dir))?;
@@ -369,6 +385,10 @@ fn remove_stale_staging(state_dir: &Path) -> Result<(), RestoreError> {
 }
 
 /// `dir`'s entries, but those named in `skip`, in name order.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: restore_into (backup/restore.rs) calls it"
+)]
 fn entries(dir: &Path, skip: &[&str]) -> io::Result<Vec<std::ffi::OsString>> {
     let mut names = Vec::new();
     for entry in fs::read_dir(dir)? {
@@ -381,6 +401,10 @@ fn entries(dir: &Path, skip: &[&str]) -> io::Result<Vec<std::ffi::OsString>> {
     Ok(names)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: restore (backup/restore.rs) calls it"
+)]
 fn restore_into(
     backup: File,
     file: &Path,

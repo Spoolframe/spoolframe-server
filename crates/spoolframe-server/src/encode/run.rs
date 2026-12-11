@@ -98,6 +98,10 @@ pub fn planning_encoders(
 }
 
 /// Where the job's link `link` leads, or why that cannot be read.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: run_inputs (encode/run.rs) calls it"
+)]
 pub(crate) fn link_target(link: &Path) -> Result<PathBuf, JobError> {
     std::fs::read_link(link)
         .map_err(|e| JobError::Prepare(format!("cannot read the link {}: {e}", link.display())))
@@ -248,6 +252,10 @@ pub(super) fn spawn(
 /// such, not an input left out of the jail for ffmpeg to fail on in its
 /// own words. Only a VobSub's pictures may be missing: an .idx names
 /// them, other subtitle files have none.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: spawn (encode/run.rs) calls it"
+)]
 pub(crate) fn run_inputs(links: Inputs<'_>) -> Result<Vec<PathBuf>, JobError> {
     let vobsub_pictures = links.sidecar.map(|s| s.with_extension("sub"));
     let mut inputs = vec![link_target(links.film)?];

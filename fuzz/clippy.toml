@@ -1,0 +1,7 @@
+# clippy's configuration for the fuzz workspace: empty on purpose. clippy
+# takes the nearest clippy.toml, and without this file it would take the
+# repository's, whose ban on blocking I/O (MAINTAINER.md, Blocking I/O) is
+# for the server and SDK on their Tokio workers. The fuzz targets and the
+# seed generator do use Tokio (a fuzz target's block_on, the generator's
+# #[tokio::main]), but they are standalone tools run by hand: blocking
+# there stalls only the tool, and is accepted.

@@ -90,6 +90,10 @@ impl PathChecks {
     /// The checks, with the last check of every library kept in
     /// `state_dir` and read from there now. A file that cannot be read is
     /// logged and left for the next check to replace.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: serve (admin.rs) calls it"
+    )]
     pub fn kept_in(state_dir: &Path) -> Self {
         let file = state_dir.join(LAST_RUN_FILE);
         let last = match std::fs::read(&file) {
@@ -282,6 +286,10 @@ async fn while_held_elsewhere<H, T, F: std::future::Future<Output = T>>(
 
 /// Write `kept` to `file` whole or not at all: a file beside it first,
 /// readable by the server's user only, then renamed over it.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only inside spawn_blocking (PathChecks::keep)"
+)]
 fn write_private(file: &Path, kept: &KeptRun) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;

@@ -71,6 +71,10 @@ fn prepare(e: std::io::Error) -> RunError {
 /// `run`'s directory made, with its media file linked in: the link, and
 /// what the jail lets ffmpeg open as inputs, the real files the links
 /// lead to.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: write (downloads/write.rs) calls it"
+)]
 fn begin(run: &Run<'_>) -> Result<(PathBuf, Vec<PathBuf>), RunError> {
     std::fs::create_dir_all(run.dir).map_err(prepare)?;
     let input = run.dir.join("input");
@@ -80,6 +84,10 @@ fn begin(run: &Run<'_>) -> Result<(PathBuf, Vec<PathBuf>), RunError> {
 
 /// `path` brought into the run as `at`: copied when it is the server's
 /// own (`own`), else linked, the file noted in `reads`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: write (downloads/write.rs) calls it"
+)]
 fn bring(path: &Path, at: &Path, own: bool, reads: &mut Vec<PathBuf>) -> std::io::Result<()> {
     if own {
         std::fs::copy(path, at)?;
@@ -296,6 +304,7 @@ pub(super) async fn sha256(file: &Path) -> std::io::Result<(String, u64)> {
     tokio::task::spawn_blocking(move || {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
+        #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
         let mut reader = std::fs::File::open(&file)?;
         let mut buf = vec![0u8; 1 << 20];
         let mut size = 0u64;

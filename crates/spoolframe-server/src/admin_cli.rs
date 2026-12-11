@@ -703,6 +703,10 @@ fn api_error(e: ClientError) -> anyhow::Error {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: setup (admin_cli.rs) calls it"
+)]
 fn prompt_line(prompt: &str) -> Result<String> {
     eprint!("{prompt}");
     std::io::stderr().flush()?;
@@ -712,6 +716,10 @@ fn prompt_line(prompt: &str) -> Result<String> {
 }
 
 /// A new password: from standard input, or typed twice.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: setup (admin_cli.rs) calls it"
+)]
 fn new_password(from_stdin: bool) -> Result<String> {
     if from_stdin {
         let mut line = String::new();
@@ -730,6 +738,10 @@ fn new_password(from_stdin: bool) -> Result<String> {
 /// for before the socket is opened: the server closes a connection that
 /// sends nothing in its first 30 s (jsonrpsee 0.26.1), and a prompt can
 /// take longer than that.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: as_admin (admin_cli.rs) calls it"
+)]
 fn admin_credentials() -> Result<Credentials> {
     let username = match std::env::var("SPOOLFRAME_ADMIN_USER") {
         Ok(name) => name,
@@ -812,6 +824,10 @@ pub async fn user(listen: SocketAddr, command: UserCommand) -> Result<()> {
 /// set from a session a real sign-in made, never by an admin.
 async fn pin_set(listen: SocketAddr, username: &str, from_stdin: bool) -> Result<()> {
     let (password, pin) = if from_stdin {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "BLOCKING-ON-ASYNC: async pin_set (admin_cli.rs) calls it"
+        )]
         let mut lines = std::io::stdin().lock().lines();
         let mut next = || -> Result<String> {
             Ok(lines
@@ -822,8 +838,20 @@ async fn pin_set(listen: SocketAddr, username: &str, from_stdin: bool) -> Result
         };
         (next()?, next()?)
     } else {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "BLOCKING-ON-ASYNC: async pin_set (admin_cli.rs) calls it"
+        )]
         let password = rpassword::prompt_password(format!("Password for {username}: "))?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "BLOCKING-ON-ASYNC: async pin_set (admin_cli.rs) calls it"
+        )]
         let pin = rpassword::prompt_password("New PIN (4 to 8 digits): ")?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "BLOCKING-ON-ASYNC: async pin_set (admin_cli.rs) calls it"
+        )]
         if rpassword::prompt_password("Repeat it: ")? != pin {
             bail!("the PINs do not match");
         }
@@ -1348,6 +1376,10 @@ async fn run_playlist(
             }
         }
         PlaylistCommand::SetArt { id, file } => {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "BLOCKING-ON-ASYNC: async run_playlist (admin_cli.rs) calls it"
+            )]
             let picture =
                 std::fs::read(&file).with_context(|| format!("cannot read {}", file.display()))?;
             // The picture goes as an HTTP body, as the web UI sends it: a

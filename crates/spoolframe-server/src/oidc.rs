@@ -284,6 +284,10 @@ impl SecretSource {
     }
 
     /// [`SecretSource::read`], on this thread.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "called only inside spawn_blocking (SecretSource::read)"
+    )]
     fn read_now(&self) -> Option<String> {
         let text = match self {
             SecretSource::File(path) => match std::fs::read_to_string(path) {

@@ -5,6 +5,10 @@ use std::path::Path;
 /// The bytes an unprivileged user may still write on the file system that
 /// holds `path` (statvfs's `f_bavail` blocks of `f_frsize`).
 #[cfg(unix)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: available (downloads/mod.rs) calls it"
+)]
 pub(crate) fn available(path: &Path) -> std::io::Result<u64> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;

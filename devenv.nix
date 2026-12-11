@@ -437,7 +437,16 @@ in {
         description = "Clippy, host and wasm32, warnings denied";
         exec = ''
           set -euo pipefail
-          cargo clippy --locked --workspace --all-targets -- -D warnings
+          # clippy only warns of a clippy.toml path that names nothing (a
+          # typo in the blocking-I/O ban, MAINTAINER.md), and -D warnings
+          # does not reach that warning: it would pass, banning nothing.
+          host_log=$(mktemp)
+          trap 'rm -f "$host_log"' EXIT
+          cargo clippy --locked --workspace --all-targets -- -D warnings 2>&1 | tee "$host_log"
+          if grep -q "does not refer to a reachable function" "$host_log"; then
+            echo "clippy.toml names a path that does not exist (above)" >&2
+            exit 1
+          fi
           cargo clippy --locked --target wasm32-unknown-unknown -p spoolframe-web --all-targets -- -D warnings
         '';
       };

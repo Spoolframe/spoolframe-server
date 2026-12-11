@@ -868,6 +868,10 @@ pub fn refuse_root_run(state_dir: &Path, acting_as: Option<u32>) -> Result<(), S
 /// sealing are the state directory's, and a server's there would be
 /// shared with a process that never seals it, and could not run beside
 /// it under one lock. `at` reaches the directory; `shown` names it.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: key_in (own_relay/mod.rs) calls it"
+)]
 fn refuse_server_state_dir(at: &std::path::Path, shown: &std::path::Path) -> Result<(), String> {
     match std::fs::symlink_metadata(at.join(crate::store::DB_FILE)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),

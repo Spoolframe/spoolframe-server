@@ -106,6 +106,10 @@ struct Filled {
 }
 
 impl Filled {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: open (previews/cache.rs) calls it"
+    )]
     fn read(dir: &Path) -> Self {
         let text = std::fs::read_to_string(dir.join(FILLED)).unwrap_or_default();
         let mut parts = text.split_whitespace().map(str::parse::<u64>);

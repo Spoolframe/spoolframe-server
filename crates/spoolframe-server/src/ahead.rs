@@ -349,9 +349,13 @@ impl<J: AheadJob> AheadWorker<J> {
         };
         let sidecars = if J::SIDECARS {
             let media = path.to_owned();
-            tokio::task::spawn_blocking(move || spoolframe_media::sidecar_stamp(&media))
-                .await
-                .unwrap_or(0)
+            tokio::task::spawn_blocking(move || {
+                #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
+                let stamp = spoolframe_media::sidecar_stamp(&media);
+                stamp
+            })
+            .await
+            .unwrap_or(0)
         } else {
             0
         };

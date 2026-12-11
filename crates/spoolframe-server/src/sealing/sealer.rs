@@ -40,6 +40,10 @@ pub trait Sealer {
 pub const HOST_SECRET: &str = "/var/lib/systemd/credential.secret";
 
 /// [`Sealer::in_memory`] by statfs(2): tmpfs or ramfs.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: in_memory (sealing/sealer.rs) calls it"
+)]
 pub fn in_memory_fs(dir: &Path) -> io::Result<bool> {
     use std::os::unix::ffi::OsStrExt as _;
     const TMPFS_MAGIC: i64 = 0x0102_1994;
@@ -77,6 +81,10 @@ pub struct SystemdCreds;
 
 impl SystemdCreds {
     /// `systemd-creds` with `args`, given `input`; what it wrote.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: seal (sealing/sealer.rs) calls it"
+    )]
     fn run(args: &[&str], input: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
         let mut child = Command::new("systemd-creds")
             .args(args)
@@ -111,6 +119,10 @@ fn name_arg() -> String {
 }
 
 impl Sealer for SystemdCreds {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: seal (sealing/seal.rs) calls it"
+    )]
     fn has_tpm2(&self) -> bool {
         // `has-tpm2` exits 0 only with every part there: firmware,
         // driver, system and the TPM2 libraries.

@@ -35,6 +35,10 @@ pub enum PasswordFrom {
 }
 
 /// One line of standard input, without its line end.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: identity_restore (backup/cli.rs) calls it"
+)]
 fn stdin_line() -> Result<Zeroizing<String>> {
     let mut line = Zeroizing::new(String::new());
     std::io::stdin()
@@ -47,6 +51,10 @@ fn stdin_line() -> Result<Zeroizing<String>> {
 
 /// A new backup's password, from `from`, checked; and whether it was
 /// generated, so it is shown.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: setup (admin_cli.rs) calls it"
+)]
 pub fn new_password(from: PasswordFrom) -> Result<(Zeroizing<String>, bool)> {
     let password = match from {
         PasswordFrom::Generate => return Ok((archive::generate_password(), true)),
@@ -73,6 +81,10 @@ pub fn new_password(from: PasswordFrom) -> Result<(Zeroizing<String>, bool)> {
 }
 
 /// An existing backup's password, from `from`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: serve (main.rs) calls it"
+)]
 pub fn password(from: PasswordFrom) -> Result<Zeroizing<String>> {
     match from {
         PasswordFrom::Stdin => stdin_line(),
@@ -191,6 +203,10 @@ async fn record_saved(state_dir: &Path, endpoint_id: &str, file: &Path) -> Resul
 /// `backup open <file> <directory>`: the backup's files, checked, in a
 /// new `directory` (mode 0700), for taking one out by hand. Nothing is
 /// left there if the backup does not open.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: serve (main.rs) calls it"
+)]
 pub fn open(file: &Path, directory: &Path, from: PasswordFrom) -> Result<()> {
     let password = password(from)?;
     archive::new_private_dir(directory).with_context(|| {
@@ -221,6 +237,10 @@ pub fn open(file: &Path, directory: &Path, from: PasswordFrom) -> Result<()> {
 
 /// The backup `file`, open to read: as the caller, since root may name a
 /// file the server's user cannot read.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: serve (main.rs) calls it"
+)]
 pub fn open_backup(file: &Path) -> Result<File> {
     File::open(file).with_context(|| format!("cannot restore {}", file.display()))
 }
@@ -269,6 +289,10 @@ pub fn restore(
 /// plain master key kept with it, or else the sealed one at `credential`,
 /// which the next `secrets seal` keeps beside the new one. `None` when
 /// nothing there is wrapped.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: restore (backup/cli.rs) calls it"
+)]
 fn kept_copy_key(aside: &Path, credential: &Path) -> Option<String> {
     let plain = aside.join(crate::sealing::MASTER_KEY_FILE);
     if plain.exists() {
@@ -323,6 +347,10 @@ pub async fn identity_restore(
         .with_context(|| format!("cannot make {}", state_dir.display()))?;
     // Held until the identity is written: no server starts meanwhile.
     let _lock = super::restore::lock_state(state_dir)?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: async identity_restore (backup/cli.rs) calls it"
+    )]
     let phrase = if stdin {
         stdin_line()?
     } else {
@@ -338,6 +366,10 @@ pub async fn identity_restore(
     } else {
         eprint!("Server id (printed beside the words): ");
         let mut line = String::new();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "BLOCKING-ON-ASYNC: async identity_restore (backup/cli.rs) calls it"
+        )]
         std::io::stdin().lock().read_line(&mut line)?;
         line
     };
@@ -422,6 +454,10 @@ async fn mark_phrase_saved(state_dir: &Path, key: &iroh::SecretKey) -> Result<()
 /// ([`crate::identity::replace_keeping`]). Secrets wrapped under a sealed master key that
 /// `sealed` says is there but was not opened are never moved: they would
 /// be kept aside from the only key that opens them.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: identity_restore (backup/cli.rs) calls it"
+)]
 fn write_identity(
     state_dir: &Path,
     key: &iroh::SecretKey,

@@ -521,6 +521,10 @@ impl Store {
     /// both, with each one's watch state. Run before anything else reads
     /// the directory; one that cannot be moved is left where it was, and
     /// logged.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: async code calls this without spawn_blocking"
+    )]
     pub fn migrate(&self) {
         self.rescan();
         for server in read_dir(&self.root) {
@@ -547,6 +551,10 @@ impl Store {
     /// crash, a failed delete). One another process is deleting now goes
     /// either way. Blocking, and as long as the files take to delete:
     /// run after the store opens, never in the way of it.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "called only inside spawn_blocking (Downloads, at open)"
+    )]
     pub fn sweep(&self) {
         for server in read_dir(&self.root) {
             for kind in read_dir(&server.join(FILES)) {
@@ -576,6 +584,10 @@ impl Store {
     }
 
     /// The listing directories as they are now ([`Index::stamp`]).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: async code calls this without spawn_blocking"
+    )]
     fn stamp(&self) -> Stamp {
         let mut dirs = vec![self.root.clone()];
         for server in read_dir(&self.root) {
@@ -614,6 +626,10 @@ impl Store {
     }
 
     /// Move one file of the older per-user layout from `old`.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: migrate (downloads/store.rs) calls it"
+    )]
     fn migrate_one(&self, old: &Path) -> std::io::Result<()> {
         let Some(mut m) = read_manifest(&old.join(MANIFEST))? else {
             return Ok(());
@@ -766,6 +782,10 @@ impl Store {
 
     /// The downloads of item `id` and, for a show, of its episodes;
     /// tracks are not among them.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: async code calls this without spawn_blocking"
+    )]
     pub fn of_item(&self, id: &MediaId) -> Vec<Manifest> {
         let dirs: Vec<PathBuf> = {
             let mut index = self.items.lock();
@@ -935,6 +955,10 @@ impl Store {
     /// its file and other holds may still be there.
     /// `names` are the usernames of users known here, by id: the next
     /// fetcher's, if it is handed on ([`Store::release_naming`]).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "called only inside spawn_blocking (downloads/mod.rs, music.rs)"
+    )]
     pub fn release_now(
         &self,
         m: &Manifest,
@@ -990,6 +1014,10 @@ impl Store {
 
     /// Take download `m` off the disk. Its offline watch entry, if not
     /// sent yet, is kept for the next sync.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: async code calls this without spawn_blocking"
+    )]
     pub fn remove(&self, m: &Manifest) -> std::io::Result<()> {
         for (user_id, watch) in &m.watches {
             if watch.pending
@@ -1022,6 +1050,10 @@ impl Store {
     }
 
     /// The offline watch entries of deleted downloads not sent yet.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: sync (downloads/manager.rs) calls it"
+    )]
     pub fn carried(&self, server: &str, user_id: &str) -> Vec<OfflineWatch> {
         let path = self.user_dir(server, user_id).join(CARRIED);
         match std::fs::read(&path) {
@@ -1033,6 +1065,10 @@ impl Store {
         }
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: sync (downloads/manager.rs) calls it"
+    )]
     pub fn set_carried(
         &self,
         server: &str,
@@ -1051,6 +1087,10 @@ impl Store {
 
     /// The servers and users with offline watch entries of deleted
     /// downloads.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: run (downloads/manager.rs) calls it"
+    )]
     pub fn carried_users(&self) -> Vec<(String, String)> {
         let mut users = Vec::new();
         for m in self.scan() {
@@ -1105,6 +1145,10 @@ impl Store {
 
     /// The servers and users with a file `name` (music, plays) of their
     /// own.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: users_with_db (downloads/local_db.rs) calls it"
+    )]
     pub fn users_with(&self, name: &str) -> Vec<(String, String)> {
         let mut users = Vec::new();
         for server in read_dir(&self.root) {
@@ -1126,6 +1170,10 @@ impl Store {
     /// The bytes every download takes on disk.
     pub fn used(&self) -> u64 {
         // Every entry, files too: `read_dir` gives directories alone.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "BLOCKING-ON-ASYNC: used (downloads/store.rs) calls it"
+        )]
         fn walk(dir: &Path) -> u64 {
             let Ok(entries) = std::fs::read_dir(dir) else {
                 return 0;
@@ -1148,6 +1196,10 @@ pub(crate) const OFFLINE_PLAYS_FILE: &str = OFFLINE_PLAYS;
 
 /// The JSON at `path`; the default if there is none, or it cannot be
 /// read (said so in the log).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: start_music (downloads/music.rs) calls it"
+)]
 pub(crate) fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
     match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
@@ -1160,6 +1212,10 @@ pub(crate) fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -
 
 /// Write `value` to `path` as JSON, whole or not at all, and kept
 /// ([`files::write`]).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: start_music (downloads/music.rs) calls it"
+)]
 pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     files::write(
         path,
@@ -1168,6 +1224,10 @@ pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Resul
 }
 
 /// [`write_json`] on one line, with no spaces.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: set_carried (downloads/store.rs) calls it"
+)]
 fn write_json_compact<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     files::write(
         path,
@@ -1223,6 +1283,10 @@ fn user_dirs(server: &Path) -> Vec<PathBuf> {
 }
 
 /// The directories in `dir`; none if it cannot be read.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: migrate (downloads/store.rs) calls it"
+)]
 fn read_dir(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -1236,6 +1300,10 @@ fn read_dir(dir: &Path) -> Vec<PathBuf> {
 
 /// The manifest at `path`; `None` if there is none, or it is one this
 /// build does not read (a newer version, an unknown kind).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: downloads (downloads/store.rs) calls it"
+)]
 fn read_manifest(path: &Path) -> std::io::Result<Option<Manifest>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -1272,6 +1340,10 @@ pub(crate) async fn sha256_file(path: &Path) -> std::io::Result<String> {
 }
 
 /// `path`'s SHA-256, as 64 hex digits.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only inside spawn_blocking (download_sha256)"
+)]
 fn sha256_of(path: &Path) -> std::io::Result<String> {
     use sha2::Digest;
     use std::io::Read;

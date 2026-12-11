@@ -60,6 +60,10 @@ pub(super) async fn back_up_if_pending(
         .await
     {
         // Not left to look like a backup.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "BLOCKING-ON-ASYNC: async back_up_if_pending (store/user_ids.rs) calls it"
+        )]
         let _ = std::fs::remove_file(&path);
         return Err(StoreError::Backup { path, source });
     }
@@ -71,6 +75,10 @@ pub(super) async fn back_up_if_pending(
     Ok(Some(path))
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: back_up_if_pending (store/user_ids.rs) calls it"
+)]
 fn free_backup_path(state_dir: &Path) -> PathBuf {
     let first = state_dir.join(BACKUP_FILE);
     if !first.exists() {
@@ -103,10 +111,18 @@ pub(super) async fn rename_secrets(pool: &SqlitePool, state_dir: &Path) -> Resul
     let secrets = Secrets::new(state_dir);
     for (old, new) in ids {
         let from = secrets.path(&secret_name(old));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "BLOCKING-ON-ASYNC: async rename_secrets (store/user_ids.rs) calls it"
+        )]
         if !from.exists() {
             continue;
         }
         let to = secrets.path(&secret_name(&new));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "BLOCKING-ON-ASYNC: async rename_secrets (store/user_ids.rs) calls it"
+        )]
         if to.exists() {
             tracing::warn!(
                 old = %from.display(),
@@ -115,6 +131,10 @@ pub(super) async fn rename_secrets(pool: &SqlitePool, state_dir: &Path) -> Resul
             );
             continue;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "BLOCKING-ON-ASYNC: async rename_secrets (store/user_ids.rs) calls it"
+        )]
         std::fs::rename(&from, &to).map_err(|source| StoreError::RenameSecret {
             from: from.clone(),
             source,

@@ -367,6 +367,10 @@ fn layer(
     Ok((table, locked))
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "BLOCKING-ON-ASYNC: read_provided (config/layers.rs) calls it"
+)]
 fn read_file(path: &Path) -> Result<String, ConfigError> {
     std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
         path: path.to_owned(),
@@ -834,6 +838,10 @@ impl Layers {
 
     /// Write the runtime layer: a new file (0600) that replaces the old
     /// one whole, so a crash leaves one or the other.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "BLOCKING-ON-ASYNC: change (runtime.rs) calls it"
+    )]
     pub fn write_runtime(&self) -> std::io::Result<()> {
         let dir = self.runtime_path.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir)?;

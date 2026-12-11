@@ -312,7 +312,12 @@ impl Store {
             let side = state_dir.join(format!("{DB_FILE}{suffix}"));
             let private =
                 <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600);
-            match std::fs::set_permissions(&side, private) {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "BLOCKING-ON-ASYNC: async open (store/mod.rs) calls it"
+            )]
+            let made_private = std::fs::set_permissions(&side, private);
+            match made_private {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                     return Err(StoreError::Private {
                         path: side,

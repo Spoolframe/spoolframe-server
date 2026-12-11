@@ -133,6 +133,7 @@ async fn read_start(path: PathBuf, limit: u64) -> std::io::Result<u64> {
         .name("warm-up".into())
         .spawn(move || {
             spoolframe_media::sandbox::low_priority_this_thread();
+            #[expect(clippy::disallowed_methods, reason = "on the warm-up's own thread")]
             let read = std::fs::File::open(&path)
                 .and_then(|file| std::io::copy(&mut file.take(limit), &mut std::io::sink()));
             let _ = tx.send(read);

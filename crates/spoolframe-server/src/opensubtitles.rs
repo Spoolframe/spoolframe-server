@@ -560,6 +560,10 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 /// plus the sum of its first and last 64 KiB as little-endian 64-bit
 /// words, wrapping. `None` for a file under 128 KiB, which the site does
 /// not hash.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only inside spawn_blocking (subtitle_downloads)"
+)]
 pub fn movie_hash(path: &std::path::Path) -> std::io::Result<Option<String>> {
     use std::io::{Read, Seek, SeekFrom};
     const CHUNK: u64 = 64 * 1024;
