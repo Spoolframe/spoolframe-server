@@ -943,9 +943,8 @@ async fn user_id(tx: &mut sqlx::SqliteConnection, name: &str) -> Result<LocalUse
 
 /// Delete what `principal` (a user, local or portable, as text) kept here,
 /// in `tx`: watch state, plays (PX-52), hidden rows and the shows kept off
-/// Next up, track preferences and
-/// overrides, their playlists, pins, notes and places, and when they liked
-/// what (PX-51). Whoever pinned a playlist of theirs gets a note, as for
+/// Next up, track preferences and overrides, their playlists, pins, notes
+/// and places, and when they liked what (PX-51). Whoever pinned a playlist of theirs gets a note, as for
 /// any playlist deleted.
 pub(super) async fn delete_principal_rows(
     tx: &mut sqlx::SqliteConnection,

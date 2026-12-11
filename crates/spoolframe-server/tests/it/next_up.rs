@@ -4,6 +4,8 @@
 
 use std::time::Duration;
 
+use jsonrpsee::ws_client::WsClient;
+use spoolframe_admin_api::MeApiClient;
 use spoolframe_protocol::next_up::BlockedShow;
 use spoolframe_protocol::{Error, Feature, Features, Reply, Request, Response, SessionId};
 use spoolframe_server::principal::Principal;
@@ -344,6 +346,155 @@ async fn hide_from_continue_watching_still_removes_a_next_up_episode() {
     )
     .await;
     assert_eq!(next_up(&tv, &alice).await, ids(&[212]));
+    tv.close().await;
+    server.stop().await;
+}
+
+/// The PMS's one library.
+const SHOWS: &str = "plex:1";
+
+/// A server over the show's PMS with alice and bob, and its web UI's API
+/// with the server's own watch state and catalog, as the server runs it.
+async fn server_and_web(test: &str) -> (TestServer, MockServer, std::net::SocketAddr) {
+    use spoolframe_plex::PlexCatalog;
+    use spoolframe_server::admin::{self, Admin, Origins, TrustedProxies};
+    use spoolframe_server::catalog::{Composite, LiveCatalog, PlexSource, Served};
+    use std::sync::Arc;
+
+    let pms = crate::watch::pms_with_a_show().await;
+    // The PMS's section 1 as a library of its own (`plex:1`), so it can
+    // be shared with fewer people (P9-12).
+    let plex = PlexCatalog::new(pms.uri().parse().unwrap(), None).unwrap();
+    let source = PlexSource {
+        id: spoolframe_server::config::FIRST_PLEX_SERVER.into(),
+        name: "Tower".into(),
+        named: true,
+        catalog: Arc::new(plex.serving(Some(["1".to_owned()].into()))),
+    };
+    let served = Served {
+        library: spoolframe_types::Library {
+            id: SHOWS.parse().unwrap(),
+            title: "Shows".into(),
+            kind: spoolframe_types::LibraryKind::Shows,
+            server: None,
+            sources: Vec::new(),
+        },
+        server: spoolframe_server::config::FIRST_PLEX_SERVER.into(),
+        section: "1".into(),
+        sync: spoolframe_admin_api::SyncDirection::Off,
+    };
+    let live = Arc::new(LiveCatalog::new(Some(Arc::new(Composite::new(
+        vec![source],
+        Some(vec![served]),
+    )))));
+    let options = crate::support::ServerOptions {
+        catalog: Some(live.clone()),
+        ..crate::support::ServerOptions::default()
+    };
+    let server = TestServer::start_with(crate::support::fresh_dir(test).await, options).await;
+    server.add_user("alice", "correct horse", None).await;
+    server.add_user("bob", "battery staple", None).await;
+    let origins = Origins::Exactly("https://media.example.org".to_owned());
+    let (web, handle) = admin::serve(
+        "127.0.0.1:0".parse().unwrap(),
+        Admin {
+            passkeys: Arc::new(spoolframe_server::passkeys::Passkeys::new(
+                &origins,
+                &server.server_id,
+            )),
+            watch: Some(server.watch.clone()),
+            sharing: Some(server.sharing.clone()),
+            plex: live,
+            ..crate::admin::admin(server.auth.clone(), None)
+        },
+        origins,
+        TrustedProxies::default(),
+    )
+    .await
+    .unwrap();
+    std::mem::forget(handle);
+    (server, pms, web)
+}
+
+async fn on_the_web(web: std::net::SocketAddr, user: &str, password: &str) -> WsClient {
+    let login = crate::admin::anonymous(web)
+        .await
+        .login(crate::admin::creds(user, password))
+        .await
+        .unwrap();
+    crate::admin::with_token(web, &login.token).await
+}
+
+/// The web UI lists the person's own blocked shows, by title, and
+/// unblocking one there puts its next episode back in Next up on their
+/// devices at once; another person's list and blocks are not theirs to
+/// see or lift.
+#[tokio::test]
+async fn the_web_lists_and_unblocks_the_person_s_own_blocks() {
+    let (server, _pms, web) = server_and_web("next-up-web").await;
+    let (tv, alice) = with_the_feature(&server, "alice").await;
+    let (bobs_tv, bob) = with_the_feature(&server, "bob").await;
+    finish(&server, &tv, &alice, 211).await;
+    done(&tv, &alice, Request::BlockShowFromNextUp { show: show() }).await;
+    done(
+        &bobs_tv,
+        &bob,
+        Request::BlockShowFromNextUp { show: show() },
+    )
+    .await;
+    assert_eq!(next_up(&tv, &alice).await, ids(&[]));
+    let alices_web = on_the_web(web, "alice", "correct horse").await;
+    let bobs_web = on_the_web(web, "bob", "battery staple").await;
+
+    let listed = alices_web.next_up_blocks().await.unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].id, show().to_string());
+    assert_eq!(listed[0].title.as_deref(), Some("The Show"));
+
+    alices_web
+        .unblock_next_up(show().to_string())
+        .await
+        .unwrap();
+
+    assert_eq!(alices_web.next_up_blocks().await.unwrap(), []);
+    assert_eq!(next_up(&tv, &alice).await, ids(&[212]));
+    assert_eq!(bobs_web.next_up_blocks().await.unwrap().len(), 1);
+    assert_eq!(blocked(&bobs_tv, &bob).await.len(), 1);
+    let refused = alices_web.unblock_next_up(episode(211).to_string()).await;
+    assert_eq!(
+        crate::admin::code(refused.unwrap_err()),
+        spoolframe_admin_api::error_code::INVALID_INPUT
+    );
+    tv.close().await;
+    bobs_tv.close().await;
+    server.stop().await;
+}
+
+/// A block on a show in a library no longer shared with the person is
+/// still listed, so it can be lifted, but by its id alone: its title is
+/// the library's, which they no longer see.
+#[tokio::test]
+async fn a_block_in_a_library_no_longer_shared_is_listed_without_its_title() {
+    let (server, _pms, web) = server_and_web("next-up-web-unshared").await;
+    let (tv, alice) = with_the_feature(&server, "alice").await;
+    done(&tv, &alice, Request::BlockShowFromNextUp { show: show() }).await;
+    let bob = server.store.user_by_name("bob").await.unwrap().unwrap();
+    let only_bob = [Principal::LocalUser(bob.id).to_string()].into();
+    server
+        .sharing
+        .set(&SHOWS.parse().unwrap(), false, &only_bob, "root")
+        .await
+        .unwrap();
+    let alices_web = on_the_web(web, "alice", "correct horse").await;
+
+    let listed = alices_web.next_up_blocks().await.unwrap();
+
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].id, show().to_string());
+    assert_eq!(listed[0].title, None);
+    let on_the_tv = blocked(&tv, &alice).await;
+    assert_eq!(on_the_tv.len(), 1);
+    assert_eq!(on_the_tv[0].show, None);
     tv.close().await;
     server.stop().await;
 }

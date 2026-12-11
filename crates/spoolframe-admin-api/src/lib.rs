@@ -2299,6 +2299,20 @@ pub struct TrackOverrideEntry {
     pub subtitle: Option<SubtitlePick>,
 }
 
+/// A show the caller keeps off Next up ("Never in Next up", feature
+/// `spoolframe:next-up-remove`), as `me.nextUpBlocks` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NextUpBlockEntry {
+    /// The show's id: what `me.unblockNextUp` takes.
+    pub id: String,
+    /// Its title, when the catalog can say.
+    #[serde(deserialize_with = "spoolframe_types::required::option")]
+    pub title: Option<String>,
+    /// When it was blocked, Unix seconds.
+    pub blocked_at: i64,
+}
+
 /// An audio track, by what it is rather than where.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -4253,6 +4267,17 @@ pub trait MeApi {
     /// `trackOverrides`. One that has none is not an error.
     #[method(name = "clearTrackOverride", with_extensions)]
     async fn clear_track_override(&self, id: String) -> jsonrpsee::core::RpcResult<()>;
+
+    /// The shows the caller keeps off Next up, the most recently blocked
+    /// first.
+    #[method(name = "nextUpBlocks", with_extensions)]
+    async fn next_up_blocks(&self) -> jsonrpsee::core::RpcResult<Vec<NextUpBlockEntry>>;
+
+    /// Let show `id`, from `nextUpBlocks`, back into the caller's Next up
+    /// on every device. One not blocked is not an error; an id that is not
+    /// a show's is `INVALID_INPUT`.
+    #[method(name = "unblockNextUp", with_extensions)]
+    async fn unblock_next_up(&self, id: String) -> jsonrpsee::core::RpcResult<()>;
 
     /// Set or change the caller's PIN (P2-08): 4 to 8 digits. Needs a
     /// recent sign-in (P3-03, `RECENT_SIGN_IN_REQUIRED`): a session left

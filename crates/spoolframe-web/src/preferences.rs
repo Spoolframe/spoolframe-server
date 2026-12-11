@@ -7,8 +7,9 @@
 //! changes what was set.
 
 use spoolframe_admin_api::{
-    AudioPick, AudioRole, BitmapPreference, ForcedPreference, RecentMoviesMode, RecentMusicMode,
-    RecentShowsMode, SdhPreference, SubtitleMode, SubtitlePick, SubtitleRole, TrackOverrideEntry,
+    AudioPick, AudioRole, BitmapPreference, ForcedPreference, NextUpBlockEntry, RecentMoviesMode,
+    RecentMusicMode, RecentShowsMode, SdhPreference, SubtitleMode, SubtitlePick, SubtitleRole,
+    TrackOverrideEntry,
 };
 
 /// What stands for the item's original language in an audio list.
@@ -240,6 +241,18 @@ pub fn override_line(entry: &TrackOverrideEntry) -> String {
     }
 }
 
+/// A show kept out of Next up, by name: its title, or its id when the
+/// catalog cannot say.
+pub fn block_title(entry: &NextUpBlockEntry) -> String {
+    entry.title.clone().unwrap_or_else(|| entry.id.clone())
+}
+
+/// The line under a show kept out of Next up: "Kept out since
+/// 2026-12-11".
+pub fn block_line(entry: &NextUpBlockEntry) -> String {
+    format!("Kept out since {}", crate::logic::date(entry.blocked_at))
+}
+
 fn in_language(language: &Option<String>) -> String {
     language
         .as_deref()
@@ -436,5 +449,19 @@ mod tests {
             ),
             (0, 0, 0)
         );
+    }
+
+    /// A blocked show reads as its title, or its id when the catalog
+    /// cannot say, with the day it was blocked.
+    #[test]
+    fn a_blocked_show_reads_as_its_title_and_day() {
+        let entry = |title: Option<&str>| spoolframe_admin_api::NextUpBlockEntry {
+            id: "plex:show:7".into(),
+            title: title.map(str::to_owned),
+            blocked_at: 1_765_411_200,
+        };
+        assert_eq!(block_title(&entry(Some("Severance"))), "Severance");
+        assert_eq!(block_title(&entry(None)), "plex:show:7");
+        assert_eq!(block_line(&entry(None)), "Kept out since 2025-12-11");
     }
 }

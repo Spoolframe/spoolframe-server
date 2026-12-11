@@ -3,16 +3,17 @@
 //! WebAdminProfile for an admin (two columns, in the admin shell): the
 //! signed-in user's own account, over the `me.*` methods. The account (display name, password), the profile PIN and
 //! where it is asked for, devices and sessions, playback preferences,
-//! the sign-in methods (password, passkeys from P3-05), and the Plex
-//! account (P3-12). A sensitive change made long after signing in asks
-//! the user to confirm it is them first, then goes on.
+//! the sign-in methods (password, passkeys from P3-05), the Plex
+//! account (P3-12), and the shows kept out of Next up. A sensitive
+//! change made long after signing in asks the user to confirm it is
+//! them first, then goes on.
 
 use dioxus::prelude::*;
 use serde_json::Value;
 use spoolframe_admin_api::{
-    DeviceEntry, MeApiClient, PasskeyEntry, PasskeyHost, PasswordChange, RecentlyPlayedPreferences,
-    Role, SessionEntry, SsoLink, TrackOverrideEntry, TrackPreferences, TrackPreferencesInfo,
-    UserInfo, error_code,
+    DeviceEntry, MeApiClient, NextUpBlockEntry, PasskeyEntry, PasskeyHost, PasswordChange,
+    RecentlyPlayedPreferences, Role, SessionEntry, SsoLink, TrackOverrideEntry, TrackPreferences,
+    TrackPreferencesInfo, UserInfo, error_code,
 };
 
 use super::admin::{Said, Toast, say};
@@ -23,8 +24,8 @@ use crate::logic::{
 };
 use crate::preferences::{
     self, FORCED, PICTURE_SUBTITLES, RECENT_MOVIES, RECENT_MUSIC, RECENT_SHOWS, SDH,
-    SUBTITLE_MODES, audio_choices, avoids_extras, index_of, override_line, picture_row,
-    subtitle_choices,
+    SUBTITLE_MODES, audio_choices, avoids_extras, block_line, block_title, index_of, override_line,
+    picture_row, subtitle_choices,
 };
 use crate::sso::Tone;
 use crate::trust::{self, Change, Icon, LegendLine, Question, Row, Switch, Whose};
@@ -53,6 +54,7 @@ pub fn Profile() -> Element {
                         div { style: "order:1", Account { user: user.clone(), has_password } }
                         div { style: "order:3", PinCard { has_password, has_pin } }
                         div { style: "order:5", Playback {} }
+                        div { style: "order:9", NextUp {} }
                     }
                     div { class: "profile-col",
                         div { style: "order:2", Passkeys { has_password, said: said.clone() } }
@@ -88,6 +90,7 @@ pub fn Profile() -> Element {
             DevicesAndSessions { has_pin }
             PinCard { has_password, has_pin }
             Playback {}
+            NextUp {}
             super::connected::ConnectedApps { whose: super::connected::Whose::Mine }
         }
     }
@@ -1754,6 +1757,74 @@ fn Playback() -> Element {
                             }
                         }
                     },
+                }
+            }
+        }
+    }
+}
+
+async fn next_up_blocks() -> Result<Vec<NextUpBlockEntry>, ApiError> {
+    let client = rpc::client().await?;
+    client.next_up_blocks().await.map_err(rpc::error)
+}
+
+/// The "Next up" card: the shows the user keeps out of Home's Next up
+/// ("Never in Next up" in an app), each with "Unhide", which lets it back
+/// on every device of theirs.
+#[component]
+fn NextUp() -> Element {
+    let mut blocks = use_resource(next_up_blocks);
+    let mut failed = use_signal(|| None::<String>);
+    let unhide = move |id: String| {
+        spawn(async move {
+            let done = async {
+                let client = rpc::client().await?;
+                client.unblock_next_up(id).await.map_err(rpc::error)
+            };
+            failed.set(done.await.err().map(|e| e.explain()));
+            blocks.restart();
+        });
+    };
+    let listed = blocks.read().clone();
+    rsx! {
+        section { class: "card",
+            div { class: "card-head",
+                icons::Tv {}
+                h2 { "Next up" }
+            }
+            div { class: "card-body",
+                match listed {
+                    None => rsx! { p { class: "m-0 text-sm text-ctp-subtext0", "Loading…" } },
+                    Some(Err(e)) => rsx! { Alert { text: e.explain() } },
+                    Some(Ok(list)) if list.is_empty() => rsx! {
+                        p { class: "m-0 text-sm text-ctp-subtext0",
+                            "None. Shows you keep out of Next up in an app are listed here."
+                        }
+                    },
+                    Some(Ok(list)) => rsx! {
+                        for entry in list {
+                            div { class: "row", key: "{entry.id}",
+                                span { class: "row-what",
+                                    b { class: "break-words", "{block_title(&entry)}" }
+                                    span { class: "row-sub", "{block_line(&entry)}" }
+                                }
+                                span { class: "row-do",
+                                    button {
+                                        class: "btn",
+                                        onclick: {
+                                            let id = entry.id.clone();
+                                            move |_| unhide(id.clone())
+                                        },
+                                        icons::Eye {}
+                                        "Unhide"
+                                    }
+                                }
+                            }
+                        }
+                    },
+                }
+                if let Some(text) = failed() {
+                    Alert { text }
                 }
             }
         }

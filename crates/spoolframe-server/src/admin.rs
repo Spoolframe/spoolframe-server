@@ -36,8 +36,8 @@ use spoolframe_admin_api::{
     ArtworkInfo, CatalogItem, CatalogLibrary, CatalogPage, CatalogQuery, CatalogRow, PathsChecked,
 };
 use spoolframe_admin_api::{
-    AudioPick, RecentlyPlayedPreferences, SsoLink, SubtitlePick, TrackOverrideEntry,
-    TrackPreferences, TrackPreferencesInfo,
+    AudioPick, NextUpBlockEntry, RecentlyPlayedPreferences, SsoLink, SubtitlePick,
+    TrackOverrideEntry, TrackPreferences, TrackPreferencesInfo,
 };
 use spoolframe_admin_api::{AuditEvent, AuditPage, ConnectedApp};
 use spoolframe_admin_api::{BackupMade, BackupNudge, KeySavedBy, RecoveryPhrase};
@@ -3083,6 +3083,66 @@ impl MeApiServer for AdminApi {
             .clear_track_override(Principal::LocalUser(user.user), &id)
             .await
             .map_err(internal)
+    }
+
+    async fn next_up_blocks(&self, ext: &Extensions) -> RpcResult<Vec<NextUpBlockEntry>> {
+        let (_, user) = self.caller(ext).await?;
+        let principal = Principal::LocalUser(user.user);
+        let blocks = self
+            .auth
+            .store()
+            .next_up_blocks(principal)
+            .await
+            .map_err(internal)?;
+        // Titles as the caller's own catalog serves them (P9-12): a show
+        // in a library no longer shared with them is listed by its id,
+        // so they can still lift the block, but not named.
+        let hidden = match &self.sharing {
+            Some(sharing) => {
+                let actor = crate::principal::local_actor(self.auth.store(), principal).await;
+                sharing.hidden_from(&actor)
+            }
+            None => Default::default(),
+        };
+        // One wait for all the titles, as the track overrides have: the
+        // list is not held up by Plex being down.
+        let until = tokio::time::Instant::now() + TITLE_WAIT;
+        let titled = async {
+            let mut entries = Vec::with_capacity(blocks.len());
+            for (id, blocked_at) in blocks {
+                entries.push(NextUpBlockEntry {
+                    title: self.title_of(&id, until).await,
+                    id,
+                    blocked_at,
+                });
+            }
+            entries
+        };
+        Ok(crate::catalog::scope::within(hidden, titled).await)
+    }
+
+    async fn unblock_next_up(&self, ext: &Extensions, id: String) -> RpcResult<()> {
+        let (_, user) = self.caller(ext).await?;
+        let principal = Principal::LocalUser(user.user);
+        let show = id
+            .parse::<spoolframe_types::MediaId>()
+            .ok()
+            .filter(|show| show.is_show())
+            .ok_or_else(|| error(error_code::INVALID_INPUT, format!("{id} is not a show")))?;
+        match &self.watch {
+            // Through the watch state, which drops the person's kept Next
+            // up and tells their devices, as an app's unblock does.
+            Some(watch) => watch
+                .unblock_show(principal, &show, None)
+                .await
+                .map_err(internal),
+            None => self
+                .auth
+                .store()
+                .unblock_next_up(principal, &id)
+                .await
+                .map_err(internal),
+        }
     }
 
     async fn revoke_session(&self, ext: &Extensions, id: String) -> RpcResult<()> {
