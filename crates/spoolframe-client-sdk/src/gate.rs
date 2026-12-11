@@ -92,6 +92,13 @@ feature!(
     MetaLibraries = Feature::MetaLibraries
 );
 
+feature!(
+    /// `spoolframe:next-up-remove`: a show taken off the person's Next up,
+    /// for its current run or for good, and the shows kept off it
+    /// ([`On<NextUpRemove>`]).
+    NextUpRemove = Feature::NextUpRemove
+);
+
 /// Feature `G`'s calls in a session: [`crate::Session::feature`]. Cheap
 /// to clone.
 pub struct On<G: Gate> {
@@ -409,6 +416,59 @@ impl On<PhoneSignIn> {
             .await?
         {
             Reply::DeviceSignInOffered { request, .. } => Ok(request),
+            other => Err(crate::session::unexpected(other)),
+        }
+    }
+}
+
+impl On<NextUpRemove> {
+    /// "Remove from Next up": show `show`'s current run leaves the user's
+    /// Next up on every device, whichever of its episodes is there. It is
+    /// back once they finish an episode of it after this. Progress,
+    /// watched state and Continue watching stay as they are. An id that
+    /// is not a show's is [`SdkError::InvalidInput`]; a show the server
+    /// does not have is [`SdkError::NotFound`].
+    pub async fn hide_show(&self, show: &MediaId) -> Result<(), SdkError> {
+        self.done(Request::HideShowFromNextUp { show: show.clone() })
+            .await
+    }
+
+    /// Undo [`On::hide_show`] (an "Undo" toast).
+    pub async fn unhide_show(&self, show: &MediaId) -> Result<(), SdkError> {
+        self.done(Request::UnhideShowFromNextUp { show: show.clone() })
+            .await
+    }
+
+    /// "Never in Next up": show `show` stays off the user's Next up
+    /// whatever they watch, until [`On::unblock_show`].
+    pub async fn block_show(&self, show: &MediaId) -> Result<(), SdkError> {
+        self.done(Request::BlockShowFromNextUp { show: show.clone() })
+            .await
+    }
+
+    /// Undo [`On::block_show`], from an "Undo" toast or the list of
+    /// [`On::blocked_shows`].
+    pub async fn unblock_show(&self, show: &MediaId) -> Result<(), SdkError> {
+        self.done(Request::UnblockShowFromNextUp { show: show.clone() })
+            .await
+    }
+
+    /// The shows the user keeps off Next up, the most recently blocked
+    /// first, each with the show when the server can say.
+    pub async fn blocked_shows(
+        &self,
+    ) -> Result<Vec<spoolframe_protocol::next_up::BlockedShow>, SdkError> {
+        match self.session.call(Request::ShowsBlockedFromNextUp).await? {
+            Reply::ShowsBlockedFromNextUp { shows } => Ok(shows),
+            other => Err(crate::session::unexpected(other)),
+        }
+    }
+
+    /// The Home the SDK kept is dropped as the request goes
+    /// ([`crate::catalog_cache`]): the next read asks the server.
+    async fn done(&self, request: Request) -> Result<(), SdkError> {
+        match self.session.call(request).await? {
+            Reply::Done => Ok(()),
             other => Err(crate::session::unexpected(other)),
         }
     }

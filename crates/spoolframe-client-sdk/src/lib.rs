@@ -149,6 +149,7 @@ pub use phone_sign_in::{
     SignInOfferOutcome, SignInOfferResult,
 };
 pub use spoolframe_protocol::invite::InviteLinkKind;
+pub use spoolframe_protocol::next_up::BlockedShow;
 pub use spoolframe_protocol::pairing::PairedServer;
 // Whose each rating is (`spoolframe:rating-sources`), on `MergeFacts`.
 pub use spoolframe_protocol::recently_played::{

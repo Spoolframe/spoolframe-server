@@ -6,17 +6,18 @@
 //! `FeatureOff`, and nothing gated is sent. `download_addons()` is
 //! `spoolframe:download-addons`'s, as `october_2026()` is,
 //! `diagnostics()` `spoolframe:diagnostics`'s, `recently_played_row()`
-//! `spoolframe:recently-played-row`'s, and `meta_libraries()`
-//! `spoolframe:meta-libraries`'s.
+//! `spoolframe:recently-played-row`'s, `meta_libraries()`
+//! `spoolframe:meta-libraries`'s, and `next_up_remove()`
+//! `spoolframe:next-up-remove`'s.
 
 use std::sync::Arc;
 
 use spoolframe_client_sdk::gate::{
-    Diagnostics, DownloadAddons, MetaLibraries, October2026, RecentlyPlayedRow,
+    Diagnostics, DownloadAddons, MetaLibraries, NextUpRemove, October2026, RecentlyPlayedRow,
 };
 use spoolframe_client_sdk::types::{EpisodeOrder, Item, MediaId, ShowEpisodes};
 use spoolframe_client_sdk::{
-    self as sdk, DiagnosticsReport, DownloadAddonOptions, DownloadTrack, Feature,
+    self as sdk, BlockedShow, DiagnosticsReport, DownloadAddonOptions, DownloadTrack, Feature,
     FinishPasskeyRegistration, LocalDownload, NextMode, PasskeyCreation, RecentCard,
     RecentlyPlayedPreferences,
 };
@@ -174,6 +175,48 @@ impl MetaLibrariesApi {
     }
 }
 
+/// The calls of `spoolframe:next-up-remove` in a session: a show taken
+/// off the person's Next up, for its current run or for good, each with
+/// its undo for an "Undo" toast.
+#[derive(uniffi::Object)]
+pub struct NextUpRemoveApi(sdk::On<NextUpRemove>);
+
+#[uniffi::export]
+impl NextUpRemoveApi {
+    /// "Remove from Next up": `show`'s current run leaves Next up until
+    /// the person finishes another of its episodes. Takes a show's id:
+    /// an episode card's is its `show_id`.
+    pub async fn hide_show(&self, show: MediaId) -> Result<(), SpoolError> {
+        let on = self.0.clone();
+        Ok(run(async move { on.hide_show(&show).await }).await?)
+    }
+
+    /// Undo `hide_show`.
+    pub async fn unhide_show(&self, show: MediaId) -> Result<(), SpoolError> {
+        let on = self.0.clone();
+        Ok(run(async move { on.unhide_show(&show).await }).await?)
+    }
+
+    /// "Never in Next up": `show` stays off Next up until `unblock_show`.
+    pub async fn block_show(&self, show: MediaId) -> Result<(), SpoolError> {
+        let on = self.0.clone();
+        Ok(run(async move { on.block_show(&show).await }).await?)
+    }
+
+    /// Undo `block_show`.
+    pub async fn unblock_show(&self, show: MediaId) -> Result<(), SpoolError> {
+        let on = self.0.clone();
+        Ok(run(async move { on.unblock_show(&show).await }).await?)
+    }
+
+    /// The shows kept off Next up, the most recently blocked first; a
+    /// show the server cannot place now has no `show`, only its id.
+    pub async fn blocked_shows(&self) -> Result<Vec<BlockedShow>, SpoolError> {
+        let on = self.0.clone();
+        Ok(run(async move { on.blocked_shows().await }).await?)
+    }
+}
+
 /// The most bytes of a report's log (`DiagnosticsApi::send`): trim the
 /// log to its newest lines to fit.
 #[uniffi::export]
@@ -281,6 +324,16 @@ impl SpoolSession {
             .feature::<MetaLibraries>()
             .ok()
             .map(|on| Arc::new(MetaLibrariesApi(on)))
+    }
+
+    /// `spoolframe:next-up-remove`: a show taken off Next up, for its run
+    /// or for good; `None` when the feature is off for this connection:
+    /// offer only the per-card remove (`hide_from_continue`).
+    pub fn next_up_remove(&self) -> Option<Arc<NextUpRemoveApi>> {
+        self.session
+            .feature::<NextUpRemove>()
+            .ok()
+            .map(|on| Arc::new(NextUpRemoveApi(on)))
     }
 }
 

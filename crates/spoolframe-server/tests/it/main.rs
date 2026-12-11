@@ -86,6 +86,7 @@ mod sdk_download_addons;
 mod sdk_downloads;
 mod sdk_music;
 mod sdk_music_hls;
+mod sdk_next_up;
 mod sdk_phone_sign_in;
 mod sdk_recently_played_row;
 mod search;

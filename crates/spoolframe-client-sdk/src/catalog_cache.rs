@@ -372,8 +372,14 @@ pub(crate) fn clears(request: &Request) -> Option<Clear> {
         | R::Unlike { .. }
         | R::SyncOfflinePlays { .. } => Clear::Items,
         R::PinPlaylist { .. } | R::UnpinPlaylist { .. } | R::DismissPinNotes => Clear::Pins,
-        // How Home's "Recently played" row shows each kind.
-        R::SetServerRow { .. } | R::SetRecentlyPlayedPreferences { .. } => Clear::Home,
+        // How Home's "Recently played" row shows each kind, and a show
+        // taken off Next up or put back: nothing else lists it.
+        R::SetServerRow { .. }
+        | R::SetRecentlyPlayedPreferences { .. }
+        | R::HideShowFromNextUp { .. }
+        | R::UnhideShowFromNextUp { .. }
+        | R::BlockShowFromNextUp { .. }
+        | R::UnblockShowFromNextUp { .. } => Clear::Home,
         R::PairServer(_) | R::ShareLibraries(_) | R::LeaveServer | R::Logout => Clear::Everything,
         _ => return None,
     })
@@ -2528,6 +2534,17 @@ mod tests {
             }),
             Some(Clear::Home)
         );
+        // A show taken off Next up, or put back: Home alone.
+        let show: MediaId = "plex:show:3".parse().unwrap();
+        for request in [
+            Request::HideShowFromNextUp { show: show.clone() },
+            Request::UnhideShowFromNextUp { show: show.clone() },
+            Request::BlockShowFromNextUp { show: show.clone() },
+            Request::UnblockShowFromNextUp { show },
+        ] {
+            assert_eq!(clears(&request), Some(Clear::Home), "{request:?}");
+        }
+        assert_eq!(clears(&Request::ShowsBlockedFromNextUp), None);
         assert!(Clear::Items.clears(&CatalogKey::Home));
         assert!(!Clear::Items.clears(&CatalogKey::Libraries));
         assert!(!Clear::Home.clears(&CatalogKey::Libraries));

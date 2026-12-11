@@ -64,7 +64,7 @@ pub use events::{
     ProfileNotice, ProfileWatch, SubtitleTimingNotice, SubtitleTimingWatch, UplinkShare,
 };
 pub use features::{
-    DiagnosticsApi, October2026Api, October2026InvitedApi, RecentlyPlayedRowApi,
+    DiagnosticsApi, NextUpRemoveApi, October2026Api, October2026InvitedApi, RecentlyPlayedRowApi,
     diagnostics_log_limit,
 };
 pub use logs::{LogLevel, LogSink, set_log_sink};

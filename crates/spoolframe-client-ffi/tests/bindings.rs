@@ -674,6 +674,14 @@ const APP_CALLS: &[&str] = &[
     "isForced",
     "mediaOrigin",
     "setSubtitleSearch",
+    // A show off Next up (`spoolframe:next-up-remove`), for an "Undo"
+    // toast and the list of blocked shows.
+    "nextUpRemove",
+    "hideShow",
+    "unhideShow",
+    "blockShow",
+    "unblockShow",
+    "blockedShows",
 ];
 
 #[test]
