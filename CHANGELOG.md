@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Changed, SDK: dropping a `PlaybackController` drops its futures on
+  the app's `LocalSpawn` at once, on the thread that drops it: the one
+  that follows the playback's changes, and a restart under way, whose
+  answer the player no longer gets. Before, they waited on until the
+  playback's watch channel woke them, and `PlayerSession::end` can drop
+  the playback on a Tokio thread. A GTK app's GLib task woken from
+  there after its `MainContext` is gone aborts the app ("Value dropped
+  on a different thread"). A GTK or other single-thread-executor app
+  drops its controller on its own thread before it ends the playback,
+  and no longer has to end those futures itself. The docs of
+  `PlaybackController` and `PlayerSession::end` say so.
 - Fixed, server: run as root over a state directory another user owns,
   the server's advice for a GPU at `/dev/dri` is now the render node's
   group by number, `--group-add "$(stat -c %g /dev/dri/renderD128)"`,

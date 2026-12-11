@@ -38,9 +38,12 @@ use crate::managed::seek_gate::SeekGate;
 use crate::markers::{MarkerAction, MarkerTracker};
 use crate::{ManagedPlayback, Playback, PlayerState, SdkError};
 use futures_util::future::LocalBoxFuture;
+use parking_lot::Mutex;
 use spoolframe_protocol::PlaybackPlan;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -89,12 +92,43 @@ enum Stage {
 
 /// Owns the stages of a playback the app's player plays
 /// ([`PlaybackDriver`]). One per item; drop it to let go.
+///
+/// Dropping it drops its futures on the [`LocalSpawn`] there and then,
+/// on the thread that drops it: the one that follows the playback's
+/// changes, and a restart under way. A restart waiting on the server is
+/// given up, and the player gets nothing more from this controller. The
+/// executor finds them done the next time it polls them.
+///
+/// For an app on GLib (GTK), or any executor that must not be woken from
+/// another thread once it is gone: drop the controller on the app's
+/// thread before the playback ends ([`crate::PlayerSession::end`]). Its
+/// futures wait on the playback's watch channel with the app's waker,
+/// and the playback can be dropped on a Tokio thread, which would wake
+/// them from there. A GLib task woken that way after its `MainContext`
+/// is gone is finalized off its thread, and the app aborts ("Value
+/// dropped on a different thread").
+///
+/// The futures are not given the app's waker itself, but one that
+/// forwards to it until the drop. Until then the playback's runtime wakes
+/// the app's executor from its threads, as with any future that waits on
+/// Tokio. Once the drop has returned, no other thread wakes or drops the
+/// app's waker, even one that took the forwarding waker just before (the
+/// watch channel sending a change, a runtime task completing): its wake
+/// is lost, and only the forwarding waker, which holds nothing of the
+/// app's, can still be dropped there. Futures of the app's own that wait
+/// on the playback are the app's to end the same way.
 pub struct PlaybackController(Rc<Controller>);
+
+impl Drop for PlaybackController {
+    fn drop(&mut self) {
+        self.0.tasks.close();
+    }
+}
 
 struct Controller {
     playback: ManagedPlayback,
     driver: Rc<dyn PlaybackDriver>,
-    spawn: LocalSpawn,
+    tasks: LocalTasks,
     stage: Cell<Stage>,
     /// One more for each restart begun: a slow one does not replace a
     /// newer.
@@ -194,7 +228,7 @@ impl PlaybackController {
         let this = Rc::new(Controller {
             playback,
             driver,
-            spawn,
+            tasks: LocalTasks::new(spawn),
             stage: Cell::new(Stage::Open { resume }),
             restarts: Cell::new(0),
             held: Cell::new(!autoplay),
@@ -432,7 +466,7 @@ impl Controller {
                 self.restarts.set(restart);
                 let weak = Rc::downgrade(self);
                 let playback = self.playback.clone();
-                (self.spawn)(Box::pin(async move {
+                self.tasks.spawn(Box::pin(async move {
                     playback.delay(SEEK_GATHER).await;
                     if let Some(this) = weak.upgrade() {
                         this.send_restart(restart).await;
@@ -446,6 +480,13 @@ impl Controller {
             }
             Stage::Restarting { .. } | Stage::Failed => {}
         }
+    }
+
+    /// The app dropped the [`PlaybackController`], maybe from inside a
+    /// call to the driver this future made: it asks nothing more of the
+    /// player or the server.
+    fn dropped(&self) -> bool {
+        self.tasks.closed.get()
     }
 
     /// The gathered restart goes to the server; its answer plays, as the
@@ -464,6 +505,10 @@ impl Controller {
                 || self.stage.get() != (Stage::Restarting { to, sent: true })
         };
         self.driver.stop_and_wait().await;
+        // Let go of while the player stopped: no seek for nobody.
+        if self.dropped() {
+            return;
+        }
         // A newer restart begun while the player stopped may have had its
         // encode already: this seek would replace it on the server.
         if overtaken() {
@@ -496,6 +541,10 @@ impl Controller {
         self.playback.seek_done();
         self.stage.set(Stage::Open { resume });
         self.driver.load(next, resume);
+        // Let go of in the load: the player is the app's again.
+        if self.dropped() {
+            return;
+        }
         if self.held.get() || resume.is_some() {
             self.driver.pause();
         } else {
@@ -504,11 +553,163 @@ impl Controller {
     }
 }
 
+/// The controller's futures, on the app's [`LocalSpawn`]. Each is held
+/// here, the executor gets a shell that polls it: [`Self::close`] drops
+/// them all on its caller's thread. Waiting on until the playback's watch
+/// channel woke them, they could be woken, and the last of the app's
+/// waker dropped, on a Tokio thread.
+///
+/// They are polled with a [`Forward`], not the app's waker: what they
+/// waited on (the watch channel, a runtime task's `JoinHandle`) can hold
+/// on to, and use, the waker it was given after they are dropped: the
+/// channel takes it off its list to wake it outside its lock, the task
+/// wakes and drops its join waker as it completes. The close takes the
+/// app's waker out of the forward, so none of that reaches it.
+struct LocalTasks {
+    spawn: LocalSpawn,
+    closed: Cell<bool>,
+    /// Those not done; the shells own them.
+    held: RefCell<Vec<Weak<LocalTask>>>,
+}
+
+struct LocalTask {
+    future: RefCell<Option<LocalBoxFuture<'static, ()>>>,
+    closed: Cell<bool>,
+    /// Forwards to the shell's waker until closed or done.
+    forward: Arc<Forward>,
+    /// `forward` as a waker, for polling the future.
+    waker: Waker,
+}
+
+/// Wakes the app's executor until revoked. Woken from any thread; the
+/// app's waker is used, and dropped, only under the lock, so once
+/// [`Self::revoke`] returns, no other thread can touch it.
+#[derive(Default)]
+struct Forward(Mutex<Option<Waker>>);
+
+impl Forward {
+    fn set(&self, waker: &Waker) {
+        let mut app = self.0.lock();
+        if !app.as_ref().is_some_and(|w| w.will_wake(waker)) {
+            *app = Some(waker.clone());
+        }
+    }
+
+    /// The app's waker, out of the forward: what wakes it from here on is
+    /// lost. Waits for a wake in flight on another thread.
+    fn revoke(&self) -> Option<Waker> {
+        self.0.lock().take()
+    }
+}
+
+impl std::task::Wake for Forward {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        // Under the lock: a revoke waits until it is done.
+        if let Some(app) = self.0.lock().as_ref() {
+            app.wake_by_ref();
+        }
+    }
+}
+
+impl Drop for LocalTask {
+    /// The executor drops the shell, done or unfinished (its loop gone),
+    /// and the app's waker here, on its own thread, not with the last
+    /// forward wherever that goes.
+    fn drop(&mut self) {
+        drop(self.forward.revoke());
+    }
+}
+
+impl LocalTasks {
+    fn new(spawn: LocalSpawn) -> Self {
+        Self {
+            spawn,
+            closed: Cell::new(false),
+            held: RefCell::default(),
+        }
+    }
+
+    /// Run `future` on the app's executor, until it is done or closed. Once
+    /// closed, it is dropped unrun.
+    fn spawn(&self, future: LocalBoxFuture<'static, ()>) {
+        if self.closed.get() {
+            return;
+        }
+        let forward = Arc::new(Forward::default());
+        let task = Rc::new(LocalTask {
+            future: RefCell::new(Some(future)),
+            closed: Cell::new(false),
+            waker: forward.clone().into(),
+            forward,
+        });
+        {
+            let mut held = self.held.borrow_mut();
+            held.retain(|t| t.strong_count() > 0);
+            held.push(Rc::downgrade(&task));
+        }
+        (self.spawn)(Box::pin(std::future::poll_fn(move |cx| task.poll(cx))));
+    }
+
+    /// Drop every future now, and those spawned from here on.
+    fn close(&self) {
+        self.closed.set(true);
+        // Out of the cell first: dropping a future may drop what spawns.
+        for task in self.held.take().iter().filter_map(Weak::upgrade) {
+            task.close();
+        }
+    }
+}
+
+impl LocalTask {
+    fn poll(&self, cx: &mut Context<'_>) -> Poll<()> {
+        if !self.closed.get() {
+            self.forward.set(cx.waker());
+            let pending = self.future.borrow_mut().as_mut().is_some_and(|future| {
+                future
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&self.waker))
+                    .is_pending()
+            });
+            // Closed while it was polled: its close could not drop it.
+            if pending && !self.closed.get() {
+                return Poll::Pending;
+            }
+        }
+        // Out of the cell first: dropping it may drop the controller, and
+        // close this task. The app's waker goes with the shell, on this
+        // thread ([`Drop`]).
+        drop(self.future.take());
+        Poll::Ready(())
+    }
+
+    fn close(&self) {
+        self.closed.set(true);
+        // First, so that nothing the future gave its waker to reaches the
+        // app's from here on, even while the future is being polled.
+        let app = self.forward.revoke();
+        // Being polled (the controller dropped from inside it): the poll
+        // drops it once it returns, and its executor polls it no more.
+        let future = match self.future.try_borrow_mut() {
+            Ok(mut future) => future.take(),
+            Err(_) => return,
+        };
+        drop(future);
+        // The shell, to finish, on this thread.
+        if let Some(app) = app {
+            app.wake();
+        }
+    }
+}
+
 /// A re-plan, or a playback started again behind the app, gets a new
 /// reader where the viewer is; a restart under way makes its own.
 fn follow_changes(this: &Rc<Controller>, mut changes: watch::Receiver<Playback>) {
     let weak: Weak<Controller> = Rc::downgrade(this);
-    (this.spawn)(Box::pin(async move {
+    this.tasks.spawn(Box::pin(async move {
         while changes.changed().await.is_ok() {
             changes.borrow_and_update();
             let Some(this) = weak.upgrade() else { return };
@@ -733,6 +934,26 @@ mod tests {
         })
     }
 
+    /// As [`local`], keeping what it spawns, for [`all_end`].
+    fn local_kept() -> (LocalSpawn, Rc<RefCell<Vec<tokio::task::JoinHandle<()>>>>) {
+        let tasks = Rc::new(RefCell::new(Vec::new()));
+        let spawn: LocalSpawn = {
+            let tasks = tasks.clone();
+            Rc::new(move |future| tasks.borrow_mut().push(tokio::task::spawn_local(future)))
+        };
+        (spawn, tasks)
+    }
+
+    /// A Tokio runtime off this thread, which a [`PlainLoop`] here is not
+    /// part of.
+    fn one_worker() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
     async fn start(server: &Arc<Server>) -> ManagedPlayback {
         let item = MediaId::new(Namespace::Plex, MediaKind::Movie, "1").unwrap();
         ManagedPlayback::open(server.clone(), item, None, PlaybackOptions::default())
@@ -745,35 +966,304 @@ mod tests {
     }
 
     /// A main loop with no Tokio runtime, as GTK's: what it is given is
-    /// polled on this thread.
-    #[derive(Default)]
-    struct PlainLoop(Rc<RefCell<Vec<LocalBoxFuture<'static, ()>>>>);
+    /// polled on this thread, all with the one waker.
+    struct PlainLoop {
+        queue: Rc<RefCell<Vec<LocalBoxFuture<'static, ()>>>>,
+        waker: std::task::Waker,
+        unpark: Arc<Unpark>,
+    }
+
+    /// Wakes the loop's thread, and counts the wakes from any other: a
+    /// GLib task woken from there once its context is gone aborts the
+    /// app.
+    struct Unpark {
+        thread: std::thread::Thread,
+        foreign: AtomicU32,
+    }
+
+    impl std::task::Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            if std::thread::current().id() != self.thread.id() {
+                self.foreign.fetch_add(1, SeqCst);
+            }
+            self.thread.unpark();
+        }
+    }
+
+    impl Default for PlainLoop {
+        fn default() -> Self {
+            let unpark = Arc::new(Unpark {
+                thread: std::thread::current(),
+                foreign: AtomicU32::new(0),
+            });
+            Self {
+                queue: Rc::default(),
+                waker: unpark.clone().into(),
+                unpark,
+            }
+        }
+    }
 
     impl PlainLoop {
         fn spawn(&self) -> LocalSpawn {
-            let queue = self.0.clone();
+            let queue = self.queue.clone();
             Rc::new(move |future| queue.borrow_mut().push(future))
+        }
+
+        /// Poll each future it has once.
+        fn turn(&self) {
+            let mut cx = std::task::Context::from_waker(&self.waker);
+            let mut polled = self.queue.take();
+            polled.retain_mut(|future| future.as_mut().poll(&mut cx).is_pending());
+            self.queue.borrow_mut().append(&mut polled);
         }
 
         /// Poll what it has until `done`.
         fn run_until(&self, done: impl Fn() -> bool) {
-            struct Unpark(std::thread::Thread);
-            impl std::task::Wake for Unpark {
-                fn wake(self: Arc<Self>) {
-                    self.0.unpark();
-                }
-            }
-            let waker = Arc::new(Unpark(std::thread::current())).into();
-            let mut cx = std::task::Context::from_waker(&waker);
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             while !done() {
                 assert!(std::time::Instant::now() < deadline, "never done");
-                let mut polled = std::mem::take(&mut *self.0.borrow_mut());
-                polled.retain_mut(|future| future.as_mut().poll(&mut cx).is_pending());
-                self.0.borrow_mut().append(&mut polled);
+                self.turn();
                 std::thread::park_timeout(Duration::from_millis(10));
             }
         }
+
+        fn is_empty(&self) -> bool {
+            self.queue.borrow().is_empty()
+        }
+
+        /// How many times a thread other than the loop's woke it.
+        fn foreign_wakes(&self) -> u32 {
+            self.unpark.foreign.load(SeqCst)
+        }
+    }
+
+    /// A GTK app drops its controller on its main thread, then ends the
+    /// playback on Tokio, where the last `ManagedPlayback` (and its watch
+    /// channel's sender) goes. The controller's futures waited on that
+    /// channel with the main loop's waker, so its drop woke them from a
+    /// Tokio thread, and GLib, its context gone, aborted. Now they are
+    /// dropped with the controller, on its thread: nothing of the app's
+    /// is woken from Tokio, and the loop has nothing left to poll.
+    #[test]
+    fn a_dropped_controller_s_futures_end_on_its_thread() {
+        let runtime = one_worker();
+        let server = Arc::new(Server::default());
+        let playback = runtime.block_on(start(&server));
+        let main_loop = PlainLoop::default();
+        let player = Rc::new(Player::default());
+        let c = PlaybackController::new(
+            playback.clone(),
+            player.clone(),
+            main_loop.spawn(),
+            None,
+            true,
+        );
+        // The controller now waits on the playback's changes.
+        main_loop.turn();
+        assert!(!main_loop.is_empty());
+        drop(c);
+        runtime
+            .block_on(runtime.spawn(async move { drop(playback) }))
+            .unwrap();
+        assert_eq!(main_loop.foreign_wakes(), 0);
+        main_loop.turn();
+        assert!(main_loop.is_empty());
+    }
+
+    /// A waker a future gave away before it was closed (one Tokio's watch
+    /// channel took off its list to wake, a `JoinHandle`'s) and used on
+    /// another thread after the close no longer reaches the app's: the
+    /// futures are polled with one that forwards to it until the close.
+    #[test]
+    fn a_waker_used_after_the_close_does_not_reach_the_app() {
+        let main_loop = PlainLoop::default();
+        let tasks = LocalTasks::new(main_loop.spawn());
+        let kept: Arc<Mutex<Option<Waker>>> = Arc::default();
+        tasks.spawn(Box::pin({
+            let kept = kept.clone();
+            std::future::poll_fn(move |cx| {
+                *kept.lock() = Some(cx.waker().clone());
+                Poll::<()>::Pending
+            })
+        }));
+        main_loop.turn();
+        let waker = kept.lock().take().unwrap();
+        tasks.close();
+        std::thread::spawn(move || {
+            waker.wake_by_ref();
+            drop(waker);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(main_loop.foreign_wakes(), 0);
+        main_loop.turn();
+        assert!(main_loop.is_empty());
+    }
+
+    /// Each of `tasks` ends, and not by a panic, within a few
+    /// milliseconds of (paused) time.
+    async fn all_end(tasks: &RefCell<Vec<tokio::task::JoinHandle<()>>>) {
+        let tasks = tasks.take();
+        let ended = async {
+            for task in tasks {
+                task.await.unwrap();
+            }
+        };
+        tokio::time::timeout(Duration::from_millis(10), ended)
+            .await
+            .expect("the controller's futures outlive it");
+    }
+
+    /// A restart waiting on the server, dropped with its controller, ends
+    /// there: it loads nothing later, and its future and the one that
+    /// follows the playback's changes are done, though the playback lives
+    /// on.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_controller_s_restart_ends_with_it() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let server = Arc::new(Server::default());
+                server.converted.store(true, SeqCst);
+                *server.seek_takes.lock() = Duration::from_secs(60);
+                let (spawn, tasks) = local_kept();
+                let player = Rc::new(Player::default());
+                let playback = start(&server).await;
+                let c =
+                    PlaybackController::new(playback.clone(), player.clone(), spawn, None, true);
+                took(&player);
+                c.seek_coalesced(Duration::from_secs(100));
+                // Sent at 250 ms; the server answers at 60 s.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert_eq!(took(&player), ["stop"]);
+                drop(c);
+                all_end(&tasks).await;
+                tokio::time::sleep(Duration::from_secs(120)).await;
+                assert!(took(&player).is_empty());
+                drop(playback);
+            })
+            .await;
+    }
+
+    /// Plays as [`Player`], and lets go of its controller from inside the
+    /// call `on` names ("load", "stop", "failed"), as an app that drops
+    /// it there; "dropped" goes on the record then.
+    struct LetsGo {
+        player: Player,
+        on: &'static str,
+        controller: RefCell<Option<PlaybackController>>,
+    }
+
+    impl LetsGo {
+        fn on(on: &'static str) -> Rc<Self> {
+            Rc::new(Self {
+                player: Player::default(),
+                on,
+                controller: RefCell::default(),
+            })
+        }
+
+        fn hold(&self, controller: PlaybackController) {
+            took(&self.player);
+            *self.controller.borrow_mut() = Some(controller);
+        }
+
+        fn called(&self, call: &str) {
+            if call != self.on {
+                return;
+            }
+            if let Some(controller) = self.controller.take() {
+                drop(controller);
+                self.player.0.borrow_mut().push("dropped".into());
+            }
+        }
+
+        /// What the controller asked of the player after it was dropped,
+        /// or `None` while it is held.
+        fn after_the_drop(&self) -> Option<Vec<String>> {
+            let calls = self.player.0.borrow();
+            let at = calls.iter().position(|c| c == "dropped")?;
+            Some(calls[at + 1..].to_vec())
+        }
+    }
+
+    impl PlaybackDriver for LetsGo {
+        fn load(&self, p: Playback, resume: Option<Duration>) {
+            self.player.load(p, resume);
+            self.called("load");
+        }
+        fn play(&self) {
+            self.player.play();
+            self.called("play");
+        }
+        fn pause(&self) {
+            self.player.pause();
+            self.called("pause");
+        }
+        fn seek(&self, to: Duration) {
+            self.player.seek(to);
+            self.called("seek");
+        }
+        fn stop_and_wait(&self) -> LocalBoxFuture<'static, ()> {
+            let stopped = self.player.stop_and_wait();
+            self.called("stop");
+            stopped
+        }
+        fn failed(&self, error: SdkError) {
+            self.player.failed(error);
+            self.called("failed");
+        }
+    }
+
+    /// An app that lets go of its controller when told the playback
+    /// failed drops it from inside the controller's own restart: that
+    /// restart ends once it returns, the other at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_controller_dropped_from_its_own_restart_ends_its_futures() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let server = Arc::new(Server::default());
+                server.converted.store(true, SeqCst);
+                server.seek_refused.store(true, SeqCst);
+                let (spawn, tasks) = local_kept();
+                let driver = LetsGo::on("failed");
+                let playback = start(&server).await;
+                let c =
+                    PlaybackController::new(playback.clone(), driver.clone(), spawn, None, true);
+                c.seek_coalesced(Duration::from_secs(100));
+                driver.hold(c);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert_eq!(driver.after_the_drop(), Some(vec![]));
+                all_end(&tasks).await;
+                drop(playback);
+            })
+            .await;
+    }
+
+    /// An app that lets go of its controller as the player is stopped for
+    /// a restart: the restart asks the server for nothing more, and the
+    /// player gets nothing after.
+    #[tokio::test(start_paused = true)]
+    async fn a_controller_dropped_as_its_restart_stops_the_player_sends_no_seek() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let server = Arc::new(Server::default());
+                server.converted.store(true, SeqCst);
+                let driver = LetsGo::on("stop");
+                let playback = start(&server).await;
+                let c =
+                    PlaybackController::new(playback.clone(), driver.clone(), local(), None, true);
+                c.seek_coalesced(Duration::from_secs(100));
+                driver.hold(c);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                assert_eq!(driver.after_the_drop(), Some(vec![]));
+                assert!(server.seeks.lock().is_empty(), "a seek nobody waits for");
+                drop(playback);
+            })
+            .await;
     }
 
     /// The gather's timer is the playback's: polled from a thread with no
@@ -781,11 +1271,7 @@ mod tests {
     /// "no reactor running".
     #[test]
     fn a_seek_gathers_on_a_thread_with_no_runtime() {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = one_worker();
         let server = Arc::new(Server::default());
         server.converted.store(true, SeqCst);
         let playback = runtime.block_on(start(&server));
@@ -1425,5 +1911,41 @@ mod tests {
                 assert_eq!(took(&player), ["load:2:0:Some(42)", "pause"]);
             })
             .await;
+    }
+
+    /// An app that lets go of its controller when the player is given a
+    /// new reader drops it from inside the future that follows the
+    /// playback's changes. That future goes back to waiting on the watch
+    /// channel before its poll returns; it is dropped then, not left
+    /// waiting with the app's waker for Tokio to wake, and the player is
+    /// told nothing after the load (to play).
+    #[test]
+    fn a_controller_dropped_from_a_re_plan_s_load_ends_its_futures() {
+        let runtime = one_worker();
+        let server = Arc::new(Server::default());
+        let playback = runtime.block_on(start(&server));
+        let main_loop = PlainLoop::default();
+        let driver = LetsGo::on("load");
+        // The first load is the controller's own, before it is held.
+        let c = PlaybackController::new(
+            playback.clone(),
+            driver.clone(),
+            main_loop.spawn(),
+            None,
+            true,
+        );
+        driver.hold(c);
+        main_loop.turn();
+        // The playback is started again behind the app: a re-plan.
+        server.expired.store(true, SeqCst);
+        runtime.block_on(playback.read(0, 1)).unwrap();
+        main_loop.run_until(|| driver.controller.borrow().is_none());
+        assert!(main_loop.is_empty(), "the controller's futures outlive it");
+        assert_eq!(driver.after_the_drop(), Some(vec![]));
+        let woken = main_loop.foreign_wakes();
+        runtime
+            .block_on(runtime.spawn(async move { drop(playback) }))
+            .unwrap();
+        assert_eq!(main_loop.foreign_wakes(), woken);
     }
 }
