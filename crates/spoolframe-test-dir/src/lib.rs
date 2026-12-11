@@ -8,6 +8,10 @@
 //! suite left some two hundred directories behind) and which panics where
 //! there is no runtime at all. A [`TestDir`] removes its directory before
 //! `drop` returns, and never lets tmpdir's `Drop` run.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "a test-only crate: its directories are made and removed with blocking calls"
+)]
 
 use std::mem::ManuallyDrop;
 use std::ops::Deref;

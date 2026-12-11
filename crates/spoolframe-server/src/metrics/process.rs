@@ -168,6 +168,10 @@ mod parse_tests {
 }
 
 #[cfg(all(test, target_os = "linux"))]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 mod tests {
     use super::*;
 

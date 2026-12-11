@@ -340,6 +340,10 @@ fn saved() -> io::Result<Saved> {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 mod tests {
 
     /// A server run as root over a folder of uid 1000 stops, and says

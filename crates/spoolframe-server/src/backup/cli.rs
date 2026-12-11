@@ -575,6 +575,10 @@ fn write_identity(
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 mod tests {
     use super::*;
     use crate::sealing::Delivery;

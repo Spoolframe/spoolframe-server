@@ -1643,6 +1643,10 @@ fn extension(format: SubtitleFormat) -> &'static str {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 mod tests {
     use std::time::Duration;
 

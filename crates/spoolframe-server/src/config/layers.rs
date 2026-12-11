@@ -1007,6 +1007,10 @@ pub fn plain_client_secret(table: &Table) -> Option<String> {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 mod tests {
     use super::*;
 

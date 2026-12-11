@@ -275,5 +275,9 @@ pub(super) fn folded(s: &str) -> String {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 #[path = "offline_search_tests.rs"]
 mod tests;

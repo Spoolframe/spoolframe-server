@@ -1135,6 +1135,10 @@ async fn a_made_ahead_copy_stays_though_its_show_is_unplayed() {
     assert_eq!(s.state(&ahead.id).await, Some(CopyState::Ready));
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 mod real;
 
 mod on_demand {

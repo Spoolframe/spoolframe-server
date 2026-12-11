@@ -7,6 +7,10 @@
 //!
 //! The source is read as text: an enum added without the attribute fails
 //! here, naming its file and line.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 
 use std::path::{Path, PathBuf};
 

@@ -442,6 +442,10 @@ pub(crate) fn now() -> i64 {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 pub(crate) mod tests {
     use super::*;
 

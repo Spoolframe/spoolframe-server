@@ -1292,5 +1292,9 @@ async fn pair(
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 #[path = "pairing_tests.rs"]
 pub(crate) mod tests;

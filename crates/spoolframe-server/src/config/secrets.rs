@@ -169,6 +169,10 @@ pub(crate) fn warn_if_open(path: &Path) {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 

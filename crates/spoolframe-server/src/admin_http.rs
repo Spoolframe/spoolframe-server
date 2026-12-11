@@ -1642,6 +1642,10 @@ async fn metrics_page(State(api): State<AdminApi>, req: Request) -> Response<Bod
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 mod tests {
     use super::*;
 

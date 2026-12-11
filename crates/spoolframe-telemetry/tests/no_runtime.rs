@@ -1,6 +1,10 @@
 //! Alone in its binary, so no other test's threads come and go while it
 //! counts: a tracer and its layer, as a program makes them before it has
 //! a runtime or a config, start nothing.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 
 use spoolframe_telemetry::{Tracer, spans_layer, spoolframe_targets};
 use tracing_subscriber::layer::SubscriberExt as _;

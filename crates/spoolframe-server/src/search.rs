@@ -438,6 +438,10 @@ pub fn same_year(a: Option<u16>, b: Option<u16>) -> bool {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 mod recorded;
 
 #[cfg(test)]

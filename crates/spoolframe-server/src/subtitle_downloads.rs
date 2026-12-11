@@ -2325,4 +2325,8 @@ async fn write_into_place(path: &Path, bytes: &[u8]) -> Result<(), DownloadError
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 mod tests;

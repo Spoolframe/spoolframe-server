@@ -2364,6 +2364,10 @@ pub(super) fn kept(store: &Store, server: &str, id: &MediaId) -> Option<Manifest
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 mod tests {
     use super::*;
     use spoolframe_types::{Namespace, PlaybackState, Track};

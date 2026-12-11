@@ -888,6 +888,10 @@ fn refuse_server_state_dir(at: &std::path::Path, shown: &std::path::Path) -> Res
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 mod tests {
 
     /// A server's state directory is refused, and one of the relay's own

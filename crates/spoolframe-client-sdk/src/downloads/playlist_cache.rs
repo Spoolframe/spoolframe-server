@@ -888,5 +888,9 @@ pub(super) async fn read_while_connected(client: Weak<Inner>, shared: Arc<Shared
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 #[path = "playlist_cache_tests.rs"]
 mod tests;

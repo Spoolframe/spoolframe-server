@@ -13,6 +13,10 @@
 //! library, and the nextest archive carries it (devenv.nix). This test's
 //! own binary will not do: the linker drops the metadata statics it never
 //! reads.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

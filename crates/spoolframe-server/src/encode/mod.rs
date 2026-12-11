@@ -10,6 +10,10 @@ pub mod pick;
 mod plan;
 mod run;
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 mod segment_muxer_tests;
 pub(crate) mod track_args;
 pub(crate) mod track_run;
@@ -1417,6 +1421,10 @@ type Parts = (
 );
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 pub(crate) mod tests {
     use super::*;
     use crate::transcode::Gpu;

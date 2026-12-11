@@ -450,6 +450,10 @@ pub fn get_bytes(reader: &mut impl std::io::Read) -> foyer::Result<Vec<u8>> {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 mod tests {
     use super::*;
 

@@ -184,6 +184,10 @@ pub fn on_hangup(mut hangup: tokio::signal::unix::Signal, settings: Arc<RuntimeS
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 mod tests {
     use super::*;
 

@@ -85,6 +85,10 @@ pub mod telemetry;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_holds;
 #[cfg(any(test, feature = "test-support"))]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 pub mod test_support;
 pub mod ties;
 pub mod tls;

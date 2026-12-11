@@ -527,6 +527,10 @@ fn parameter_sets_in_record(codec: &str, codec_tag: &[u8], extradata: Option<&st
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 mod tests {
     use super::*;
     use spoolframe_types::Container;

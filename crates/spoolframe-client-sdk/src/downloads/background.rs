@@ -314,5 +314,9 @@ impl RunTally {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 #[path = "background_tests.rs"]
 mod tests;

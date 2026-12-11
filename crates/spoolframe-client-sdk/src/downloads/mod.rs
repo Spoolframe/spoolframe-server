@@ -1564,6 +1564,10 @@ async fn joined<T>(task: tokio::task::JoinHandle<Result<T, SdkError>>) -> Result
 
 #[cfg(test)]
 #[path = "watch_tests.rs"]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 mod watch_tests;
 
 #[cfg(test)]
@@ -1571,5 +1575,9 @@ mod watch_tests;
 mod release_tests;
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 #[path = "start_tests.rs"]
 mod start_tests;

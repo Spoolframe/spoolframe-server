@@ -204,5 +204,9 @@ fn io_failed(doing: &str, path: &Path, error: std::io::Error) -> StorageFailure 
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 #[path = "storage_tests.rs"]
 mod tests;

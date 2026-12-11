@@ -563,4 +563,8 @@ fn ppm(mut bytes: Vec<u8>) -> Option<Square> {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 mod tests;

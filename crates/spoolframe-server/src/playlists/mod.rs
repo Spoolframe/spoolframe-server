@@ -3003,12 +3003,20 @@ pub mod plex_import;
 mod recently_played_row;
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 mod tests;
 
 #[cfg(test)]
 mod builtin_tests;
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 mod art_tests;
 
 #[cfg(test)]

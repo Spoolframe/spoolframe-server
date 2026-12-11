@@ -268,5 +268,9 @@ pub(super) fn profiles_here(shared: &Shared) -> DownloadsHere {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made and checked with blocking calls"
+)]
 #[path = "library_tests.rs"]
 mod tests;
