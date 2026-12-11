@@ -295,10 +295,13 @@ thiserror = "2"
 # feature of types, protocol and the client SDK, which derives its traits
 # on their public types. Off by default everywhere: the server never
 # builds it. MPL-2.0; deny-sdk.toml names its crates.
-uniffi = { version = "0.32.2", default-features = false }
+# macro-scaffolding: since 0.33 the export macros write the FFI functions
+# only with it, and it is a default feature; without it the library
+# exports nothing and its bindings are empty.
+uniffi = { version = "0.33.0", default-features = false, features = ["macro-scaffolding"] }
 # The bindings generator, as a library: spoolframe-client-ffi's
 # uniffi-bindgen bin (feature `bindgen`) and its bindings smoke test.
-uniffi_bindgen = { version = "0.32.2", default-features = false }
+uniffi_bindgen = { version = "0.33.0", default-features = false }
 # This device's addresses, for the FFI's at_home_here and
 # default_quality_here on Apple and Linux (getifaddrs): the version iroh's
 # netwatch already builds, so no second copy.

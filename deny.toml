@@ -24,6 +24,10 @@ exceptions = [
   # Subtitle sync's aligner (PX-03), linked into spoolframe-media only.
   # GPL-3.0 only: AGPL-3.0 §13 and GPL-3.0 §13 let the two be combined.
   { crate = "alass-core", allow = ["GPL-3.0-only"] },
+  # UniFFI's bindgen (spoolframe-client-ffi, feature `bindgen`) parses
+  # target triples with it. Apache-2.0 with LLVM's exception, which only
+  # takes obligations away from Apache-2.0.
+  { crate = "target-lexicon", allow = ["Apache-2.0 WITH LLVM-exception"] },
 ]
 # The fuzz targets (fuzz/) are checked with fuzz/deny.toml: an exception
 # for a crate a graph lacks is a warning, so each graph names only its own.

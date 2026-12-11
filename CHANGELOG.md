@@ -34,6 +34,23 @@
   iroh::socket: Endpoint dropped without calling Endpoint::close". It
   waits 5 seconds at most: a close that takes longer is warned of and
   the endpoint dropped, and iroh may still log that error then.
+- Changed, SDK: UniFFI goes from 0.32.2 to 0.33.0. Apps regenerate
+  their Kotlin and Swift bindings with the SDK's `uniffi-bindgen`: the
+  library and bindings must be of the same UniFFI version, and bindings
+  from 0.32 fail their version check at load (UniFFI's contract version
+  goes from 30 to 33). The Kotlin package
+  (`uniffi.spoolframe_client_ffi` and the others) and the Swift modules
+  keep their names, and the types and functions apps call are
+  unchanged. Swift's public `FfiConverterType…_lower` helpers are now
+  `@Sendable`. A Kotlin call into the SDK no longer
+  makes a JNA `Structure` for its status unless the call fails. The
+  Kotlin still runs on Android 8 (API 26): it keeps an object alive
+  while its handle goes to Rust with a volatile write, not with
+  `Reference.reachabilityFence` (API 28), and it frees objects through
+  JNA's cleaner on every API level. UniFFI's fix for a panic while an
+  async call's future is dropped, which aborts the app, is not in
+  0.33.0, only in its unreleased changes; the SDK takes 0.33.1 when it
+  ships. The SDK still builds with rustc 1.98.
 
 ## 0.21.3 (2026-12-13)
 

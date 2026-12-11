@@ -1,3 +1,11 @@
+# Android 8 (API 26, the apps' minSdk): UniFFI 0.33's Kotlin otherwise
+# calls Reference.reachabilityFence, from API 28, on every object handle it
+# clones. With this it keeps the object alive with a volatile write instead,
+# and frees objects through JNA's cleaner on every API level (0.32 took the
+# platform's where it had one). Each crate's Kotlin reads its own table.
+[bindings.kotlin]
+java_8_compatible = true
+
 # The Kotlin bindings' names where UniFFI's clash with Kotlin's or JNA's
 # (spoolframe-client-ffi's tests/bindings.rs compiles them). Swift keeps
 # the Rust names. UniFFI reads each crate's own table for its items, and
@@ -9,8 +17,9 @@ PairingRefused = "PairingRefusal"
 # Swift's names where UniFFI's clash with the Apple app's or the SDKs'
 # (sf-ios). UniFFI names a type inside an Option or a list by the using
 # crate's table, so every crate's gives them all. AudioCodec and
-# Container keep theirs: UniFFI 0.32 lowers a method's receiver by the
-# Rust name, so a renamed type's wire_name() would not compile.
+# Container keep theirs: UniFFI (0.32 and 0.33) lowers a method's
+# receiver by the Rust name, so a renamed type's wire_name() would not
+# compile.
 [bindings.swift.rename]
 Quality = "PlanQuality"
 Plan = "PlaybackPlanKind"

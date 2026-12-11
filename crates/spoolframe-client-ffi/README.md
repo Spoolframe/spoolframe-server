@@ -1,7 +1,7 @@
 # spoolframe-client-ffi
 
 Spoolframe's client side for Swift (iOS, macOS, tvOS) and Kotlin
-(Android), through [UniFFI](https://mozilla.github.io/uniffi-rs/) 0.32.2:
+(Android), through [UniFFI](https://mozilla.github.io/uniffi-rs/) 0.33.0:
 `spoolframe-client-sdk` and the loopback `spoolframe-hls-bridge` as one
 library an app links. The SDK does the work; this crate exports it.
 

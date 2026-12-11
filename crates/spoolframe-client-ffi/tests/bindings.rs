@@ -14,6 +14,7 @@
 //! own binary will not do: the linker drops the metadata statics it never
 //! reads.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -82,13 +83,45 @@ fn generated(dir: &Utf8PathBuf) -> Vec<PathBuf> {
     files
 }
 
-fn generate_into(name: &str, language: TargetLanguage) -> Vec<String> {
+/// The bindings generated into a directory of their own: each file's
+/// path, by its name.
+fn generate_into(name: &str, language: TargetLanguage) -> BTreeMap<String, PathBuf> {
     let out_dir = out_dir(name);
     generate_in(&out_dir, language);
     generated(&out_dir)
-        .iter()
-        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .into_iter()
+        .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), p))
         .collect()
+}
+
+/// A type each crate exports, by its crate's module. A library built
+/// without UniFFI's scaffolding (0.33 writes it only with the
+/// `macro-scaffolding` feature) still gives every module a file, but an
+/// empty one: these say the types are in it.
+const EXPORTED: [(&str, &str); 4] = [
+    ("spoolframe_client_ffi", "SpoolClient"),
+    ("spoolframe_client_sdk", "ConnectionPath"),
+    ("spoolframe_protocol", "DeviceInfo"),
+    ("spoolframe_types", "Album"),
+];
+
+/// `source` declares `name` as one of `keywords`.
+fn declares(source: &str, keywords: &[&str], name: &str) -> bool {
+    keywords.iter().any(|keyword| {
+        source
+            .match_indices(&format!("{keyword} {name}"))
+            .any(|(at, found)| {
+                !source[at + found.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+            })
+    })
+}
+
+/// The generated file called `file`.
+fn read_generated(files: &BTreeMap<String, PathBuf>, file: &str) -> String {
+    let path = files
+        .get(file)
+        .unwrap_or_else(|| panic!("no {file} in {:?}", files.keys()));
+    std::fs::read_to_string(path).unwrap()
 }
 
 fn generate_in(out_dir: &Utf8PathBuf, language: TargetLanguage) {
@@ -143,34 +176,61 @@ fn succeeds(mut command: Command) {
 #[test]
 fn swift_bindings_are_generated_for_every_crate() {
     let files = generate_into("swift", TargetLanguage::Swift);
-    for module in [
-        "spoolframe_client_ffi",
-        "spoolframe_client_sdk",
-        "spoolframe_protocol",
-        "spoolframe_types",
-    ] {
-        for file in [
-            format!("{module}.swift"),
-            format!("{module}FFI.h"),
-            format!("{module}FFI.modulemap"),
-        ] {
-            assert!(files.contains(&file), "no {file} in {files:?}");
+    for (module, exported) in EXPORTED {
+        for file in [format!("{module}FFI.h"), format!("{module}FFI.modulemap")] {
+            assert!(files.contains_key(&file), "no {file} in {:?}", files.keys());
         }
+        let source = read_generated(&files, &format!("{module}.swift"));
+        assert!(
+            declares(&source, &["class", "struct", "enum"], exported),
+            "{module}.swift has no {exported}"
+        );
     }
 }
 
 #[test]
 fn kotlin_bindings_are_generated_for_every_crate() {
     let files = generate_into("kotlin", TargetLanguage::Kotlin);
-    for module in [
-        "spoolframe_client_ffi",
-        "spoolframe_client_sdk",
-        "spoolframe_protocol",
-        "spoolframe_types",
-    ] {
+    for (module, exported) in EXPORTED {
         let file = format!("{module}.kt");
-        assert!(files.contains(&file), "no {file} in {files:?}");
+        let source = read_generated(&files, &file);
+        assert!(
+            declares(&source, &["class", "interface"], exported),
+            "{file} has no {exported}"
+        );
     }
+}
+
+/// The Kotlin runs on Android 8 (API 26), the apps' minSdk: no call to
+/// Reference.reachabilityFence (API 28), which UniFFI 0.33 makes on every
+/// object's handle unless a crate's uniffi.toml sets `java_8_compatible`.
+/// With it set, an object's clone keeps the object alive with a volatile
+/// write instead, which SpoolClient's must show: empty bindings fail.
+#[test]
+fn kotlin_bindings_run_on_android_8() {
+    let files = generate_into("kotlin-android-8", TargetLanguage::Kotlin);
+    for (module, _) in EXPORTED {
+        let file = format!("{module}.kt");
+        let source = read_generated(&files, &file);
+        assert!(
+            !source.contains("reachabilityFence("),
+            "{file} calls Reference.reachabilityFence, from API 28"
+        );
+    }
+    let ffi = read_generated(&files, "spoolframe_client_ffi.kt");
+    let (_, class) = ffi
+        .split_once("open class SpoolClient")
+        .expect("spoolframe_client_ffi.kt has no SpoolClient");
+    let (_, clone) = class
+        .split_once("fun uniffiCloneHandle()")
+        .expect("SpoolClient has no uniffiCloneHandle");
+    let (body, _) = clone
+        .split_once("\n    }\n")
+        .expect("uniffiCloneHandle ends");
+    assert!(
+        body.contains("reachabilityFenceWorkaround = !reachabilityFenceWorkaround"),
+        "SpoolClient's clone does not keep it alive with the volatile write:\n{body}"
+    );
 }
 
 /// Every crate's Kotlin together, as an app compiles it.

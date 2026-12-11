@@ -25,8 +25,13 @@ exceptions = [
   { crate = "uniffi_internal_macros", allow = ["MPL-2.0"] },
   { crate = "uniffi_macros", allow = ["MPL-2.0"] },
   { crate = "uniffi_meta", allow = ["MPL-2.0"] },
+  { crate = "uniffi_parse_rs", allow = ["MPL-2.0"] },
   { crate = "uniffi_pipeline", allow = ["MPL-2.0"] },
   { crate = "uniffi_udl", allow = ["MPL-2.0"] },
+  # The target triple parser uniffi_bindgen reads source with (0.33,
+  # uniffi_parse_rs). Apache-2.0 with LLVM's exception, which only takes
+  # obligations away from Apache-2.0.
+  { crate = "target-lexicon", allow = ["Apache-2.0 WITH LLVM-exception"] },
 ]
 
 # Accepted advisories (PX-09 C-15, written down in PX-11 finding 39), so

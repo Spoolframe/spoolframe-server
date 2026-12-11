@@ -459,6 +459,10 @@ in {
             fi
           done
           CARGO_TARGET_DIR=target/msrv cargo check --locked "''${packages[@]}"
+          # The FFI's own uniffi-bindgen, which apps build on their build
+          # host with the same rustc: uniffi_bindgen, uniffi_parse_rs and
+          # target-lexicon, which no default feature reaches.
+          CARGO_TARGET_DIR=target/msrv cargo check --locked -p spoolframe-client-ffi --features bindgen --bin uniffi-bindgen
         '';
       };
       # JUnit (nextest's ci profile) at target/nextest/ci/junit.xml and lcov
