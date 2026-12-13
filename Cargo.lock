@@ -7372,7 +7372,7 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-admin-api"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "jsonrpsee",
  "serde",
@@ -7382,7 +7382,7 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-catalog"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -7394,7 +7394,7 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-client-ffi"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "async-trait",
  "camino",
@@ -7415,7 +7415,7 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-client-sdk"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "anyhow",
  "argon2",
@@ -7456,7 +7456,7 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-federation"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "async-trait",
  "iroh",
@@ -7470,7 +7470,7 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-hls-bridge"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -7488,7 +7488,7 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-media"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "alass-core",
  "async-trait",
@@ -7514,7 +7514,7 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-plex"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -7539,7 +7539,7 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-policy"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "serde",
  "spoolframe-protocol",
@@ -7548,7 +7548,7 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-probe"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -7566,7 +7566,7 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-protocol"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -7588,7 +7588,7 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-server"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "anyhow",
  "argon2",
@@ -7669,7 +7669,7 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-telemetry"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -7695,7 +7695,7 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-test-dir"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "tmpdir",
  "tokio",
@@ -7703,7 +7703,7 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-types"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -7713,7 +7713,7 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-web"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "dioxus",
  "dioxus-fullstack",
