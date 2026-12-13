@@ -112,7 +112,7 @@ async fn the_same_picture_twice_is_one_file_and_a_sweep_keeps_what_is_used() {
     assert_eq!(covers.sweep(&used).await.unwrap(), 1);
     assert!(covers.has(&first).await);
     assert!(!covers.has(&other).await);
-    covers.remove(&first).await;
+    covers.remove(&first, covers.refs().await).await;
     assert!(!covers.has(&first).await);
 }
 

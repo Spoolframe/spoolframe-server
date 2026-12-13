@@ -252,7 +252,7 @@ const MOST_MOSAICS: usize = 4096;
 const MOSAIC_LOOKUPS: usize = 16;
 
 /// Each playlist's picture as last worked out, by playlist, revision and
-/// viewer.
+/// viewer, with the sources hidden from them.
 type Mosaics = parking_lot::Mutex<
     std::collections::HashMap<(String, u64, String), (std::time::Instant, ArtworkId)>,
 >;
@@ -474,6 +474,9 @@ enum Resolved {
     },
     /// In a library not served now: not shown, kept.
     Hidden,
+    /// Not under its key, which holds an item of another kind now, nor
+    /// found by its ids: not shown, kept, as nothing says it left.
+    Lost,
     /// Gone from the library: dropped.
     Gone,
 }
@@ -1028,12 +1031,23 @@ impl Playlists {
             .filter(|id| !listed.contains_key(id))
             .collect();
         let files = &self.catalog.items_with_files(&ids).await;
+        let added = &self.store.playlist_entries_ids(&row.id).await?;
         let resolved: Vec<(EntryRow, Resolved)> = stream::iter(stored)
             .map(|entry| async move {
                 // What is not answered for is what needs care: moved, gone,
-                // not served, a paired server's.
+                // not served, a paired server's; and a key that holds
+                // another item now.
                 let id = entry.media_id.parse::<MediaId>().ok();
-                let resolved = match id.as_ref().map(|id| (listed.get(id), files.get(id))) {
+                let added = added.get(&entry.entry_id).map_or(&[][..], Vec::as_slice);
+                let found = id.as_ref().map(|id| {
+                    (
+                        listed.get(id).filter(|item| !another_item(added, item)),
+                        files
+                            .get(id)
+                            .filter(|file| !another_item(added, &file.item)),
+                    )
+                });
+                let resolved = match found {
                     Some((Some(&item), _)) => Resolved::Here {
                         item: item.clone(),
                         markers: Vec::new(),
@@ -1079,7 +1093,7 @@ impl Playlists {
                     }
                     (item, unavailable)
                 }
-                Resolved::Hidden => continue,
+                Resolved::Hidden | Resolved::Lost => continue,
                 Resolved::Gone => {
                     gone.push(entry.entry_id);
                     continue;
@@ -1122,11 +1136,24 @@ impl Playlists {
                     found.markers
                 },
             }),
-            Ok((found, Reach::Here)) => Ok(Resolved::Here {
-                unavailable: self.unavailable(&id).await?,
-                item: found.item,
-                markers: found.markers,
-            }),
+            Ok((found, Reach::Here)) => {
+                let ids = self.store.playlist_entry_ids(entry.entry_id).await?;
+                // Ids that differ only move an entry, never drop it: an
+                // agent's move or a Fix Match gives the same item ids it
+                // shares none of with those it was added with, and its
+                // own are then found nowhere else.
+                if another_item(&ids, &found.item) {
+                    match self.relocated(&id, ids).await? {
+                        Resolved::Gone => {}
+                        elsewhere => return Ok(elsewhere),
+                    }
+                }
+                Ok(Resolved::Here {
+                    unavailable: self.unavailable(&id).await?,
+                    item: found.item,
+                    markers: found.markers,
+                })
+            }
             // All's entries are worked out from the catalog and keep no
             // stable ids to follow.
             Err(CatalogError::NotFound(_) | CatalogError::ForeignId(_))
@@ -1136,21 +1163,49 @@ impl Playlists {
             }
             Err(CatalogError::NotFound(_) | CatalogError::ForeignId(_)) => {
                 let ids = self.store.playlist_entry_ids(entry.entry_id).await?;
-                let Some(to) = self.catalog.find_external(id.kind(), &ids).await? else {
-                    return Ok(Resolved::Gone);
-                };
-                match self.catalog.item(&to).await {
-                    Ok(found) => Ok(Resolved::Moved {
-                        unavailable: self.unavailable(&to).await?,
-                        item: found.item,
-                        markers: found.markers,
-                        to,
-                    }),
-                    Err(CatalogError::NotFound(_)) => Ok(Resolved::Gone),
-                    Err(CatalogError::NotServed(_)) => Ok(Resolved::Hidden),
-                    Err(e) => Err(e.into()),
-                }
+                self.relocated(&id, ids).await
             }
+            Err(CatalogError::NotServed(_)) => Ok(Resolved::Hidden),
+            // Plex's keys are one sequence for all kinds, and an item of
+            // another kind under the key is read as a reply that is not
+            // the item: its ids, which are asked for this kind only, tell
+            // the two apart. One entry's key is not the page's failure.
+            Err(e @ CatalogError::Backend { .. }) => match self.catalog.external_ids(&id).await {
+                Err(CatalogError::NotFound(_)) if entry.entry_id >= policy::ALL_ENTRIES => {
+                    Ok(Resolved::Gone)
+                }
+                Err(CatalogError::NotFound(_)) => {
+                    let ids = self.store.playlist_entry_ids(entry.entry_id).await?;
+                    match self.relocated(&id, ids).await? {
+                        Resolved::Gone => Ok(Resolved::Lost),
+                        elsewhere => Ok(elsewhere),
+                    }
+                }
+                _ => Err(e.into()),
+            },
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Where the item an entry was added with is now, its key `id` not
+    /// holding it any more: found by `ids`, its stable ids then.
+    async fn relocated(&self, id: &MediaId, ids: Vec<String>) -> Result<Resolved, PlaylistsError> {
+        // On the whole catalog, on purpose: whether the item left is
+        // everyone's question, and dropping the entry is everyone's loss.
+        // One only hidden from this reader has not left; `item` below
+        // says it is not served to them.
+        let found = crate::catalog::scope::whole(self.catalog.find_external(id.kind(), &ids));
+        let Some(to) = found.await? else {
+            return Ok(Resolved::Gone);
+        };
+        match self.catalog.item(&to).await {
+            Ok(found) => Ok(Resolved::Moved {
+                unavailable: self.unavailable(&to).await?,
+                item: found.item,
+                markers: found.markers,
+                to,
+            }),
+            Err(CatalogError::NotFound(_)) => Ok(Resolved::Gone),
             Err(CatalogError::NotServed(_)) => Ok(Resolved::Hidden),
             Err(e) => Err(e.into()),
         }
@@ -2519,11 +2574,13 @@ impl Playlists {
     )]
     async fn mosaic(&self, actor: &Actor, row: &PlaylistRow) -> Result<ArtworkId, PlaylistsError> {
         // A viewer's mosaic has a paired server's covers only when they
-        // see its items (P8-03).
+        // see its items (P8-03), and none of the sources hidden from them
+        // now: a library hidden since is out of it at once.
         let viewer = format!(
-            "{}{}",
+            "{}{} {}",
             actor.principal,
-            if actor.federated { " federated" } else { "" }
+            if actor.federated { " federated" } else { "" },
+            crate::catalog::scope::key_now()
         );
         let key = (row.id.clone(), row.revision, viewer);
         if let Some((at, id)) = self.mosaics.lock().get(&key)
@@ -2622,8 +2679,18 @@ impl Playlists {
         let covers = self.covers.as_ref().ok_or_else(|| {
             PlaylistsError::Unavailable("this server keeps no playlist covers".into())
         })?;
-        let art = covers.ingest(bytes).await?;
-        self.put_art(actor, id, Some(art)).await
+        let decoded = covers.decode(bytes).await?;
+        self.put_art(actor, id, Some(&decoded)).await
+    }
+
+    /// A turn to read an upload's picture ([`Covers::upload_turn`]):
+    /// taken by the transports after [`Self::may_set_art`] and before the
+    /// picture is read, held through [`Self::set_art`].
+    pub async fn upload_turn(&self) -> Result<tokio::sync::SemaphorePermit<'_>, PlaylistsError> {
+        let covers = self.covers.as_ref().ok_or_else(|| {
+            PlaylistsError::Unavailable("this server keeps no playlist covers".into())
+        })?;
+        Ok(covers.upload_turn().await?)
     }
 
     /// Take playlist `id`'s uploaded cover away: its mosaic again.
@@ -2645,10 +2712,26 @@ impl Playlists {
         &self,
         actor: &Actor,
         id: &str,
-        art: Option<ArtworkId>,
+        art: Option<&crate::covers::Decoded>,
     ) -> Result<PlaylistSummary, PlaylistsError> {
-        let art = art.map(|a| a.to_string());
-        let (revision, had) = self.store.set_playlist_art(id, art.as_deref()).await?;
+        let (revision, had, art) = {
+            let _refs = match &self.covers {
+                Some(covers) => Some(covers.refs().await),
+                None => None,
+            };
+            let art = match (art, &self.covers) {
+                (Some(art), Some(covers)) => Some(
+                    covers
+                        .keep_decoded(art)
+                        .await
+                        .map_err(PlaylistsError::Io)?
+                        .to_string(),
+                ),
+                _ => None,
+            };
+            let (revision, had) = self.store.set_playlist_art(id, art.as_deref()).await?;
+            (revision, had, art)
+        };
         if had != art {
             self.let_go_of(had.as_deref()).await;
         }
@@ -2666,10 +2749,11 @@ impl Playlists {
         let (Some(art), Some(covers)) = (art, &self.covers) else {
             return;
         };
+        let refs = covers.refs().await;
         match self.store.playlist_art_used(art).await {
             Ok(false) => {
                 if let Ok(id) = art.parse() {
-                    covers.remove(&id).await;
+                    covers.remove(&id, refs).await;
                 }
             }
             Ok(true) => {}
@@ -2698,6 +2782,7 @@ impl Playlists {
         let Some(covers) = &self.covers else {
             return Ok(0);
         };
+        let _refs = covers.refs().await;
         let used = self.store.playlist_art_in_use().await?;
         covers.sweep(&used).await.map_err(PlaylistsError::Io)
     }
@@ -2871,6 +2956,24 @@ fn tracks_of(children: Vec<Item>) -> Vec<Item> {
     // catalogs, which list them as they like.
     tracks.sort_by_key(crate::catalog::album_order);
     tracks
+}
+
+/// Whether `item`, found under an entry's key, is another item than the
+/// one added with stable ids `added`: both have stable ids and share none,
+/// a legacy agent's id taken as the new agents' it names. Plex's keys are
+/// one sequence, and a rebuilt PMS gives an item's old key to another;
+/// without ids to tell by, the key is taken at its word.
+fn another_item(added: &[String], item: &Item) -> bool {
+    let now = item.merge().map_or(&[][..], |m| m.external_ids.as_slice());
+    let added: Vec<_> = added
+        .iter()
+        .map(|id| spoolframe_plex::normalized_guid(id))
+        .collect();
+    !added.is_empty()
+        && !now.is_empty()
+        && !now
+            .iter()
+            .any(|id| added.contains(&spoolframe_plex::normalized_guid(id)))
 }
 
 /// The entry `item` makes.

@@ -50,6 +50,13 @@ const TILE_SIDE: u32 = 1024;
 /// [`DecodeLimits::DEFAULT`]'s memory.
 const DECODES: usize = 2;
 
+/// Uploads held at once, from the first byte of the picture read off
+/// the connection to the cover kept: each up to the protocol's
+/// `MAX_ART_BYTES`, so this many bound what uploads hold in memory. Two
+/// decoding and two read and waiting for a decoder; any more wait
+/// before their pictures are read ([`Covers::upload_turn`]).
+pub const UPLOADS: usize = DECODES * 2;
+
 /// The longest mosaic key read: four artwork ids, each a path or so.
 const MAX_MOSAIC_KEY: usize = 4096;
 
@@ -91,6 +98,32 @@ pub struct Covers {
     ffmpeg: Tool,
     limits: DecodeLimits,
     decodes: tokio::sync::Semaphore,
+    uploads: tokio::sync::Semaphore,
+    /// Held across a cover's file being kept and a playlist taking it,
+    /// and across finding a cover unused and deleting its file
+    /// ([`Self::refs`]). Shared, so an unlink under way holds it to the
+    /// end, however soon who asked for it stops waiting.
+    refs: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// Where a test holds a cover's unlink, once it is under way.
+    #[cfg(test)]
+    pub(crate) unlink_pause: parking_lot::Mutex<Option<UnlinkPause>>,
+}
+
+/// A test's hold on an unlink under way: told when it is reached, it
+/// waits for `go` before the file is deleted.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct UnlinkPause {
+    pub reached: tokio::sync::oneshot::Sender<()>,
+    pub go: std::sync::mpsc::Receiver<()>,
+}
+
+/// An upload decoded, as a JPEG of the server's, not kept yet
+/// ([`Covers::keep_decoded`]).
+#[derive(Debug)]
+pub struct Decoded {
+    hash: String,
+    jpeg: Vec<u8>,
 }
 
 impl Covers {
@@ -103,6 +136,10 @@ impl Covers {
             ffmpeg,
             limits: DecodeLimits::DEFAULT,
             decodes: tokio::sync::Semaphore::new(DECODES),
+            uploads: tokio::sync::Semaphore::new(UPLOADS),
+            refs: std::sync::Arc::default(),
+            #[cfg(test)]
+            unlink_pause: parking_lot::Mutex::default(),
         }
     }
 
@@ -121,6 +158,36 @@ impl Covers {
     /// decoded, past the size limits; decoded by a confined ffmpeg; its
     /// centre square, at most [`SIDE`], written as a JPEG of the server's.
     pub async fn ingest(&self, bytes: &[u8]) -> Result<ArtworkId, CoverError> {
+        let decoded = self.decode(bytes).await?;
+        Ok(self.keep_decoded(&decoded).await?)
+    }
+
+    /// A turn to read an upload's picture and keep it: taken before the
+    /// first byte of it is read, held until it is kept or refused, so at
+    /// most [`UPLOADS`] pictures are held in memory at once.
+    pub async fn upload_turn(&self) -> Result<tokio::sync::SemaphorePermit<'_>, CoverError> {
+        self.uploads
+            .acquire()
+            .await
+            .map_err(|e| CoverError::Io(std::io::Error::other(e)))
+    }
+
+    /// Who keeps a cover for a playlist, or deletes one no playlist has,
+    /// holds this throughout: a cover's last playlist letting go of it
+    /// does not delete the file another playlist has just been given.
+    pub async fn refs(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.refs.clone().lock_owned().await
+    }
+
+    /// Cover `decoded` kept: its id. Under [`Self::refs`], with the
+    /// playlist given it.
+    pub async fn keep_decoded(&self, decoded: &Decoded) -> std::io::Result<ArtworkId> {
+        self.keep(&decoded.hash, &decoded.jpeg).await?;
+        Ok(cover_id(&decoded.hash))
+    }
+
+    /// [`Self::ingest`] but the keeping.
+    pub async fn decode(&self, bytes: &[u8]) -> Result<Decoded, CoverError> {
         let header = picture::check(bytes)?;
         let _turn = self
             .decodes
@@ -147,8 +214,7 @@ impl Covers {
             .await
             .map_err(|e| CoverError::Io(std::io::Error::other(e)))??;
         let hash = blake3::hash(&jpeg).to_hex()[..32].to_owned();
-        self.keep(&hash, &jpeg).await?;
-        Ok(cover_id(&hash))
+        Ok(Decoded { hash, jpeg })
     }
 
     /// Write cover `hash` unless it is there: whole or not at all.
@@ -188,12 +254,30 @@ impl Covers {
         }
     }
 
-    /// Delete cover `id`'s file: no playlist uses it any more.
-    pub async fn remove(&self, id: &ArtworkId) {
+    /// Delete cover `id`'s file: no playlist uses it any more, as found
+    /// under `refs`, which is held until the file is gone. The unlink is
+    /// not cancelled with the call: a request dropped while it runs (a
+    /// timeout) would let go of `refs` with the file still there, and
+    /// whoever keeps the same picture next would take it as kept.
+    pub async fn remove(&self, id: &ArtworkId, refs: tokio::sync::OwnedMutexGuard<()>) {
         let Some(Local::Cover(hash)) = local(id) else {
             return;
         };
-        match tokio::fs::remove_file(self.path(&hash)).await {
+        let path = self.path(&hash);
+        #[cfg(test)]
+        let pause = self.unlink_pause.lock().take();
+        let unlinked = tokio::task::spawn_blocking(move || {
+            let _refs = refs;
+            #[cfg(test)]
+            if let Some(pause) = pause {
+                let _ = pause.reached.send(());
+                let _ = pause.go.recv();
+            }
+            std::fs::remove_file(path)
+        })
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+        match unlinked {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {

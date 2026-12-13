@@ -983,9 +983,8 @@ impl PlexCatalog {
             let (answered, requests) = reader.metadata_batches(&missed).await?;
             let mut read = Vec::new();
             for (call, container) in answered {
-                let listed = container.library_section_id.clone();
                 for m in &container.metadata {
-                    let section = m.library_section_id.as_ref().or(listed.as_ref()).cloned();
+                    let section = container.section_of(m).cloned();
                     let item = convert::item(m).map_err(|e| reader.converted(&call, e));
                     if let Ok(item) = &item {
                         reader.items.keep(began, section.clone(), item);

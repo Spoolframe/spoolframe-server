@@ -324,6 +324,216 @@ async fn an_entry_follows_its_item_to_a_new_key() {
     assert_eq!(after[1].entry, entries[1].entry);
 }
 
+/// An entry whose item moved to a library hidden from one reader is
+/// not gone: that reader's read leaves it for those who see it.
+#[tokio::test]
+async fn an_entry_moved_out_of_a_readers_sight_is_kept_for_the_rest() {
+    let h = harness("relink-hidden").await;
+    let list = h
+        .make(
+            &h.alice,
+            EPISODES,
+            Visibility::Shared {
+                with: vec![share(&h.bob, false)],
+            },
+        )
+        .await;
+    h.edit(
+        &h.alice,
+        &list,
+        vec![add(episode("12")), add(episode("13"))],
+    )
+    .await;
+    let new = h.catalog.rekey(&episode("12"), "912");
+    let hidden = LibraryId::new(Namespace::Plex, "9").unwrap();
+    h.catalog.move_to(&new, hidden.clone());
+    let bobs = crate::catalog::scope::within([hidden].into(), h.items(&h.bob, &list)).await;
+    assert_eq!(bobs, ["plex:episode:13"]);
+    assert_eq!(
+        h.items(&h.alice, &list).await,
+        ["plex:episode:912", "plex:episode:13"]
+    );
+}
+
+/// A key the catalog gave another item since (a rebuilt PMS) is not
+/// that item: the entry follows its own item to the key it has now,
+/// whether the catalog answers for its entries at one go or each alone.
+#[tokio::test]
+async fn an_entry_whose_key_holds_another_item_now_follows_its_own() {
+    for many in [false, true] {
+        let h = harness(&format!("reused-key-{many}")).await;
+        if many {
+            h.catalog.answer_many();
+        }
+        let list = h
+            .make(
+                &h.alice,
+                Kinds {
+                    movies: true,
+                    ..EPISODES
+                },
+                Visibility::Personal,
+            )
+            .await;
+        h.edit(&h.alice, &list, vec![add(movie().id().clone())])
+            .await;
+        let new = h.catalog.rekey(movie().id(), "901");
+        h.catalog.set_old_key(
+            movie().id(),
+            OldKey::AnotherItem(vec!["test://another-film".into()]),
+        );
+        let page = h.playlists.get(&h.alice, &list, 0, 10).await.unwrap();
+        let shown: Vec<_> = page
+            .entries
+            .iter()
+            .map(|e| (e.item.id().to_string(), e.item.title().to_owned()))
+            .collect();
+        assert_eq!(
+            shown,
+            [(new.to_string(), "Alien".to_owned())],
+            "many: {many}"
+        );
+    }
+}
+
+/// A playlist of the film, added while its key holds an item with the
+/// stable ids `then`, read once the key holds one with `now`: the ids
+/// left in the playlist, for each way the catalog answers.
+async fn read_after_ids_change(test: &str, then: &[&str], now: &[&str]) -> Vec<Vec<String>> {
+    let mut read = Vec::new();
+    for many in [false, true] {
+        let h = harness(&format!("{test}-{many}")).await;
+        if many {
+            h.catalog.answer_many();
+        }
+        let list = h
+            .make(
+                &h.alice,
+                Kinds {
+                    movies: true,
+                    ..EPISODES
+                },
+                Visibility::Personal,
+            )
+            .await;
+        let ids = |ids: &[&str]| ids.iter().map(|&id| id.to_owned()).collect();
+        h.catalog
+            .set_old_key(movie().id(), OldKey::AnotherItem(ids(then)));
+        h.edit(&h.alice, &list, vec![add(movie().id().clone())])
+            .await;
+        h.catalog
+            .set_old_key(movie().id(), OldKey::AnotherItem(ids(now)));
+        read.push(h.items(&h.alice, &list).await);
+    }
+    read
+}
+
+/// Plex's move from its legacy agents gives a film new GUIDs and drops
+/// the old one: the same film under the same key, kept.
+#[tokio::test]
+async fn an_entry_whose_item_moved_to_plexs_new_agent_is_kept() {
+    let read = read_after_ids_change(
+        "agent-migrated",
+        &["com.plexapp.agents.imdb://tt0078748?lang=en"],
+        &["plex://movie/5d7768", "imdb://tt0078748"],
+    )
+    .await;
+    assert_eq!(read, [["plex:movie:1"], ["plex:movie:1"]]);
+}
+
+/// A Fix Match gives the item under the key ids it shares none of with
+/// the ones it was added with, and the catalog finds no item by those:
+/// nothing says the entry's item left, so it is kept.
+#[tokio::test]
+async fn an_entry_whose_item_was_matched_again_is_kept() {
+    let read = read_after_ids_change(
+        "fix-match",
+        &["plex://movie/5d7768", "imdb://tt0078748"],
+        &["plex://movie/5d7769", "imdb://tt0090605"],
+    )
+    .await;
+    assert_eq!(read, [["plex:movie:1"], ["plex:movie:1"]]);
+}
+
+/// An id of one of Plex's legacy agents is the same item as the new
+/// agents' id it names.
+#[test]
+fn a_legacy_agents_id_names_the_same_item_as_the_new_agents() {
+    let with_ids = |ids: &[&str]| {
+        let Item::Movie(m) = movie() else {
+            unreachable!()
+        };
+        Item::Movie(spoolframe_types::Movie {
+            merge: spoolframe_types::MergeFacts {
+                external_ids: ids.iter().map(|&id| id.to_owned()).collect(),
+                ..m.merge
+            },
+            ..m
+        })
+    };
+    let pairs = [
+        (
+            "com.plexapp.agents.imdb://tt0078748?lang=en",
+            "imdb://tt0078748",
+        ),
+        ("com.plexapp.agents.themoviedb://348?lang=en", "tmdb://348"),
+        (
+            "com.plexapp.agents.thetvdb://121361?lang=en",
+            "tvdb://121361",
+        ),
+    ];
+    let other: Vec<_> = pairs
+        .iter()
+        .filter(|(then, now)| another_item(&[(*then).to_owned()], &with_ids(&[now])))
+        .collect();
+    assert!(other.is_empty(), "{other:?}");
+}
+
+/// A legacy episode id that names its show with the episode as a
+/// fragment is that episode's alone: another episode of the show under
+/// the entry's key is another item.
+#[test]
+fn another_episode_of_the_show_is_another_item() {
+    let Item::Movie(m) = movie() else {
+        unreachable!()
+    };
+    let now = Item::Movie(spoolframe_types::Movie {
+        merge: spoolframe_types::MergeFacts {
+            external_ids: vec!["com.plexapp.agents.thetvdb://121361?lang=en#s1e3".to_owned()],
+            ..m.merge
+        },
+        ..m
+    });
+    let added = ["com.plexapp.agents.thetvdb://121361?lang=en#s1e2".to_owned()];
+    assert!(another_item(&added, &now));
+}
+
+/// An episode's key that holds a film now (a rebuilt PMS) neither fails
+/// the page nor loses the entry: it follows its episode to the episode's
+/// new key, or, while that is not found, is kept out of sight.
+#[tokio::test]
+async fn an_entry_whose_key_holds_another_kind_now_follows_its_own() {
+    for many in [false, true] {
+        let h = harness(&format!("reused-kind-{many}")).await;
+        if many {
+            h.catalog.answer_many();
+        }
+        let list = h.make(&h.alice, EPISODES, Visibility::Personal).await;
+        h.edit(&h.alice, &list, vec![add(episode("12"))]).await;
+        let new = h.catalog.rekey(&episode("12"), "912");
+        h.catalog.not_yet(&new);
+        h.catalog.set_old_key(&episode("12"), OldKey::AnotherKind);
+        let page = h.playlists.get(&h.alice, &list, 0, 10).await;
+        assert!(page.unwrap().entries.is_empty(), "many: {many}");
+        h.catalog.gain(&new);
+        assert_eq!(
+            h.items(&h.alice, &list).await,
+            [new.to_string()],
+            "many: {many}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_catalog_that_cannot_be_asked_drops_nothing() {
     let h = harness("unreachable").await;

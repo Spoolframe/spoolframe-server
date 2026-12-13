@@ -827,14 +827,10 @@ impl PlexCatalog {
             }
         };
         let asked: HashSet<&MediaId> = ids.iter().collect();
-        let (section, title) = (
-            &container.library_section_id,
-            &container.library_section_title,
-        );
+        let title = &container.library_section_title;
         let mut found = Vec::with_capacity(container.metadata.len());
         for m in &container.metadata {
-            // The reply's own section is its first item's alone.
-            if !self.serves(m.library_section_id.as_ref().or(section.as_ref())) {
+            if !self.serves(container.section_of(m)) {
                 continue;
             }
             let Ok(mut item) = convert::item(m) else {
@@ -966,13 +962,7 @@ impl PlexCatalog {
             .metadata
             .iter()
             .filter(|m| convert::is_modelled(&m.kind))
-            .filter(|m| {
-                self.serves(
-                    m.library_section_id
-                        .as_ref()
-                        .or(container.library_section_id.as_ref()),
-                )
-            })
+            .filter(|m| self.serves(container.section_of(m)))
             .map(|m| convert::item(m).map(|item| (m.added_at, item)))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| self.converted(&call, e))?;

@@ -5,7 +5,9 @@
 //! tools call, with the session user as the [`Actor`]. Who may do what is
 //! decided there, never here: an admin's rights over server-wide
 //! playlists come with `Actor::admin`, read from the user's role at each
-//! call, so there is no `admin.*` twin of any of them.
+//! call, so there is no `admin.*` twin of any of them. Each reads the
+//! catalog as the client protocol serves the user's apps: without the
+//! sources hidden from them ([`AdminApi::as_seen_by`], P9-12).
 
 use jsonrpsee::core::RpcResult;
 use jsonrpsee::types::ErrorObjectOwned;
@@ -41,10 +43,22 @@ impl AdminApi {
             })
     }
 
+    /// `f`, every catalog read it makes leaving out the sources hidden
+    /// from `user` (P9-12), as their apps' requests do: the items, and the
+    /// posters a mosaic is made of, of a source they do not see.
+    async fn as_seen_by<F: std::future::Future>(&self, user: &ApiSessionUser, f: F) -> F::Output {
+        let hidden = self
+            .library
+            .as_ref()
+            .map(|library| library.sharing.hidden_from(&actor(user)))
+            .unwrap_or_default();
+        crate::catalog::scope::within(hidden, f).await
+    }
+
     pub(super) async fn my_playlists(&self, user: ApiSessionUser) -> RpcResult<Vec<PlaylistInfo>> {
+        let playlists = self.playlists_service()?;
         let (mut list, _notes) = self
-            .playlists_service()?
-            .list(&actor(&user))
+            .as_seen_by(&user, playlists.list(&actor(&user)))
             .await
             .map_err(playlists_error)?;
         // Pin notes are the apps' to show (Pinned is theirs): the web UI
@@ -69,9 +83,9 @@ impl AdminApi {
         offset: u32,
         limit: u32,
     ) -> RpcResult<PlaylistDetail> {
+        let playlists = self.playlists_service()?;
         let page = self
-            .playlists_service()?
-            .get(&actor(&user), id, offset, limit)
+            .as_seen_by(&user, playlists.get(&actor(&user), id, offset, limit))
             .await
             .map_err(playlists_error)?;
         Ok(PlaylistDetail {
@@ -97,13 +111,16 @@ impl AdminApi {
         user: ApiSessionUser,
         playlist: NewPlaylist,
     ) -> RpcResult<PlaylistInfo> {
+        let playlists = self.playlists_service()?;
         let made = self
-            .playlists_service()?
-            .create(
-                &actor(&user),
-                &playlist.name,
-                kinds(playlist.kinds),
-                visibility(playlist.sharing),
+            .as_seen_by(
+                &user,
+                playlists.create(
+                    &actor(&user),
+                    &playlist.name,
+                    kinds(playlist.kinds),
+                    visibility(playlist.sharing),
+                ),
             )
             .await
             .map_err(playlists_error)?;
@@ -121,9 +138,9 @@ impl AdminApi {
             kinds: changes.kinds.map(kinds),
             visibility: changes.sharing.map(visibility),
         };
+        let playlists = self.playlists_service()?;
         let updated = self
-            .playlists_service()?
-            .update(&actor(&user), id, update)
+            .as_seen_by(&user, playlists.update(&actor(&user), id, update))
             .await
             .map_err(playlists_error)?;
         Ok(info(&updated))
@@ -140,8 +157,8 @@ impl AdminApi {
             .into_iter()
             .map(edit)
             .collect::<RpcResult<Vec<PlaylistEdit>>>()?;
-        self.playlists_service()?
-            .edit(&actor(&user), id, revision, edits)
+        let playlists = self.playlists_service()?;
+        self.as_seen_by(&user, playlists.edit(&actor(&user), id, revision, edits))
             .await
             .map(|(revision, _)| revision)
             .map_err(playlists_error)
@@ -160,9 +177,11 @@ impl AdminApi {
             .collect::<RpcResult<Vec<MediaId>>>()?;
         let playlists = self.playlists_service()?;
         let liked = if like {
-            playlists.like(&actor(&user), &items).await
+            self.as_seen_by(&user, playlists.like(&actor(&user), &items))
+                .await
         } else {
-            playlists.unlike(&actor(&user), &items).await
+            self.as_seen_by(&user, playlists.unlike(&actor(&user), &items))
+                .await
         };
         Ok(info(&liked.map_err(playlists_error)?))
     }
@@ -173,9 +192,9 @@ impl AdminApi {
         user: ApiSessionUser,
         id: &str,
     ) -> RpcResult<PlaylistInfo> {
+        let playlists = self.playlists_service()?;
         let after = self
-            .playlists_service()?
-            .remove_art(&actor(&user), id)
+            .as_seen_by(&user, playlists.remove_art(&actor(&user), id))
             .await
             .map_err(playlists_error)?;
         Ok(info(&after))
@@ -190,9 +209,9 @@ impl AdminApi {
         bytes: &[u8],
     ) -> RpcResult<PlaylistInfo> {
         let (_, user) = self.caller(ext).await?;
+        let playlists = self.playlists_service()?;
         let after = self
-            .playlists_service()?
-            .set_art(&actor(&user), id, bytes)
+            .as_seen_by(&user, playlists.set_art(&actor(&user), id, bytes))
             .await
             .map_err(playlists_error)?;
         Ok(info(&after))
@@ -213,6 +232,14 @@ impl AdminApi {
             .map_err(playlists_error)
     }
 
+    /// A turn to read an upload's picture ([`Playlists::upload_turn`]).
+    pub(crate) async fn playlist_upload_turn(&self) -> RpcResult<tokio::sync::SemaphorePermit<'_>> {
+        self.playlists_service()?
+            .upload_turn()
+            .await
+            .map_err(playlists_error)
+    }
+
     /// Playlist `id`'s picture at `size`, for the caller in `ext` who
     /// sees it (PX-53), and its artwork id.
     pub(crate) async fn playlist_art_image(
@@ -222,22 +249,27 @@ impl AdminApi {
         size: spoolframe_protocol::ArtworkSize,
     ) -> RpcResult<(String, crate::artwork::Artwork)> {
         let (_, user) = self.caller(ext).await?;
-        let art = self
-            .playlists_service()?
-            .art(&actor(&user), id)
-            .await
-            .map_err(playlists_error)?;
+        let playlists = self.playlists_service()?;
         let Some(cache) = &self.artwork else {
             return Err(error(
                 error_code::NOT_CONFIGURED,
                 "this server serves no artwork",
             ));
         };
-        let image = cache.get(&art, size).await.map_err(|e| match e {
-            crate::artwork::ArtworkError::Catalog(e) => super::catalog::catalog_error(e),
-            other => internal(other),
-        })?;
-        Ok((art.to_string(), image))
+        // Both the picture chosen and its pixels as the user's apps get
+        // them: a mosaic's parts are read through the catalog too.
+        self.as_seen_by(&user, async {
+            let art = playlists
+                .art(&actor(&user), id)
+                .await
+                .map_err(playlists_error)?;
+            let image = cache.get(&art, size).await.map_err(|e| match e {
+                crate::artwork::ArtworkError::Catalog(e) => super::catalog::catalog_error(e),
+                other => internal(other),
+            })?;
+            Ok((art.to_string(), image))
+        })
+        .await
     }
 
     pub(super) async fn delete_playlist(&self, user: ApiSessionUser, id: &str) -> RpcResult<()> {
@@ -277,7 +309,10 @@ impl AdminApi {
                 "this server does not link Plex accounts",
             ));
         };
-        let done = plex_import::import(playlists, sync, &actor(&user), user.user, dry_run)
+        let who = actor(&user);
+        let importing = plex_import::import(playlists, sync, &who, user.user, dry_run);
+        let done = self
+            .as_seen_by(&user, importing)
             .await
             .map_err(|e| match e {
                 ImportError::NotLinked => {
@@ -314,7 +349,7 @@ impl AdminApi {
 }
 
 /// The session's user, with their rights now.
-fn actor(user: &ApiSessionUser) -> Actor {
+pub(super) fn actor(user: &ApiSessionUser) -> Actor {
     Actor {
         principal: Principal::LocalUser(user.user),
         admin: user.role.is_admin(),

@@ -1544,6 +1544,68 @@ async fn items_not_served_or_of_another_kind_now_are_left_out_of_many() {
     );
 }
 
+/// A reply's own section is its first item's: an item of many that
+/// does not name its section is not taken to be in the first one's.
+#[tokio::test]
+async fn an_item_of_many_without_its_own_section_is_not_served_by_the_first_s() {
+    let server = MockServer::start().await;
+    let mut unnamed = track_at("2", 7, "Other", "/plex/a.flac");
+    unnamed.as_object_mut().unwrap().remove("librarySectionID");
+    unnamed
+        .as_object_mut()
+        .unwrap()
+        .remove("librarySectionTitle");
+    Mock::given(path("/library/metadata/1,2"))
+        .respond_with(items_reply(
+            12,
+            "Music",
+            &[track_at("1", 12, "Music", "/plex/a.flac"), unnamed],
+        ))
+        .mount(&server)
+        .await;
+    let found = catalog(&server)
+        .serving(Some(["12".to_owned()].into()))
+        .items_with_files(&["1", "2"].map(|key| id(MediaKind::Track, key)))
+        .await;
+    assert_eq!(
+        found.keys().collect::<Vec<_>>(),
+        [&id(MediaKind::Track, "1")]
+    );
+}
+
+/// Recently added lists every section: one that does not name its own
+/// is not taken to be in the first item's.
+#[tokio::test]
+async fn a_recently_added_item_without_its_own_section_is_not_served() {
+    let server = MockServer::start().await;
+    let film = |key: &str, section: Option<u32>| {
+        let mut m = serde_json::json!({
+            "ratingKey": key,
+            "key": format!("/library/metadata/{key}"),
+            "type": "movie",
+            "title": format!("Film {key}"),
+            "addedAt": 1_790_839_616,
+        });
+        if let Some(section) = section {
+            m["librarySectionID"] = section.into();
+        }
+        m
+    };
+    Mock::given(path("/library/recentlyAdded"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "MediaContainer": {
+                "size": 2,
+                "librarySectionID": 1,
+                "Metadata": [film("1", Some(1)), film("2", None)],
+            }
+        })))
+        .mount(&server)
+        .await;
+    let items = serving(&server, &["1"]).recently_added(5).await.unwrap();
+    let keys: Vec<&str> = items.iter().map(|i| i.id().key()).collect();
+    assert_eq!(keys, ["1"]);
+}
+
 /// A PMS that does not answer says nothing of any of them.
 #[tokio::test]
 async fn many_items_a_pms_does_not_answer_for_are_left_out() {

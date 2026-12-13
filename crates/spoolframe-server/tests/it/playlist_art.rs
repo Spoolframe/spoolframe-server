@@ -265,6 +265,36 @@ async fn refusals_come_before_the_picture_is_read() {
     server.stop().await;
 }
 
+/// Uploads beyond the server's turns wait before their pictures are
+/// read: what pictures it holds in memory at once is bounded, however
+/// many streams carry them.
+#[tokio::test]
+async fn an_upload_past_the_turns_waits_before_its_picture_is_read() {
+    let server = server("art-turns", ServerOptions::default()).await;
+    let tv = raw(&server).await;
+    let alice = tv.login("alice", "correct horse").await;
+    let playlist = create(&tv, &alice, Visibility::Personal).await;
+    let mut turns = Vec::new();
+    for _ in 0..spoolframe_server::covers::UPLOADS {
+        turns.push(server.playlists.upload_turn().await.unwrap());
+    }
+    let body = picture("tall.png");
+    let uploading = upload(&tv, &alice, &playlist, body.len() as u64, &body);
+    tokio::pin!(uploading);
+    let early = tokio::time::timeout(std::time::Duration::from_secs(2), &mut uploading).await;
+    assert!(
+        early.is_err(),
+        "answered while every turn was taken: {early:?}"
+    );
+    drop(turns);
+    let answer = uploading.await;
+    assert!(
+        matches!(answer, ResourceResponse::Ready { .. }),
+        "{answer:?}"
+    );
+    server.stop().await;
+}
+
 /// A bomb within the pixel limit runs into the decode's memory limit:
 /// refused as unreadable, and the server goes on answering.
 #[tokio::test]

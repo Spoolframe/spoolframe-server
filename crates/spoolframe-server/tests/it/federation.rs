@@ -3771,6 +3771,37 @@ mod replica {
         pair.stop().await;
     }
 
+    /// Nor in a mosaic: a playlist picture made of SA's posters is SA's
+    /// images, for an app that names the feature alone.
+    #[tokio::test]
+    async fn an_app_not_naming_the_feature_gets_no_mosaic_of_sa_s() {
+        use spoolframe_protocol::ArtworkResponse;
+        use spoolframe_protocol::ArtworkSize;
+        let pair = Pair::start("fed-exposure-mosaic").await;
+        pair.sa.catalog.show_posters();
+        pair.share("plex:1").await;
+        pair.refresh().await;
+        let poster = pair.fed_artwork(&poster_of("1"));
+        let mosaic = spoolframe_server::covers::mosaic_id(&[
+            poster.clone(),
+            poster.clone(),
+            poster.clone(),
+            poster,
+        ]);
+        let (app, bob) = bob_on(&pair, true).await;
+        let (old, bob_old) = bob_on(&pair, false).await;
+        let (response, bytes) = app.artwork(&bob, mosaic.clone(), ArtworkSize::Small).await;
+        assert!(matches!(response, ArtworkResponse::Ok(_)), "{response:?}");
+        assert!(!bytes.is_empty());
+        let (response, bytes) = old.artwork(&bob_old, mosaic, ArtworkSize::Small).await;
+        assert!(
+            matches!(response, ArtworkResponse::Err(Error::NotFound { .. })),
+            "{response:?}"
+        );
+        assert!(bytes.is_empty());
+        pair.stop().await;
+    }
+
     /// A portable account on SB is not SB's own: federation is for SB's
     /// local accounts alone. Signed in on an app that names the feature,
     /// it sees SB as if it had no pairs: no library, Home row, hit or

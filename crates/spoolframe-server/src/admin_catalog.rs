@@ -36,7 +36,7 @@ use spoolframe_catalog::{
 };
 use spoolframe_types::{Item, Library, LibraryId, LibraryKind, MediaId, MediaKind};
 
-use super::{AdminApi, error};
+use super::{AdminApi, error, internal};
 use crate::catalog::Composite;
 use crate::catalog::ids;
 use crate::principal::Principal;
@@ -1032,10 +1032,25 @@ impl AdminApi {
         id: &str,
         size: spoolframe_protocol::ArtworkSize,
     ) -> RpcResult<PageImage> {
-        self.admin(ext).await?;
+        let user = self.admin(ext).await?;
         let id: spoolframe_types::ArtworkId = id
             .parse()
             .map_err(|_| error(error_code::INVALID_INPUT, format!("no artwork {id}")))?;
+        // An uploaded cover (PX-53) is a user's photo: an admin is served
+        // it only when they see a playlist that has it, as by their apps.
+        if matches!(
+            crate::covers::local(&id),
+            Some(crate::covers::Local::Cover(_))
+        ) {
+            let seen = self
+                .playlists_service()?
+                .sees_art(&super::playlists::actor(&user), &id)
+                .await
+                .map_err(internal)?;
+            if !seen {
+                return Err(catalog_error(CatalogError::NotFound(id.to_string())));
+            }
+        }
         match &self.artwork {
             Some(cache) => {
                 let art = cache.get(&id, size).await.map_err(|e| match e {

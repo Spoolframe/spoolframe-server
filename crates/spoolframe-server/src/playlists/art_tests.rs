@@ -233,6 +233,25 @@ async fn fewer_than_four_covers_show_the_first_and_none_the_placeholder() {
     );
 }
 
+/// A film's library hidden from a viewer since their last look takes its
+/// poster out of their mosaic at once, not when the one kept expires.
+#[tokio::test]
+async fn a_mosaic_follows_its_viewer_s_hidden_sources() {
+    let h = harness("mosaic-hidden").await;
+    let playlist = h
+        .made(
+            &[id(MediaKind::Movie, "1"), id(MediaKind::Movie, "2")],
+            Visibility::Personal,
+        )
+        .await;
+    assert_eq!(h.art(&h.alice, &playlist).await, poster_of("1"));
+    let hidden = LibraryId::new(Namespace::Plex, "9").unwrap();
+    h.catalog
+        .move_to(&id(MediaKind::Movie, "1"), hidden.clone());
+    let art = crate::catalog::scope::within([hidden].into(), h.art(&h.alice, &playlist)).await;
+    assert_eq!(art, poster_of("2"));
+}
+
 /// An editor's upload is what everyone who sees the playlist sees; taken
 /// away, the mosaic is back and the file goes.
 #[tokio::test]
@@ -300,6 +319,85 @@ async fn a_cover_s_file_goes_with_the_last_playlist_that_has_it() {
     assert!(h.covers.has(&a).await);
     h.playlists.delete(&h.alice, &two).await.unwrap();
     assert!(!h.covers.has(&a).await);
+}
+
+/// The same picture set on one playlist while another lets go of it is
+/// kept: the file is not deleted under the playlist that has it now.
+#[tokio::test]
+async fn a_cover_set_while_its_last_playlist_lets_go_of_it_is_kept() {
+    let h = harness("let-go-race").await;
+    let one = h.made(&[], Visibility::Personal).await;
+    let two = h.made(&[], Visibility::Personal).await;
+    let upload = picture("tall.png");
+    let art = h
+        .playlists
+        .set_art(&h.alice, &one, &upload)
+        .await
+        .unwrap()
+        .artwork
+        .unwrap();
+    let (reached, unlinking) = tokio::sync::oneshot::channel();
+    let (go, held) = std::sync::mpsc::channel();
+    *h.covers.unlink_pause.lock() = Some(covers::UnlinkPause { reached, go: held });
+    let removing = async { h.playlists.remove_art(&h.alice, &one).await.unwrap() };
+    let setting = async {
+        // The removal found no playlist with the cover, and is deleting
+        // its file.
+        unlinking.await.unwrap();
+        let set = h.playlists.set_art(&h.alice, &two, &upload);
+        tokio::pin!(set);
+        // Done at once, unless it waits for the removal to finish.
+        let early = tokio::time::timeout(std::time::Duration::from_secs(2), &mut set).await;
+        go.send(()).unwrap();
+        match early {
+            Ok(set) => set,
+            Err(_) => set.await,
+        }
+        .unwrap()
+    };
+    let (_, set) = tokio::join!(removing, setting);
+    assert_eq!(set.artwork.as_ref(), Some(&art));
+    assert!(h.covers.has(&art).await);
+}
+
+/// A removal dropped once its file's unlink is under way, as a request
+/// that timed out is, still holds off whoever keeps the same picture
+/// until the file is gone: the picture is then written again, not taken
+/// as there and lost.
+#[tokio::test]
+async fn a_cover_set_while_a_dropped_removal_unlinks_it_is_kept() {
+    let h = harness("let-go-dropped").await;
+    let one = h.made(&[], Visibility::Personal).await;
+    let two = h.made(&[], Visibility::Personal).await;
+    let upload = picture("tall.png");
+    let art = h
+        .playlists
+        .set_art(&h.alice, &one, &upload)
+        .await
+        .unwrap()
+        .artwork
+        .unwrap();
+    // Decoded first: only the keeping is timed below.
+    let decoded = h.covers.decode(&upload).await.unwrap();
+    let (reached, unlinking) = tokio::sync::oneshot::channel();
+    let (go, held) = std::sync::mpsc::channel();
+    *h.covers.unlink_pause.lock() = Some(covers::UnlinkPause { reached, go: held });
+    {
+        let removing = h.playlists.remove_art(&h.alice, &one);
+        tokio::pin!(removing);
+        tokio::select! {
+            _ = &mut removing => panic!("removed without unlinking"),
+            _ = unlinking => {}
+        }
+    }
+    let set = h.playlists.put_art(&h.alice, &two, Some(&decoded));
+    tokio::pin!(set);
+    let early = tokio::time::timeout(std::time::Duration::from_secs(2), &mut set).await;
+    go.send(()).unwrap();
+    assert!(early.is_err(), "kept while the file was being deleted");
+    let set = set.await.unwrap();
+    assert_eq!(set.artwork.as_ref(), Some(&art));
+    assert!(h.covers.has(&art).await);
 }
 
 /// A read-only share sees the cover and may not change it; nor may

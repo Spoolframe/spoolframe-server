@@ -87,6 +87,9 @@ pub struct FakeCatalog {
     listed_facts: Mutex<HashMap<MediaId, spoolframe_catalog::Facts>>,
     /// Items moved to another library than their kind's.
     moved: Mutex<HashMap<MediaId, LibraryId>>,
+    /// Whether it answers `items_with_files`, as a PMS does
+    /// ([`FakeCatalog::answer_many`]).
+    many: Mutex<bool>,
     /// What `item` and `recently_added` pass before they answer.
     gate: Mutex<Option<Arc<Gate>>>,
     /// What `recently_added` answers, when a test sets it; the movie
@@ -181,6 +184,7 @@ impl FakeCatalog {
             listed_too: Mutex::default(),
             listed_facts: Mutex::default(),
             moved: Mutex::default(),
+            many: Mutex::default(),
             gate: Mutex::default(),
             newest: Mutex::default(),
         }
@@ -212,6 +216,13 @@ impl FakeCatalog {
     /// Item `id`'s listing says `facts` from now on.
     pub fn set_listed_facts(&self, id: &MediaId, facts: spoolframe_catalog::Facts) {
         self.listed_facts.lock().insert(id.clone(), facts);
+    }
+
+    /// Answer `items_with_files` from now on, as `item` answers each,
+    /// every file readable: a PMS's batch. Without, every id is left to
+    /// be asked alone.
+    pub fn answer_many(&self) {
+        *self.many.lock() = true;
     }
 
     /// Move item `id` to `library`, as an admin moves a file between a
@@ -281,6 +292,18 @@ impl FakeCatalog {
     /// any key.
     pub fn remove(&self, id: &MediaId) {
         self.removed.lock().push(id.clone());
+    }
+
+    /// Whether `id` was moved ([`FakeCatalog::move_to`]) to a library
+    /// the request this runs in may not see: not served it, nor found
+    /// for it by its external ids, as a view without that section.
+    fn hidden_here(&self, id: &MediaId) -> bool {
+        crate::catalog::scope::hidden_now().is_some_and(|hidden| {
+            self.moved
+                .lock()
+                .get(id)
+                .is_some_and(|library| hidden.contains(library))
+        })
     }
 
     /// Give `id` the key `key`, as a rebuilt library does: the old key is
@@ -773,6 +796,11 @@ impl Catalog for FakeCatalog {
                         id: id.clone(),
                         title: "Aliens".into(),
                         content_rating: None,
+                        // As Plex lists an item's stable ids with it.
+                        merge: spoolframe_types::MergeFacts {
+                            external_ids: external_ids.clone(),
+                            ..movie.merge
+                        },
                         ..movie
                     }),
                     children: Vec::new(),
@@ -791,6 +819,9 @@ impl Catalog for FakeCatalog {
             Some(OldKey::Foreign) => return Err(CatalogError::ForeignId(id.to_string())),
             Some(OldKey::Unreachable) => return Err(Self::unreachable()),
             None => {}
+        }
+        if self.hidden_here(id) {
+            return Err(CatalogError::NotServed(id.to_string()));
         }
         let posters = *self.posters.lock();
         self.current(id)
@@ -854,6 +885,29 @@ impl Catalog for FakeCatalog {
             .ok_or_else(|| CatalogError::NotFound(id.to_string()))
     }
 
+    async fn items_with_files(
+        &self,
+        ids: &[MediaId],
+    ) -> HashMap<MediaId, spoolframe_catalog::ItemFile> {
+        if !*self.many.lock() {
+            return HashMap::new();
+        }
+        let mut found = HashMap::new();
+        for id in ids {
+            if let Ok(item) = self.item(id).await {
+                let item = item.item;
+                found.insert(
+                    id.clone(),
+                    spoolframe_catalog::ItemFile {
+                        item,
+                        readable: true,
+                    },
+                );
+            }
+        }
+        found
+    }
+
     /// An item of the tree with one of `ids`, under its key now.
     async fn find_external(
         &self,
@@ -869,7 +923,7 @@ impl Catalog for FakeCatalog {
                 .iter()
                 .find(|(old, _)| old == item.id())
                 .map_or_else(|| item.id().clone(), |(_, new)| new.clone());
-            if self.current(&now).is_some() {
+            if self.current(&now).is_some() && !self.hidden_here(&now) {
                 return Ok(Some(now));
             }
         }

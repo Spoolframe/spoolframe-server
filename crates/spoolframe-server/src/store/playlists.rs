@@ -888,6 +888,29 @@ impl Store {
         .await?)
     }
 
+    /// The stable ids each entry of playlist `id` had when it was added,
+    /// by entry: those that had any.
+    pub async fn playlist_entries_ids(
+        &self,
+        id: &str,
+    ) -> Result<HashMap<EntryId, Vec<String>>, StoreError> {
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT i.entry_id, i.external_id FROM playlist_entry_ids i \
+             JOIN playlist_entries e ON e.entry_id = i.entry_id \
+             WHERE e.playlist_id = ?1",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut ids: HashMap<EntryId, Vec<String>> = HashMap::new();
+        for (entry, external_id) in rows {
+            ids.entry(entry.max(0) as EntryId)
+                .or_default()
+                .push(external_id);
+        }
+        Ok(ids)
+    }
+
     /// `principal`'s pinned playlists, in their order.
     pub async fn pins(&self, principal: &str) -> Result<Vec<String>, StoreError> {
         Ok(sqlx::query_scalar(

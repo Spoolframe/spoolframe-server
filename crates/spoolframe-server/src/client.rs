@@ -2436,6 +2436,10 @@ impl ClientProtocol {
         if length > spoolframe_protocol::playlists::MAX_ART_BYTES {
             return Err(image_too_large());
         }
+        // Taken before the picture is read, held until it is kept: how
+        // many pictures are held at once is bounded, however many streams
+        // carry them.
+        let _turn = playlists.upload_turn().await.map_err(playlists_error)?;
         let stall = self.connections.admission().stalled_read;
         // Held as it arrives: one that says 20 MB and sends little holds
         // little.
@@ -2478,7 +2482,13 @@ impl ClientProtocol {
         hello: &Hello,
         request: ArtworkRequest,
     ) -> Result<Artwork, Error> {
-        let federated = spoolframe_protocol::federation::names_federated(&request);
+        // A mosaic's parts are inside its id: one of a paired server's
+        // posters is that server's image as much as its own id is.
+        let federated = spoolframe_protocol::federation::names_federated(&request)
+            || matches!(
+                crate::covers::local(&request.id),
+                Some(crate::covers::Local::Mosaic(parts)) if parts.iter().any(|p| p.remote().is_some())
+            );
         let (session, who) = self
             .authenticate(connection, state, Some(request.session))
             .await?;

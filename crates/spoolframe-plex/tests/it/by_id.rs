@@ -146,6 +146,34 @@ async fn a_kept_item_is_served_only_to_a_view_of_its_section() {
     assert_eq!(asked_keys(&pms).len(), 1, "{:?}", pms.seen());
 }
 
+/// A batch's reply names its first item's section: an item that does
+/// not name its own is not served to a view of that section.
+#[tokio::test]
+async fn an_item_of_a_batch_without_its_own_section_is_not_served() {
+    let (_pms, catalog) = held(1, |path: &str, _: &str| {
+        if path != "/library/metadata/1,2" {
+            return (StatusCode::NOT_FOUND, json!({}));
+        }
+        let film = |k: u32| {
+            json!({
+                "ratingKey": k.to_string(),
+                "key": format!("/library/metadata/{k}"),
+                "type": "movie",
+                "title": format!("Film {k}"),
+            })
+        };
+        let mut first = film(1);
+        first["librarySectionID"] = 2.into();
+        (
+            StatusCode::OK,
+            json!({"MediaContainer": {"size": 2, "librarySectionID": 2, "Metadata": [first, film(2)]}}),
+        )
+    })
+    .await;
+    let view = catalog.serving_only(["2".to_owned()].into());
+    assert_eq!(keys(&view.items_by_id(&ids(1..=2)).await.unwrap()), [1]);
+}
+
 /// The same items asked for together are one read of Plex.
 #[tokio::test]
 async fn the_same_items_asked_together_are_read_once() {

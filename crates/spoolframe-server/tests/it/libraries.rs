@@ -1346,6 +1346,121 @@ async fn a_narrowed_source_is_hidden_from_the_moment_it_is_served() {
     assert!(hidden, "served to everyone before its sharing landed");
 }
 
+/// P9-12 in the web UI: a playlist shared with someone a source is
+/// hidden from shows them neither that source's items nor its posters,
+/// as their apps do.
+#[tokio::test]
+async fn a_web_ui_playlist_shows_nothing_of_a_source_hidden_from_its_viewer() {
+    use spoolframe_admin_api::{
+        MeApiClient, NewPlaylist, PlaylistEditOp, PlaylistKinds, PlaylistShare, PlaylistSharing,
+        SourceSharingChange,
+    };
+    let tower = pms("Tower", TOWER_SECTIONS, TOWER_FILMS).await;
+    // Bambi, in Kids, has a poster: what a mosaic would show.
+    let mut bambi = film("21", 2, "Bambi", 400).metadata();
+    bambi["thumb"] = json!("/library/metadata/21/thumb/1");
+    Mock::given(method("GET"))
+        .and(path("/library/metadata/21"))
+        .respond_with(container(
+            json!({ "librarySectionID": 2, "Metadata": [bambi] }),
+        ))
+        .with_priority(1)
+        .mount(&tower)
+        .await;
+    let file = format!(r#"plex {{ url = "{}"; }}"#, tower.uri());
+    let dir = crate::admin::state_dir("web-playlist-hidden-source").await;
+    let (addr, _store) = crate::settings::serve_syncing_with(
+        dir.as_ref(),
+        &file,
+        spoolframe_server::admin::Wizard::default(),
+        false,
+        true,
+    )
+    .await;
+    let token = crate::admin::anonymous(addr)
+        .await
+        .setup(crate::admin::setup(
+            crate::admin::CODE,
+            "root",
+            "correct horse",
+        ))
+        .await
+        .unwrap()
+        .token;
+    let root = crate::admin::with_token(addr, &token).await;
+    add_consumer(&root, "alice").await;
+    add_consumer(&root, "bob").await;
+    root.source_sharing_set(
+        "plex:2".into(),
+        SourceSharingChange {
+            everyone: false,
+            people: vec!["alice".into()],
+            pairs: None,
+        },
+    )
+    .await
+    .unwrap();
+    let signed_in = |name: &'static str| async move {
+        let login = crate::admin::anonymous(addr)
+            .await
+            .login(spoolframe_admin_api::Credentials {
+                username: name.into(),
+                password: "correct horse".into(),
+            })
+            .await
+            .unwrap();
+        crate::admin::with_token(addr, &login.token).await
+    };
+    let alice = signed_in("alice").await;
+    let bob = signed_in("bob").await;
+    let bob_id = alice
+        .playlist_share_candidates()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.display_name == "bob")
+        .unwrap()
+        .user_id;
+    let made = alice
+        .playlist_create(NewPlaylist {
+            name: "Films".into(),
+            kinds: PlaylistKinds {
+                movies: true,
+                episodes: false,
+                tracks: false,
+            },
+            sharing: PlaylistSharing::Shared {
+                with: vec![PlaylistShare {
+                    user_id: bob_id,
+                    can_edit: false,
+                }],
+            },
+        })
+        .await
+        .unwrap();
+    let placeholder = made.artwork.clone();
+    alice
+        .playlist_edit(
+            made.id.clone(),
+            made.revision,
+            vec![PlaylistEditOp::Add {
+                id: "plex:movie:21".into(),
+                before: None,
+            }],
+        )
+        .await
+        .unwrap();
+    let alices = alice.playlist(made.id.clone(), 0, 200).await.unwrap();
+    assert_eq!(alices.entries.len(), 1);
+    assert_ne!(alices.playlist.artwork, placeholder, "Bambi's poster");
+    let bobs = bob.playlist(made.id.clone(), 0, 200).await.unwrap();
+    assert!(bobs.entries.is_empty(), "{:?}", bobs.entries);
+    assert_eq!(bobs.playlist.artwork, placeholder);
+    let listed = bob.playlists().await.unwrap();
+    let listed = listed.iter().find(|p| p.id == made.id).unwrap();
+    assert_eq!(listed.artwork, placeholder);
+}
+
 /// Review of P9-12: Watch sync names each Plex server as Libraries does:
 /// an unnamed first server by what it calls itself, not its host.
 #[tokio::test]

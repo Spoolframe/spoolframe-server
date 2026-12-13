@@ -795,6 +795,84 @@ async fn the_web_ui_uploads_shows_and_removes_a_cover() {
     drop(f.server);
 }
 
+/// The web UI's uploads wait for a turn as the apps' do, before their
+/// pictures are read.
+#[tokio::test]
+async fn a_web_ui_upload_past_the_turns_waits_before_its_picture_is_read() {
+    use crate::mcp::signed_in;
+    use crate::passkeys::ORIGIN;
+    use reqwest::StatusCode;
+    let f = four("web-playlists-art-turns").await;
+    let made = f
+        .alice
+        .playlist_create(new(
+            "Holiday",
+            EPISODES,
+            spoolframe_admin_api::PlaylistSharing::Personal,
+        ))
+        .await
+        .unwrap();
+    let alice = signed_in(f.addr, "alice").await;
+    let mut turns = Vec::new();
+    for _ in 0..spoolframe_server::covers::UPLOADS {
+        turns.push(f.server.playlists.upload_turn().await.unwrap());
+    }
+    let uploading = post_cover(f.addr, &alice, ORIGIN, &made.id, picture("tall.png"));
+    tokio::pin!(uploading);
+    let early = tokio::time::timeout(std::time::Duration::from_secs(2), &mut uploading).await;
+    assert!(early.is_err(), "answered while every turn was taken");
+    drop(turns);
+    assert_eq!(uploading.await.status(), StatusCode::OK);
+    drop(f.server);
+}
+
+/// An uploaded cover is a user's photo: the admin's catalog image route
+/// serves it only to an admin who sees a playlist that has it, as the
+/// apps' artwork request does.
+#[tokio::test]
+async fn the_catalog_image_route_serves_a_cover_only_to_an_admin_who_sees_it() {
+    use crate::mcp::signed_in;
+    use crate::passkeys::ORIGIN;
+    use reqwest::StatusCode;
+    let f = four("web-catalog-image-cover").await;
+    let made = f
+        .alice
+        .playlist_create(new(
+            "Holiday",
+            EPISODES,
+            spoolframe_admin_api::PlaylistSharing::Personal,
+        ))
+        .await
+        .unwrap();
+    let alice = signed_in(f.addr, "alice").await;
+    let uploaded = post_cover(f.addr, &alice, ORIGIN, &made.id, picture("tall.png")).await;
+    assert_eq!(uploaded.status(), StatusCode::OK);
+    let cover = uploaded
+        .json::<PlaylistInfo>()
+        .await
+        .unwrap()
+        .artwork
+        .unwrap();
+    let root = signed_in(f.addr, "root").await;
+    let fetch = async |id: &str| {
+        reqwest::Client::new()
+            .get(format!(
+                "http://{}/catalog/artwork?id={id}&size=small",
+                f.addr
+            ))
+            .header("cookie", &root)
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+    // As a cover nobody uploaded is answered.
+    let none = fetch("image:playlist/0123456789abcdef0123456789abcdef").await;
+    assert!(!none.is_success(), "{none}");
+    assert_eq!(fetch(&cover).await, none);
+    drop(f.server);
+}
+
 /// PX-53's Plex import: a playlist given a picture of its own in Plex
 /// brings it, fetched through the PMS's photo transcoder; one with only
 /// Plex's composite gets the mosaic here.

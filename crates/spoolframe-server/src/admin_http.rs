@@ -1557,6 +1557,12 @@ async fn set_playlist_art(State(api): State<AdminApi>, req: Request) -> Response
     if said.is_some_and(|length| length > most as u64) {
         return too_large();
     }
+    // Taken before the picture is read, held until it is kept, as the
+    // apps' uploads do: how many pictures are held at once is bounded.
+    let _turn = match api.playlist_upload_turn().await {
+        Ok(turn) => turn,
+        Err(e) => return refused(&api, "/playlists/art", &ext, e).await,
+    };
     let bytes = match axum::body::to_bytes(req.into_body(), most).await {
         Ok(bytes) => bytes,
         // Past the limit, or the connection went: either way no picture.
