@@ -13,7 +13,8 @@ use super::wizard::{ListField, Note, entry, load_settings, loading, locked, text
 use super::{Alert, Field, Route, icons, rpc};
 use crate::logic::{ApiError, list_setting};
 use crate::providers::{
-    ENV_PREFIX, Provider, SecretFrom, callback_url, entries, providers, secret_steps,
+    ENV_PREFIX, Provider, SecretFrom, callback_url, entries, own_callback_url, providers,
+    secret_steps,
 };
 
 /// What the confirm dialog is about, for every change here.
@@ -113,7 +114,8 @@ fn SsoFields(
 ) -> Element {
     let list = providers(value(&settings, "auth.oidc"));
     let fixed = locked(&settings, "auth.oidc");
-    let callback = callback_url(&text(&settings, "admin.public_url"));
+    let public_url = text(&settings, "admin.public_url");
+    let callback = callback_url(&public_url);
     let mut open = use_signal(|| None::<Open>);
     let mut removing = use_signal(|| None::<usize>);
     rsx! {
@@ -140,6 +142,9 @@ fn SsoFields(
                             super::admin::CopyButton { text: url.clone() }
                         }
                         span { class: "text-xs text-ctp-subtext0", "It is the web UI's public address, set under Network › Sensitive, with /auth/oidc/callback after it." }
+                        if list.len() > 1 {
+                            span { class: "text-xs text-ctp-subtext0", "With more than one provider, one whose discovery document does not advertise authorization_response_iss_parameter_supported uses a callback address of its own instead, shown under its name. The server's log names it too." }
+                        }
                     }
                 }
             },
@@ -171,6 +176,9 @@ fn SsoFields(
                             b { "{p.name}" }
                             span { class: "row-sub break-all", "{p.issuer}" }
                             span { class: if p.from == SecretFrom::Pasted { "row-sub text-ctp-yellow" } else { "row-sub" }, "{p.secret_line()}" }
+                            if let (true, Some(own)) = (list.len() > 1, own_callback_url(&public_url, &p.name)) {
+                                span { class: "row-sub break-all", "Its own callback, if it does not send iss: {own}" }
+                            }
                         }
                         if !fixed {
                             span { class: "row-do",

@@ -2,14 +2,15 @@
 //!
 //! The server is the provider's confidential client: the authorization
 //! code flow with PKCE, `state` and `nonce`, the browser sent back to
-//! `admin.public_url` + [`CALLBACK`]. The ID token is checked here with
+//! `admin.public_url` + [`CALLBACK`], or to a callback of the provider's
+//! own beside it ([`Oidc::own_callback`]). The ID token is checked here with
 //! `openidconnect`: its signature against the keys in the provider's
 //! discovery document (asymmetric algorithms only, never the client
 //! secret), its issuer, its audience, its expiry and its nonce.
 //!
 //! A confirmation (a recent sign-in proved with the provider) asks the
 //! provider to sign the account in again (`prompt=login`, `max_age=0`),
-//! and refuses an ID token whose `auth_time` is from before it began
+//! and takes only an ID token whose `auth_time` is from since it began
 //! (A-15): a sign-in the provider merely remembers proves no one is at
 //! the keyboard now.
 //!
@@ -37,7 +38,7 @@ use openidconnect::core::{
 use openidconnect::{
     AdditionalProviderMetadata, AuthType, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
     DiscoveryError, IssuerUrl, JwsSigningAlgorithm, Nonce, PkceCodeChallenge, PkceCodeVerifier,
-    ProviderMetadata, RedirectUrl, Scope, TokenResponse,
+    ProviderMetadata, RedirectUrl, RequestTokenError, Scope, TokenResponse,
 };
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +48,17 @@ use crate::store::users::LocalUserId;
 
 /// Where a provider sends the browser back to, under `admin.public_url`.
 pub const CALLBACK: &str = "/auth/oidc/callback";
+
+/// Where a provider with a callback of its own sends the browser back to:
+/// [`CALLBACK`], then `/` and the provider's key, its name as
+/// [`crate::config::slug`] makes it. A provider has one while more than
+/// one is configured and its discovery document does not say it sends
+/// `iss` in its authorization responses
+/// (`authorization_response_iss_parameter_supported`); the others, and a
+/// provider configured alone, use [`CALLBACK`].
+fn own_callback_path(name: &str) -> String {
+    format!("{CALLBACK}/{}", crate::config::slug(name))
+}
 
 /// How long a flow waits for its callback: time to sign in at the
 /// provider, typing a password and a second factor.
@@ -60,8 +72,9 @@ pub const MAX_FLOWS: usize = 10_000;
 /// (PX-10), as [`crate::passkeys::MAX_SIGN_INS_PER_SOURCE`].
 pub const MAX_FLOWS_PER_SOURCE: usize = 16;
 
-/// How far the provider's clock may be behind this server's, in seconds,
-/// when its `auth_time` is compared with when a confirmation began.
+/// How far the provider's clock may be off this server's, in seconds,
+/// when its `auth_time` is compared with when a confirmation began and
+/// with now.
 const CLOCK_SKEW_SECS: i64 = 60;
 
 /// How long a provider's discovery document and keys are used before they
@@ -188,17 +201,51 @@ struct Provider {
     /// Asked for besides `openid`, which is always.
     scopes: Vec<String>,
     secret: SecretSource,
+    /// Which registration of the provider this is: the same while its
+    /// name, issuer and client id stay, a new one when either changes
+    /// or the provider is removed and added again. A flow finishes only
+    /// with the registration it began with.
+    registration: u64,
 }
 
 /// Where a provider's client secret comes from, first found first:
 /// `client_secret_file`, `client_secret` (`${SF_ENV_…}` already expanded),
 /// then the secret pasted in the web UI, kept in the state directory.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 enum SecretSource {
     /// Read at each sign-in: it may have been changed or renewed.
     File(PathBuf),
     Value(String),
+    /// The secret pasted in the web UI: wrapped under the master key
+    /// (RFC-013), so opened through [`Secrets::get`], never read as text.
+    Stored {
+        secrets: Secrets,
+        name: String,
+    },
 }
+
+impl PartialEq for SecretSource {
+    /// A stored secret is the same as another of the same file.
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (SecretSource::File(a), SecretSource::File(b)) => a == b,
+            (SecretSource::Value(a), SecretSource::Value(b)) => a == b,
+            (
+                SecretSource::Stored {
+                    secrets: a,
+                    name: x,
+                },
+                SecretSource::Stored {
+                    secrets: b,
+                    name: y,
+                },
+            ) => a.path(x) == b.path(y),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for SecretSource {}
 
 impl std::fmt::Debug for SecretSource {
     /// The path, never the secret.
@@ -206,6 +253,9 @@ impl std::fmt::Debug for SecretSource {
         match self {
             SecretSource::File(path) => f.debug_tuple("File").field(path).finish(),
             SecretSource::Value(_) => f.write_str("Value(..)"),
+            SecretSource::Stored { secrets, name } => {
+                f.debug_tuple("Stored").field(&secrets.path(name)).finish()
+            }
         }
     }
 }
@@ -215,14 +265,26 @@ impl SecretSource {
         match (&p.client_secret_file, &p.client_secret, secrets) {
             (Some(file), _, _) => SecretSource::File(file.clone()),
             (None, Some(value), _) => SecretSource::Value(value.clone()),
-            (None, None, Some(secrets)) => SecretSource::File(secrets.path(&p.secret_name())),
+            (None, None, Some(secrets)) => SecretSource::Stored {
+                secrets: secrets.clone(),
+                name: p.secret_name(),
+            },
             // Nowhere to keep one: a test without a state dir.
             (None, None, None) => SecretSource::File(PathBuf::from("/nonexistent")),
         }
     }
 
-    /// The secret now, trimmed; `None` when there is none.
-    fn read(&self) -> Option<String> {
+    /// The secret now, trimmed; `None` when there is none. A file is read,
+    /// and a stored secret opened, off the async threads: either may be
+    /// on a slow disk, and opening one may ask the TPM for the master key.
+    /// The blocking task not finishing is an error, not "no secret".
+    async fn read(&self) -> Result<Option<String>, tokio::task::JoinError> {
+        let source = self.clone();
+        tokio::task::spawn_blocking(move || source.read_now()).await
+    }
+
+    /// [`SecretSource::read`], on this thread.
+    fn read_now(&self) -> Option<String> {
         let text = match self {
             SecretSource::File(path) => match std::fs::read_to_string(path) {
                 Ok(text) => text,
@@ -239,6 +301,17 @@ impl SecretSource {
                 }
             },
             SecretSource::Value(value) => value.clone(),
+            SecretSource::Stored { secrets, name } => match secrets.get(name) {
+                Ok(secret) => secret?,
+                Err(e) => {
+                    tracing::warn!(
+                        path = %secrets.path(name).display(),
+                        error = %e,
+                        "cannot open a sign-in provider's client secret"
+                    );
+                    return None;
+                }
+            },
         };
         Some(text.trim().to_owned()).filter(|s| !s.is_empty())
     }
@@ -248,24 +321,28 @@ impl SecretSource {
         match self {
             SecretSource::File(path) => path.display().to_string(),
             SecretSource::Value(_) => "auth.oidc client_secret".to_owned(),
+            SecretSource::Stored { secrets, name } => secrets.path(name).display().to_string(),
         }
     }
 }
 
-/// What the discovery document says beyond OpenID Connect Discovery:
-/// the PKCE methods (RFC 8414), which openidconnect does not read.
+/// What the discovery document says beyond OpenID Connect Discovery,
+/// which openidconnect does not read: the PKCE methods (RFC 8414), and
+/// whether authorization responses carry `iss` (RFC 9207).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct Pkce {
+struct MoreMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     code_challenge_methods_supported: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    authorization_response_iss_parameter_supported: Option<bool>,
 }
 
-impl AdditionalProviderMetadata for Pkce {}
+impl AdditionalProviderMetadata for MoreMetadata {}
 
 /// A provider's discovery document: where everything about it comes
 /// from, nothing of it configured.
 type Metadata = ProviderMetadata<
-    Pkce,
+    MoreMetadata,
     CoreAuthDisplay,
     CoreClientAuthMethod,
     CoreClaimName,
@@ -323,6 +400,16 @@ type Client = CoreClient<
 /// A flow waiting for its callback.
 struct Flow {
     provider: String,
+    /// [`Provider::registration`] when it began: the flow finishes only
+    /// while the provider's issuer and client id are the same.
+    registration: u64,
+    /// The provider's key, when it began with a callback of its own
+    /// ([`own_callback_path`]); `None` for the shared one. The response
+    /// is taken only at that callback.
+    callback: Option<String>,
+    /// The redirect URI the authorization request named, which the token
+    /// request names again.
+    redirect: RedirectUrl,
     purpose: Purpose,
     /// The hash of the value in the browser's cookie.
     browser: String,
@@ -341,11 +428,29 @@ struct Flow {
     source: Option<String>,
 }
 
-/// The server's SSO: its providers, and the flows in progress.
+/// Whether the server sends a request, or the browser, to `url` for the
+/// provider whose issuer is `issuer`: an HTTPS address; or plain HTTP on
+/// this machine, for an issuer that is plain HTTP on this machine itself
+/// (the one plain HTTP issuer the config takes).
+fn may_call(url: &str, issuer: &str) -> bool {
+    let plain_here = |text: &str| {
+        url::Url::parse(text).is_ok_and(|u| u.scheme() == "http" && crate::config::on_loopback(&u))
+    };
+    match url::Url::parse(url) {
+        Ok(u) if u.scheme() == "https" => true,
+        _ => plain_here(url) && plain_here(issuer),
+    }
+}
+
 /// openidconnect's HTTP client, over reqwest 0.13: oauth2 5.0 (the latest,
-/// under openidconnect 4.0.1) supports only reqwest 0.12 itself. Each
-/// request is sent as it is; the client follows no redirect.
-struct ProviderHttp(reqwest::Client);
+/// under openidconnect 4.1) supports only reqwest 0.12 itself. Made for
+/// one provider: a request to an address [`may_call`] refuses is not sent.
+/// Otherwise each request is sent as it is; the client follows no
+/// redirect.
+struct ProviderHttp {
+    client: reqwest::Client,
+    issuer: String,
+}
 
 /// Why [`ProviderHttp`] got no response.
 #[derive(Debug, thiserror::Error)]
@@ -354,6 +459,9 @@ enum ProviderHttpError {
     Send(#[from] reqwest::Error),
     #[error("the response cannot be read: {0}")]
     Response(#[from] openidconnect::http::Error),
+    /// Not sent: the address is not one [`may_call`] takes.
+    #[error("{0} is not an https URL")]
+    NotHttps(String),
 }
 
 impl<'c> openidconnect::AsyncHttpClient<'c> for ProviderHttp {
@@ -369,7 +477,11 @@ impl<'c> openidconnect::AsyncHttpClient<'c> for ProviderHttp {
 
     fn call(&'c self, request: openidconnect::HttpRequest) -> Self::Future {
         Box::pin(async move {
-            let response = self.0.execute(request.try_into()?).await?;
+            let url = request.uri().to_string();
+            if !may_call(&url, &self.issuer) {
+                return Err(ProviderHttpError::NotHttps(url));
+            }
+            let response = self.client.execute(request.try_into()?).await?;
             let mut built = openidconnect::http::Response::builder()
                 .status(response.status())
                 .version(response.version());
@@ -381,14 +493,20 @@ impl<'c> openidconnect::AsyncHttpClient<'c> for ProviderHttp {
     }
 }
 
+/// The server's SSO: its providers, and the flows in progress.
 pub struct Oidc {
     providers: RwLock<Vec<Provider>>,
+    /// The last [`Provider::registration`] handed out.
+    registrations: std::sync::atomic::AtomicU64,
     /// `admin.public_url` + [`CALLBACK`]; `None` without a public URL,
     /// and then there is no SSO.
     redirect: Option<RedirectUrl>,
+    /// `admin.public_url`, without a trailing `/`.
+    public_url: Option<String>,
     /// Where secrets set in the web UI are; `None` in tests without.
     secrets: Option<Secrets>,
-    http: ProviderHttp,
+    /// Shared by every provider's [`ProviderHttp`].
+    http: reqwest::Client,
     flows: Mutex<HashMap<String, Flow>>,
     lifetime: Duration,
     /// Each issuer's discovery document, and when it was fetched.
@@ -451,11 +569,12 @@ impl Oidc {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(PROVIDER_TIMEOUT)
             .build()
-            .map(ProviderHttp)
             .expect("a client with no TLS roots of its own builds");
         Self {
             providers: RwLock::default(),
+            registrations: std::sync::atomic::AtomicU64::new(0),
             redirect,
+            public_url: public_url.map(|base| base.trim_end_matches('/').to_owned()),
             secrets,
             http,
             flows: Mutex::default(),
@@ -463,6 +582,14 @@ impl Oidc {
             discovered: Mutex::default(),
             failed: Mutex::default(),
             fetching: Mutex::default(),
+        }
+    }
+
+    /// The HTTP client for the provider whose issuer is `issuer`.
+    fn http(&self, issuer: &str) -> ProviderHttp {
+        ProviderHttp {
+            client: self.http.clone(),
+            issuer: issuer.to_owned(),
         }
     }
 
@@ -474,18 +601,96 @@ impl Oidc {
 
     /// The providers from now on, as the config has them (checked
     /// already): a live setting.
-    pub fn set_providers(&self, config: &[OidcConfig]) {
-        let providers = config
+    ///
+    /// Whether the registrations changed: a provider added, removed, or
+    /// given another issuer or client id.
+    pub fn set_providers(&self, config: &[OidcConfig]) -> bool {
+        let mut providers = self.providers.write();
+        let now = config
             .iter()
-            .map(|p| Provider {
-                name: p.name.trim().to_owned(),
-                issuer: p.issuer.clone(),
-                client_id: p.client_id.clone(),
-                scopes: p.scopes().into_iter().filter(|s| s != "openid").collect(),
-                secret: SecretSource::of(p, self.secrets.as_ref()),
+            .map(|p| {
+                let name = p.name.trim().to_owned();
+                // The same registration while its issuer and client id
+                // stay; its secret and scopes may change under it.
+                let kept = providers
+                    .iter()
+                    .find(|was| {
+                        was.name == name && was.issuer == p.issuer && was.client_id == p.client_id
+                    })
+                    .map(|was| was.registration);
+                Provider {
+                    name,
+                    issuer: p.issuer.clone(),
+                    client_id: p.client_id.clone(),
+                    scopes: p.scopes().into_iter().filter(|s| s != "openid").collect(),
+                    secret: SecretSource::of(p, self.secrets.as_ref()),
+                    registration: kept.unwrap_or_else(|| {
+                        self.registrations
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                            + 1
+                    }),
+                }
             })
-            .collect();
-        *self.providers.write() = providers;
+            .collect::<Vec<_>>();
+        let registrations =
+            |list: &[Provider]| list.iter().map(|p| p.registration).collect::<Vec<_>>();
+        let changed = registrations(&providers) != registrations(&now);
+        *providers = now;
+        changed
+    }
+
+    /// The callback of its own (`admin.public_url` and
+    /// [`own_callback_path`]) the provider `name` sends the browser back
+    /// to if its discovery document does not say it sends `iss`: `None`
+    /// while it is the only provider, or there is no such provider.
+    pub fn own_callback(&self, name: &str) -> Option<String> {
+        let providers = self.providers.read();
+        if providers.len() < 2 || !providers.iter().any(|p| p.name == name) {
+            return None;
+        }
+        let base = self.public_url.as_deref()?;
+        Some(format!("{base}{}", own_callback_path(name)))
+    }
+
+    /// Log, for each provider that uses a callback of its own, the
+    /// address to register at it as a redirect URI: in the background,
+    /// as a provider's discovery document says whether it does. Nothing
+    /// while one provider is configured. Called at start and when the
+    /// providers change.
+    pub fn log_own_callbacks(self: &Arc<Self>) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let providers = self.providers.read().clone();
+        if providers.len() < 2 || self.redirect.is_none() {
+            return;
+        }
+        let oidc = self.clone();
+        runtime.spawn(async move {
+            for provider in providers {
+                let Some(url) = oidc.own_callback(&provider.name) else {
+                    continue;
+                };
+                match oidc.discover(&provider).await {
+                    Ok(metadata) if !sends_issuer(&metadata) => tracing::warn!(
+                        provider = provider.name,
+                        redirect_uri = url,
+                        "with more than one sign-in provider, this one (its discovery document \
+                         does not advertise authorization_response_iss_parameter_supported) \
+                         sends the browser back to a callback of its own: register this \
+                         redirect URI at the provider"
+                    ),
+                    Ok(_) => {}
+                    Err(_) => tracing::warn!(
+                        provider = provider.name,
+                        redirect_uri = url,
+                        "cannot read this sign-in provider's discovery document now; if it \
+                         does not advertise authorization_response_iss_parameter_supported, \
+                         register this redirect URI at the provider"
+                    ),
+                }
+            }
+        });
     }
 
     /// The providers' names, in the config's order: none without a
@@ -528,12 +733,24 @@ impl Oidc {
 
     /// The client of `provider` as `metadata` describes it, with its
     /// secret read now (it may have been changed or renewed).
-    fn client(
+    async fn client(
         &self,
         provider: &Provider,
         metadata: &Metadata,
+        redirect: RedirectUrl,
     ) -> Result<(Client, Vec<CoreJwsSigningAlgorithm>), OidcError> {
-        let secret = provider.secret.read().ok_or_else(|| {
+        let secret = provider.secret.read().await.map_err(|e| {
+            tracing::error!(
+                provider = provider.name,
+                error = %e,
+                "reading a sign-in provider's client secret failed"
+            );
+            OidcError::NotConfigured(format!(
+                "{}: its client secret could not be read",
+                provider.name
+            ))
+        })?;
+        let secret = secret.ok_or_else(|| {
             // The place says where to put it; the secret is never shown.
             tracing::warn!(
                 provider = provider.name,
@@ -551,7 +768,6 @@ impl Oidc {
             .filter(|alg| trusted(alg))
             .cloned()
             .collect();
-        let redirect = self.redirect.clone().expect("checked by provider()");
         let not_configured = |why: &str| {
             tracing::warn!(
                 provider = provider.name,
@@ -664,9 +880,13 @@ impl Oidc {
         };
         let issuer =
             IssuerUrl::new(provider.issuer.clone()).map_err(|e| unavailable(e.to_string()))?;
-        Metadata::discover_async(issuer, &self.http)
+        Metadata::discover_async(issuer, &self.http(&provider.issuer))
             .await
             .map_err(|e| match e {
+                // Its keys' address, fetched with the document.
+                DiscoveryError::Request(ProviderHttpError::NotHttps(url)) => {
+                    insecure(&provider.name, &url)
+                }
                 // The document is someone else's: the issuer configured is
                 // not the one it names (OpenID Connect Discovery §4.3).
                 DiscoveryError::Validation(why) => {
@@ -684,6 +904,47 @@ impl Oidc {
             })
     }
 
+    /// That the endpoints in `metadata` the browser and the server are sent
+    /// to are ones [`may_call`] takes. The keys' address is checked as
+    /// they are fetched.
+    fn check_endpoints(provider: &Provider, metadata: &Metadata) -> Result<(), OidcError> {
+        let authorize = Some(metadata.authorization_endpoint().as_str());
+        let token = metadata.token_endpoint().map(|t| t.as_str());
+        match [authorize, token]
+            .into_iter()
+            .flatten()
+            .find(|url| !may_call(url, &provider.issuer))
+        {
+            Some(url) => Err(insecure(&provider.name, url)),
+            None => Ok(()),
+        }
+    }
+
+    /// The callback a flow with `provider` begins with, and its address:
+    /// one of its own ([`own_callback_path`]) while more than one provider
+    /// is configured and `metadata` does not say it sends `iss`; else the
+    /// shared one.
+    fn callback_for(
+        &self,
+        provider: &Provider,
+        metadata: &Metadata,
+    ) -> Result<(Option<String>, RedirectUrl), OidcError> {
+        let shared = self.redirect.clone().ok_or_else(|| {
+            OidcError::NotConfigured("single sign-on needs admin.public_url".into())
+        })?;
+        if sends_issuer(metadata) {
+            return Ok((None, shared));
+        }
+        match self.own_callback(&provider.name) {
+            None => Ok((None, shared)),
+            Some(url) => {
+                let redirect = RedirectUrl::new(url)
+                    .map_err(|e| OidcError::NotConfigured(format!("{}: {e}", provider.name)))?;
+                Ok((Some(crate::config::slug(&provider.name)), redirect))
+            }
+        }
+    }
+
     /// Begin a flow with `provider` for `purpose`: where to send the
     /// browser, and what its cookie must carry back.
     ///
@@ -696,7 +957,9 @@ impl Oidc {
     ) -> Result<Begun, OidcError> {
         let provider = self.provider(provider)?;
         let metadata = self.discover(&provider).await?;
-        let (client, _) = self.client(&provider, &metadata)?;
+        Self::check_endpoints(&provider, &metadata)?;
+        let (callback, redirect) = self.callback_for(&provider, &metadata)?;
+        let (client, _) = self.client(&provider, &metadata, redirect.clone()).await?;
         let (challenge, pkce) = PkceCodeChallenge::new_random_sha256();
         let request = client
             .authorize_url(
@@ -733,6 +996,9 @@ impl Oidc {
             state.secret().clone(),
             Flow {
                 provider: provider.name.clone(),
+                registration: provider.registration,
+                callback,
+                redirect,
                 purpose,
                 browser: browser_hash(&browser),
                 pkce,
@@ -769,10 +1035,19 @@ impl Oidc {
         Ok(flow)
     }
 
-    /// The provider said no (`error` in the callback): the flow is over.
-    /// What it was for.
-    pub fn decline(&self, state: &str, browser: Option<&str>) -> Result<Purpose, OidcError> {
-        let flow = self.take(state, browser)?;
+    /// The provider said no (`error` in the callback, with `iss` if it
+    /// had one): the flow is over. What it was for.
+    pub fn decline(
+        &self,
+        state: &str,
+        iss: Option<&str>,
+        browser: Option<&str>,
+        route: Option<&str>,
+    ) -> Result<Purpose, (Option<Purpose>, OidcError)> {
+        let flow = self.take(state, browser).map_err(|e| (None, e))?;
+        if let Err(e) = came_back(&flow, route).and_then(|()| response_issuer(&flow, iss)) {
+            return Err((Some(flow.purpose), e));
+        }
         tracing::info!(
             provider = flow.provider,
             "the sign-in provider did not sign in"
@@ -780,27 +1055,78 @@ impl Oidc {
         Ok(flow.purpose)
     }
 
-    /// Finish the flow under `state` with the provider's `code`: the code
-    /// exchanged (with the PKCE verifier and the client secret), and the
-    /// ID token checked. What it was for, and who signed in.
+    /// The flow under `state` ends unfinished: the callback did not have
+    /// the form of an authorization response. What it was for, and why.
+    pub fn refuse(&self, state: &str, browser: Option<&str>) -> (Option<Purpose>, OidcError) {
+        let flow = match self.take(state, browser) {
+            Ok(flow) => flow,
+            Err(e) => return (None, e),
+        };
+        let why = "the response repeats a parameter, or has both a code and an error".to_owned();
+        tracing::warn!(
+            provider = flow.provider,
+            why,
+            "a sign-in provider's authorization response was refused"
+        );
+        (
+            Some(flow.purpose),
+            OidcError::Refused {
+                provider: flow.provider,
+                why,
+            },
+        )
+    }
+
+    /// Finish the flow under `state` with the provider's `code` (and
+    /// `iss`, if the callback had one): the code exchanged (with the PKCE
+    /// verifier and the client secret), and the ID token checked. What it
+    /// was for, and who signed in.
     pub async fn finish(
         &self,
         state: &str,
         code: &str,
+        iss: Option<&str>,
         browser: Option<&str>,
+        route: Option<&str>,
     ) -> Result<(Purpose, Identity), (Option<Purpose>, OidcError)> {
         let flow = self.take(state, browser).map_err(|e| (None, e))?;
         let purpose = flow.purpose.clone();
+        if let Err(e) = came_back(&flow, route).and_then(|()| response_issuer(&flow, iss)) {
+            return Err((Some(purpose), e));
+        }
         self.exchange(flow, code)
             .await
             .map(|identity| (purpose.clone(), identity))
             .map_err(|e| (Some(purpose), e))
     }
 
+    /// The provider `flow` began with, as configured now; [`OidcError::NoFlow`]
+    /// (start again) when it is gone or its registration (issuer or
+    /// client id) has changed since. Its secret may have changed: it is
+    /// read after this. Asked again after each wait of the exchange.
+    fn registered(&self, flow: &Flow) -> Result<Provider, OidcError> {
+        match self.provider(&flow.provider) {
+            Ok(p) if p.registration == flow.registration => Ok(p),
+            _ => {
+                tracing::info!(
+                    provider = flow.provider,
+                    "the sign-in provider's issuer or client id changed, or it was removed, \
+                     while a sign-in was in progress"
+                );
+                Err(OidcError::NoFlow)
+            }
+        }
+    }
+
     async fn exchange(&self, flow: Flow, code: &str) -> Result<Identity, OidcError> {
-        let provider = self.provider(&flow.provider)?;
+        let provider = self.registered(&flow)?;
         let name = provider.name.clone();
-        let (client, algs) = self.client(&provider, &flow.metadata)?;
+        // `flow.metadata`'s endpoints were checked as the flow began.
+        let (client, algs) = self
+            .client(&provider, &flow.metadata, flow.redirect.clone())
+            .await?;
+        // The secret was read for the registration the flow began with.
+        self.registered(&flow)?;
         let unavailable = |why: String| {
             tracing::warn!(provider = name, why, "sign-in provider unavailable");
             OidcError::Unavailable {
@@ -822,25 +1148,36 @@ impl Oidc {
         let request = client
             .exchange_code(AuthorizationCode::new(code.to_owned()))
             .map_err(|e| unavailable(error_chain(&e)))?
-            .set_pkce_verifier(flow.pkce);
+            .set_pkce_verifier(PkceCodeVerifier::new(flow.pkce.secret().clone()));
         let tokens = request
-            .request_async(&self.http)
+            .request_async(&self.http(&provider.issuer))
             .await
-            .map_err(|e| unavailable(error_chain(&e)))?;
+            .map_err(|e| match e {
+                RequestTokenError::Request(ProviderHttpError::NotHttps(url)) => {
+                    insecure(&name, &url)
+                }
+                other => unavailable(error_chain(&other)),
+            })?;
         let id_token = tokens
             .id_token()
             .ok_or_else(|| refused("the token response has no ID token".into()))?;
         let verifier = client.id_token_verifier().set_allowed_algs(algs);
-        // A confirmation's sign-in is one made after it began, where the
-        // provider says when (A-15). One that does not say is taken: it
-        // was asked to sign in again, and most do without saying.
+        // A confirmation's sign-in is one made since it began, by the
+        // provider's `auth_time` (A-15), which a request with `max_age`
+        // gets (OpenID Connect Core §3.1.2.1): one that does not say when
+        // confirms nothing. Either clock may be up to CLOCK_SKEW_SECS off.
         let verifier = if matches!(flow.purpose, Purpose::Confirm { .. }) {
             let since = flow.began_at - CLOCK_SKEW_SECS;
+            let until = crate::store::now() + CLOCK_SKEW_SECS;
             verifier.set_auth_time_verifier_fn(move |at| match at {
+                None => Err("it does not say when the account signed in".to_owned()),
                 Some(at) if at.timestamp() < since => Err(format!(
                     "it says the account signed in at {at}, before the confirmation began"
                 )),
-                _ => Ok(()),
+                Some(at) if at.timestamp() > until => {
+                    Err(format!("it says the account signed in at {at}, after now"))
+                }
+                Some(_) => Ok(()),
             })
         } else {
             verifier
@@ -848,6 +1185,8 @@ impl Oidc {
         let claims = id_token
             .claims(&verifier, &flow.nonce)
             .map_err(|e| refused(e.to_string()))?;
+        // The answer is taken only for the registration still configured.
+        self.registered(&flow)?;
         // Shown, never matched: both can change at the provider.
         let display = claims
             .preferred_username()
@@ -860,6 +1199,79 @@ impl Oidc {
             display,
         })
     }
+}
+
+/// Whether `metadata` says its provider's authorization responses carry
+/// `iss` (RFC 9207).
+fn sends_issuer(metadata: &Metadata) -> bool {
+    metadata
+        .additional_metadata()
+        .authorization_response_iss_parameter_supported
+        == Some(true)
+}
+
+/// That the response to `flow` came back to the callback it began with:
+/// `route` is the provider key of the callback it reached, `None` for
+/// the shared one.
+fn came_back(flow: &Flow, route: Option<&str>) -> Result<(), OidcError> {
+    if flow.callback.as_deref() == route {
+        return Ok(());
+    }
+    let why = format!(
+        "the response came back to {}, not to {}",
+        route.map_or_else(|| CALLBACK.to_owned(), own_callback_path),
+        flow.callback
+            .as_deref()
+            .map_or_else(|| CALLBACK.to_owned(), own_callback_path),
+    );
+    tracing::warn!(
+        provider = flow.provider,
+        why,
+        "a sign-in provider's authorization response was refused"
+    );
+    Err(OidcError::Refused {
+        provider: flow.provider.clone(),
+        why,
+    })
+}
+
+/// That an authorization response's `iss` (RFC 9207), if it has one, is
+/// the issuer of `flow`'s provider, exactly; and that it has one when the
+/// provider's discovery document says its responses do. Checked before
+/// the response is acted on, a code or an error.
+fn response_issuer(flow: &Flow, iss: Option<&str>) -> Result<(), OidcError> {
+    let expected = flow.metadata.issuer().as_str();
+    let required = sends_issuer(&flow.metadata);
+    let why = match iss {
+        Some(iss) if iss == expected => return Ok(()),
+        Some(iss) => format!("the response says it is from {iss:?}, not {expected:?}"),
+        None if required => "the response does not say its issuer, which the provider's \
+                             discovery document says it does"
+            .to_owned(),
+        None => return Ok(()),
+    };
+    tracing::warn!(
+        provider = flow.provider,
+        why,
+        "a sign-in provider's authorization response was refused"
+    );
+    Err(OidcError::Refused {
+        provider: flow.provider.clone(),
+        why,
+    })
+}
+
+/// `provider`'s discovery document gives `url`, which [`may_call`]
+/// refuses: for an admin to take up with the provider.
+fn insecure(provider: &str, url: &str) -> OidcError {
+    tracing::warn!(
+        provider,
+        url,
+        "sign-in provider's discovery document gives an address that is not https"
+    );
+    OidcError::NotConfigured(format!(
+        "{provider}'s discovery document gives {url}, which is not an https URL"
+    ))
 }
 
 /// An error with its sources, for the log: "Request failed: …: connection
@@ -966,8 +1378,8 @@ mod tests {
         assert!(!s256(Some(&["plain"])));
     }
 
-    #[test]
-    fn the_client_secret_is_the_file_then_the_setting_then_the_pasted_one() {
+    #[tokio::test]
+    async fn the_client_secret_is_the_file_then_the_setting_then_the_pasted_one() {
         // Only paths: nothing is read from it.
         let secrets = Secrets::new(std::path::Path::new("/var/lib/spoolframe"));
         let mut p = OidcConfig {
@@ -984,13 +1396,20 @@ mod tests {
         );
         p.client_secret_file = None;
         assert_eq!(
-            SecretSource::of(&p, Some(&secrets)).read().as_deref(),
+            SecretSource::of(&p, Some(&secrets))
+                .read()
+                .await
+                .unwrap()
+                .as_deref(),
             Some("from-env")
         );
         p.client_secret = None;
         assert_eq!(
             SecretSource::of(&p, Some(&secrets)),
-            SecretSource::File(secrets.path("oidc-pocket-id"))
+            SecretSource::Stored {
+                secrets: secrets.clone(),
+                name: "oidc-pocket-id".into()
+            }
         );
         assert_eq!(
             format!("{:?}", SecretSource::Value("s3cret".into())),
@@ -1066,6 +1485,151 @@ mod tests {
         let flows = oidc.flows.lock();
         assert_eq!(flows.len(), 2);
         assert!(flows.values().all(|f| Arc::ptr_eq(&f.metadata, &cached)));
+    }
+
+    /// An SSO with one provider at `issuer`, its discovery document taken
+    /// to be `document` (as if just fetched).
+    fn with_document(issuer: &str, document: Metadata) -> Oidc {
+        let oidc = Oidc::new(Some("https://media.example.org/"), None);
+        oidc.set_providers(&[OidcConfig {
+            name: "Pocket ID".into(),
+            issuer: issuer.into(),
+            client_id: "x".into(),
+            client_secret_file: None,
+            client_secret: Some("s3cret".into()),
+            scopes: None,
+        }]);
+        oidc.discovered
+            .lock()
+            .insert(issuer.into(), (Instant::now(), Arc::new(document)));
+        oidc
+    }
+
+    /// [`document`] with `changes` made to it.
+    fn document_changed(changes: serde_json::Value) -> Metadata {
+        let mut doc = serde_json::to_value(document(None, Some(&["S256"]))).unwrap();
+        for (key, value) in changes.as_object().unwrap() {
+            doc[key] = value.clone();
+        }
+        serde_json::from_value(doc).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_insecure_authorization_endpoint_is_refused() {
+        let oidc = with_document(
+            "https://id.example.org",
+            document_changed(serde_json::json!({
+                "authorization_endpoint": "http://id.example.org/authorize",
+            })),
+        );
+        let begun = oidc
+            .begin("Pocket ID", Purpose::SignIn { return_to: None }, None)
+            .await;
+        assert!(
+            matches!(&begun, Err(OidcError::NotConfigured(why)) if why.contains("http://id.example.org/authorize")),
+            "{begun:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_insecure_token_endpoint_is_refused() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+        let token = MockServer::start().await;
+        Mock::given(matchers::path("/token"))
+            .respond_with(ResponseTemplate::new(400))
+            .expect(0)
+            .mount(&token)
+            .await;
+        let oidc = with_document(
+            "https://id.example.org",
+            document_changed(serde_json::json!({
+                "token_endpoint": format!("{}/token", token.uri()),
+            })),
+        );
+        let begun = oidc
+            .begin("Pocket ID", Purpose::SignIn { return_to: None }, None)
+            .await;
+        assert!(
+            matches!(&begun, Err(OidcError::NotConfigured(why)) if why.contains("/token")),
+            "{begun:?}"
+        );
+        token.verify().await;
+    }
+
+    /// The keys are fetched with the document: an address for them that
+    /// is not HTTPS (nor loopback, for a loopback issuer) is not called.
+    #[tokio::test]
+    async fn an_insecure_key_set_address_is_refused() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+        let pms = MockServer::start().await;
+        let mut doc = serde_json::to_value(document(None, Some(&["S256"]))).unwrap();
+        doc["issuer"] = pms.uri().into();
+        doc["authorization_endpoint"] = format!("{}/authorize", pms.uri()).into();
+        doc["token_endpoint"] = format!("{}/token", pms.uri()).into();
+        doc["jwks_uri"] = "http://keys.example.invalid/jwks".into();
+        Mock::given(matchers::path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(doc))
+            .mount(&pms)
+            .await;
+        let oidc = Oidc::new(Some("https://media.example.org/"), None);
+        oidc.set_providers(&[OidcConfig {
+            name: "Pocket ID".into(),
+            issuer: pms.uri(),
+            client_id: "x".into(),
+            client_secret_file: None,
+            client_secret: Some("s3cret".into()),
+            scopes: None,
+        }]);
+        let begun = oidc
+            .begin("Pocket ID", Purpose::SignIn { return_to: None }, None)
+            .await;
+        assert!(
+            matches!(&begun, Err(OidcError::NotConfigured(why)) if why.contains("http://keys.example.invalid/jwks")),
+            "{begun:?}"
+        );
+    }
+
+    /// A provider on loopback over plain HTTP (as the config allows for
+    /// its issuer) keeps its endpoints there.
+    #[tokio::test]
+    async fn a_loopback_issuer_may_use_plain_http_on_loopback() {
+        let oidc = with_document(
+            "http://127.0.0.1:9",
+            document_changed(serde_json::json!({
+                "issuer": "http://127.0.0.1:9",
+                "authorization_endpoint": "http://127.0.0.1:9/authorize",
+                "token_endpoint": "http://localhost:9/token",
+                "jwks_uri": "http://[::1]:9/jwks",
+            })),
+        );
+        oidc.begin("Pocket ID", Purpose::SignIn { return_to: None }, None)
+            .await
+            .unwrap();
+    }
+
+    /// A secret pasted in the web UI is kept wrapped under the master key
+    /// (RFC-013): sign-in opens it, rather than reading the file as text.
+    #[tokio::test]
+    async fn a_client_secret_saved_in_the_web_ui_is_used() {
+        let dir = spoolframe_test_dir::TestDir::new("spoolframe-oidc-stored-secret").await;
+        let secrets = Secrets::new(dir.as_ref());
+        let p = OidcConfig {
+            name: "Pocket ID".into(),
+            issuer: "https://id.example.org".into(),
+            client_id: "x".into(),
+            client_secret_file: None,
+            client_secret: None,
+            scopes: None,
+        };
+        secrets.set(&p.secret_name(), "s3cret").unwrap();
+        assert_eq!(
+            SecretSource::of(&p, Some(&secrets))
+                .read()
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("s3cret")
+        );
     }
 
     #[test]

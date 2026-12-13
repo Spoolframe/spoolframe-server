@@ -2110,25 +2110,32 @@ impl AdminApi {
             .await?)
     }
 
-    /// The provider's callback: `code` (or `declined`, its `error`) for
-    /// the flow under `state`, from the browser whose flow cookie is
-    /// `browser`. Never an error: each outcome is a page to go to.
+    /// The provider's callback: `code` (or, without, its `error`) for
+    /// the flow under `state`, with the response's `iss` if it has one,
+    /// from the browser whose flow cookie is `browser`. Never an error:
+    /// each outcome is a page to go to.
     pub(crate) async fn sso_callback(
         &self,
         state: &str,
         code: Option<&str>,
+        iss: Option<&str>,
         browser: Option<&str>,
+        route: Option<&str>,
     ) -> SsoOutcome {
         let Some(code) = code else {
-            return match self.oidc.decline(state, browser) {
+            return match self.oidc.decline(state, iss, browser, route) {
                 Ok(Purpose::SignIn { return_to }) => {
                     back(sign_in_page(return_to.as_ref()), "cancelled", None)
                 }
                 Ok(_) => back("/profile", "cancelled", None),
-                Err(e) => failed("/login", &e),
+                Err((Some(Purpose::SignIn { return_to }), e)) => {
+                    failed(sign_in_page(return_to.as_ref()), &e)
+                }
+                Err((None, e)) => failed("/login", &e),
+                Err((Some(_), e)) => failed("/profile", &e),
             };
         };
-        match self.oidc.finish(state, code, browser).await {
+        match self.oidc.finish(state, code, iss, browser, route).await {
             Ok((purpose, identity)) => match self.sso_done(purpose, identity).await {
                 Ok(outcome) => outcome,
                 Err(e) => {
@@ -2141,6 +2148,23 @@ impl AdminApi {
             }
             Err((None, e)) => failed("/login", &e),
             Err((Some(_), e)) => failed("/profile", &e),
+        }
+    }
+
+    /// A callback that is no authorization response (a parameter
+    /// repeated, or a code with an error): the flow under `state`, if
+    /// one is named once, ends, and nothing is sent to the provider.
+    pub(crate) fn sso_malformed(&self, state: Option<&str>, browser: Option<&str>) -> SsoOutcome {
+        let Some(state) = state else {
+            return back("/login", "failed", None);
+        };
+        match self.oidc.refuse(state, browser) {
+            (Some(Purpose::SignIn { return_to }), e) => {
+                failed(sign_in_page(return_to.as_ref()), &e)
+            }
+            (None, OidcError::NoFlow) => back("/login", "failed", None),
+            (None, e) => failed("/login", &e),
+            (Some(_), e) => failed("/profile", &e),
         }
     }
 

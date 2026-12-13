@@ -709,6 +709,17 @@ pub struct OidcConfig {
     pub scopes: Option<Vec<String>>,
 }
 
+/// Whether `url`'s host is this machine: `localhost` or a loopback
+/// address.
+pub(crate) fn on_loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(d)) => d == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
 /// The most characters a provider's name has: it is a button's label.
 pub const MAX_OIDC_NAME_LEN: usize = 40;
 
@@ -724,15 +735,9 @@ impl OidcConfig {
         };
         let url = Url::parse(&self.issuer)
             .map_err(|e| invalid(format!("issuer {:?}: {e}", self.issuer)))?;
-        let loopback = match url.host() {
-            Some(url::Host::Domain(d)) => d == "localhost",
-            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-            None => false,
-        };
         match url.scheme() {
             "https" => {}
-            "http" if loopback => {}
+            "http" if on_loopback(&url) => {}
             _ => {
                 return Err(invalid(format!(
                     "issuer {:?} is not an https URL (http only on localhost)",

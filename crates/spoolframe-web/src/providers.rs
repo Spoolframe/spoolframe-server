@@ -182,9 +182,7 @@ impl Provider {
                 "Secret from the environment variable {ENV_PREFIX}{}",
                 self.env
             ),
-            SecretFrom::Pasted => {
-                "Secret pasted here, kept unencrypted on the server's disk".into()
-            }
+            SecretFrom::Pasted => "Secret pasted here, kept encrypted on the server's disk".into(),
             SecretFrom::File => format!("Secret read from {} on the server", self.file),
             SecretFrom::ConfigFile => "Secret set in the server's config file".into(),
         }
@@ -303,6 +301,25 @@ pub fn callback_url(public_url: &str) -> Option<String> {
         "" => None,
         base => Some(format!("{base}/auth/oidc/callback")),
     }
+}
+
+/// The callback of its own the provider `name` uses, under the web UI's
+/// public address, while more than one provider is configured and its
+/// discovery document does not advertise
+/// `authorization_response_iss_parameter_supported`: the shared callback
+/// and its key, the name in lower case with each run of other characters
+/// one `-`, as the server makes it. `None` without a public address.
+pub fn own_callback_url(public_url: &str, name: &str) -> Option<String> {
+    let mut key = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            key.push(c.to_ascii_lowercase());
+        } else if !key.ends_with('-') {
+            key.push('-');
+        }
+    }
+    let key = key.trim_matches('-');
+    callback_url(public_url).map(|shared| format!("{shared}/{key}"))
 }
 
 #[cfg(test)]
@@ -534,6 +551,15 @@ mod tests {
                 paste: Some("s3cret".into())
             }
         );
+    }
+
+    #[test]
+    fn a_provider_s_own_callback_is_the_shared_one_and_its_key() {
+        assert_eq!(
+            own_callback_url("https://media.example.org/", " Pocket ID (home) ").as_deref(),
+            Some("https://media.example.org/auth/oidc/callback/pocket-id-home")
+        );
+        assert_eq!(own_callback_url("", "Pocket ID"), None);
     }
 
     #[test]

@@ -1775,6 +1775,7 @@ async fn run(
     // Single sign-on (P3-04): its providers are a live setting.
     let oidc = Arc::new(Oidc::new(public_url.as_deref(), Some(secrets.clone())));
     oidc.set_providers(&config.auth.oidc);
+    oidc.log_own_callbacks();
     if !config.auth.oidc.is_empty() {
         tracing::info!(providers = oidc.names().join(", "), "single sign-on");
     }

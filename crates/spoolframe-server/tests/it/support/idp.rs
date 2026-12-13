@@ -52,6 +52,11 @@ pub enum Mischief {
     /// Saying the account signed in at the provider an hour ago
     /// (`auth_time`), as one that did not ask again would.
     SignedInLongAgo,
+    /// Saying nothing of when the account signed in, though asked
+    /// (`max_age`).
+    NoAuthTime,
+    /// Saying the account signed in an hour from now.
+    SignedInAhead,
 }
 
 /// Who signs in at the stand-in: a subject, and an email to show.
@@ -88,6 +93,9 @@ pub struct Document {
     /// only these.
     pub token_auth: Vec<&'static str>,
     pub pkce: Vec<&'static str>,
+    /// Whether it says it sends its issuer in each authorization response
+    /// (`authorization_response_iss_parameter_supported`), and does.
+    pub response_iss: bool,
 }
 
 impl Default for Document {
@@ -97,6 +105,7 @@ impl Default for Document {
             issuer: None,
             token_auth: vec!["client_secret_basic", "client_secret_post"],
             pkce: vec!["S256", "plain"],
+            response_iss: false,
         }
     }
 }
@@ -124,11 +133,39 @@ struct Inner {
     pending: HashMap<String, HashMap<String, String>>,
     /// How many tokens it issued, for tests that check none was.
     issued: u32,
+    /// How many requests its token endpoint had.
+    token_requests: u32,
     document: Document,
     /// The `scope` of the last authorization request.
     scope: Option<String>,
     /// The last authorization request's parameters.
     last: HashMap<String, String>,
+    /// Where the next token request waits before it is answered.
+    hold: Option<Hold>,
+}
+
+/// A token request held: told when it arrives, answered when released.
+struct Hold {
+    arrived: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
+/// The test's side of a held token request ([`StandIn::hold_next_token`]).
+pub struct Held {
+    arrived: tokio::sync::oneshot::Receiver<()>,
+    release: tokio::sync::oneshot::Sender<()>,
+}
+
+impl Held {
+    /// Once the token request has arrived.
+    pub async fn arrived(&mut self) {
+        (&mut self.arrived).await.unwrap();
+    }
+
+    /// Answer it.
+    pub fn release(self) {
+        let _ = self.release.send(());
+    }
 }
 
 /// A running stand-in provider.
@@ -195,6 +232,11 @@ impl StandIn {
         self.inner.lock().issued
     }
 
+    /// How many requests its token endpoint has had.
+    pub fn token_requests(&self) -> u32 {
+        self.inner.lock().token_requests
+    }
+
     /// Describe itself as `document` from now on.
     pub fn describe(&self, document: Document) {
         self.inner.lock().document = document;
@@ -205,10 +247,32 @@ impl StandIn {
         self.inner.lock().scope.clone()
     }
 
+    /// The next token request waits, once it has arrived, until the test
+    /// releases it.
+    pub fn hold_next_token(&self) -> Held {
+        let (arrived_tx, arrived) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        self.inner.lock().hold = Some(Hold {
+            arrived: arrived_tx,
+            release: release_rx,
+        });
+        Held { arrived, release }
+    }
+
     /// The parameter `name` of the last authorization request, if it had
     /// one.
     pub fn last_asked(&self, name: &str) -> Option<String> {
         self.inner.lock().last.get(name).cloned()
+    }
+}
+
+impl Shared {
+    /// `iss` added to an authorization response sent to `to`, if its
+    /// document says it sends it.
+    fn with_issuer(&self, to: &mut url::Url) {
+        if self.inner.lock().document.response_iss {
+            to.query_pairs_mut().append_pair("iss", &self.issuer);
+        }
     }
 }
 
@@ -232,6 +296,7 @@ async fn discovery(State(s): State<Arc<Shared>>) -> Response {
         "scopes_supported": ["openid", "profile", "email"],
         "token_endpoint_auth_methods_supported": document.token_auth,
         "code_challenge_methods_supported": document.pkce,
+        "authorization_response_iss_parameter_supported": document.response_iss,
     }))
     .into_response()
 }
@@ -278,6 +343,7 @@ fn grant(s: &Shared, params: &HashMap<String, String>, account: Account) -> Resp
     to.query_pairs_mut()
         .append_pair("code", &code)
         .append_pair("state", state);
+    s.with_issuer(&mut to);
     Redirect::to(to.as_str()).into_response()
 }
 
@@ -332,6 +398,7 @@ async fn approve(State(s): State<Arc<Shared>>, body: axum::body::Bytes) -> Respo
         to.query_pairs_mut()
             .append_pair("error", "access_denied")
             .append_pair("state", &params["state"]);
+        s.with_issuer(&mut to);
         return Redirect::to(to.as_str()).into_response();
     }
     let account = Account::new(&form["sub"], &form["email"]);
@@ -370,6 +437,12 @@ async fn token(
     body: axum::body::Bytes,
 ) -> Response {
     let form: HashMap<String, String> = url::form_urlencoded::parse(&body).into_owned().collect();
+    s.inner.lock().token_requests += 1;
+    let hold = s.inner.lock().hold.take();
+    if let Some(hold) = hold {
+        let _ = hold.arrived.send(());
+        let _ = hold.release.await;
+    }
     let accepts = s.inner.lock().document.token_auth.clone();
     let client = (CLIENT_ID.to_owned(), CLIENT_SECRET.to_owned());
     let by_basic =
@@ -445,10 +518,11 @@ async fn token(
         EmptyAdditionalClaims {},
     )
     .set_nonce(nonce.map(Nonce::new))
-    .set_auth_time(if mischief == Some(Mischief::SignedInLongAgo) {
-        Some(now - chrono::Duration::hours(1))
-    } else {
-        grant.max_age.then_some(now)
+    .set_auth_time(match mischief {
+        Some(Mischief::SignedInLongAgo) => Some(now - chrono::Duration::hours(1)),
+        Some(Mischief::SignedInAhead) => Some(now + chrono::Duration::hours(1)),
+        Some(Mischief::NoAuthTime) => None,
+        _ => grant.max_age.then_some(now),
     });
     let key = if mischief == Some(Mischief::WrongKey) {
         &s.other

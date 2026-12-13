@@ -459,6 +459,7 @@ fn router(
         // Reads its body itself, held to `SMALL_BODY`.
         .route("/auth/oidc/begin", post(sso_begin))
         .route("/auth/oidc/callback", get(sso_callback))
+        .route("/auth/oidc/callback/{provider}", get(sso_own_callback))
         .route("/catalog/artwork", get(catalog_artwork))
         // A cover's body is read by its handler, held to the picture limit.
         .route(
@@ -1136,29 +1137,47 @@ async fn sso_begin(State(api): State<AdminApi>, req: Request) -> Response<Body> 
 }
 
 /// Where a provider sends the browser back (P3-04): `state` and `code`,
-/// or `error`. Always a redirect: signed in to the page the sign-in began
+/// or `error`, and `iss` if the provider sends it, each at most once.
+/// Always a redirect: signed in to the page the sign-in began
 /// on (as the begin named it, never this request) or the start page, or
 /// back to the page that began it, saying what happened (`?sso=`). The flow's
 /// cookie is spent either way.
 async fn sso_callback(State(api): State<AdminApi>, req: Request) -> Response<Body> {
-    let mut state = None;
-    let mut code = None;
-    for (key, value) in
-        url::form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes())
-    {
-        match key.as_ref() {
-            "state" => state = Some(value.into_owned()),
-            "code" => code = Some(value.into_owned()),
-            _ => {}
-        }
-    }
+    sso_came_back(api, req, None).await
+}
+
+/// [`sso_callback`] at a provider's own callback
+/// (`/auth/oidc/callback/<provider key>`, [`crate::oidc::Oidc::own_callback`]):
+/// a flow is finished here only if it began with this one.
+async fn sso_own_callback(
+    State(api): State<AdminApi>,
+    axum::extract::Path(provider): axum::extract::Path<String>,
+    req: Request,
+) -> Response<Body> {
+    sso_came_back(api, req, Some(provider)).await
+}
+
+/// A provider's callback, at the shared address (`route` `None`) or at
+/// the provider key `route`'s own.
+async fn sso_came_back(api: AdminApi, req: Request, route: Option<String>) -> Response<Body> {
     let browser = cookie(req.headers(), OIDC_COOKIE);
-    let outcome = match state {
-        Some(state) => {
-            api.sso_callback(&state, code.as_deref(), browser.as_deref())
-                .await
+    let outcome = match CallbackParams::parse(req.uri().query().unwrap_or_default()) {
+        Err(state) => api.sso_malformed(state.as_deref(), browser.as_deref()),
+        Ok(CallbackParams {
+            state: Some(state),
+            code,
+            iss,
+        }) => {
+            api.sso_callback(
+                &state,
+                code.as_deref(),
+                iss.as_deref(),
+                browser.as_deref(),
+                route.as_deref(),
+            )
+            .await
         }
-        None => SsoOutcome::Back("/login?sso=expired".into()),
+        Ok(_) => SsoOutcome::Back("/login?sso=expired".into()),
     };
     let (location, session) = match outcome {
         SsoOutcome::SignedIn { done, to } => (to, Some(done.token)),
@@ -1184,6 +1203,52 @@ async fn sso_callback(State(api): State<AdminApi>, req: Request) -> Response<Bod
         HeaderValue::from_static("no-referrer"),
     );
     response
+}
+
+/// An authorization response's parameters, as a provider's callback
+/// carries them.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CallbackParams {
+    state: Option<String>,
+    code: Option<String>,
+    iss: Option<String>,
+}
+
+impl CallbackParams {
+    /// The parameters of `query`, each of `state`, `code`, `iss` and
+    /// `error` at most once, and not both a code and an error; otherwise
+    /// the `state`, if it is there once, to end its flow by.
+    fn parse(query: &str) -> Result<Self, Option<String>> {
+        let mut params = Self::default();
+        let mut error = false;
+        let mut repeated = false;
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            let slot = match key.as_ref() {
+                "state" => &mut params.state,
+                "code" => &mut params.code,
+                "iss" => &mut params.iss,
+                "error" => {
+                    repeated |= error;
+                    error = true;
+                    continue;
+                }
+                _ => continue,
+            };
+            repeated |= slot.is_some();
+            *slot = Some(value.into_owned());
+        }
+        if repeated || (error && params.code.is_some()) {
+            let state = url::form_urlencoded::parse(query.as_bytes())
+                .filter(|(key, _)| key == "state")
+                .map(|(_, value)| value.into_owned())
+                .collect::<Vec<_>>();
+            return Err(match <[String; 1]>::try_from(state) {
+                Ok([state]) => Some(state),
+                Err(_) => None,
+            });
+        }
+        Ok(params)
+    }
 }
 
 /// What a method called before there is a session gets, as the socket
@@ -1568,6 +1633,32 @@ async fn metrics_page(State(api): State<AdminApi>, req: Request) -> Response<Bod
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_callback_takes_each_parameter_once_and_a_code_or_an_error() {
+        assert_eq!(
+            CallbackParams::parse("code=c&state=s&iss=i&other=1&other=2"),
+            Ok(CallbackParams {
+                state: Some("s".into()),
+                code: Some("c".into()),
+                iss: Some("i".into()),
+            })
+        );
+        assert!(CallbackParams::parse("error=access_denied&state=s").is_ok());
+        for (query, state) in [
+            ("code=c&state=s&iss=i&iss=j", Some("s")),
+            ("code=c&code=d&state=s", Some("s")),
+            ("code=c&state=s&state=t", None),
+            ("code=c&state=s&error=access_denied", Some("s")),
+            ("error=a&error=b&state=s", Some("s")),
+        ] {
+            assert_eq!(
+                CallbackParams::parse(query),
+                Err(state.map(str::to_owned)),
+                "{query}"
+            );
+        }
+    }
 
     /// A refusal the web UI can act on is not a server error: a stale
     /// sign-in, a missing row, the last admin, a provider that is down.

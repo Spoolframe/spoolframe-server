@@ -303,6 +303,11 @@ admin {
 # user is refused. Each needs admin.public_url, since the provider sends
 # the browser back to <public_url>/auth/oidc/callback; register that as
 # the client's redirect URI, with PKCE, scopes "openid profile email".
+# With more than one provider, one whose discovery document does not
+# advertise authorization_response_iss_parameter_supported uses
+# <public_url>/auth/oidc/callback/<key> instead, its key the name in
+# lower case with each run of other characters one "-" ("Pocket ID" is
+# pocket-id); the server logs the address to register at start.
 # Everything else about a provider (its endpoints, keys, how the client
 # authenticates, PKCE) comes from its discovery document, at
 # <issuer>/.well-known/openid-configuration, whose issuer must be exactly
@@ -316,8 +321,9 @@ auth {
   #     # client_secret, best as an environment variable the server
   #     # reads, ${SF_ENV_<NAME>} (this file is plain text, and the
   #     # runtime layer takes nothing but such a reference); or, with
-  #     # neither, the secret pasted in the web UI, kept unencrypted as
-  #     # secrets/oidc-<name> in the state directory.
+  #     # neither, the secret pasted in the web UI, kept as
+  #     # secrets/oidc-<name> in the state directory, encrypted under the
+  #     # server's master key.
   #     client_secret_file = "/run/secrets/spoolframe-oidc";
   #     # client_secret = "${SF_ENV_OIDC_SECRET}";
   #     # What is asked for; openid is always.

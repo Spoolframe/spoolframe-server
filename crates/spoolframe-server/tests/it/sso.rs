@@ -35,6 +35,9 @@ struct Server {
     addr: SocketAddr,
     store: Store,
     dir: spoolframe_test_dir::TestDir,
+    /// Its SSO, for a test to change the providers as a live config edit
+    /// does.
+    oidc: Arc<Oidc>,
 }
 
 async fn server(test: &str, issuer: &str) -> Server {
@@ -79,12 +82,13 @@ async fn server_behind(
         client_secret: None,
         scopes,
     }]);
+    let oidc = Arc::new(oidc);
     let origins = Origins::Exactly(WEB.into());
     let (addr, handle) = admin::serve(
         "127.0.0.1:0".parse().unwrap(),
         Admin {
             passkeys: Arc::new(Passkeys::new(&origins, &crate::admin::server_id())),
-            oidc: Arc::new(oidc),
+            oidc: oidc.clone(),
             ..admin(Auth::new(store.clone()), Some(SetupCode::new(CODE)))
         },
         origins,
@@ -93,7 +97,12 @@ async fn server_behind(
     .await
     .unwrap();
     std::mem::forget(handle);
-    Server { addr, store, dir }
+    Server {
+        addr,
+        store,
+        dir,
+        oidc,
+    }
 }
 
 /// A browser: its session cookie, if signed in, going through redirects
@@ -563,6 +572,147 @@ async fn a_provider_sign_in_from_before_the_confirmation_confirms_nothing() {
     assert!(later.sso("signIn").await.signed_in);
 }
 
+/// A confirmation's ID token says when the account signed in
+/// (`auth_time`), within the clock skew of the confirmation's time: one
+/// that says nothing, or a time ahead of the clock, confirms nothing.
+/// Signing in takes either.
+#[tokio::test]
+async fn a_confirmation_needs_an_auth_time_from_its_own_time() {
+    let idp = StandIn::start().await;
+    let server = server("sso-confirm-auth-time", &idp.issuer).await;
+    let mut alice = Browser::new(server.addr);
+    alice.password("alice").await;
+    idp.next_sign_in(alice_at_the_provider());
+    alice.sso("link").await;
+    server.age(&alice).await;
+
+    for mischief in [Mischief::NoAuthTime, Mischief::SignedInAhead] {
+        idp.next_sign_in(alice_at_the_provider());
+        idp.misbehave(mischief);
+        let landed = alice.sso("confirm").await;
+        assert_eq!(
+            landed.location, "/profile?sso=failed&provider=Pocket+ID",
+            "{mischief:?}"
+        );
+        let refused = alice.socket().await.sso_unlink(idp.issuer.clone()).await;
+        assert_eq!(
+            code(refused.unwrap_err()),
+            error_code::RECENT_SIGN_IN_REQUIRED,
+            "{mischief:?}"
+        );
+
+        let mut later = Browser::new(server.addr);
+        idp.next_sign_in(alice_at_the_provider());
+        idp.misbehave(mischief);
+        assert!(later.sso("signIn").await.signed_in, "{mischief:?}");
+    }
+}
+
+/// A flow finishes with the provider registration it began with: when the
+/// provider's issuer or client id has changed since, or it is gone, the
+/// callback sends nothing to a token endpoint and the sign-in is started
+/// again. A new client secret for the same registration is used.
+#[tokio::test]
+async fn a_sign_in_finishes_only_with_the_provider_registration_it_began_with() {
+    let idp = StandIn::start().await;
+    let elsewhere = StandIn::start().await;
+    let server = server("sso-registration", &idp.issuer).await;
+    let mut alice = Browser::new(server.addr);
+    alice.password("alice").await;
+    idp.next_sign_in(alice_at_the_provider());
+    alice.sso("link").await;
+    let registered = |issuer: &str, client_id: &str| OidcConfig {
+        name: PROVIDER.into(),
+        issuer: issuer.into(),
+        client_id: client_id.into(),
+        client_secret_file: None,
+        client_secret: Some(CLIENT_SECRET.into()),
+        scopes: None,
+    };
+
+    let changes = [
+        ("issuer", vec![registered(&elsewhere.issuer, CLIENT_ID)]),
+        ("client id", vec![registered(&idp.issuer, "another-client")]),
+        ("removed", vec![]),
+    ];
+    for (change, providers) in changes {
+        server
+            .oidc
+            .set_providers(&[registered(&idp.issuer, CLIENT_ID)]);
+        let mut browser = Browser::new(server.addr);
+        idp.next_sign_in(alice_at_the_provider());
+        let (url, flow) = browser.begin("signIn").await.unwrap();
+        let back = browser.at_provider(&url).await;
+        let asked = idp.token_requests() + elsewhere.token_requests();
+        server.oidc.set_providers(&providers);
+        let landed = browser.back(&back, Some(&flow)).await;
+        assert_eq!(landed.location, "/login?sso=expired", "{change}");
+        assert!(!landed.signed_in, "{change}");
+        assert_eq!(
+            idp.token_requests() + elsewhere.token_requests(),
+            asked,
+            "{change}"
+        );
+    }
+
+    // The secret from a file before, from the setting now: the same
+    // registration, so the sign-in finishes.
+    let secret = server.dir.as_ref().join("oidc-secret");
+    server.oidc.set_providers(&[OidcConfig {
+        client_secret_file: Some(secret),
+        client_secret: None,
+        ..registered(&idp.issuer, CLIENT_ID)
+    }]);
+    let mut browser = Browser::new(server.addr);
+    idp.next_sign_in(alice_at_the_provider());
+    let (url, flow) = browser.begin("signIn").await.unwrap();
+    let back = browser.at_provider(&url).await;
+    server
+        .oidc
+        .set_providers(&[registered(&idp.issuer, CLIENT_ID)]);
+    assert!(browser.back(&back, Some(&flow)).await.signed_in);
+}
+
+/// A provider's registration that changes while its token request is out
+/// finishes no sign-in: the answer is not taken.
+#[tokio::test]
+async fn a_registration_changed_during_the_token_request_signs_no_one_in() {
+    let idp = StandIn::start().await;
+    let elsewhere = StandIn::start().await;
+    let server = server("sso-registration-during", &idp.issuer).await;
+    let mut alice = Browser::new(server.addr);
+    alice.password("alice").await;
+    idp.next_sign_in(alice_at_the_provider());
+    alice.sso("link").await;
+    let registered = |issuer: &str| OidcConfig {
+        name: PROVIDER.into(),
+        issuer: issuer.into(),
+        client_id: CLIENT_ID.into(),
+        client_secret_file: None,
+        client_secret: Some(CLIENT_SECRET.into()),
+        scopes: None,
+    };
+
+    for (change, providers) in [
+        ("issuer", vec![registered(&elsewhere.issuer)]),
+        ("removed", vec![]),
+    ] {
+        server.oidc.set_providers(&[registered(&idp.issuer)]);
+        let mut browser = Browser::new(server.addr);
+        idp.next_sign_in(alice_at_the_provider());
+        let (url, flow) = browser.begin("signIn").await.unwrap();
+        let back = browser.at_provider(&url).await;
+        let mut held = idp.hold_next_token();
+        let landing = tokio::spawn(async move { browser.back(&back, Some(&flow)).await });
+        held.arrived().await;
+        server.oidc.set_providers(&providers);
+        held.release();
+        let landed = landing.await.unwrap();
+        assert_eq!(landed.location, "/login?sso=expired", "{change}");
+        assert!(!landed.signed_in, "{change}");
+    }
+}
+
 #[tokio::test]
 async fn an_admin_sees_and_removes_a_user_s_link_and_cannot_make_one() {
     let idp = StandIn::start().await;
@@ -597,34 +747,266 @@ async fn an_admin_sees_and_removes_a_user_s_link_and_cannot_make_one() {
     );
 }
 
+impl Browser {
+    /// Go to the provider at `idp` and deny there: the address it sends
+    /// the browser back to, as [`Browser::at_provider`].
+    async fn deny_at_provider(&self, idp: &StandIn, url: &str) -> String {
+        let page = reqwest::get(url).await.unwrap().text().await.unwrap();
+        let request = page
+            .split("name=\"request\" value=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .to_owned();
+        let denied = self
+            .http
+            .post(format!("{}/approve", idp.issuer))
+            .form(&[("request", request.as_str()), ("deny", "1")])
+            .send()
+            .await
+            .unwrap();
+        let to = denied.headers()["location"].to_str().unwrap();
+        to.strip_prefix(WEB).unwrap().to_owned()
+    }
+}
+
 #[tokio::test]
 async fn a_cancelled_sign_in_at_the_provider_signs_no_one_in() {
     let idp = StandIn::start().await;
     let server = server("sso-cancel", &idp.issuer).await;
     let mut browser = Browser::new(server.addr);
     let (url, flow) = browser.begin("signIn").await.unwrap();
-    // The provider's page: deny.
-    let page = reqwest::get(&url).await.unwrap().text().await.unwrap();
-    let request = page
-        .split("name=\"request\" value=\"")
-        .nth(1)
-        .unwrap()
-        .split('"')
-        .next()
-        .unwrap()
-        .to_owned();
-    let denied = browser
-        .http
-        .post(format!("{}/approve", idp.issuer))
-        .form(&[("request", request.as_str()), ("deny", "1")])
-        .send()
-        .await
-        .unwrap();
-    let to = denied.headers()["location"].to_str().unwrap();
-    let back = to.strip_prefix(WEB).unwrap().to_owned();
+    let back = browser.deny_at_provider(&idp, &url).await;
     let landed = browser.back(&back, Some(&flow)).await;
     assert_eq!(landed.location, "/login?sso=cancelled");
     assert!(!landed.signed_in);
+}
+
+/// A callback whose `iss` is not the flow's provider's issuer is refused;
+/// a declined one too.
+#[tokio::test]
+async fn a_callback_naming_another_issuer_is_refused() {
+    let idp = StandIn::start().await;
+    let server = server("sso-response-iss", &idp.issuer).await;
+    let mut alice = Browser::new(server.addr);
+    alice.password("alice").await;
+    idp.next_sign_in(alice_at_the_provider());
+    alice.sso("link").await;
+
+    let other = "&iss=https%3A%2F%2Fid.example.net";
+    let mut browser = Browser::new(server.addr);
+    idp.next_sign_in(alice_at_the_provider());
+    let asked = idp.token_requests();
+    let (url, flow) = browser.begin("signIn").await.unwrap();
+    let back = browser.at_provider(&url).await;
+    let landed = browser.back(&format!("{back}{other}"), Some(&flow)).await;
+    assert_eq!(landed.location, "/login?sso=failed&provider=Pocket+ID");
+    assert!(!landed.signed_in);
+    assert_eq!(idp.token_requests(), asked);
+
+    let (url, flow) = browser.begin("signIn").await.unwrap();
+    let back = browser.deny_at_provider(&idp, &url).await;
+    let landed = browser.back(&format!("{back}{other}"), Some(&flow)).await;
+    assert_eq!(landed.location, "/login?sso=failed&provider=Pocket+ID");
+
+    // Its own issuer, said or not, is taken.
+    idp.next_sign_in(alice_at_the_provider());
+    let (url, flow) = browser.begin("signIn").await.unwrap();
+    let back = browser.at_provider(&url).await;
+    let own = url::form_urlencoded::byte_serialize(idp.issuer.as_bytes()).collect::<String>();
+    let landed = browser
+        .back(&format!("{back}&iss={own}"), Some(&flow))
+        .await;
+    assert!(landed.signed_in, "{landed:?}");
+}
+
+impl Browser {
+    /// Begin signing in with `provider`: the provider's address and the
+    /// flow's cookie.
+    async fn begin_at(&self, provider: &str) -> (String, String) {
+        self.begin_with(json!({ "provider": provider, "purpose": "signIn", "return_to": null }))
+            .await
+            .unwrap()
+    }
+
+    /// Go to the provider: where it sends the browser back to, as path
+    /// and query, whichever callback that is.
+    async fn sent_back(&self, url: &str) -> String {
+        let response = self.http.get(url).send().await.unwrap();
+        let to = response.headers()["location"].to_str().unwrap();
+        to.strip_prefix(WEB).unwrap().to_owned()
+    }
+}
+
+/// The `redirect_uri` an authorization request names.
+fn redirect_uri(url: &str) -> String {
+    url::Url::parse(url)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "redirect_uri")
+        .unwrap()
+        .1
+        .into_owned()
+}
+
+/// With two providers, one that does not say it sends `iss` in its
+/// responses sends the browser back to a callback of its own, and a
+/// sign-in with it finishes only there; one that says it does uses the
+/// shared callback, and finishes only there.
+#[tokio::test]
+async fn with_two_providers_one_without_iss_has_a_callback_of_its_own() {
+    let idp = StandIn::start().await;
+    let other = StandIn::start().await;
+    other.describe(Document {
+        response_iss: true,
+        ..Document::default()
+    });
+    let server = server("sso-own-callback", &idp.issuer).await;
+    let mut alice = Browser::new(server.addr);
+    alice.password("alice").await;
+    idp.next_sign_in(alice_at_the_provider());
+    alice.sso("link").await;
+    let registered = |name: &str, issuer: &str| OidcConfig {
+        name: name.into(),
+        issuer: issuer.into(),
+        client_id: CLIENT_ID.into(),
+        client_secret_file: None,
+        client_secret: Some(CLIENT_SECRET.into()),
+        scopes: None,
+    };
+    server.oidc.set_providers(&[
+        registered(PROVIDER, &idp.issuer),
+        registered("Kanidm", &other.issuer),
+    ]);
+    let own = format!("{WEB}/auth/oidc/callback/pocket-id");
+    assert_eq!(
+        server.oidc.own_callback(PROVIDER).as_deref(),
+        Some(own.as_str())
+    );
+
+    // Its own callback: named to the provider, and where it finishes.
+    let mut browser = Browser::new(server.addr);
+    idp.next_sign_in(alice_at_the_provider());
+    let (url, flow) = browser.begin_at(PROVIDER).await;
+    assert_eq!(redirect_uri(&url), own);
+    let back = browser.sent_back(&url).await;
+    assert!(back.starts_with("/auth/oidc/callback/pocket-id?"), "{back}");
+    assert!(browser.back(&back, Some(&flow)).await.signed_in);
+
+    // Not on the shared one.
+    let mut browser = Browser::new(server.addr);
+    idp.next_sign_in(alice_at_the_provider());
+    let asked = idp.token_requests();
+    let (url, flow) = browser.begin_at(PROVIDER).await;
+    let back = browser.sent_back(&url).await;
+    let shared = back.replacen("/auth/oidc/callback/pocket-id?", "/auth/oidc/callback?", 1);
+    let landed = browser.back(&shared, Some(&flow)).await;
+    assert!(!landed.signed_in, "{landed:?}");
+    assert_eq!(idp.token_requests(), asked);
+
+    // The provider that sends iss keeps the shared callback, and its
+    // sign-in finishes only there.
+    let mut browser = Browser::new(server.addr);
+    other.next_sign_in(alice_at_the_provider());
+    let asked = other.token_requests();
+    let (url, flow) = browser.begin_at("Kanidm").await;
+    assert_eq!(redirect_uri(&url), format!("{WEB}/auth/oidc/callback"));
+    let back = browser.sent_back(&url).await;
+    let elsewhere = back.replacen("/auth/oidc/callback?", "/auth/oidc/callback/pocket-id?", 1);
+    let landed = browser.back(&elsewhere, Some(&flow)).await;
+    assert!(!landed.signed_in, "{landed:?}");
+    assert_eq!(other.token_requests(), asked);
+    other.next_sign_in(alice_at_the_provider());
+    let (url, flow) = browser.begin_at("Kanidm").await;
+    let back = browser.sent_back(&url).await;
+    let landed = browser.back(&back, Some(&flow)).await;
+    assert_eq!(landed.location, "/login?sso=unlinked&provider=Kanidm");
+
+    // One provider alone keeps the shared callback, whatever it sends.
+    server
+        .oidc
+        .set_providers(&[registered(PROVIDER, &idp.issuer)]);
+    assert_eq!(server.oidc.own_callback(PROVIDER), None);
+    let (url, _) = Browser::new(server.addr).begin_at(PROVIDER).await;
+    assert_eq!(redirect_uri(&url), format!("{WEB}/auth/oidc/callback"));
+}
+
+/// A callback that repeats `state`, `code` or `iss`, or carries both a
+/// code and an error, is refused: no token request, no sign-in, and the
+/// flow is over.
+#[tokio::test]
+async fn a_callback_with_repeated_or_conflicting_parameters_is_refused() {
+    let idp = StandIn::start().await;
+    let server = server("sso-callback-params", &idp.issuer).await;
+    let mut alice = Browser::new(server.addr);
+    alice.password("alice").await;
+    idp.next_sign_in(alice_at_the_provider());
+    alice.sso("link").await;
+
+    let own = url::form_urlencoded::byte_serialize(idp.issuer.as_bytes()).collect::<String>();
+    let other = "https%3A%2F%2Fid.example.net";
+    // `QUERY` stands for the provider's own response.
+    let cases = [
+        ("iss twice", format!("iss={other}&QUERY&iss={own}")),
+        ("code twice", "code=another&QUERY".to_owned()),
+        ("state twice", "state=another&QUERY".to_owned()),
+        ("code and error", "QUERY&error=access_denied".to_owned()),
+        ("error and code", "error=access_denied&QUERY".to_owned()),
+    ];
+    for (case, made) in &cases {
+        let mut browser = Browser::new(server.addr);
+        idp.next_sign_in(alice_at_the_provider());
+        let asked = idp.token_requests();
+        let (url, flow) = browser.begin("signIn").await.unwrap();
+        let back = browser.at_provider(&url).await;
+        let (path, query) = back.split_once('?').unwrap();
+        let sent = format!("{path}?{}", made.replace("QUERY", query));
+        let landed = browser.back(&sent, Some(&flow)).await;
+        assert!(!landed.signed_in, "{case}: {landed:?}");
+        assert!(
+            landed.location.starts_with("/login?sso="),
+            "{case}: {landed:?}"
+        );
+        assert_eq!(idp.token_requests(), asked, "{case}");
+    }
+}
+
+/// A provider whose discovery document says it sends `iss` in its
+/// authorization responses must: a callback without it is refused.
+#[tokio::test]
+async fn a_provider_that_sends_its_issuer_in_responses_must_send_it() {
+    let idp = StandIn::start().await;
+    idp.describe(Document {
+        response_iss: true,
+        ..Document::default()
+    });
+    let server = server("sso-response-iss-required", &idp.issuer).await;
+    let mut alice = Browser::new(server.addr);
+    alice.password("alice").await;
+    idp.next_sign_in(alice_at_the_provider());
+    assert_eq!(
+        alice.sso("link").await.location,
+        "/profile?sso=linked&provider=Pocket+ID"
+    );
+
+    let mut browser = Browser::new(server.addr);
+    idp.next_sign_in(alice_at_the_provider());
+    let asked = idp.token_requests();
+    let (url, flow) = browser.begin("signIn").await.unwrap();
+    let back = browser.at_provider(&url).await;
+    let (path, query) = back.split_once('?').unwrap();
+    let without: String = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(url::form_urlencoded::parse(query.as_bytes()).filter(|(k, _)| k != "iss"))
+        .finish();
+    assert_ne!(without, query, "the provider sent iss");
+    let landed = browser
+        .back(&format!("{path}?{without}"), Some(&flow))
+        .await;
+    assert_eq!(landed.location, "/login?sso=failed&provider=Pocket+ID");
+    assert!(!landed.signed_in);
+    assert_eq!(idp.token_requests(), asked);
 }
 
 #[tokio::test]
