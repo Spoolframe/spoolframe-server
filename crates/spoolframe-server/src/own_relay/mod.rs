@@ -81,6 +81,36 @@ pub enum RelayError {
     Endpoint(String),
     #[error("cannot start the relay: {0}")]
     Spawn(String),
+    #[error("the relay did not stop cleanly: {0}")]
+    Stop(String),
+    #[error("the relay stopped on its own: {0}")]
+    Stopped(String),
+}
+
+/// Run `server` until `stop`, then stop it. One that stops on its own
+/// first, a listener failed, is an error, so the process ends and its
+/// service manager can start it again, rather than staying up with
+/// nothing listening.
+pub async fn run_until(
+    mut server: Server,
+    stop: impl std::future::Future<Output = ()>,
+) -> Result<(), RelayError> {
+    tokio::select! {
+        () = stop => {}
+        stopped = server.join() => {
+            let why = match stopped {
+                Ok(Ok(())) => "a task ended".to_owned(),
+                Ok(Err(e)) => e.to_string(),
+                Err(e) => e.to_string(),
+            };
+            return Err(RelayError::Stopped(why));
+        }
+    }
+    tracing::info!("relay stopping");
+    server
+        .shutdown()
+        .await
+        .map_err(|e| RelayError::Stop(e.to_string()))
 }
 
 /// Start the relay `config` describes, as `key`, keeping what the ACME
@@ -163,11 +193,19 @@ async fn tls(serve: &Serve, state_dir: &Path) -> Result<Option<TlsConfig>, Relay
                 path: path.display().to_string(),
                 message: e.to_string(),
             };
-            let certs = CertificateDer::pem_file_iter(cert_file)
-                .map_err(|e| read(cert_file, &e))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| read(cert_file, &e))?;
-            let key = PrivateKeyDer::from_pem_file(key_file).map_err(|e| read(key_file, &e))?;
+            // Read on the blocking pool: the files may be slow to open.
+            let (cert_path, key_path) = (cert_file.clone(), key_file.clone());
+            let (certs, key) = tokio::task::spawn_blocking(move || {
+                let certs = CertificateDer::pem_file_iter(&cert_path)
+                    .map_err(|e| read(&cert_path, &e))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| read(&cert_path, &e))?;
+                let key =
+                    PrivateKeyDer::from_pem_file(&key_path).map_err(|e| read(&key_path, &e))?;
+                Ok::<_, RelayError>((certs, key))
+            })
+            .await
+            .map_err(|e| RelayError::Rustls(e.to_string()))??;
             let server_config = builder
                 .with_single_cert(certs, key)
                 .map_err(|e| RelayError::Rustls(e.to_string()))?;
@@ -284,14 +322,20 @@ impl AccessControl for Gate {
         // split the endpoint's answers.
         let invite = request.auth_token().filter(|token| is_relay_token(token));
         let admitted = self.needs_no_answer(endpoint) || {
+            let asked = Instant::now();
             let tier = self.asker.tier(endpoint, invite.clone()).await;
-            let admitted = self.lets_through(tier);
+            let mut admitted = self.lets_through(tier);
             if admitted {
                 // Kept until `on_disconnect`, which iroh-relay calls for
                 // every connection let through.
-                self.carried
-                    .lock()
-                    .insert(request.connection_id(), (endpoint, invite));
+                let id = request.connection_id();
+                self.carried.lock().insert(id, (endpoint, invite));
+                // Said to no longer hold after it was asked: the recheck
+                // that woke may have looked before this was carried.
+                if self.asker.revoked_since(endpoint, asked) {
+                    self.carried.lock().remove(&id);
+                    admitted = false;
+                }
             }
             admitted
         };
@@ -343,6 +387,25 @@ struct Answers {
     /// as other connections are. At most [`MAX_REVOKED`]; past them the
     /// one said longest ago goes.
     revoked: HashMap<EndpointId, Instant>,
+    /// When the main server last said each endpoint's answer no longer
+    /// holds, kept as `revoked` is but not forgotten by a fresh answer:
+    /// an answer asked for before it is not let through, whatever was
+    /// answered since. Bounded as `revoked` is.
+    revoked_at: HashMap<EndpointId, Instant>,
+}
+
+/// Record in `marks` that `endpoint` was revoked at `now`, keeping at most
+/// [`MAX_REVOKED`]: the expired go first, then the one said longest ago.
+fn note_revoked(marks: &mut HashMap<EndpointId, Instant>, endpoint: EndpointId, now: Instant) {
+    if marks.len() >= MAX_REVOKED && !marks.contains_key(&endpoint) {
+        marks.retain(|_, at| now < *at + REVOKED_FOR);
+        if let Some(oldest) = marks.iter().min_by_key(|(_, at)| **at).map(|(e, _)| *e)
+            && marks.len() >= MAX_REVOKED
+        {
+            marks.remove(&oldest);
+        }
+    }
+    marks.insert(endpoint, now);
 }
 
 impl Default for Answers {
@@ -352,6 +415,7 @@ impl Default for Answers {
             max: MAX_ANSWERS,
             epoch: 0,
             revoked: HashMap::new(),
+            revoked_at: HashMap::new(),
         }
     }
 }
@@ -362,19 +426,8 @@ impl Answers {
     fn forget(&mut self, endpoint: EndpointId, now: Instant) {
         self.kept.retain(|(kept, _), _| *kept != endpoint);
         self.epoch += 1;
-        if self.revoked.len() >= MAX_REVOKED && !self.revoked.contains_key(&endpoint) {
-            self.revoked.retain(|_, at| now < *at + REVOKED_FOR);
-            if let Some(oldest) = self
-                .revoked
-                .iter()
-                .min_by_key(|(_, at)| **at)
-                .map(|(e, _)| *e)
-                && self.revoked.len() >= MAX_REVOKED
-            {
-                self.revoked.remove(&oldest);
-            }
-        }
-        self.revoked.insert(endpoint, now);
+        note_revoked(&mut self.revoked, endpoint, now);
+        note_revoked(&mut self.revoked_at, endpoint, now);
     }
 
     /// The main server answered `asked` afresh, on `epoch`: the answer
@@ -393,6 +446,12 @@ impl Answers {
         self.revoked
             .get(endpoint)
             .is_some_and(|at| now < *at + REVOKED_FOR)
+    }
+
+    /// Whether the main server said `endpoint`'s answer no longer holds
+    /// at `since` or after, answered for it afresh since or not.
+    fn revoked_since(&self, endpoint: &EndpointId, since: Instant) -> bool {
+        self.revoked_at.get(endpoint).is_some_and(|at| *at >= since)
     }
 
     /// Forget every answer: what the main server said while this relay
@@ -476,8 +535,19 @@ impl Asker {
         if answered {
             answers.answered(&asked, epoch);
         }
+        // Said to no longer hold while it was asked: the answer may be
+        // that old one. Not kept either, its epoch being past.
+        if answers.revoked_since(&endpoint, now) {
+            return Tier::Stranger;
+        }
         answers.keep_since(epoch, asked, tier, now + keep, now);
         tier
+    }
+
+    /// Whether the main server said `endpoint`'s answer no longer holds
+    /// at `since` or after, whatever was answered for it since.
+    fn revoked_since(&self, endpoint: EndpointId, since: Instant) -> bool {
+        self.answers.lock().revoked_since(&endpoint, since)
     }
 
     /// `asked`'s tier, asked now whatever is kept, and kept for the
@@ -508,21 +578,26 @@ impl Asker {
     /// `asked`'s tier from the main server, waiting [`ASK_WAIT`] at most,
     /// and the answers' epoch as it was asked on its connection.
     async fn ask_within(&self, asked: &Asked) -> Option<(Tier, u64)> {
-        match tokio::time::timeout(ASK_WAIT, self.ask(asked)).await {
-            Ok(Ok(answered)) => Some(answered),
-            Ok(Err(e)) => {
+        match self.ask(asked).await {
+            Ok(answered) => Some(answered),
+            Err(Unanswered::Failed(e)) => {
                 tracing::warn!(error = %e, "cannot ask the main server who an endpoint is");
                 None
             }
-            Err(_) => {
+            Err(Unanswered::Late) => {
                 tracing::warn!("the main server did not say who an endpoint is in time");
                 None
             }
         }
     }
 
-    async fn ask(&self, (endpoint, invite): &Asked) -> Result<(Tier, u64), String> {
-        let connection = self.connection().await?;
+    /// [`Self::ask_within`]'s question, within [`ASK_WAIT`].
+    async fn ask(&self, (endpoint, invite): &Asked) -> Result<(Tier, u64), Unanswered> {
+        let deadline = tokio::time::Instant::now() + ASK_WAIT;
+        let connection = tokio::time::timeout_at(deadline, self.connection())
+            .await
+            .map_err(|_| Unanswered::Late)?
+            .map_err(Unanswered::Failed)?;
         // Read once the connection is had: a new one forgets what was
         // kept before, and an answer on it is not one from before.
         let epoch = self.answers.lock().epoch;
@@ -541,14 +616,37 @@ impl Asker {
             let answer: AccessAnswer = read_frame_within(&mut recv, MAX_FRAME)
                 .await
                 .map_err(|e| e.to_string())?;
-            Ok((answer.tier, epoch))
+            Ok::<_, String>((answer.tier, epoch))
         };
-        let answer = asked.await;
-        if answer.is_err() {
-            // Dialled again next time.
-            self.connection.lock().await.take();
+        // A failed question leaves the connection kept: one that closed is
+        // dialled again by `connection`, and one still open is asked on
+        // again. Dropped here, it stayed open under `hear_revoked` beside
+        // the new one.
+        match tokio::time::timeout_at(deadline, asked).await {
+            Ok(answer) => answer.map_err(Unanswered::Failed),
+            Err(_) => {
+                // No answer in time, where a reset stream is one at once:
+                // the connection may be dead, and QUIC would keep it until
+                // its idle timeout, every question meanwhile waiting this
+                // out. Closed (which ends `hear_revoked` on it too) and
+                // dropped, the next question dials afresh.
+                self.drop_connection(&connection).await;
+                Err(Unanswered::Late)
+            }
         }
-        answer
+    }
+
+    /// Close `connection`, and forget it if it is still the one kept: one
+    /// dialled since is left as it is.
+    async fn drop_connection(&self, connection: &Connection) {
+        connection.close(0u32.into(), b"no answer in time");
+        let mut kept = self.connection.lock().await;
+        if kept
+            .as_ref()
+            .is_some_and(|k| k.stable_id() == connection.stable_id())
+        {
+            *kept = None;
+        }
     }
 
     /// The kept connection, dialled if there is none or it closed. A new
@@ -575,6 +673,14 @@ impl Asker {
         *kept = Some(connection.clone());
         Ok(connection)
     }
+}
+
+/// Why a question got no answer.
+enum Unanswered {
+    /// None within [`ASK_WAIT`].
+    Late,
+    /// The connection or the question's stream failed.
+    Failed(String),
 }
 
 /// What the main server says no longer holds on `connection`, until it
@@ -642,6 +748,39 @@ mod tests {
 
     fn key(n: u8) -> Asked {
         (SecretKey::from_bytes(&[n; 32]).public(), None)
+    }
+
+    /// The second review of 0.21.2: the relay's TLS files are read off the
+    /// async threads, so a slow one (here a named pipe nothing writes to
+    /// yet) holds up no other task on a runtime of one thread.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_tls_files_are_read_off_the_async_thread() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!("sf-relay-tls-{}", crate::random_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert = dir.join("cert.pem");
+        let name = CString::new(cert.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        // Opens the pipe for writing after a second, so a read blocked in
+        // open ends either way.
+        let opener = std::thread::spawn({
+            let cert = cert.clone();
+            move || {
+                std::thread::sleep(Duration::from_secs(1));
+                drop(std::fs::OpenOptions::new().write(true).open(cert));
+            }
+        });
+        let serve = Serve::Files {
+            https: "127.0.0.1:0".parse().unwrap(),
+            cert_file: cert,
+            key_file: dir.join("key.pem"),
+        };
+        let in_time = tokio::time::timeout(Duration::from_millis(300), tls(&serve, &dir)).await;
+        opener.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(in_time.is_err(), "the read held the runtime: {in_time:?}");
     }
 
     #[test]
@@ -811,7 +950,7 @@ mod tests {
         let answering = Arc::new(AtomicBool::new(true));
         let (connected, relay) = tokio::sync::oneshot::channel();
         let (accepting, answers) = (main.clone(), answering.clone());
-        // Every connection: the relay dials again after a failed question.
+        // Every connection, should the relay dial again.
         tokio::spawn(async move {
             let mut connected = Some(connected);
             while let Some(incoming) = accepting.accept().await {
@@ -877,6 +1016,260 @@ mod tests {
             gate.no_longer_let_through(carried).await.is_empty(),
             "answered afresh: let through again"
         );
+    }
+
+    /// The review of 0.21.2: a question that fails on its stream leaves
+    /// the relay on the one connection it has, not on a new one beside
+    /// it: a failed question no longer leaves its connection open.
+    #[tokio::test]
+    async fn a_question_that_fails_does_not_leave_a_connection_beside_a_new_one() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let main = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .alpns(vec![RELAY_ACCESS_ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let open = Arc::new(AtomicUsize::new(0));
+        let (accepting, counted) = (main.clone(), open.clone());
+        // Every question's stream reset: no answer, the connection live.
+        tokio::spawn(async move {
+            while let Some(incoming) = accepting.accept().await {
+                let Ok(connection) = incoming.await else {
+                    continue;
+                };
+                counted.fetch_add(1, Ordering::AcqRel);
+                let counted = counted.clone();
+                tokio::spawn(async move {
+                    while let Ok((mut send, _recv)) = connection.accept_bi().await {
+                        let _ = send.reset(0u32.into());
+                    }
+                    counted.fetch_sub(1, Ordering::AcqRel);
+                });
+            }
+        });
+        let asker = Asker::new(SecretKey::from_bytes(&[5; 32]), main.addr())
+            .await
+            .unwrap();
+        for n in 1..=3 {
+            assert_eq!(asker.ask_within(&key(n)).await, None);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(open.load(Ordering::Acquire), 1);
+    }
+
+    /// The final review of 0.21.2: a question the main server leaves
+    /// unanswered past [`ASK_WAIT`] closes its connection, so the next
+    /// question dials afresh and is answered at once, rather than waiting
+    /// on the stuck one until QUIC's idle timeout.
+    #[tokio::test]
+    async fn a_question_that_times_out_dials_again_for_the_next() {
+        let main = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .alpns(vec![RELAY_ACCESS_ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let accepting = main.clone();
+        // The first connection's questions are held open and never
+        // answered; every later connection's are answered at once.
+        tokio::spawn(async move {
+            let mut first = true;
+            while let Some(incoming) = accepting.accept().await {
+                let Ok(connection) = incoming.await else {
+                    continue;
+                };
+                let stuck = std::mem::take(&mut first);
+                tokio::spawn(async move {
+                    let mut held = Vec::new();
+                    while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                        if stuck {
+                            held.push((send, recv));
+                            continue;
+                        }
+                        let _: AccessQuery = read_frame_within(&mut recv, MAX_FRAME).await.unwrap();
+                        write_frame(&mut send, &AccessAnswer { tier: Tier::Friend })
+                            .await
+                            .unwrap();
+                        send.finish().unwrap();
+                    }
+                });
+            }
+        });
+        let asker = Asker::new(SecretKey::from_bytes(&[6; 32]), main.addr())
+            .await
+            .unwrap();
+        assert_eq!(asker.ask_within(&key(1)).await, None);
+        let again = tokio::time::timeout(ASK_WAIT / 2, asker.ask_within(&key(2))).await;
+        assert_eq!(
+            again.ok().flatten().map(|(tier, _)| tier),
+            Some(Tier::Friend)
+        );
+    }
+
+    /// A main server whose first question is held until `release`, and
+    /// then answered as a friend's; every later one is answered at once as
+    /// a stranger's. `delivered` is told once the held answer is written
+    /// and the stream is finished.
+    async fn main_holding_its_first_answer(
+        release: Arc<tokio::sync::Notify>,
+    ) -> (
+        Endpoint,
+        tokio::sync::oneshot::Receiver<Connection>,
+        tokio::sync::mpsc::Receiver<()>,
+        tokio::sync::mpsc::Receiver<()>,
+    ) {
+        let main = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .alpns(vec![RELAY_ACCESS_ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let (connected, relay) = tokio::sync::oneshot::channel();
+        let (asked, heard) = tokio::sync::mpsc::channel(1);
+        let (delivered, was_delivered) = tokio::sync::mpsc::channel(1);
+        let accepting = main.clone();
+        tokio::spawn(async move {
+            let connection = accepting.accept().await.unwrap().await.unwrap();
+            let _ = connected.send(connection.clone());
+            let mut first = true;
+            while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                let held = std::mem::take(&mut first);
+                let (asked, delivered, release) =
+                    (asked.clone(), delivered.clone(), release.clone());
+                tokio::spawn(async move {
+                    let _: AccessQuery = read_frame_within(&mut recv, MAX_FRAME).await.unwrap();
+                    let tier = if held {
+                        asked.send(()).await.unwrap();
+                        release.notified().await;
+                        Tier::Friend
+                    } else {
+                        Tier::Stranger
+                    };
+                    write_frame(&mut send, &AccessAnswer { tier })
+                        .await
+                        .unwrap();
+                    send.finish().unwrap();
+                    if held {
+                        delivered.send(()).await.unwrap();
+                    }
+                });
+            }
+        });
+        (main, relay, heard, was_delivered)
+    }
+
+    /// Tell `asker`, over `relay`, that `endpoint`'s answer no longer holds.
+    async fn revoke(relay: &Connection, asker: &Asker, endpoint: EndpointId) {
+        let mut send = relay.open_uni().await.unwrap();
+        let revoked = AccessRevoked {
+            endpoint: endpoint.to_string(),
+        };
+        write_frame(&mut send, &revoked).await.unwrap();
+        send.finish().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), asker.revoked.notified())
+            .await
+            .expect("the relay hears it");
+    }
+
+    /// An endpoint's question held at the main server, and the endpoint
+    /// then said over the relay to hold no longer: the old answer is in
+    /// flight across its revocation.
+    struct InFlight {
+        asker: Arc<Asker>,
+        endpoint: EndpointId,
+        release: Arc<tokio::sync::Notify>,
+        delivered: tokio::sync::mpsc::Receiver<()>,
+        asking: tokio::task::JoinHandle<Tier>,
+        _main: Endpoint,
+    }
+
+    impl InFlight {
+        async fn revoked_while_asked() -> Self {
+            let release = Arc::new(tokio::sync::Notify::new());
+            let (main, relay, mut heard, delivered) =
+                main_holding_its_first_answer(release.clone()).await;
+            let asker = Arc::new(
+                Asker::new(SecretKey::from_bytes(&[6; 32]), main.addr())
+                    .await
+                    .unwrap(),
+            );
+            let (endpoint, _) = key(1);
+            let asking = tokio::spawn({
+                let asker = asker.clone();
+                async move { asker.tier(endpoint, None).await }
+            });
+            heard.recv().await.unwrap();
+            revoke(&relay.await.unwrap(), &asker, endpoint).await;
+            Self {
+                asker,
+                endpoint,
+                release,
+                delivered,
+                asking,
+                _main: main,
+            }
+        }
+
+        /// The old answer let go of, sent, and taken: the tier it gave.
+        async fn old_answer(mut self) -> Tier {
+            self.release.notify_one();
+            tokio::time::timeout(ASK_WAIT / 2, self.delivered.recv())
+                .await
+                .expect("the old answer is sent")
+                .unwrap();
+            // Far short of the wait a lost answer would have taken.
+            tokio::time::timeout(ASK_WAIT / 2, self.asking)
+                .await
+                .expect("the answer was received, not waited for")
+                .unwrap()
+        }
+    }
+
+    /// The review of 0.21.2: an answer in flight when the main server says
+    /// the endpoint's answer no longer holds may be that old answer, and
+    /// does not let a new connection through. The old answer is received,
+    /// well within the wait for one, and then rejected: a question that
+    /// timed out would give the same tier.
+    #[tokio::test]
+    async fn an_answer_in_flight_across_its_revocation_lets_nothing_through() {
+        let in_flight = InFlight::revoked_while_asked().await;
+        assert_eq!(in_flight.old_answer().await, Tier::Stranger);
+    }
+
+    /// The second review of 0.21.2: an answer from before the revocation
+    /// is rejected whatever is answered after it. A fresh question for the
+    /// endpoint that finishes first replaces the revocation's mark for a
+    /// recheck, but not the fact that the old answer was asked for before.
+    #[tokio::test]
+    async fn a_fresh_answer_does_not_let_an_older_one_through() {
+        let in_flight = InFlight::revoked_while_asked().await;
+        // The fresh question completes first.
+        assert_eq!(
+            in_flight.asker.tier(in_flight.endpoint, None).await,
+            Tier::Stranger
+        );
+        assert_eq!(
+            in_flight.old_answer().await,
+            Tier::Stranger,
+            "the old answer was let through"
+        );
+    }
+
+    /// The review of 0.21.2: a relay whose server stops on its own is
+    /// an error, not a process left running with nothing listening, which
+    /// its service manager would never restart.
+    #[tokio::test]
+    async fn a_relay_whose_server_stops_on_its_own_ends_in_an_error() {
+        // A server with nothing to serve: its supervisor ends at once.
+        let server = Server::spawn(ServerConfig::default()).await.unwrap();
+        let ran = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_until(server, std::future::pending()),
+        )
+        .await
+        .expect("ends");
+        assert!(ran.is_err());
     }
 
     /// P6-08: an endpoint's answer with an invite token is not its answer

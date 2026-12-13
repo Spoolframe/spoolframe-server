@@ -677,32 +677,42 @@ async fn relay(
     owner: Option<spoolframe_server::backup::owner::AsOwner>,
 ) -> Result<()> {
     use spoolframe_server::own_relay;
-    std::fs::create_dir_all(state_dir)
-        .with_context(|| format!("cannot make {}", state_dir.display()))?;
-    // A state directory of its own: never a server's.
-    own_relay::refuse_server_state_dir(state_dir).map_err(anyhow::Error::msg)?;
-    // Held while the master key and the relay's key are found or made, so
-    // no other process makes either meanwhile.
-    let lock = spoolframe_server::backup::restore::lock_state(state_dir)?;
-    // Its key is wrapped as the server's are (RFC-013), under the master
-    // key of the state directory it is given.
-    let master = spoolframe_server::sealing::prepare(
-        state_dir,
-        &spoolframe_server::sealing::Delivery::from_credentials_directory()?,
-    )?;
-    let key = identity::load_or_create_at(
-        state_dir,
-        identity::RELAY_KEY_FILE,
-        &Keyring::Known(Arc::new(master)),
-    )?;
-    drop(lock);
-    drop(owner);
+    // Key preparation does file and directory I/O, and syncs: on the
+    // blocking pool. The owner's ids are the process's, not a thread's.
+    let key = {
+        let state_dir = state_dir.to_owned();
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            std::fs::create_dir_all(&state_dir)
+                .with_context(|| format!("cannot make {}", state_dir.display()))?;
+            // A state directory of its own: never a server's.
+            own_relay::refuse_server_state_dir(&state_dir).map_err(anyhow::Error::msg)?;
+            // Held while the master key and the relay's key are found or
+            // made, so no other process makes either meanwhile.
+            let lock = spoolframe_server::backup::restore::lock_state(&state_dir)?;
+            // Its key is wrapped as the server's are (RFC-013), under the
+            // master key of the state directory it is given.
+            let master = spoolframe_server::sealing::prepare(
+                &state_dir,
+                &spoolframe_server::sealing::Delivery::from_credentials_directory()?,
+            )?;
+            let key = identity::load_or_create_at(
+                &state_dir,
+                identity::RELAY_KEY_FILE,
+                &Keyring::Known(Arc::new(master)),
+            )?;
+            drop(lock);
+            drop(owner);
+            Ok(key)
+        })
+        .await??
+    };
     if matches!(command, RelayCommand::Id) {
         println!("{}", key.public());
         return Ok(());
     }
     let path = config.context("relay run needs --config: a spoolframe.relay.v1 file")?;
-    let text = std::fs::read_to_string(&path)
+    let text = tokio::fs::read_to_string(&path)
+        .await
         .with_context(|| format!("cannot read {}", path.display()))?;
     let settings = own_relay::RelayConfig::parse(&text)
         .with_context(|| format!("{} is not a relay config", path.display()))?;
@@ -723,15 +733,13 @@ async fn relay(
     use tokio::signal::unix::{SignalKind, signal};
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
-    tokio::select! {
-        _ = interrupt.recv() => {}
-        _ = terminate.recv() => {}
-    }
-    tracing::info!("relay stopping");
-    server
-        .shutdown()
-        .await
-        .map_err(|e| anyhow::anyhow!("the relay did not stop cleanly: {e}"))?;
+    let stop = async {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+    };
+    own_relay::run_until(server, stop).await?;
     Ok(())
 }
 

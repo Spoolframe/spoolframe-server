@@ -214,17 +214,23 @@ impl Federation {
     /// tokens, used up or expired but still kept, lets it through no more,
     /// and is not counted as a guess: a device that reconnects with it
     /// after its play is not guessing, and must not use up the guesses its
-    /// next redemption needs.
-    pub async fn holds_play_token(&self, endpoint: &EndpointId, token: &str) -> bool {
+    /// next redemption needs. `Err` if the store could not say.
+    pub async fn holds_play_token(
+        &self,
+        endpoint: &EndpointId,
+        token: &str,
+    ) -> Result<bool, StoreError> {
         let Some(mac) = spoolframe_protocol::relay_access::parse_play_token(token) else {
-            return false;
+            return Ok(false);
         };
         let store = self.store();
         let device = endpoint.to_string();
         let hashes = store.federation_tokens_of(&device);
-        crate::invites::mac_matches(&self.auth, endpoint, "play-token", mac, hashes)
-            .await
-            .unwrap_or(false)
+        Ok(
+            crate::invites::mac_matches(&self.auth, endpoint, "play-token", mac, hashes)
+                .await?
+                .unwrap_or(false),
+        )
     }
 
     /// End the play token sessions whose item is no longer in their

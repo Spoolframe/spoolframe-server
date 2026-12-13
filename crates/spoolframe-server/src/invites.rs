@@ -454,18 +454,25 @@ pub fn holder_tier_of(kind: InviteKind) -> Tier {
 
 /// The tier the holder of a live invite relays as, if `token` is theirs
 /// as `endpoint` (P6-08): [`holder_tier_of`] the invite's kind, else
-/// `None`. Guarded as `mac_matches` says, as [`redeem`] is (A-13).
-pub async fn holder_tier(auth: &Auth, endpoint: &iroh::EndpointId, token: &str) -> Option<Tier> {
-    let mac = spoolframe_protocol::relay_access::parse_invite_token(token)?;
-    mac_matches(
+/// `None`; `Err` if the store could not say. Guarded as `mac_matches`
+/// says, as [`redeem`] is (A-13).
+pub async fn holder_tier(
+    auth: &Auth,
+    endpoint: &iroh::EndpointId,
+    token: &str,
+) -> Result<Option<Tier>, StoreError> {
+    let Some(mac) = spoolframe_protocol::relay_access::parse_invite_token(token) else {
+        return Ok(None);
+    };
+    Ok(mac_matches(
         auth,
         endpoint,
         "invite",
         mac,
         auth.store().live_invite_hashes(),
     )
-    .await
-    .map(holder_tier_of)
+    .await?
+    .map(holder_tier_of))
 }
 
 /// What the secret whose hash among `hashes` makes `mac` for `endpoint`
@@ -475,31 +482,28 @@ pub async fn holder_tier(auth: &Auth, endpoint: &iroh::EndpointId, token: &str) 
 /// when it matches: a token that matches nothing (revoked, expired, used
 /// up, or never one) stays counted. Every hash is checked, in constant
 /// time each, whether one matched or not; `hashes` is read only once the
-/// budget allows.
+/// budget allows. `Err` if `hashes` could not be read: no answer, which is
+/// not that nothing matched.
 pub(crate) async fn mac_matches<T: Copy>(
     auth: &Auth,
     endpoint: &iroh::EndpointId,
     label: &str,
     mac: [u8; 32],
     hashes: impl std::future::Future<Output = Result<Vec<(String, T)>, StoreError>>,
-) -> Option<T> {
+) -> Result<Option<T>, StoreError> {
     use spoolframe_protocol::relay_access::invite_mac;
     let source = endpoint.to_string();
     if let Err(wait) = auth.stranger_attempt() {
         tracing::debug!(endpoint = %source, ?wait, label, "a relay token not checked: strangers wait");
-        return None;
+        return Ok(None);
     }
     let Ok(guess) = auth.guess(format!("{label}@{source}"), Some(source.clone())) else {
         tracing::debug!(endpoint = %source, label, "a relay token not checked: too many wrong guesses");
-        return None;
+        return Ok(None);
     };
-    let hashes = match hashes.await {
-        Ok(hashes) => hashes,
-        Err(e) => {
-            tracing::warn!(error = %e, label, "cannot check a relay token");
-            return None;
-        }
-    };
+    let hashes = hashes.await.inspect_err(|e| {
+        tracing::warn!(error = %e, label, "cannot check a relay token");
+    })?;
     let mac = blake3::Hash::from_bytes(mac);
     let mut matched = None;
     for (hash, said) in hashes {
@@ -515,7 +519,7 @@ pub(crate) async fn mac_matches<T: Copy>(
     if matched.is_some() {
         auth.guessed_right(guess);
     }
-    matched
+    Ok(matched)
 }
 
 #[cfg(test)]

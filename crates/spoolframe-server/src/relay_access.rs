@@ -117,29 +117,25 @@ impl RelayAccess {
         if endpoint == self.server.to_string() {
             return Ok(Tier::Owner);
         }
-        let known = |asked: Result<bool, StoreError>| {
-            asked.map_err(|e| {
-                // Not known to be anyone's: refused, as a stranger.
-                tracing::warn!(error = %e, endpoint, "cannot tell the relay who an endpoint is");
-                Tier::Stranger
-            })
-        };
         let store = self.auth.store();
         // A device signed in here is the owner's; one trusted for a user
         // is too.
-        if known(store.endpoint_signed_in(endpoint).await)? {
+        if known(endpoint, store.endpoint_signed_in(endpoint).await)? {
             return Ok(Tier::Owner);
         }
         let trusted = self.auth.trusted_profiles(endpoint).await;
-        if known(trusted.map(|profiles| !profiles.is_empty()))? {
+        if known(endpoint, trusted.map(|profiles| !profiles.is_empty()))? {
             return Ok(Tier::Owner);
         }
-        if known(store.endpoint_has_portable_session(endpoint).await)? {
+        if known(
+            endpoint,
+            store.endpoint_has_portable_session(endpoint).await,
+        )? {
             return Ok(Tier::Friend);
         }
         let id = endpoint.parse::<EndpointId>().ok();
         if let Some(federation) = &self.federation {
-            if known(federation.is_paired(endpoint).await)? {
+            if known(endpoint, federation.is_paired(endpoint).await)? {
                 return Ok(Tier::Friend);
             }
             // P8-04: a paired server's user's device, while the session its
@@ -153,19 +149,34 @@ impl RelayAccess {
             if let (Some(token), Some(id)) = (invite, &id)
                 && parse_play_token(token).is_some()
             {
-                return Ok(if federation.holds_play_token(id, token).await {
-                    Tier::Friend
-                } else {
-                    Tier::Stranger
-                });
+                return Ok(
+                    if known(endpoint, federation.holds_play_token(id, token).await)? {
+                        Tier::Friend
+                    } else {
+                        Tier::Stranger
+                    },
+                );
             }
         }
         let holder = match (invite, &id) {
-            (Some(token), Some(id)) => crate::invites::holder_tier(&self.auth, id, token).await,
+            (Some(token), Some(id)) => known(
+                endpoint,
+                crate::invites::holder_tier(&self.auth, id, token).await,
+            )?,
             _ => None,
         };
         Ok(holder.unwrap_or(Tier::Stranger))
     }
+}
+
+/// What the store said of `endpoint`, or, if it could not say, a
+/// stranger's tier as the error: no answer is had.
+fn known<T>(endpoint: &str, asked: Result<T, StoreError>) -> Result<T, Tier> {
+    asked.map_err(|e| {
+        // Not known to be anyone's: refused, as a stranger.
+        tracing::warn!(error = %e, endpoint, "cannot tell the relay who an endpoint is");
+        Tier::Stranger
+    })
 }
 
 impl ProtocolHandler for RelayAccess {
@@ -236,7 +247,14 @@ impl RelayAccess {
                 Ok(Ok(query)) => query,
                 _ => return,
             };
-        let tier = self.tier(&query.endpoint, query.invite.as_deref()).await;
+        // One the store cannot answer gets none, its stream reset: the
+        // relay then refuses a new connection for a few seconds and
+        // carries on those it has. A stranger's tier would be kept a
+        // minute and cut a device it carries.
+        let Ok(tier) = self.tier_of(&query.endpoint, query.invite.as_deref()).await else {
+            let _ = send.reset(VarInt::from_u32(0));
+            return;
+        };
         if write_frame(&mut send, &AccessAnswer { tier }).await.is_ok() {
             let _ = send.finish();
         }
@@ -294,6 +312,95 @@ mod tests {
             .expect("told in time")
             .unwrap();
         read_frame_within(&mut recv, MAX_FRAME).await.unwrap()
+    }
+
+    /// The review of 0.21.2: a question the store cannot answer gets no
+    /// answer, not a stranger's tier, which the relay kept a minute and
+    /// cut a carried device on. With none, the relay refuses a new
+    /// connection for a few seconds and carries on those it has.
+    #[tokio::test]
+    async fn a_question_the_store_cannot_answer_gets_no_answer() {
+        let (store, federation, bob_s) = sharing("relay-access-store-down").await;
+        let server = endpoint()
+            .alpns(vec![RELAY_ACCESS_ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let relay_key = SecretKey::from_bytes(&[5; 32]);
+        let access = RelayAccess::new(
+            vec![relay_key.public()],
+            server.id(),
+            federation.auth().clone(),
+            None,
+        );
+        let _router = iroh::protocol::Router::builder(server.clone())
+            .accept(RELAY_ACCESS_ALPN, access)
+            .spawn();
+        let relay = endpoint().secret_key(relay_key).bind().await.unwrap();
+        let connection = relay
+            .connect(server.addr(), RELAY_ACCESS_ALPN)
+            .await
+            .unwrap();
+        store.close().await;
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        let query = AccessQuery {
+            endpoint: bob_s.to_string(),
+            invite: None,
+        };
+        write_frame(&mut send, &query).await.unwrap();
+        send.finish().unwrap();
+        let answer: Result<AccessAnswer, _> = read_frame_within(&mut recv, MAX_FRAME).await;
+        assert!(answer.is_err(), "answered {answer:?}");
+    }
+
+    /// A relay access for the test's store, and a device key the store
+    /// knows nothing of, so every check before a token's passes.
+    async fn access_for_a_stranger(
+        test: &str,
+    ) -> (crate::store::tests::TestStore, RelayAccess, EndpointId) {
+        let (store, federation, _) = sharing(test).await;
+        let access = RelayAccess::new(
+            vec![],
+            SecretKey::from_bytes(&[6; 32]).public(),
+            federation.auth().clone(),
+            Some(Arc::new(federation)),
+        );
+        (store, access, SecretKey::from_bytes(&[7; 32]).public())
+    }
+
+    /// The second review of 0.21.2: an invite's lookup failing was a
+    /// stranger's tier, as a completed one that found nothing is, and the
+    /// relay kept it a minute. It is no answer instead.
+    #[tokio::test]
+    async fn an_invite_lookup_the_store_fails_gets_no_answer() {
+        let (store, access, device) = access_for_a_stranger("relay-access-invite-down").await;
+        let token =
+            spoolframe_protocol::relay_access::invite_token("QW7K2MFPXR4T", device.as_bytes())
+                .unwrap();
+        let found = access.tier_of(&device.to_string(), Some(&token)).await;
+        assert_eq!(found, Ok(Tier::Stranger), "the lookup found nothing");
+        sqlx::query("DROP TABLE invites")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let found = access.tier_of(&device.to_string(), Some(&token)).await;
+        assert!(found.is_err(), "answered {found:?}");
+    }
+
+    /// As above, for a play token's lookup.
+    #[tokio::test]
+    async fn a_play_token_lookup_the_store_fails_gets_no_answer() {
+        let (store, access, device) = access_for_a_stranger("relay-access-play-down").await;
+        let token =
+            spoolframe_protocol::relay_access::play_relay_token("a-play-token", device.as_bytes());
+        let found = access.tier_of(&device.to_string(), Some(&token)).await;
+        assert_eq!(found, Ok(Tier::Stranger), "the lookup found nothing");
+        sqlx::query("DROP TABLE federation_tokens")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let found = access.tier_of(&device.to_string(), Some(&token)).await;
+        assert!(found.is_err(), "answered {found:?}");
     }
 
     /// The audit's C8-01: a relay connected is told at once that a pair's

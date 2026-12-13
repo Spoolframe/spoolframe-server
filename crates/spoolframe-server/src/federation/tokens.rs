@@ -659,13 +659,14 @@ pub(crate) mod tests {
         federation.auth.remote_sessions().end_where(|_| true);
         let stale = play_relay_token(&token, device.as_bytes());
         for _ in 0..=crate::auth::MAX_FAILURES {
-            assert!(!federation.holds_play_token(&device, &stale).await);
+            assert!(!federation.holds_play_token(&device, &stale).await.unwrap());
         }
         let next = minted(&federation, &bob_s, device.to_string()).await;
         assert!(
             federation
                 .holds_play_token(&device, &play_relay_token(&next, device.as_bytes()))
                 .await
+                .unwrap()
         );
     }
 

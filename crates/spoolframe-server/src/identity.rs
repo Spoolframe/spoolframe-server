@@ -163,6 +163,7 @@ pub fn load_or_create_at(
     file: &str,
     keys: &Keyring,
 ) -> Result<SecretKey, IdentityError> {
+    sweep_partials(state_dir);
     let path = state_dir.join(file);
     match read_key_file(&path)? {
         Some(bytes) => secret_key(&path, &keys.open(state_dir, &path, file, bytes)?),
@@ -229,6 +230,7 @@ pub(crate) fn secret_key(path: &Path, bytes: &[u8]) -> Result<SecretKey, Identit
 /// id would leave every app passkey behind. It is no secret (it goes
 /// wherever the passkeys sync), but it is written as privately as the key.
 pub fn load_or_create_server_id(state_dir: &Path) -> Result<ServerId, IdentityError> {
+    sweep_partials(state_dir);
     let path = state_dir.join(SERVER_ID_FILE);
     match fs::read_to_string(&path) {
         // A newline is what an editor or `echo` leaves.
@@ -277,15 +279,141 @@ pub fn write_key(
 /// id is written. A new name not yet on disk could be lost to a power cut
 /// after the server has served with it.
 pub fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_new_file(path, bytes)?;
+    write_new_with(path, |file| file.write_all(bytes))
+}
+
+/// [`write_new`], the file's contents written by `write`: whole and
+/// synced under a name beside it, then put into place without writing over a file there ([`place_new`]),
+/// which fails as creating it would if `path` is there. Whoever finds `path` reads
+/// all of it: a write that fails part way, the disk full, leaves nothing
+/// there to be taken for a key at the next start.
+fn write_new_with(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let partial = partial_beside(path);
+    let mut file = crate::files::create_private(&partial)?;
+    let linked = write(&mut file)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| place_new(&partial, path, Placing::ALL));
+    let _ = fs::remove_file(&partial);
+    linked?;
     match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => crate::files::sync_dir(dir),
         _ => Ok(()),
     }
 }
 
-/// [`write_new`] but for its directory's sync: a partial file, renamed
-/// or linked into place after, and the directory synced then.
+/// The ways `from` may be put under the name `to`, none of which writes
+/// over a file there.
+#[derive(Clone, Copy)]
+struct Placing {
+    /// `renameat2` with `RENAME_NOREPLACE`, where the kernel and the
+    /// filesystem have it.
+    rename_noreplace: bool,
+    /// A hard link, where the filesystem has them.
+    link: bool,
+}
+
+impl Placing {
+    const ALL: Self = Self {
+        rename_noreplace: true,
+        link: true,
+    };
+}
+
+/// `from` given the name `to`, failing with `AlreadyExists` if `to` is
+/// taken: by `renameat2` where there is one, else a hard link (after
+/// which `from` stays for the caller to remove), else a rename after a
+/// check that `to` is free, which a file made in between can beat.
+fn place_new(from: &Path, to: &Path, placing: Placing) -> std::io::Result<()> {
+    if placing.rename_noreplace {
+        match rename_noreplace(from, to) {
+            Err(e) if e.kind() == ErrorKind::Unsupported => {}
+            done => return done,
+        }
+    }
+    if placing.link {
+        match fs::hard_link(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(e),
+            // The filesystem has no hard links, or not here.
+            Err(_) => {}
+        }
+    }
+    match fs::symlink_metadata(to) {
+        Ok(_) => Err(ErrorKind::AlreadyExists.into()),
+        Err(e) if e.kind() == ErrorKind::NotFound => fs::rename(from, to),
+        Err(e) => Err(e),
+    }
+}
+
+/// `from` renamed to `to` unless `to` exists; `Unsupported` where the
+/// system cannot do that atomically.
+#[cfg(target_os = "linux")]
+fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let cstr = |path: &Path| {
+        CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::from(ErrorKind::InvalidInput))
+    };
+    let (from, to) = (cstr(from)?, cstr(to)?);
+    // SAFETY: both are NUL-terminated strings that outlive the call.
+    let done = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if done == 0 {
+        return Ok(());
+    }
+    let e = std::io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::ENOSYS | libc::EINVAL | libc::ENOTSUP) => Err(ErrorKind::Unsupported.into()),
+        _ => Err(e),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn rename_noreplace(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(ErrorKind::Unsupported.into())
+}
+
+/// The partial file a new `path` is written to before it takes its
+/// name: `.<name>.<hex>.new` beside it, as [`sweep_partials`] finds it.
+fn partial_beside(path: &Path) -> PathBuf {
+    crate::files::sibling(path, |name| format!(".{name}.{}.new", crate::random_hex(8)))
+}
+
+/// Remove the files a cut left in `dir`: the hidden `.<name>.<hex>.new`
+/// that [`write_new_with`] and [`replace_keeping`] write beside a file
+/// before it takes its name. Run at start, when none is being written.
+fn sweep_partials(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let is_partial = name
+            .strip_prefix('.')
+            .and_then(|rest| rest.strip_suffix(".new"))
+            .and_then(|rest| rest.rsplit_once('.'))
+            .is_some_and(|(_, hex)| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        if is_partial && entry.file_type().is_ok_and(|t| t.is_file()) {
+            tracing::info!(file = name, "removing a file a cut left");
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// `bytes` written to the new partial file `path` and synced, for
+/// [`replace_keeping`] to link into place.
 fn write_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut file = crate::files::create_private(path)?;
     file.write_all(bytes)?;
@@ -299,8 +427,7 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// point is `path` missing, so a cut leaves the old file there, or the
 /// new one. Where the old one was kept.
 pub fn replace_keeping(path: &Path, bytes: &[u8], kept: PathBuf) -> std::io::Result<PathBuf> {
-    let partial =
-        crate::files::sibling(path, |name| format!(".{name}.{}.new", crate::random_hex(8)));
+    let partial = partial_beside(path);
     let replaced = (|| {
         write_new_file(&partial, bytes)?;
         let kept = link_beside(path, kept)?;
@@ -500,6 +627,71 @@ mod tests {
                 .public(),
             key.public()
         );
+    }
+
+    /// The review of 0.21.2: a new key file whose write fails part way,
+    /// the disk full, leaves nothing under its name. A partial key there
+    /// was taken for the key at the next start, which then refused to
+    /// run.
+    #[tokio::test]
+    async fn a_new_file_whose_write_fails_leaves_nothing_under_its_name() {
+        let (_tmp, dir) = state_dir("partial").await;
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(KEY_FILE);
+        let failed = write_new_with(&path, |file| {
+            file.write_all(b"half a k")?;
+            Err(std::io::Error::other("no space left"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    /// The second review of 0.21.2: a filesystem without hard links still
+    /// takes a new key file, and a name taken is still never written over.
+    #[tokio::test]
+    async fn a_new_file_is_placed_without_hard_links_and_never_over_a_file() {
+        let (_tmp, dir) = state_dir("no-links").await;
+        fs::create_dir_all(&dir).unwrap();
+        let nothing = Placing {
+            rename_noreplace: false,
+            link: false,
+        };
+        let (from, to) = (dir.join("from"), dir.join("to"));
+        fs::write(&from, b"new").unwrap();
+        place_new(&from, &to, nothing).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"new");
+        assert!(!from.exists());
+        fs::write(&from, b"newer").unwrap();
+        let taken = place_new(&from, &to, nothing).unwrap_err();
+        assert_eq!(taken.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&to).unwrap(), b"new");
+        for placing in [
+            Placing::ALL,
+            Placing {
+                rename_noreplace: false,
+                link: true,
+            },
+        ] {
+            let taken = place_new(&from, &to, placing).unwrap_err();
+            assert_eq!(taken.kind(), ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(&to).unwrap(), b"new");
+        }
+    }
+
+    /// The second review of 0.21.2: what a cut left beside a key, the
+    /// hidden file it was written under, is removed at start; a file that
+    /// only looks like it is not.
+    #[tokio::test]
+    async fn the_files_a_cut_left_are_removed_at_start() {
+        let (_tmp, dir) = state_dir("sweep").await;
+        fs::create_dir_all(&dir).unwrap();
+        let left = dir.join(".relay.key.0123456789abcdef.new");
+        let other = dir.join(".notes.new");
+        fs::write(&left, b"half").unwrap();
+        fs::write(&other, b"mine").unwrap();
+        load_or_create_at(&dir, RELAY_KEY_FILE, &Keyring::default()).unwrap();
+        assert!(!left.exists());
+        assert!(other.exists());
     }
 
     /// The old file kept under its new name, the new one in place, and
