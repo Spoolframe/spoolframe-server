@@ -171,6 +171,10 @@ struct Written {
     /// server's copy of a title the user has here, this server's copy's
     /// (P8-03). What the throttle judges and un-hides.
     row: String,
+    /// The last report the throttle skipped since: written at the stop
+    /// ([`Watch::stopped`]), so a play shorter than the throttle, or the
+    /// tail of a longer one, is not lost. Kept past the throttle until then.
+    held: Option<Duration>,
 }
 
 impl std::fmt::Debug for Watch {
@@ -331,11 +335,34 @@ impl Watch {
                 && !row.is_some_and(|r| r.watched);
             if !crossing {
                 // Not written, but played: it is back in Continue watching
-                // (P1-22).
+                // (P1-22). The stop writes it.
                 self.store.clear_hidden(principal, &written.row).await?;
+                if let Some(written) = self.written.lock().get_mut(&key) {
+                    written.held = Some(position);
+                }
                 return Ok(());
             }
         }
+        let saved = self.write_progress(principal, id, position).await?;
+        self.tell(WatchChange {
+            principal,
+            items: vec![id.clone()],
+            written: saved.is_some(),
+            shown: saved.as_ref().is_some_and(|saved| saved.turned),
+            from,
+        });
+        Ok(())
+    }
+
+    /// Write `position` in `id` for `principal`, throttle or not, and
+    /// start the throttle from it. Not told: the caller tells.
+    async fn write_progress(
+        &self,
+        principal: Principal,
+        id: &MediaId,
+        position: Duration,
+    ) -> Result<Option<Saved>, WatchError> {
+        let key = (principal, id.to_string());
         let found = self.catalog.item(id).await?;
         let duration = self.duration(id, &found.item).await;
         let credits = credits_to_end(&found.markers);
@@ -351,29 +378,26 @@ impl Watch {
                 None,
             )
             .await?;
-        self.tell(WatchChange {
-            principal,
-            items: vec![id.clone()],
-            written: saved.is_some(),
-            shown: saved.as_ref().is_some_and(|saved| saved.turned),
-            from,
-        });
-        let row = saved.map_or_else(|| key.1.clone(), |saved| saved.row);
+        let row = saved
+            .as_ref()
+            .map_or_else(|| key.1.clone(), |saved| saved.row.clone());
         // Writes older than the throttle judge nothing more: let them go,
         // so the map holds what is being played now, not every item ever
-        // played since the server started.
+        // played since the server started. One holding a report waits for
+        // its stop.
         let throttle = self.rules().throttle;
         let mut written = self.written.lock();
-        written.retain(|_, w| self.since(w.at) < throttle);
+        written.retain(|_, w| w.held.is_some() || self.since(w.at) < throttle);
         written.insert(
             key,
             Written {
                 at: self.now(),
                 credits,
                 row,
+                held: None,
             },
         );
-        Ok(())
+        Ok(saved)
     }
 
     /// Take in where `principal` got to in `id` on a device with no
@@ -523,11 +547,36 @@ impl Watch {
 
     /// `principal`'s playback of `id` stopped, through connection `from`:
     /// where it stopped is their other devices' Resume, so it is told as
-    /// shown. An item with no watch state has nothing to tell.
-    pub fn stopped(&self, principal: Principal, id: &MediaId, from: Option<usize>) {
-        if tracked(id) {
-            self.shown(principal, id, from);
+    /// shown. The last report the throttle held is written first: without
+    /// it, a play shorter than the throttle kept its first report, or
+    /// none and the play before it's place. An item with no watch state
+    /// has nothing to tell.
+    pub async fn stopped(
+        &self,
+        principal: Principal,
+        id: &MediaId,
+        from: Option<usize>,
+    ) -> Result<(), WatchError> {
+        if !tracked(id) {
+            return Ok(());
         }
+        let held = self
+            .written
+            .lock()
+            .get_mut(&(principal, id.to_string()))
+            .and_then(|written| written.held.take());
+        let saved = match held {
+            Some(position) => self.write_progress(principal, id, position).await,
+            None => Ok(None),
+        };
+        self.tell(WatchChange {
+            principal,
+            items: vec![id.clone()],
+            written: saved.as_ref().is_ok_and(Option::is_some),
+            shown: true,
+            from,
+        });
+        saved.map(drop)
     }
 
     /// Tell that what clients show of `id` changed, no state written.

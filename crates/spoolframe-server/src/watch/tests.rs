@@ -261,6 +261,57 @@ async fn an_update_after_the_throttle_interval_is_written() {
     );
 }
 
+/// A play shorter than the throttle stops where it stopped: the report
+/// the throttle held is written at the stop, not lost with the playback.
+#[tokio::test]
+async fn a_stop_writes_the_report_the_throttle_held() {
+    let h = harness("throttle-stop").await;
+    let id = movie().id().clone();
+    h.progress(h.alice, &id, 1800).await;
+    h.progress(h.alice, &id, 1806).await;
+    h.watch.stopped(h.alice, &id, None).await.unwrap();
+    assert_eq!(
+        h.state_of(h.alice, &id).await.position,
+        Some(Duration::from_secs(1806))
+    );
+}
+
+/// A new playback started soon after the last one's write has all its
+/// reports held, its first too: its stop still writes where it stopped,
+/// not the last playback's place.
+#[tokio::test]
+async fn a_short_play_right_after_another_keeps_its_own_stop() {
+    let h = harness("throttle-next").await;
+    let id = movie().id().clone();
+    h.progress(h.alice, &id, 3008).await;
+    h.watch.stopped(h.alice, &id, None).await.unwrap();
+    h.progress(h.alice, &id, 1800).await;
+    h.progress(h.alice, &id, 1806).await;
+    h.watch.stopped(h.alice, &id, None).await.unwrap();
+    assert_eq!(
+        h.state_of(h.alice, &id).await.position,
+        Some(Duration::from_secs(1806))
+    );
+}
+
+/// A held report outlives the throttle until its stop: another item's
+/// write meanwhile does not let it go.
+#[tokio::test]
+async fn a_held_report_is_kept_for_its_stop_past_the_throttle() {
+    let h = harness("throttle-held").await;
+    let id = movie().id().clone();
+    let other = episode("15", "14", 2, 1).id().clone();
+    h.progress(h.alice, &id, 1800).await;
+    h.progress(h.alice, &id, 1806).await;
+    h.clock.advance(h.watch.rules().throttle);
+    h.progress(h.alice, &other, 600).await;
+    h.watch.stopped(h.alice, &id, None).await.unwrap();
+    assert_eq!(
+        h.state_of(h.alice, &id).await.position,
+        Some(Duration::from_secs(1806))
+    );
+}
+
 /// What judged the throttle is let go once the throttle has passed:
 /// the server does not remember every item ever played (Review
 /// 2026-10-11 N7.2).

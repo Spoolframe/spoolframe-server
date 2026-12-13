@@ -5484,10 +5484,16 @@ impl ClientProtocol {
                     .playbacks
                     .end(&handle, crate::playback::EndReason::Finished);
                 // A paired server's user keeps their state at home (P8-03).
-                if !matches!(who, Who::Remote(_)) {
-                    self.services
+                // The playback is over whatever the write does: a failed
+                // one is logged, and the stop still answered.
+                if !matches!(who, Who::Remote(_))
+                    && let Err(error) = self
+                        .services
                         .watch
-                        .stopped(principal, &item, Some(connection.stable_id()));
+                        .stopped(principal, &item, Some(connection.stable_id()))
+                        .await
+                {
+                    tracing::warn!(%error, %item, "the stop's last position was not saved");
                 }
                 Ok(Reply::Done)
             }
