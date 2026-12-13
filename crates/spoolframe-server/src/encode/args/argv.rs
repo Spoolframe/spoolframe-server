@@ -29,6 +29,10 @@ pub(crate) const QUIET_ARGS: [&str; 5] = ["-hide_banner", "-nostdin", "-y", "-lo
 /// inputs make the same bytes.
 pub(crate) const BITEXACT_ARGS: [&str; 4] = ["-fflags", "+bitexact", "-flags", "+bitexact"];
 
+/// The most media time, µs, the progressive muxer holds packets back
+/// waiting on a stream that has none: see [`output_args`].
+const MAX_INTERLEAVE_DELTA_US: u32 = 500_000;
+
 /// The first part of the arguments: ffmpeg's own options, the devices and
 /// decode, the inputs with their seeks, and the video's map, graph and
 /// encoder.
@@ -403,6 +407,7 @@ fn output_args(spec: &EncodeSpec<'_>, args: &mut Vec<String>) -> Result<(), Stri
 
     // A subtitle kept as a stream. HLS carries text as a WebVTT rendition
     // of its own (P2-07), not in the segments.
+    let mut sparse = false;
     if let Some(sub) = spec.subtitle
         && matches!(spec.output, Output::Progressive { .. })
     {
@@ -421,6 +426,7 @@ fn output_args(spec: &EncodeSpec<'_>, args: &mut Vec<String>) -> Result<(), Stri
         if let (Some(track), Some(codec)) = (track, codec) {
             let from = pictures_input(spec, &track.source)?;
             args.extend([s("-map"), from, s("-c:s"), s(codec)]);
+            sparse = true;
         }
     }
 
@@ -442,6 +448,19 @@ fn output_args(spec: &EncodeSpec<'_>, args: &mut Vec<String>) -> Result<(), Stri
     args.extend(PROGRESS_ARGS.map(s));
     match &spec.output {
         Output::Progressive { file } => {
+            // A subtitle stream has no packet for minutes at a time, and
+            // the muxer holds every other stream's back until one comes
+            // or what it holds spans `max_interleave_delta`: 10 s of media
+            // by default, 1.8 s of a 4K tone-mapped start before its first
+            // bytes (nimble, 7900 XTX). Half a second. Not for audio and
+            // video alone: both are dense. Not for a software encode
+            // either: its lookahead holds the video back by more than
+            // that (libx264's 40 frames, 1.7 s at 24 fps), and the muxer
+            // would write the audio ahead of it.
+            let lookahead = placement(spec).is_some_and(|p| p.encoder.hardware.is_none());
+            if sparse && !lookahead {
+                args.extend([s("-max_interleave_delta"), s(MAX_INTERLEAVE_DELTA_US)]);
+            }
             args.extend([
                 s("-f"),
                 s("matroska"),

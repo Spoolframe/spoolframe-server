@@ -1927,6 +1927,102 @@ fn an_external_pgs_copy_is_a_second_input_with_its_times_kept() {
     assert!(has(&args, &["-map", "1:0", "-c:s", "copy"]));
 }
 
+/// A subtitle kept as a stream into the progressive file has no packet
+/// for long stretches; the muxer would hold the first audio and video
+/// back for 10 s of media waiting on one (`max_interleave_delta`'s
+/// default), about 1.8 s of a 4K tone-mapped start. Half a second, as a
+/// muxer option of the output.
+#[test]
+fn a_subtitle_kept_as_a_stream_does_not_hold_back_the_first_bytes() {
+    let (film, enc) = (film(), encoders(false));
+    for action in [
+        SubtitleAction::Copy {
+            format: SubtitleFormat::Srt,
+        },
+        SubtitleAction::Convert {
+            from: SubtitleFormat::Srt,
+            to: SubtitleFormat::WebVtt,
+        },
+    ] {
+        let kept = ConvertedSubtitle { index: 1, action };
+        let args = ffmpeg_args(&spec(
+            &film,
+            &enc,
+            COPY_HEVC,
+            COPY_DTS,
+            Some(kept),
+            progressive(),
+        ))
+        .unwrap();
+        assert!(has(&args, &["-max_interleave_delta", "500000"]), "{args:?}");
+        assert!(
+            position(&args, "-max_interleave_delta") > position(&args, "-c:s"),
+            "an output option: {args:?}"
+        );
+    }
+}
+
+/// Audio and video alone are both dense: the default holds nothing back
+/// there, and a software encoder's lookahead keeps its full say.
+#[test]
+fn audio_and_video_alone_keep_the_default_interleave() {
+    let (film, enc) = (film(), encoders(false));
+    let args = ffmpeg_args(&spec(&film, &enc, COPY_HEVC, COPY_DTS, None, progressive())).unwrap();
+    assert!(!args.contains(&s("-max_interleave_delta")), "{args:?}");
+}
+
+/// A software encoder's lookahead holds its video back by more than half
+/// a second of media (libx264's default 40 frames, 1.7 s at 24 fps):
+/// with the muxer's wait cut to that, it would write the audio ahead
+/// of the video. Encoded in software, the subtitle keeps the default.
+#[test]
+fn a_software_encode_with_a_subtitle_kept_keeps_the_default_interleave() {
+    let (film, enc) = (film(), encoders(false));
+    let kept = ConvertedSubtitle {
+        index: 1,
+        action: SubtitleAction::Copy {
+            format: SubtitleFormat::Srt,
+        },
+    };
+    let video = plain_h264(1080);
+    let args = ffmpeg_args(&spec(
+        &film,
+        &enc,
+        video,
+        COPY_DTS,
+        Some(kept),
+        progressive(),
+    ))
+    .unwrap();
+    assert!(has(&args, &["-c:v", "libx264"]), "{args:?}");
+    assert!(!args.contains(&s("-max_interleave_delta")), "{args:?}");
+}
+
+/// A GPU encoder holds back little (no lookahead as configured here): its
+/// first bytes wait half a second at most on a subtitle kept.
+#[test]
+fn a_gpu_encode_with_a_subtitle_kept_waits_half_a_second_at_most() {
+    let (film, enc) = (film(), encoders(true));
+    let kept = ConvertedSubtitle {
+        index: 1,
+        action: SubtitleAction::Copy {
+            format: SubtitleFormat::Srt,
+        },
+    };
+    let video = plain_h264(1080);
+    let args = ffmpeg_args(&spec(
+        &film,
+        &enc,
+        video,
+        COPY_DTS,
+        Some(kept),
+        progressive(),
+    ))
+    .unwrap();
+    assert!(has(&args, &["-c:v", "h264_vaapi"]), "{args:?}");
+    assert!(has(&args, &["-max_interleave_delta", "500000"]), "{args:?}");
+}
+
 /// A seek into a cue reads the film from the cue, for its picture, and
 /// keeps only what comes from the target on.
 #[test]
@@ -2904,10 +3000,11 @@ fn nvidia_tone_maps_with_libplacebo_on_ffmpeg_s_vulkan_device() {
     assert!(cpu_instead_of_gpu(&spec).is_empty());
 }
 
-/// AMD, own device: decoded on VA-API into memory, tone mapped and
-/// scaled by libplacebo's own device (the filters' device being
-/// VA-API's, it sees no Vulkan one), uploaded to `h264_vaapi`. Its
-/// jail's Vulkan names the render node's GPU.
+/// AMD, own device: decoded on VA-API, the frames kept there and
+/// downloaded at the graph's head, tone mapped and scaled by
+/// libplacebo's own device (the filters' device being VA-API's, it sees
+/// no Vulkan one), uploaded to `h264_vaapi`. Its jail's Vulkan names the
+/// render node's GPU.
 #[test]
 fn amd_tone_maps_with_libplacebo_s_own_device_through_memory() {
     let (film, enc) = (film(), amd_placebo());
@@ -2925,6 +3022,8 @@ fn amd_tone_maps_with_libplacebo_s_own_device_through_memory() {
                 "vaapi",
                 "-hwaccel_device",
                 "/dev/dri/renderD128",
+                "-hwaccel_output_format",
+                "vaapi",
                 "-i",
             ]
         ),
@@ -2933,7 +3032,7 @@ fn amd_tone_maps_with_libplacebo_s_own_device_through_memory() {
     assert!(!args.iter().any(|a| a.starts_with("vulkan")), "{args:?}");
     assert_eq!(
         after(&args, "-filter_complex"),
-        format!("[0:0]{PLACEBO_1080},format=nv12,hwupload[v]")
+        format!("[0:0]hwdownload,format=p010le,{PLACEBO_1080},format=nv12,hwupload[v]")
     );
     assert!(has(&args, &["-c:v", "h264_vaapi"]));
     let made = made(&spec);
@@ -2948,6 +3047,101 @@ fn amd_tone_maps_with_libplacebo_s_own_device_through_memory() {
         vulkan(&spec),
         Some(Vulkan::on(Path::new("/dev/dri/renderD128")))
     );
+}
+
+/// The frames a seek decodes and drops on its way to the start, a
+/// keyframe's GOP of 4K, cost ~1.9 s of a start each copied back from
+/// the GPU when VA-API hands them back to memory. Kept on the GPU, only
+/// those the graph takes are downloaded: in the depth they were decoded
+/// in, `nv12` for an 8-bit source.
+#[test]
+fn amd_own_device_downloads_an_8_bit_source_as_nv12() {
+    let mut film = film();
+    let video = film.video.as_mut().unwrap();
+    video.bit_depth = 8;
+    video.pixel_format = Some("yuv420p".into());
+    let enc = amd_placebo();
+    let spec = spec_with(&film, &enc, TONE_MAPPED_H264, None);
+    let args = ffmpeg_args(&spec).unwrap();
+    assert_eq!(after(&args, "-hwaccel_output_format"), "vaapi");
+    assert!(
+        after(&args, "-filter_complex").starts_with("[0:0]hwdownload,format=nv12,libplacebo="),
+        "{args:?}"
+    );
+}
+
+/// Deeper than 10 bits VA-API's frames are in a format downloaded as
+/// neither: they come back to memory as before, ffmpeg falling back to
+/// software inside itself if the driver refuses them.
+#[test]
+fn amd_own_device_takes_a_12_bit_source_through_memory() {
+    let mut film = film();
+    let video = film.video.as_mut().unwrap();
+    video.bit_depth = 12;
+    video.pixel_format = Some("yuv420p12le".into());
+    let enc = amd_placebo();
+    let spec = spec_with(&film, &enc, TONE_MAPPED_H264, None);
+    assert_eq!(decode(&spec), Decode::Hardware);
+    let args = ffmpeg_args(&spec).unwrap();
+    assert!(!args.contains(&s("-hwaccel_output_format")), "{args:?}");
+    assert!(!after(&args, "-filter_complex").contains("hwdownload"));
+}
+
+/// With the frames kept on the GPU, a stream its decoder refuses fails
+/// the run rather than decoding in software inside ffmpeg. The job's
+/// fallback (`software_decode`) runs it again decoding in software and
+/// tone mapping on the CPU, and the film is remembered: nothing of the
+/// GPU's decode in it.
+#[test]
+fn amd_own_device_s_fallback_decodes_in_software() {
+    let (film, enc) = (film(), amd_placebo());
+    let spec = spec_with(&film, &enc, TONE_MAPPED_H264, None);
+    let software = crate::encode::run::software_decode(&spec).expect("a fallback");
+    assert_eq!(decode(&software), Decode::Software);
+    let args = ffmpeg_args(&software).unwrap();
+    assert!(!args.contains(&s("-hwaccel")), "{args:?}");
+    assert!(!args.contains(&s("-hwaccel_output_format")), "{args:?}");
+    let graph = after(&args, "-filter_complex");
+    assert!(!graph.contains("hwdownload"), "{graph}");
+    assert!(graph.contains("tonemap=tonemap=hable"), "{graph}");
+}
+
+/// Dolby Vision profile 5 is right only with its RPU applied, which
+/// libplacebo alone does (PGPU-06). Its frames kept on the GPU, a stream
+/// the decoder refuses fails the run; the fallback decodes in software
+/// and still goes through libplacebo on its own device, from frames in
+/// memory: no colours lost for a refused decode. Its jail keeps the
+/// render node's Vulkan.
+#[test]
+fn amd_own_device_s_fallback_keeps_libplacebo_for_dolby_vision_5() {
+    let film = dv_film(5);
+    let enc = amd_placebo();
+    let spec = spec_with(&film, &enc, TONE_MAPPED_H264, None);
+    assert_eq!(
+        after(&ffmpeg_args(&spec).unwrap(), "-hwaccel_output_format"),
+        "vaapi"
+    );
+    let software = crate::encode::run::software_decode(&spec).expect("a fallback");
+    assert_eq!(decode(&software), Decode::Software);
+    assert_eq!(
+        libplacebo(&software),
+        Some((Hardware::Vaapi, VulkanDevice::Own))
+    );
+    let args = ffmpeg_args(&software).unwrap();
+    assert!(!args.contains(&s("-hwaccel")), "{args:?}");
+    let graph = after(&args, "-filter_complex");
+    // Its RPU applied by libplacebo's default (`apply_dolbyvision`).
+    assert!(
+        graph.starts_with("[0:0]libplacebo=") && graph.contains("tonemapping=bt.2390"),
+        "{graph}"
+    );
+    assert!(graph.ends_with("format=nv12,hwupload[v]"), "{graph}");
+    assert_eq!(
+        vulkan(&software),
+        Some(Vulkan::on(Path::new("/dev/dri/renderD128")))
+    );
+    // Already in software, it has no fallback of its own.
+    assert!(crate::encode::run::software_decode(&software).is_none());
 }
 
 /// AMD with `experimental.libplacebo_shared_on_amd` where it works:
@@ -3106,8 +3300,8 @@ fn burn_in_with_libplacebo_is_laid_over_its_output_on_the_cpu() {
     assert_eq!(
         after(&ffmpeg_args(&text).unwrap(), "-filter_complex"),
         format!(
-            "[0:0]{PLACEBO_1080},subtitles=filename='/media/Film.mkv':si=1,\
-             format=nv12,hwupload[v]"
+            "[0:0]hwdownload,format=p010le,{PLACEBO_1080},\
+             subtitles=filename='/media/Film.mkv':si=1,format=nv12,hwupload[v]"
         )
     );
     assert!(!all_on_gpu(&text));

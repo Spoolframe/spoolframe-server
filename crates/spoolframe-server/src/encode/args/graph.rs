@@ -265,7 +265,9 @@ fn text_burn_in(
 ///
 /// - **own** device, on VA-API: the encoder's VA-API device, which is the
 ///   filters' too (`hwupload`), libplacebo seeing no Vulkan device there
-///   and making its own; the GPU's decode into memory.
+///   and making its own; the GPU's decode, its frames kept there and
+///   downloaded at the graph's head ([`kept_frames_format`]), or handed
+///   back to memory by the decoder.
 /// - **shared**, on VA-API (experimental): a Vulkan device derived from
 ///   the VA-API one, the filters'; VA-API's frames kept, to be mapped.
 /// - **shared**, on NVIDIA: ffmpeg's NVIDIA Vulkan device, the filters';
@@ -327,7 +329,8 @@ pub(super) fn libplacebo_devices(
                 args.extend([s("-vaapi_device"), s(node)]);
             }
             if let (Some(decoder), Decode::Hardware) = (gpu_decoder(spec), decode) {
-                args.extend(hwaccel_args(decoder, spec.vaapi_device, false));
+                let keep_frames = kept_frames_format(spec, decode).is_some();
+                args.extend(hwaccel_args(decoder, spec.vaapi_device, keep_frames));
             }
         }
     }
@@ -353,7 +356,12 @@ pub(super) fn libplacebo_graph(
     let mut head = Vec::new();
     match (device, decode) {
         (VulkanDevice::Shared, Decode::Gpu) if vaapi => head.push(s("hwmap=derive_device=vulkan")),
-        (VulkanDevice::Shared, Decode::Gpu) | (VulkanDevice::Own, _) => {}
+        (VulkanDevice::Shared, Decode::Gpu) => {}
+        // VA-API's frames kept on the GPU, downloaded for libplacebo's
+        // own device as only the frames the graph takes.
+        (VulkanDevice::Own, _) => head.extend(
+            kept_frames_format(spec, decode).map(|format| format!("hwdownload,format={format}")),
+        ),
         (VulkanDevice::Shared, _) => head.push(s("hwupload")),
     }
     // Dolby Vision profile 5 not tone mapped is made HDR10, in 10 bits

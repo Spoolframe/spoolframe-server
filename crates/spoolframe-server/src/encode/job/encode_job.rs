@@ -188,6 +188,12 @@ impl EncodeJob {
         (slot.clone(), self.shared.moved_to.lock().clone())
     }
 
+    /// How many times it has looked at its output.
+    #[cfg(test)]
+    pub(crate) fn looks(&self) -> u64 {
+        self.shared.looks.load(Ordering::Relaxed)
+    }
+
     /// Whether its ffmpeg decodes on the GPU: false once it fell back to
     /// software.
     pub fn decodes_in_hardware(&self) -> bool {

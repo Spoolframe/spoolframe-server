@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::watch;
+use tokio::time::MissedTickBehavior;
 
 use spoolframe_media::encoders::VideoEncoder;
 use spoolframe_media::sandbox::{Jail, Tool};
@@ -57,6 +58,9 @@ pub(super) struct Shared {
     pub(super) paused_for: parking_lot::Mutex<(Option<std::time::Instant>, Duration)>,
     /// It has written its first segment (or its first bytes).
     pub(super) first_ready: AtomicBool,
+    /// How many times it has looked at its output: counted where it
+    /// looks, for the tests of how often that is.
+    pub(super) looks: AtomicU64,
     pub(super) load: Load,
     /// Where its speed and its readers' waits go, if anywhere.
     pub(super) histograms: Option<Arc<Histograms>>,
@@ -982,7 +986,13 @@ impl Supervisor {
         // With `-copyts` a run started at a seek reports the film's own
         // time, from where it started.
         let base_ms = self.start_ms;
-        let mut tick = tokio::time::interval(POLL);
+        // Often until the first output, then every `POLL`.
+        let mut first_polls = !self.shared.first_ready.load(Ordering::Relaxed);
+        // Held up (a slow look on the blocking pool, a busy runtime), it
+        // goes on at its pace rather than making up the looks it missed
+        // back to back: `Delay`, not the default `Burst`.
+        let mut tick = tokio::time::interval(if first_polls { FIRST_POLL } else { POLL });
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut out_open = true;
         let mut err_open = true;
         let status = loop {
@@ -1000,9 +1010,18 @@ impl Supervisor {
                     break status;
                 }
                 _ = tick.tick() => {
+                    self.shared.looks.fetch_add(1, Ordering::Relaxed);
                     let (bytes, last_segment, output) = self.measure_and_count(encoded_ms).await;
                     self.count(bytes);
                     self.first_ready(bytes, last_segment);
+                    if first_polls && self.shared.first_ready.load(Ordering::Relaxed) {
+                        first_polls = false;
+                        tick = tokio::time::interval_at(
+                            tokio::time::Instant::now() + POLL,
+                            POLL,
+                        );
+                        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                    }
                     self.throttle(encoded_ms, base_ms, bytes, last_segment);
                     self.progress.send_modify(|p| {
                         p.bytes = bytes;

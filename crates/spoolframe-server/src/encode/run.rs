@@ -270,11 +270,15 @@ pub(crate) fn run_inputs(links: Inputs<'_>) -> Result<Vec<PathBuf>, JobError> {
 
 /// `spec` decoding in software, its tone map on the CPU: decoding on the
 /// GPU may fail for a stream detection's test did not cover, and
-/// libplacebo for a GPU or a stream its test did not (PGPU-04). `None`
-/// for a run that decodes in software and uses no Vulkan already. A
+/// libplacebo for a GPU or a stream its test did not (PGPU-04). Dolby
+/// Vision profile 5 keeps libplacebo, from frames in memory: only it
+/// applies the RPU (PGPU-06). `None` for a run that is that already. A
 /// conversion's run and a copy's (PX-37) each make their arguments from
 /// it; it still encodes on its encoder's GPU ([`fallback_gpu`]).
 pub(crate) fn software_decode<'a>(spec: &EncodeSpec<'a>) -> Option<EncodeSpec<'a>> {
+    if !spec.hardware_decode {
+        return None;
+    }
     match decode(spec) {
         Decode::Software if args::vulkan(spec).is_none() => None,
         Decode::Software | Decode::Hardware | Decode::Gpu => Some(EncodeSpec {

@@ -447,22 +447,25 @@ pub fn cpu_instead_of_gpu(spec: &EncodeSpec<'_>) -> Vec<&'static str> {
 /// (its tone map is the one a CPU spends minutes per film on, and it
 /// matches the CPU's closely: the user's decision, 2026-10-10), then the
 /// CPU; a forced method the GPU lacks is the CPU. A run after a GPU
-/// failure (`hardware_decode` off) tone maps on the CPU.
+/// failure (`hardware_decode` off) tone maps on the CPU, but for Dolby
+/// Vision profile 5, which keeps libplacebo on frames decoded in software.
 fn tone_mapper_on(spec: &EncodeSpec<'_>, family: Hardware) -> ToneMapper {
     let encoders = spec.encoders;
     let own = (family == Hardware::Vaapi && encoders.gpu_tonemap).then_some(ToneMapper::Vaapi);
-    let placebo = encoders
-        .libplacebo(family)
-        .map(ToneMapper::Libplacebo)
-        .filter(|_| spec.hardware_decode);
+    let placebo = encoders.libplacebo(family).map(ToneMapper::Libplacebo);
     // Dolby Vision profile 5 is right only with its RPU applied, which
     // libplacebo does and the others do not (PGPU-06): libplacebo wherever
-    // it runs, whatever the setting.
+    // it runs, whatever the setting, after a GPU failure too. That
+    // failure is most likely the decoder refusing frames kept on the GPU
+    // ([`kept_frames_format`]); without libplacebo its colours would be
+    // wrong. A software encode (the next encoder, `job`) is the way out
+    // if libplacebo itself fails.
     if needs_rpu(spec)
         && let Some(placebo) = placebo
     {
         return placebo;
     }
+    let placebo = placebo.filter(|_| spec.hardware_decode);
     let chosen = match spec.tone_map {
         ToneMapSetting::Cpu => None,
         ToneMapSetting::Gpu => own,
@@ -562,8 +565,9 @@ fn vulkan_decodes(spec: &EncodeSpec<'_>) -> bool {
 /// Where a libplacebo run's video is decoded (PGPU-04). Shared: on the
 /// GPU with the frames kept there for libplacebo, through Vulkan on
 /// NVIDIA ([`vulkan_decodes`], else NVDEC into memory), through VA-API on
-/// AMD; libplacebo's own device takes frames from memory, so the GPU
-/// decodes into memory. With no GPU decode, in software.
+/// AMD; libplacebo's own device takes frames from memory, so the GPU's
+/// are downloaded for it, kept on the GPU until the graph's head where
+/// [`kept_frames_format`] says. With no GPU decode, in software.
 fn libplacebo_decode(spec: &EncodeSpec<'_>, family: Hardware, device: VulkanDevice) -> Decode {
     if gpu_decoder(spec).is_none() {
         return Decode::Software;
@@ -572,6 +576,47 @@ fn libplacebo_decode(spec: &EncodeSpec<'_>, family: Hardware, device: VulkanDevi
         (Hardware::Nvenc, VulkanDevice::Shared) if !vulkan_decodes(spec) => Decode::Hardware,
         (_, VulkanDevice::Shared) => Decode::Gpu,
         (_, VulkanDevice::Own) => Decode::Hardware,
+    }
+}
+
+/// The format a libplacebo run on its own device (PGPU-04) downloads
+/// VA-API's frames in, when they are kept on the GPU (`-hwaccel_output_format
+/// vaapi`) and downloaded at the graph's head: `p010le` for a 10-bit
+/// source, `nv12` for an 8-bit one, as VA-API decodes them. `None` where
+/// the decoder hands its frames back to memory itself.
+///
+/// Handed back, every frame decoded is copied from the GPU, the ones a
+/// seek decodes and drops on its way to the start too: ~1.9 s of a 4K
+/// start from a keyframe 4.7 s before it (nimble, 7900 XTX), and 61 fps
+/// against 84 after. Kept, a stream the decoder refuses fails the run
+/// instead of decoding in software inside ffmpeg; the job's fallback
+/// ([`crate::encode::run::software_decode`]) runs it again in software,
+/// Dolby Vision profile 5 still through libplacebo ([`tone_mapper_on`]).
+///
+/// The refusal can come mid-stream too: a new SPS the driver will not
+/// take (4:2:0 to 4:2:2 measured on nimble: 71 frames written, then
+/// exit 218), after output a reader may hold, so nothing is run again in
+/// its place. The film is remembered either way. HLS goes on in software
+/// from the next segment asked for (`Conversion::job_for_segment`). A
+/// progressive file cannot be restarted under its reader: a second run's
+/// Matroska header would be in the middle of the bytes it has. Its
+/// playback is ended as expired instead (`client::converted_range`), and
+/// the SDK starts it again where the viewer is, decoding in software. A
+/// resolution or bit-depth change alone stays on the GPU (1080p 10-bit to
+/// 720p, and to 8-bit: every frame written).
+/// VA-API only, where it was measured; deeper than 10 bits its frames
+/// are in a format neither of these is.
+pub(super) fn kept_frames_format(spec: &EncodeSpec<'_>, decode: Decode) -> Option<&'static str> {
+    let (_, VulkanDevice::Own) = libplacebo(spec)? else {
+        return None;
+    };
+    if decode != Decode::Hardware || gpu_decoder(spec) != Some(Hardware::Vaapi) {
+        return None;
+    }
+    match spec.descriptor.video.as_ref()?.bit_depth {
+        ..=8 => Some("nv12"),
+        9..=10 => Some("p010le"),
+        _ => None,
     }
 }
 
@@ -832,8 +877,10 @@ pub(super) fn whole_av1_size(
 /// Whether VA-API drivers decode `stream` at all: 4:2:0, and H.264 only
 /// in 8 bits. Detection's test decode is of 8-bit 4:2:0, so it says
 /// nothing of the rest. One this lets through that the driver still
-/// refuses, ffmpeg decodes in software itself, or the job is run again
-/// in software (`job`).
+/// refuses: with its frames handed back to memory ffmpeg decodes it in
+/// software itself; with them kept on the GPU ([`kept_frames_format`],
+/// `decode`'s `Decode::Gpu`) the run fails, and before its first output
+/// the job runs it again in software (`job`).
 fn gpu_decodes(stream: &VideoStream, codec: VideoCodec) -> bool {
     four_two_zero(stream) && !(codec == VideoCodec::H264 && stream.bit_depth > 8)
 }

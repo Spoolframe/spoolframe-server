@@ -2862,7 +2862,11 @@ impl ClientProtocol {
     ) -> Result<(tokio::fs::File, MediaReadReply), Error> {
         if let Some(conversion) = &playback.conversion {
             let keep_alive = || self.services.playbacks.touch(&read.handle);
-            return converted_range(conversion, read, &keep_alive).await;
+            let range = converted_range(conversion, read, &keep_alive).await;
+            if matches!(range, Err(Error::PlaybackExpired)) {
+                end_for_software(&self.services.playbacks, &read.handle);
+            }
+            return range;
         }
         direct_range(playback, read).await
     }
@@ -10105,6 +10109,15 @@ pub(crate) async fn converted_range(
     // Still nothing after the wait: say so, and the client asks again.
     let now = wait_for(&job, keep_alive, |p| p.bytes > offset || p.done.is_some()).await;
     if let Some(Err(reason)) = &now.done {
+        // The GPU decoder refused the stream mid-film (a change to 4:2:2
+        // that VA-API does not take). A second run cannot go on in this
+        // file: its Matroska header would land mid-stream. The client is
+        // told the playback expired instead, and the caller ends it: every
+        // SDK starts an expired playback again at its own position, and
+        // that start decodes the film in software.
+        if conversion.gpu_decode_failed_mid_film(&job) {
+            return Err(Error::PlaybackExpired);
+        }
         return Err(Error::PlaybackFailed {
             reason: reason.for_client().to_owned(),
         });
@@ -10134,6 +10147,29 @@ pub(crate) async fn converted_range(
             epoch: job.epoch,
         },
     ))
+}
+
+/// End `handle`'s playback, whose read [`converted_range`] answered
+/// `PlaybackExpired`: its GPU decode failed mid-film. Its client starts it
+/// again where it is, as it does any playback the server ended, and finds
+/// its slot free; the new start decodes in software.
+fn end_for_software(playbacks: &crate::playback::Playbacks, handle: &PlaybackHandle) {
+    // Reads in flight together are each answered so: the first ends it.
+    let Some(item) = playbacks.item(handle) else {
+        return;
+    };
+    // The handle is never logged; "a playback ended" names the playback.
+    tracing::info!(
+        item = %item,
+        "the GPU decoder refused the film mid-way; the playback ends for its client to \
+         start it again, decoded in software"
+    );
+    // Logged as failed, with the run's reason: the conversion's failure
+    // says more than this.
+    playbacks.end(
+        handle,
+        crate::playback::EndReason::Failed("decoding on the GPU failed mid-film".into()),
+    );
 }
 
 /// Wait up to [`READ_WAIT`] for `job` to get where `ready` says, keeping

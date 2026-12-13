@@ -1319,6 +1319,16 @@ impl Conversion {
         self.current.lock().job.clone()
     }
 
+    /// Whether `job`, a run of this conversion that failed, failed
+    /// decoding on the GPU after it wrote output, and the film is now
+    /// remembered for it: a new start of the film decodes in software. A
+    /// run that failed before its first output ran again in software
+    /// inside the job; one that decoded in software, or failed for a
+    /// reason that is not the GPU's, is not this.
+    pub fn gpu_decode_failed_mid_film(&self, job: &EncodeJob) -> bool {
+        job.decodes_in_hardware() && self.jobs.hardware_decode_failed(&self.file)
+    }
+
     /// Seek using the same timeline and keyframe alignment as a new
     /// playback. HLS segment numbers always refer to the full film.
     pub fn seek(&self, position: Duration) -> Result<u32, JobError> {
@@ -2231,21 +2241,146 @@ pub(crate) mod tests {
         assert!(!jobs.dir().join("h1").exists(), "the job directory is left");
     }
 
+    /// A 60 s 8-bit HEVC film converted to H.264 on one VA-API card that
+    /// decodes HEVC, each run made by `script` in ffmpeg's place.
+    struct GpuDecodedFilm {
+        _tmp: spoolframe_test_dir::TestDir,
+        jobs: Arc<Jobs>,
+        ffmpeg: PathBuf,
+        film: PathBuf,
+        descriptor: Arc<MediaDescriptor>,
+    }
+
+    impl GpuDecodedFilm {
+        async fn new(test: &str, script: &str) -> Self {
+            use spoolframe_media::VideoStream;
+            use spoolframe_types::HdrFormat;
+
+            let tmp = spoolframe_test_dir::TestDir::new(test).await;
+            let ffmpeg = job::tests::ffmpeg(&tmp.as_ref().join("bin"), script);
+            let jobs = Arc::new(
+                Jobs::new(
+                    JobLimits {
+                        budget: Units::jobs(1),
+                        max_remux: 32,
+                        max_gpu_jobs: 3,
+                        scratch_dir: tmp.as_ref().join("scratch"),
+                        scratch_limit_bytes: 1 << 30,
+                        read_ahead: Duration::from_secs(60),
+                        copy_segment_secs: 2,
+                        stalled_after: Duration::from_secs(60),
+                        gpu_filters: false,
+                        tone_map: spoolframe_media::encoders::ToneMapSetting::Auto,
+                        video_codecs: crate::config::DEFAULT_VIDEO_CODECS.to_vec(),
+                    },
+                    spoolframe_media::sandbox::Tool::unconfined(&ffmpeg),
+                )
+                .unwrap(),
+            );
+            let film = tmp.as_ref().join("film.mkv");
+            std::fs::write(&film, b"x").unwrap();
+            let descriptor = Arc::new(MediaDescriptor {
+                container: "matroska,webm".into(),
+                duration: Some(Duration::from_secs(60)),
+                bit_rate: None,
+                video: Some(VideoStream {
+                    index: 0,
+                    codec: "hevc".into(),
+                    profile: Some("Main".into()),
+                    level: None,
+                    width: 1920,
+                    height: 1080,
+                    pixel_format: Some("yuv420p".into()),
+                    color_transfer: None,
+                    frame_rate_millis: Some(24_000),
+                    bit_depth: 8,
+                    hdr: None::<HdrFormat>,
+                    dolby_vision: None,
+                    bit_rate: None,
+                    parameter_sets_in_record: false,
+                    codec_string: None,
+                }),
+                audio: Vec::new(),
+                subtitles: Vec::new(),
+            });
+            Self {
+                _tmp: tmp,
+                jobs,
+                ffmpeg,
+                film,
+                descriptor,
+            }
+        }
+
+        /// Start a playback `handle` of it, delivered as `delivery`.
+        fn start(&self, handle: &str, delivery: Delivery) -> Arc<Conversion> {
+            use spoolframe_media::encoders::{Hardware, HardwareDecoder, VideoEncoder};
+            use spoolframe_types::VideoCodec;
+
+            let plan = PlaybackPlan::Converted {
+                delivery,
+                container: match delivery {
+                    Delivery::Progressive => spoolframe_types::Container::Matroska,
+                    _ => spoolframe_types::Container::Mp4,
+                },
+                video: Some(ConvertedVideo::Encode {
+                    codec: VideoCodec::H264,
+                    height: 1080,
+                    max_bitrate: None,
+                    tone_map: false,
+                }),
+                audio: None,
+                subtitle: None,
+                ladder: Vec::new(),
+                reasons: Vec::new(),
+                source_codec: None,
+            };
+            let encoders = Encoders {
+                video: vec![VideoEncoder {
+                    codec: VideoCodec::H264,
+                    name: "h264_vaapi".into(),
+                    hardware: Some(Hardware::Vaapi),
+                }],
+                hardware_decoders: vec![HardwareDecoder {
+                    codec: VideoCodec::Hevc,
+                    hardware: Hardware::Vaapi,
+                    bit_depth: 8,
+                }],
+                ..Encoders::software_baseline()
+            };
+            Conversion::start(
+                self.jobs.clone(),
+                ConversionSource {
+                    trace: crate::playback::PlaybackTrace::untraced(),
+                    handle,
+                    path: &self.film,
+                    video_from: None,
+                    audio_from: None,
+                    descriptor: self.descriptor.clone(),
+                    plan: &plan,
+                    gpus: one_gpu(encoders, &self.ffmpeg),
+                    keyframes: None,
+                    first_epoch: 0,
+                    audio_first_ms: None,
+                    slot: None,
+                    start_rung: 0,
+                },
+                None,
+            )
+            .unwrap()
+        }
+    }
+
     /// A playback whose GPU decode failed mid-film: once its job has
     /// failed, the next segment asked for past what it wrote starts a new
     /// run there, decoding in software, rather than the failure being all
     /// the playback gets.
     #[tokio::test]
     async fn a_gpu_decode_that_failed_mid_film_goes_on_in_software() {
-        use spoolframe_media::VideoStream;
-        use spoolframe_media::encoders::{Hardware, HardwareDecoder, VideoEncoder};
-        use spoolframe_types::{HdrFormat, VideoCodec};
-
-        let tmp = spoolframe_test_dir::TestDir::new("spoolframe-conversion-gpu-decode").await;
         // Decoding on the GPU: writes segment 1 and fails. In software:
         // runs on.
-        let ffmpeg = job::tests::ffmpeg(
-            &tmp.as_ref().join("bin"),
+        let film = GpuDecodedFilm::new(
+            "spoolframe-conversion-gpu-decode",
             "for a; do last=$a; done\n\
              case \"$*\" in *-hwaccel*)\n\
                d=$(dirname \"$last\"); printf x > \"$d/seg1.m4s\"\n\
@@ -2253,105 +2388,14 @@ pub(crate) mod tests {
                echo 'hardware decoding failed' >&2; exit 1;;\n\
              esac\n\
              exec sleep 30",
-        );
-        let jobs = Arc::new(
-            Jobs::new(
-                JobLimits {
-                    budget: Units::jobs(1),
-                    max_remux: 32,
-                    max_gpu_jobs: 3,
-                    scratch_dir: tmp.as_ref().join("scratch"),
-                    scratch_limit_bytes: 1 << 30,
-                    read_ahead: Duration::from_secs(60),
-                    copy_segment_secs: 2,
-                    stalled_after: Duration::from_secs(60),
-                    gpu_filters: false,
-                    tone_map: spoolframe_media::encoders::ToneMapSetting::Auto,
-                    video_codecs: crate::config::DEFAULT_VIDEO_CODECS.to_vec(),
-                },
-                spoolframe_media::sandbox::Tool::unconfined(&ffmpeg),
-            )
-            .unwrap(),
-        );
-        let film = tmp.as_ref().join("film.mkv");
-        std::fs::write(&film, b"x").unwrap();
-        let descriptor = Arc::new(MediaDescriptor {
-            container: "matroska,webm".into(),
-            duration: Some(Duration::from_secs(60)),
-            bit_rate: None,
-            video: Some(VideoStream {
-                index: 0,
-                codec: "hevc".into(),
-                profile: Some("Main".into()),
-                level: None,
-                width: 1920,
-                height: 1080,
-                pixel_format: Some("yuv420p".into()),
-                color_transfer: None,
-                frame_rate_millis: Some(24_000),
-                bit_depth: 8,
-                hdr: None::<HdrFormat>,
-                dolby_vision: None,
-                bit_rate: None,
-                parameter_sets_in_record: false,
-                codec_string: None,
-            }),
-            audio: Vec::new(),
-            subtitles: Vec::new(),
-        });
-        let plan = PlaybackPlan::Converted {
-            delivery: Delivery::Hls,
-            container: spoolframe_types::Container::Mp4,
-            video: Some(ConvertedVideo::Encode {
-                codec: VideoCodec::H264,
-                height: 1080,
-                max_bitrate: None,
-                tone_map: false,
-            }),
-            audio: None,
-            subtitle: None,
-            ladder: Vec::new(),
-            reasons: Vec::new(),
-            source_codec: None,
-        };
-        let encoders = Encoders {
-            video: vec![VideoEncoder {
-                codec: VideoCodec::H264,
-                name: "h264_vaapi".into(),
-                hardware: Some(Hardware::Vaapi),
-            }],
-            hardware_decoders: vec![HardwareDecoder {
-                codec: VideoCodec::Hevc,
-                hardware: Hardware::Vaapi,
-                bit_depth: 8,
-            }],
-            ..Encoders::software_baseline()
-        };
-        let conversion = Conversion::start(
-            jobs.clone(),
-            ConversionSource {
-                trace: crate::playback::PlaybackTrace::untraced(),
-                handle: "h1",
-                path: &film,
-                video_from: None,
-                audio_from: None,
-                descriptor,
-                plan: &plan,
-                gpus: one_gpu(encoders, &ffmpeg),
-                keyframes: None,
-                first_epoch: 0,
-                audio_first_ms: None,
-                slot: None,
-                start_rung: 0,
-            },
-            None,
         )
-        .unwrap();
+        .await;
+        let conversion = film.start("h1", Delivery::Hls);
         let first = conversion.job();
         assert!(first.command().contains(&"-hwaccel".to_owned()));
         let mut progress = first.progress();
         progress.wait_for(|p| p.done.is_some()).await.unwrap();
-        assert!(jobs.hardware_decode_failed(&film));
+        assert!(film.jobs.hardware_decode_failed(&film.film));
         // Segment 1 was written: it is the failed run's still.
         assert_eq!(conversion.job_for_segment(1, 0).unwrap().epoch, 0);
         let next = conversion.job_for_segment(2, 0).unwrap();
@@ -2362,6 +2406,71 @@ pub(crate) mod tests {
             next.command()
         );
         assert_eq!(next.progress().borrow().done, None);
+    }
+
+    /// The same mid-film failure in a progressive file (measured on
+    /// Nimble: HEVC 4:2:0 turning 4:2:2, which VA-API refuses, exit 218):
+    /// a second run cannot go on in the file, its Matroska header would
+    /// land mid-stream. The reader is told the playback expired, which
+    /// every SDK starts again at its own position; that start decodes in
+    /// software, and its reads are its own. A software run that fails is
+    /// a failure as before: no start again for ever.
+    #[tokio::test]
+    async fn a_progressive_gpu_decode_that_failed_mid_film_is_started_again_in_software() {
+        use spoolframe_protocol::{Error, MediaRead, PlaybackHandle, SessionId};
+
+        // Each run writes its first bytes. On the GPU it then fails as
+        // VA-API does at the 4:2:2 change; in software, after a while.
+        let film = GpuDecodedFilm::new(
+            "spoolframe-conversion-gpu-decode-progressive",
+            "for a; do last=$a; done\n\
+             printf 'header+frames' > \"$last\"; echo out_time_us=6000000\n\
+             case \"$*\" in *-hwaccel*)\n\
+               echo 'Failed to get HW surface format' >&2; exit 218;;\n\
+             esac\n\
+             echo 'a software failure' >&2; exit 1",
+        )
+        .await;
+        let read = |handle: &str| MediaRead {
+            session: SessionId("s".into()),
+            handle: PlaybackHandle(handle.into()),
+            offset: 0,
+            length: 4,
+            epoch: 0,
+            segment: None,
+            variant: 0,
+        };
+        let conversion = film.start("h1", Delivery::Progressive);
+        let first = conversion.job();
+        assert!(first.command().contains(&"-hwaccel".to_owned()));
+        first
+            .progress()
+            .wait_for(|p| p.done.is_some())
+            .await
+            .unwrap();
+        assert!(
+            first.progress().borrow().bytes > 0,
+            "no output before it failed"
+        );
+        let answer = crate::client::converted_range(&conversion, &read("h1"), &|| {}).await;
+        assert_eq!(answer.err(), Some(Error::PlaybackExpired));
+
+        // The client's start again, at its position: in software.
+        drop(conversion);
+        let again = film.start("h2", Delivery::Progressive);
+        let job = again.job();
+        assert!(
+            !job.command().contains(&"-hwaccel".to_owned()),
+            "{:?}",
+            job.command()
+        );
+        job.progress().wait_for(|p| p.done.is_some()).await.unwrap();
+        let answer = crate::client::converted_range(&again, &read("h2"), &|| {}).await;
+        assert!(
+            matches!(answer, Err(Error::PlaybackFailed { .. })),
+            "{:?}",
+            answer.map(|(_, reply)| reply)
+        );
     }
 
     /// A 60 s HEVC film converted to H.264 over HLS on two cards: a

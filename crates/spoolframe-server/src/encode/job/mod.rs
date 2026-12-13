@@ -39,6 +39,11 @@ use self::supervisor::{Group, Launched, RunSpan, Shared, Supervisor};
 
 /// How often a job looks at its output.
 const POLL: Duration = Duration::from_millis(200);
+/// How often it looks until its first output (its first bytes, or for
+/// HLS its first segment): a reader waiting to start hears of it within
+/// this, not within [`POLL`]. A look is a stat (or a small directory
+/// and playlist read) on the blocking pool.
+const FIRST_POLL: Duration = Duration::from_millis(50);
 /// How long an encode that is not held back may make no progress before
 /// it is ended as stalled. Long enough for an input on a disk that has to
 /// spin up or a network mount that has to answer, and for a slow software
@@ -635,6 +640,7 @@ impl Jobs {
             began: std::time::Instant::now(),
             paused_for: parking_lot::Mutex::default(),
             first_ready: AtomicBool::new(false),
+            looks: AtomicU64::new(0),
             load,
             histograms: self.counters.histograms.get().cloned(),
             ended: AtomicBool::new(false),

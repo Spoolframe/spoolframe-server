@@ -506,6 +506,81 @@ async fn what_a_job_writes_is_measured() {
     assert_eq!(counts.running, 0);
 }
 
+/// A job writing `out.mkv` (after `body`'s wait), started in `jobs`.
+fn job_writing_late(jobs: &Jobs) -> Arc<EncodeJob> {
+    let dir = jobs.dir().join("h/0");
+    let file = dir.join("out.mkv");
+    jobs.start(
+        dir,
+        vec![file.display().to_string()],
+        Written::Progressive { file },
+        Load::Remux,
+        0,
+        0,
+        0,
+        None,
+    )
+    .unwrap()
+}
+
+/// Until its first bytes a job looks at its output often, so a reader
+/// waiting to start hears of them within a few dozen ms rather than up
+/// to a whole look later; then it looks as seldom as before. Counted
+/// where it looks, over the second before a stand-in writes and the
+/// second after: at one look per 200 ms each would be about five.
+#[tokio::test]
+async fn a_job_looks_often_until_its_first_bytes_then_seldom() {
+    let (jobs, _dir) = jobs(
+        "first-bytes-poll",
+        "sleep 1; printf abc > \"$1\"; exec sleep 30",
+        2,
+        Duration::from_secs(60),
+    )
+    .await;
+    let job = job_writing_late(&jobs);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        job.progress().wait_for(|p| p.bytes > 0),
+    )
+    .await
+    .expect("the job looks at its output")
+    .unwrap();
+    let before = job.looks();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let after = job.looks() - before;
+    assert!(before >= 12, "{before} looks before the first bytes");
+    assert!(after <= 7, "{after} looks in the second after them");
+}
+
+/// A job held up (its runtime's thread busy, the blocking pool slow to
+/// answer a look) does not make up the looks it missed all at once:
+/// it goes on at its pace from there. Counted where it looks, over a
+/// stretch after a one-second hold-up, against that stretch's length.
+#[tokio::test]
+async fn a_job_held_up_does_not_make_up_its_looks_in_a_burst() {
+    let (jobs, _dir) = jobs(
+        "poll-held-up",
+        "sleep 30; printf abc > \"$1\"; exec sleep 30",
+        2,
+        Duration::from_secs(60),
+    )
+    .await;
+    let job = job_writing_late(&jobs);
+    while job.looks() == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The test's runtime has one thread: the job's supervisor waits too.
+    std::thread::sleep(Duration::from_secs(1));
+    let (from, at) = (job.looks(), std::time::Instant::now());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let looks = job.looks() - from;
+    // One per 50 ms of the stretch, the one due at its start, and one
+    // of slack: a burst would be the twenty missed.
+    let most = at.elapsed().as_millis() / 50 + 2;
+    assert!(u128::from(looks) <= most, "{looks} looks, at most {most}");
+    job.stop();
+}
+
 /// A run started at a seek reports the film's own time: only what it
 /// encoded from there is output (P3-14).
 #[tokio::test]

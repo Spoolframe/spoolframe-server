@@ -112,7 +112,8 @@ pub(crate) fn prepare(
             Ok::<_, JobError>(Attempt {
                 args: track_args(&software, recipe).map_err(JobError::Prepare)?,
                 gpu: fallback_gpu(encoder),
-                vulkan: None,
+                // Dolby Vision profile 5 keeps libplacebo.
+                vulkan: args::vulkan(&software),
             })
         })
         .transpose()?;
