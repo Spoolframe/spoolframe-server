@@ -768,6 +768,39 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// The server keeps as done only the steps it knows: these.
+    #[test]
+    fn the_wizard_s_steps_are_the_ones_the_server_takes() {
+        let ids: Vec<&str> = STEPS.iter().map(|s| s.id).collect();
+        assert_eq!(ids, spoolframe_admin_api::SETUP_STEPS);
+    }
+
+    /// The Playback step's changes that need a recent sign-in are saved
+    /// first: one refused for it leaves nothing half-saved, and the same
+    /// changes go again once the admin confirms it is them.
+    #[test]
+    fn the_playback_step_saves_its_sensitive_changes_first() {
+        let changes = vec![
+            ("transcode.max_jobs", Some(json!(2))),
+            ("subtitles.ocr", Some(json!(true))),
+            ("optimized.binge_ahead", Some(json!(true))),
+            ("optimized.dir", None),
+        ];
+        let order: Vec<&str> = sensitive_first(changes)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "optimized.binge_ahead",
+                "optimized.dir",
+                "transcode.max_jobs",
+                "subtitles.ocr"
+            ]
+        );
+    }
+
     #[test]
     fn gpu_rows_read_and_write_the_setting() {
         let setting = json!([

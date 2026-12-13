@@ -87,6 +87,15 @@ pub enum ConfigError {
     /// variable.
     #[error("{key} names ${{{var}}}, but the server has no environment variable {var}")]
     EnvUnset { key: String, var: String },
+    /// A runtime setting that is no credential names `${SF_ENV_…}`: its
+    /// value may be sent out (the server's name is in `Hello` and on
+    /// mDNS), and the variable with it.
+    #[error(
+        "{key} cannot name an environment variable (${{SF_ENV_…}}) in the runtime settings: \
+         only a password, key, client secret, the OpenSubtitles username or an OTLP header \
+         may. Set it without one, in the config file if it must come from the environment"
+    )]
+    EnvReference { key: String },
     /// Nothing says where the state directory is.
     #[error(
         "no state directory: pass --state-dir <dir> or set SPOOLFRAME_STATE_DIR \
@@ -231,17 +240,14 @@ impl std::fmt::Debug for OpenSubtitlesConfig {
 }
 
 impl OpenSubtitlesConfig {
-    /// The site as the server uses it.
+    /// The site as the server uses it. Half an account is none:
+    /// [`OpenSubtitlesConfig::warn_of_half_an_account`] says so.
     pub fn settings(&self) -> Result<crate::subtitle_downloads::SiteSettings, ConfigError> {
         let (username, password) = match (trimmed(&self.username), trimmed(&self.password)) {
             (Some(u), Some(p)) => (Some(u.to_owned()), Some(p.to_owned())),
-            (None, None) => (None, None),
-            _ => {
-                return Err(ConfigError::Invalid {
-                    key: "opensubtitles.username",
-                    message: "set both the username and the password, or neither".into(),
-                });
-            }
+            // The web UI saves one field at a time, so half an account is
+            // a step on the way, not a mistake: none until both are set.
+            _ => (None, None),
         };
         Ok(crate::subtitle_downloads::SiteSettings {
             kind: crate::subtitle_downloads::SiteKind::OpenSubtitles(
@@ -257,6 +263,19 @@ impl OpenSubtitlesConfig {
             ),
             languages: site_languages("opensubtitles.languages", self.languages.as_deref())?,
         })
+    }
+
+    /// Log that only a username or only a password is set, if so: once
+    /// as the server starts or reloads its settings, not on each read.
+    pub fn warn_of_half_an_account(&self) {
+        let username = trimmed(&self.username).is_some();
+        if username != trimmed(&self.password).is_some() {
+            tracing::warn!(
+                username_set = username,
+                "OpenSubtitles has a username or a password but not both: \
+                 downloads are made without an account until both are set"
+            );
+        }
     }
 }
 
@@ -3543,10 +3562,85 @@ mod tests {
         assert_eq!(config.subtitle_downloads().unwrap().daily_limit_per_user, 5);
     }
 
+    /// The web UI saves the username and the password one field at a
+    /// time: half an account is no account (anonymous downloads), not a
+    /// config that refuses the other half's save.
     #[test]
-    fn opensubtitles_refuses_half_an_account_or_a_bad_language() {
+    fn half_an_opensubtitles_account_is_none() {
         for block in [
             r#"username = "u";"#,
+            r#"password = "p4ss";"#,
+            r#"username = " "; password = "p4ss";"#,
+        ] {
+            let config = opensubtitles(block).unwrap_or_else(|e| panic!("{block}: {e}"));
+            let [
+                crate::subtitle_downloads::SiteSettings {
+                    kind: crate::subtitle_downloads::SiteKind::OpenSubtitles(account),
+                    ..
+                },
+            ] = &sites(&config)[..]
+            else {
+                panic!("{:?}", sites(&config))
+            };
+            assert_eq!(
+                (account.username.as_deref(), account.password.as_deref()),
+                (None, None),
+                "{block}"
+            );
+        }
+    }
+
+    /// Its warning reads as one sentence, with no run of spaces in it.
+    #[test]
+    fn half_an_opensubtitles_account_warns_in_one_sentence() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let ring = std::sync::Arc::new(crate::logs::LogRing::default());
+        let subscriber = tracing_subscriber::registry().with(crate::logs::RingLayer(ring.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            opensubtitles(r#"username = "u";"#)
+                .unwrap()
+                .opensubtitles
+                .warn_of_half_an_account();
+        });
+        let page = ring.page(&Default::default());
+        let warned = page
+            .lines
+            .iter()
+            .find(|l| l.text.contains("OpenSubtitles has a username"))
+            .unwrap_or_else(|| panic!("{page:?}"));
+        assert!(
+            warned
+                .text
+                .contains("but not both: downloads are made without an account"),
+            "{}",
+            warned.text
+        );
+    }
+
+    /// Read, checked and used as often as it is, a config says nothing of
+    /// half an account: that is said once, as the server starts or
+    /// reloads its settings.
+    #[test]
+    fn reading_half_an_opensubtitles_account_logs_nothing() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let ring = std::sync::Arc::new(crate::logs::LogRing::default());
+        let subscriber = tracing_subscriber::registry().with(crate::logs::RingLayer(ring.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            sites(&opensubtitles(r#"username = "u";"#).unwrap());
+        });
+        let page = ring.page(&Default::default());
+        assert!(
+            !page
+                .lines
+                .iter()
+                .any(|l| l.text.contains("OpenSubtitles has a username")),
+            "{page:?}"
+        );
+    }
+
+    #[test]
+    fn opensubtitles_refuses_a_bad_language_or_api_url() {
+        for block in [
             r#"languages = [];"#,
             r#"languages = ["english!"];"#,
             r#"api_url = "ftp://example";"#,

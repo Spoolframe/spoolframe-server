@@ -1563,6 +1563,7 @@ async fn run(
     );
     // Subtitles from OpenSubtitles and SubDL on demand (PX-02): each file
     // gets back what was downloaded for it.
+    config.opensubtitles.warn_of_half_an_account();
     let subtitle_downloads = Arc::new(
         SubtitleDownloads::new(
             store.clone(),

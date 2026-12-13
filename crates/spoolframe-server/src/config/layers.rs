@@ -296,7 +296,14 @@ fn layer(
         path: path.to_owned(),
         source: Box::new(source),
     };
-    let mut table = tree::parse(text).map_err(|e| in_file(ConfigError::Ucl(e)))?;
+    // The provided file may include others; the runtime layer, which
+    // the server writes, follows no macro.
+    let parsed = if written_by_hand {
+        tree::parse(text)
+    } else {
+        tree::parse_without_macros(text)
+    };
+    let mut table = parsed.map_err(|e| in_file(ConfigError::Ucl(e)))?;
     if let Some(Value::String(dir)) = table.get("state_dir") {
         return Err(ConfigError::StateDirKey {
             path: path.to_owned(),
@@ -617,6 +624,15 @@ impl Layers {
     /// provided file if the file with the defaults has it, else on the
     /// runtime layer.
     pub fn config(&self) -> Result<ServerConfig, ConfigError> {
+        // A runtime layer from before 0.21.2 may name a variable where
+        // none is taken now: the server does not start on it, and says
+        // which key, rather than send the variable out.
+        if let Some(key) = refused_env_reference(&self.runtime_in_effect()) {
+            return Err(ConfigError::File {
+                path: self.runtime_path.clone(),
+                source: Box::new(ConfigError::EnvReference { key }),
+            });
+        }
         if let Some((path, file)) = &self.file {
             let mut alone = self.defaults.clone();
             merge(&mut alone, file);
@@ -703,6 +719,11 @@ impl Layers {
             {
                 return Err(SettingError::PlainKey { key });
             }
+        }
+        // As at start: what a locked file shadows is not in effect, and
+        // the admin cannot unset a locked key to clear it.
+        if let Some(key) = refused_env_reference(&self.runtime_in_effect()) {
+            return Err(SettingError::Invalid(ConfigError::EnvReference { key }));
         }
         let config = ServerConfig::from_table(&self.merged()).map_err(SettingError::Invalid)?;
         // The runtime layer sits in the state directory: a pool that is
@@ -874,18 +895,47 @@ impl Layers {
                     Some(_) => "(set)",
                     None => "(not set)",
                 };
+                // What it overrides is as secret as it is.
+                let origin = Origin {
+                    overrides: origin.overrides.map(|_| Value::String("(set)".to_owned())),
+                    ..origin
+                };
                 (value.to_owned(), describe(&origin))
             } else {
                 let value = tree::get(&merged, setting.key).map_or_else(
                     || "(not set)".to_owned(),
                     |v| shown(setting.key, v).to_ucl(),
                 );
+                let origin = Origin {
+                    overrides: origin.overrides.map(|v| shown(setting.key, &v)),
+                    ..origin
+                };
                 (value, describe(&origin))
             };
             let _ = writeln!(out, "{} = {value};  # {origin}", setting.key);
         }
         out
     }
+}
+
+/// The first key of runtime layer `runtime` that names an `SF_ENV_`
+/// variable where only a credential may.
+fn refused_env_reference(runtime: &Table) -> Option<String> {
+    tree::env_references(runtime)
+        .into_iter()
+        .find(|key| !takes_env_reference(key))
+}
+
+/// Whether runtime setting `key` (dotted, down to an OIDC provider's
+/// member or an OTLP header) may name an `SF_ENV_` variable: the
+/// credentials, as the defaults and the web UI's fields have them, and
+/// nothing whose value is sent or shown anywhere.
+fn takes_env_reference(key: &str) -> bool {
+    key == "auth.oidc.client_secret"
+        || key == "opensubtitles.username"
+        || key == settings::OPENSUBTITLES_PASSWORD
+        || key == settings::SUBDL_API_KEY
+        || key.starts_with("telemetry.otlp.headers.")
 }
 
 /// Where a value comes from, in words.
@@ -908,31 +958,33 @@ fn describe(origin: &Origin) -> String {
 pub const HIDDEN_SECRET: &str = "(hidden)";
 
 /// `value` as shown for setting `key`: `auth.oidc` with each client
-/// secret that is not a `${SF_ENV_…}` reference hidden.
+/// secret that is not a `${SF_ENV_…}` reference hidden, at any depth:
+/// a file may hold the providers as a list or as an object keyed by name.
 pub fn shown(key: &str, value: &Value) -> Value {
-    let Value::Array(providers) = value else {
-        return value.clone();
-    };
     if key != "auth.oidc" {
         return value.clone();
     }
-    Value::Array(
-        providers
-            .iter()
-            .map(|p| match p {
-                Value::Object(p) => {
-                    let mut p = p.clone();
-                    if let Some(secret) = p.get_mut("client_secret")
-                        && !matches!(secret, Value::String(s) if tree::is_env_reference(s))
-                    {
-                        *secret = Value::String(HIDDEN_SECRET.to_owned());
+    let mut value = value.clone();
+    hide_client_secrets(&mut value);
+    value
+}
+
+fn hide_client_secrets(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(hide_client_secrets),
+        Value::Object(members) => {
+            for (name, member) in members.iter_mut() {
+                if name == "client_secret" {
+                    if !matches!(member, Value::String(s) if tree::is_env_reference(s)) {
+                        *member = Value::String(HIDDEN_SECRET.to_owned());
                     }
-                    Value::Object(p)
+                } else {
+                    hide_client_secrets(member);
                 }
-                other => other.clone(),
-            })
-            .collect(),
-    )
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The name of a provider in `table`'s `auth.oidc` whose `client_secret`
@@ -1306,6 +1358,118 @@ mod tests {
         );
     }
 
+    /// A runtime setting names an environment variable only where a
+    /// credential goes: elsewhere its value is sent out (the name in
+    /// `Hello` and on mDNS), and with it the variable.
+    #[test]
+    fn the_runtime_layer_names_an_environment_variable_only_for_a_credential() {
+        let layers = layers(None, None).unwrap();
+        let refused = |key: &str, value: Value| match layers.with_set(key, value) {
+            Err(SettingError::Invalid(ConfigError::EnvReference { key })) => Some(key),
+            _ => None,
+        };
+        let s = |text: &str| Value::String(text.into());
+        assert_eq!(
+            refused("name", s("Media ${SF_ENV_SECRET}")).as_deref(),
+            Some("name")
+        );
+        assert_eq!(
+            refused("plex.url", s("http://${SF_ENV_HOST}:32400")).as_deref(),
+            Some("plex.url")
+        );
+        let mut named = provider("${SF_ENV_OIDC_SECRET}");
+        if let Value::Array(providers) = &mut named
+            && let Some(Value::Object(p)) = providers.first_mut()
+        {
+            p.insert("client_id".into(), s("${SF_ENV_SECRET}"));
+        }
+        assert_eq!(
+            refused("auth.oidc", named).as_deref(),
+            Some("auth.oidc.client_id")
+        );
+        // Where a credential goes, a reference is taken (and then checked
+        // as any value: these variables are not set).
+        for (key, value) in [
+            ("auth.oidc", provider("${SF_ENV_OIDC_SECRET}")),
+            ("opensubtitles.username", s("${SF_ENV_OS_USER}")),
+            (settings::OPENSUBTITLES_PASSWORD, s("${SF_ENV_OS_PASSWORD}")),
+            (settings::SUBDL_API_KEY, s("${SF_ENV_SUBDL_KEY}")),
+            (
+                "telemetry.otlp.headers",
+                Value::from_json(&serde_json::json!({"authorization": "${SF_ENV_OTLP}"})).unwrap(),
+            ),
+        ] {
+            assert_eq!(refused(key, value), None, "{key}");
+        }
+    }
+
+    /// A runtime layer as the web UI wrote it before 0.21.2, the
+    /// subtitle sites' secrets named as their fields say, still loads.
+    #[test]
+    fn a_runtime_layer_naming_the_subtitle_sites_secrets_still_loads() {
+        let layers = layers(
+            None,
+            Some(
+                r#"opensubtitles { username = "me"; password = "${SF_ENV_OPENSUBTITLES_PASSWORD}"; }
+                   subdl { api_key = "${SF_ENV_SUBDL_KEY}"; }"#,
+            ),
+        )
+        .unwrap();
+        // The variables are not set here: the load gets as far as reading
+        // them, past the check of where they are named.
+        let unset = layers.config().unwrap_err().to_string();
+        assert!(unset.contains("SF_ENV_OPENSUBTITLES_PASSWORD"), "{unset}");
+        assert!(refused_env_reference(&layers.runtime).is_none());
+    }
+
+    /// One that names a variable elsewhere stops the start, naming the
+    /// key and the file.
+    #[test]
+    fn a_runtime_layer_naming_a_variable_elsewhere_is_refused_at_start() {
+        let layers = layers(None, Some(r#"name = "${SF_ENV_SECRET}";"#)).unwrap();
+        let refused = layers.config().unwrap_err();
+        let text = refused.to_string();
+        assert!(
+            text.contains("runtime.ucl") && text.contains("name cannot name"),
+            "{text}"
+        );
+    }
+
+    /// One a locked file shadows is not in effect: the server starts on
+    /// it, and other settings can still be changed, as the admin cannot
+    /// unset a locked key to clear it.
+    #[test]
+    fn a_shadowed_legacy_reference_does_not_block_other_changes() {
+        let layers = layers(
+            Some(r#"locked = true; name = "Nimble";"#),
+            Some(r#"name = "${SF_ENV_SECRET}";"#),
+        )
+        .unwrap();
+        assert!(layers.config().is_ok());
+        let changed = layers.with_set("transcode.max_jobs", Value::Int(3));
+        assert!(changed.is_ok(), "{:?}", changed.err());
+    }
+
+    /// The runtime layer is the server's own writing: a `.include` in it
+    /// (a value that broke out of its quotes, or a hand edit) is not
+    /// followed, so it cannot pull in a file the settings then show. The
+    /// provided file, the operator's, still includes.
+    #[tokio::test]
+    async fn only_the_provided_file_includes_another() {
+        let dir = spoolframe_test_dir::TestDir::new("spoolframe-layers-include").await;
+        let other = dir.as_ref().join("other.ucl");
+        std::fs::write(&other, r#"name = "included";"#).unwrap();
+        let include = format!(".include \"{}\"\n", other.display());
+        let name = |layers: &Layers| tree::get(&layers.merged(), "name").cloned();
+        let file = layers(Some(&include), None).unwrap();
+        assert_eq!(name(&file), Some(Value::String("included".into())));
+        // With macros off, the `.include` line is dropped: the layer
+        // loads, empty, and the name stays the default.
+        let runtime = layers(None, Some(&include)).unwrap();
+        assert!(runtime.runtime.is_empty(), "{:?}", runtime.runtime);
+        assert_eq!(name(&runtime), Some(Value::String("Spoolframe".into())));
+    }
+
     /// PX-02: OpenSubtitles' password and SubDL's key, as an OIDC
     /// secret.
     #[test]
@@ -1519,6 +1683,51 @@ mod tests {
             layers.with_set("auth.oidc", back),
             Err(SettingError::PlainSecret { .. })
         ));
+    }
+
+    /// What a runtime value overrides is shown as the value itself is: a
+    /// file's secret never, through the setting the runtime layer took
+    /// over.
+    #[test]
+    fn a_files_secret_a_runtime_value_overrides_is_never_shown() {
+        let layers = layers(
+            Some(
+                r#"auth { oidc [ { name = "Pocket ID"; issuer = "https://id.example.org";
+                   client_id = "spoolframe"; client_secret = "hunter2"; } ] }
+                   subdl { api_key = "correct-horse"; }
+                   telemetry { otlp { headers { authorization = "Bearer battery"; } } }"#,
+            ),
+            Some(
+                r#"auth { oidc [ { name = "Pocket ID"; issuer = "https://id.example.org";
+                   client_id = "spoolframe"; client_secret = "${SF_ENV_OIDC}"; } ] }
+                   subdl { api_key = "${SF_ENV_SUBDL}"; }
+                   telemetry { otlp { headers { authorization = "${SF_ENV_OTLP}"; } } }"#,
+            ),
+        )
+        .unwrap();
+        let text = layers.show(&Secrets::new(Path::new("/nonexistent")));
+        for secret in ["hunter2", "correct-horse", "battery"] {
+            assert!(!text.contains(secret), "{secret}: {text}");
+        }
+    }
+
+    /// A file may list its providers as an object keyed by name: their
+    /// secrets are hidden as in a list, the runtime value over it too.
+    #[test]
+    fn a_files_secret_in_providers_keyed_by_name_is_never_shown() {
+        let layers = layers(
+            Some(
+                r#"auth { oidc { pocket { name = "Pocket ID"; issuer = "https://id.example.org";
+                   client_id = "spoolframe"; client_secret = "hunter2"; } } }"#,
+            ),
+            Some(
+                r#"auth { oidc [ { name = "Pocket ID"; issuer = "https://id.example.org";
+                   client_id = "spoolframe"; client_secret = "${SF_ENV_OIDC}"; } ] }"#,
+            ),
+        )
+        .unwrap();
+        let text = layers.show(&Secrets::new(Path::new("/nonexistent")));
+        assert!(!text.contains("hunter2"), "{text}");
     }
 
     #[test]

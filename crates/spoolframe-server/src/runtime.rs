@@ -95,6 +95,9 @@ pub enum ChangeError {
     /// it would undo that one (review 2026-10-11 M25).
     #[error("{key} changed meanwhile; look again and repeat the change")]
     Conflict { key: String },
+    /// A step the setup wizard does not have.
+    #[error("{0:?} is not a step of the setup wizard")]
+    UnknownStep(String),
 }
 
 /// What [`RuntimeSettings::apply`] does with the Plex catalog.
@@ -590,6 +593,7 @@ impl RuntimeSettings {
         if let (Some(downloads), Ok(settings)) =
             (&live.subtitle_downloads, config.subtitle_downloads())
         {
+            config.opensubtitles.warn_of_half_an_account();
             downloads.configure(settings);
         }
         if let (Some(uplink), Ok(settings)) = (&live.uplink, config.network.uplink()) {
@@ -712,7 +716,18 @@ impl RuntimeSettings {
         finish: bool,
         by: &str,
     ) -> Result<(Vec<String>, bool), ChangeError> {
-        let mut layers = self.layers.lock();
+        // Written as it is, outside the settings' checks: only a step the
+        // wizard has, so nothing else (a reference) reaches the file.
+        if let Some(step) = step
+            && !spoolframe_admin_api::SETUP_STEPS.contains(&step)
+        {
+            return Err(ChangeError::UnknownStep(step.to_owned()));
+        }
+        // One change at a time, as [`RuntimeSettings::change`]: a setting
+        // saved meanwhile is not written over with the layers from before
+        // it, and `layers` is not held while the file is synced (M26).
+        let _writing = self.writing.lock();
+        let layers = self.layers();
         let (mut done, finished) = layers.setup();
         if let Some(step) = step
             && !done.iter().any(|d| d == step)
@@ -721,9 +736,29 @@ impl RuntimeSettings {
         }
         let changed = layers.with_setup(&done, finished || finish);
         changed.write_runtime().map_err(ChangeError::Write)?;
-        *layers = changed;
+        let now = changed.setup();
+        *self.layers.lock() = changed;
         tracing::info!(by, step, finish, "setup wizard step confirmed");
-        Ok(layers.setup())
+        Ok(now)
+    }
+
+    /// `write`, a change to the settings, made on the blocking pool: it
+    /// waits for the writing lock and writes and syncs the runtime layer,
+    /// and neither may park a runtime worker (an admin RPC's).
+    pub async fn off_thread<T, F>(self: &Arc<Self>, write: F) -> T
+    where
+        F: FnOnce(&Self) -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let settings = self.clone();
+        match tokio::task::spawn_blocking(move || write(&settings)).await {
+            Ok(done) => done,
+            Err(e) => match e.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                // Only a runtime shutting down cancels a blocking task.
+                Err(e) => panic!("a settings write did not run: {e}"),
+            },
+        }
     }
 
     /// Ask for a restart: the server stops, then its supervisor starts it
@@ -778,6 +813,81 @@ mod tests {
             .set("catalog.memory_mb", &serde_json::json!(8), "root")
             .unwrap();
         assert_eq!(settings.catalog().replies().limit(), 8 << 20);
+    }
+
+    /// The wizard's progress is a change as any other: made one at a
+    /// time with them, so neither writes the runtime layer over the
+    /// other's.
+    #[tokio::test]
+    async fn setup_progress_waits_for_a_change_being_written() {
+        let (settings, _dir) = settings(None).await;
+        std::thread::scope(|scope| {
+            let writing = settings.writing.lock();
+            let step = scope.spawn(|| settings.setup_progress(Some("plex"), false, "root"));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!step.is_finished(), "it did not wait for the change");
+            drop(writing);
+            assert_eq!(step.join().unwrap().unwrap().0, ["plex"]);
+        });
+    }
+
+    /// A change from an admin RPC waits for the writing lock, and then
+    /// writes and syncs the file, off the runtime's workers: a timer on
+    /// the one worker still fires while the change waits.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_change_waiting_to_be_written_does_not_stop_the_runtime() {
+        use std::time::Duration;
+        let (settings, _dir) = settings(None).await;
+        let settings = Arc::new(settings);
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let holder = {
+            let settings = settings.clone();
+            std::thread::spawn(move || {
+                let _writing = settings.writing.lock();
+                held_tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(600));
+            })
+        };
+        held_rx.recv().unwrap();
+        let step = tokio::spawn({
+            let settings = settings.clone();
+            async move {
+                settings
+                    .off_thread(|s| s.setup_progress(Some("plex"), false, "root"))
+                    .await
+            }
+        });
+        let started = std::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let waited = started.elapsed();
+        assert!(
+            waited < Duration::from_millis(400),
+            "the timer waited {waited:?} for the change"
+        );
+        assert_eq!(step.await.unwrap().unwrap().0, ["plex"]);
+        holder.join().unwrap();
+    }
+
+    /// The wizard's progress takes only the wizard's steps: anything else,
+    /// a reference above all, would be written where the next start
+    /// refuses it.
+    #[tokio::test]
+    async fn setup_progress_takes_only_a_wizard_step() {
+        let (settings, _dir) = settings(None).await;
+        for step in ["${SF_ENV_SECRET}", "nonsense", ""] {
+            assert!(
+                settings.setup_progress(Some(step), false, "root").is_err(),
+                "{step:?}"
+            );
+        }
+        assert_eq!(settings.setup().0, Vec::<String>::new());
+        assert_eq!(
+            settings
+                .setup_progress(Some("playback"), false, "root")
+                .unwrap()
+                .0,
+            ["playback"]
+        );
     }
 
     #[tokio::test]

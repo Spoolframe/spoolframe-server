@@ -2225,6 +2225,12 @@ pub struct SetupState {
     pub done: Vec<String>,
 }
 
+/// The ids of the wizard's steps, in order: the only ones `setupStepDone`
+/// takes. A step's id is never reused for another step.
+pub const SETUP_STEPS: &[&str] = &[
+    "admin", "server", "plex", "paths", "playback", "access", "done",
+];
+
 /// A Plex Media Server that answered Plex's LAN discovery (GDM).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -4960,7 +4966,8 @@ pub trait AdminApi {
     #[method(name = "setupState", with_extensions)]
     async fn setup_state(&self) -> jsonrpsee::core::RpcResult<SetupState>;
 
-    /// Step `step` is confirmed: a wizard opened later resumes after it.
+    /// Step `step` (one of [`SETUP_STEPS`]) is confirmed: a wizard opened
+    /// later resumes after it. Another id is `INVALID_INPUT`.
     #[method(name = "setupStepDone", with_extensions)]
     async fn setup_step_done(&self, step: String) -> jsonrpsee::core::RpcResult<SetupState>;
 

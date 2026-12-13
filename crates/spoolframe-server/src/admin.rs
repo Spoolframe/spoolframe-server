@@ -1723,7 +1723,9 @@ impl From<ChangeError> for ErrorObjectOwned {
             ChangeError::Setting(_) | ChangeError::Secret { .. } => {
                 error(error_code::INVALID_INPUT, e.to_string())
             }
-            ChangeError::Conflict { .. } => error(error_code::INVALID_INPUT, e.to_string()),
+            ChangeError::Conflict { .. } | ChangeError::UnknownStep(_) => {
+                error(error_code::INVALID_INPUT, e.to_string())
+            }
             ChangeError::Write(_) => internal(e),
         }
     }
@@ -1953,7 +1955,10 @@ fn sensitive_setting(key: &str) -> bool {
 impl AdminApi {
     /// The runtime settings, and the admin changing them, by name for the
     /// log.
-    async fn settings_as_admin(&self, ext: &Extensions) -> RpcResult<(&RuntimeSettings, String)> {
+    async fn settings_as_admin(
+        &self,
+        ext: &Extensions,
+    ) -> RpcResult<(&Arc<RuntimeSettings>, String)> {
         let user = self.admin(ext).await?;
         let Some(settings) = &self.settings else {
             return Err(error(
@@ -1970,7 +1975,7 @@ impl AdminApi {
         &self,
         ext: &Extensions,
         sensitive: bool,
-    ) -> RpcResult<(&RuntimeSettings, String)> {
+    ) -> RpcResult<(&Arc<RuntimeSettings>, String)> {
         let (settings, by) = self.settings_as_admin(ext).await?;
         if sensitive {
             self.recent_admin(ext).await?;
@@ -3675,12 +3680,20 @@ impl AdminApiServer for AdminApi {
             ));
         }
         let name = p.secret_name();
-        match secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(value) => settings.secrets().set(&name, value).map_err(internal)?,
-            None => {
-                settings.secrets().remove(&name).map_err(internal)?;
-            }
-        }
+        let value = secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        // Off the async threads, as sign-in reads it: sealing it may ask
+        // the TPM for the master key.
+        settings
+            .off_thread(move |s| match value {
+                Some(value) => s.secrets().set(&name, &value),
+                None => s.secrets().remove(&name).map(drop),
+            })
+            .await
+            .map_err(internal)?;
         // Never the secret: only that it changed, and who changed it.
         tracing::info!(
             by,
@@ -4062,7 +4075,13 @@ impl AdminApiServer for AdminApi {
                 format!("the Plex account does not reach {}", url.trim()),
             ));
         };
-        settings.set(PLEX_TOKEN, &serde_json::Value::String(token), &by)?;
+        let kept = {
+            let by = by.clone();
+            settings
+                .off_thread(move |s| s.set(PLEX_TOKEN, &serde_json::Value::String(token), &by))
+                .await
+        };
+        kept?;
         tracing::info!(
             by,
             url = url.trim(),
@@ -4119,14 +4138,16 @@ impl AdminApiServer for AdminApi {
         let (settings, by) = self
             .settings_as_recent_admin(ext, sensitive_setting(&key))
             .await?;
-        Ok(settings.set(&key, &value, &by)?)
+        Ok(settings
+            .off_thread(move |s| s.set(&key, &value, &by))
+            .await?)
     }
 
     async fn setting_unset(&self, ext: &Extensions, key: String) -> RpcResult<SettingEntry> {
         let (settings, by) = self
             .settings_as_recent_admin(ext, sensitive_setting(&key))
             .await?;
-        Ok(settings.unset(&key, &by)?)
+        Ok(settings.off_thread(move |s| s.unset(&key, &by)).await?)
     }
 
     async fn restart(&self, ext: &Extensions) -> RpcResult<()> {
@@ -4183,11 +4204,11 @@ impl AdminApiServer for AdminApi {
 
     async fn setup_step_done(&self, ext: &Extensions, step: String) -> RpcResult<SetupState> {
         let (settings, by) = self.settings_as_admin(ext).await?;
-        Ok(setup_state(settings.setup_progress(
-            Some(&step),
-            false,
-            &by,
-        )?))
+        Ok(setup_state(
+            settings
+                .off_thread(move |s| s.setup_progress(Some(&step), false, &by))
+                .await?,
+        ))
     }
 
     async fn setup_finish(&self, ext: &Extensions) -> RpcResult<SetupState> {
@@ -4200,7 +4221,11 @@ impl AdminApiServer for AdminApi {
                 "give the admin account a password before finishing: at least one admin needs one",
             ));
         }
-        Ok(setup_state(settings.setup_progress(None, true, &by)?))
+        Ok(setup_state(
+            settings
+                .off_thread(move |s| s.setup_progress(None, true, &by))
+                .await?,
+        ))
     }
 
     async fn plex_discover(&self, ext: &Extensions) -> RpcResult<Vec<DiscoveredPlex>> {
@@ -4493,7 +4518,10 @@ impl AdminApiServer for AdminApi {
         // Signing in to add another server leaves the first one's token
         // alone: each server added takes its own from the account.
         if keep_token {
-            settings.set(PLEX_TOKEN, &serde_json::Value::String(token.clone()), &by)?;
+            let (token, by) = (token.clone(), by.clone());
+            settings
+                .off_thread(move |s| s.set(PLEX_TOKEN, &serde_json::Value::String(token), &by))
+                .await?;
         }
         *self.signed_in.lock() = Some(SignedIn {
             token: token.clone(),
@@ -4722,7 +4750,9 @@ impl AdminApiServer for AdminApi {
         token: String,
     ) -> RpcResult<()> {
         let (settings, by) = self.settings_as_recent_admin(ext, true).await?;
-        Ok(settings.plex_server_set_token(&id, &token, &by)?)
+        Ok(settings
+            .off_thread(move |s| s.plex_server_set_token(&id, &token, &by))
+            .await?)
     }
 
     async fn plex_server_token_from_account(&self, ext: &Extensions, id: String) -> RpcResult<()> {
@@ -4759,7 +4789,13 @@ impl AdminApiServer for AdminApi {
                 format!("the Plex account does not reach {url}"),
             ));
         };
-        settings.plex_server_set_token(&id, &token, &by)?;
+        let set = {
+            let (id, by) = (id.clone(), by.clone());
+            settings
+                .off_thread(move |s| s.plex_server_set_token(&id, &token, &by))
+                .await
+        };
+        set?;
         // Never the token itself.
         tracing::info!(
             by,
@@ -4776,7 +4812,10 @@ impl AdminApiServer for AdminApi {
         mappings: Vec<PathMappingEntry>,
     ) -> RpcResult<()> {
         let (settings, by) = self.settings_as_admin(ext).await?;
-        Ok(settings.plex_server_set_paths(&id, libraries::mappings(mappings), &by)?)
+        let mappings = libraries::mappings(mappings);
+        Ok(settings
+            .off_thread(move |s| s.plex_server_set_paths(&id, mappings, &by))
+            .await?)
     }
 
     async fn plex_server_remove(&self, ext: &Extensions, id: String) -> RpcResult<()> {
@@ -4784,7 +4823,9 @@ impl AdminApiServer for AdminApi {
         // sources, which the owner asks one for, though it sends no token
         // anywhere new (finding 47).
         let (settings, by) = self.settings_as_recent_admin(ext, true).await?;
-        Ok(settings.plex_server_remove(&id, &by)?)
+        Ok(settings
+            .off_thread(move |s| s.plex_server_remove(&id, &by))
+            .await?)
     }
 
     async fn catalog_library(&self, ext: &Extensions, id: String) -> RpcResult<CatalogLibrary> {
@@ -5627,11 +5668,15 @@ impl AdminApi {
                     "this server does not change settings at run time",
                 ));
             };
-            settings.set(
-                "admin.insecure_cookies",
-                &serde_json::Value::Bool(true),
-                "the setup code",
-            )?;
+            settings
+                .off_thread(|s| {
+                    s.set(
+                        "admin.insecure_cookies",
+                        &serde_json::Value::Bool(true),
+                        "the setup code",
+                    )
+                })
+                .await?;
         }
         Ok(())
     }

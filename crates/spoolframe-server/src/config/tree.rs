@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use uclicious::raw::ObjectRef;
-use uclicious::{DuplicateStrategy, Parser, Priority};
+use uclicious::{DuplicateStrategy, Parser, ParserFlags, Priority};
 
 /// A UCL value. Objects are [`Table`]s; everything else is a leaf, an
 /// array included: an array is one setting, replaced whole.
@@ -32,7 +32,18 @@ pub type Table = BTreeMap<String, Value>;
 /// Parse one UCL document. A repeated key is an error, as it is for the
 /// typed parse.
 pub fn parse(text: &str) -> Result<Table, String> {
-    let mut parser = Parser::default();
+    parse_with(text, ParserFlags::UCL_PARSER_DEFAULT)
+}
+
+/// [`parse`] with no macro (`.include`, `.priority`…) followed: for a
+/// document the server wrote itself, the runtime layer, which has no use
+/// for one, so a value that broke out of its quotes cannot read a file.
+pub fn parse_without_macros(text: &str) -> Result<Table, String> {
+    parse_with(text, ParserFlags::UCL_PARSER_DISABLE_MACRO)
+}
+
+fn parse_with(text: &str, flags: ParserFlags) -> Result<Table, String> {
+    let mut parser = Parser::with_flags(flags);
     parser
         .add_chunk_full(
             text,
@@ -253,6 +264,31 @@ fn expand_value(
         }
         other => other.clone(),
     })
+}
+
+/// The dotted keys of `table` whose strings name an `SF_ENV_` variable
+/// that [`expand_env`] would read, in order: within an array of objects,
+/// the array's key and the member's (`auth.oidc.client_secret`).
+pub fn env_references(table: &Table) -> Vec<String> {
+    let mut out = Vec::new();
+    for (k, v) in table {
+        collect_env(v, k, &mut out);
+    }
+    out
+}
+
+fn collect_env(value: &Value, path: &str, out: &mut Vec<String>) {
+    match value {
+        // Every variable unset: an error is a reference.
+        Value::String(s) if expand_str(s, &|_| None).is_err() => out.push(path.to_owned()),
+        Value::Array(items) => items.iter().for_each(|v| collect_env(v, path, out)),
+        Value::Object(table) => {
+            for (k, v) in table {
+                collect_env(v, &join(path, k), out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// `s` with its `${SF_ENV_…}` references replaced, or the first variable
