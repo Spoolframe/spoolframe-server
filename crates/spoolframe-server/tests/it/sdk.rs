@@ -2105,6 +2105,7 @@ async fn a_session_reads_its_user_s_plex_link() {
                 linked_at: 1_790_000_000,
             },
         )
+        .await
         .unwrap();
     let link = alice.plex_link().await.unwrap().expect("linked");
     assert_eq!(link.username.as_deref(), Some("alice_plex"));

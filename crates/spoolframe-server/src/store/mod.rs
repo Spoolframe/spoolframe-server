@@ -40,6 +40,7 @@ pub mod pins;
 pub mod play_from;
 pub mod playlists;
 pub mod plays;
+pub mod plex_baselines;
 pub mod plex_directions;
 pub mod portable;
 pub mod sessions;

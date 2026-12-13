@@ -1755,7 +1755,7 @@ impl From<LinkError> for ErrorObjectOwned {
             .into(),
             LinkError::ByConfig => error(error_code::NOT_CONFIGURED, e.to_string()),
             LinkError::PlexTv(_) => error(error_code::UNAVAILABLE, e.to_string()),
-            LinkError::Io(_) | LinkError::Users(_) => internal(e),
+            LinkError::Io(_) | LinkError::Users(_) | LinkError::Store(_) => internal(e),
         }
     }
 }
@@ -2024,9 +2024,12 @@ impl AdminApi {
 
     /// The token the caller's Plex account is reached with: their own
     /// link's, or, for the config's owner, the first server's.
-    fn account_token(&self, user: crate::store::users::LocalUserId) -> RpcResult<Option<String>> {
+    async fn account_token(
+        &self,
+        user: crate::store::users::LocalUserId,
+    ) -> RpcResult<Option<String>> {
         let accounts = self.accounts()?;
-        Ok(match accounts.link(user).map_err(internal)? {
+        Ok(match accounts.link(user).await.map_err(internal)? {
             Some(Link::Account(a)) => Some(a.token),
             Some(Link::Owner) => self.settings.as_ref().and_then(|s| s.plex_token()),
             None => None,
@@ -2907,7 +2910,7 @@ impl MeApiServer for AdminApi {
 
     async fn plex_link(&self, ext: &Extensions) -> RpcResult<PlexUser> {
         let me = self.me(ext).await?;
-        let link = self.accounts()?.link(me.id).map_err(internal)?;
+        let link = self.accounts()?.link(me.id).await.map_err(internal)?;
         Ok(self.plex_user(me, link))
     }
 
@@ -2935,7 +2938,7 @@ impl MeApiServer for AdminApi {
 
     async fn plex_unlink(&self, ext: &Extensions) -> RpcResult<()> {
         let me = self.me(ext).await?;
-        self.accounts()?.unlink(me.id, &me.username)?;
+        self.accounts()?.unlink(me.id, &me.username).await?;
         Ok(())
     }
 
@@ -3447,7 +3450,7 @@ impl AdminApiServer for AdminApi {
         }
         // The config's own link is not a user's to lose.
         if let Some(accounts) = &self.accounts
-            && let Err(e) = accounts.unlink(deleted.id, &by.username)
+            && let Err(e) = accounts.unlink(deleted.id, &by.username).await
             && !matches!(e, LinkError::ByConfig)
         {
             tracing::warn!(error = %e, "cannot unlink a deleted user's Plex account");
@@ -4035,7 +4038,7 @@ impl AdminApiServer for AdminApi {
         let by = self.admin(ext).await?;
         let by = self.account(by).await?.username;
         let user = self.record(&username).await?;
-        self.accounts()?.unlink(user.id, &by)?;
+        self.accounts()?.unlink(user.id, &by).await?;
         Ok(())
     }
 
@@ -4776,7 +4779,7 @@ impl AdminApiServer for AdminApi {
         // Taken: one sign-in keeps one token.
         let account = match self.take_sign_in(user.user) {
             Some(token) => Some(token),
-            None => self.account_token(user.user)?,
+            None => self.account_token(user.user).await?,
         };
         let Some(account) = account else {
             return Err(error(
@@ -5551,7 +5554,7 @@ impl AdminApi {
     async fn linked_token_for(&self, ext: &Extensions, url: &str) -> RpcResult<Option<String>> {
         let (_, user) = self.caller(ext).await?;
         let linked = match &self.accounts {
-            Some(accounts) => accounts.account(user.user).map_err(internal)?,
+            Some(accounts) => accounts.account(user.user).await.map_err(internal)?,
             None => None,
         };
         let token = match linked {
@@ -5620,7 +5623,7 @@ impl AdminApi {
         &self,
         user: crate::store::users::LocalUserId,
     ) -> RpcResult<Option<Vec<spoolframe_plex::account::PlexResource>>> {
-        let token = match self.account_token(user)? {
+        let token = match self.account_token(user).await? {
             Some(token) => token,
             None => match self.wizard_sign_in(user) {
                 Some(token) => token,

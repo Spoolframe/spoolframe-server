@@ -44,6 +44,7 @@ fn section(key: &str) -> &str {
 fn metadata(key: &str) -> serde_json::Value {
     json!({
         "ratingKey": key, "type": "movie", "title": format!("Film {key}"),
+        "guid": format!("plex://movie/film-{key}"),
         "librarySectionID": section(key).parse::<u32>().unwrap(), "duration": 3_600_000,
     })
 }
@@ -208,6 +209,11 @@ async fn principal(store: &Store, username: &str) -> Principal {
 
 /// Mark `key` watched for `username` in Spoolframe, as of `at`.
 async fn seen_here(store: &Store, username: &str, key: &str, at: i64) {
+    seen_here_as(store, username, key, at, &[]).await;
+}
+
+/// [`seen_here`], of the film with `external_ids` that had `key` then.
+async fn seen_here_as(store: &Store, username: &str, key: &str, at: i64, external_ids: &[String]) {
     let media_id = format!("plex:movie:{key}");
     store
         .save_watch_at(
@@ -215,7 +221,7 @@ async fn seen_here(store: &Store, username: &str, key: &str, at: i64) {
             WatchUpdate {
                 media_id: &media_id,
                 show_id: None,
-                external_ids: &[],
+                external_ids,
                 position_ms: None,
                 duration_ms: Some(3_600_000),
                 watched: true,
@@ -225,6 +231,14 @@ async fn seen_here(store: &Store, username: &str, key: &str, at: i64) {
         )
         .await
         .unwrap();
+}
+
+/// Now, Unix seconds.
+fn now() -> i64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    i64::try_from(now.as_secs()).unwrap()
 }
 
 /// `username`'s state of `key` in Spoolframe: watched, and as of when.
@@ -261,6 +275,46 @@ async fn add_user(root: &jsonrpsee::ws_client::WsClient, addr: SocketAddr, name:
     .await
     .unwrap();
     let _ = signed_in(addr, name, &format!("{name}'s horse")).await;
+}
+
+/// After a Plex rebuild, a key can be another film's. A state saved here
+/// for the film that had it is not sent to the one that has it now; one
+/// whose film still has its key is.
+#[tokio::test]
+async fn a_state_is_not_sent_to_another_film_that_has_its_key_now() {
+    let pms = tower(&[(None, &[])]).await;
+    let tv = MockServer::start().await;
+    let file = format!(
+        "plex {{ url = \"{}\"; watch_sync {{ user = \"root\"; }} }}",
+        pms.uri()
+    );
+    let dir = crate::admin::state_dir("sync-reused-key").await;
+    let (addr, _) = serve_syncing(dir.as_ref(), &file, reaching(&tv), false).await;
+    let _ = root_and_alice(addr).await;
+    // Started again: root is the owner.
+    let (addr, store) = serve_syncing(dir.as_ref(), &file, reaching(&tv), false).await;
+    let root = signed_in(addr, "root", "correct horse").await;
+    let before: [String; 1] = ["plex://movie/before-the-rebuild".into()];
+    seen_here_as(&store, "root", "11", 2_000, &before).await;
+    seen_here_as(
+        &store,
+        "root",
+        "12",
+        2_000,
+        &["plex://movie/film-12".into()],
+    )
+    .await;
+
+    let reports = root.plex_watch_sync(None, false).await.unwrap();
+    let run = of(&reports, "root");
+    assert_eq!(run.pushed, ["plex:movie:12: watched"], "{run:?}");
+    assert_eq!(writes(&pms).await, [scrobble("12", None)]);
+    assert_eq!(run.failed.len(), 1, "{run:?}");
+    // Its state here is left as it was, for the film to take with it.
+    assert_eq!(
+        state_here(&store, "root", "11").await,
+        Some((true, None, 2_000))
+    );
 }
 
 #[tokio::test]
@@ -544,15 +598,14 @@ async fn a_server_out_of_reach_is_a_note_and_the_others_sync() {
     let tv = MockServer::start().await;
     mount_pin(&tv, 77, "tok-alice", "alice").await;
     mount_resources(&tv, &pms, &[("tok-alice", "alice-on-tower")]).await;
-    let closed = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Held to the end: a port let go at once can be another test's
+    // stand-in by the time the sync reaches it, one that answers.
+    let cabin = crate::support::Refusing::bound();
     let file = format!(
-        r#"plex {{ url = "{}"; servers [ {{ id = "cabin"; name = "Cabin"; url = "http://127.0.0.1:{closed}"; }} ] }}
+        r#"plex {{ url = "{}"; servers [ {{ id = "cabin"; name = "Cabin"; url = "{}"; }} ] }}
            libraries [ {}, {{ name = "Cabin movies"; kind = "movies"; plex {{ server = "cabin"; section = "1"; sync = "both"; }} }} ]"#,
         pms.uri(),
+        cabin.url(),
         library("Movies", "1", "both"),
     );
     let dir = crate::admin::state_dir("sync-cabin-down").await;
@@ -610,4 +663,496 @@ async fn a_new_link_is_synced_at_once_and_an_unlinked_user_no_more() {
         user = alice.plex_link().await.unwrap();
     }
     assert_eq!((user.link, user.last_run), (None, None));
+}
+
+/// Tower's owner, `root`, syncing with no token as PX-04 set up, on a
+/// server started again since setup: what is synced is the PMS's own
+/// account.
+async fn owner_syncing(
+    pms: &MockServer,
+    test: &str,
+) -> (
+    jsonrpsee::ws_client::WsClient,
+    Store,
+    spoolframe_test_dir::TestDir,
+) {
+    let dir = crate::admin::state_dir(test).await;
+    let (addr, _) = serve_syncing(
+        dir.as_ref(),
+        &owner_file(pms),
+        reaching(&MockServer::start().await),
+        false,
+    )
+    .await;
+    let _ = root_and_alice(addr).await;
+    let (root, store) = owner_restarted(pms, &dir).await;
+    (root, store, dir)
+}
+
+fn owner_file(pms: &MockServer) -> String {
+    format!(
+        "plex {{ url = \"{}\"; watch_sync {{ user = \"root\"; }} }}",
+        pms.uri()
+    )
+}
+
+/// [`owner_syncing`]'s server started again: a new sync, on the same
+/// database.
+async fn owner_restarted(
+    pms: &MockServer,
+    dir: &spoolframe_test_dir::TestDir,
+) -> (jsonrpsee::ws_client::WsClient, Store) {
+    let tv = MockServer::start().await;
+    let (addr, store) = serve_syncing(dir.as_ref(), &owner_file(pms), reaching(&tv), false).await;
+    (signed_in(addr, "root", "correct horse").await, store)
+}
+
+/// Every user here now as the upgrade to kept baselines finds them: what
+/// their accounts listed before is unknown.
+async fn upgraded(dir: &spoolframe_test_dir::TestDir) {
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(dir.as_ref().join("spoolframe.db")),
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO plex_sync_links (user_id, generation, unknown) SELECT id, 0, 1 FROM users",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+}
+
+/// From now on, Tower lists nothing in section 1 for the account behind
+/// `token` (`None`: no token).
+async fn lists_nothing(pms: &MockServer, token: Option<&str>) {
+    for (filter, value) in [("unwatched", "0"), ("inProgress", "1")] {
+        let mock = Mock::given(method("GET"))
+            .and(path("/library/sections/1/all"))
+            .and(query_param(filter, value));
+        let mock = match token {
+            Some(token) => mock.and(header("X-Plex-Token", token)),
+            None => mock.and(NoToken),
+        };
+        mock.respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "MediaContainer": { "totalSize": 0, "Metadata": [] } })),
+        )
+        .with_priority(1)
+        .mount(pms)
+        .await;
+    }
+}
+
+/// From now on, Tower reads film `key` by its key as watched.
+async fn reads_watched(pms: &MockServer, key: &str) {
+    let mut m = metadata(key);
+    m["viewCount"] = json!(1);
+    m["lastViewedAt"] = json!(1_000);
+    Mock::given(method("GET"))
+        .and(path(format!("/library/metadata/{key}")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "MediaContainer": { "Metadata": [m] } })),
+        )
+        .with_priority(1)
+        .mount(pms)
+        .await;
+}
+
+async fn sync_root(root: &jsonrpsee::ws_client::WsClient) -> PlexSyncReport {
+    root.plex_watch_sync(Some("root".into()), false)
+        .await
+        .unwrap()
+        .remove(0)
+}
+
+/// An item missing from Plex's listing is cleared here only once Plex,
+/// asked for it by its key, has it neither watched nor started: a listing
+/// that left out a watched film does not clear it.
+#[tokio::test]
+async fn an_item_left_out_of_a_listing_is_cleared_only_once_plex_says_it_is_unwatched() {
+    let pms = tower(&[(None, &[watched("11", 1_000), watched("12", 1_000)])]).await;
+    let (root, store, _dir) = owner_syncing(&pms, "sync-clear-confirmed").await;
+    assert_eq!(sync_root(&root).await.pulled.len(), 2);
+    lists_nothing(&pms, None).await;
+    // 11 is still watched, read by its key; 12 was marked unwatched.
+    reads_watched(&pms, "11").await;
+    let _ = sync_root(&root).await;
+    assert_eq!(
+        state_here(&store, "root", "11").await,
+        Some((true, None, 1_000))
+    );
+    assert_eq!(
+        state_here(&store, "root", "12").await.map(|s| s.0),
+        Some(false)
+    );
+    assert!(writes(&pms).await.is_empty());
+}
+
+/// Films 1000 to 1024, each watched in Plex.
+fn twenty_five() -> (Vec<&'static str>, Vec<Seen>) {
+    let keys: Vec<&'static str> = (1000..1025)
+        .map(|k| &*Box::leak(k.to_string().into_boxed_str()))
+        .collect();
+    let seen = keys.iter().map(|&k| watched(k, 1_000)).collect();
+    (keys, seen)
+}
+
+/// Every film the last listing had gone from the next one at once, and
+/// most of them still watched when Plex is asked for each by its key, is
+/// a listing gone wrong, not a person unwatching their history: nothing
+/// is cleared that run, not even the few Plex reads as unwatched.
+#[tokio::test]
+async fn a_listing_that_lost_most_of_its_films_clears_nothing() {
+    let (keys, seen) = twenty_five();
+    let pms = tower(&[(None, &seen)]).await;
+    let (root, store, _dir) = owner_syncing(&pms, "sync-mass-clear").await;
+    assert_eq!(sync_root(&root).await.pulled.len(), 25);
+    lists_nothing(&pms, None).await;
+    for key in &keys[..15] {
+        reads_watched(&pms, key).await;
+    }
+    let run = sync_root(&root).await;
+    for key in &keys {
+        assert_eq!(
+            state_here(&store, "root", key).await,
+            Some((true, None, 1_000)),
+            "{key}: {run:?}"
+        );
+    }
+    assert!(!run.notes.is_empty(), "{run:?}");
+    // Nor is the history sent back.
+    assert!(writes(&pms).await.is_empty());
+}
+
+/// A season unwatched in Plex at once is many items gone from the
+/// listing, each of which Plex, asked by its key, has unwatched: it is
+/// taken, a run's share at a time, and all of it arrives.
+#[tokio::test]
+async fn many_items_unwatched_in_plex_at_once_arrive_over_runs() {
+    let (keys, seen) = twenty_five();
+    let pms = tower(&[(None, &seen)]).await;
+    let (root, store, _dir) = owner_syncing(&pms, "sync-mass-unwatch").await;
+    assert_eq!(sync_root(&root).await.pulled.len(), 25);
+    lists_nothing(&pms, None).await;
+    let first = sync_root(&root).await;
+    assert_eq!(first.pulled.len(), 20, "{first:?}");
+    let second = sync_root(&root).await;
+    assert_eq!(second.pulled.len(), 5, "{second:?}");
+    for key in &keys {
+        assert_eq!(
+            state_here(&store, "root", key).await.map(|s| s.0),
+            Some(false),
+            "{key}"
+        );
+    }
+    assert!(writes(&pms).await.is_empty());
+}
+
+/// A push Plex acknowledged but did not keep is not in the next listing.
+/// That is no unwatch in Plex: the state here is kept, and sent again.
+#[tokio::test]
+async fn a_push_plex_did_not_keep_is_not_taken_as_an_unwatch() {
+    let pms = tower(&[(None, &[watched("11", 1_000)])]).await;
+    let (root, store, _dir) = owner_syncing(&pms, "sync-push-not-kept").await;
+    seen_here(&store, "root", "12", 2_000).await;
+    let first = sync_root(&root).await;
+    assert_eq!(first.pushed, ["plex:movie:12: watched"], "{first:?}");
+    let second = sync_root(&root).await;
+    assert_eq!(
+        state_here(&store, "root", "12").await,
+        Some((true, None, 2_000)),
+        "{second:?}"
+    );
+    assert_eq!(second.pushed, ["plex:movie:12: watched"], "{second:?}");
+}
+
+/// A listing that leaves out a film Plex has watched, read by its key,
+/// sends no scrobble for it: Plex has it, and a scrobble would only add a
+/// play to its history.
+#[tokio::test]
+async fn a_watch_plex_has_but_did_not_list_is_not_sent() {
+    let pms = tower(&[(None, &[watched("11", 1_000)])]).await;
+    let (root, store, _dir) = owner_syncing(&pms, "sync-unlisted-watched").await;
+    seen_here(&store, "root", "12", 2_000).await;
+    reads_watched(&pms, "12").await;
+    let run = sync_root(&root).await;
+    assert!(run.pushed.is_empty(), "{run:?}");
+    assert!(writes(&pms).await.is_empty(), "{run:?}");
+}
+
+/// What Plex listed is kept over a restart: a film unwatched in Plex
+/// while the server was down is cleared here at the first run after, not
+/// sent back.
+#[tokio::test]
+async fn what_plex_listed_is_kept_over_a_restart() {
+    let pms = tower(&[(None, &[watched("11", 1_000)])]).await;
+    let (root, store, dir) = owner_syncing(&pms, "sync-restart").await;
+    assert_eq!(sync_root(&root).await.pulled, ["Film 11: watched"]);
+    // Down; meanwhile 11 is marked unwatched in Plex.
+    lists_nothing(&pms, None).await;
+    let (root, _) = owner_restarted(&pms, &dir).await;
+    let run = sync_root(&root).await;
+    assert_eq!(run.pulled, ["plex:movie:11: unwatched"], "{run:?}");
+    assert_eq!(
+        state_here(&store, "root", "11").await.map(|s| s.0),
+        Some(false)
+    );
+    assert!(writes(&pms).await.is_empty());
+}
+
+/// The first run after the upgrade to kept baselines knows nothing of
+/// what Plex listed before: a film watched here long ago that Plex does
+/// not list may have been marked unwatched there. Nothing is cleared, and
+/// it is not sent back, then or after a restart; what Plex lists is
+/// recorded, and a change made here since is sent.
+#[tokio::test]
+async fn the_first_run_after_the_upgrade_sends_and_clears_nothing_old() {
+    let pms = tower(&[(None, &[watched("11", 1_000)])]).await;
+    let (root, store, dir) = owner_syncing(&pms, "sync-upgrade").await;
+    upgraded(&dir).await;
+    seen_here(&store, "root", "12", 2_000).await;
+    let first = sync_root(&root).await;
+    assert_eq!(first.pulled, ["Film 11: watched"], "{first:?}");
+    assert!(first.pushed.is_empty(), "{first:?}");
+    assert!(sync_root(&root).await.pushed.is_empty());
+    // Started again, 11 since marked unwatched in Plex: the baseline
+    // recorded at the first run clears it, and 12 is still held back.
+    lists_nothing(&pms, None).await;
+    let (root, _) = owner_restarted(&pms, &dir).await;
+    let run = sync_root(&root).await;
+    assert_eq!(run.pulled, ["plex:movie:11: unwatched"], "{run:?}");
+    assert!(writes(&pms).await.is_empty(), "{run:?}");
+    assert_eq!(
+        state_here(&store, "root", "12").await,
+        Some((true, None, 2_000))
+    );
+    seen_here(&store, "root", "13", now()).await;
+    let run = sync_root(&root).await;
+    assert_eq!(run.pushed, ["plex:movie:13: watched"], "{run:?}");
+}
+
+/// A clear that could not be made is made at a later run: it is never
+/// taken as state only Spoolframe has, and sent back to Plex.
+#[tokio::test]
+async fn a_clear_that_failed_is_not_sent_back_at_the_next_run() {
+    let pms = tower(&[(None, &[watched("11", 1_000)])]).await;
+    let (root, store, _dir) = owner_syncing(&pms, "sync-clear-failed").await;
+    assert_eq!(sync_root(&root).await.pulled.len(), 1);
+    lists_nothing(&pms, None).await;
+    // Asked which library 11 is in, Plex answers; asked about 11 itself
+    // after that, once, it cannot.
+    let mut m = metadata("11");
+    m["viewCount"] = json!(1);
+    Mock::given(method("GET"))
+        .and(path("/library/metadata/11"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "MediaContainer": { "Metadata": [m] } })),
+        )
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&pms)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/library/metadata/11"))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(1)
+        .with_priority(2)
+        .mount(&pms)
+        .await;
+    let failed = sync_root(&root).await;
+    assert_eq!(failed.failed.len(), 1, "{failed:?}");
+    let run = sync_root(&root).await;
+    assert!(writes(&pms).await.is_empty(), "{run:?}");
+    assert_eq!(
+        state_here(&store, "root", "11").await.map(|s| s.0),
+        Some(false)
+    );
+}
+
+/// Film A moved from key 11 to 12 and film B took 11. The first run
+/// sends nothing to B and pulls A at 12, which takes A's ids with it; at
+/// the second run 11's state still is not B's to be given.
+#[tokio::test]
+async fn a_key_found_to_be_another_film_s_stays_so_at_the_next_run() {
+    let pms = tower(&[(Some("alice-on-tower"), &[watched("12", 1_000)])]).await;
+    let tv = MockServer::start().await;
+    mount_pin(&tv, 77, "tok-alice", "alice").await;
+    mount_resources(&tv, &pms, &[("tok-alice", "alice-on-tower")]).await;
+    let file = format!(
+        "plex {{ url = \"{}\"; }} libraries [ {} ]",
+        pms.uri(),
+        library("Movies", "1", "both")
+    );
+    let dir = crate::admin::state_dir("sync-recycled-key").await;
+    let (addr, store) = serve_syncing(dir.as_ref(), &file, reaching(&tv), false).await;
+    let (root, alice) = root_and_alice(addr).await;
+    link(&alice).await;
+    // A, seen at 11 before the rebuild: its id is what Plex gives 12 now.
+    seen_here_as(
+        &store,
+        "alice",
+        "11",
+        2_000,
+        &["plex://movie/film-12".into()],
+    )
+    .await;
+    let run = async || {
+        root.plex_watch_sync(Some("alice".into()), false)
+            .await
+            .unwrap()
+            .remove(0)
+    };
+    let first = run().await;
+    assert_eq!(first.pulled, ["Film 12: watched"], "{first:?}");
+    let second = run().await;
+    assert!(writes(&pms).await.is_empty(), "{second:?}");
+    assert_eq!(second.failed.len(), 1, "{second:?}");
+}
+
+/// The same, over a restart and into a To Plex library: the key found to
+/// be another film's is still known to be, and nothing is sent to it.
+#[tokio::test]
+async fn a_key_found_to_be_another_film_s_stays_so_after_a_restart() {
+    let pms = tower(&[(Some("alice-on-tower"), &[watched("12", 1_000)])]).await;
+    let tv = MockServer::start().await;
+    mount_pin(&tv, 77, "tok-alice", "alice").await;
+    mount_resources(&tv, &pms, &[("tok-alice", "alice-on-tower")]).await;
+    let file = format!(
+        "plex {{ url = \"{}\"; }} libraries [ {} ]",
+        pms.uri(),
+        library("Movies", "1", "both")
+    );
+    let dir = crate::admin::state_dir("sync-recycled-key-restart").await;
+    let (addr, store) = serve_syncing(dir.as_ref(), &file, reaching(&tv), false).await;
+    let (root, alice) = root_and_alice(addr).await;
+    link(&alice).await;
+    // A, seen at 11 before the rebuild: its id is what Plex gives 12 now.
+    seen_here_as(
+        &store,
+        "alice",
+        "11",
+        2_000,
+        &["plex://movie/film-12".into()],
+    )
+    .await;
+    let first = root
+        .plex_watch_sync(Some("alice".into()), false)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(first.pulled, ["Film 12: watched"], "{first:?}");
+    assert_eq!(first.failed.len(), 1, "{first:?}");
+
+    // Started again, and alice now sends her state to Plex only.
+    let (addr, store) = serve_syncing(dir.as_ref(), &file, reaching(&tv), false).await;
+    let root = signed_in(addr, "root", "correct horse").await;
+    let id = store.user_by_name("alice").await.unwrap().unwrap().id;
+    store
+        .set_plex_sync_direction(Principal::LocalUser(id), "plex", SyncDirection::ToPlex)
+        .await
+        .unwrap();
+    let run = root
+        .plex_watch_sync(Some("alice".into()), false)
+        .await
+        .unwrap()
+        .remove(0);
+    assert!(writes(&pms).await.is_empty(), "{run:?}");
+    assert_eq!(run.failed.len(), 1, "{run:?}");
+}
+
+/// A run under the old link that was going on when alice linked another
+/// Plex account leaves nothing behind for the new one's runs: what the
+/// old account listed does not clear her history under the new one.
+#[tokio::test]
+async fn a_run_going_on_at_a_relink_does_not_feed_the_new_account_s_runs() {
+    let pms = tower(&[
+        (Some("alice-on-tower"), &[watched("11", 1_000)]),
+        (Some("alice2-on-tower"), &[]),
+    ])
+    .await;
+    let tv = MockServer::start().await;
+    mount_pin(&tv, 77, "tok-alice", "alice").await;
+    mount_resources(
+        &tv,
+        &pms,
+        &[
+            ("tok-alice", "alice-on-tower"),
+            ("tok-alice2", "alice2-on-tower"),
+        ],
+    )
+    .await;
+    let file = format!(
+        "plex {{ url = \"{}\"; }} libraries [ {} ]",
+        pms.uri(),
+        library("Movies", "1", "both")
+    );
+    let dir = crate::admin::state_dir("sync-relink-in-flight").await;
+    let (addr, store) = serve_syncing(dir.as_ref(), &file, reaching(&tv), true).await;
+    let (root, alice) = root_and_alice(addr).await;
+    link(&alice).await;
+    for _ in 0..100 {
+        if state_here(&store, "alice", "11").await.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        state_here(&store, "alice", "11").await,
+        Some((true, None, 1_000))
+    );
+    // The old account's listing is slow from now on: a run of root's is
+    // still reading it when alice links again.
+    for (filter, value) in [("unwatched", "0"), ("inProgress", "1")] {
+        let mut m = metadata("11");
+        m["lastViewedAt"] = json!(1_000);
+        m["viewCount"] = json!(1);
+        let listed = if filter == "unwatched" {
+            vec![m]
+        } else {
+            vec![]
+        };
+        Mock::given(method("GET"))
+            .and(path("/library/sections/1/all"))
+            .and(query_param(filter, value))
+            .and(header("X-Plex-Token", "alice-on-tower"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "MediaContainer": {
+                        "totalSize": listed.len(), "Metadata": listed,
+                    } }))
+                    .set_delay(std::time::Duration::from_millis(1_500)),
+            )
+            .with_priority(1)
+            .mount(&pms)
+            .await;
+    }
+    let root = std::sync::Arc::new(root);
+    let in_flight = {
+        let root = root.clone();
+        tokio::spawn(async move { root.plex_watch_sync(Some("alice".into()), false).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    mount_pin(&tv, 78, "tok-alice2", "alice").await;
+    link(&alice).await;
+    in_flight.await.unwrap().unwrap();
+    // The new account's run, which waited for that one.
+    let sent = scrobble("11", Some("alice2-on-tower"));
+    for _ in 0..100 {
+        let cleared = state_here(&store, "alice", "11")
+            .await
+            .is_some_and(|s| !s.0);
+        if cleared || writes(&pms).await.contains(&sent) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        state_here(&store, "alice", "11").await,
+        Some((true, None, 1_000))
+    );
+    assert!(writes(&pms).await.contains(&sent));
 }

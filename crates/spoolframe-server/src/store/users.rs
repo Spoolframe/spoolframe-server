@@ -1573,6 +1573,25 @@ mod tests {
                  VALUES (?1, 'plex:show:1', 'absolute', 0)",
                 vec![&p],
             ),
+            (
+                "INSERT INTO plex_sync_links (user_id, generation, unknown) VALUES (?1, 1, 0)",
+                vec![&u],
+            ),
+            (
+                "INSERT INTO plex_sync_baselines (user_id, server_id, generation, read_at) \
+                 VALUES (?1, 'plex', 1, 0)",
+                vec![&u],
+            ),
+            (
+                "INSERT INTO plex_sync_listed (user_id, server_id, media_id, watched) \
+                 VALUES (?1, 'plex', 'plex:movie:1', 1)",
+                vec![&u],
+            ),
+            (
+                "INSERT INTO plex_sync_strangers (user_id, server_id, media_id, saved_ids) \
+                 VALUES (?1, 'plex', 'plex:movie:1', '[]')",
+                vec![&u],
+            ),
         ] {
             let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
             for bind in binds {

@@ -47,6 +47,13 @@ impl Secrets {
     /// Secret `name`, without surrounding whitespace; `None` when it is not
     /// set.
     pub fn get(&self, name: &str) -> std::io::Result<Option<String>> {
+        Ok(self.get_kept(name)?.filter(|t| !t.is_empty()))
+    }
+
+    /// Secret `name` as its file keeps it, without surrounding whitespace:
+    /// `Some("")` for one kept as nothing, which [`Secrets::get`] says is
+    /// not set. `None` only when there is no file.
+    pub fn get_kept(&self, name: &str) -> std::io::Result<Option<String>> {
         let path = self.path(name);
         warn_if_open(&path);
         let Some(bytes) = self.read(name)? else {
@@ -58,7 +65,7 @@ impl Secrets {
             .map_err(std::io::Error::other)?;
         let text = std::str::from_utf8(&plain)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        Ok(Some(text.trim().to_owned()).filter(|t| !t.is_empty()))
+        Ok(Some(text.trim().to_owned()))
     }
 
     /// Secret `name`'s file as it is on disk; `None` when it is not set.

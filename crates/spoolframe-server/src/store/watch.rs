@@ -151,6 +151,35 @@ impl Store {
         Ok(true)
     }
 
+    /// [`Store::save_watch_at`], only if the item's row is still `seen`
+    /// (`None`: it had none): for state planned from rows read a while
+    /// ago (the Plex sync's pull), which must not replace one saved since.
+    /// Whether it was written.
+    pub async fn save_watch_unless_changed(
+        &self,
+        principal: Principal,
+        update: WatchUpdate<'_>,
+        updated_at: i64,
+        seen: Option<&WatchRow>,
+    ) -> Result<bool, StoreError> {
+        let principal = principal.to_string();
+        let mut tx = self.begin_write().await?;
+        let stored: Option<WatchRow> = sqlx::query_as(
+            "SELECT media_id, show_id, position_ms, duration_ms, watched, updated_at \
+             FROM watch_state WHERE principal = ?1 AND media_id = ?2",
+        )
+        .bind(&principal)
+        .bind(update.media_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if stored.as_ref() != seen {
+            return Ok(false);
+        }
+        write_watch(&mut tx, &principal, &update, updated_at).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Save one title's state (P8-03): `update`, now, or as of `at` and
     /// only when newer than the state under its key; and `folded`, the
     /// title's other rows on paired servers' keys, go in the same
@@ -469,6 +498,25 @@ impl Store {
         .bind(principal.to_string())
         .fetch_all(&self.pool)
         .await?)
+    }
+
+    /// The external ids each of `principal`'s states is kept with, by key:
+    /// what tells whether a key still holds the item it was saved for.
+    pub async fn all_watch_ids(
+        &self,
+        principal: Principal,
+    ) -> Result<HashMap<String, Vec<String>>, StoreError> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT media_id, external_id FROM watch_state_ids WHERE principal = ?1",
+        )
+        .bind(principal.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut ids: HashMap<String, Vec<String>> = HashMap::new();
+        for (media_id, external_id) in rows {
+            ids.entry(media_id).or_default().push(external_id);
+        }
+        Ok(ids)
     }
 
     /// `principal`'s states of this server's own items, the most recently

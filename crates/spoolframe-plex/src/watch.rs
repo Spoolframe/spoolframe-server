@@ -82,14 +82,17 @@ impl PlexCatalog {
         Ok(found)
     }
 
-    /// One filtered listing of a section, page by page.
+    /// One filtered listing of a section, page by page, and whole
+    /// ([`PlexCatalog::walk_pages`]): the sync takes an item it leaves out as
+    /// marked unwatched.
     async fn listing(
         &self,
         section: &str,
         plex_type: &str,
         filter: (&str, &str),
     ) -> Result<Vec<Metadata>, CatalogError> {
-        self.listed(section, plex_type, &[filter]).await
+        let asked = [("includeGuids", "1"), filter];
+        self.walk_pages(section, plex_type, &asked, true).await
     }
 
     /// A section's items of `plex_type` (`10`: tracks) that pass
@@ -112,7 +115,27 @@ impl PlexCatalog {
         plex_type: &str,
         query: &[(&str, &str)],
     ) -> Result<Vec<Metadata>, CatalogError> {
+        self.walk_pages(section, plex_type, query, false).await
+    }
+
+    /// [`PlexCatalog::walked`]. When the listing must be `whole`, one that
+    /// ends short of the total Plex gave, or whose total changes between
+    /// pages (offset paging may then have skipped an item), is an error.
+    async fn walk_pages(
+        &self,
+        section: &str,
+        plex_type: &str,
+        query: &[(&str, &str)],
+        whole: bool,
+    ) -> Result<Vec<Metadata>, CatalogError> {
         let mut all = Vec::new();
+        let mut first_total: Option<Option<u32>> = None;
+        let not_whole = |message: String| CatalogError::Backend {
+            url: self.base.clone(),
+            call: format!("GET /library/sections/{section}/all"),
+            item: None,
+            message,
+        };
         loop {
             let mut call = Call::get(format!("/library/sections/{section}/all"));
             call.query = vec![("type", plex_type)];
@@ -122,11 +145,25 @@ impl PlexCatalog {
                 ("X-Plex-Container-Size", PAGE.to_string()),
             ];
             let container = self.fetch(&call).await?;
+            let first = *first_total.get_or_insert(container.total_size);
+            if whole && container.total_size != first {
+                return Err(not_whole(format!(
+                    "the listing changed while it was read (total {first:?}, then {:?})",
+                    container.total_size
+                )));
+            }
             let got = container.metadata.len();
             all.extend(container.metadata);
-            let total = container.total_size.map_or(usize::MAX, |t| t as usize);
-            if got < PAGE as usize || all.len() >= total {
-                return Ok(all);
+            match container.total_size.map(|t| t as usize) {
+                Some(total) if all.len() >= total => return Ok(all),
+                Some(total) if got < PAGE as usize && whole => {
+                    return Err(not_whole(format!(
+                        "the listing ended at {} of {total} items",
+                        all.len()
+                    )));
+                }
+                _ if got < PAGE as usize => return Ok(all),
+                _ => {}
             }
         }
     }
@@ -166,6 +203,29 @@ impl PlexCatalog {
         })
     }
 
+    /// `id` as the account has it now, read by its key: its ids, and
+    /// whether it is watched or started, as a listing would give them.
+    /// `NotFound` when the key is gone, or is an item of another kind's
+    /// now (Plex's keys are one sequence for all kinds).
+    pub async fn watch_state(&self, id: &MediaId) -> Result<PlexWatch, CatalogError> {
+        let key = plex_key(id.namespace(), id.key(), id)?;
+        let call = Call::get(format!("/library/metadata/{key}"))
+            .about(id)
+            .named(crate::Called::ExternalIds);
+        let container = self.fetch(&call).await?;
+        let Some(m) = container.metadata.first() else {
+            return Err(CatalogError::NotFound(id.to_string()));
+        };
+        if convert::media_kind(&m.kind) != Some(id.kind()) {
+            return Err(CatalogError::NotFound(id.to_string()));
+        }
+        let section = container
+            .section_of(m)
+            .map(|s| s.0.clone())
+            .unwrap_or_default();
+        self.watch(id.kind(), &section, m)
+    }
+
     /// Mark `id` watched or unwatched for the account.
     pub async fn set_watched(&self, id: &MediaId, watched: bool) -> Result<(), CatalogError> {
         let key = plex_key(id.namespace(), id.key(), id)?;
@@ -195,5 +255,66 @@ impl PlexCatalog {
         self.get_bytes(&call, "application/json", crate::MAX_JSON_BYTES)
             .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn films(from: usize, n: usize) -> Vec<serde_json::Value> {
+        (from..from + n)
+            .map(|k| serde_json::json!({ "ratingKey": k.to_string(), "type": "movie", "title": "Film" }))
+            .collect()
+    }
+
+    async fn page(pms: &MockServer, start: usize, total: usize, metadata: Vec<serde_json::Value>) {
+        Mock::given(method("GET"))
+            .and(path("/library/sections/1/all"))
+            .and(header("X-Plex-Container-Start", start.to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "MediaContainer": { "totalSize": total, "Metadata": metadata }
+            })))
+            .mount(pms)
+            .await;
+    }
+
+    /// A page shorter than the listing's total says more remain: the
+    /// listing is not whole, and taken as whole it would make the sync
+    /// clear every item it left out.
+    #[tokio::test]
+    async fn a_listing_shorter_than_its_total_is_an_error() {
+        let pms = MockServer::start().await;
+        page(&pms, 0, 5, films(1, 3)).await;
+        let plex = PlexCatalog::new(pms.uri().parse().unwrap(), None).unwrap();
+        assert!(plex.listing("1", "1", ("unwatched", "0")).await.is_err());
+    }
+
+    /// The listing changed between pages (its total moved): offset paging
+    /// may have skipped an item, so it is an error, not a listing.
+    #[tokio::test]
+    async fn a_listing_whose_total_moves_between_pages_is_an_error() {
+        let pms = MockServer::start().await;
+        page(&pms, 0, 501, films(1, 500)).await;
+        page(&pms, 500, 500, Vec::new()).await;
+        let plex = PlexCatalog::new(pms.uri().parse().unwrap(), None).unwrap();
+        assert!(plex.listing("1", "1", ("unwatched", "0")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_whole_watch_listing_is_read_page_by_page() {
+        let pms = MockServer::start().await;
+        page(&pms, 0, 502, films(1, 500)).await;
+        page(&pms, 500, 502, films(501, 2)).await;
+        let plex = PlexCatalog::new(pms.uri().parse().unwrap(), None).unwrap();
+        assert_eq!(
+            plex.listing("1", "1", ("unwatched", "0"))
+                .await
+                .unwrap()
+                .len(),
+            502
+        );
     }
 }

@@ -49,6 +49,21 @@ pub struct MediaContainer {
     pub hubs: Vec<Hub>,
 }
 
+impl MediaContainer {
+    /// The section item `m` of this reply is in. The reply's own section
+    /// is its first item's alone: it stands for an item that names none
+    /// only when that item is the reply's one item.
+    pub fn section_of<'a>(&'a self, m: &'a Metadata) -> Option<&'a SectionKey> {
+        m.library_section_id
+            .as_ref()
+            .or(if self.metadata.len() == 1 {
+                self.library_section_id.as_ref()
+            } else {
+                None
+            })
+    }
+}
+
 /// A library section's key. Plex sends it as a string in
 /// `/library/sections` and as a number on items.
 #[derive(Debug, Clone, PartialEq, Eq)]

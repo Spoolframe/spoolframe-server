@@ -82,8 +82,11 @@ fn in_common(directions: &[SyncDirection]) -> SyncDirection {
 pub async fn seed(config: &ServerConfig, accounts: &PlexAccounts) -> anyhow::Result<bool> {
     let old = old_directions(config);
     let mut rows = Vec::new();
-    for (user, link) in accounts.users().await? {
-        if link.is_none() {
+    // One whose link cannot be read now was linked all the same: seeded,
+    // so a repaired link does not sync both ways where the config did
+    // not.
+    for (user, link) in accounts.links().await? {
+        if matches!(link, Ok(None)) {
             continue;
         }
         for (server, direction) in &old {
@@ -137,6 +140,41 @@ mod tests {
         assert_eq!(with["plex"], SyncDirection::Both);
         let without = old_directions(&config(r#"plex { url = "http://tower:32400"; }"#));
         assert_eq!(without["plex"], SyncDirection::Off);
+    }
+
+    /// A person whose link cannot be read now was linked all the same:
+    /// their direction is seeded with everyone's, so repairing the link
+    /// later does not leave them syncing both ways where the config
+    /// only took Plex's state.
+    #[tokio::test]
+    async fn a_person_whose_link_cannot_be_read_is_seeded_too() {
+        use crate::principal::Principal;
+        let dir = spoolframe_test_dir::TestDir::new("spoolframe-seed-unreadable").await;
+        let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
+        let alice = store
+            .add_user("alice", None, "phc", spoolframe_types::Role::Consumer)
+            .await
+            .unwrap();
+        crate::config::secrets::Secrets::new(dir.as_ref())
+            .set(&crate::plex_accounts::secret_name(alice), "{ not a link")
+            .unwrap();
+        let accounts = crate::plex_accounts::tests::accounts_at(&dir, store.clone(), None);
+        let config = config(
+            r#"
+            plex { url = "http://tower:32400"; }
+            libraries [
+              { name = "Movies"; kind = "movies"; plex { server = "plex"; section = "1"; sync = "from_plex"; } },
+            ]
+            "#,
+        );
+        assert!(seed(&config, &accounts).await.unwrap());
+        assert_eq!(
+            store
+                .plex_sync_direction(Principal::LocalUser(alice), "plex")
+                .await
+                .unwrap(),
+            SyncDirection::FromPlex
+        );
     }
 
     #[test]

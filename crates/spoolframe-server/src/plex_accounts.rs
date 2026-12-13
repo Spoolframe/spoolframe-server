@@ -98,6 +98,8 @@ pub enum LinkError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Users(#[from] UserError),
+    #[error(transparent)]
+    Store(#[from] crate::store::StoreError),
 }
 
 /// Where linking ends up after a check.
@@ -172,44 +174,59 @@ impl PlexAccounts {
         self.changed.subscribe()
     }
 
-    /// `user`'s link made in My profile, if any.
-    pub fn account(&self, user: LocalUserId) -> std::io::Result<Option<AccountLink>> {
-        let Some(text) = self.secrets.get(&secret_name(user))? else {
-            return Ok(None);
-        };
-        match serde_json::from_str(&text) {
-            Ok(link) => Ok(Some(link)),
-            Err(e) => {
-                // Never the text: it holds the token.
-                tracing::warn!(
-                    user = %user,
-                    error = ?e.classify(),
-                    "an unreadable Plex link; treated as none"
-                );
-                Ok(None)
-            }
-        }
+    /// `user`'s link made in My profile, if any. One that cannot be read
+    /// is an error (`InvalidData`), not none: for the config's owner,
+    /// none would sync with the Plex servers' own tokens, another
+    /// account's history. Its file is read and opened on the blocking
+    /// pool.
+    pub async fn account(&self, user: LocalUserId) -> std::io::Result<Option<AccountLink>> {
+        let secrets = self.secrets.clone();
+        blocking(move || read_account(&secrets, user)).await
     }
 
     /// How `user`'s state reaches Plex, if it does: their own account, or
-    /// the config's owner link.
-    pub fn link(&self, user: LocalUserId) -> std::io::Result<Option<Link>> {
-        if let Some(account) = self.account(user)? {
-            return Ok(Some(Link::Account(account)));
-        }
-        Ok((self.owner == Some(user)).then_some(Link::Owner))
+    /// the config's owner link. Read on the blocking pool.
+    pub async fn link(&self, user: LocalUserId) -> std::io::Result<Option<Link>> {
+        let (secrets, owner) = (self.secrets.clone(), self.owner);
+        blocking(move || read_link(&secrets, owner, user)).await
     }
 
-    /// Every user, with their link.
-    pub async fn users(&self) -> Result<Vec<(UserRecord, Option<Link>)>, LinkError> {
+    /// Every user, with their link as it reads: one that cannot be read
+    /// is that user's error alone. The links are read on the blocking
+    /// pool.
+    pub async fn links(
+        &self,
+    ) -> Result<Vec<(UserRecord, std::io::Result<Option<Link>>)>, LinkError> {
         let users = self.store.list_users().await?;
-        users
+        let (secrets, owner) = (self.secrets.clone(), self.owner);
+        Ok(blocking(move || {
+            Ok(users
+                .into_iter()
+                .map(|u| {
+                    let link = read_link(&secrets, owner, u.id);
+                    (u, link)
+                })
+                .collect())
+        })
+        .await?)
+    }
+
+    /// Every user, with their link. One whose link cannot be read, for
+    /// whatever reason, is listed as not linked until linked again: one
+    /// user's does not stop everyone else's.
+    pub async fn users(&self) -> Result<Vec<(UserRecord, Option<Link>)>, LinkError> {
+        Ok(self
+            .links()
+            .await?
             .into_iter()
-            .map(|u| {
-                let link = self.link(u.id)?;
-                Ok((u, link))
+            .map(|(u, link)| {
+                let link = link.unwrap_or_else(|e| {
+                    tracing::warn!(user = %u.id, error = %e, "a Plex link is not synced");
+                    None
+                });
+                (u, link)
             })
-            .collect()
+            .collect())
     }
 
     fn plex_tv(&self) -> Result<PlexTv, LinkError> {
@@ -292,7 +309,7 @@ impl PlexAccounts {
             email: account.email,
             linked_at: self.store.now(),
         };
-        self.save(user, &link)?;
+        self.save(user, &link).await?;
         tracing::info!(
             user = %user,
             account = link.username.as_deref().or(link.email.as_deref()),
@@ -305,18 +322,34 @@ impl PlexAccounts {
         self.pins.lock().remove(&id);
     }
 
-    /// Keep `link` as `user`'s.
-    pub fn save(&self, user: LocalUserId, link: &AccountLink) -> Result<(), LinkError> {
+    /// Keep `link` as `user`'s. What the sync kept of the account before
+    /// goes first: from then on a run under it keeps nothing.
+    pub async fn save(&self, user: LocalUserId, link: &AccountLink) -> Result<(), LinkError> {
         let text = serde_json::to_string(link).map_err(std::io::Error::other)?;
-        self.secrets.set(&secret_name(user), &text)?;
+        // Until the link is in place, what it listed before counts as
+        // unknown: should keeping it fail, the link before is synced as
+        // after an upgrade, never as one made here.
+        let generation = self.store.plex_sync_relinking(user).await?;
+        let secrets = self.secrets.clone();
+        blocking(move || secrets.set(&secret_name(user), &text)).await?;
+        // Made here: the sync knows all the account lists from its first
+        // run, and sends it the history Plex lacks.
+        let linked = self.store.plex_sync_linked(user, generation).await;
         let _ = self.changed.send(user);
+        linked?;
         Ok(())
     }
 
     /// Unlink `user`'s Plex account: the token is deleted. Whether there
     /// was one; the config's owner link cannot be.
-    pub fn unlink(&self, user: LocalUserId, by: &str) -> Result<bool, LinkError> {
-        let removed = self.secrets.remove(&secret_name(user))?;
+    pub async fn unlink(&self, user: LocalUserId, by: &str) -> Result<bool, LinkError> {
+        // First, as for a link made: a run under the account keeps
+        // nothing from now on. The config's owner link that may take its
+        // place says nothing of what it listed meanwhile; its first run
+        // takes it as unknown.
+        self.store.plex_sync_relinking(user).await?;
+        let secrets = self.secrets.clone();
+        let removed = blocking(move || secrets.remove(&secret_name(user))).await?;
         if !removed && self.owner == Some(user) {
             return Err(LinkError::ByConfig);
         }
@@ -335,6 +368,54 @@ impl PlexAccounts {
     pub async fn servers(&self, token: &str) -> Result<Vec<PlexResource>, LinkError> {
         Ok(self.plex_tv()?.servers(token).await?)
     }
+}
+
+/// `f`, which reads or writes the secrets' files, on the blocking pool.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+/// `user`'s link made in My profile in `secrets`, if any. One that
+/// cannot be read, is kept as nothing or holds no token is an error
+/// (`InvalidData`), not none.
+fn read_account(secrets: &Secrets, user: LocalUserId) -> std::io::Result<Option<AccountLink>> {
+    let Some(text) = secrets.get_kept(&secret_name(user))? else {
+        return Ok(None);
+    };
+    // Never the text, nor serde's message quoting it: it holds the token.
+    let unreadable = |why: &str| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("the Plex link is unreadable ({why}); link the account again"),
+        )
+    };
+    if text.is_empty() {
+        return Err(unreadable("empty"));
+    }
+    let link: AccountLink =
+        serde_json::from_str(&text).map_err(|e| unreadable(&format!("{:?}", e.classify())))?;
+    if link.token.trim().is_empty() {
+        return Err(unreadable("no token"));
+    }
+    Ok(Some(link))
+}
+
+/// How `user`'s state reaches Plex, if it does: their own account in
+/// `secrets`, or the config's `owner` link. The owner link stands only
+/// where there is no link file at all.
+fn read_link(
+    secrets: &Secrets,
+    owner: Option<LocalUserId>,
+    user: LocalUserId,
+) -> std::io::Result<Option<Link>> {
+    if let Some(account) = read_account(secrets, user)? {
+        return Ok(Some(Link::Account(account)));
+    }
+    Ok((owner == Some(user)).then_some(Link::Owner))
 }
 
 /// The user `plex.watch_sync.user` names, if it does and they exist.
@@ -428,7 +509,7 @@ pub fn token_for_url(resources: &[PlexResource], url: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The begin window is timed by the store's clock: a user at the
@@ -535,6 +616,162 @@ mod tests {
         );
         assert_eq!(token_for_url(&resources, "http://10.0.0.2:32401"), None);
         assert_eq!(token_for_url(&resources, "http://10.0.0.3:32400"), None);
+    }
+
+    /// An owner whose own link cannot be read is not synced with the
+    /// Plex servers' own tokens instead: that is another account's
+    /// history. The link is an error until it is made again.
+    #[tokio::test]
+    async fn an_unreadable_link_is_an_error_not_the_owner_s_link() {
+        let dir = spoolframe_test_dir::TestDir::new("spoolframe-link-unreadable").await;
+        let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
+        let alice = store
+            .add_user("alice", None, "phc", spoolframe_types::Role::Consumer)
+            .await
+            .unwrap();
+        let accounts = accounts_at(&dir, store, Some(alice));
+        accounts
+            .secrets
+            .set(&secret_name(alice), "{ not a link")
+            .unwrap();
+        let link = accounts.link(alice).await;
+        assert!(
+            matches!(&link, Err(e) if e.kind() == std::io::ErrorKind::InvalidData),
+            "{link:?}"
+        );
+        // Everyone else is still listed; alice as not linked.
+        let users = accounts.users().await.unwrap();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].1, None);
+    }
+
+    /// The accounts of the server whose state is in `dir`, with a
+    /// plex.tv nothing listens at.
+    pub(crate) fn accounts_at(
+        dir: &spoolframe_test_dir::TestDir,
+        store: Store,
+        owner: Option<LocalUserId>,
+    ) -> PlexAccounts {
+        PlexAccounts::new(
+            Secrets::new(dir.as_ref()),
+            store,
+            PlexSite {
+                api: "http://127.0.0.1:9".parse().unwrap(),
+                app: "http://127.0.0.1:9".parse().unwrap(),
+            },
+            owner,
+        )
+    }
+
+    /// A link kept as nothing, or with no token, is unreadable too: never
+    /// the owner's link, which would sync another account's history.
+    #[tokio::test]
+    async fn an_empty_link_is_an_error_not_the_owner_s_link() {
+        let dir = spoolframe_test_dir::TestDir::new("spoolframe-link-empty").await;
+        let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
+        let alice = store
+            .add_user("alice", None, "phc", spoolframe_types::Role::Consumer)
+            .await
+            .unwrap();
+        let accounts = accounts_at(&dir, store, Some(alice));
+        for kept in ["", "  \n", r#"{"token":" ","linkedAt":1}"#] {
+            accounts.secrets.set(&secret_name(alice), kept).unwrap();
+            let link = accounts.link(alice).await;
+            assert!(
+                matches!(&link, Err(e) if e.kind() == std::io::ErrorKind::InvalidData),
+                "{kept:?}: {link:?}"
+            );
+        }
+    }
+
+    /// A link that cannot be read for any reason (here: a directory where
+    /// its file should be) is that user's alone: everyone else is still
+    /// listed.
+    #[tokio::test]
+    async fn any_unreadable_link_is_one_user_s_not_the_list_s() {
+        let dir = spoolframe_test_dir::TestDir::new("spoolframe-link-dir").await;
+        let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
+        let alice = store
+            .add_user("alice", None, "phc", spoolframe_types::Role::Consumer)
+            .await
+            .unwrap();
+        let accounts = accounts_at(&dir, store, None);
+        std::fs::create_dir_all(accounts.secrets.path(&secret_name(alice))).unwrap();
+        assert!(accounts.link(alice).await.is_err());
+        let users = accounts.users().await.unwrap();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].1, None);
+    }
+
+    /// A link's file is read and opened on the blocking pool, off the
+    /// async threads: while the pool's one thread is held, neither read
+    /// ends, however far its task has run. A read on the async thread
+    /// would end the first time its task ran.
+    ///
+    /// Not timed: a task that yields once and then looks lost to a pool
+    /// thread that, under load, read the file before the task first
+    /// waited on it.
+    #[test]
+    fn a_link_is_read_off_the_async_threads() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = spoolframe_test_dir::TestDir::new("spoolframe-link-off-thread").await;
+            let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
+            let alice = store
+                .add_user("alice", None, "phc", spoolframe_types::Role::Consumer)
+                .await
+                .unwrap();
+            let accounts = std::sync::Arc::new(accounts_at(&dir, store, None));
+            let kept = r#"{"token":"tok-alice","linkedAt":1}"#;
+            accounts.secrets.set(&secret_name(alice), kept).unwrap();
+
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let (taken, pool_taken) = tokio::sync::oneshot::channel();
+            let holder = tokio::task::spawn_blocking(move || {
+                taken.send(()).unwrap();
+                held.recv().unwrap();
+            });
+            pool_taken.await.unwrap();
+            let link = ran_until_it_waits({
+                let accounts = accounts.clone();
+                async move { accounts.link(alice).await }
+            })
+            .await;
+            let account = ran_until_it_waits({
+                let accounts = accounts.clone();
+                async move { accounts.account(alice).await }
+            })
+            .await;
+            assert!(!link.is_finished(), "the link was read on the async thread");
+            assert!(
+                !account.is_finished(),
+                "the account was read on the async thread"
+            );
+
+            release.send(()).unwrap();
+            holder.await.unwrap();
+            assert!(matches!(link.await.unwrap(), Ok(Some(Link::Account(_)))));
+            assert!(account.await.unwrap().unwrap().is_some());
+        });
+    }
+
+    /// `task` spawned, back once it has run until it first waits or
+    /// ends: on a current-thread runtime, this task runs again only once
+    /// the spawned one gives the thread up.
+    async fn ran_until_it_waits<T: Send + 'static>(
+        task: impl Future<Output = T> + Send + 'static,
+    ) -> tokio::task::JoinHandle<T> {
+        let (started, running) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let _ = started.send(());
+            task.await
+        });
+        running.await.unwrap();
+        handle
     }
 
     #[test]

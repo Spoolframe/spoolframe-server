@@ -3,8 +3,9 @@
 //! Every user with a Plex link ([`crate::plex_accounts`]) has their own
 //! runs: their Spoolframe state against their own account's on each Plex
 //! server their libraries come from. Each run reads both sides whole and
-//! plans per item; nothing is kept between runs but what is cheap to ask
-//! again, so a missed run or a Plex outage loses nothing.
+//! plans per item; little is kept between runs but what Plex listed at
+//! the last one (the baseline, kept in the database), so a missed run or
+//! a Plex outage loses nothing.
 //!
 //! Each person says which way their state syncs on each Plex server
 //! (P9-12; Both until they choose): `from Plex` only takes Plex's state,
@@ -30,6 +31,7 @@ use crate::catalog::{Composite, LiveCatalog, PlexSource, Synced, ids};
 use crate::plex_accounts::{AccountLink, Link, PlexAccounts};
 use crate::principal::Principal;
 use crate::store::StoreError;
+use crate::store::plex_baselines::{ListedState, PlexBaseline, PlexSyncLink};
 use crate::store::users::LocalUserId;
 use crate::store::watch::{WatchRow, WatchUpdate};
 use crate::watch::WatchChange;
@@ -41,6 +43,21 @@ const SECTION_LOOKUPS: usize = 8;
 /// Positions this close count as the same: a client reports every few
 /// seconds, and Plex rounds.
 const SAME_POSITION_MS: u64 = 30_000;
+
+/// The most items one run takes as marked unwatched in Plex, each
+/// confirmed by its key: more wait for the next runs, so a listing gone
+/// wrong in a way the reads by key did not catch clears this much at a
+/// time, and a season unwatched at once still all arrives.
+const MAX_CLEARED: usize = 20;
+
+/// Watched, with no offset and no time of Plex's: as a baseline keeps an
+/// item Plex was told was watched (a scrobble leaves no offset), or a
+/// clear not made of an item it has no state for.
+const TOLD_WATCHED: ListedState = ListedState {
+    watched: true,
+    position_ms: None,
+    plex_at: None,
+};
 
 /// How long after a Spoolframe change the sync waits, so a burst of
 /// progress reports is one run.
@@ -70,6 +87,19 @@ impl State {
             _ => false,
         }
     }
+
+    /// Watched here at about the position `there` holds as progress, not
+    /// watched: a play finished here that Plex has only as where it
+    /// stopped. Marking unwatched in Plex clears its position, so this is
+    /// not that.
+    fn finished_over(&self, there: &State) -> bool {
+        self.watched
+            && !there.watched
+            && matches!(
+                (self.position_ms, there.position_ms),
+                (Some(a), Some(b)) if a.abs_diff(b) <= SAME_POSITION_MS
+            )
+    }
 }
 
 /// What one run does to one item.
@@ -89,6 +119,74 @@ pub enum Action {
         id: MediaId,
         position_ms: u64,
     },
+    /// Marked unwatched in Plex: unwatched here, with no position.
+    Clear {
+        id: MediaId,
+    },
+}
+
+/// What Plex listed on one server at a user's last run, and when the rows
+/// that run planned from were read (Unix seconds). Plex lists only what
+/// was watched or started, so an item marked unwatched there is no longer
+/// listed. Kept in the database ([`PlexBaseline`]), so a run after a
+/// restart is like any other. A clear not made is kept as listed: a
+/// later run clears it, rather than sending it back. So is what Plex was
+/// told it has, as told (`told`): until a listing shows it, Plex may not
+/// have kept it, and it is sent again rather than cleared.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Listed {
+    pub at: i64,
+    pub ids: HashSet<MediaId>,
+    /// When what this account lists began to be known, if before it was
+    /// not (Unix seconds): the first run of a user from before baselines
+    /// were kept. A state here older than that, which Plex lacks, may be
+    /// one Plex was told to forget before then; it is not sent where
+    /// Plex's state is taken too, until it changes here. `None` for a
+    /// link made since: nothing was listed before it.
+    pub since: Option<i64>,
+    /// Of `ids`, those kept only from a push Plex acknowledged, which no
+    /// listing has shown since (no time of Plex's). Plex may not have
+    /// kept the push: their absence from a listing is no unwatch there.
+    pub told: HashSet<MediaId>,
+}
+
+impl Listed {
+    /// As `baseline` keeps it.
+    fn kept(baseline: &PlexBaseline) -> Self {
+        let parsed = |(id, state): (&String, &ListedState)| Some((id.parse().ok()?, *state));
+        let items: Vec<(MediaId, ListedState)> = baseline.items.iter().filter_map(parsed).collect();
+        Self {
+            at: baseline.read_at,
+            told: items
+                .iter()
+                .filter(|(_, state)| state.plex_at.is_none())
+                .map(|(id, _)| id.clone())
+                .collect(),
+            ids: items.into_iter().map(|(id, _)| id).collect(),
+            since: baseline.held_before,
+        }
+    }
+
+    /// Whether `id`, which Plex no longer lists, was marked unwatched
+    /// there: it was listed at the last run, and `here` has not changed
+    /// since. Gone from Plex is not this: its library is not found, and
+    /// nothing is done to it. Nor is a push no listing has shown yet.
+    fn cleared(&self, id: &MediaId, here: &State) -> bool {
+        self.ids.contains(id) && !self.told.contains(id) && here.at < self.at
+    }
+}
+
+impl Action {
+    /// The item it is of.
+    fn id(&self) -> &MediaId {
+        match self {
+            Action::Pull { id }
+            | Action::PushWatched { id }
+            | Action::PushUnwatched { id }
+            | Action::PushPosition { id, .. }
+            | Action::Clear { id } => id,
+        }
+    }
 }
 
 /// One run's plan for one Plex server.
@@ -126,15 +224,102 @@ fn theirs(watch: &PlexWatch) -> State {
 /// The Spoolframe state, sent to Plex.
 fn push(id: &MediaId, state: State, plex: Option<&State>) -> Option<Action> {
     match (state.watched, state.position_ms) {
-        (_, Some(position_ms)) => Some(Action::PushPosition {
+        // Plex has it watched already: a scrobble would only add a play
+        // to its history, at every run.
+        (true, _) if plex.is_some_and(|p| p.watched) => None,
+        // Finished here: the row keeps where it finished, but Plex is told
+        // it was watched. Sent as progress, Plex would keep it in progress
+        // when its own threshold is past the credits.
+        (true, _) => Some(Action::PushWatched { id: id.clone() }),
+        (false, Some(position_ms)) => Some(Action::PushPosition {
             id: id.clone(),
             position_ms,
         }),
-        (true, None) => Some(Action::PushWatched { id: id.clone() }),
         // Marked unwatched here: only worth sending if Plex has something.
         (false, None) if plex.is_some() => Some(Action::PushUnwatched { id: id.clone() }),
         (false, None) => None,
     }
+}
+
+/// What `id`'s key holds in Plex now, for the account: as Plex listed it
+/// (`listed`), or read by the key. `None` when the key is gone, or is
+/// another kind's now.
+async fn held_by_key(
+    plex: &PlexCatalog,
+    id: &MediaId,
+    listed: Option<&PlexWatch>,
+) -> Result<Option<PlexWatch>, CatalogError> {
+    if let Some(w) = listed {
+        return Ok(Some(w.clone()));
+    }
+    match plex.watch_state(id).await {
+        Ok(w) => Ok(Some(w)),
+        Err(CatalogError::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether the item Plex has under a key, with the ids `there`, is the
+/// one a state here was saved for, with the ids `saved_for`: they share
+/// one, as [`crate::watch::Watch::relink`] judges. A state saved with
+/// none, or an item Plex gives none, cannot say: it is; unless the key
+/// was found to hold another item at an earlier run (`strange`: the ids
+/// the state had then, which a pull of the item at its new key may since
+/// have taken with it). Then only a shared id will do.
+fn same_item(saved_for: &[String], strange: Option<&[String]>, there: &[String]) -> bool {
+    match strange {
+        Some(before) => share_an_id(saved_for, there) || share_an_id(before, there),
+        None => saved_for.is_empty() || there.is_empty() || share_an_id(saved_for, there),
+    }
+}
+
+/// Whether the items gone from Plex's listing since the last run
+/// (`candidates`) are more likely a listing gone wrong than a person
+/// unwatching them: Plex, asked for each by its key, did not confirm most
+/// of them unwatched (`unconfirmed`: still watched or started, another
+/// item's now, or no answer). Then none is taken as unwatched that run.
+fn listing_collapsed(candidates: usize, unconfirmed: usize) -> bool {
+    unconfirmed * 2 > candidates
+}
+
+/// `action`'s line in the report, and whether it is a pull (written
+/// here) rather than a push.
+fn described(
+    server: &str,
+    action: &Action,
+    listed: &HashMap<&MediaId, &PlexWatch>,
+) -> (String, bool) {
+    let qualified = |id: &MediaId| ids::media(server, id.clone());
+    match action {
+        Action::Pull { id } => {
+            let w = listed[id];
+            let state = match (w.watched, w.position_ms) {
+                (_, Some(p)) => format!("at {}", clock(p)),
+                (true, None) => "watched".to_owned(),
+                (false, None) => "unwatched".to_owned(),
+            };
+            (format!("{}: {state}", w.title), true)
+        }
+        Action::PushWatched { id } => (format!("{}: watched", qualified(id)), false),
+        Action::PushUnwatched { id } => (format!("{}: unwatched", qualified(id)), false),
+        Action::PushPosition { id, position_ms } => (
+            format!("{}: at {}", qualified(id), clock(*position_ms)),
+            false,
+        ),
+        Action::Clear { id } => (format!("{}: unwatched", qualified(id)), true),
+    }
+}
+
+/// Whether `a` and `b` have an id in common, a legacy agent's id counting
+/// as its current form: an item moved off the legacy agents is the item
+/// its state was saved for.
+fn share_an_id(a: &[String], b: &[String]) -> bool {
+    let a: HashSet<String> = a
+        .iter()
+        .map(|id| spoolframe_plex::normalized_guid(id))
+        .collect();
+    b.iter()
+        .any(|id| a.contains(&spoolframe_plex::normalized_guid(id)))
 }
 
 /// Whether `id` takes part at all: a Plex movie or episode. A paired
@@ -165,6 +350,7 @@ pub fn only_here(rows: &[WatchRow], plex: &[PlexWatch], started: Duration) -> Ve
 pub fn plan(
     rows: &[WatchRow],
     plex: &[PlexWatch],
+    before: &Listed,
     started: Duration,
     direction: impl Fn(&MediaId) -> SyncDirection,
 ) -> Plan {
@@ -192,7 +378,22 @@ pub fn plan(
         }
         let action = match (ours.get(id), theirs.get(id)) {
             (None, Some(_)) => way.pulls().then(|| Action::Pull { id: id.clone() }),
+            (Some(here), None) if way.pulls() && before.cleared(id, here) => {
+                Some(Action::Clear { id: id.clone() })
+            }
+            (Some(here), None)
+                if way.pulls() && before.since.is_some_and(|since| here.at < since) =>
+            {
+                None
+            }
             (Some(here), None) => push(id, *here, None).filter(|_| way.pushes()),
+            // Never pulled, whichever side is newer: 0.21.1 pushed a finish
+            // here as progress, and Plex dates that position at the push,
+            // after the finish. Pulled, the finish would come back as
+            // unwatched and in progress.
+            (Some(here), Some(there)) if here.finished_over(there) => {
+                way.pushes().then(|| Action::PushWatched { id: id.clone() })
+            }
             (Some(here), Some(there)) if here.same(there) => None,
             (Some(here), Some(there)) if there.at > here.at => {
                 way.pulls().then(|| Action::Pull { id: id.clone() })
@@ -255,6 +456,37 @@ struct UserRuns {
     /// One run at a time.
     running: tokio::sync::Mutex<()>,
     last: Mutex<Option<PlexSyncRun>>,
+    /// Which of the user's links the sync is following, counted up at
+    /// each link made or removed: a run under an earlier one stops
+    /// writing and keeps nothing it learned (`last`, the server tokens).
+    /// The baseline has its own, in the database ([`PlexSyncLink`]).
+    generation: std::sync::atomic::AtomicU64,
+}
+
+impl UserRuns {
+    fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The link changed: a run still going under the one before stops
+    /// and keeps nothing.
+    fn relinked(&self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The user's rows a run plans from, the external ids each is kept with,
+/// and when they were read (Unix seconds).
+#[derive(Clone, Copy)]
+struct Read<'a> {
+    rows: &'a [WatchRow],
+    ids: &'a HashMap<String, Vec<String>>,
+    at: i64,
+    /// The link the run began under as the baselines follow it.
+    stored: PlexSyncLink,
+    /// The link generation the run began under ([`UserRuns::generation`]).
+    generation: u64,
 }
 
 /// A user's account on one server, ready to read and write.
@@ -291,6 +523,9 @@ impl From<Duration> for StartedAfter {
     }
 }
 
+/// The token an account uses on each server, by machine identifier.
+type ServerTokens = HashMap<String, String>;
+
 /// The watch sync of every linked user.
 pub struct WatchSync {
     /// The Plex servers and libraries as they are at each run: live
@@ -308,7 +543,9 @@ pub struct WatchSync {
     machines: Mutex<HashMap<String, String>>,
     /// The token each linked account uses on each server, by machine
     /// identifier, as plex.tv's resources listed them.
-    access: Mutex<HashMap<LocalUserId, HashMap<String, String>>>,
+    /// Kept with the link generation they were listed under
+    /// ([`UserRuns::generation`]).
+    access: Mutex<HashMap<LocalUserId, (u64, ServerTokens)>>,
     /// Each linked user's scheduled runs.
     tasks: Mutex<HashMap<LocalUserId, tokio::task::AbortHandle>>,
     /// Runs since the server started that synced, and that could not
@@ -435,7 +672,12 @@ impl WatchSync {
         &self,
         user: LocalUserId,
     ) -> Result<(Vec<(String, PlexCatalog)>, Vec<String>), SyncError> {
-        let link = self.accounts.link(user)?.ok_or(SyncError::NotLinked)?;
+        let generation = self.runs(user).generation();
+        let link = self
+            .accounts
+            .link(user)
+            .await?
+            .ok_or(SyncError::NotLinked)?;
         let composite = self.catalog.composite().ok_or(CatalogError::NotSetUp)?;
         let (mut views, mut notes) = (Vec::new(), Vec::new());
         let mut refreshed = false;
@@ -443,7 +685,10 @@ impl WatchSync {
             let plex = match &link {
                 Link::Owner => server.catalog.unrestricted(),
                 Link::Account(account) => {
-                    match self.token_on(user, account, server, &mut refreshed).await {
+                    match self
+                        .token_on(user, generation, account, server, &mut refreshed)
+                        .await
+                    {
                         Ok(token) => server.catalog.with_token(Some(token)),
                         Err(reason) => {
                             notes.push(reason);
@@ -460,22 +705,46 @@ impl WatchSync {
     async fn run_once(&self, user: LocalUserId, dry_run: bool) -> Result<Report, SyncError> {
         let runs = self.runs(user);
         let _running = runs.running.lock().await;
-        let link = self.accounts.link(user)?.ok_or(SyncError::NotLinked)?;
+        // Before the link is read: a link made after it is a later one.
+        let generation = runs.generation();
+        let stored = self.accounts.store().plex_sync_link(user).await?;
+        let link = self
+            .accounts
+            .link(user)
+            .await?
+            .ok_or(SyncError::NotLinked)?;
         let composite = self.catalog.composite().ok_or(CatalogError::NotSetUp)?;
         let principal = Principal::LocalUser(user);
+        let read_at = self.accounts.store().now();
         let rows = self.accounts.store().all_watch(principal).await?;
+        let saved_for = self.accounts.store().all_watch_ids(principal).await?;
         let mut report = Report::default();
         let mut refreshed = false;
         for server in composite.servers() {
             let on = self
-                .on_server(user, &link, server, &composite, &mut refreshed, &mut report)
+                .on_server(
+                    user,
+                    generation,
+                    &link,
+                    server,
+                    &composite,
+                    &mut refreshed,
+                    &mut report,
+                )
                 .await;
             if let Some(on) = on {
-                self.sync_server(principal, server, on, &rows, dry_run, &mut report)
+                let rows = Read {
+                    rows: &rows,
+                    ids: &saved_for,
+                    at: read_at,
+                    stored,
+                    generation,
+                };
+                self.sync_server(principal, server, on, rows, dry_run, &mut report)
                     .await;
             }
         }
-        if !dry_run {
+        if !dry_run && runs.generation() == generation {
             *runs.last.lock() = Some(report.run(self.accounts.store().now()));
         }
         Ok(report)
@@ -483,9 +752,11 @@ impl WatchSync {
 
     /// `user`'s account on `server` and the sections synced there; `None`,
     /// with a note when it matters, when nothing is synced there.
+    #[allow(clippy::too_many_arguments)]
     async fn on_server(
         &self,
         user: LocalUserId,
+        generation: u64,
         link: &Link,
         server: &PlexSource,
         composite: &Composite,
@@ -541,7 +812,10 @@ impl WatchSync {
         }
         let plex = match link {
             Link::Owner => server.catalog.unrestricted(),
-            Link::Account(account) => match self.token_on(user, account, server, refreshed).await {
+            Link::Account(account) => match self
+                .token_on(user, generation, account, server, refreshed)
+                .await
+            {
                 Ok(token) => server.catalog.with_token(Some(token)),
                 Err(reason) => {
                     report
@@ -565,6 +839,7 @@ impl WatchSync {
     async fn token_on(
         &self,
         user: LocalUserId,
+        generation: u64,
         account: &AccountLink,
         server: &PlexSource,
         refreshed: &mut bool,
@@ -574,7 +849,7 @@ impl WatchSync {
             .await
             .map_err(|e| why(&server.name, &e))?;
         let no_access = || format!("the linked Plex account has no access to {}", server.name);
-        if let Some(token) = self.known_token(user, &machine) {
+        if let Some(token) = self.known_token(user, generation, &machine) {
             return Ok(token);
         }
         if *refreshed {
@@ -587,8 +862,13 @@ impl WatchSync {
                     .into_iter()
                     .filter_map(|r| Some((r.machine_id, r.access_token?)))
                     .collect();
-                self.access.lock().insert(user, tokens);
-                self.known_token(user, &machine).ok_or_else(no_access)
+                // Kept only under the link they were listed for.
+                if self.runs(user).generation() == generation {
+                    self.access
+                        .lock()
+                        .insert(user, (generation, tokens.clone()));
+                }
+                tokens.get(&machine).cloned().ok_or_else(no_access)
             }
             Err(e) => {
                 tracing::warn!(
@@ -601,11 +881,12 @@ impl WatchSync {
         }
     }
 
-    fn known_token(&self, user: LocalUserId, machine: &str) -> Option<String> {
+    fn known_token(&self, user: LocalUserId, generation: u64, machine: &str) -> Option<String> {
         self.access
             .lock()
             .get(&user)
-            .and_then(|tokens| tokens.get(machine).cloned())
+            .filter(|(listed_under, _)| *listed_under == generation)
+            .and_then(|(_, tokens)| tokens.get(machine).cloned())
     }
 
     /// The machine identifier of the PMS `plex` reaches, asked once.
@@ -691,16 +972,34 @@ impl WatchSync {
         principal: Principal,
         server: &PlexSource,
         on: OnServer,
-        rows: &[WatchRow],
+        read: Read<'_>,
         dry_run: bool,
         report: &mut Report,
     ) {
+        let rows = read.rows;
         // Only a local user links a Plex account (P7-06).
         let Principal::LocalUser(user) = principal else {
             return;
         };
         // The rules as they are now: they change at run time.
         let started = self.started.get();
+        let store = self.accounts.store();
+        let known = async {
+            let kept = store
+                .plex_sync_baseline(user, &server.id, read.stored.generation)
+                .await?;
+            let strangers = store.plex_sync_strangers(user, &server.id).await?;
+            Ok::<_, StoreError>((kept, strangers))
+        };
+        let (kept, mut strangers) = match known.await {
+            Ok(known) => known,
+            Err(e) => {
+                report
+                    .notes
+                    .push(format!("{} skipped: {e}", on.libraries.join(", ")));
+                return;
+            }
+        };
         let keys: HashSet<String> = on.sections.keys().cloned().collect();
         let plex = match on.plex.watch_states(Some(&keys)).await {
             Ok(plex) => plex,
@@ -715,6 +1014,12 @@ impl WatchSync {
             }
         };
         report.libraries += u32::try_from(on.libraries.len()).unwrap_or(u32::MAX);
+        // The rows as read, by their own IDs: a pull writes only over the
+        // row it was planned from.
+        let seen: HashMap<&str, &WatchRow> = rows
+            .iter()
+            .map(|row| (row.media_id.as_str(), row))
+            .collect();
         // Both sides in the server's own IDs: the rows of its items only.
         let rows: Vec<WatchRow> = rows
             .iter()
@@ -740,43 +1045,322 @@ impl WatchSync {
                 .copied()
                 .unwrap_or(SyncDirection::Off)
         };
-        let planned = plan(&rows, &plex, started, direction);
+        let runs = self.runs(user);
+        // No baseline: the first run on this server under this link. It
+        // takes nothing as cleared, as nothing was listed before. For a
+        // user from before baselines were kept (the upgrade to 0.21.2),
+        // what their account listed then is unknown: an old state here
+        // Plex lacks may be one Plex was told to forget, so it is not sent
+        // where Plex's state is taken too, at this run or later, until it
+        // changes here; this run only records the baseline. A link made
+        // since had nothing listed before it, and its history is sent.
+        let before = kept.as_ref().map_or_else(
+            || Listed {
+                since: read.stored.unknown.then_some(read.at),
+                ..Listed::default()
+            },
+            Listed::kept,
+        );
+        let planned = plan(&rows, &plex, &before, started, direction);
         report.skipped += planned.skipped;
+        // What the next run takes as listed now: what Plex listed, the
+        // clears not made (still to make, never to send back), and what
+        // Plex was told it has.
+        let mut listed_now: HashMap<String, ListedState> = plex
+            .iter()
+            .map(|w| {
+                let state = ListedState {
+                    watched: w.watched,
+                    position_ms: w.position_ms.and_then(|p| i64::try_from(p).ok()),
+                    plex_at: w.last_viewed_at,
+                };
+                (w.id.to_string(), state)
+            })
+            .collect();
+        let mut made: HashSet<MediaId> = HashSet::new();
         let by_id: HashMap<&MediaId, &PlexWatch> = plex.iter().map(|w| (&w.id, w)).collect();
-        for action in planned.actions {
-            let qualified = |id: &MediaId| ids::media(&server.id, id.clone());
-            let (line, pulled) = match &action {
-                Action::Pull { id } => {
-                    let w = by_id[id];
-                    let state = match (w.watched, w.position_ms) {
-                        (_, Some(p)) => format!("at {}", clock(p)),
-                        (true, None) => "watched".to_owned(),
-                        (false, None) => "unwatched".to_owned(),
-                    };
-                    (format!("{}: {state}", w.title), true)
-                }
-                Action::PushWatched { id } => (format!("{}: watched", qualified(id)), false),
-                Action::PushUnwatched { id } => (format!("{}: unwatched", qualified(id)), false),
-                Action::PushPosition { id, position_ms } => (
-                    format!("{}: at {}", qualified(id), clock(*position_ms)),
-                    false,
-                ),
-            };
-            if !dry_run
-                && let Err(e) = self
-                    .apply(principal, &server.id, &on.plex, &action, &by_id)
-                    .await
-            {
-                tracing::warn!(user = %user, item = line, error = %e, "Plex watch sync");
-                report.failed.push(format!("{line} ({e})"));
+        let described = |action: &Action| described(&server.id, action, &by_id);
+        // Clears first, each read by its key, so the guard counts only
+        // what Plex confirmed: a held clear is made at a later run.
+        let mut clears: HashMap<MediaId, Result<bool, String>> = HashMap::new();
+        let mut confirmed = Vec::new();
+        let mut candidates = 0;
+        for action in &planned.actions {
+            let Action::Clear { id } = action else {
                 continue;
+            };
+            candidates += 1;
+            let (line, _) = described(action);
+            let listed = by_id.get(id).copied();
+            match self
+                .checked(
+                    user,
+                    &server.id,
+                    &on.plex,
+                    action,
+                    listed,
+                    &read,
+                    &mut strangers,
+                    &line,
+                )
+                .await
+            {
+                Ok(_) => confirmed.push(id.clone()),
+                Err(failed) => {
+                    clears.insert(id.clone(), Err(failed));
+                }
             }
+        }
+        let unconfirmed = candidates - confirmed.len();
+        let collapsed = listing_collapsed(candidates, unconfirmed) && !confirmed.is_empty();
+        if collapsed {
+            tracing::warn!(
+                user = %user,
+                server = %server.id,
+                candidates,
+                unconfirmed,
+                "Plex watch sync: most items gone from Plex's listing are still watched or started there, or cannot be read; nothing is taken as unwatched this run"
+            );
+            report.notes.push(format!(
+                "{}: {candidates} items gone from Plex's listing, {unconfirmed} of them not confirmed unwatched by Plex; none taken as unwatched",
+                on.libraries.join(", ")
+            ));
+        } else if confirmed.len() > MAX_CLEARED {
+            let later = confirmed.len() - MAX_CLEARED;
+            tracing::info!(
+                user = %user,
+                server = %server.id,
+                confirmed = confirmed.len(),
+                later,
+                "Plex watch sync: more items unwatched in Plex than one run takes; the rest at the next runs"
+            );
+            report.notes.push(format!(
+                "{}: {later} more items unwatched in Plex are taken at the next runs",
+                on.libraries.join(", ")
+            ));
+        }
+        for (n, id) in confirmed.into_iter().enumerate() {
+            clears.insert(id, Ok(!collapsed && n < MAX_CLEARED));
+        }
+        for action in &planned.actions {
+            let (line, pulled) = described(action);
+            if let Action::Clear { id } = action {
+                match clears.remove(id) {
+                    Some(Ok(true)) => {}
+                    // Held: kept in the baseline, to be made later.
+                    Some(Ok(false)) => {
+                        report.skipped += 1;
+                        continue;
+                    }
+                    Some(Err(failed)) => {
+                        report.failed.push(failed);
+                        continue;
+                    }
+                    // Every clear was checked above.
+                    None => continue,
+                }
+            } else {
+                let listed = by_id.get(action.id()).copied();
+                match self
+                    .checked(
+                        user,
+                        &server.id,
+                        &on.plex,
+                        action,
+                        listed,
+                        &read,
+                        &mut strangers,
+                        &line,
+                    )
+                    .await
+                {
+                    // A listing that left out an item Plex has watched:
+                    // a scrobble would only add a play to its history.
+                    Ok(Some(there))
+                        if there.watched && matches!(action, Action::PushWatched { .. }) =>
+                    {
+                        report.skipped += 1;
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(failed) => {
+                        report.failed.push(failed);
+                        continue;
+                    }
+                }
+            }
+            if !dry_run && runs.generation() != read.generation {
+                report
+                    .notes
+                    .push("Stopped: the Plex link changed during the run".to_owned());
+                break;
+            }
+            if !dry_run {
+                match self
+                    .apply(principal, &server.id, &on.plex, action, &by_id, &seen)
+                    .await
+                {
+                    Ok(true) => {}
+                    // Changed here since it was read: the next run plans
+                    // it again, from both sides as they are then.
+                    Ok(false) => {
+                        report.skipped += 1;
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!(user = %user, item = line, error = %e, "Plex watch sync");
+                        report.failed.push(format!("{line} ({e})"));
+                        continue;
+                    }
+                }
+            }
+            made.insert(action.id().clone());
             if pulled {
                 report.pulled.push(line);
             } else {
                 report.pushed.push(line);
             }
         }
+        if dry_run {
+            return;
+        }
+        for action in &planned.actions {
+            let id = action.id().to_string();
+            let told = match action {
+                // As the baseline had it: only a listed item is cleared.
+                Action::Clear { .. } if !made.contains(action.id()) => Some(
+                    kept.as_ref()
+                        .and_then(|k| k.items.get(&id))
+                        .copied()
+                        .unwrap_or(TOLD_WATCHED),
+                ),
+                Action::PushWatched { .. } if made.contains(action.id()) => Some(TOLD_WATCHED),
+                Action::PushPosition { position_ms, .. } if made.contains(action.id()) => {
+                    Some(ListedState {
+                        watched: false,
+                        position_ms: i64::try_from(*position_ms).ok(),
+                        plex_at: None,
+                    })
+                }
+                _ => None,
+            };
+            if let Some(state) = told {
+                listed_now.insert(id, state);
+            }
+        }
+        let baseline = PlexBaseline {
+            read_at: read.at,
+            held_before: before.since,
+            items: listed_now,
+        };
+        // Kept only under the link the run began under, as it was read
+        // then: a relink since dropped the baselines and refuses this
+        // one, and so does a link made since (it may be another account
+        // than the one this run listed).
+        if let Err(e) = store
+            .replace_plex_sync_baseline(user, &server.id, read.stored, &baseline)
+            .await
+        {
+            tracing::warn!(user = %user, server = %server.id, error = %e, "cannot keep what Plex listed");
+            report.notes.push(format!(
+                "{}: what Plex listed could not be kept: {e}",
+                on.libraries.join(", ")
+            ));
+        }
+    }
+
+    /// What `action`'s key holds in Plex, checked before the action:
+    /// the item as Plex has it (`None` when there is nothing to compare,
+    /// and it was not asked), or, when neither side is to be written,
+    /// the report's line saying why. `listed` is the item as Plex listed
+    /// it, if it did.
+    ///
+    /// After a Plex rebuild the key can be another item's: neither side
+    /// is written. Looking at the item here moves its state to its new
+    /// key (`Watch::relink`). A clear is read by its key too, whatever
+    /// its ids: Plex must have it neither watched nor started, not merely
+    /// left out of a listing. So is a watch sent for an item the listing
+    /// left out: Plex may have it watched.
+    #[allow(clippy::too_many_arguments)]
+    async fn checked(
+        &self,
+        user: LocalUserId,
+        server: &str,
+        plex: &PlexCatalog,
+        action: &Action,
+        listed: Option<&PlexWatch>,
+        read: &Read<'_>,
+        strangers: &mut HashMap<String, Vec<String>>,
+        line: &str,
+    ) -> Result<Option<PlexWatch>, String> {
+        let store = self.accounts.store();
+        let clearing = matches!(action, Action::Clear { .. });
+        let unlisted_watch = listed.is_none() && matches!(action, Action::PushWatched { .. });
+        let key = ids::media(server, action.id().clone()).to_string();
+        let saved_for = read.ids.get(&key).map_or(&[][..], Vec::as_slice);
+        let local = action.id().to_string();
+        let strange = strangers.get(&local).cloned();
+        let there = if listed.is_some()
+            || clearing
+            || unlisted_watch
+            || !saved_for.is_empty()
+            || strange.is_some()
+        {
+            match held_by_key(plex, action.id(), listed).await {
+                Ok(there) => Some(there),
+                Err(e) => {
+                    tracing::warn!(user = %user, item = line, error = %e, "Plex watch sync");
+                    return Err(format!("{line} ({e})"));
+                }
+            }
+        } else {
+            // Nothing to compare: not asked.
+            None
+        };
+        let same = match &there {
+            None => true,
+            Some(None) => false,
+            Some(Some(w)) => same_item(saved_for, strange.as_deref(), &w.external_ids),
+        };
+        if same && strange.is_some() {
+            strangers.remove(&local);
+            if let Err(e) = store.forget_plex_sync_stranger(user, server, &local).await {
+                tracing::warn!(user = %user, item = line, error = %e, "Plex watch sync: cannot forget a key found to be another item's");
+            }
+        }
+        if !same {
+            let mut was = strange.unwrap_or_default();
+            was.extend(saved_for.iter().cloned());
+            was.sort();
+            was.dedup();
+            // Kept over a restart: a run that finds the key with no ids
+            // to tell by still knows it is another item's.
+            if !was.is_empty() {
+                if let Err(e) = store
+                    .set_plex_sync_stranger(user, server, &local, &was)
+                    .await
+                {
+                    tracing::warn!(user = %user, item = line, error = %e, "Plex watch sync: cannot keep a key found to be another item's");
+                }
+                strangers.insert(local, was);
+            }
+            tracing::info!(user = %user, item = line, "Plex watch sync: the key is another item's now");
+            return Err(format!("{line} (its Plex key is another item's now)"));
+        }
+        let there = there.flatten();
+        if clearing
+            && there
+                .as_ref()
+                .is_none_or(|w| w.watched || w.position_ms.is_some())
+        {
+            tracing::warn!(
+                user = %user,
+                item = line,
+                "Plex watch sync: left out of Plex's listing, but Plex still has it watched or started"
+            );
+            return Err(format!("{line} (Plex still has it watched or started)"));
+        }
+        Ok(there)
     }
 
     async fn apply(
@@ -786,7 +1370,8 @@ impl WatchSync {
         plex: &PlexCatalog,
         action: &Action,
         theirs: &HashMap<&MediaId, &PlexWatch>,
-    ) -> Result<(), SyncError> {
+        seen: &HashMap<&str, &WatchRow>,
+    ) -> Result<bool, SyncError> {
         match action {
             Action::Pull { id } => {
                 let w = theirs[id];
@@ -795,9 +1380,10 @@ impl WatchSync {
                     .show
                     .as_ref()
                     .map(|s| ids::media(server, s.clone()).to_string());
-                self.accounts
+                return Ok(self
+                    .accounts
                     .store()
-                    .save_watch_at(
+                    .save_watch_unless_changed(
                         principal,
                         WatchUpdate {
                             media_id: &media_id,
@@ -810,8 +1396,30 @@ impl WatchSync {
                             unhide: false,
                         },
                         w.last_viewed_at.unwrap_or(0),
+                        seen.get(media_id.as_str()).copied(),
                     )
-                    .await?;
+                    .await?);
+            }
+            Action::Clear { id } => {
+                let media_id = ids::media(server, id.clone()).to_string();
+                let store = self.accounts.store();
+                return Ok(store
+                    .save_watch_unless_changed(
+                        principal,
+                        WatchUpdate {
+                            media_id: &media_id,
+                            show_id: None,
+                            external_ids: &[],
+                            position_ms: None,
+                            duration_ms: None,
+                            watched: false,
+                            unhide: false,
+                        },
+                        // Plex says no time it was cleared: now.
+                        store.now(),
+                        seen.get(media_id.as_str()).copied(),
+                    )
+                    .await?);
             }
             Action::PushWatched { id } => plex.set_watched(id, true).await?,
             Action::PushUnwatched { id } => plex.set_watched(id, false).await?,
@@ -819,7 +1427,7 @@ impl WatchSync {
                 plex.set_position(id, *position_ms).await?;
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Run every linked user now, every interval and soon after their
@@ -843,7 +1451,7 @@ impl WatchSync {
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 };
-                match sync.accounts.link(user) {
+                match sync.accounts.link(user).await {
                     Ok(Some(_)) => sync.follow(user, changes.resubscribe()),
                     Ok(None) => sync.unfollow(user),
                     Err(e) => tracing::warn!(user = %user, error = %e, "cannot read a Plex link"),
@@ -887,6 +1495,8 @@ impl WatchSync {
         changes: tokio::sync::broadcast::Receiver<WatchChange>,
     ) {
         self.forget_access(user);
+        // A run still going under another link stops, and keeps nothing.
+        self.runs(user).relinked();
         let sync = self.clone();
         let task = tokio::spawn(async move {
             let principal = Principal::LocalUser(user);
@@ -905,6 +1515,7 @@ impl WatchSync {
             task.abort();
         }
         self.forget_access(user);
+        self.runs(user).relinked();
         *self.runs(user).last.lock() = None;
     }
 
@@ -1185,6 +1796,141 @@ mod tests {
         );
     }
 
+    /// A pull planned on the rows read before Plex answered does not
+    /// overwrite a state saved here while it waited: the next run plans
+    /// again from both.
+    #[tokio::test]
+    async fn a_pull_does_not_overwrite_a_state_saved_since_the_plan() {
+        let dir = spoolframe_test_dir::TestDir::new("spoolframe-sync-pull-race").await;
+        let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
+        let alice = store
+            .add_user("alice", None, "phc", spoolframe_types::Role::Consumer)
+            .await
+            .unwrap();
+        let principal = Principal::LocalUser(alice);
+        let sync = WatchSync::new(
+            Arc::default(),
+            accounts_at(&dir, store.clone()),
+            STARTED,
+            STARTED,
+        );
+        let film = id(MediaKind::Movie, "7");
+        let media_id = ids::media("plex", film.clone()).to_string();
+        let save = |position_ms: i64, at: i64| {
+            let (store, media_id) = (store.clone(), media_id.clone());
+            async move {
+                let update = WatchUpdate {
+                    media_id: &media_id,
+                    show_id: None,
+                    external_ids: &[],
+                    position_ms: Some(position_ms),
+                    duration_ms: Some(3_600_000),
+                    watched: false,
+                    unhide: false,
+                };
+                store.save_watch_at(principal, update, at).await.unwrap();
+            }
+        };
+        // What the run read, older than Plex's: a pull is planned.
+        save(600_000, 100).await;
+        let planned = store.all_watch(principal).await.unwrap();
+        let seen = HashMap::from([(media_id.as_str(), &planned[0])]);
+        // The player saves while the run waits on Plex.
+        save(1_800_000, 300).await;
+        let there = plex(&film, false, Some(900_000), 200);
+        let theirs = HashMap::from([(&film, &there)]);
+        let pms = PlexCatalog::new("http://127.0.0.1:9".parse().unwrap(), None).unwrap();
+        let _ = sync
+            .apply(
+                principal,
+                "plex",
+                &pms,
+                &Action::Pull { id: film.clone() },
+                &theirs,
+                &seen,
+            )
+            .await;
+        let rows = store.all_watch(principal).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].position_ms, rows[0].updated_at),
+            (Some(1_800_000), 300)
+        );
+    }
+
+    /// A clear taken from Plex leaves the item unwatched with no position,
+    /// and is a state the next plan leaves alone.
+    #[tokio::test]
+    async fn a_clear_taken_from_plex_is_unwatched_with_no_position() {
+        let dir = spoolframe_test_dir::TestDir::new("spoolframe-sync-clear").await;
+        let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
+        let alice = store
+            .add_user("alice", None, "phc", spoolframe_types::Role::Consumer)
+            .await
+            .unwrap();
+        let principal = Principal::LocalUser(alice);
+        let sync = WatchSync::new(
+            Arc::default(),
+            accounts_at(&dir, store.clone()),
+            STARTED,
+            STARTED,
+        );
+        let film = id(MediaKind::Movie, "7");
+        let media_id = ids::media("plex", film.clone()).to_string();
+        let update = WatchUpdate {
+            media_id: &media_id,
+            show_id: None,
+            external_ids: &[],
+            position_ms: Some(3_300_000),
+            duration_ms: Some(3_600_000),
+            watched: true,
+            unhide: false,
+        };
+        store.save_watch_at(principal, update, 50).await.unwrap();
+        let planned = store.all_watch(principal).await.unwrap();
+        let seen = HashMap::from([(media_id.as_str(), &planned[0])]);
+        let pms = PlexCatalog::new("http://127.0.0.1:9".parse().unwrap(), None).unwrap();
+        let cleared = Action::Clear { id: film.clone() };
+        let written = sync
+            .apply(principal, "plex", &pms, &cleared, &HashMap::new(), &seen)
+            .await
+            .unwrap();
+        assert!(written);
+        let rows = store.all_watch(principal).await.unwrap();
+        assert_eq!(
+            (rows[0].watched, rows[0].position_ms, rows[0].duration_ms),
+            (false, None, Some(3_600_000))
+        );
+        let local = [WatchRow {
+            media_id: film.to_string(),
+            ..rows[0].clone()
+        }];
+        assert!(both(&local, &[], STARTED).is_empty());
+    }
+
+    /// A state saved with a legacy agent's id is the same item's as Plex's
+    /// current agents list it: the ids are compared in one form.
+    #[test]
+    fn a_legacy_agent_s_id_is_the_same_item_as_its_current_form() {
+        let there = [
+            "plex://movie/5d776c85fb0d55001f589f07".to_owned(),
+            "imdb://tt0111161".to_owned(),
+        ];
+        let saved = ["com.plexapp.agents.imdb://tt0111161?lang=en".to_owned()];
+        assert!(same_item(&saved, None, &there));
+    }
+
+    /// A legacy episode id that names its show with the episode as a
+    /// fragment is that episode: another episode of the show under its
+    /// key is another item.
+    #[test]
+    fn two_episodes_of_one_show_are_not_the_same_item() {
+        let saved = ["com.plexapp.agents.thetvdb://121361?lang=en#s1e2".to_owned()];
+        let other = ["com.plexapp.agents.thetvdb://121361?lang=en#s1e3".to_owned()];
+        assert!(!same_item(&saved, None, &other));
+        assert!(same_item(&saved, None, &["tvdb://121361#s1e2".to_owned()]));
+    }
+
     fn id(kind: MediaKind, key: &str) -> MediaId {
         MediaId::new(Namespace::Plex, kind, key).unwrap()
     }
@@ -1220,7 +1966,10 @@ mod tests {
 
     /// PX-04's plan: both ways, for everything.
     fn both(rows: &[WatchRow], plex: &[PlexWatch], started: Duration) -> Vec<Action> {
-        plan(rows, plex, started, |_| SyncDirection::Both).actions
+        plan(rows, plex, &Listed::default(), started, |_| {
+            SyncDirection::Both
+        })
+        .actions
     }
 
     #[test]
@@ -1230,6 +1979,7 @@ mod tests {
         let planned = plan(
             &[row(&e, true, None, 10), row(&m, false, Some(600_000), 10)],
             &[plex(&e, true, None, 50), plex(&m, false, Some(610_000), 50)],
+            &Listed::default(),
             STARTED,
             |_| SyncDirection::Both,
         );
@@ -1349,6 +2099,204 @@ mod tests {
         );
     }
 
+    /// A play finished here keeps the position it finished at, with
+    /// watched: Plex is told it was watched, not where it stopped.
+    #[test]
+    fn a_play_finished_here_is_sent_as_watched() {
+        let e = episode("1");
+        assert_eq!(
+            both(&[row(&e, true, Some(3_300_000), 30)], &[], STARTED),
+            [Action::PushWatched { id: e.clone() }]
+        );
+        assert_eq!(
+            both(
+                &[row(&e, true, Some(3_300_000), 30)],
+                &[plex(&e, false, Some(1_200_000), 20)],
+                STARTED
+            ),
+            [Action::PushWatched { id: e }]
+        );
+    }
+
+    /// Plex holds a play finished here only as the position it finished
+    /// at (sent as progress before), as of no later than the finish: it
+    /// is told it was watched.
+    #[test]
+    fn a_finish_plex_has_only_as_a_position_is_sent_as_watched() {
+        let e = episode("1");
+        assert_eq!(
+            both(
+                &[row(&e, true, Some(3_300_000), 30)],
+                &[plex(&e, false, Some(3_300_000), 30)],
+                STARTED
+            ),
+            [Action::PushWatched { id: e }]
+        );
+    }
+
+    /// 0.21.1 sent a finish here to Plex as progress, which Plex keeps as
+    /// a position with its `lastViewedAt` at the push: later than the
+    /// finish. That is the finish, not a newer resume in Plex: it is never
+    /// pulled back as unwatched and in progress. Plex is told it was
+    /// watched where Spoolframe's state is sent, and From Plex leaves it.
+    #[test]
+    fn a_finish_plex_holds_as_a_later_position_is_never_pulled_back() {
+        let e = episode("1");
+        let rows = [row(&e, true, Some(3_300_000), 100)];
+        let there = [plex(&e, false, Some(3_310_000), 200)];
+        let way = |way: SyncDirection| plan(&rows, &there, &Listed::default(), STARTED, |_| way);
+        assert_eq!(
+            both(&rows, &there, STARTED),
+            [Action::PushWatched { id: e.clone() }]
+        );
+        assert_eq!(
+            way(SyncDirection::ToPlex).actions,
+            [Action::PushWatched { id: e.clone() }]
+        );
+        assert!(way(SyncDirection::FromPlex).actions.is_empty());
+    }
+
+    /// Finished here, past the threshold with a position kept, and Plex
+    /// has it watched with no offset (what a scrobble leaves): nothing
+    /// is sent, or each run would add a play to Plex's history.
+    #[test]
+    fn a_finish_plex_has_as_watched_is_not_sent_again() {
+        let e = episode("1");
+        let rows = [row(&e, true, Some(3_300_000), 200)];
+        let there = [plex(&e, true, None, 100)];
+        assert!(both(&rows, &there, STARTED).is_empty());
+        assert!(
+            plan(&rows, &there, &Listed::default(), STARTED, |_| {
+                SyncDirection::ToPlex
+            })
+            .actions
+            .is_empty()
+        );
+    }
+
+    /// Watched here and in Plex, then marked unwatched in Plex: it is no
+    /// longer listed there, and the next run takes that, rather than
+    /// sending the old state back.
+    #[test]
+    fn marked_unwatched_in_plex_is_taken_not_sent_back() {
+        let e = episode("1");
+        let m = id(MediaKind::Movie, "2");
+        let before = Listed {
+            at: 100,
+            ids: HashSet::from([e.clone(), m.clone()]),
+            since: None,
+            told: HashSet::new(),
+        };
+        let rows = [row(&e, true, None, 50), row(&m, false, Some(600_000), 50)];
+        assert_eq!(
+            plan(&rows, &[], &before, STARTED, |_| SyncDirection::Both).actions,
+            [
+                Action::Clear { id: e.clone() },
+                Action::Clear { id: m.clone() }
+            ]
+        );
+        assert_eq!(
+            plan(&rows, &[], &before, STARTED, |_| SyncDirection::FromPlex).actions,
+            [
+                Action::Clear { id: e.clone() },
+                Action::Clear { id: m.clone() }
+            ]
+        );
+        // To Plex: Spoolframe's state is sent, as before.
+        assert_eq!(
+            plan(&rows[..1], &[], &before, STARTED, |_| SyncDirection::ToPlex).actions,
+            [Action::PushWatched { id: e.clone() }]
+        );
+        // Changed here since that run: the newer state is sent.
+        assert_eq!(
+            both(&[row(&e, true, None, 150)], &[], STARTED),
+            plan(&[row(&e, true, None, 150)], &[], &before, STARTED, |_| {
+                SyncDirection::Both
+            })
+            .actions
+        );
+        // Never listed: Spoolframe's alone, sent.
+        assert_eq!(
+            plan(
+                &rows[..1],
+                &[],
+                &Listed {
+                    at: 100,
+                    ids: HashSet::new(),
+                    since: None,
+                    told: HashSet::new(),
+                },
+                STARTED,
+                |_| { SyncDirection::Both }
+            )
+            .actions,
+            [Action::PushWatched { id: e }]
+        );
+    }
+
+    /// A push Plex acknowledged is kept in the baseline with no time of
+    /// Plex's. Plex may not have kept it: until a listing has shown it,
+    /// its absence is no unwatch there, and it is never cleared here. It
+    /// is sent again where Spoolframe's state is sent.
+    #[test]
+    fn a_push_no_listing_has_shown_is_never_cleared() {
+        let (told, listed) = (episode("1"), episode("2"));
+        let baseline = PlexBaseline {
+            read_at: 100,
+            held_before: None,
+            items: HashMap::from([
+                (told.to_string(), TOLD_WATCHED),
+                (
+                    listed.to_string(),
+                    ListedState {
+                        plex_at: Some(90),
+                        ..TOLD_WATCHED
+                    },
+                ),
+            ]),
+        };
+        let before = Listed::kept(&baseline);
+        let rows = [row(&told, true, None, 50), row(&listed, true, None, 50)];
+        let way = |way: SyncDirection| plan(&rows, &[], &before, STARTED, |_| way).actions;
+        assert_eq!(
+            way(SyncDirection::Both),
+            [
+                Action::PushWatched { id: told.clone() },
+                Action::Clear { id: listed.clone() }
+            ]
+        );
+        assert_eq!(
+            way(SyncDirection::FromPlex),
+            [Action::Clear { id: listed.clone() }]
+        );
+    }
+
+    /// Where what the account listed before is unknown (a user from
+    /// before baselines were kept), a state here from before the first
+    /// run that Plex lacks is not sent where Plex's state is taken too (it
+    /// may have been marked unwatched there). One newer is; To Plex sends
+    /// Spoolframe's state whatever Plex did.
+    #[test]
+    fn old_state_plex_lacks_is_not_sent_when_what_was_listed_is_unknown() {
+        let (old, new) = (episode("1"), episode("2"));
+        let rows = [row(&old, true, None, 50), row(&new, true, None, 150)];
+        let unknown = Listed {
+            since: Some(100),
+            ..Listed::default()
+        };
+        assert_eq!(
+            plan(&rows, &[], &unknown, STARTED, |_| SyncDirection::Both).actions,
+            [Action::PushWatched { id: new.clone() }]
+        );
+        assert_eq!(
+            plan(&rows, &[], &unknown, STARTED, |_| SyncDirection::ToPlex).actions,
+            [
+                Action::PushWatched { id: old },
+                Action::PushWatched { id: new }
+            ]
+        );
+    }
+
     /// Four items, each needing one thing: a pull of what only Plex has
     /// (1), a pull of a newer Plex state (2), a push of what only
     /// Spoolframe has (3), and a push of a newer Spoolframe state (4).
@@ -1371,7 +2319,9 @@ mod tests {
     #[test]
     fn from_plex_only_pulls_and_never_writes_to_plex() {
         let (rows, theirs) = four();
-        let planned = plan(&rows, &theirs, STARTED, |_| SyncDirection::FromPlex);
+        let planned = plan(&rows, &theirs, &Listed::default(), STARTED, |_| {
+            SyncDirection::FromPlex
+        });
         assert_eq!(
             planned.actions,
             [
@@ -1385,7 +2335,9 @@ mod tests {
     #[test]
     fn to_plex_only_pushes_and_never_writes_to_spoolframe() {
         let (rows, theirs) = four();
-        let planned = plan(&rows, &theirs, STARTED, |_| SyncDirection::ToPlex);
+        let planned = plan(&rows, &theirs, &Listed::default(), STARTED, |_| {
+            SyncDirection::ToPlex
+        });
         assert_eq!(
             planned.actions,
             [
@@ -1400,7 +2352,9 @@ mod tests {
     fn off_does_neither_and_is_not_counted() {
         let (rows, theirs) = four();
         assert_eq!(
-            plan(&rows, &theirs, STARTED, |_| SyncDirection::Off),
+            plan(&rows, &theirs, &Listed::default(), STARTED, |_| {
+                SyncDirection::Off
+            }),
             Plan::default()
         );
     }
@@ -1411,9 +2365,11 @@ mod tests {
         assert_eq!(both(&rows, &theirs, STARTED).len(), 4);
         // Episodes 1 and 3 in a library synced from Plex, 2 and 4 in one
         // synced to it.
-        let mixed = plan(&rows, &theirs, STARTED, |id| match id.key() {
-            "1" | "3" => SyncDirection::FromPlex,
-            _ => SyncDirection::ToPlex,
+        let mixed = plan(&rows, &theirs, &Listed::default(), STARTED, |id| {
+            match id.key() {
+                "1" | "3" => SyncDirection::FromPlex,
+                _ => SyncDirection::ToPlex,
+            }
         });
         assert_eq!(
             mixed.actions,

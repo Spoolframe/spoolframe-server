@@ -3794,7 +3794,7 @@ impl ClientProtocol {
                 let Some(accounts) = &self.services.plex_accounts else {
                     return Ok(Reply::PlexLink { link: None });
                 };
-                let link = accounts.link(user.user).map_err(internal)?;
+                let link = accounts.link(user.user).await.map_err(internal)?;
                 let sync = match (&self.services.plex_sync, &link) {
                     (Some(sync), Some(_)) => sync.status(user.user),
                     _ => (None, false),

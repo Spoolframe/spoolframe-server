@@ -1,7 +1,7 @@
 {
     "MediaContainer": {
         "size": 2,
-        "totalSize": 128,
+        "totalSize": 2,
         "offset": 0,
         "allowSync": true,
         "art": "/:/resources/movie-fanart.jpg",

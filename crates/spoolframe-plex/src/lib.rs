@@ -48,6 +48,7 @@ use url::Url;
 
 pub use crate::changes::{Changes, Stamp, Stamped, Tag, TagKind};
 pub use crate::check::{Failures, LibraryPaths, Scope};
+pub use crate::convert::normalized_guid;
 pub use crate::kept::{KEPT_FOR as ITEMS_KEPT_FOR, KeptItems};
 pub use crate::listen::{EventCounts, EventStats, KeptLink, Listener, StreamTarget};
 pub use crate::paths::{PathMap, PathMapping};

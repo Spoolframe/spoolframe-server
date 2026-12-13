@@ -276,6 +276,61 @@ pub fn external_ids(m: &Metadata) -> Vec<String> {
         .collect()
 }
 
+/// `guid` as the current agents write it, so ids from before and after a
+/// library's move off Plex's legacy agents compare equal: the legacy
+/// `com.plexapp.agents.imdb://tt0111161?lang=en` is `imdb://tt0111161`,
+/// `…themoviedb://` is `tmdb://` and `…thetvdb://` is `tvdb://`. A legacy
+/// episode's id names its show, season and number
+/// (`…thetvdb://121361/1/2?lang=en`), or its show with the episode as a
+/// fragment (`…thetvdb://121361?lang=en#s1e2`), and is written as an
+/// episode is matched by its show (`tvdb://121361#s1e2`,
+/// `spoolframe_catalog::episode_ids`): never as the show's own id. Any
+/// other id is returned as it is.
+pub fn normalized_guid(guid: &str) -> String {
+    let Some((agent, rest)) = guid
+        .strip_prefix("com.plexapp.agents.")
+        .and_then(|g| g.split_once("://"))
+    else {
+        return guid.to_owned();
+    };
+    let scheme = match agent {
+        "imdb" => "imdb",
+        "themoviedb" | "tmdb" => "tmdb",
+        "thetvdb" | "tvdb" => "tvdb",
+        _ => return guid.to_owned(),
+    };
+    // The fragment comes after the query (`…://121361?lang=en#s1e2`).
+    let (rest, fragment) = match rest.split_once('#') {
+        Some((rest, fragment)) => (rest, Some(fragment)),
+        None => (rest, None),
+    };
+    let path = rest.split_once('?').map_or(rest, |(path, _)| path);
+    let parts: Vec<&str> = path.split('/').collect();
+    let number = |s: &str| s.parse::<u32>().ok();
+    match (parts.as_slice(), fragment) {
+        ([id], None) if !id.is_empty() => format!("{scheme}://{id}"),
+        // A show with its episode as the fragment: the episode, never the
+        // show's own id.
+        ([show], Some(fragment)) if !show.is_empty() && !fragment.is_empty() => {
+            let episode = fragment
+                .strip_prefix('s')
+                .and_then(|f| f.split_once('e'))
+                .and_then(|(season, episode)| Some((number(season)?, number(episode)?)));
+            match episode {
+                Some((season, episode)) => format!("{scheme}://{show}#s{season}e{episode}"),
+                None => format!("{scheme}://{show}#{fragment}"),
+            }
+        }
+        ([show, season, episode], None) if !show.is_empty() => {
+            match (number(season), number(episode)) {
+                (Some(season), Some(episode)) => format!("{scheme}://{show}#s{season}e{episode}"),
+                _ => guid.to_owned(),
+            }
+        }
+        _ => guid.to_owned(),
+    }
+}
+
 /// The item's intros and credits, in order of start. Plex's other marker
 /// types (`commercial`) are left out, and so is a marker that cannot be
 /// read or that does not end after it starts: the item is whole without
@@ -1065,6 +1120,65 @@ mod tests {
                 "tvdb://4670"
             ]
         );
+    }
+
+    /// A legacy agent's id is the current agents' form of it, so an item
+    /// moved off the legacy agents still has an id in common with what
+    /// was saved before.
+    #[test]
+    fn a_legacy_agent_s_id_is_normalized_to_the_current_form() {
+        for (legacy, current) in [
+            (
+                "com.plexapp.agents.imdb://tt0111161?lang=en",
+                "imdb://tt0111161",
+            ),
+            ("com.plexapp.agents.themoviedb://278?lang=en", "tmdb://278"),
+            (
+                "com.plexapp.agents.thetvdb://121361?lang=en",
+                "tvdb://121361",
+            ),
+            (
+                "com.plexapp.agents.thetvdb://121361/1/2?lang=en",
+                "tvdb://121361#s1e2",
+            ),
+            (
+                "com.plexapp.agents.themoviedb://1399/3/9",
+                "tmdb://1399#s3e9",
+            ),
+        ] {
+            assert_eq!(normalized_guid(legacy), current, "{legacy}");
+        }
+    }
+
+    /// A legacy episode's id may name its show with the episode as a
+    /// fragment. The fragment is the episode: it is kept, so it is never
+    /// the show's id, nor another episode's of that show.
+    #[test]
+    fn a_legacy_episode_named_by_a_fragment_keeps_its_episode() {
+        let s1e2 = normalized_guid("com.plexapp.agents.thetvdb://121361?lang=en#s1e2");
+        assert_eq!(s1e2, "tvdb://121361#s1e2");
+        assert_eq!(
+            normalized_guid("com.plexapp.agents.thetvdb://121361/1/2?lang=en"),
+            s1e2
+        );
+        assert_ne!(
+            normalized_guid("com.plexapp.agents.thetvdb://121361?lang=en#s1e3"),
+            s1e2
+        );
+    }
+
+    #[test]
+    fn current_and_unknown_ids_are_left_as_they_are() {
+        for id in [
+            "plex://movie/5d776c85fb0d55001f589f07",
+            "imdb://tt5503688",
+            "tmdb://1396#s1e2",
+            "com.plexapp.agents.hama://anidb-123?lang=en",
+            "com.plexapp.agents.thetvdb://121361/specials?lang=en",
+            "com.plexapp.agents.imdb://",
+        ] {
+            assert_eq!(normalized_guid(id), id);
+        }
     }
 
     fn at(secs: u64) -> Option<std::time::SystemTime> {

@@ -280,14 +280,10 @@ async fn an_admin_unlinks_a_user_but_cannot_link_one() {
 
 #[tokio::test]
 async fn plex_tv_out_of_reach_is_unavailable_and_links_nothing() {
-    // A port nothing listens on.
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Held to the end, so no other test's server takes the port.
+    let plex_tv = crate::support::Refusing::bound();
     let wizard = Wizard {
-        plex_tv: format!("http://127.0.0.1:{port}").parse().unwrap(),
+        plex_tv: plex_tv.url().parse().unwrap(),
         ..Wizard::default()
     };
     let (addr, dir) = served_with("plex-link-down", "", wizard).await;

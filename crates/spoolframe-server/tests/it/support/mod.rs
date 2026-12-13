@@ -2622,6 +2622,25 @@ pub fn free_port() -> u16 {
         .port()
 }
 
+/// An address that refuses connections for as long as this is kept: a
+/// socket bound to it that never listens. Held, the port is not handed
+/// to another test's server, as one let go at once can be.
+pub struct Refusing(tokio::net::TcpSocket);
+
+impl Refusing {
+    pub fn bound() -> Self {
+        // Without SO_REUSEADDR (tokio's `TcpSocket` leaves it off), no
+        // other socket can bind the port while this one holds it.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        Self(socket)
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://{}", self.0.local_addr().unwrap())
+    }
+}
+
 /// A port that was just free: nothing is listening on it.
 pub fn closed_port_url() -> String {
     format!("http://127.0.0.1:{}", free_port())
