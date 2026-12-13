@@ -1,5 +1,176 @@
 # Changelog
 
+## 0.21.2 (2026-12-11)
+
+- Security, server: fixes in OIDC sign-in, the MCP endpoint and subtitle
+  downloads. Update.
+- Changed, server: `/mcp` answers only a `Host` that is
+  `admin.public_url`'s host, the listener's address or `localhost`,
+  behind a reverse proxy too: the proxy must pass on the public URL's
+  host.
+- Changed, server: `/mcp` refuses a browser-based MCP client whose
+  origin is neither the web UI's nor `https://claude.ai`. Native clients
+  (no `Origin`) are not affected.
+- Changed, server: confirming a recent sign-in through a sign-in
+  provider needs the provider to send `auth_time` in its ID token. With
+  Google, confirm with a password or a passkey instead.
+- Changed, server: a password change also ends your MCP connections;
+  connect the apps again. At upgrade, the MCP connections of disabled
+  users, and those made before their user's last password change, end.
+- Changed, server: enabling a disabled user no longer brings back their
+  MCP connections; they connect their apps again.
+- Changed, server: the optimized-version pool (`optimized.dir`) and the
+  downloads area (`downloads.dir`) each keep an empty
+  `.spoolframe-owned` file in their directory. The server refuses to
+  start when either directory is not empty and has no such file, unless
+  it recognises the folder as its own: an optimized version's or a
+  download's file is in it, or its `making` folder holds only files the
+  server writes there. An existing pool and downloads area, the default
+  `<optimized.dir>/downloads` included, are recognised and marked at
+  the first start. If the server refuses a directory, set the setting
+  to a new or empty directory, or, if the directory is this server's
+  own, create the empty file `.spoolframe-owned` in it.
+- Changed, server: `setupStepDone` answers `INVALID_INPUT` for a step id
+  the wizard does not have. The step ids are `SETUP_STEPS`, new in the
+  admin API crate.
+- Changed, server: with more than one sign-in provider, a provider whose
+  discovery document does not advertise
+  `authorization_response_iss_parameter_supported` sends the browser
+  back to `<public_url>/auth/oidc/callback/<key>`, its key the provider's
+  name in lower case with each run of other characters one `-`.
+  Register that address as a redirect URI at such a provider; the server
+  logs it at start, and Settings > Sign-in providers shows it. A single
+  provider, and providers that advertise it, keep
+  `<public_url>/auth/oidc/callback`.
+- Security, server: a runtime setting names an environment variable
+  (`${SF_ENV_…}`) only where a credential goes: an OIDC provider's
+  `client_secret`, OpenSubtitles' username and password, SubDL's API
+  key and the OTLP headers. Elsewhere the settings API refuses it:
+  references are taken only at credential settings. A runtime layer
+  that already has one elsewhere stops the start with an error naming
+  the key and `runtime.ucl`: remove that line, or set the value in the
+  config file. The forms the web UI wrote for the subtitle sites'
+  secrets load as before.
+- Security, server: a new password, a password removed or reset, a
+  disable, signing out everywhere else, or leaving ends the user's
+  OAuth grants (MCP apps) as it ends their sessions. A disable used to
+  hide them only while it lasted, and an app's code could still be
+  traded during it.
+- Security, server: `config show` no longer prints the config file's
+  value of a secret where a runtime value overrides it (`subdl.api_key`,
+  `opensubtitles.password`, the OTLP headers, a provider's
+  `client_secret`).
+- Security, server: the optimized-version pool removes at start only
+  the files it named (an id of 32 hex digits, then `.mkv`): a folder
+  that holds anything else keeps it. `optimized.*` and `downloads.*`
+  now need a recent sign-in to change, as the folders the server
+  removes files from.
+- Security, server: MCP tools read the library as the user's apps do:
+  a source narrowed away from a user is hidden from their MCP apps too
+  (search, items, recent, watch history).
+- Security, server: MCP's read tools change nothing. Listing playlists
+  no longer makes the built-in ones, reading a playlist no longer
+  rewrites or drops its moved or gone entries, and reading an item no
+  longer moves its watch records; the apps still do this upkeep. An
+  MCP-only user sees Liked and All once an app has listed playlists.
+- Security, server: the runtime layer is read with UCL macros
+  (`.include` and the rest) off; the config file still takes them.
+- Fixed, server: an OIDC client secret pasted in the web UI is used at
+  sign-in. Since 0.21.0 it is kept encrypted, and sign-in read it as
+  text and found none. Secret files are now read off the async
+  threads.
+- Fixed, server: OpenSubtitles can be given an account from Settings.
+  The username and password are saved one at a time, and the first
+  was refused without the other; half an account now counts as none,
+  with a warning in the log at start and when settings change, until
+  both are set.
+- Fixed, server: a setup wizard step confirmed while a setting was
+  saved no longer loses one of the two changes.
+- Fixed, server: Plex media files are looked for on the blocking pool,
+  at playback, in the item views and in the path check, and a
+  download's file is opened there for each read. ffmpeg, ffprobe and
+  the OCR and subtitle-sync tools are started there too, with their
+  sandbox prepared (a transcode's first run, still started where its
+  caller is synchronous, hands the thread's other tasks on while it
+  starts). A slow or stalled mount, or a slow start, held a server
+  thread and every task queued on it before.
+- Fixed, server: the Plex watch sync takes an item marked unwatched in
+  Plex as unwatched here (in Both and From Plex), instead of sending it
+  back as watched. A listing from Plex that is not whole clears nothing.
+- Fixed, server: a play finished here is sent to Plex as watched and
+  never taken back as in progress; a Plex sync pull no longer
+  overwrites a watch state saved while the run waited on Plex.
+- Fixed, server: after a Plex library rebuild gives an item's key to
+  another item, the Plex sync writes neither side for that key, and a
+  playlist entry follows its own item rather than the key. A key that
+  now holds an item of another kind no longer fails its playlist's
+  page.
+- Fixed, server: a personal Plex link that cannot be read stops that
+  user's Plex sync with "link the account again", and no one else's;
+  it no longer falls back to the owner's link.
+- Migration 0072 keeps, per user and Plex server, what Plex listed at
+  the Plex sync's last run, each user's link generation, and the keys
+  found to hold another item. An existing user's first sync after the
+  upgrade clears nothing and sends no older state that only Spoolframe
+  has where the library also takes Plex's state.
+- Fixed, server: playlist artwork follows the libraries shared with
+  each viewer. A playlist entry whose item moved to a library one
+  viewer cannot see stays in the playlist for everyone.
+- Fixed, server: a playlist cover's file is no longer deleted while
+  another playlist is being given the same picture; cover uploads are
+  taken in a few at a time.
+- Fixed, server: library sharing is applied to every item a viewer is
+  served.
+- Fixed, relay: the relay keeps one connection to the main server, and
+  a brief database error on the main server no longer signs devices
+  off the relay. `relay run` ends with an error when its relay server
+  stops, so its unit restarts it.
+- Fixed, server and relay: a key file (`relay.key`, `endpoint.key`,
+  `server.id`) is written whole before it takes its name, so a write
+  cut short no longer stops the next start.
+- Fixed, SDK: a profile takes on a download another profile made on the
+  device only once the server lets it download the item; deleting a
+  download no longer loses another profile's hold or an offline watch
+  written meanwhile.
+- Fixed, SDK: profiles with a PIN stay locked offline when the lock
+  record can't be read; a PIN changed meanwhile opens nothing.
+- Fixed, SDK: each session reads only its own cached catalog.
+- Changed, SDK: after a resume or a new sign-in, the catalog cache
+  starts empty, so the first screens load from the server.
+- Fixed, SDK and FFI: a cancelled or dropped device sign-in wait keeps
+  no session or profile on the device, and signing out always takes
+  the profile off the device. `FileStorage` can be given to
+  `SpoolClient.open` on Android.
+- Fixed, SDK: log lines and errors no longer include credentials.
+- Fixed, server: a stop saves where playback stopped. Before, a play
+  under about 10 s, or the last stretch of a longer one, could resume
+  up to 10 s early. Every app gets this with the server.
+- Fixed, SDK: an automatic quality change no longer moves the saved
+  position back to where the player was when it began.
+- Changed, server: a conversion starts playing sooner, most of all a
+  tone-mapped 4K HDR film on an AMD card.
+- Changed, SDK: a seek in direct play starts playing sooner.
+- Added, SDK and FFI: `SpoolClient.open` and `openFiles` take an
+  optional `trace`, a `TraceContextSource` the app implements. It is
+  asked on the thread that calls into the core, as the call starts, so
+  each request carries the span current where the app made the call (a
+  `ThreadLocal`, a task-local) as a W3C `traceparent`, and the server's
+  span is its child. The core's background work sends no trace. A value
+  that is not a valid traceparent, or a source that throws, sends no
+  trace. Existing calls compile unchanged. The SDK now asks its
+  `TraceSource` before it takes a playback's revision lock. A
+  playback's start, seek, track or quality change, restart and close
+  carry the trace too. The SDK's new `CallScope` holds what an embedder
+  knew as an app's call started, for the tasks the SDK runs for that
+  call.
+- Added, FFI: `setLogSink(sink, filter)` hands the core's log lines at
+  `filter` or above to a `LogSink` the app implements, so an Android
+  app can show them. Only the Spoolframe crates' lines are handed over,
+  on a thread of the core's own, with no secret in them: relay and
+  lookup URLs lose their user, password and query, and an unexpected
+  reply is named, not printed. A sink that throws loses that line only.
+  Once per process.
+
 ## 0.21.1 (2026-12-09)
 
 - Security, server: p521 goes from 0.14.0 to 0.14.1 (RUSTSEC-2026-0662,
