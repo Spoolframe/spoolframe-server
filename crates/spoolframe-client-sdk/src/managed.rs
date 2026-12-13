@@ -456,6 +456,13 @@ struct State {
     /// Where the viewer last was: reported, sought to, or where a subtitle
     /// change restarted the encode. A resume starts there.
     position: Option<Duration>,
+    /// One more each time the player says where it is
+    /// ([`ManagedPlayback::set_state`], [`ManagedPlayback::report_position`]).
+    /// A re-plan that took `position` before its answer came puts it back
+    /// only if this has not moved since ([`State::replanned_at`]): one
+    /// that put back the place it began at undid what the player said
+    /// while it waited, and a stop right after sent that old place.
+    moved: u64,
     /// Where each HLS segment starts (segment `n` at `[n - 1]`), from the
     /// media playlist last read: a segment read says where the player is.
     segments: Vec<Duration>,
@@ -523,6 +530,15 @@ pub fn moves_player(before: &Playback, after: &Playback) -> bool {
 }
 
 impl State {
+    /// A re-plan at `position`, taken when [`State::moved`] was `seen`,
+    /// came back: the viewer is there, unless the player said otherwise
+    /// while it was asked.
+    fn replanned_at(&mut self, position: Duration, seen: u64) {
+        if self.moved == seen {
+            self.position = Some(position);
+        }
+    }
+
     /// How long `pending` waits for its turn.
     fn report_wait(&self) -> Duration {
         match self.reported {
@@ -886,6 +902,7 @@ impl ManagedPlayback {
                 reported: None,
                 report_now: false,
                 position: None,
+                moved: 0,
                 segments: Vec::new(),
                 generation: 0,
                 segment_reads: HashMap::new(),
@@ -1104,6 +1121,7 @@ impl ManagedPlayback {
         }
         state.pending = Some(position);
         state.position = Some(position);
+        state.moved += 1;
         self.0.notify.notify_one();
         Ok(())
     }
@@ -2065,9 +2083,13 @@ impl ManagedPlayback {
         }
         let flushed = self.flush_locked().await;
         let p = self.live()?;
-        let (position, bitmap) = {
+        let (position, seen, bitmap) = {
             let state = self.0.state.lock();
-            (state.position.unwrap_or_default(), state.options.bitmap)
+            (
+                state.position.unwrap_or_default(),
+                state.moved,
+                state.options.bitmap,
+            )
         };
         // A flush that finds the playback ended goes the way the server's
         // own PlaybackExpired does (B4), as for every other control.
@@ -2087,7 +2109,7 @@ impl ManagedPlayback {
             Err(SdkError::PlaybackExpired) => {
                 self.restart_locked(&p.handle, Restart::Control { at: position })
                     .await?;
-                self.0.state.lock().position = Some(position);
+                self.0.state.lock().replanned_at(position, seen);
                 self.flush_locked().await?;
                 return Ok(self.snapshot());
             }
@@ -2106,7 +2128,7 @@ impl ManagedPlayback {
             ..state.playback.clone()
         };
         state.set_playback(next, &self.0.generation);
-        state.position = Some(position);
+        state.replanned_at(position, seen);
         let next = state.playback.clone();
         drop(state);
         tracing::info!(
@@ -2132,10 +2154,11 @@ impl ManagedPlayback {
         position: Duration,
     ) -> Result<Playback, SdkError> {
         let this = self.clone();
+        let seen = self.0.state.lock().moved;
         self.0
             .runtime
             .spawn(in_this_call(async move {
-                this.change_quality_inner(quality, position).await
+                this.change_quality_inner(quality, position, seen).await
             }))
             .await
             .map_err(|e| SdkError::Protocol(format!("playback control task ended: {e}")))?
@@ -2144,9 +2167,10 @@ impl ManagedPlayback {
         &self,
         quality: PlaybackQuality,
         position: Duration,
+        seen: u64,
     ) -> Result<Playback, SdkError> {
         let _control = self.0.control.lock().await;
-        self.change_quality_locked(quality, position).await
+        self.change_quality_locked(quality, position, seen).await
     }
     /// A moved share of the uplink for `handle`: plan again in
     /// Auto where the viewer is. Whether to was seen before the control
@@ -2154,7 +2178,7 @@ impl ManagedPlayback {
     /// resume under another handle) wins, and this one is dropped.
     async fn follow_share(&self, handle: &PlaybackHandle) -> Result<(), SdkError> {
         let _control = self.0.control.lock().await;
-        let position = {
+        let (position, seen) = {
             let state = self.0.state.lock();
             if state.options.quality != PlaybackQuality::Auto
                 || &state.playback.handle != handle
@@ -2162,16 +2186,18 @@ impl ManagedPlayback {
             {
                 return Ok(());
             }
-            state.position.unwrap_or_default()
+            (state.position.unwrap_or_default(), state.moved)
         };
-        self.change_quality_locked(PlaybackQuality::Auto, position)
+        self.change_quality_locked(PlaybackQuality::Auto, position, seen)
             .await
             .map(drop)
     }
+    /// `seen` is [`State::moved`] when `position` was taken.
     async fn change_quality_locked(
         &self,
         quality: PlaybackQuality,
         position: Duration,
+        seen: u64,
     ) -> Result<Playback, SdkError> {
         let flushed = self.flush_locked().await;
         let p = self.live()?;
@@ -2192,7 +2218,7 @@ impl ManagedPlayback {
                 self.0.state.lock().options.quality = quality;
                 self.restart_locked(&p.handle, Restart::Control { at: position })
                     .await?;
-                self.0.state.lock().position = Some(position);
+                self.0.state.lock().replanned_at(position, seen);
                 self.flush_locked().await?;
                 return Ok(self.snapshot());
             }
@@ -2200,7 +2226,7 @@ impl ManagedPlayback {
         };
         let mut state = self.0.state.lock();
         state.options.quality = quality;
-        state.position = Some(position);
+        state.replanned_at(position, seen);
         if changed.plan == p.plan && changed.epoch == p.epoch {
             drop(state);
             return Ok(self.same_plan(changed.wan));
@@ -2903,6 +2929,32 @@ mod tests {
             "{:?}",
             b.events.lock()
         );
+    }
+
+    /// An Auto re-plan takes where the viewer is, then waits for the
+    /// server. The player plays on meanwhile; when the answer comes the
+    /// place it began at must not replace what the player said since, or
+    /// the stop right after it sends that old place (sf-linux on Nimble:
+    /// 1806.4 s played, 1800.2 s kept).
+    #[tokio::test]
+    async fn a_replan_answered_late_keeps_where_the_player_got_to() {
+        let b = Arc::new(Backend::default());
+        let (shares, _) = broadcast::channel(4);
+        *b.shares.lock() = Some(shares.clone());
+        let p = open(b.clone()).await;
+        p.set_state(playing(1800)).unwrap();
+        b.hold_quality.store(true, SeqCst);
+        shares.send(share("1", Some(4_500_000))).unwrap();
+        b.entered.notified().await;
+        p.set_state(playing(1806)).unwrap();
+        b.release.notify_one();
+        until(|| p.share().is_some()).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // PlayerSession::end, as the app's stop runs it.
+        p.flush_and_close().await.unwrap();
+        let events = b.events.lock().clone();
+        let tail: Vec<_> = events.iter().rev().take(2).rev().cloned().collect();
+        assert_eq!(tail, ["progress:1:1806", "stop:1"], "{events:?}");
     }
 
     /// B2: the task that follows the server's share events ends with the

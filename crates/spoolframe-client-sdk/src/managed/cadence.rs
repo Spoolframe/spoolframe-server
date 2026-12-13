@@ -73,6 +73,7 @@ impl ManagedPlayback {
         let before = state.player.replace(player);
         let pos = player.position();
         state.position = Some(pos);
+        state.moved += 1;
         let report = match (before, player) {
             (Some(PlayerState::Paused { .. }), PlayerState::Paused { .. }) => false,
             (_, PlayerState::Paused { .. }) => true,
