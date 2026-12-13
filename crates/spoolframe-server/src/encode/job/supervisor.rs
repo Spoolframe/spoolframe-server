@@ -21,9 +21,9 @@ use super::*;
 /// What the reader side and the supervisor tell each other.
 #[derive(Debug)]
 pub(super) struct Shared {
-    /// ffmpeg's: its process group's. Another once it runs again
-    /// decoding in software.
-    pub(super) pid: AtomicU32,
+    /// ffmpeg's process group, while ffmpeg is not reaped. Another once
+    /// it runs again decoding in software.
+    pub(super) group: Group,
     /// The program and its arguments, as run.
     pub(super) command: parking_lot::Mutex<Vec<String>>,
     /// ffmpeg decodes on the GPU.
@@ -256,6 +256,64 @@ pub(super) enum Ended {
     NoFrames,
 }
 
+/// ffmpeg's process group, as a stop sees it: its pid only while ffmpeg
+/// is not reaped. Once reaped, the pid may be another process's, which
+/// a stop during a relaunch (seconds, on a busy blocking pool or a slow
+/// input) would have killed. A stop and a relaunch's new ffmpeg are
+/// ordered by its lock: a stop kills the run published before it, and
+/// no run is published after it. The reap itself is tokio's: between it
+/// and [`Group::reaped`] the pid is still published, for the instant it
+/// takes; the kernel would have to hand the pid out again within it.
+#[derive(Debug)]
+pub(super) struct Group(parking_lot::Mutex<GroupState>);
+
+#[derive(Debug)]
+struct GroupState {
+    pid: Option<u32>,
+    stopped: bool,
+}
+
+impl Group {
+    /// `pid`'s group, ffmpeg's first run.
+    pub(super) fn new(pid: u32) -> Self {
+        Self(parking_lot::Mutex::new(GroupState {
+            pid: Some(pid).filter(|&pid| pid != 0),
+            stopped: false,
+        }))
+    }
+
+    /// The pid, 0 for none.
+    pub(super) fn pid(&self) -> u32 {
+        self.0.lock().pid.unwrap_or(0)
+    }
+
+    /// ffmpeg was reaped: its pid is no longer the job's.
+    pub(super) fn reaped(&self) {
+        self.0.lock().pid = None;
+    }
+
+    /// `pid` is the job's run from now, unless the job was stopped:
+    /// `false` then, and the caller ends that run itself.
+    pub(super) fn publish(&self, pid: u32) -> bool {
+        let mut state = self.0.lock();
+        if state.stopped {
+            return false;
+        }
+        state.pid = Some(pid).filter(|&pid| pid != 0);
+        true
+    }
+
+    /// The job stopped: `kill` is given the group still running, if
+    /// any, and no run is published after.
+    pub(super) fn stop(&self, kill: impl FnOnce(u32)) {
+        let mut state = self.0.lock();
+        state.stopped = true;
+        if let Some(pid) = state.pid {
+            kill(pid);
+        }
+    }
+}
+
 /// One ffmpeg spawned, its output pipes taken: to watch.
 pub(super) struct Launched {
     child: tokio::process::Child,
@@ -423,7 +481,7 @@ impl Supervisor {
             if self.nothing_written().await
                 && let Some(fallback) = self.fallback.take()
             {
-                let launched = self.relaunch(&fallback);
+                let launched = self.relaunch(&fallback).await;
                 ended = self.watch_again(launched, &mut counted_ms).await;
             }
         }
@@ -453,7 +511,7 @@ impl Supervisor {
                 *self.shared.moved_to.lock() = Some(other.key.clone());
                 *held = Some(slot);
             }
-            let launched = self.move_to(&ffmpeg, &other);
+            let launched = self.move_to(&ffmpeg, &other).await;
             ended = self.watch_again(launched, &mut counted_ms).await;
             if matches!(ended, Ended::NotRelaunched) {
                 // Not run there: the conversion does not go on there.
@@ -505,7 +563,7 @@ impl Supervisor {
             if !self.nothing_written().await {
                 return ended;
             }
-            let launched = self.relaunch(&fallback);
+            let launched = self.relaunch(&fallback).await;
             ended = self.watch_again(launched, counted_ms).await;
             if !failed_for_no_frame(&ended) || self.no_frame_said() == said || self.out_of_memory()
             {
@@ -544,7 +602,7 @@ impl Supervisor {
         let (film, stream) = self.video.as_ref()?;
         let args = probe_args(film, *stream, self.start_ms);
         let probed = async {
-            let child = launch(&self.ffmpeg, &self.jail, &args).ok()?;
+            let child = launch(&self.ffmpeg, &self.jail, &args).await.ok()?;
             child.wait_with_output().await.ok()
         };
         let answer = match tokio::time::timeout(PROBE_TIMEOUT, probed).await {
@@ -700,36 +758,40 @@ impl Supervisor {
     }
 
     /// Run ffmpeg again with `fallback`'s arguments, in its place.
-    fn relaunch(&self, fallback: &Fallback) -> std::io::Result<Launched> {
-        let launched = self.launch_again(
-            &self.ffmpeg,
-            &self.jail.clone().gpu(fallback.gpu),
-            &fallback.args,
-            fallback.made.clone(),
-            "(the GPU failed: running again, decoding and filtering on the CPU)",
-        )?;
+    async fn relaunch(&self, fallback: &Fallback) -> std::io::Result<Launched> {
+        let launched = self
+            .launch_again(
+                &self.ffmpeg,
+                &self.jail.clone().gpu(fallback.gpu),
+                &fallback.args,
+                fallback.made.clone(),
+                "(the GPU failed: running again, decoding and filtering on the CPU)",
+            )
+            .await?;
         self.shared.span.event("software decode", Vec::new());
         tracing::debug!(pid = self.pid(), dir = %self.dir.display(), "encode running again, decoding in software");
         Ok(launched)
     }
 
     /// Run ffmpeg again as `other`, on its encoder, in its place.
-    fn move_to(&self, ffmpeg: &Tool, other: &OtherEncoder) -> std::io::Result<Launched> {
+    async fn move_to(&self, ffmpeg: &Tool, other: &OtherEncoder) -> std::io::Result<Launched> {
         let encoder = other.made.as_ref().and_then(|m| m.encoder.as_ref());
-        let launched = self.launch_again(
-            ffmpeg,
-            &self
-                .jail
-                .clone()
-                .gpu(other.gpu)
-                .vulkan(other.vulkan.clone()),
-            &other.args,
-            other.made.clone(),
-            &format!(
-                "(the GPU encode failed: running again on {})",
-                encoder.map_or("another encoder", |e| e.name.as_str())
-            ),
-        )?;
+        let launched = self
+            .launch_again(
+                ffmpeg,
+                &self
+                    .jail
+                    .clone()
+                    .gpu(other.gpu)
+                    .vulkan(other.vulkan.clone()),
+                &other.args,
+                other.made.clone(),
+                &format!(
+                    "(the GPU encode failed: running again on {})",
+                    encoder.map_or("another encoder", |e| e.name.as_str())
+                ),
+            )
+            .await?;
         self.shared.span.event(
             "encoder moved",
             vec![opentelemetry::KeyValue::new("to", other.key.clone())],
@@ -742,7 +804,7 @@ impl Supervisor {
     /// run's, as are whether it decodes on the GPU and what its span says
     /// it decodes and encodes with; `said` goes in its stderr between the
     /// two.
-    fn launch_again(
+    async fn launch_again(
         &self,
         ffmpeg: &Tool,
         jail: &Jail,
@@ -751,8 +813,12 @@ impl Supervisor {
         said: &str,
     ) -> std::io::Result<Launched> {
         use crate::encode::Decoder;
-        let launched = Launched::new(launch(ffmpeg, jail, args)?);
-        self.shared.pid.store(launched.pid(), Ordering::Relaxed);
+        let launched = Launched::new(launch(ffmpeg, jail, args).await?);
+        // Dropped if the job was stopped meanwhile: `kill_on_drop` kills
+        // it, as the stop would have.
+        if !self.shared.group.publish(launched.pid()) {
+            return Err(std::io::Error::other("the job was stopped"));
+        }
         let hardware_decode = made
             .as_ref()
             .is_some_and(|m| matches!(m.decoder, Decoder::Hardware(_) | Decoder::Vulkan));
@@ -866,7 +932,7 @@ impl Supervisor {
     }
 
     fn pid(&self) -> u32 {
-        self.shared.pid.load(Ordering::Relaxed)
+        self.shared.group.pid()
     }
 
     /// Say on the span, once, when the run has something for its reader:
@@ -929,7 +995,10 @@ impl Supervisor {
                     Ok(Some(line)) => self.shared.stderr_line(line),
                     _ => err_open = false,
                 },
-                status = child.wait() => break status,
+                status = child.wait() => {
+                    self.shared.group.reaped();
+                    break status;
+                }
                 _ = tick.tick() => {
                     let (bytes, last_segment, output) = self.measure_and_count(encoded_ms).await;
                     self.count(bytes);
@@ -950,6 +1019,7 @@ impl Supervisor {
                     } else if got_further.elapsed() >= self.stalled_after {
                         let _ = child.start_kill();
                         let _ = child.wait().await;
+                        self.shared.group.reaped();
                         tracing::warn!(
                             pid = self.pid(),
                             after = ?self.stalled_after,
@@ -995,6 +1065,7 @@ impl Supervisor {
                         if !room && !*self.shared.paused.borrow() && begun {
                             let _ = child.start_kill();
                             let _ = child.wait().await;
+                            self.shared.group.reaped();
                             return Ended::ScratchFull;
                         }
                         let measured = self.measure().await.0;
@@ -1221,7 +1292,7 @@ fn make_room(scratch: &Path, limit: u64, hls: bool, shared: &Shared, dir: &Path)
             n += 1;
         }
         tracing::debug!(
-            pid = shared.pid.load(Ordering::Relaxed),
+            pid = shared.group.pid(),
             first_kept = n,
             "segments behind the reader removed for room"
         );

@@ -4589,16 +4589,14 @@ impl AdminApiServer for AdminApi {
             .check_paths(None, Scope::Sample(PATH_SAMPLE))
             .await
             .map_err(|e| error(error_code::UNAVAILABLE, e.to_string()))?;
-        let bases = self.path_bases();
-        Ok(reports
-            .into_iter()
-            .map(|r| libraries::path_check(r, &bases))
-            .collect())
+        libraries::path_checks(reports, self.path_bases())
+            .await
+            .map_err(|e| error(error_code::UNAVAILABLE, e.to_string()))
     }
 
     async fn libraries(&self, ext: &Extensions) -> RpcResult<LibrariesOverview> {
         let (settings, _) = self.settings_as_admin(ext).await?;
-        let mut overview = settings.libraries_overview(&self.path_bases()).await?;
+        let mut overview = settings.libraries_overview(self.path_bases()).await?;
         self.with_sharing(&mut overview).await?;
         Ok(overview)
     }
@@ -4739,7 +4737,7 @@ impl AdminApiServer for AdminApi {
         let id = settings
             .plex_server_add(&url, token.as_deref(), &by)
             .await?;
-        let overview = settings.libraries_overview(&self.path_bases()).await?;
+        let overview = settings.libraries_overview(self.path_bases()).await?;
         overview
             .servers
             .into_iter()
@@ -5632,12 +5630,11 @@ impl AdminApi {
         Ok(Some(self.servers_of(&token).await?))
     }
 
-    /// Where suggested path mappings are looked for.
-    fn path_bases(&self) -> Vec<std::path::PathBuf> {
-        self.wizard
-            .path_bases
-            .clone()
-            .unwrap_or_else(spoolframe_plex::paths::usual_bases)
+    /// Where suggested path mappings are looked for: `None` for the
+    /// usual places, which [`libraries::path_checks`] lists off the async
+    /// threads.
+    fn path_bases(&self) -> Option<Vec<std::path::PathBuf>> {
+        self.wizard.path_bases.clone()
     }
 
     fn plex_tv(&self, settings: &RuntimeSettings) -> RpcResult<PlexTv> {

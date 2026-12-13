@@ -341,6 +341,62 @@ async fn a_failed_encode_gives_up_its_slot() {
     .unwrap();
 }
 
+/// Once its ffmpeg is reaped the job names no process group: its pid
+/// may be another process's by then, which a stop (a seek, the server
+/// stopping) while a relaunch is on its way would have killed.
+#[tokio::test]
+async fn a_reaped_run_leaves_no_pid_to_signal() {
+    let (jobs, _dir) = jobs("reaped-pid", "exit 1", 1, Duration::from_secs(60)).await;
+    let job = jobs
+        .start(
+            jobs.dir().join("a/0"),
+            Vec::new(),
+            Written::Hls,
+            Load::Software,
+            0,
+            0,
+            0,
+            None,
+        )
+        .unwrap();
+    assert_ne!(job.pid(), 0);
+    assert!(done(&job).await.is_err());
+    assert_eq!(job.pid(), 0);
+}
+
+/// A stop after the run was reaped, its relaunch not yet started,
+/// signals nothing.
+#[test]
+fn a_stop_after_the_reap_signals_nothing() {
+    let group = Group::new(4242);
+    group.reaped();
+    let mut killed = Vec::new();
+    group.stop(|pid| killed.push(pid));
+    assert_eq!(killed, Vec::<u32>::new());
+}
+
+/// A relaunch that comes after a stop is not published: the job's
+/// caller has let go of it, and its stop has been and gone.
+#[test]
+fn a_run_started_after_a_stop_is_not_published() {
+    let group = Group::new(4242);
+    group.reaped();
+    group.stop(|_| {});
+    assert!(!group.publish(4343));
+    assert_eq!(group.pid(), 0);
+}
+
+/// A stop kills the run published before it.
+#[test]
+fn a_stop_kills_the_run_published_before_it() {
+    let group = Group::new(4242);
+    group.reaped();
+    assert!(group.publish(4343));
+    let mut killed = Vec::new();
+    group.stop(|pid| killed.push(pid));
+    assert_eq!(killed, vec![4343]);
+}
+
 #[tokio::test]
 async fn a_failed_encode_reports_ffmpeg_s_last_words() {
     let (jobs, _dir) = jobs(

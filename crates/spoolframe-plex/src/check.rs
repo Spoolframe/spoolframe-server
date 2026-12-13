@@ -2,7 +2,7 @@
 //! library, which ones this host can read (P1-04). A bad mapping shows up
 //! when the admin sets it up, not when somebody presses play.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use spoolframe_catalog::{CatalogError, FileCheck, LibraryCheck, MissingFile, Row};
 use spoolframe_types::{LibraryId, LibraryKind};
@@ -171,8 +171,14 @@ impl PlexCatalog {
                 ("X-Plex-Container-Size", size.to_string()),
             ];
             let page = self.fetch(&call).await?;
-            for m in &page.metadata {
-                self.check_item(&mut report, m);
+            let items: Vec<_> = page
+                .metadata
+                .iter()
+                .map(|m| (Some(report.library.as_str()), m))
+                .collect();
+            let checked = self.files_checked(&items).await;
+            for (m, checks) in page.metadata.iter().zip(checked) {
+                Self::check_item(&mut report, m, checks);
             }
             let got = u32::try_from(page.metadata.len()).unwrap_or(u32::MAX);
             offset = offset.saturating_add(got);
@@ -184,13 +190,9 @@ impl PlexCatalog {
         Ok(report)
     }
 
-    /// Check each file of item `m`; one that fails is counted, and kept
-    /// with the item's row.
-    fn check_item(&self, report: &mut LibraryPaths, m: &Metadata) {
-        let checks: Vec<FileCheck> = convert::media_files(m)
-            .into_iter()
-            .map(|file| self.paths.check(Some(&report.library), Path::new(file)))
-            .collect();
+    /// Count `checks`, item `m`'s files looked for; one that fails is
+    /// kept with the item's row.
+    fn check_item(report: &mut LibraryPaths, m: &Metadata, checks: Vec<FileCheck>) {
         let mut failing = Vec::new();
         for checked in &checks {
             let Some(reason) = &checked.problem else {

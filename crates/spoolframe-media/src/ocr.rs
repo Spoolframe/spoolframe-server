@@ -21,7 +21,7 @@ use spoolframe_types::SubtitleFormat;
 
 use crate::bitmap::{Packet, Track};
 use crate::decode::CueTime;
-use crate::sandbox::{Command, Jail, Limits, Priority, Tool};
+use crate::sandbox::{Command, Jail, Limits, Priority, Tool, spawn_off_thread};
 
 /// Cues per tesseract process: enough that loading the model is a small
 /// part of each run, few enough that the work spreads over every thread
@@ -740,16 +740,22 @@ pub(crate) async fn run(
         Feed::File(file) => (Stdio::from(file), None),
         Feed::Bytes(bytes) => (Stdio::piped(), Some(bytes)),
     };
-    let mut child = command
-        .stdin(stdin)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|source| OcrError::Spawn {
-            program: program.to_owned(),
-            source,
-        })?;
+    // Spawned on the blocking pool: the fork, the sandbox's setup in the
+    // child and the exec are all synchronous.
+    let mut child = spawn_off_thread(move |launch| {
+        launch.spawn(
+            command
+                .stdin(stdin)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true),
+        )
+    })
+    .await
+    .map_err(|source| OcrError::Spawn {
+        program: program.to_owned(),
+        source,
+    })?;
     let mut stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
     // Written beside the reads, so neither side waits on a full pipe. A

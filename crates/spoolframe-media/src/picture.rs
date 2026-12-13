@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use tokio::io::AsyncReadExt as _;
 
-use crate::sandbox::{Jail, Limits, Memory, Tool};
+use crate::sandbox::{Jail, Limits, Memory, Tool, spawn_off_thread};
 
 /// The largest file taken: an iPhone's 48-megapixel HEIC is under 10 MB,
 /// a JPEG of it a little more.
@@ -412,7 +412,9 @@ pub async fn decode_square(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let mut child = command.spawn().map_err(tool)?;
+    let mut child = spawn_off_thread(move |launch| launch.spawn(&mut command))
+        .await
+        .map_err(tool)?;
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         return Err(PictureError::Tool("ffmpeg's output was not piped".into()));
     };

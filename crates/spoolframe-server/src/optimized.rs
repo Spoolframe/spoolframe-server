@@ -1247,7 +1247,7 @@ impl Inner {
         let jail = jail(self.max_size, &self.making, &[], &[input.to_path_buf()])
             .gpu(attempt.gpu)
             .vulkan(attempt.vulkan.clone());
-        let mut child = match launch(ffmpeg, &jail, &attempt.args) {
+        let mut child = match launch(ffmpeg, &jail, &attempt.args).await {
             Ok(child) => child,
             Err(e) => return Ended::Spawn(format!("{}: {e}", ffmpeg.program().display())),
         };

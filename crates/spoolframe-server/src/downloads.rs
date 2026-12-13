@@ -1314,7 +1314,15 @@ impl Downloads {
             key: row.content_key.clone(),
         };
         let path = PathBuf::from(file);
-        let opened = std::fs::File::open(&path).map_err(DownloadError::Open)?;
+        // Off the async threads: the file may be the media itself, on a
+        // network mount. Without waiting, and only a regular file: a FIFO
+        // in its place would hold a thread of the blocking pool until
+        // something wrote to it, whoever gave up on the read.
+        let opened = crate::files::open_nonblocking(&path)
+            .await
+            .map_err(DownloadError::Open)?
+            .into_std()
+            .await;
         // Sent as it is, the file is the media file itself: one changed
         // since is not the file its size and SHA-256 are of. Checked once
         // open, so a file replaced before is caught too.

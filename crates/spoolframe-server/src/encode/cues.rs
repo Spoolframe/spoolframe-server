@@ -44,24 +44,26 @@ pub(super) fn cue_from(
     for input in read {
         jail = jail.input(input.clone());
     }
-    let mut command = ffmpeg
-        .command(&jail)
-        .inspect_err(|e| tracing::debug!(error = %e, "cannot look for the cue at a seek"))
-        .ok()?;
-    command
-        .args(lookup_args(spec.inputs.film, index, from, start - from))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
     // Runs start from sync code. A single-threaded runtime, a test's,
     // cannot wait here: as if no cue were found.
     let handle = Handle::try_current()
         .ok()
         .filter(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread)?;
+    // The command is made in the blocking section too: making it reads
+    // the file system.
     let output = tokio::task::block_in_place(|| {
-        handle.block_on(tokio::time::timeout(TAKES_AT_MOST, command.output()))
-    });
+        let mut command = ffmpeg
+            .command(&jail)
+            .inspect_err(|e| tracing::debug!(error = %e, "cannot look for the cue at a seek"))
+            .ok()?;
+        command
+            .args(lookup_args(spec.inputs.film, index, from, start - from))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        Some(handle.block_on(tokio::time::timeout(TAKES_AT_MOST, command.output())))
+    })?;
     match output {
         Ok(Ok(output)) => live_cue(&String::from_utf8_lossy(&output.stdout), start),
         Ok(Err(e)) => {

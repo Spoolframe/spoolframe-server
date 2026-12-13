@@ -996,28 +996,45 @@ fn plex_key<'k>(
     Ok(key)
 }
 
-impl PlexCatalog {
-    /// The local path for a Plex-reported `file` of `id`, checked to be a
-    /// readable file.
-    fn resolve(
-        &self,
-        id: &MediaId,
-        library: Option<&str>,
-        file: &Path,
-    ) -> Result<PathBuf, CatalogError> {
-        let mapped = self.paths.map(library, file);
-        match mapped.problem() {
-            None => Ok(mapped.local),
-            Some(reason) => Err(CatalogError::MediaFileUnavailable(Box::new(
-                UnavailableFile {
-                    id: id.clone(),
-                    reported: file.to_owned(),
-                    mapping: mapped.mapping.map(ToString::to_string),
-                    local: mapped.local,
-                    reason,
-                },
-            ))),
-        }
+/// `f` run on the blocking pool, for what opens or reads a file: a media
+/// file may be on a network mount that takes its time, or does not answer.
+/// A panic in `f` is the caller's.
+pub(crate) async fn blocking<T, F>(f: F) -> T
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    match tokio::task::spawn_blocking(f).await {
+        Ok(value) => value,
+        Err(e) => match e.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            // Only a runtime shutting down cancels a blocking task.
+            Err(e) => panic!("a blocking task did not run: {e}"),
+        },
+    }
+}
+
+/// The local path for a Plex-reported `file` of `id`, as `paths` maps
+/// it, checked to be a readable file: it opens the file, so it runs on
+/// the blocking pool.
+fn resolve(
+    paths: &PathMap,
+    id: &MediaId,
+    library: Option<&str>,
+    file: &Path,
+) -> Result<PathBuf, CatalogError> {
+    let mapped = paths.map(library, file);
+    match mapped.problem() {
+        None => Ok(mapped.local),
+        Some(reason) => Err(CatalogError::MediaFileUnavailable(Box::new(
+            UnavailableFile {
+                id: id.clone(),
+                reported: file.to_owned(),
+                mapping: mapped.mapping.map(ToString::to_string),
+                local: mapped.local,
+                reason,
+            },
+        ))),
     }
 }
 
@@ -1495,10 +1512,15 @@ impl Catalog for PlexCatalog {
         }
         // Every part must resolve, so a bad mapping shows up even for the
         // parts Phase 1 does not play yet.
-        let mut local = Vec::with_capacity(files.len());
-        for file in &files {
-            local.push(self.resolve(id, fetched.library.as_deref(), Path::new(file))?);
-        }
+        let files: Vec<PathBuf> = files.into_iter().map(PathBuf::from).collect();
+        let (paths, item, library) = (self.paths.clone(), id.clone(), fetched.library.clone());
+        let mut local = blocking(move || {
+            files
+                .iter()
+                .map(|file| resolve(&paths, &item, library.as_deref(), file))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .await?;
         if local.len() > 1 {
             tracing::info!(%id, parts = local.len(), "item has several parts; playing the first");
         }

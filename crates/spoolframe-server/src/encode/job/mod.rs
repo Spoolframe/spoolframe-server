@@ -28,14 +28,14 @@ pub use self::budget::{BudgetUse, CardLimit, Load, Slot, Units};
 use self::budget::{Place, YieldEntry};
 pub use self::encode_job::{CaughtUp, EncodeJob};
 pub(crate) use self::process::Quarantine;
-use self::process::{DecodeFailures, QUARANTINE};
+use self::process::{DecodeFailures, QUARANTINE, in_place, launch_here};
 pub(crate) use self::process::{
     drain_stderr, exit_blames_gpu, jail, keep, launch, link, out_time_us, relink, remove_file,
     signal, stopped,
 };
 #[cfg(test)]
 pub(super) use self::supervisor::listed_segments;
-use self::supervisor::{Launched, RunSpan, Shared, Supervisor};
+use self::supervisor::{Group, Launched, RunSpan, Shared, Supervisor};
 
 /// How often a job looks at its output.
 const POLL: Duration = Duration::from_millis(200);
@@ -584,7 +584,6 @@ impl Jobs {
             self.counters.refused.inc();
         })?;
         let slot = Arc::new(parking_lot::Mutex::new(Some(slot)));
-        std::fs::create_dir_all(&dir).map_err(|e| JobError::Prepare(e.to_string()))?;
         let Run {
             args,
             inputs,
@@ -607,10 +606,13 @@ impl Jobs {
         let cannot_run =
             |e: std::io::Error| JobError::Spawn(format!("{}: {e}", ffmpeg.program().display()));
         let jail = jail(limits.scratch_limit_bytes, &dir, &reads, &inputs);
-        // The fallback's run is `jail` with its own GPU: no Vulkan.
-        let launched = Launched::new(
-            launch(&ffmpeg, &jail.clone().gpu(gpu).vulkan(vulkan), &args).map_err(cannot_run)?,
-        );
+        // The directory made and ffmpeg spawned in place: both block,
+        // the directory on the scratch volume as much as the spawn. The
+        // fallback's run is `jail` with its own GPU: no Vulkan.
+        let launched = Launched::new(in_place(|| {
+            std::fs::create_dir_all(&dir).map_err(|e| JobError::Prepare(e.to_string()))?;
+            launch_here(&ffmpeg, &jail.clone().gpu(gpu).vulkan(vulkan), &args).map_err(cannot_run)
+        })?);
         // The run's process group, which ffmpeg leads.
         let pid = launched.pid();
         let (progress_tx, progress) = watch::channel(Progress::default());
@@ -618,7 +620,7 @@ impl Jobs {
         let mut command = vec![ffmpeg.program().display().to_string()];
         command.extend(args);
         let shared = Arc::new(Shared {
-            pid: AtomicU32::new(pid),
+            group: Group::new(pid),
             command: parking_lot::Mutex::new(command),
             hardware_decode: AtomicBool::new(fallback.is_some()),
             made: parking_lot::Mutex::new(made),

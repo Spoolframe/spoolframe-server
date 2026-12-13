@@ -8,7 +8,7 @@
 //! apply (unmatched, no artwork) read the whole listing of the kinds
 //! asked, which for a library's top level is one request.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use async_trait::async_trait;
 use spoolframe_catalog::{
@@ -107,19 +107,40 @@ impl PlexCatalog {
         })
     }
 
-    /// `m` as a row, its files (a movie's, an episode's, a track's) looked
-    /// for now.
+    /// The files of each of `items` (its library, then the item), each
+    /// item's in turn, looked for now, off the async threads
+    /// ([`PathMap::check_off_thread`]).
+    pub(crate) async fn files_checked(
+        &self,
+        items: &[(Option<&str>, &Metadata)],
+    ) -> Vec<Vec<spoolframe_catalog::FileCheck>> {
+        let mut counts = Vec::with_capacity(items.len());
+        let mut files = Vec::new();
+        for (library, m) in items {
+            let of_item = convert::media_files(m);
+            counts.push(of_item.len());
+            files.extend(
+                of_item
+                    .into_iter()
+                    .map(|file| (library.map(str::to_owned), PathBuf::from(file))),
+            );
+        }
+        let mut checked = self.paths.check_off_thread(files).await.into_iter();
+        counts
+            .into_iter()
+            .map(|n| checked.by_ref().take(n).collect())
+            .collect()
+    }
+
+    /// `m` as a row, with its files (a movie's, an episode's, a track's)
+    /// as [`PlexCatalog::files_checked`] found them.
     fn row(
         &self,
         call: &Call<'_>,
         m: &Metadata,
-        library: Option<&str>,
+        files: Vec<spoolframe_catalog::FileCheck>,
     ) -> Result<Row, CatalogError> {
         let item = convert::item(m).map_err(|e| self.converted(call, e))?;
-        let files = convert::media_files(m)
-            .into_iter()
-            .map(|file| self.paths.check(library, Path::new(file)))
-            .collect();
         Ok(Row {
             item,
             guid: m.guid.clone(),
@@ -132,15 +153,18 @@ impl PlexCatalog {
         })
     }
 
-    fn rows(
+    async fn rows(
         &self,
         call: &Call<'_>,
         metadata: &[Metadata],
         library: Option<&str>,
     ) -> Result<Vec<Row>, CatalogError> {
+        let items: Vec<_> = metadata.iter().map(|m| (library, m)).collect();
+        let files = self.files_checked(&items).await;
         metadata
             .iter()
-            .map(|m| self.row(call, m, library))
+            .zip(files)
+            .map(|(m, files)| self.row(call, m, files))
             .collect()
     }
 
@@ -280,7 +304,7 @@ impl Inspect for PlexCatalog {
             let start = usize::try_from(query.page.offset).unwrap_or(usize::MAX);
             let size = usize::try_from(query.page.limit).unwrap_or(usize::MAX);
             let page: Vec<Metadata> = passing.into_iter().skip(start).take(size).collect();
-            let rows = self.rows(&call, &page, library_title.as_deref())?;
+            let rows = self.rows(&call, &page, library_title.as_deref()).await?;
             return Ok(RowPage { rows, total });
         }
         // Each kind in turn, as if one listing: the page may start in one
@@ -295,7 +319,10 @@ impl Inspect for PlexCatalog {
                 .await?;
             let got = u32::try_from(listed.metadata.len()).unwrap_or(u32::MAX);
             total = total.saturating_add(listed.total);
-            rows.extend(self.rows(&call, &listed.metadata, listed.library.as_deref())?);
+            rows.extend(
+                self.rows(&call, &listed.metadata, listed.library.as_deref())
+                    .await?,
+            );
             take_from(&mut skip, &mut want, listed.total, got);
         }
         Ok(RowPage { rows, total })
@@ -316,11 +343,15 @@ impl Inspect for PlexCatalog {
         for (call, container) in answered {
             let section = container.library_section_id.clone();
             let title = container.library_section_title.clone();
-            for m in &container.metadata {
-                if !self.serves(m.library_section_id.as_ref().or(section.as_ref())) {
-                    continue;
-                }
-                let row = self.row(&call, m, title.as_deref())?;
+            let served: Vec<_> = container
+                .metadata
+                .iter()
+                .filter(|m| self.serves(m.library_section_id.as_ref().or(section.as_ref())))
+                .map(|m| (title.as_deref(), m))
+                .collect();
+            let files = self.files_checked(&served).await;
+            for ((_, m), files) in served.into_iter().zip(files) {
+                let row = self.row(&call, m, files)?;
                 found.insert(row.item.id().clone(), row);
             }
         }
@@ -339,6 +370,7 @@ impl Inspect for PlexCatalog {
             &children,
             library.as_deref().or(fetched.library.as_deref()),
         )
+        .await
     }
 
     async fn inspect(&self, id: &MediaId) -> Result<Inspected, CatalogError> {
@@ -352,10 +384,19 @@ impl Inspect for PlexCatalog {
         let found = self.with_children(&fetched, children_call.as_ref(), &children)?;
         let library = fetched.library.as_deref();
         let child_rows = match &children_call {
-            Some(call) => self.rows(call, &children, library)?,
+            Some(call) => self.rows(call, &children, library).await?,
             None => Vec::new(),
         };
         let m = &fetched.metadata;
+        // Every version's parts, looked for off the async threads.
+        let parts: Vec<(Option<String>, PathBuf)> = m
+            .media
+            .iter()
+            .flat_map(|media| &media.parts)
+            .filter_map(|part| part.file.as_deref())
+            .map(|file| (library.map(str::to_owned), PathBuf::from(file)))
+            .collect();
+        let mut checked = self.paths.check_off_thread(parts).await.into_iter();
         let versions = m
             .media
             .iter()
@@ -372,14 +413,12 @@ impl Inspect for PlexCatalog {
                 parts: media
                     .parts
                     .iter()
-                    .filter_map(|part| {
-                        let file = part.file.as_deref()?;
-                        Some(VersionPart {
-                            id: part.id,
-                            size: part.size,
-                            duration_ms: part.duration,
-                            file: self.paths.check(library, Path::new(file)),
-                        })
+                    .filter(|part| part.file.is_some())
+                    .map(|part| VersionPart {
+                        id: part.id,
+                        size: part.size,
+                        duration_ms: part.duration,
+                        file: checked.next().expect("one check per part with a file"),
                     })
                     .collect(),
             })

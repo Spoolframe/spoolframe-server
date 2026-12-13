@@ -126,6 +126,26 @@ impl PathMap {
     }
 }
 
+impl PathMap {
+    /// Each of `files` (its library, then its Plex path) checked as
+    /// [`PathMap::check`] does, on the blocking pool: each file is opened,
+    /// over a network mount as often as not, and must not hold up an async
+    /// thread while it answers.
+    pub async fn check_off_thread(
+        &self,
+        files: Vec<(Option<String>, PathBuf)>,
+    ) -> Vec<spoolframe_catalog::FileCheck> {
+        let map = self.clone();
+        crate::blocking(move || {
+            files
+                .iter()
+                .map(|(library, plex)| map.check(library.as_deref(), plex))
+                .collect()
+        })
+        .await
+    }
+}
+
 /// The rule with the longest `from` that is a component prefix of `plex`,
 /// and the remainder of `plex` after it.
 fn longest_match<'m>(
@@ -139,8 +159,15 @@ fn longest_match<'m>(
 }
 
 /// Why `local` cannot be served, or `None` if it is a readable file.
+/// Opened without waiting: a FIFO's open would wait for a writer, holding
+/// its thread; what is opened is checked to be a regular file after.
 pub fn unreadable(local: &Path) -> Option<String> {
-    match std::fs::File::open(local).and_then(|f| f.metadata()) {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(local);
+    match opened.and_then(|f| f.metadata()) {
         Ok(meta) if meta.is_file() => None,
         Ok(_) => Some("not a regular file".into()),
         Err(e) => Some(e.to_string()),
@@ -217,6 +244,49 @@ fn normalized(plex: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A special file where a film should be (here a FIFO with no
+    /// writer) is refused at once: its open does not wait for a writer,
+    /// so no thread of the blocking pool is pinned until one comes. The
+    /// check still runs on the blocking pool, but nothing a test can make
+    /// stalls an open with O_NONBLOCK; a hung network mount would, and is
+    /// not made here.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_fifo_is_refused_at_once() {
+        let dir = spoolframe_test_dir::TestDir::new("spoolframe-plex-fifo").await;
+        let fifo = dir.as_ref().join("film.mkv");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: mkfifo(3) reads the NUL-ended path, which outlives it.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let map = PathMap::default();
+        let checked = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            map.check_off_thread(vec![(None, fifo.clone())]),
+        )
+        .await;
+        let Ok(checked) = checked else {
+            // Let the open waiting on the blocking pool end, so the
+            // runtime can shut down, then fail.
+            let _writer = std::fs::OpenOptions::new().write(true).open(&fifo);
+            panic!("the open waited for a writer");
+        };
+        assert_eq!(checked[0].problem.as_deref(), Some("not a regular file"));
+        assert!(
+            no_reader_waits(&fifo),
+            "an open of the FIFO is still waiting"
+        );
+    }
+
+    /// Whether nothing has `fifo` open to read: a writer's open that does
+    /// not wait fails with ENXIO then.
+    fn no_reader_waits(fifo: &Path) -> bool {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let opened = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(fifo);
+        matches!(opened, Err(e) if e.raw_os_error() == Some(libc::ENXIO))
+    }
 
     fn rule(library: Option<&str>, from: &str, to: &str) -> PathMapping {
         PathMapping {

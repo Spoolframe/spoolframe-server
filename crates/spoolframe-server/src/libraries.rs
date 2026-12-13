@@ -270,6 +270,25 @@ pub fn path_check(report: LibraryPaths, bases: &[PathBuf]) -> LibraryPathCheck {
     }
 }
 
+/// [`path_check`] of each of `reports`, in order, with suggestions from
+/// `bases`, or from [`spoolframe_plex::paths::usual_bases`] when `None`.
+/// On the blocking pool: the usual bases are found by listing the mount
+/// points, and a suggestion opens a file under each base, on a network
+/// mount as often as not.
+pub async fn path_checks(
+    reports: Vec<LibraryPaths>,
+    bases: Option<Vec<PathBuf>>,
+) -> Result<Vec<LibraryPathCheck>, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(move || {
+        let bases = bases.unwrap_or_else(spoolframe_plex::paths::usual_bases);
+        reports
+            .into_iter()
+            .map(|report| path_check(report, &bases))
+            .collect()
+    })
+    .await
+}
+
 /// Where Plex's name for each section of each server is kept, as the
 /// server last gave it (P3-18): what a down server's libraries are shown
 /// with, rather than "section 3". Not a setting, so no layer or lock has
@@ -870,7 +889,7 @@ impl RuntimeSettings {
     /// (all at once); `bases` are where path mappings are looked for.
     pub async fn libraries_overview(
         &self,
-        bases: &[PathBuf],
+        bases: Option<Vec<PathBuf>>,
     ) -> Result<LibrariesOverview, LibraryError> {
         let (layers, config) = self.config_now()?;
         let locked = layers.is_locked("libraries");
@@ -924,6 +943,24 @@ impl RuntimeSettings {
             .into_iter()
             .map(|r| r.expect("every server answered"))
             .collect();
+        // Each server's path checks, all made in one go off the async
+        // threads, then dealt back out to their servers.
+        let checked = path_checks(
+            reports
+                .iter()
+                .flat_map(|(_, paths)| paths.iter().cloned())
+                .collect(),
+            bases,
+        )
+        .await
+        .map_err(|e| {
+            LibraryError::Unavailable(format!("checking the media paths did not finish: {e}"))
+        })?;
+        let mut checked = checked.into_iter();
+        let checks: Vec<Vec<LibraryPathCheck>> = reports
+            .iter()
+            .map(|(_, paths)| checked.by_ref().take(paths.len()).collect())
+            .collect();
         let titles_at = self.state_dir().join(SECTION_TITLES);
         let answered: Vec<(String, PlexStatus)> = composite
             .servers()
@@ -976,7 +1013,7 @@ impl RuntimeSettings {
                     .map(|i| names[i].clone())
                     .unwrap_or_else(|| l.plex.server.clone());
                 let (status, paths) = match at {
-                    Some(i) => (&reports[i].0, reports[i].1.as_slice()),
+                    Some(i) => (&reports[i].0, checks[i].as_slice()),
                     None => {
                         return LibraryEntry {
                             id: library_id(&l.plex),
@@ -1027,13 +1064,9 @@ impl RuntimeSettings {
                     server_name,
                     section: l.plex.section.clone(),
                     items: section.map(|s| s.items),
-                    paths: title.as_ref().and_then(|t| {
-                        paths
-                            .iter()
-                            .find(|p| &p.library == t)
-                            .cloned()
-                            .map(|p| path_check(p, bases))
-                    }),
+                    paths: title
+                        .as_ref()
+                        .and_then(|t| paths.iter().find(|p| &p.library == t).cloned()),
                     plex_title: title.or_else(kept_title),
                     error,
                     sync: plex.sync(&l.plex),
@@ -1086,6 +1119,25 @@ impl RuntimeSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mapping is looked for off the async threads: it opens a file
+    /// under each base, on a network mount as often as not. Here many
+    /// bases make the search long; on one thread, a task that yields
+    /// once is back before it ends.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_mapping_is_looked_for_off_the_async_threads() {
+        let report = LibraryPaths {
+            library: "Movies".into(),
+            failed: vec!["/data/movies/Alien (1979)/Alien.mkv".into()],
+            ..LibraryPaths::default()
+        };
+        let bases = vec![PathBuf::from("/nonexistent-spoolframe-base"); 200_000];
+        let checks = tokio::spawn(path_checks(vec![report], Some(bases)));
+        tokio::task::yield_now().await;
+        assert!(!checks.is_finished(), "the search ran on the async thread");
+        let checks = checks.await.unwrap().unwrap();
+        assert_eq!(checks[0].suggestion, None);
+    }
 
     #[test]
     fn a_server_s_id_comes_from_its_name_and_is_never_taken() {

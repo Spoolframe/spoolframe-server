@@ -7,18 +7,20 @@
 use std::process::{Output, Stdio};
 
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
+
+use crate::sandbox::{Command, spawn_off_thread};
 
 /// The most of each of stdout and stderr kept.
 pub(crate) const KEPT: usize = 1 << 20;
 
 /// `command` run to its end with stdout and stderr piped unless the caller
-/// set them otherwise; at most `keep` bytes of each kept.
-pub(crate) async fn output(command: &mut Command, keep: usize) -> std::io::Result<Output> {
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+/// set them otherwise; at most `keep` bytes of each kept. It is spawned
+/// on the blocking pool ([`spawn_off_thread`]).
+pub(crate) async fn output(mut command: Command, keep: usize) -> std::io::Result<Output> {
+    let mut child = spawn_off_thread(move |launch| {
+        launch.spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped()))
+    })
+    .await?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let (stdout, stderr, status) = tokio::join!(
@@ -52,9 +54,11 @@ mod tests {
     /// the start of what it wrote is kept.
     #[tokio::test]
     async fn only_the_start_of_a_long_output_is_kept() {
-        let mut command = Command::new("sh");
+        let mut command = crate::sandbox::Tool::unconfined("sh")
+            .command(&crate::sandbox::Jail::new(crate::sandbox::Limits::PROBE))
+            .unwrap();
         command.args(["-c", "head -c 3000000 /dev/zero >&2; echo done"]);
-        let output = output(&mut command, 1000).await.unwrap();
+        let output = output(command, 1000).await.unwrap();
         assert!(output.status.success());
         assert_eq!(output.stderr.len(), 1000);
         assert_eq!(output.stdout, b"done\n");

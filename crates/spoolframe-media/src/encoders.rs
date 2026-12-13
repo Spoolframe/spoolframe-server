@@ -1495,17 +1495,16 @@ impl Ffmpeg for FfmpegCommand {
         let path = self.tool.program().display();
         let mut command = self
             .tool
-            .command(&test_jail(None, GpuUse::None.into()))
+            .command_off_thread(test_jail(None, GpuUse::None.into()))
+            .await
             .map_err(|e| format!("cannot run {path}: {e}"))?;
+        command
+            .args(["-hide_banner", "-encoders"])
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
         let output = tokio::time::timeout(
             self.timeout,
-            crate::capped::output(
-                command
-                    .args(["-hide_banner", "-encoders"])
-                    .stdin(Stdio::null())
-                    .kill_on_drop(true),
-                crate::capped::KEPT,
-            ),
+            crate::capped::output(command, crate::capped::KEPT),
         )
         .await
         .map_err(|_| format!("{path} -encoders timed out"))?
@@ -1520,12 +1519,11 @@ impl Ffmpeg for FfmpegCommand {
         let path = self.tool.program().display();
         let mut command = self
             .tool
-            .command(&test_jail(Some(scratch), gpu))
+            .command_off_thread(test_jail(Some(scratch), gpu))
+            .await
             .map_err(|e| format!("cannot run {path}: {e}"))?;
-        let run = crate::capped::output(
-            command.args(args).stdin(Stdio::null()).kill_on_drop(true),
-            crate::capped::KEPT,
-        );
+        command.args(args).stdin(Stdio::null()).kill_on_drop(true);
+        let run = crate::capped::output(command, crate::capped::KEPT);
         let output = tokio::time::timeout(self.timeout, run)
             .await
             .map_err(|_| format!("{path} took over {:?}", self.timeout))?
@@ -1539,12 +1537,11 @@ impl Ffmpeg for FfmpegCommand {
     async fn stderr(&self, args: &[String], scratch: &Path, gpu: GpuUse) -> Option<String> {
         let mut command = self
             .tool
-            .command(&test_jail(Some(scratch), gpu.into()))
+            .command_off_thread(test_jail(Some(scratch), gpu.into()))
+            .await
             .ok()?;
-        let run = crate::capped::output(
-            command.args(args).stdin(Stdio::null()).kill_on_drop(true),
-            crate::capped::KEPT,
-        );
+        command.args(args).stdin(Stdio::null()).kill_on_drop(true);
+        let run = crate::capped::output(command, crate::capped::KEPT);
         let output = tokio::time::timeout(self.timeout, run).await.ok()?.ok()?;
         Some(String::from_utf8_lossy(&output.stderr).into_owned())
     }

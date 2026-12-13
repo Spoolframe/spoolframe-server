@@ -13,7 +13,7 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt as _;
 
 use super::{Span, SyncError};
-use crate::sandbox::{Jail, Limits, Memory, Tool, low_priority};
+use crate::sandbox::{Jail, Limits, Memory, Tool, low_priority, spawn_off_thread};
 
 /// The sample rate the detector takes.
 const RATE: u64 = 16_000;
@@ -173,12 +173,13 @@ pub async fn speech(ffmpeg: &Tool, media: &Path, index: u32) -> Result<Vec<Span>
             "s16le",
             "pipe:1",
         ]);
-    let mut child = command
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
+        .kill_on_drop(true);
+    let mut child = spawn_off_thread(move |launch| launch.spawn(&mut command))
+        .await
         .map_err(spawn_error)?;
     let mut stdout = child.stdout.take().expect("piped");
     let errors = tokio::spawn(crate::capped::read_some(child.stderr.take(), MAX_STDERR));

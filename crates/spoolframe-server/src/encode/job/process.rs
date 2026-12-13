@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{BufReader, Lines};
 use tokio::process::ChildStderr;
+use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::watch;
 
-use spoolframe_media::sandbox::{Jail, Limits, Tool};
+use spoolframe_media::sandbox::{Command, Jail, Limits, Tool, spawn_off_thread};
 
 /// Films whose GPU decode failed, for as long as the server runs: few,
 /// and a restart (a new driver, say) tries again.
@@ -69,20 +70,60 @@ impl Quarantine {
     }
 }
 
-/// ffmpeg with `args`, in `jail`, its output piped to the supervisor.
-pub(crate) fn launch(
+/// ffmpeg with `args`, in `jail`, its output piped to the supervisor:
+/// made and spawned on the blocking pool ([`spawn_off_thread`]), since
+/// the jail's inputs are opened, the sandbox set up and the program
+/// exec'd all synchronously.
+pub(crate) async fn launch(
     ffmpeg: &Tool,
     jail: &Jail,
     args: &[String],
 ) -> std::io::Result<tokio::process::Child> {
-    ffmpeg
-        .command(jail)?
+    let (ffmpeg, jail, args) = (ffmpeg.clone(), jail.clone(), args.to_vec());
+    spawn_off_thread(move |launch| {
+        let mut command = ffmpeg_command(&ffmpeg, &jail, &args)?;
+        launch.spawn(&mut command)
+    })
+    .await
+}
+
+/// [`launch`] for sync code, spawned on the thread it is called on: a
+/// job's first run starts from [`super::Jobs::start`], which a conversion
+/// calls without an await (a seek, a switch of rung), and which runs it
+/// with the rest of its file work under [`in_place`].
+pub(super) fn launch_here(
+    ffmpeg: &Tool,
+    jail: &Jail,
+    args: &[String],
+) -> std::io::Result<tokio::process::Child> {
+    ffmpeg_command(ffmpeg, jail, args)?.spawn()
+}
+
+/// `work`, which blocks, run from sync code on the runtime. On a
+/// multi-threaded runtime's worker it runs under
+/// [`tokio::task::block_in_place`], which first hands the worker's other
+/// tasks to another thread, so they do not wait on it; anywhere else (a
+/// single-threaded runtime, a test's, or a thread of the blocking pool)
+/// it runs where it is, as before.
+pub(super) fn in_place<T>(work: impl FnOnce() -> T) -> T {
+    match Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(work)
+        }
+        _ => work(),
+    }
+}
+
+/// ffmpeg with `args`, in `jail`, made here, to spawn.
+fn ffmpeg_command(ffmpeg: &Tool, jail: &Jail, args: &[String]) -> std::io::Result<Command> {
+    let mut command = ffmpeg.command(jail)?;
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
+        .kill_on_drop(true);
+    Ok(command)
 }
 
 /// The jail a job's ffmpeg runs in: it writes in `writes`, reads the
@@ -196,4 +237,36 @@ pub(crate) fn exit_blames_gpu(status: &std::io::Result<std::process::ExitStatus>
     status
         .as_ref()
         .is_ok_and(|status| !status.success() && status.signal().is_none())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use super::in_place;
+
+    /// Blocking work started from sync code on a runtime's only worker
+    /// holds up no other task there: a short timer fires while the work
+    /// still runs. Told by order, not by the clock, so a loaded machine
+    /// does not fail it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn work_in_place_does_not_hold_up_the_worker() {
+        let finished = Arc::new(AtomicBool::new(false));
+        let work = tokio::spawn({
+            let finished = finished.clone();
+            async move {
+                in_place(|| std::thread::sleep(Duration::from_secs(5)));
+                finished.store(true, Ordering::SeqCst);
+            }
+        });
+        let timer = tokio::spawn(tokio::time::sleep(Duration::from_millis(50)));
+        timer.await.unwrap();
+        assert!(
+            !finished.load(Ordering::SeqCst),
+            "the timer waited for the work"
+        );
+        work.await.unwrap();
+    }
 }

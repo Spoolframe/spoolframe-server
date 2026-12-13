@@ -907,7 +907,7 @@ impl Tool {
             .kill_on_drop(true);
         let output = tokio::time::timeout(
             Duration::from_secs(30),
-            crate::capped::output(&mut command, crate::capped::KEPT),
+            crate::capped::output(command, crate::capped::KEPT),
         )
         .await
         .map_err(|_| format!("{} did not end", self.program.display()))?
@@ -945,6 +945,78 @@ impl std::ops::Deref for Command {
 impl std::ops::DerefMut for Command {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.command
+    }
+}
+
+/// The child `spawn` starts, started on the blocking pool. Spawning is
+/// synchronous: the fork, the sandbox's work in the child before exec,
+/// and the exec, which the parent waits for, plus whatever `spawn` does
+/// first ([`Tool::command`] opens and resolves the jail's inputs). On an
+/// async worker that holds up every task queued behind it. The child is
+/// still the runtime's: the blocking pool's threads run inside it.
+///
+/// Given up on (this future dropped), a spawn still waiting for a thread
+/// of the pool never runs, and one already running does not fork: it
+/// forks through [`Launch::spawn`], which refuses once its caller is gone.
+/// A caller that times out or is cancelled has let go of its slot, or
+/// cleaned its output directory, by the time a busy pool would get to it.
+/// One given up on in the instant between that check and the fork is
+/// dropped as it is returned, which kills it where it was spawned with
+/// `kill_on_drop`.
+pub async fn spawn_off_thread<F>(spawn: F) -> std::io::Result<tokio::process::Child>
+where
+    F: FnOnce(&Launch) -> std::io::Result<tokio::process::Child> + Send + 'static,
+{
+    let launch = Launch::default();
+    let given_up = launch.given_up.clone();
+    let task = tokio::task::spawn_blocking(move || spawn(&launch));
+    // Dropped once it is done too, when both are no-ops.
+    let _give_up = GiveUp {
+        given_up,
+        task: task.abort_handle(),
+    };
+    task.await
+        .map_err(std::io::Error::other)
+        .and_then(|spawned| spawned)
+}
+
+/// What a [`spawn_off_thread`] closure forks through: it says whether the
+/// caller still waits for the child.
+#[derive(Debug, Default)]
+pub struct Launch {
+    given_up: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Launch {
+    /// `command` spawned, unless its caller has given up on it: then an
+    /// `Interrupted` error, and no fork.
+    pub fn spawn(
+        &self,
+        command: &mut tokio::process::Command,
+    ) -> std::io::Result<tokio::process::Child> {
+        if self.given_up.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "given up on before it was started",
+            ));
+        }
+        command.spawn()
+    }
+}
+
+/// Dropped with the future awaiting a [`spawn_off_thread`]: its work, if
+/// it has not started, is taken off the pool's queue, and if it has, its
+/// [`Launch`] refuses to fork.
+struct GiveUp {
+    given_up: Arc<std::sync::atomic::AtomicBool>,
+    task: tokio::task::AbortHandle,
+}
+
+impl Drop for GiveUp {
+    fn drop(&mut self) {
+        self.given_up
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.task.abort();
     }
 }
 
@@ -1684,6 +1756,141 @@ fn refused_calls() -> Result<BTreeMap<i64, Vec<SeccompRule>>, seccompiler::Backe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A spawn that takes seconds (a jail's input on a mount that hangs)
+    /// holds up nothing else on the runtime, even a runtime of one
+    /// thread: a short timer fires while it is still being made. Told by
+    /// order, not by the clock, so a loaded machine does not fail it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_slow_spawn_does_not_hold_up_the_runtime() {
+        let made = Arc::new(AtomicBool::new(false));
+        let spawned = tokio::spawn(spawn_off_thread({
+            let made = made.clone();
+            move |launch| {
+                std::thread::sleep(Duration::from_secs(5));
+                made.store(true, Ordering::SeqCst);
+                launch.spawn(tokio::process::Command::new("true").kill_on_drop(true))
+            }
+        }));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !made.load(Ordering::SeqCst),
+            "the timer waited for the spawn"
+        );
+        let mut child = spawned.await.unwrap().unwrap();
+        assert!(child.wait().await.unwrap().success());
+    }
+
+    /// A child spawned on the blocking pool is the runtime's: its pipes
+    /// are read and its exit is seen from the async side.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_child_spawned_off_thread_is_read_and_waited_on() {
+        let child = spawn_off_thread(|launch| {
+            launch.spawn(
+                tokio::process::Command::new("sh")
+                    .args(["-c", "sleep 0.2; echo said; exit 3"])
+                    .stdout(std::process::Stdio::piped())
+                    .kill_on_drop(true),
+            )
+        })
+        .await
+        .unwrap();
+        let output = child.wait_with_output().await.unwrap();
+        assert_eq!(output.stdout, b"said\n");
+        assert_eq!(output.status.code(), Some(3));
+    }
+
+    /// A spawn's error comes back as it was.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_spawn_that_fails_says_why() {
+        let error = spawn_off_thread(|launch| {
+            launch.spawn(&mut tokio::process::Command::new(
+                "/nonexistent/spoolframe-test-program",
+            ))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    /// A runtime whose blocking pool has one thread, so the pool's work
+    /// runs in the order it was queued.
+    fn one_blocking_thread() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// `future` polled once, then dropped: its caller gave up on it.
+    async fn given_up_after_one_poll<F: std::future::Future>(future: F) {
+        let mut future = Box::pin(future);
+        std::future::poll_fn(|cx| {
+            assert!(future.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+    }
+
+    /// A spawn given up on while it waits for a thread of a busy blocking
+    /// pool never runs: not later, once its caller has let go of what it
+    /// was for.
+    #[test]
+    fn a_spawn_given_up_on_before_it_starts_never_runs() {
+        let ran = Arc::new(AtomicBool::new(false));
+        one_blocking_thread().block_on(async {
+            let (free, freed) = std::sync::mpsc::channel::<()>();
+            let held = tokio::task::spawn_blocking(move || freed.recv());
+            let ran = ran.clone();
+            given_up_after_one_poll(spawn_off_thread(move |launch| {
+                ran.store(true, Ordering::SeqCst);
+                launch.spawn(tokio::process::Command::new("true").kill_on_drop(true))
+            }))
+            .await;
+            free.send(()).unwrap();
+            held.await.unwrap().unwrap();
+            // Queued after it on the one thread: the spawn would have run.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+        });
+        assert!(!ran.load(Ordering::SeqCst), "the spawn ran");
+    }
+
+    /// A spawn given up on while it runs (its command still being made)
+    /// does not fork once it gets there.
+    #[test]
+    fn a_spawn_given_up_on_while_it_runs_does_not_fork() {
+        let (started, has_started) = std::sync::mpsc::channel();
+        let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
+        let (forked, has_forked) = std::sync::mpsc::channel();
+        let spawn = spawn_off_thread(move |launch| {
+            started.send(()).unwrap();
+            may_go_on.recv().unwrap();
+            let spawned = launch.spawn(tokio::process::Command::new("true").kill_on_drop(true));
+            forked
+                .send(spawned.as_ref().map(|_| ()).map_err(|e| e.kind()))
+                .unwrap();
+            spawned
+        });
+        one_blocking_thread().block_on(async {
+            let mut spawn = Box::pin(spawn);
+            std::future::poll_fn(|cx| {
+                assert!(spawn.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            // Started, so past the queue: given up on now, it is the
+            // closure that must not fork.
+            has_started.recv().unwrap();
+            drop(spawn);
+            go_on.send(()).unwrap();
+            assert_eq!(
+                has_forked.recv().unwrap(),
+                Err(std::io::ErrorKind::Interrupted)
+            );
+        });
+    }
 
     /// Every CPU in the affinity mask, as the kernel lists it in
     /// /proc/self/status; a CPU quota leaves the list alone. Under a quota

@@ -235,7 +235,7 @@ async fn remux(
 ) -> Result<(), RunError> {
     let jail = jail(run.max_size, run.dir, &[], reads);
     let ffmpeg = run.jobs.ffmpeg();
-    let mut child = launch(ffmpeg, &jail, args).map_err(|e| {
+    let mut child = launch(ffmpeg, &jail, args).await.map_err(|e| {
         RunError::Failed(format!(
             "ffmpeg could not be run: {}: {e}",
             ffmpeg.program().display()

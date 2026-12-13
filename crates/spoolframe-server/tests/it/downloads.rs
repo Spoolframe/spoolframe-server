@@ -367,6 +367,53 @@ fn change_media(server: &TestServer) {
     file.write_all(&[0]).unwrap();
 }
 
+/// A special file in a ready download's place (here a FIFO with no
+/// writer) is refused at once: its open does not wait for a writer, so
+/// no thread of the blocking pool is pinned until one comes. The open
+/// still runs on the blocking pool, but nothing a test can make stalls an
+/// open with O_NONBLOCK; a hung network mount would, and is not made here.
+#[tokio::test(flavor = "current_thread")]
+async fn a_download_file_that_is_a_fifo_is_refused_at_once() {
+    let server = server("downloads-open-fifo", ServerOptions::default()).await;
+    write_film(&server);
+    let prepared = ready_as_is(&server).await;
+    std::fs::remove_file(&server.media).unwrap();
+    let fifo = std::ffi::CString::new(server.media.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: mkfifo(3) reads the NUL-ended path, which outlives it.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let read = tokio::time::timeout(
+        Duration::from_secs(5),
+        server.downloads.open_read(&alice(), &prepared.id),
+    )
+    .await;
+    let Ok(read) = read else {
+        // Let the open waiting on the blocking pool end, so the runtime
+        // can shut down, then fail.
+        let _writer = std::fs::OpenOptions::new().write(true).open(&server.media);
+        panic!("the open waited for a writer");
+    };
+    assert!(
+        matches!(read, Err(DownloadError::Open(_))),
+        "{:?}",
+        read.map(|r| r.size)
+    );
+    assert!(
+        no_reader_waits(&server.media),
+        "an open of the FIFO is still waiting"
+    );
+}
+
+/// Whether nothing has `fifo` open to read: a writer's open that does not
+/// wait fails with ENXIO then.
+fn no_reader_waits(fifo: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let opened = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(fifo);
+    matches!(opened, Err(e) if e.raw_os_error() == Some(libc::ENXIO))
+}
+
 /// Review 2026-10-20, finding 4: a file sent as it is is the media file
 /// itself; once that changed, it is not served under the size and
 /// SHA-256 it had, and the download fails, saying why.

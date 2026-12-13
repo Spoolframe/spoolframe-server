@@ -52,13 +52,14 @@ impl EncodeJob {
     pub fn stop_because(&self, why: &'static str) {
         self.task.abort();
         let running = self.progress.borrow().done.is_none();
-        if running {
-            let pid = self.pid();
-            if *self.shared.paused.borrow() {
+        let paused = *self.shared.paused.borrow();
+        // Only a run not yet reaped: a pid let go of may be another's.
+        self.shared.group.stop(|pid| {
+            if paused {
                 signal(pid, libc::SIGCONT);
             }
             signal(pid, libc::SIGKILL);
-        }
+        });
         self.slot.lock().take();
         if running {
             let encoded_ms = self.progress.borrow().encoded_ms;
@@ -160,7 +161,7 @@ impl EncodeJob {
     }
 
     pub fn pid(&self) -> u32 {
-        self.shared.pid.load(Ordering::Relaxed)
+        self.shared.group.pid()
     }
 
     pub fn progress(&self) -> watch::Receiver<Progress> {

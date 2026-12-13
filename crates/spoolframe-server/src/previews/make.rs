@@ -16,7 +16,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use spoolframe_media::encoders::{Hardware, hwaccel_args};
-use spoolframe_media::sandbox::{GpuUse, Jail, Limits, Tool, low_priority};
+use spoolframe_media::sandbox::{GpuUse, Jail, Limits, Tool, low_priority, spawn_off_thread};
 
 use super::sheets::TILE_WIDTH;
 use crate::encode::args::TONE_MAP;
@@ -223,19 +223,23 @@ async fn tile(
     if let Some(dir) = out.parent() {
         jail = jail.writes(dir);
     }
-    let mut command = ffmpeg
-        .command(&jail)
-        .map_err(|e| format!("{CANNOT_RUN}{}: {e}", ffmpeg.program().display()))?;
-    command
-        .args(tile_args(source, hardware, at, out))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    low_priority(&mut command);
-    let child = command
-        .spawn()
-        .map_err(|e| format!("{CANNOT_RUN}{}: {e}", ffmpeg.program().display()))?;
+    let args = tile_args(source, hardware, at, out);
+    let tool = ffmpeg.clone();
+    // Made and spawned on the blocking pool: the input is opened, the
+    // sandbox set up and the program exec'd, all synchronously.
+    let child = spawn_off_thread(move |launch| {
+        let mut command = tool.command(&jail)?;
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        low_priority(&mut command);
+        launch.spawn(&mut command)
+    })
+    .await
+    .map_err(|e| format!("{CANNOT_RUN}{}: {e}", ffmpeg.program().display()))?;
     let output = tokio::time::timeout(TILE_TIMEOUT, child.wait_with_output())
         .await
         .map_err(|_| format!("{TOOK_OVER}{TILE_TIMEOUT:?} for the tile at {at:?}"))?
