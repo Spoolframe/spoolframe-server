@@ -1093,7 +1093,26 @@ impl Session {
             Ok(other) => return Err(unexpected(other)),
             Err(e) => return Err(e),
         }
-        self.client.drop_session(self.server, &self.token).await
+        self.client
+            .drop_session(self.server, &self.user.username, &self.token)
+            .await
+    }
+
+    /// Sign out a session kept but not wanted (a device sign-in given up
+    /// as it was kept): ended on the server if it can be reached, and
+    /// forgotten here either way.
+    pub(crate) async fn discard(self) {
+        let Err(e) = self.sign_out().await else {
+            return;
+        };
+        tracing::info!(error = %e, "a session not wanted was not ended on the server; forgotten here");
+        if let Err(e) = self
+            .client
+            .drop_session(self.server, &self.user.username, &self.token)
+            .await
+        {
+            tracing::warn!(error = %e, "a session not wanted could not be forgotten here");
+        }
     }
 
     /// This user's live sessions on every device.
@@ -1109,16 +1128,36 @@ impl Session {
         self.client.inner.catalog.clone()
     }
 
+    /// A newer session of this user on this server was made here since.
+    fn replaced(&self) -> bool {
+        self.client
+            .inner
+            .newest_tokens
+            .lock()
+            .get(&(self.server, self.user.user_id.clone()))
+            .is_some_and(|newest| *newest != self.token)
+    }
+
+    /// This session's kept reads: its own, not its user's other
+    /// sessions'.
     fn catalog_scope(&self) -> crate::catalog_cache::Scope {
+        let digest = blake3::hash(self.token.0.as_bytes());
+        let (session, _) = digest
+            .as_bytes()
+            .split_first_chunk::<8>()
+            .expect("32 bytes");
         crate::catalog_cache::Scope {
             server: self.server.to_string(),
             user: self.user.user_id.clone(),
+            session: u64::from_le_bytes(*session),
         }
     }
 
+    /// Forget what `clear` covers of what this session's user read here,
+    /// in every session of theirs: a change is the user's.
     pub(crate) fn clear_catalog(&self, clear: &crate::catalog_cache::Clear) {
         if let Some(catalog) = self.catalog() {
-            catalog.clear(&self.catalog_scope(), clear);
+            catalog.clear_user(&self.server.to_string(), &self.user.user_id, clear);
         }
     }
 
@@ -1139,8 +1178,10 @@ impl Session {
     /// `read` from the catalog cache, else `fetch`ed; with no cache,
     /// always `fetch`ed.
     /// Its span, `sdk.catalog_read`, says how the catalog cache answered:
-    /// `fresh`, `stale` (answered, and read again behind), `miss`, or
-    /// `disabled` (no cache: [`crate::ClientOptions::catalog_cache`]).
+    /// `fresh`, `stale` (answered, and read again behind), `miss`,
+    /// `disabled` (no cache: [`crate::ClientOptions::catalog_cache`]), or
+    /// `replaced` (a newer session of the user was made here: read past
+    /// the cache with this one's token).
     /// On a miss, `flight` says whether this read began the fetch
     /// (`leader`), joined one in flight (`joined`), or fetched on its own
     /// past the limit of reads in flight (`bypass`).
@@ -1169,6 +1210,13 @@ impl Session {
             tracing::Span::current().record("cache", "disabled");
             return fetch(self.clone()).await;
         };
+        // A session its user replaced here (signed in again, resumed) is
+        // neither answered from nor joined to what the newer one reads:
+        // it may have been revoked, which only its own token's read finds.
+        if self.replaced() {
+            tracing::Span::current().record("cache", "replaced");
+            return fetch(self.clone()).await;
+        }
         let fetch = Arc::new(fetch);
         // What this caller reads now is read with its own token: a
         // session revoked, its user signed in again here since, is not

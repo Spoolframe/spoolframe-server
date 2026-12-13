@@ -11,6 +11,7 @@
 //! one: a 4 to 8 digit PIN's hash can be tried through.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -68,6 +69,19 @@ pub(crate) struct Locks {
     /// only, until that profile is opened online: it unlocks it there too,
     /// not asked for again ([`crate::Session::unlock_as_offline`]).
     held_pin: Mutex<Option<HeldPin>>,
+    /// The locks kept could not be read (damaged, or written by a newer
+    /// client), now or at some start before: any profile may ask for its
+    /// PIN here. One its server has not spoken of since stays locked; the
+    /// record written says so too ([`UNKNOWN_LOCKED`]), so it stays
+    /// locked across restarts.
+    unreadable: AtomicBool,
+    /// The bytes that could not be read, until the first save keeps them
+    /// aside ([`keys::OFFLINE_LOCKS_UNREADABLE`]) before writing over
+    /// them.
+    unread: Mutex<Option<Vec<u8>>>,
+    /// Held across each offline PIN check: one at a time, each seeing the
+    /// wrong ones counted before it.
+    checking: tokio::sync::Mutex<()>,
 }
 
 /// [`Locks::held_pin`].
@@ -81,15 +95,26 @@ fn key(server: &str, user_id: &str) -> String {
     format!("{server}/{user_id}")
 }
 
+/// The entry of a record written after one could not be read: every
+/// profile not in it is locked. Never a profile's key, which has a `/`.
+const UNKNOWN_LOCKED: &str = "*";
+
 impl Locks {
     /// Read the locks kept in `storage`, and keep them there from now on.
     pub async fn load(&self, storage: Arc<dyn Storage>) -> Result<(), SdkError> {
         let kept = storage.secret(keys::OFFLINE_LOCKS).await?;
         if let Some(bytes) = kept {
-            match serde_json::from_slice(&bytes) {
-                Ok(profiles) => *self.profiles.lock() = profiles,
+            match serde_json::from_slice::<BTreeMap<String, ProfileLock>>(&bytes) {
+                Ok(mut profiles) => {
+                    if profiles.remove(UNKNOWN_LOCKED).is_some() {
+                        self.unreadable.store(true, Ordering::Relaxed);
+                    }
+                    *self.profiles.lock() = profiles;
+                }
                 Err(e) => {
-                    tracing::warn!(error = %e, "the offline profile locks cannot be read; none kept")
+                    tracing::warn!(error = %e, "the offline profile locks cannot be read; every profile is held locked offline");
+                    self.unreadable.store(true, Ordering::Relaxed);
+                    *self.unread.lock() = Some(bytes);
                 }
             }
         }
@@ -97,12 +122,60 @@ impl Locks {
         Ok(())
     }
 
+    fn unreadable(&self) -> bool {
+        self.unreadable.load(Ordering::Relaxed)
+    }
+
+    /// `server`'s `user_id` asks for no PIN here: nothing is kept for it,
+    /// or, while the record kept is unreadable, that it is open. Whether
+    /// that changed anything.
+    fn forget(&self, profiles: &mut BTreeMap<String, ProfileLock>, k: String) -> bool {
+        if self.unreadable() {
+            profiles.insert(k, ProfileLock::default()) != Some(ProfileLock::default())
+        } else {
+            profiles.remove(&k).is_some()
+        }
+    }
+
     async fn save(&self) {
         let Some(storage) = self.storage.get() else {
             return;
         };
         let _saving = self.saving.lock().await;
-        let bytes = serde_json::to_vec(&*self.profiles.lock()).expect("locks serialize");
+        // What could not be read is kept aside once, not lost: a newer
+        // client's record, or one to look at. Until that is done, it is
+        // not written over.
+        let unread = self.unread.lock().clone();
+        if let Some(unread) = unread {
+            let kept_aside = match storage.secret(keys::OFFLINE_LOCKS_UNREADABLE).await {
+                // Kept aside at an earlier start: the first is the one kept.
+                Ok(Some(_)) => Ok(()),
+                Ok(None) => {
+                    storage
+                        .set_secret(keys::OFFLINE_LOCKS_UNREADABLE, Some(unread))
+                        .await
+                }
+                Err(e) => Err(e),
+            };
+            if let Err(e) = kept_aside {
+                tracing::warn!(error = %e, "the unreadable offline profile locks cannot be kept aside; not written over");
+                return;
+            }
+            *self.unread.lock() = None;
+        }
+        let bytes = {
+            let mut profiles = self.profiles.lock().clone();
+            if self.unreadable() {
+                profiles.insert(
+                    UNKNOWN_LOCKED.to_owned(),
+                    ProfileLock {
+                        pin_required: true,
+                        ..ProfileLock::default()
+                    },
+                );
+            }
+            serde_json::to_vec(&profiles).expect("locks serialize")
+        };
         if let Err(e) = storage.set_secret(keys::OFFLINE_LOCKS, Some(bytes)).await {
             tracing::warn!(error = %e, "the offline profile locks were not saved");
         }
@@ -172,7 +245,7 @@ impl Locks {
             .profiles
             .lock()
             .get(&key(server, user_id))
-            .is_some_and(|l| l.pin_required);
+            .map_or(self.unreadable(), |l| l.pin_required);
         required
             && !self
                 .active
@@ -184,9 +257,13 @@ impl Locks {
     /// Unlock the active profile with `pin`, checked against the hash the
     /// last online unlock left.
     pub async fn unlock_offline(&self, pin: &str) -> Result<(), SdkError> {
+        let _checking = self.checking.lock().await;
         let (server, user_id) = self.locked_active()?;
         let k = key(&server, &user_id);
         let lock = self.profiles.lock().get(&k).cloned();
+        if lock.is_none() && self.unreadable() {
+            return Err(SdkError::NoOfflinePin);
+        }
         let Some(lock) = lock.filter(|l| l.pin_required) else {
             return self.open(&server, &user_id);
         };
@@ -203,17 +280,29 @@ impl Locks {
         let Some(check) = lock.pin_check else {
             return Err(SdkError::NoOfflinePin);
         };
-        if verify(pin, check).await? {
-            if let Some(lock) = self.profiles.lock().get_mut(&k) {
-                lock.wrong = 0;
+        if verify(pin, check.clone()).await? {
+            {
+                // Still the PIN asked for: one changed while it was
+                // checked (the hash dropped or replaced) opens nothing.
+                // Opened under the lock a PIN change takes to drop the
+                // hash, before the save: a change after this locks it
+                // again, and none waits on the save to be undone by it.
+                let mut profiles = self.profiles.lock();
+                match profiles.get_mut(&k) {
+                    Some(lock) if lock.pin_required && lock.pin_check.as_ref() == Some(&check) => {
+                        lock.wrong = 0;
+                    }
+                    _ => return Err(SdkError::NoOfflinePin),
+                }
+                *self.held_pin.lock() = Some(HeldPin {
+                    server: server.clone(),
+                    user_id: user_id.clone(),
+                    pin: pin.to_owned(),
+                });
+                self.open(&server, &user_id)?;
             }
-            *self.held_pin.lock() = Some(HeldPin {
-                server: server.clone(),
-                user_id: user_id.clone(),
-                pin: pin.to_owned(),
-            });
             self.save().await;
-            return self.open(&server, &user_id);
+            return Ok(());
         }
         let wrong = {
             let mut profiles = self.profiles.lock();
@@ -274,7 +363,7 @@ impl Locks {
                 lock.pin_required = true;
                 changed
             } else {
-                profiles.remove(&k).is_some()
+                self.forget(&mut profiles, k)
             }
         };
         if changed {
@@ -349,7 +438,7 @@ impl Locks {
 
     /// `server`'s `user_id` has no PIN now: nothing is asked for here.
     pub async fn pin_cleared(&self, server: &str, user_id: &str) {
-        let removed = self.profiles.lock().remove(&key(server, user_id)).is_some();
+        let removed = self.forget(&mut self.profiles.lock(), key(server, user_id));
         if removed {
             self.save().await;
         }

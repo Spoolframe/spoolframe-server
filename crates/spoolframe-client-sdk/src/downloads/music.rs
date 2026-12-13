@@ -530,6 +530,21 @@ struct MusicState {
     /// the device. Absent from the file: none.
     #[serde(default)]
     albums: Vec<StoredAlbum>,
+    /// Tracks a followed download no longer lists, recorded with its new
+    /// tracklist and let go of after it: one whose letting go failed
+    /// stays here and is let go of by the next refresh, not held for
+    /// good. Absent from the file: none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    releasing: Vec<Releasing>,
+}
+
+/// Tracks music download `download` dropped, still to be let go of.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Releasing {
+    download: String,
+    hold: Hold,
+    source: DownloadSource,
+    tracks: Vec<MediaId>,
 }
 
 /// An album's tracklist, as kept in `music.json`.
@@ -1184,10 +1199,17 @@ pub(super) async fn evict(shared: &Shared, keeping: Option<&str>) -> Result<(), 
         }
         used -= entry_size(&m);
         let key = m.key.clone();
+        // As it is on disk under the lock, not as listed before it: a
+        // download may have taken the track on meanwhile. Read and
+        // written on the blocking pool.
         let removed = {
             let _writing = shared.manifests.lock().await;
-            let mut m = m;
-            store.release(&mut m, &Hold::listening()).map_err(disk)?
+            let on_disk = store.clone();
+            tokio::task::spawn_blocking(move || on_disk.release_now(&m, &Hold::listening()))
+                .await
+                .map_err(|e| SdkError::Downloads(e.to_string()))?
+                .map_err(disk)?
+                .is_some_and(|(gone, _)| gone)
         };
         if removed {
             tracing::debug!(key, "a kept track left the cache for room");
@@ -1976,6 +1998,9 @@ async fn refresh(
     let store = shared.store()?;
     let server = session.server();
     let user_id = session.user().user_id.clone();
+    // What an earlier refresh failed to let go of first, whatever the
+    // server says changed now.
+    release_dropped(shared, session, &server, &user_id).await?;
     let path = store.music_path(&server, &user_id);
     let state: MusicState = read_json(&path);
     let followed: Vec<(Followed, StoredMusic)> = state
@@ -2221,18 +2246,17 @@ async fn follow(
             tracing::info!(%id, error = %e, "a track a followed download gained is left out");
         }
     }
-    let downloads = Downloads {
-        client: session.client.clone(),
-    };
     let gone: Vec<MediaId> = stored
         .tracks
         .iter()
         .filter(|id| !now_held.contains(id))
         .cloned()
         .collect();
-    downloads
-        .release_tracks(&server, &source, &gone, &hold)
-        .await?;
+    // Its tracks now first, then the gone ones let go of, as
+    // `start_music` and `remove_music` do: a reader in between sees a
+    // track still here that the download no longer lists, never the
+    // download listing a track already gone. The gone ones are recorded
+    // in the same write, so a letting go that fails is tried again.
     {
         let _writing = shared.manifests.lock().await;
         let path = store.music_path(&server, &user_id);
@@ -2240,10 +2264,72 @@ async fn follow(
         if let Some(d) = state.downloads.iter_mut().find(|d| d.key == stored.key) {
             d.tracks = tracks;
         }
+        if !gone.is_empty() {
+            state.releasing.push(Releasing {
+                download: stored.key.clone(),
+                hold,
+                source,
+                tracks: gone,
+            });
+        }
         write_json(&path, &state).map_err(disk)?;
     }
+    release_dropped(shared, session, &server, &user_id).await?;
     shared.wake.notify_one();
     Ok(())
+}
+
+/// Let go of the tracks `server`'s `user_id`'s followed downloads
+/// dropped ([`MusicState::releasing`]), each forgotten once let go of.
+/// A track its download lists again is kept: it is held anew.
+async fn release_dropped(
+    shared: &Shared,
+    session: &Session,
+    server: &str,
+    user_id: &str,
+) -> Result<(), SdkError> {
+    let store = shared.store()?;
+    let path = store.music_path(server, user_id);
+    let state: MusicState = {
+        let _writing = shared.manifests.lock().await;
+        read_json(&path)
+    };
+    if state.releasing.is_empty() {
+        return Ok(());
+    }
+    let downloads = Downloads {
+        client: session.client.clone(),
+    };
+    let mut released = Vec::new();
+    let mut failed = None;
+    for releasing in &state.releasing {
+        let listed: HashSet<&MediaId> = state
+            .downloads
+            .iter()
+            .find(|d| d.key == releasing.download)
+            .map(|d| d.tracks.iter().collect())
+            .unwrap_or_default();
+        let gone: Vec<MediaId> = releasing
+            .tracks
+            .iter()
+            .filter(|id| !listed.contains(id))
+            .cloned()
+            .collect();
+        match downloads
+            .release_tracks(server, &releasing.source, &gone, &releasing.hold)
+            .await
+        {
+            Ok(()) => released.push(releasing.clone()),
+            Err(e) => failed = Some(e),
+        }
+    }
+    if !released.is_empty() {
+        let _writing = shared.manifests.lock().await;
+        let mut state: MusicState = read_json(&path);
+        state.releasing.retain(|r| !released.contains(r));
+        write_json(&path, &state).map_err(disk)?;
+    }
+    failed.map_or(Ok(()), Err)
 }
 
 /// Kept entry `m`, its file at `path`, is the file of SHA-256 `sha256`.
@@ -2356,6 +2442,26 @@ mod tests {
         entry(&store, "3", Hold::download("user"), 1000, 1);
         evict(&shared, None).await.unwrap();
         assert_eq!(keys(&store), ["0002", "0003"]);
+    }
+
+    /// A kept track an album download takes on while the cache is being
+    /// trimmed stays, the album's: the trim lets go of the track as it is
+    /// on disk when it writes, not as it listed it.
+    #[tokio::test]
+    async fn a_kept_track_downloaded_while_the_cache_is_trimmed_stays() {
+        use futures_util::FutureExt;
+        let (shared, store) = shared("evict-taken-on", 150);
+        let mut taken = entry(&store, "1", Hold::listening(), 100, 10);
+        entry(&store, "2", Hold::listening(), 100, 20);
+        let writing = shared.manifests.lock().await;
+        let mut trimming = std::pin::pin!(evict(&shared, None));
+        assert!((&mut trimming).now_or_never().is_none());
+        taken.add_hold(&Hold::download("user"));
+        store.write(&taken).unwrap();
+        drop(writing);
+        trimming.await.unwrap();
+        let left = store.find(&taken.key);
+        assert!(left.as_ref().is_some_and(|m| m.held_by("user")), "{left:?}");
     }
 
     /// The track just kept goes after every other, and only when it alone

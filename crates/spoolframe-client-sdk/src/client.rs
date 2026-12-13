@@ -1593,6 +1593,80 @@ impl Client {
             .await
     }
 
+    /// [`Client::await_device_sign_in`] until `cancelled` turns true:
+    /// `Ok(None)` then, with nothing kept on this device. A wait for the
+    /// next round stops at once. Once a round brings the approval, its
+    /// session is kept whole, never cut off midway, and then, if
+    /// cancelled meanwhile (or this future was dropped), signed out here
+    /// and on the server, if it can be reached. For an app whose own
+    /// cancellation does not drop the future (Swift).
+    pub async fn await_device_sign_in_unless(
+        &self,
+        sign_in: &DeviceSignIn,
+        mut cancelled: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Option<Session>, SdkError> {
+        let server = parse_id(&sign_in.server)?;
+        let until = tokio::time::Instant::now() + ROUND_RETRY;
+        let approved = tokio::select! {
+            biased;
+            _ = cancelled.wait_for(|c| *c) => return Ok(None),
+            approved = self.await_device_approval(server, &sign_in.request, Some(until)) => approved?,
+        };
+        let (token, remembered) = approved;
+        // Kept in a task of its own: the storage write is never cut off
+        // midway, and a session kept as this future is dropped is
+        // signed out after it ([`Unclaimed`]).
+        let client = self.clone();
+        let mut keeping = Unclaimed(Some(tokio::spawn(async move {
+            client
+                .keep_session(server, token, Some(SignInMethod::Device), remembered)
+                .await
+        })));
+        let kept = keeping.take().await;
+        let session = match kept {
+            Ok(kept) => kept?,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(e) => return Err(SdkError::Unavailable(e.to_string())),
+        };
+        if *cancelled.borrow() {
+            // Its own task too: dropped now, the sign-out still ends.
+            let signing_out = tokio::spawn(session.discard());
+            let _ = signing_out.await;
+            return Ok(None);
+        }
+        Ok(Some(session))
+    }
+
+    /// The approval of device sign-in `request` on `server`: the session's
+    /// token, and whether the device was remembered. Not kept.
+    async fn await_device_approval(
+        &self,
+        server: EndpointId,
+        request: &str,
+        retry_until: Option<tokio::time::Instant>,
+    ) -> Result<(SessionId, bool), SdkError> {
+        loop {
+            // Each round goes on the connection there is then: it may
+            // have been replaced since, and the request lives on the server.
+            let request = Request::AwaitDeviceSignIn {
+                request: request.to_owned(),
+            };
+            match self.call_until(server, None, request, retry_until).await? {
+                Reply::LoggedIn {
+                    session,
+                    remembered,
+                    ..
+                } => return Ok((session, remembered)),
+                Reply::DeviceSignInPending => {}
+                other => {
+                    return Err(SdkError::Protocol(format!(
+                        "AwaitDeviceSignIn answered {other:?}"
+                    )));
+                }
+            }
+        }
+    }
+
     /// [`Client::await_device_sign_in`] of device sign-in `request` on
     /// `server`, whether this device began it or a phone offered it
     /// ([`crate::phone_sign_in`]): each round asked again as the same
@@ -1605,30 +1679,11 @@ impl Client {
         request: &str,
         retry_until: Option<tokio::time::Instant>,
     ) -> Result<Session, SdkError> {
-        loop {
-            // Each round goes on the connection there is then: it may
-            // have been replaced since, and the request lives on the server.
-            let request = Request::AwaitDeviceSignIn {
-                request: request.to_owned(),
-            };
-            match self.call_until(server, None, request, retry_until).await? {
-                Reply::LoggedIn {
-                    session,
-                    remembered,
-                    ..
-                } => {
-                    return self
-                        .keep_session(server, session, Some(SignInMethod::Device), remembered)
-                        .await;
-                }
-                Reply::DeviceSignInPending => {}
-                other => {
-                    return Err(SdkError::Protocol(format!(
-                        "AwaitDeviceSignIn answered {other:?}"
-                    )));
-                }
-            }
-        }
+        let (token, remembered) = self
+            .await_device_approval(server, request, retry_until)
+            .await?;
+        self.keep_session(server, token, Some(SignInMethod::Device), remembered)
+            .await
     }
 
     /// Keep `token`, a new session on `server` made by `method` (`None`: a
@@ -1697,10 +1752,6 @@ impl Client {
             return Err(SdkError::NotPinned(server.to_string()));
         }
         let mut stored = session::load(storage, &server).await?;
-        let was = stored
-            .iter()
-            .find(|s| s.username == user.username)
-            .map(|s| s.admin);
         let kept = StoredSession {
             token: Some(token.0.clone()),
             username: user.username.clone(),
@@ -1739,18 +1790,16 @@ impl Client {
             remembered: Some(remembered),
             password_change_required: Arc::default(),
         };
-        // What the cache kept for this user here is read again with the
-        // newest token ([`crate::session`]'s refetch), so the same user
-        // again, a resume or a sign-in, as admin or not as before, keeps
-        // it: what they may see is the same. A user not kept here before,
-        // or whose role changed, may see otherwise: theirs is let go.
+        // A new session starts with nothing kept: its reads are its own
+        // ([`crate::catalog_cache::Scope`]), as it may be locked, or see
+        // otherwise, where the one before was not. What the user's older
+        // sessions kept is let go: a replaced session reads past the
+        // cache.
         self.inner.newest_tokens.lock().insert(
             (server, session.user.user_id.clone()),
             session.token.clone(),
         );
-        if was != Some(session.user.role == spoolframe_types::Role::Admin) {
-            session.clear_catalog(&crate::catalog_cache::Clear::Everything);
-        }
+        session.clear_catalog(&crate::catalog_cache::Clear::Everything);
         self.inner.downloads.session_made(&session);
         Ok(session)
     }
@@ -2067,14 +2116,25 @@ impl Client {
         Ok(())
     }
 
-    /// Forget the session `token` on `server`, profile and all.
+    /// Forget `username`'s session `token` on `server`, profile and all.
+    ///
+    /// A user has one record per server. It is this session's while it
+    /// holds `token`, and also once its token is gone: the server's notice
+    /// that the session ended ([`Client::end_session`],
+    /// [`Client::end_every_session`]) can reach the device before the
+    /// sign-out's own answer, and takes the token but keeps the profile.
+    /// A record with another token is a newer sign-in, and stays.
     pub(crate) async fn drop_session(
         &self,
         server: EndpointId,
+        username: &str,
         token: &SessionId,
     ) -> Result<(), SdkError> {
         self.update_sessions(server, |stored| {
-            stored.retain(|s| s.token.as_deref() != Some(token.0.as_str()))
+            stored.retain(|s| {
+                let ours = s.token.as_deref().is_none_or(|t| t == token.0);
+                !(s.username == username && ours)
+            })
         })
         .await
     }
@@ -3218,6 +3278,44 @@ fn note_in(stored: &mut [StoredSession], user: &spoolframe_protocol::UserSummary
 /// How long [`Client::call_until`] waits before it asks again.
 const ASK_AGAIN: Duration = Duration::from_millis(500);
 
+/// The task keeping a device sign-in's session, until its waiter takes
+/// what it kept ([`Client::await_device_sign_in_unless`]). Dropped before
+/// that, the session it keeps is signed out once it is kept: no one
+/// is left to hand it to.
+struct Unclaimed(Option<tokio::task::JoinHandle<Result<Session, SdkError>>>);
+
+impl Unclaimed {
+    /// What the task kept, once it is done; then there is nothing left
+    /// to sign out.
+    async fn take(&mut self) -> Result<Result<Session, SdkError>, tokio::task::JoinError> {
+        let done = self.0.as_mut().expect("taken once").await;
+        self.0 = None;
+        done
+    }
+}
+
+impl Drop for Unclaimed {
+    fn drop(&mut self) {
+        let Some(keeping) = self.0.take() else {
+            return;
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move {
+                    if let Ok(Ok(session)) = keeping.await {
+                        session.discard().await;
+                    }
+                });
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "a device sign-in given up outside a runtime; its session may be kept"
+                );
+            }
+        }
+    }
+}
+
 /// How long [`Client::await_device_sign_in`] asks a round again on new
 /// connections, as the same operation, before it gives up.
 pub const ROUND_RETRY: Duration = Duration::from_secs(60);
@@ -3376,15 +3474,7 @@ mod tests {
     }
     use crate::storage::MemoryStorage;
 
-    fn device() -> Device {
-        Device {
-            name: "test".into(),
-            client_name: "spoolframe-sdk-test".into(),
-            client_version: "0".into(),
-            platform: crate::types::Platform::Cli,
-            capabilities: ClientCapabilities::default(),
-        }
-    }
+    use crate::test_fixtures::device;
 
     /// Heard servers are fingerprinted from their key, saved ones from the
     /// key as iroh prints it: the same code either way.
@@ -3474,6 +3564,7 @@ mod tests {
         let scope = crate::catalog_cache::Scope {
             server: id.to_string(),
             user: "local:1".into(),
+            session: 0,
         };
         let kept = catalog
             .read(&scope, crate::CatalogKey::Libraries, || async {
@@ -3509,12 +3600,12 @@ mod tests {
         client.close().await;
     }
 
-    /// A profile resumed here, or signed in again as the same user with
-    /// the same role, keeps what the catalog cache kept for them: they see
-    /// the same, and the entries are read again with the newest token. A
-    /// role changed lets them go.
+    /// A profile resumed here, or signed in again as the same user, with
+    /// the same role or another, lets go of what the catalog cache kept
+    /// for them: the new session starts with nothing kept, as it may be
+    /// locked where the one before was not.
     #[tokio::test]
-    async fn the_same_user_again_keeps_what_the_cache_kept_and_a_new_role_does_not() {
+    async fn the_same_user_again_lets_go_what_the_cache_kept() {
         let storage = Arc::new(MemoryStorage::default());
         let options = ClientOptions {
             lan_discovery: false,
@@ -3535,6 +3626,7 @@ mod tests {
         let scope = crate::catalog_cache::Scope {
             server: id.to_string(),
             user: "local:1".into(),
+            session: 0,
         };
         let store = |token: &str, role: &str, method: Option<SignInMethod>| {
             let user = serde_json::from_value(serde_json::json!({
@@ -3569,11 +3661,17 @@ mod tests {
             .await;
         assert!(kept.is_ok());
         store("resumed", "user", None).await.unwrap();
-        assert_eq!(catalog.len(), 1, "a resume let it go");
+        assert_eq!(catalog.len(), 0, "kept across a resume");
+        let kept = catalog
+            .read(&scope, crate::CatalogKey::Libraries, || async {
+                Ok(crate::catalog_cache::Value::Libraries(Vec::new()))
+            })
+            .await;
+        assert!(kept.is_ok());
         store("again", "user", Some(SignInMethod::Password))
             .await
             .unwrap();
-        assert_eq!(catalog.len(), 1, "the same user again let it go");
+        assert_eq!(catalog.len(), 0, "kept across the same user again");
         assert_eq!(
             client
                 .inner
@@ -3582,6 +3680,12 @@ mod tests {
                 .get(&(id, "local:1".to_owned())),
             Some(&SessionId("again".into()))
         );
+        let kept = catalog
+            .read(&scope, crate::CatalogKey::Libraries, || async {
+                Ok(crate::catalog_cache::Value::Libraries(Vec::new()))
+            })
+            .await;
+        assert!(kept.is_ok());
         store("admin", "admin", None).await.unwrap();
         assert_eq!(catalog.len(), 0, "kept across a change of role");
         client.close().await;
@@ -3651,6 +3755,108 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(*asked_with.lock(), ["revoked"]);
+        client.close().await;
+    }
+
+    /// A client with the catalog cache on, and a server pinned there.
+    async fn cached_client() -> (Client, EndpointId) {
+        let storage = Arc::new(MemoryStorage::default());
+        let options = ClientOptions {
+            lan_discovery: false,
+            catalog_cache: Some(Default::default()),
+            ..ClientOptions::default()
+        };
+        let client = Client::open_with_options(storage.clone(), device(), options)
+            .await
+            .unwrap();
+        let id = SecretKey::generate().public();
+        let pinned: SavedServer = serde_json::from_value(serde_json::json!({
+            "name": "Home",
+            "endpoint_id": id.to_string(),
+        }))
+        .unwrap();
+        servers::save(storage.as_ref(), &[pinned]).await.unwrap();
+        (client, id)
+    }
+
+    /// Sam's session `token` on `id`, kept as signed in with `method`.
+    async fn store_sam(
+        client: &Client,
+        id: EndpointId,
+        token: &str,
+        locked: bool,
+        method: Option<SignInMethod>,
+    ) -> Session {
+        let user = serde_json::from_value(serde_json::json!({
+            "user_id": "local:1",
+            "username": "sam",
+            "display_name": "Sam",
+            "role": "user",
+            "locked": locked,
+            "pin": null,
+            "portable": [],
+        }))
+        .unwrap();
+        let who = spoolframe_protocol::WhoAmIReply {
+            user,
+            can_leave: true,
+        };
+        client
+            .store_session(id, SessionId(token.into()), who, method, true, None)
+            .await
+            .unwrap()
+    }
+
+    /// `session`'s libraries through the cache; a read that asks the
+    /// server adds the token it asks with to `asked_with`.
+    async fn read_libraries(session: Session, asked_with: &Arc<parking_lot::Mutex<Vec<String>>>) {
+        let asking = asked_with.clone();
+        session
+            .cached(
+                crate::CatalogKey::Libraries,
+                move |s| {
+                    asking.lock().push(s.token.0.clone());
+                    async { Ok(Vec::new()) }
+                },
+                crate::catalog_cache::Value::Libraries,
+                |value| match value {
+                    crate::catalog_cache::Value::Libraries(libraries) => Some(libraries),
+                    _ => None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    /// The same session kept by the app after its user signed in again:
+    /// what the newer session read into the cache is not its answer. It
+    /// asks with its own token, which the server checks.
+    #[tokio::test]
+    async fn a_replaced_session_is_not_answered_from_the_newer_one_s_reads() {
+        let (client, id) = cached_client().await;
+        let password = Some(SignInMethod::Password);
+        let old = store_sam(&client, id, "revoked", false, password).await;
+        let new = store_sam(&client, id, "replacement", false, password).await;
+        let asked_with = Arc::default();
+        read_libraries(new, &asked_with).await;
+        read_libraries(old, &asked_with).await;
+        assert_eq!(*asked_with.lock(), ["replacement", "revoked"]);
+        client.close().await;
+    }
+
+    /// The user's session read the catalog, then a session of theirs that
+    /// starts locked replaced it: the new one's first read asks the
+    /// server, which checks its lock, and is not answered with what the
+    /// unlocked one read.
+    #[tokio::test]
+    async fn a_locked_replacement_s_first_read_is_not_answered_from_the_old_session_s() {
+        let (client, id) = cached_client().await;
+        let asked_with = Arc::default();
+        let unlocked = store_sam(&client, id, "unlocked", false, None).await;
+        read_libraries(unlocked, &asked_with).await;
+        let locked = store_sam(&client, id, "locked", true, None).await;
+        read_libraries(locked, &asked_with).await;
+        assert_eq!(*asked_with.lock(), ["unlocked", "locked"]);
         client.close().await;
     }
 

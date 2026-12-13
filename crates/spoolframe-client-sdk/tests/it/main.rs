@@ -18,6 +18,7 @@ mod playlists;
 mod reachability;
 mod reconnect;
 mod search;
+mod sign_out;
 mod stalls;
 mod stream_window;
 mod streams;

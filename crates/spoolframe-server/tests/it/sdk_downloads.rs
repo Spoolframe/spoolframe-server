@@ -571,6 +571,40 @@ async fn two_profiles_share_one_file_and_each_sees_their_own() {
     server.stop().await;
 }
 
+/// A profile the server refuses does not take on a download another
+/// profile made here: the start fails, and the profile has none.
+#[tokio::test]
+async fn a_profile_the_server_refuses_takes_no_other_profile_s_download() {
+    let server = server("sdk-downloads-refused", ServerOptions::default()).await;
+    server.add_user("bob", PASSWORD, None).await;
+    let dir = TestDir::new("spoolframe-sdk-downloads-refused").await;
+    let storage = Arc::new(MemoryStorage::default());
+    let client = device(&server, &storage, &dir).await;
+    let alice = alice(&server, &client).await;
+    let bob = client
+        .sign_in(&server.server.id().to_string(), "bob", PASSWORD, false)
+        .await
+        .unwrap();
+    let key = start(&client, &alice).await.key;
+    settled(&client, &key).await;
+    server.store.disable_user("bob").await.unwrap();
+    let refused = client
+        .downloads()
+        .start(
+            &bob,
+            movie().id(),
+            DownloadSource::Original,
+            DownloadTracks::All,
+        )
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    let downloads = client.downloads();
+    downloads.set_profile(&server.server.id().to_string(), &bob.user().user_id);
+    assert!(downloads.list().is_empty());
+    client.close().await;
+    server.stop().await;
+}
+
 /// Alice's download runs while bob is shown: his list is empty, but the
 /// running count is every profile's, so an app does not quit on it. The
 /// watch steps 0, 1, 0. Held on a mobile network, it stays under way

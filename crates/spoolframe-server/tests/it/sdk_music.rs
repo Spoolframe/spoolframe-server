@@ -1102,6 +1102,74 @@ async fn a_track_removed_from_a_downloaded_playlist_goes_while_connected_unless_
     server.stop().await;
 }
 
+/// The final review of 0.21.2: a track a downloaded playlist lost, which
+/// could not be let go of then (its folder could not be changed), is let
+/// go of by a later sync, not held for good.
+#[tokio::test]
+async fn a_removed_track_not_let_go_of_goes_at_a_later_sync() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = music_server("sdk-music-release-again").await;
+    let (playlist, revision) = road_trip(&server, &["32", "35"]).await;
+    let dir = TestDir::new("spoolframe-sdk-music-release-again").await;
+    let storage = Arc::new(MemoryStorage::default());
+    let client = device(&server, &storage, &dir).await;
+    let session = alice(&server, &client).await;
+    let downloads = client.downloads();
+    downloads
+        .start_music(
+            &session,
+            MusicTarget::Playlist {
+                id: playlist.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    settled(&client).await;
+    let file_35 = downloads
+        .music_tracks()
+        .into_iter()
+        .find(|t| t.item.id().key() == "35")
+        .and_then(|t| t.file_path)
+        .unwrap();
+    // The tracks' folder: a track is taken off by a rename in it.
+    let tracks = file_35.parent().unwrap().parent().unwrap().to_path_buf();
+    let mode = |mode| std::fs::set_permissions(&tracks, std::fs::Permissions::from_mode(mode));
+
+    mode(0o555).unwrap();
+    let entry_35 = server
+        .store
+        .playlist_entries(&playlist)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| e.media_id == track_id("35").to_string())
+        .unwrap()
+        .entry_id;
+    let actor = alice_actor(&server).await;
+    server
+        .playlists
+        .edit(
+            &actor,
+            &playlist,
+            revision,
+            vec![PlaylistEdit::Remove { entry: entry_35 }],
+        )
+        .await
+        .unwrap();
+    // Failed here, or in the follower before it.
+    let _ = downloads.sync_music(&session).await;
+    let held_while_failing = file_35.exists();
+    mode(0o755).unwrap();
+    downloads.sync_music(&session).await.unwrap();
+    assert_eq!(
+        (held_while_failing, file_35.exists()),
+        (true, false),
+        "let go of once it can be"
+    );
+    client.close().await;
+    server.stop().await;
+}
+
 /// The cursor kept in the device's `music.json` under `dir`.
 fn kept_cursor(dir: &Path) -> Option<String> {
     let mut dirs = vec![dir.to_path_buf()];

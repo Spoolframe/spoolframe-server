@@ -158,8 +158,7 @@ impl CoreStorage for FileStorage {
         };
         // A secret that does not open is an error, never "not there": the
         // SDK must not replace a key it cannot read.
-        self.cipher
-            .unseal(key.clone(), sealed)
+        apart(|| self.cipher.unseal(key.clone(), sealed))
             .map(Some)
             .map_err(|error| StorageFailure::Failed {
                 message: format!("opening secret {key}: {error}"),
@@ -168,7 +167,7 @@ impl CoreStorage for FileStorage {
 
     fn set_secret(&self, key: String, value: Option<Vec<u8>>) -> Result<(), StorageFailure> {
         let sealed = value
-            .map(|plain| self.cipher.seal(key.clone(), plain))
+            .map(|plain| apart(|| self.cipher.seal(key.clone(), plain)))
             .transpose()
             .map_err(|error| StorageFailure::Failed {
                 message: format!("sealing secret {key}: {error}"),
@@ -183,6 +182,19 @@ impl CoreStorage for FileStorage {
     fn set_data(&self, key: String, value: Option<Vec<u8>>) -> Result<(), StorageFailure> {
         self.write(&self.data, &key, value.as_deref())
     }
+}
+
+/// `call` the app's cipher on a thread of its own, never nested on the
+/// caller's. On Android a `FileStorage` given to `SpoolClient.open` as a
+/// `CoreStorage` is called from Kotlin: a cipher callback nested on that
+/// thread detaches it under the Kotlin frame, and ART aborts. On a thread
+/// of its own the callback has no Kotlin frame below it, so `open` is as
+/// safe as `open_files`.
+fn apart<T: Send>(call: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| match scope.spawn(call).join() {
+        Ok(done) => done,
+        Err(panic) => std::panic::resume_unwind(panic),
+    })
 }
 
 fn io_failed(doing: &str, path: &Path, error: std::io::Error) -> StorageFailure {

@@ -379,11 +379,17 @@ pub(crate) fn clears(request: &Request) -> Option<Clear> {
     })
 }
 
-/// Whose entries: one user signed in on one server.
+/// Whose entries: one session of one user signed in on one server. A
+/// new session of the user (a sign-in again, a resume) starts with
+/// nothing kept: what an older one read is never its answer, as the new
+/// one may be locked, or see otherwise.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Scope {
     pub(crate) server: String,
     pub(crate) user: String,
+    /// Which of the user's sessions: a digest of its token, not the
+    /// token.
+    pub(crate) session: u64,
 }
 
 type Key = (Scope, CatalogKey);
@@ -518,8 +524,12 @@ struct State {
     /// Each entry by its `last_read`, oldest first: what is evicted.
     by_read: BTreeMap<u64, Key>,
     tick: u64,
-    /// One more for each clear: a read begun before it is not kept.
-    generations: HashMap<Scope, u64>,
+    /// One more for each clear, by server and then user: a read begun
+    /// before it is not kept. Per user, not per [`Scope`]: every clear
+    /// outside tests covers all of a user's sessions, and one count per
+    /// session would grow with every sign-in for as long as the client
+    /// runs.
+    generations: HashMap<String, HashMap<String, u64>>,
     /// One more for each clear of a whole server. A server-wide clear
     /// bumps only the scopes it knows; this covers a read by a user who
     /// had nothing kept yet when it began.
@@ -540,7 +550,12 @@ struct State {
 impl State {
     fn stamp(&self, scope: &Scope) -> Stamp {
         Stamp {
-            scope: self.generations.get(scope).copied().unwrap_or(0),
+            scope: self
+                .generations
+                .get(&scope.server)
+                .and_then(|users| users.get(&scope.user))
+                .copied()
+                .unwrap_or(0),
             server: self.epochs.get(&scope.server).copied().unwrap_or(0),
             all: self.all,
         }
@@ -560,7 +575,6 @@ impl State {
         self.entries
             .keys()
             .map(|(s, _)| s)
-            .chain(self.generations.keys())
             .filter(|s| s.server == server)
             .cloned()
             .collect::<HashSet<_>>()
@@ -580,7 +594,18 @@ impl State {
         // Only weak handles go: no fetch is dropped under the lock.
         self.flights
             .retain(|(s, key), _| s != scope || !clear.clears(key));
-        *self.generations.entry(scope.clone()).or_default() += 1;
+        self.bump_user(&scope.server, &scope.user);
+    }
+
+    /// Every read of `user` on `server` begun before now, in any of their
+    /// sessions, is not kept.
+    fn bump_user(&mut self, server: &str, user: &str) {
+        *self
+            .generations
+            .entry(server.to_owned())
+            .or_default()
+            .entry(user.to_owned())
+            .or_default() += 1;
     }
 
     /// `key` was read now.
@@ -638,9 +663,32 @@ impl CatalogCache {
     }
 
     /// Forget what `clear` covers of `scope`'s reads; reads in flight are
-    /// not kept.
+    /// not kept. A session clears its user's every scope
+    /// ([`Self::clear_user`]).
+    #[cfg(test)]
     pub(crate) fn clear(&self, scope: &Scope, clear: &Clear) {
         self.state.lock().clear(scope, clear);
+    }
+
+    /// [`Self::clear`] for every session of `user` on `server`: a change
+    /// one session made is the user's, whichever session reads next.
+    pub(crate) fn clear_user(&self, server: &str, user: &str, clear: &Clear) {
+        let mut guard = self.state.lock();
+        let state = &mut *guard;
+        let ours =
+            |s: &Scope, key: &CatalogKey| s.server == server && s.user == user && clear.clears(key);
+        let by_read = &mut state.by_read;
+        state.entries.retain(|(s, key), entry| {
+            let keep = !ours(s, key);
+            if !keep {
+                by_read.remove(&entry.last_read);
+            }
+            keep
+        });
+        // Only weak handles go: no fetch is dropped under the lock.
+        state.flights.retain(|(s, key), _| !ours(s, key));
+        // Those with only a read in flight too: theirs is not kept.
+        state.bump_user(server, user);
     }
 
     /// [`Self::clear`] for every user of `server`.
@@ -1184,6 +1232,7 @@ mod tests {
         Scope {
             server: "srv".into(),
             user: user.into(),
+            session: 0,
         }
     }
 
@@ -1382,6 +1431,37 @@ mod tests {
         let (answer, kept, reads) =
             read_across(|cache| cache.clear_server("other", &Clear::Everything)).await;
         assert_eq!((Some(answer), kept, reads), (first.clone(), first, 1));
+    }
+
+    /// The final review of 0.21.2: a user signed in again and again, each
+    /// session a scope of its own that read and was then cleared, leaves
+    /// one count of clears for the user, not one for every session made.
+    #[tokio::test(start_paused = true)]
+    async fn a_user_s_sessions_one_after_another_keep_one_count_of_clears() {
+        let cache = CatalogCache::new(tokio::runtime::Handle::current(), CacheConfig::default());
+        let server = Arc::new(Server::default());
+        for session in 0..5 {
+            let scope = Scope {
+                session,
+                ..scope("alice")
+            };
+            cache
+                .read(&scope, CatalogKey::Libraries, {
+                    let server = server.clone();
+                    move || server.fetch()
+                })
+                .await
+                .unwrap();
+            cache.clear_user("srv", "alice", &Clear::Everything);
+        }
+        let counts: usize = cache
+            .state
+            .lock()
+            .generations
+            .values()
+            .map(HashMap::len)
+            .sum();
+        assert_eq!(counts, 1);
     }
 
     /// Cleared during its first fetch and again during its second, a read

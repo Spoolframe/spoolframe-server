@@ -1953,6 +1953,297 @@ async fn a_tv_is_signed_in_from_a_phone_by_its_qr_code() {
     server.stop().await;
 }
 
+/// The app's device sign-in, through the FFI, begun on a TV whose
+/// approval is then given on the phone; the TV's client and its code.
+async fn ffi_device_sign_in(
+    test: &str,
+) -> (
+    TestServer,
+    Client,
+    Arc<spoolframe_client_ffi::PendingSignIn>,
+    impl AsyncFnOnce(),
+) {
+    let (server, phone, _) = ready(test).await;
+    let alice = alice(&server, &phone).await;
+    let tv = client_on(&server, &Arc::new(MemoryStorage::default())).await;
+    let pending = spoolframe_client_ffi::SpoolClient::from(tv.clone())
+        .begin_device_sign_in(id(&server), false)
+        .await
+        .unwrap();
+    let code = spoolframe_client_sdk::device_sign_in::parse_link(&pending.link())
+        .unwrap()
+        .code;
+    let approve = async move || {
+        alice.approve_device_sign_in(&code, false).await.unwrap();
+        phone.close().await;
+    };
+    (server, tv, pending, approve)
+}
+
+/// The final review of 0.21.2: a cancel with no wait running stops
+/// nothing, as in 0.21.1: a wait begun after it signs the TV in once the
+/// phone approves.
+#[tokio::test]
+async fn a_cancel_with_no_wait_running_does_not_stop_a_later_wait() {
+    let (server, tv, pending, approve) = ffi_device_sign_in("ffi-sign-in-cancel-first").await;
+    pending.cancel();
+    approve().await;
+    let waited = tokio::time::timeout(Duration::from_secs(10), pending.wait())
+        .await
+        .expect("the wait ends");
+    assert!(waited.is_ok(), "{:?}", waited.map(|_| ()));
+    tv.close().await;
+    server.stop().await;
+}
+
+/// A cancel ends only the waits running then: one begun after it, on the
+/// same code, asks the server and ends with its answer, as in 0.21.1 (the
+/// code lapsed there once its waiting round was given up).
+#[tokio::test]
+async fn a_wait_after_a_cancelled_one_is_not_cancelled() {
+    let (server, tv, pending, approve) = ffi_device_sign_in("ffi-sign-in-wait-again").await;
+    let first = tokio::spawn({
+        let pending = pending.clone();
+        async move { pending.wait().await.map(|_| ()) }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    pending.cancel();
+    let first = tokio::time::timeout(Duration::from_secs(10), first)
+        .await
+        .expect("the cancelled wait ends")
+        .unwrap();
+    approve().await;
+    let again = tokio::time::timeout(Duration::from_secs(10), pending.wait())
+        .await
+        .expect("the wait ends");
+    let again = again.map(|_| ());
+    assert!(
+        matches!(first, Err(spoolframe_client_ffi::SpoolError::Cancelled))
+            && !matches!(again, Err(spoolframe_client_ffi::SpoolError::Cancelled)),
+        "{first:?} {again:?}"
+    );
+    tv.close().await;
+    server.stop().await;
+}
+
+/// Both of two waits end on one cancel, and the approval keeps no
+/// profile on the TV.
+#[tokio::test]
+async fn a_cancel_ends_every_wait_of_a_device_sign_in() {
+    let (server, tv, pending, approve) = ffi_device_sign_in("ffi-sign-in-two-waits").await;
+    let first = tokio::spawn({
+        let pending = pending.clone();
+        async move { pending.wait().await.map(|_| ()) }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let second = tokio::spawn({
+        let pending = pending.clone();
+        async move { pending.wait().await.map(|_| ()) }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    pending.cancel();
+    approve().await;
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        (first.await.unwrap(), second.await.unwrap())
+    })
+    .await
+    .expect("both waits end");
+    assert!(
+        matches!(
+            ended,
+            (
+                Err(spoolframe_client_ffi::SpoolError::Cancelled),
+                Err(spoolframe_client_ffi::SpoolError::Cancelled)
+            )
+        ),
+        "{ended:?}"
+    );
+    assert!(tv.profiles(&id(&server)).await.unwrap().is_empty());
+    tv.close().await;
+    server.stop().await;
+}
+
+/// A wait the app gave up on (its task dropped, as a coroutine's
+/// cancellation drops it) collects nothing once the phone approves.
+#[tokio::test]
+async fn a_dropped_device_sign_in_wait_collects_nothing() {
+    let (server, tv, pending, approve) = ffi_device_sign_in("ffi-sign-in-wait-dropped").await;
+    let given_up = tokio::time::timeout(Duration::from_millis(300), pending.wait()).await;
+    assert!(given_up.is_err(), "the wait ended before the approval");
+    approve().await;
+    // Long enough for a wait left running to collect the session.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(tv.profiles(&id(&server)).await.unwrap().is_empty());
+    tv.close().await;
+    server.stop().await;
+}
+
+/// A device's storage whose session writes wait while [`SessionGate::gate`]
+/// is held, each on a task of its own as the app's storage bridge runs
+/// it: a caller that stops waiting does not stop the write.
+#[derive(Default)]
+struct SessionGate {
+    inner: Arc<MemoryStorage>,
+    gate: Arc<tokio::sync::Mutex<()>>,
+    /// A session write began.
+    writing: tokio::sync::Notify,
+    /// Session writes done.
+    written: tokio::sync::watch::Sender<usize>,
+}
+
+#[async_trait::async_trait]
+impl Storage for SessionGate {
+    async fn secret(
+        &self,
+        key: &str,
+    ) -> Result<Option<Vec<u8>>, spoolframe_client_sdk::StorageError> {
+        self.inner.secret(key).await
+    }
+    async fn set_secret(
+        &self,
+        key: &str,
+        value: Option<Vec<u8>>,
+    ) -> Result<(), spoolframe_client_sdk::StorageError> {
+        if !key.starts_with("sessions/") {
+            return self.inner.set_secret(key, value).await;
+        }
+        self.writing.notify_one();
+        let (inner, gate, key) = (self.inner.clone(), self.gate.clone(), key.to_owned());
+        let written = tokio::spawn(async move {
+            let _open = gate.lock().await;
+            inner.set_secret(&key, value).await
+        })
+        .await
+        .unwrap();
+        self.written.send_modify(|n| *n += 1);
+        written
+    }
+    async fn data(
+        &self,
+        key: &str,
+    ) -> Result<Option<Vec<u8>>, spoolframe_client_sdk::StorageError> {
+        self.inner.data(key).await
+    }
+    async fn set_data(
+        &self,
+        key: &str,
+        value: Option<Vec<u8>>,
+    ) -> Result<(), spoolframe_client_sdk::StorageError> {
+        self.inner.set_data(key, value).await
+    }
+}
+
+/// [`ffi_device_sign_in`] on a TV whose session writes are gated: the
+/// server, the TV's storage, its client, the sign-in and its approval.
+async fn gated_device_sign_in(
+    test: &str,
+) -> (
+    TestServer,
+    Arc<SessionGate>,
+    Client,
+    Arc<spoolframe_client_ffi::PendingSignIn>,
+    impl AsyncFnOnce(),
+) {
+    let (server, phone, _) = ready(test).await;
+    let alice = alice(&server, &phone).await;
+    let storage = Arc::new(SessionGate::default());
+    let tv = crate::support::sdk_client(storage.clone(), device(mkv_capabilities()))
+        .await
+        .unwrap();
+    let addrs = server.server.addr().ip_addrs().copied().collect();
+    tv.add_address(&id(&server), addrs).unwrap();
+    pin(&tv, &server).await;
+    let pending = spoolframe_client_ffi::SpoolClient::from(tv.clone())
+        .begin_device_sign_in(id(&server), false)
+        .await
+        .unwrap();
+    let code = spoolframe_client_sdk::device_sign_in::parse_link(&pending.link())
+        .unwrap()
+        .code;
+    let approve = async move || {
+        alice.approve_device_sign_in(&code, false).await.unwrap();
+        phone.close().await;
+    };
+    (server, storage, tv, pending, approve)
+}
+
+/// Cancelled while the TV is writing the approved session: the write
+/// ends, and the session is signed out after it, not left on the TV.
+#[tokio::test]
+async fn a_device_sign_in_cancelled_as_its_session_is_written_keeps_nothing() {
+    let (server, storage, tv, pending, approve) =
+        gated_device_sign_in("ffi-sign-in-cancel-while-written").await;
+    let gate = storage.gate.lock().await;
+    let waiting = tokio::spawn({
+        let pending = pending.clone();
+        async move { pending.wait().await.map(|_| ()) }
+    });
+    approve().await;
+    storage.writing.notified().await;
+    pending.cancel();
+    drop(gate);
+    let waited = tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("the wait ends")
+        .unwrap();
+    let kept = storage
+        .inner
+        .secret(&spoolframe_client_sdk::storage::keys::sessions(&id(
+            &server,
+        )))
+        .await
+        .unwrap();
+    assert!(
+        matches!(waited, Err(spoolframe_client_ffi::SpoolError::Cancelled)),
+        "{waited:?}"
+    );
+    assert_eq!(kept, None);
+    tv.close().await;
+    server.stop().await;
+}
+
+/// The app drops its wait while the TV is writing the approved session:
+/// the write ends, and the session is signed out after it.
+#[tokio::test]
+async fn a_device_sign_in_dropped_as_its_session_is_written_keeps_nothing() {
+    let (server, storage, tv, pending, approve) =
+        gated_device_sign_in("ffi-sign-in-dropped-while-written").await;
+    let gate = storage.gate.lock().await;
+    let waiting = tokio::spawn({
+        let pending = pending.clone();
+        async move { pending.wait().await.map(|_| ()) }
+    });
+    approve().await;
+    storage.writing.notified().await;
+    waiting.abort();
+    let _ = waiting.await;
+    drop(gate);
+    // The session written, then forgotten. The server's notice that it
+    // ended may be written in between, taking only its token: each write
+    // is looked at until one leaves nothing kept.
+    let key = spoolframe_client_sdk::storage::keys::sessions(&id(&server));
+    let mut written = storage.written.subscribe();
+    let mut kept = None;
+    let forgotten = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            written.wait_for(|n| *n >= 2).await.unwrap();
+            kept = storage.inner.secret(&key).await.unwrap();
+            if kept.is_none() {
+                return;
+            }
+            written.changed().await.unwrap();
+        }
+    })
+    .await;
+    assert!(
+        forgotten.is_ok(),
+        "the session written was never forgotten: {:?}",
+        kept.map(String::from_utf8)
+    );
+    tv.close().await;
+    server.stop().await;
+}
+
 /// Where the server's web UI is, from its Hello, for links into it such as
 /// linking a Plex account at `<web_url>/profile`.
 #[tokio::test]

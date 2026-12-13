@@ -159,6 +159,180 @@ async fn a_pin_set_here_is_the_one_checked() {
     locks.unlock_offline("987654").await.unwrap();
 }
 
+/// Locks over a kept record that cannot be read (damaged, or written by
+/// a newer client), the parent's profile shown.
+async fn unreadable_record() -> (Arc<MemoryStorage>, Arc<Locks>) {
+    let storage = Arc::new(MemoryStorage::default());
+    storage
+        .set_secret(keys::OFFLINE_LOCKS, Some(b"{not the locks".to_vec()))
+        .await
+        .unwrap();
+    let locks = Arc::new(Locks::default());
+    locks.load(storage.clone()).await.unwrap();
+    locks.set_active(S, PARENT);
+    (storage, locks)
+}
+
+/// A kept record that cannot be read could have asked for any profile's
+/// PIN: each stays locked until its server says otherwise.
+#[tokio::test]
+async fn an_unreadable_record_keeps_every_profile_locked() {
+    let (_, locks) = unreadable_record().await;
+    assert!(locks.is_locked(S, PARENT));
+}
+
+#[tokio::test]
+async fn an_unreadable_record_opens_no_profile_by_a_pin() {
+    let (_, locks) = unreadable_record().await;
+    assert!(matches!(
+        locks.unlock_offline("1234").await,
+        Err(SdkError::NoOfflinePin)
+    ));
+}
+
+/// The server saying a profile has no PIN opens it, and the owner's own
+/// unlock opens one still unknown.
+#[tokio::test]
+async fn an_unreadable_record_gives_way_to_the_server_and_the_owner() {
+    let (_, locks) = unreadable_record().await;
+    locks.seen(S, CHILD, false);
+    locks.unlock_by_owner().unwrap();
+    assert_eq!(
+        (locks.is_locked(S, CHILD), locks.is_locked(S, PARENT)),
+        (false, false)
+    );
+}
+
+/// What could not be read is not written over with less: the record
+/// written again keeps every profile it does not name locked, so the
+/// next start is as locked.
+#[tokio::test]
+async fn an_unreadable_record_is_written_again_no_less_locked() {
+    let (storage, locks) = unreadable_record().await;
+    locks.seen(S, CHILD, false);
+    locks.unlocked_online(S, CHILD, "1234").await;
+    let again = Arc::new(Locks::default());
+    again.load(storage).await.unwrap();
+    again.set_active(S, PARENT);
+    assert!(again.is_locked(S, PARENT));
+}
+
+/// An unreadable record does not keep offline unlocks from being kept
+/// for good: the next save writes the record again, with what could not
+/// be read kept aside once. The PIN of an online unlock then opens the
+/// profile offline after a restart.
+#[tokio::test]
+async fn an_unreadable_record_is_kept_aside_and_a_new_pin_kept_across_restarts() {
+    let (storage, locks) = unreadable_record().await;
+    locks.unlocked_online(S, PARENT, "1234").await;
+    let again = Arc::new(Locks::default());
+    again.load(storage.clone()).await.unwrap();
+    again.set_active(S, PARENT);
+    let opened = again.unlock_offline("1234").await;
+    let kept_aside = storage
+        .secret(keys::OFFLINE_LOCKS_UNREADABLE)
+        .await
+        .unwrap();
+    again.set_active(S, CHILD);
+    assert!(opened.is_ok(), "{opened:?}");
+    assert_eq!(kept_aside.as_deref(), Some(&b"{not the locks"[..]));
+    assert!(
+        again.is_locked(S, CHILD),
+        "a profile it never named stays locked"
+    );
+}
+
+/// A storage whose secret writes wait while [`Gated::gate`] is held, and
+/// say when one begins.
+#[derive(Default)]
+struct Gated {
+    inner: MemoryStorage,
+    gate: tokio::sync::Mutex<()>,
+    writing: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl Storage for Gated {
+    async fn secret(&self, key: &str) -> Result<Option<Vec<u8>>, crate::storage::StorageError> {
+        self.inner.secret(key).await
+    }
+    async fn set_secret(
+        &self,
+        key: &str,
+        value: Option<Vec<u8>>,
+    ) -> Result<(), crate::storage::StorageError> {
+        self.writing.notify_one();
+        let _open = self.gate.lock().await;
+        self.inner.set_secret(key, value).await
+    }
+    async fn data(&self, key: &str) -> Result<Option<Vec<u8>>, crate::storage::StorageError> {
+        self.inner.data(key).await
+    }
+    async fn set_data(
+        &self,
+        key: &str,
+        value: Option<Vec<u8>>,
+    ) -> Result<(), crate::storage::StorageError> {
+        self.inner.set_data(key, value).await
+    }
+}
+
+/// The PIN changes elsewhere while a right PIN's unlock is being saved:
+/// the profile stays locked, not opened by the unlock once it is saved.
+#[tokio::test]
+async fn a_pin_changed_while_an_unlock_is_saved_keeps_it_locked() {
+    use futures_util::FutureExt;
+    let storage = Arc::new(Gated::default());
+    let locks = Arc::new(Locks::default());
+    locks.load(storage.clone()).await.unwrap();
+    locks.unlocked_online(S, PARENT, "1234").await;
+    locks.set_active(S, CHILD);
+    locks.set_active(S, PARENT);
+    // The setup's own writes said so already: that is not the unlock's.
+    let _ = storage.writing.notified().now_or_never();
+    let gate = storage.gate.lock().await;
+    let unlocking = tokio::spawn({
+        let locks = locks.clone();
+        async move { locks.unlock_offline("1234").await }
+    });
+    storage.writing.notified().await;
+    let mut changing = std::pin::pin!(locks.pin_changed(S, PARENT, true));
+    assert!((&mut changing).now_or_never().is_none());
+    drop(gate);
+    changing.await;
+    let _ = unlocking.await.unwrap();
+    assert!(locks.is_locked(S, PARENT));
+}
+
+/// Two PINs given at once with one wrong one left before the limit: the
+/// first, wrong, reaches the limit, and the second is not checked.
+#[tokio::test]
+async fn pins_given_at_once_are_checked_one_after_another() {
+    let locks = parent_locked(Arc::default()).await;
+    {
+        let mut profiles = locks.profiles.lock();
+        let lock = profiles.get_mut(&key(S, PARENT)).unwrap();
+        lock.wrong = MAX_WRONG - 1;
+        lock.wrong_at = 0;
+    }
+    let (wrong, right) = tokio::join!(locks.unlock_offline("0000"), locks.unlock_offline("1234"));
+    assert!(matches!(wrong, Err(SdkError::SignInRequired)), "{wrong:?}");
+    assert!(matches!(right, Err(SdkError::SignInRequired)), "{right:?}");
+}
+
+/// The PIN changes elsewhere while the old one is being checked: the
+/// check, right for the old PIN, opens nothing.
+#[tokio::test]
+async fn a_pin_changed_while_it_is_checked_opens_nothing() {
+    use futures_util::FutureExt;
+    let locks = parent_locked(Arc::default()).await;
+    let mut checking = std::pin::pin!(locks.unlock_offline("1234"));
+    assert!((&mut checking).now_or_never().is_none());
+    locks.pin_changed(S, PARENT, true).await;
+    assert!(checking.await.is_err());
+    assert!(locks.is_locked(S, PARENT));
+}
+
 /// A PIN kept before argon2 0.6 (by 0.5.3) still checks offline.
 #[tokio::test]
 async fn a_pin_kept_by_argon2_0_5_still_checks() {

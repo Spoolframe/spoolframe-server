@@ -478,11 +478,19 @@ impl Downloads {
         let user = session.user().clone();
         let key = store::key_of(&server, kind, id, &source, &tracks);
         shared.session_made(session);
-        if store.find(&key).is_some() {
+        if let Some(found) = store.find(&key) {
             // Held by something else so far (another profile's download),
             // it is the user's download now too, watched as they watched
-            // it.
-            let watch = session.item(id).await.ok().map(|d| LocalWatch::of(&d.item));
+            // it. Only once the server says the user may download it: the
+            // file here is no reason they may. Their own again needs no
+            // server.
+            let watch = if found.holds.contains(&Hold::download(&user.user_id)) {
+                session.item(id).await.ok()
+            } else {
+                session.download_options(id).await?;
+                Some(session.item(id).await?)
+            }
+            .map(|d| LocalWatch::of(&d.item));
             let m = shared
                 .update(&key, |m| {
                     m.add_hold(&Hold::download(&user.user_id));
@@ -662,7 +670,6 @@ impl Downloads {
     /// if it can be reached now.
     async fn release(&self, m: Manifest, hold: &Hold) -> Result<(), SdkError> {
         let shared = self.shared();
-        let store = shared.store()?;
         let key = m.key.clone();
         if !m.holds.iter().all(|h| h == hold) {
             // Something else holds it: only the hold goes, whatever the
@@ -676,32 +683,19 @@ impl Downloads {
             return Ok(());
         }
         shared.stop(&key);
-        let claim = shared.claim(&key);
-        let _claimed = claim.lock().await;
-        let m = store.find(&key).unwrap_or(m);
-        if m.phase != DownloadPhase::Done
-            && let Some(id) = &m.id
-        {
-            manager::cancel_if_reachable(&self.client, shared, &m, id).await;
+        // A task of its own, awaited: a caller that stops waiting (an app
+        // dropping the FFI call) does not let go of the claim or the
+        // manifests' lock while the file is being removed. The removal
+        // finishes, in order, either way.
+        let (client, shared, hold) = (self.client.clone(), shared.clone(), hold.clone());
+        let releasing =
+            tokio::spawn(async move { release_claimed(&client, &shared, m, &hold).await });
+        match releasing.await {
+            Ok(released) => released,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(e) => Err(SdkError::Downloads(e.to_string())),
         }
-        // Its audio add-ons not here yet too: nothing else holds them.
-        for id in addons::unfinished_ids(&m) {
-            manager::cancel_if_reachable(&self.client, shared, &m, &id).await;
-        }
-        let mut m = m;
-        let removed = {
-            let _writing = shared.manifests.lock().await;
-            store.release(&mut m, hold).map_err(disk)?
-        };
-        shared.forget_timers(&key);
-        if removed {
-            let _ = shared.events.send(DownloadEvent::Removed { key });
-        } else {
-            shared.emit(&m);
-        }
-        Ok(())
     }
-
     /// Every film and episode downloaded on this device by the active
     /// profile ([`Downloads::set_profile`]; every profile's without one),
     /// oldest first, from disk alone: no server is asked. None for a
@@ -934,6 +928,50 @@ impl Downloads {
     }
 }
 
+/// [`Downloads::release`] once the manager was told to let go of `m`:
+/// under its claim, the server told and the hold let go of.
+async fn release_claimed(
+    client: &Client,
+    shared: &Shared,
+    m: Manifest,
+    hold: &Hold,
+) -> Result<(), SdkError> {
+    let store = shared.store()?;
+    let key = m.key.clone();
+    let claim = shared.claim(&key);
+    let _claimed = claim.lock().await;
+    let m = store.find(&key).unwrap_or(m);
+    if m.phase != DownloadPhase::Done
+        && let Some(id) = &m.id
+    {
+        manager::cancel_if_reachable(client, shared, &m, id).await;
+    }
+    // Its audio add-ons not here yet too: nothing else holds them.
+    for id in addons::unfinished_ids(&m) {
+        manager::cancel_if_reachable(client, shared, &m, &id).await;
+    }
+    // What is on disk now, not what was read before the server was
+    // asked: another profile may have taken it on, or a watch been
+    // written, meanwhile. One gone already was removed; one that cannot
+    // be read is an error, as its file may still be there.
+    let (removed, m) = {
+        let _writing = shared.manifests.lock().await;
+        let (on_disk, read, hold) = (store.clone(), m.clone(), hold.clone());
+        let released = tokio::task::spawn_blocking(move || on_disk.release_now(&read, &hold))
+            .await
+            .map_err(|e| SdkError::Downloads(e.to_string()))?
+            .map_err(disk)?;
+        released.unwrap_or((true, m))
+    };
+    shared.forget_timers(&key);
+    if removed {
+        let _ = shared.events.send(DownloadEvent::Removed { key });
+    } else {
+        shared.emit(&m);
+    }
+    Ok(())
+}
+
 /// A server's `DownloadChanged`, for the manager.
 #[derive(Debug, Clone)]
 pub(super) struct ServerChange {
@@ -1055,7 +1093,12 @@ impl Shared {
     /// each holds the client only while it moves a download or asks the
     /// server.
     pub(crate) fn start(self: &Arc<Self>, client: std::sync::Weak<Inner>) {
-        if self.store.is_some() {
+        if let Some(store) = &self.store {
+            // What removals cut short left, deleted behind the opening:
+            // a large download's files take a while, and nothing lists
+            // or reads a tombstone meanwhile.
+            let store = store.clone();
+            drop(tokio::task::spawn_blocking(move || store.sweep()));
             *self.task.lock() = Some(tokio::spawn(manager::run(client.clone(), self.clone())));
             *self.follower.lock() = Some(tokio::spawn(music::follow_while_connected(
                 client.clone(),
@@ -1350,3 +1393,7 @@ fn disk(e: std::io::Error) -> SdkError {
 #[cfg(test)]
 #[path = "watch_tests.rs"]
 mod watch_tests;
+
+#[cfg(test)]
+#[path = "release_tests.rs"]
+mod release_tests;

@@ -180,3 +180,38 @@ fn a_second_open_leaves_a_write_under_way_alone() {
     assert_eq!(names(&dir.join("data")), [under_way]);
     fs::remove_dir_all(&dir).unwrap();
 }
+
+/// [`FlipCipher`], noting the thread of each call.
+#[derive(Default)]
+struct ThreadCipher(std::sync::Mutex<Vec<std::thread::ThreadId>>);
+
+impl SecretCipher for ThreadCipher {
+    fn seal(&self, name: String, plaintext: Vec<u8>) -> Result<Vec<u8>, StorageFailure> {
+        self.0.lock().unwrap().push(std::thread::current().id());
+        FlipCipher.seal(name, plaintext)
+    }
+
+    fn unseal(&self, name: String, sealed: Vec<u8>) -> Result<Vec<u8>, StorageFailure> {
+        self.0.lock().unwrap().push(std::thread::current().id());
+        FlipCipher.unseal(name, sealed)
+    }
+}
+
+/// The cipher is never called on the thread that called the storage. On
+/// Android a `FileStorage` given to `SpoolClient.open` as a `CoreStorage`
+/// is called from Kotlin; a cipher callback nested on that thread would
+/// detach it under the Kotlin frame, and ART aborts.
+#[test]
+fn the_cipher_is_never_called_on_the_caller_s_thread() {
+    let dir = scratch("cipher-thread");
+    let cipher = Arc::new(ThreadCipher::default());
+    let store = FileStorage::new(dir.display().to_string(), cipher.clone()).unwrap();
+    store
+        .set_secret("endpoint-key".into(), Some(vec![1]))
+        .unwrap();
+    assert_eq!(store.secret("endpoint-key".into()).unwrap(), Some(vec![1]));
+    let here = std::thread::current().id();
+    let called = cipher.0.lock().unwrap().clone();
+    assert_eq!((called.len(), called.contains(&here)), (2, false));
+    fs::remove_dir_all(&dir).unwrap();
+}

@@ -22,6 +22,12 @@
 //! directory without a manifest is a download that never started, and
 //! is not listed; neither is one of a newer version or a kind this build
 //! does not know, which is left as it is.
+//!
+//! A download is removed by renaming its directory to a tombstone beside
+//! it (a name starting with [`TOMBSTONE`]) and then deleting that: a
+//! reader sees the whole download or none of it, never a manifest
+//! without its media. Tombstones are never listed, and one a crash left
+//! is deleted at start.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -58,6 +64,9 @@ const SETTINGS: &str = "settings.json";
 /// Tracks being kept as they play, at the top: none is whole, so all are
 /// removed at start.
 const LISTENING_PARTS: &str = "listening";
+/// The start of a removed download's directory name while it is deleted:
+/// a key is hex digits, so never a download's own.
+const TOMBSTONE: &str = ".gone-";
 
 /// What kind of item an entry stores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -488,6 +497,25 @@ impl Store {
         }
     }
 
+    /// Delete the tombstones a removal left when it was cut short (a
+    /// crash, a failed delete). One another process is deleting now goes
+    /// either way. Blocking, and as long as the files take to delete:
+    /// run after the store opens, never in the way of it.
+    pub fn sweep(&self) {
+        for server in read_dir(&self.root) {
+            for kind in read_dir(&server.join(FILES)) {
+                for dir in std::fs::read_dir(&kind).into_iter().flatten().flatten() {
+                    if is_tombstone(&dir.path())
+                        && let Err(e) = std::fs::remove_dir_all(dir.path())
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        tracing::warn!(path = %dir.path().display(), error = %e, "a removed download's files cannot be deleted; tried again at the next start");
+                    }
+                }
+            }
+        }
+    }
+
     /// Forget what was read of the directory: the next read reads it
     /// again, whole. For a download another process wrote, which the
     /// index finds by itself too ([`Index::stamp`]), and the downloads
@@ -523,7 +551,7 @@ impl Store {
         let mut found = Vec::new();
         for server in read_dir(&self.root) {
             for kind in read_dir(&server.join(FILES)) {
-                for key in read_dir(&kind) {
+                for key in read_dir(&kind).into_iter().filter(|d| !is_tombstone(d)) {
                     let path = key.join(MANIFEST);
                     let m = match read_manifest(&path) {
                         Ok(m) => m,
@@ -854,6 +882,30 @@ impl Store {
         read_manifest(&path).ok().flatten()
     }
 
+    /// Let go of `hold` on download `m` as it is on disk now, read again
+    /// from where `m` is: whether it was taken off the disk, and what it
+    /// is now. `None` when it is gone already. A manifest there that
+    /// cannot be read (broken, or a newer build's) is an error, not gone:
+    /// its file and other holds may still be there.
+    pub fn release_now(
+        &self,
+        m: &Manifest,
+        hold: &Hold,
+    ) -> std::io::Result<Option<(bool, Manifest)>> {
+        let path = self.dir(m).join(MANIFEST);
+        let Some(mut now) = read_manifest(&path)? else {
+            if path.exists() {
+                return Err(std::io::Error::other(format!(
+                    "{} is a newer build's; left as it is",
+                    path.display()
+                )));
+            }
+            return Ok(None);
+        };
+        let gone = self.release(&mut now, hold)?;
+        Ok(Some((gone, now)))
+    }
+
     /// Let go of `hold` on `m`: with nothing left holding it, it is taken
     /// off the disk ([`Store::remove`]) and this is true; else the
     /// manifest is written with the holds left.
@@ -895,9 +947,19 @@ impl Store {
                 self.set_carried(&m.server, user_id, &carried)?;
             }
         }
-        match std::fs::remove_dir_all(self.dir(m)) {
+        // Out of sight in one step, then deleted: `remove_dir_all` alone
+        // takes the files one at a time, and a reader meanwhile would see
+        // a manifest whose media is gone, or media with no manifest.
+        let dir = self.dir(m);
+        let tomb = tombstone(&dir);
+        match std::fs::rename(&dir, &tomb) {
+            Ok(()) => {
+                if let Err(e) = std::fs::remove_dir_all(&tomb) {
+                    tracing::warn!(path = %tomb.display(), error = %e, "a removed download's files cannot be deleted; tried again at the next start");
+                }
+            }
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
+            Err(_) => {}
         }
         self.note(m, false);
         self.list(m, false);
@@ -1083,6 +1145,21 @@ fn further(a: &Manifest, b: &Manifest) -> bool {
     (done(a), a.offset) > (done(b), b.offset)
 }
 
+/// A name beside download directory `dir` for it to be deleted under
+/// ([`TOMBSTONE`]): its own to this process and this removal.
+fn tombstone(dir: &Path) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let key = dir.file_name().unwrap_or_default().to_string_lossy();
+    dir.with_file_name(format!("{TOMBSTONE}{key}-{}-{n}", std::process::id()))
+}
+
+fn is_tombstone(dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with(TOMBSTONE))
+}
+
 /// A server's users' directories: every one but its files'.
 fn user_dirs(server: &Path) -> Vec<PathBuf> {
     read_dir(server)
@@ -1224,6 +1301,69 @@ pub(crate) mod tests {
             (keys(store.of_item(&id())), keys(store.of_item(&other))),
             (vec!["bb".to_owned()], Vec::new())
         );
+    }
+
+    /// The entries of `store`'s film directory, by name.
+    fn film_dir_names(store: &Store) -> Vec<String> {
+        let films = store.files_dir("server-key").join(EntryKind::Film.dir());
+        let mut names: Vec<String> = std::fs::read_dir(films)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A removal goes in one step: a download whose files cannot be
+    /// deleted yet is gone whole all the same, never seen half removed,
+    /// and its files go at the next start.
+    #[cfg(unix)]
+    #[test]
+    fn a_download_is_removed_whole_and_what_is_left_goes_at_the_next_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let store = store("removed-whole");
+        let mut m = manifest("aa", 1);
+        m.phase = DownloadPhase::Done;
+        store.write(&m).unwrap();
+        std::fs::write(store.dir(&m).join("media.mp4"), b"film").unwrap();
+        // Its files cannot be deleted: nothing in it can be unlinked.
+        let read_only = std::fs::Permissions::from_mode(0o555);
+        std::fs::set_permissions(store.dir(&m), read_only).unwrap();
+        let removed = store.remove(&m);
+        let seen = (store.scan().len(), store.find("aa").is_some());
+        let left = film_dir_names(&store);
+        for name in &left {
+            let path = store
+                .files_dir("server-key")
+                .join(EntryKind::Film.dir())
+                .join(name);
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let restarted = Store::new(store.root().to_path_buf());
+        restarted.migrate();
+        restarted.sweep();
+        assert_eq!(
+            (removed.is_ok(), seen, film_dir_names(&store)),
+            (true, (0, false), Vec::<String>::new()),
+            "left before the restart: {left:?}"
+        );
+    }
+
+    /// A removal a crash cut short leaves its tombstone: it is not a
+    /// download, and goes at the next start.
+    #[test]
+    fn a_removal_cut_short_is_not_listed_and_goes_at_the_next_start() {
+        let store = store("cut-short");
+        let m = manifest("aa", 1);
+        store.write(&m).unwrap();
+        let tomb = store.dir(&m).with_file_name(".gone-aa-1-0");
+        std::fs::rename(store.dir(&m), &tomb).unwrap();
+        store.rescan();
+        let listed = (store.scan().len(), store.of_item(&id()).len());
+        let restarted = Store::new(store.root().to_path_buf());
+        restarted.migrate();
+        restarted.sweep();
+        assert_eq!((listed, tomb.exists()), ((0, 0), false));
     }
 
     /// Another process writes into the same directory (an iOS background

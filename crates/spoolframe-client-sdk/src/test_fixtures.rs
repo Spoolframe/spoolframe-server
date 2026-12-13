@@ -3,6 +3,17 @@
 use spoolframe_protocol::SearchHit;
 use spoolframe_types::{Item, LibraryServer};
 
+/// The device the SDK's tests run as.
+pub fn device() -> crate::Device {
+    crate::Device {
+        name: "test".into(),
+        client_name: "spoolframe-sdk-test".into(),
+        client_version: "0".into(),
+        platform: crate::types::Platform::Cli,
+        capabilities: Default::default(),
+    }
+}
+
 /// A film of 2016, 100 minutes long, not played.
 pub fn movie(id: &str, title: &str) -> Item {
     serde_json::from_value(serde_json::json!({

@@ -224,11 +224,11 @@ impl SpoolClient {
         Self::open_on(storage, device).await
     }
 
-    /// `open` on the crate's own [`FileStorage`]. On Android use this, not
-    /// `open`: there a `FileStorage` given as a `CoreStorage` is called
-    /// through Kotlin, and its cipher's callback, nested in that call,
-    /// detaches the thread under the Kotlin frame and ART aborts. Here the
-    /// cipher is the one callback.
+    /// `open` on the crate's own [`FileStorage`]. On Android prefer this:
+    /// a `FileStorage` given to `open` as a `CoreStorage` is called
+    /// through Kotlin and back. That works (its cipher is called on a
+    /// thread of its own, never nested in the Kotlin call, which once
+    /// aborted ART), but here the cipher is the one callback.
     #[uniffi::constructor]
     pub async fn open_files(
         storage: Arc<FileStorage>,
@@ -749,7 +749,7 @@ impl SpoolClient {
         Ok(Arc::new(PendingSignIn {
             client: self.client.clone(),
             sign_in,
-            waiting: Default::default(),
+            cancelled: std::sync::Mutex::new(tokio::sync::watch::channel(false).0),
         }))
     }
 
@@ -884,9 +884,10 @@ pub struct SignInCode {
 pub struct PendingSignIn {
     client: sdk::Client,
     sign_in: sdk::DeviceSignIn,
-    /// The `wait` running, to stop on `cancel`: a foreign task's
-    /// cancellation doesn't reach a Rust future.
-    waiting: Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>>,
+    /// Set by `cancel` for every `wait` under way, then replaced: a wait
+    /// begun after a cancel is not stopped by it, as in 0.21.1. A
+    /// foreign task's cancellation doesn't reach a Rust future.
+    cancelled: std::sync::Mutex<tokio::sync::watch::Sender<bool>>,
 }
 
 #[uniffi::export]
@@ -925,28 +926,33 @@ impl PendingSignIn {
 
     /// Wait for the outcome: the session once approved, `SignInDenied`, or
     /// `SignInExpired` (start again). `Cancelled` once `cancel` stops it.
+    /// Dropped, the wait stops, and collects nothing.
     pub async fn wait(&self) -> Result<Arc<SpoolSession>, SpoolError> {
         let client = self.client.clone();
         let sign_in = self.sign_in.clone();
-        let waiting = self.waiting.clone();
+        let cancelled = self.cancelled.lock().expect("never poisoned").subscribe();
         let approved = run(async move {
-            let task = tokio::spawn(async move { client.await_device_sign_in(&sign_in).await });
-            *waiting.lock().expect("never poisoned") = Some(task.abort_handle());
-            match task.await {
-                Ok(answer) => answer.map_err(SpoolError::from),
-                Err(_) => Err(SpoolError::Cancelled),
-            }
+            // `run` ends this when the wait is dropped: the wait for the
+            // approval stops, and a session being kept is kept whole,
+            // then signed out, as one cancelled is.
+            client
+                .await_device_sign_in_unless(&sign_in, cancelled)
+                .await?
+                .ok_or(SpoolError::Cancelled)
         })
         .await?;
         Ok(session(approved))
     }
 
-    /// Stop waiting: `wait` ends with `Cancelled`, and nothing it would
-    /// have signed in is kept. The code itself lapses on the server.
+    /// Stop waiting: every `wait` under way ends with `Cancelled`, and
+    /// nothing it would have signed in is kept. With none under way it
+    /// does nothing: a `wait` begun after it waits as usual. The code
+    /// lapses on the server unless waited for again.
     pub fn cancel(&self) {
-        if let Some(task) = self.waiting.lock().expect("never poisoned").take() {
-            task.abort();
-        }
+        let mut waits = self.cancelled.lock().expect("never poisoned");
+        // Those under way read it as they end, the sender gone or not.
+        waits.send_replace(true);
+        *waits = tokio::sync::watch::channel(false).0;
     }
 }
 

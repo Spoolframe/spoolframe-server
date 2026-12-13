@@ -61,6 +61,11 @@ pub mod keys {
     /// is asked for on this device, and a hash of the PIN to check.
     pub const OFFLINE_LOCKS: &str = "offline-locks";
 
+    /// Secret: an [`OFFLINE_LOCKS`] record this build could not read
+    /// (damaged, or a newer client's), kept once as it was before that
+    /// record was written again.
+    pub const OFFLINE_LOCKS_UNREADABLE: &str = "offline-locks-unreadable";
+
     /// Secret: the sessions on one server, JSON.
     pub fn sessions(server: &str) -> String {
         format!("sessions/{server}")

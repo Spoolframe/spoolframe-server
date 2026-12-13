@@ -80,6 +80,10 @@ struct State {
     stopped: Mutex<Vec<String>>,
     /// Stalled requests waiting now are answered after all.
     released: tokio::sync::Notify,
+    /// `Logout` is not answered: its connection is closed with
+    /// `close::SIGNED_OUT` first, as the server signs a device out when
+    /// its last session ends, before the answer goes out.
+    sign_out_on_logout: AtomicBool,
 }
 
 pub struct Stub {
@@ -225,6 +229,13 @@ impl Stub {
     /// replayed to the same operation only, as the server does.
     pub fn approve_and_lose_answers(&self, times: usize) {
         self.state.lost_answers.store(times, Ordering::SeqCst);
+    }
+
+    /// Close the connection a `Logout` comes on with `close::SIGNED_OUT`
+    /// instead of answering it: the device's last session ended, and the
+    /// sign-out reaches the device before any answer.
+    pub fn sign_out_on_logout(&self) {
+        self.state.sign_out_on_logout.store(true, Ordering::SeqCst);
     }
 
     /// How many sessions device sign-ins made here.
@@ -563,6 +574,10 @@ async fn stream(
             let _ = send.finish();
         }
         let _ = send.stopped().await;
+        return;
+    }
+    if kind == "logout" && state.sign_out_on_logout.load(Ordering::SeqCst) {
+        conn.close(spoolframe_protocol::close::SIGNED_OUT.into(), b"signed out");
         return;
     }
     let silent = dead.load(Ordering::SeqCst)
