@@ -63,8 +63,8 @@ impl SiteError {
 }
 
 /// A client for one site's calls, taking `timeout` each, that follows a
-/// redirect only to a host `is_site` says is the site's own (at most
-/// three): a key in a header or the query must not be sent elsewhere.
+/// redirect only over HTTPS to a host `is_site` says is the site's own
+/// (at most three).
 pub fn client(
     timeout: Duration,
     is_site: impl Fn(&url::Url) -> bool + Send + Sync + 'static,
@@ -75,7 +75,7 @@ pub fn client(
         .redirect(reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= 3 {
                 attempt.error("too many redirects")
-            } else if is_site(attempt.url()) {
+            } else if attempt.url().scheme() == "https" && is_site(attempt.url()) {
                 attempt.follow()
             } else {
                 attempt.stop()
@@ -199,6 +199,31 @@ pub async fn read_capped(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A redirect is followed over HTTPS only, the site's own host too.
+    #[tokio::test]
+    async fn a_redirect_to_plain_http_is_not_followed() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+        let site = MockServer::start().await;
+        Mock::given(matchers::path("/start"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/landed", site.uri())),
+            )
+            .mount(&site)
+            .await;
+        Mock::given(matchers::path("/landed"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&site)
+            .await;
+        let http = client(Duration::from_secs(5), |_| true);
+        let response = http
+            .get(format!("{}/start", site.uri()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 302);
+    }
 
     /// A user is told the server's own words of a failure, never the
     /// site's: a refusal may name the account.

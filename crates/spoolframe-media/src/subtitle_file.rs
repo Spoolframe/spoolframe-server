@@ -279,7 +279,8 @@ pub fn episode_match(name: &str, season: u32, number: u32) -> Option<u8> {
         }
         // `e05`, `ep05`, `episode 5`, `episode.05`
         for word in ["episode", "ep", "e"] {
-            let Some(rest) = name[at..].strip_prefix(word) else {
+            // Compared as bytes.
+            let Some(rest) = b[at..].strip_prefix(word.as_bytes()) else {
                 continue;
             };
             let from = b.len() - rest.len();
@@ -434,6 +435,14 @@ mod tests {
             unpack(&zipped(&[("Show.S01E09.srt", one)]), Some((1, 2))).unwrap(),
             one
         );
+    }
+
+    /// A name in any script is read like any other.
+    #[test]
+    fn a_name_in_any_script_is_read() {
+        assert_eq!(episode_match("Сериал.S01E05.srt", 1, 5), Some(1));
+        assert_eq!(episode_match("Сериал – Серия 5.srt", 1, 5), None);
+        assert_eq!(episode_match("番組 E05.srt", 1, 5), Some(2));
     }
 
     #[test]
