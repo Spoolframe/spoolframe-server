@@ -175,7 +175,10 @@ pub struct ClientOptions {
 /// Where an app's current trace comes from ([`ClientOptions::trace`]):
 /// called in the SDK's span of each request, so an app that exports
 /// spans (`tracing-opentelemetry`) answers with that span's context.
-/// The SDK itself has no OpenTelemetry in it.
+/// The SDK itself has no OpenTelemetry in it. Called on the SDK's
+/// runtime, in the task that makes the request, before the request takes
+/// the playback revision lock; other SDK locks may be held. It must
+/// return immediately and not call into the SDK.
 #[derive(Clone)]
 pub struct TraceSource(Arc<dyn Fn() -> Option<TraceParent> + Send + Sync>);
 
@@ -1379,7 +1382,10 @@ impl Client {
                     ..
                 } => (session, remembered, password_change_required),
                 other => {
-                    return Err(SdkError::Protocol(format!("login answered {other:?}")));
+                    return Err(SdkError::Protocol(format!(
+                        "login answered {}",
+                        other.name()
+                    )));
                 }
             };
         let session = self
@@ -1416,7 +1422,8 @@ impl Client {
                 Ok(profiles)
             }
             other => Err(SdkError::Protocol(format!(
-                "TrustedProfiles answered {other:?}"
+                "TrustedProfiles answered {}",
+                other.name()
             ))),
         }
     }
@@ -1446,7 +1453,8 @@ impl Client {
             } => (session, remembered),
             other => {
                 return Err(SdkError::Protocol(format!(
-                    "ResumeProfile answered {other:?}"
+                    "ResumeProfile answered {}",
+                    other.name()
                 )));
             }
         };
@@ -1486,7 +1494,8 @@ impl Client {
                 Ok(begun.for_server(server.as_bytes(), &server_id))
             }
             other => Err(SdkError::Protocol(format!(
-                "BeginPasskeySignIn answered {other:?}"
+                "BeginPasskeySignIn answered {}",
+                other.name()
             ))),
         }
     }
@@ -1525,7 +1534,8 @@ impl Client {
             } => (session, remembered),
             other => {
                 return Err(SdkError::Protocol(format!(
-                    "FinishPasskeySignIn answered {other:?}"
+                    "FinishPasskeySignIn answered {}",
+                    other.name()
                 )));
             }
         };
@@ -1568,7 +1578,8 @@ impl Client {
                 remember,
             }),
             other => Err(SdkError::Protocol(format!(
-                "BeginDeviceSignIn answered {other:?}"
+                "BeginDeviceSignIn answered {}",
+                other.name()
             ))),
         }
     }
@@ -1660,7 +1671,8 @@ impl Client {
                 Reply::DeviceSignInPending => {}
                 other => {
                     return Err(SdkError::Protocol(format!(
-                        "AwaitDeviceSignIn answered {other:?}"
+                        "AwaitDeviceSignIn answered {}",
+                        other.name()
                     )));
                 }
             }
@@ -1713,7 +1725,10 @@ impl Client {
         let who = match self.call(server, Some(&token), Request::WhoAmI).await? {
             Reply::WhoAmI(who) => who,
             other => {
-                return Err(SdkError::Protocol(format!("WhoAmI answered {other:?}")));
+                return Err(SdkError::Protocol(format!(
+                    "WhoAmI answered {}",
+                    other.name()
+                )));
             }
         };
         self.store_session(server, token, who, method, remembered, portable)
@@ -1898,7 +1913,10 @@ impl Client {
                     s.token = None;
                 }
                 Ok(other) => {
-                    return Err(SdkError::Protocol(format!("WhoAmI answered {other:?}")));
+                    return Err(SdkError::Protocol(format!(
+                        "WhoAmI answered {}",
+                        other.name()
+                    )));
                 }
                 Err(e) => return Err(e),
             }
@@ -1991,7 +2009,8 @@ impl Client {
                 Ok(crate::ActiveProfile(profile.clone()))
             }
             other => Err(SdkError::Protocol(format!(
-                "ActivateProfile answered {other:?}"
+                "ActivateProfile answered {}",
+                other.name()
             ))),
         }
     }
@@ -2324,6 +2343,11 @@ impl Client {
         request: Request,
         retry_until: Option<tokio::time::Instant>,
     ) -> Result<Response, SdkError> {
+        // Asked here, in this call's span: an app's source answers with
+        // it, so the server's span is its child. And before the revision
+        // lock below, so a slow source never holds it; other locks of
+        // ours may be held (a first progress report's sequence lock).
+        let trace = self.inner.trace.as_ref().and_then(TraceSource::current);
         let limit = self.inner.timeouts.of(&request);
         let handle = match &request {
             Request::ChangeSubtitle { handle, .. }
@@ -2365,9 +2389,7 @@ impl Client {
             },
             operation,
             expected_revision: guard.as_ref().and_then(|guard| **guard),
-            // Asked here, in this call's span: an app's source answers
-            // with it, so the server's span is its child.
-            trace: self.inner.trace.as_ref().and_then(TraceSource::current),
+            trace,
         };
         // The exact invocation, including its server incarnation and expiry,
         // is reused on a reconnect. A restarted server refuses it.
@@ -2472,7 +2494,8 @@ impl Client {
                 Reply::PlaybackProgressSequence { sequence } => sequence,
                 other => {
                     return Err(SdkError::Protocol(format!(
-                        "PlaybackProgressSequence answered {other:?}"
+                        "PlaybackProgressSequence answered {}",
+                        other.name()
                     )));
                 }
             },
@@ -2517,7 +2540,8 @@ impl Client {
                 Err(SdkError::from_server(error))
             }
             Response::Ok(other) => Err(SdkError::Protocol(format!(
-                "PlaybackRevision answered {other:?}"
+                "PlaybackRevision answered {}",
+                other.name()
             ))),
         }
     }
@@ -2701,7 +2725,11 @@ impl Client {
             match relay.parse::<RelayUrl>() {
                 Ok(url) if !urls.contains(&url) => urls.push(url),
                 Ok(_) => {}
-                Err(e) => tracing::debug!(relay, error = %e, "not a relay URL; left out"),
+                Err(e) => tracing::debug!(
+                    relay = redacted(relay),
+                    error = %e,
+                    "not a relay URL; left out"
+                ),
             }
         }
         urls
@@ -2917,7 +2945,10 @@ impl Client {
     /// connection still proves the key.
     pub(crate) fn look_up_at(&self, url: &str) {
         let Ok(parsed) = url.parse::<url::Url>() else {
-            tracing::debug!(url, "not a pkarr relay's URL; not looked up at");
+            tracing::debug!(
+                url = redacted(url),
+                "not a pkarr relay's URL; not looked up at"
+            );
             return;
         };
         if !admit_lookup(&mut self.inner.lookups.lock(), url) {
@@ -2934,7 +2965,7 @@ impl Client {
             url,
             self.inner.reach.clone(),
         ));
-        tracing::debug!(url, "servers are looked up here too");
+        tracing::debug!(url = redacted(url), "servers are looked up here too");
     }
 
     /// Every path iroh knows of for `id` now, from what it was given and
@@ -3212,7 +3243,7 @@ fn admit_lookup(lookups: &mut std::collections::HashSet<String>, url: &str) -> b
     }
     if lookups.len() >= MAX_LOOKUPS {
         tracing::debug!(
-            url,
+            url = redacted(url),
             max = MAX_LOOKUPS,
             "too many pkarr relays; not looked up at"
         );
@@ -3355,6 +3386,26 @@ async fn load_or_create_key(storage: &dyn Storage) -> Result<SecretKey, SdkError
     Ok(key)
 }
 
+/// `url` as it may be logged: with no user, password, query or fragment,
+/// which can carry a relay's credentials or a token. Its scheme, host,
+/// port and path are what tell one relay from another. One that does not
+/// parse is not shown at all.
+pub(crate) fn redacted(url: &str) -> String {
+    let Ok(mut url) = url.parse::<url::Url>() else {
+        return "<not a URL>".to_owned();
+    };
+    // `data:`, `mailto:`: no host, and the rest may be anything.
+    if url.cannot_be_a_base() {
+        return format!("{}:", url.scheme());
+    }
+    // Fails only for a URL that cannot have them, which then has none.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.into()
+}
+
 /// `url`, if it is a web page an app may open or show as a QR code: an
 /// `http` or `https` URL with a host. A server sends it (`ServerInfo`,
 /// `DeviceSignInStarted`), and a malicious one could send a `file:` or an
@@ -3363,7 +3414,10 @@ async fn load_or_create_key(storage: &dyn Storage) -> Result<SecretKey, SdkError
 pub(crate) fn web_page(url: Option<String>) -> Option<String> {
     let url = url?;
     if !is_web_page(&url) {
-        tracing::warn!(url, "the server's web_url is not an http(s) page; not used");
+        tracing::warn!(
+            url = redacted(&url),
+            "the server's web_url is not an http(s) page; not used"
+        );
         return None;
     }
     Some(url)
@@ -3448,6 +3502,25 @@ mod tests {
     use async_trait::async_trait;
 
     use super::*;
+
+    /// A relay's or a lookup's URL is logged with no credentials or
+    /// token: only what tells one from another.
+    #[test]
+    fn a_logged_url_has_no_credentials_query_or_fragment() {
+        assert_eq!(
+            redacted("https://user:pa55@relay.example:8443/pkarr?token=t0k#f"),
+            "https://relay.example:8443/pkarr"
+        );
+        assert_eq!(redacted("not a url with pa55"), "<not a URL>");
+    }
+
+    /// A URL with no host (`data:`, `mailto:`) is all payload after its
+    /// scheme: only the scheme is logged.
+    #[test]
+    fn a_logged_url_with_no_host_is_its_scheme_alone() {
+        assert_eq!(redacted("data:text/plain,t0ken"), "data:");
+        assert_eq!(redacted("mailto:mum:pa55@example.com"), "mailto:");
+    }
 
     /// P6-07, glm E-3: hints from link after link do not pile up.
     #[test]

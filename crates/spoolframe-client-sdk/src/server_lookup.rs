@@ -324,6 +324,8 @@ pub(crate) async fn fetch_document(
     };
     let network = |e: reqwest::Error| {
         let reason = failure_of(&e);
+        // Without its URL, which can carry a password or a token.
+        let e = e.without_url();
         tracing::debug!(origin, error = %e, ?reason, "a server's document did not come");
         failed(reason)
     };

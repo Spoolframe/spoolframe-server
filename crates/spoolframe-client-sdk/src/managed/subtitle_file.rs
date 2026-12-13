@@ -3,6 +3,7 @@
 
 use super::ManagedPlayback;
 use crate::SdkError;
+use crate::call_scope::in_this_call;
 use crate::tracks::subtitle_comes_as_file;
 use spoolframe_types::SubtitleFormat;
 use std::time::Duration;
@@ -57,11 +58,10 @@ impl ManagedPlayback {
         deadline: Option<tokio::time::Instant>,
     ) -> Result<SubtitleFile, SdkError> {
         let this = self.clone();
-        let mut asking = Asking(
-            self.0
-                .runtime
-                .spawn(async move { this.ask_subtitle(deadline).await }),
-        );
+        let mut asking =
+            Asking(self.0.runtime.spawn(in_this_call(
+                async move { this.ask_subtitle(deadline).await },
+            )));
         (&mut asking.0)
             .await
             .map_err(|e| SdkError::Protocol(format!("subtitle task ended: {e}")))?

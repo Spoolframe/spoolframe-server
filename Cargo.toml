@@ -239,6 +239,10 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2-zli
 # Logging
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# The `log` crate's records into tracing (the FFI's log sink), installed
+# apart from the subscriber so a logger already in place cannot undo it.
+tracing-log = "0.2"
+log = "0.4"
 
 # Opt-in OpenTelemetry export over OTLP (P3-14), versions that go
 # together: opentelemetry 0.31 with tracing-opentelemetry 0.32. No default

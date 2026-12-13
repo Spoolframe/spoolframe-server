@@ -500,7 +500,8 @@ impl Client {
         match self.call(id, None, request).await? {
             Reply::InviteLookup { outcome } => Ok(outcome_of(outcome)),
             other => Err(SdkError::Protocol(format!(
-                "LookupInvite answered {other:?}"
+                "LookupInvite answered {}",
+                other.name()
             ))),
         }
     }
@@ -605,7 +606,8 @@ impl Client {
             } => (session, remembered),
             other => {
                 return Err(SdkError::Protocol(format!(
-                    "RedeemInvite answered {other:?}"
+                    "RedeemInvite answered {}",
+                    other.name()
                 )));
             }
         };
@@ -887,7 +889,8 @@ impl Invited<October2026> {
                 Ok(begun.for_server(id.as_bytes(), &server_id))
             }
             other => Err(SdkError::Protocol(format!(
-                "BeginInvitePasskey answered {other:?}"
+                "BeginInvitePasskey answered {}",
+                other.name()
             ))),
         }
     }
@@ -938,7 +941,8 @@ impl Invited<October2026> {
             } => (session, remembered),
             other => {
                 return Err(SdkError::Protocol(format!(
-                    "RedeemInviteWithPasskey answered {other:?}"
+                    "RedeemInviteWithPasskey answered {}",
+                    other.name()
                 )));
             }
         };

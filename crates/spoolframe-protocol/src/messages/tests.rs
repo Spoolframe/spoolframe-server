@@ -749,6 +749,13 @@ fn every_reply_round_trips() {
         },
         Reply::PairingAnswered { answer: None },
     ] {
+        // Its name is its variant's, as its Debug starts.
+        let debug = format!("{reply:?}");
+        assert!(
+            debug.split([' ', '{', '(']).next() == Some(reply.name()),
+            "{} for {debug}",
+            reply.name()
+        );
         round_trip(Response::Ok(reply));
     }
 }

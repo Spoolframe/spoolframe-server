@@ -151,6 +151,27 @@ pub(crate) fn placeholder(media: &str) -> String {
     )
 }
 
+/// `reference` as it may be logged: its scheme, host and path, with no
+/// user, password, query or fragment, which can carry a CDN's
+/// credentials or a signed token. One with a scheme and no host
+/// (`data:`) is all payload: its scheme alone.
+pub(crate) fn shown(reference: &str) -> String {
+    let end = reference.find(['?', '#']).unwrap_or(reference.len());
+    let reference = &reference[..end];
+    // A colon before any slash ends a scheme; `a/b:c` is a path.
+    let scheme = reference.find(':').filter(|&colon| !reference[..colon].contains('/'));
+    let after_scheme = scheme.map_or(0, |colon| colon + 1);
+    match reference[after_scheme..].strip_prefix("//") {
+        Some(rest) => {
+            let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+            let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+            format!("{}//{host}{path}", &reference[..after_scheme])
+        }
+        None if scheme.is_some() => reference[..after_scheme].to_owned(),
+        None => reference.to_owned(),
+    }
+}
+
 /// The server's playlist may only name this playback's own resources, as
 /// the bridge serves them: no scheme, host, path or `..`, in a URI line or a
 /// `URI="…"` attribute. Else AVPlayer would fetch from wherever a server
@@ -158,11 +179,12 @@ pub(crate) fn placeholder(media: &str) -> String {
 pub(crate) fn confine(playlist: &str, log: bool) -> Result<(), Error> {
     let refuse = |what: &str| {
         // `BridgeOptions::log`: say what was refused, for debugging a
-        // server's playlists.
+        // server's playlists. Never whole: the log goes to the app's.
         if log {
-            tracing::info!(reference = what, "bridge: refused playlist reference");
+            tracing::info!(reference = shown(what), "bridge: refused playlist reference");
         }
-        Err(Error::Other(format!("playlist names {what:?}, not one of this playback's resources")))
+        // The error is logged whatever `log` says: not even shown.
+        Err(Error::Other("the playlist names a resource that is not this playback's".into()))
     };
     for line in playlist.lines() {
         let line = line.trim();

@@ -19,6 +19,8 @@
 //! while it was away are dropped before a request waits on one.
 
 mod app_links;
+mod call_scope;
+pub use call_scope::CallScope;
 mod catalog_cache;
 mod catalog_view;
 mod client;

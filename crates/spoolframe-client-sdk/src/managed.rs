@@ -27,6 +27,7 @@
 //! whose new plan plays differently ([`SdkError::PlaybackChanged`]), or
 //! more than [`ManagedPlayback::MAX_RESUMES`] times in
 //! [`ManagedPlayback::RESUME_WINDOW`] ([`SdkError::PlaybackExpired`]).
+use crate::call_scope::in_this_call;
 use crate::{
     Chunk, ChunkStream, Playback, PlaybackChange, PlaybackOptions, PlaybackQuality, SdkError,
     Session, Subtitle,
@@ -699,7 +700,7 @@ async fn admitted(
     options: PlaybackOptions,
 ) -> Result<Admission, SdkError> {
     let (send, receive) = oneshot::channel();
-    runtime.clone().spawn(async move {
+    runtime.clone().spawn(in_this_call(async move {
         let answer = backend
             .start(&item, selection, options)
             .await
@@ -709,7 +710,7 @@ async fn admitted(
                 runtime,
             });
         let _ = send.send(answer);
-    });
+    }));
     receive
         .await
         .map_err(|e| SdkError::Protocol(format!("playback startup task ended: {e}")))?
@@ -1093,7 +1094,7 @@ impl ManagedPlayback {
         let this = self.clone();
         self.0
             .runtime
-            .spawn(async move { this.flush_inner().await })
+            .spawn(in_this_call(async move { this.flush_inner().await }))
             .await
             .map_err(|e| SdkError::Protocol(format!("playback control task ended: {e}")))?
     }
@@ -1851,7 +1852,7 @@ impl ManagedPlayback {
         let this = self.clone();
         self.0
             .runtime
-            .spawn(async move { this.seek_inner(position).await })
+            .spawn(in_this_call(async move { this.seek_inner(position).await }))
             .await
             .map_err(|e| SdkError::Protocol(format!("playback control task ended: {e}")))?
     }
@@ -1921,7 +1922,9 @@ impl ManagedPlayback {
         let this = self.clone();
         self.0
             .runtime
-            .spawn(async move { this.change_track_inner(pick, bitmap, position).await })
+            .spawn(in_this_call(async move {
+                this.change_track_inner(pick, bitmap, position).await
+            }))
             .await
             .map_err(|e| SdkError::Protocol(format!("playback control task ended: {e}")))?
     }
@@ -2000,7 +2003,9 @@ impl ManagedPlayback {
         let this = self.clone();
         self.0
             .runtime
-            .spawn(async move { this.limit_inner(link_bitrate).await })
+            .spawn(in_this_call(
+                async move { this.limit_inner(link_bitrate).await },
+            ))
             .await
             .map_err(|e| SdkError::Protocol(format!("playback control task ended: {e}")))?
     }
@@ -2082,7 +2087,9 @@ impl ManagedPlayback {
         let this = self.clone();
         self.0
             .runtime
-            .spawn(async move { this.change_quality_inner(quality, position).await })
+            .spawn(in_this_call(async move {
+                this.change_quality_inner(quality, position).await
+            }))
             .await
             .map_err(|e| SdkError::Protocol(format!("playback control task ended: {e}")))?
     }
@@ -2192,7 +2199,9 @@ impl ManagedPlayback {
         let this = self.clone();
         self.0
             .runtime
-            .spawn(async move { this.close_at_inner(position).await })
+            .spawn(in_this_call(
+                async move { this.close_at_inner(position).await },
+            ))
             .await
             .map_err(|e| SdkError::Protocol(format!("playback control task ended: {e}")))?
     }
@@ -2439,6 +2448,15 @@ mod tests {
         wan: Mutex<Option<bool>>,
         /// HLS segment answers, in turn.
         segments: Mutex<VecDeque<Chunk>>,
+        /// Each start, position report and stop, and whether it was made
+        /// in an app's call ([`CallScope`]).
+        in_call: Mutex<Vec<(&'static str, bool)>>,
+    }
+    impl Backend {
+        fn sent(&self, request: &'static str) {
+            let in_call = crate::CallScope::current().is_some();
+            self.in_call.lock().push((request, in_call));
+        }
     }
     use std::sync::atomic::Ordering::SeqCst;
     fn item() -> MediaId {
@@ -2494,6 +2512,7 @@ mod tests {
                 self.events.lock().push("busy".into());
                 return Err(SdkError::Busy);
             }
+            self.sent("start");
             let n = self.starts.fetch_add(1, SeqCst) + 1;
             if self.hold_start.load(SeqCst) {
                 self.entered.notify_one();
@@ -2591,6 +2610,7 @@ mod tests {
             Err(SdkError::Busy)
         }
         async fn progress(&self, h: &PlaybackHandle, p: Duration) -> Result<(), SdkError> {
+            self.sent("progress");
             if h.0 == "1" && self.expired.load(SeqCst) {
                 return Err(SdkError::PlaybackExpired);
             }
@@ -2600,6 +2620,7 @@ mod tests {
             Ok(())
         }
         async fn stop(&self, h: &PlaybackHandle) -> Result<(), SdkError> {
+            self.sent("stop");
             self.events.lock().push(format!("stop:{}", h.0));
             self.entered.notify_one();
             Ok(())
@@ -3287,6 +3308,44 @@ mod tests {
         assert_eq!(next.handle.0, "2");
         until(|| b.events.lock().contains(&"stop:1".into())).await;
         assert!(b.events.lock().contains(&"progress:2:42".into()));
+    }
+
+    /// A restart the app asks for is the app's call: its start and its
+    /// position report are made in it, in the tasks the SDK spawns and
+    /// waits on. The old playback's stop, left to run on its own, is not.
+    #[tokio::test]
+    async fn a_restart_is_in_the_apps_call_and_its_stop_left_running_is_not() {
+        let b = Arc::new(Backend::default());
+        let p = open(b.clone()).await;
+        p.set_state(playing(42)).unwrap();
+        b.in_call.lock().clear();
+        crate::CallScope::new(())
+            .run(p.restart(RestartCause::TransportLost))
+            .await
+            .unwrap();
+        until(|| b.events.lock().contains(&"stop:1".into())).await;
+        // The stop runs beside the rest: in any order.
+        let mut sent = b.in_call.lock().clone();
+        sent.sort();
+        assert_eq!(sent, [("progress", true), ("start", true), ("stop", false)]);
+    }
+
+    /// Other audio is a new playback, started in a task the SDK waits on:
+    /// that start is the app's call too.
+    #[tokio::test]
+    async fn other_audio_starts_in_the_apps_call() {
+        let b = Arc::new(Backend::default());
+        let p = open(b.clone()).await;
+        b.in_call.lock().clear();
+        let pick = Selection {
+            audio: Some(1),
+            subtitle: None,
+        };
+        crate::CallScope::new(())
+            .run(p.change_tracks(pick, false))
+            .await
+            .unwrap();
+        assert!(b.in_call.lock().contains(&("start", true)));
     }
 
     fn srt(text: &str) -> Result<Subtitle, SdkError> {

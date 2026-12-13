@@ -31,6 +31,7 @@ mod events;
 mod extras;
 mod features;
 mod invites;
+mod logs;
 mod markers;
 mod paired;
 mod pairing;
@@ -49,6 +50,7 @@ mod sign_in;
 mod storage;
 #[cfg(test)]
 mod test_fixtures;
+mod trace;
 pub mod values;
 
 pub use client::{
@@ -65,6 +67,7 @@ pub use features::{
     DiagnosticsApi, October2026Api, October2026InvitedApi, RecentlyPlayedRowApi,
     diagnostics_log_limit,
 };
+pub use logs::{LogLevel, LogSink, set_log_sink};
 pub use markers::SpoolMarkers;
 pub use pairing::{
     Connected, Paired, PairedServer, SpoolHeldPairing, SpoolPairing, SpoolPairingOffer,
@@ -83,6 +86,7 @@ pub use security_key::{AppSecurityKey, IdentityRoot, KeyAnswer, KeyFailure, KeyR
 pub use session::{AccountTie, ApprovalLink, PictureSubtitles, SpoolSession, User};
 pub use settings::{CodecPlayer, PlayerDecoders};
 pub use storage::{CoreStorage, FileStorage, SecretCipher, StorageFailure};
+pub use trace::TraceContextSource;
 
 use spoolframe_client_sdk as sdk;
 

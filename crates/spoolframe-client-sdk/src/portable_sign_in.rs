@@ -86,7 +86,8 @@ impl Client {
             Reply::PortableSignInBegun { nonce, .. } => nonce,
             other => {
                 return Err(SdkError::Protocol(format!(
-                    "BeginPortableSignIn answered {other:?}"
+                    "BeginPortableSignIn answered {}",
+                    other.name()
                 )));
             }
         };
@@ -235,7 +236,8 @@ pub(crate) fn logged_in_saying(reply: Reply) -> Result<(SessionId, bool), SdkErr
             ..
         } => Ok((session, already_granted)),
         other => Err(SdkError::Protocol(format!(
-            "a portable sign-in answered {other:?}"
+            "a portable sign-in answered {}",
+            other.name()
         ))),
     }
 }

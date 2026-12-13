@@ -124,7 +124,8 @@ impl Client {
         {
             Reply::IdentityRecord(record) if record.user == user => Ok(record),
             other => Err(SdkError::Protocol(format!(
-                "IdentityRecord answered {other:?}"
+                "IdentityRecord answered {}",
+                other.name()
             ))),
         }
     }
@@ -148,7 +149,8 @@ impl Client {
         {
             Reply::IdentityRecord(record) if names(&record, &handle) => Ok(record),
             other => Err(SdkError::Protocol(format!(
-                "IdentityRecordByHandle answered {other:?}"
+                "IdentityRecordByHandle answered {}",
+                other.name()
             ))),
         }
     }
@@ -304,7 +306,8 @@ impl Client {
             Reply::PairingAnswered { answer } => answer,
             other => {
                 return Err(SdkError::Protocol(format!(
-                    "CollectPairing answered {other:?}"
+                    "CollectPairing answered {}",
+                    other.name()
                 )));
             }
         };
@@ -417,7 +420,8 @@ impl Client {
                 offer,
             }),
             other => Err(SdkError::Protocol(format!(
-                "FetchPairing answered {other:?}"
+                "FetchPairing answered {}",
+                other.name()
             ))),
         }
     }
@@ -461,7 +465,10 @@ impl Client {
 fn expect_done(reply: Reply) -> Result<(), SdkError> {
     match reply {
         Reply::Done => Ok(()),
-        other => Err(SdkError::Protocol(format!("expected Done, got {other:?}"))),
+        other => Err(SdkError::Protocol(format!(
+            "expected Done, got {}",
+            other.name()
+        ))),
     }
 }
 

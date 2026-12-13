@@ -1026,7 +1026,7 @@ async fn changes(
     };
     match session.call(request).await? {
         Reply::MusicDownloadChanges { changes, cursor } => Ok((changes, cursor)),
-        other => Err(SdkError::Protocol(format!("unexpected reply {other:?}"))),
+        other => Err(crate::session::unexpected(other)),
     }
 }
 
@@ -1948,7 +1948,7 @@ async fn send_plays(shared: &Shared, session: &Session) -> Result<MusicSynced, S
             {
                 (plays, liked)
             }
-            other => return Err(SdkError::Protocol(format!("unexpected reply {other:?}"))),
+            other => return Err(crate::session::unexpected(other)),
         };
         for (play, outcome) in these_plays.iter().zip(play_outcomes) {
             synced.plays.push(SyncedPlay {

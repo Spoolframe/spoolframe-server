@@ -800,9 +800,10 @@ pub(super) async fn read(
             ..
         } => Ok((size, bytes)),
         ResourceResponse::Error { error } => Err(session.failed(error).await),
-        other => Err(SdkError::Protocol(format!(
-            "unexpected answer to a download read: {other:?}"
-        ))),
+        // Never its Debug, which the log would be handed.
+        _ => Err(SdkError::Protocol(
+            "unexpected answer to a download read".into(),
+        )),
     }
 }
 

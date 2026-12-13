@@ -477,6 +477,60 @@ async fn a_playlist_naming_another_host_is_refused() {
     }
 }
 
+/// A refused playlist URL can carry a password or a signed token: the
+/// log (which an app's sink is handed) never has them, nor the error,
+/// even with `BridgeOptions::log` on.
+#[tokio::test]
+async fn a_refused_playlist_url_s_secrets_are_never_logged() {
+    #[derive(Clone, Default)]
+    struct Text(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Text {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let text = Text::default();
+    let writer = text.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    // The test's own thread: the bridge's tasks run on it too.
+    let _logged = tracing::subscriber::set_default(subscriber);
+    let bridge = Bridge::with_options(spoolframe_hls_bridge::BridgeOptions {
+        log: true,
+        ..Default::default()
+    });
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serving = bridge.clone();
+    tokio::spawn(async move { serving.serve(listener).await });
+    let source = Src::new(b"");
+    source.playlist(
+        ManifestKind::Media,
+        0,
+        "#EXTM3U\n#EXTINF:6.0,\nhttps://r3lay-user:pa55word@cdn.example/seg1.m4s?token=s1gned#t0ken\n",
+    );
+    let token = hls(&bridge, &source);
+    let answer = get(addr, &format!("/{token}/media.m3u8")).await;
+    assert_eq!(answer.status, StatusCode::BAD_GATEWAY);
+    let refused = bridge.resource(&token, "media.m3u8").await.unwrap_err();
+    let log = String::from_utf8_lossy(&text.0.lock()).into_owned();
+    assert!(log.contains("refused"), "the refusal is logged: {log}");
+    for secret in ["r3lay-user", "pa55word", "s1gned", "t0ken"] {
+        assert!(!log.contains(secret), "{secret} was logged: {log}");
+        assert!(
+            !refused.to_string().contains(secret),
+            "{secret} is in {refused}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn an_oversized_segment_is_refused() {
     let (bridge, addr) = bridge().await;

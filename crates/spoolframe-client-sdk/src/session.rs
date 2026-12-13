@@ -784,10 +784,11 @@ impl std::fmt::Debug for Session {
     }
 }
 
-/// The reply was not the one the request has.
-/// The reply was not the one the request has.
+/// The reply was not the one the request has. Named by its variant, for
+/// an error that is logged: never its fields, which can carry a sign-in
+/// code or a token (`DeviceSignInStarted`, `LoggedIn`).
 pub(crate) fn unexpected(reply: Reply) -> SdkError {
-    SdkError::Protocol(format!("unexpected reply {reply:?}"))
+    SdkError::Protocol(format!("unexpected reply {}", reply.name()))
 }
 
 /// A re-plan's answer: the new plan, or the reply that is not one.

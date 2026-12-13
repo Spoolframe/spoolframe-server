@@ -38,6 +38,22 @@ struct Backend {
     /// The first encode's reads find it replaced: the server has the seek
     /// and the SDK hasn't its answer.
     replaced: std::sync::atomic::AtomicBool,
+    /// The app's trace, as the client asks it as it sends a request.
+    #[allow(clippy::type_complexity)]
+    trace: Option<Box<dyn Fn() -> Option<sdk::TraceParent> + Send + Sync>>,
+    /// What `trace` answered as each start and seek was sent.
+    traced: Mutex<Vec<(&'static str, Option<String>)>>,
+}
+
+impl Backend {
+    /// What the app's trace says now, as a request sent now carries it.
+    fn sent(&self, request: &'static str) {
+        let parent = self
+            .trace
+            .as_ref()
+            .and_then(|trace| trace().map(|p| p.to_string()));
+        self.traced.lock().unwrap().push((request, parent));
+    }
 }
 
 #[async_trait::async_trait]
@@ -48,6 +64,7 @@ impl PlaybackBackend for Backend {
         _: Option<Selection>,
         _: sdk::PlaybackOptions,
     ) -> Result<sdk::Playback, SdkError> {
+        self.sent("start");
         let n = self
             .starts
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -108,6 +125,7 @@ impl PlaybackBackend for Backend {
         })
     }
     async fn seek(&self, _: &PlaybackHandle, at: Duration) -> Result<u32, SdkError> {
+        self.sent("seek");
         let _held = self.seek_held.lock().await;
         if self.seek_refused.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(SdkError::Busy);
@@ -1077,4 +1095,53 @@ async fn a_pressed_skip_restarts_a_conversion() {
     let to = markers.skip().unwrap();
     playback.clone().seek(to).await.unwrap().unwrap();
     assert_eq!(backend.seeks.lock().unwrap().clone(), vec![to]);
+}
+
+/// A start and a seek are sent from tasks the SDK spawns and awaits, not
+/// from the app's call itself: each still carries the span current on
+/// the app's thread as it called, as a request made in the call does.
+#[test]
+fn a_start_and_a_seek_carry_the_trace_of_the_apps_call() {
+    const SPAN: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    /// The app's tracer: a span current only on the app's own thread.
+    struct OnTheAppsThread;
+    impl crate::trace::TraceContextSource for OnTheAppsThread {
+        fn current_traceparent(&self) -> Option<String> {
+            (std::thread::current().name() == Some("app")).then(|| SPAN.to_owned())
+        }
+    }
+    let backend = Arc::new(Backend {
+        trace: Some(Box::new(crate::trace::probe(Arc::new(OnTheAppsThread)))),
+        ..Backend::default()
+    });
+    let app = backend.clone();
+    std::thread::Builder::new()
+        .name("app".into())
+        .spawn(move || {
+            let caller = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            caller.block_on(async {
+                let item = "plex:movie:1".parse().unwrap();
+                run(sdk::ManagedPlayback::open(
+                    app.clone(),
+                    item,
+                    None,
+                    Default::default(),
+                ))
+                .await
+                .unwrap();
+                let playback = playing(app, converted(Delivery::Progressive));
+                playback.seek(Duration::from_secs(30)).await.unwrap();
+            });
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    let span = Some(SPAN.to_owned());
+    assert_eq!(
+        *backend.traced.lock().unwrap(),
+        [("start", span.clone()), ("seek", span)]
+    );
 }

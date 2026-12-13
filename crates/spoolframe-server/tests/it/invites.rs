@@ -2675,6 +2675,155 @@ mod sdk {
         client.close().await;
         invites.server.stop().await;
     }
+
+    /// The session tokens the device keeps for `server` now.
+    async fn tokens(storage: &MemoryStorage, server: &str) -> Vec<String> {
+        use spoolframe_client_sdk::Storage as _;
+        let key = spoolframe_client_sdk::storage::keys::sessions(server);
+        let kept = storage.secret(&key).await.unwrap().unwrap_or_default();
+        let sessions: Vec<serde_json::Value> = serde_json::from_slice(&kept).unwrap_or_default();
+        sessions
+            .iter()
+            .filter_map(|s| s["token"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    /// Every line the app's log sink is handed, as text.
+    #[derive(Clone, Default)]
+    struct Sunk(Arc<std::sync::Mutex<String>>);
+
+    impl spoolframe_client_ffi::LogSink for Sunk {
+        fn log(&self, _: spoolframe_client_ffi::LogLevel, target: String, message: String) {
+            let mut text = self.0.lock().unwrap();
+            text.push_str(&format!("{target}: {message}\n"));
+        }
+    }
+
+    /// What an app's log sink is handed, at its most verbose, while the
+    /// device joins with an invite (its code, a password, and a lookup
+    /// URL that carries a password and a token of its own), has its
+    /// profile locked by a PIN and unlocked with it, signs in with the
+    /// password, and makes a
+    /// portable identity and recovers it from its phrase: none of those
+    /// secrets, nor the session tokens the server gave.
+    #[tokio::test]
+    async fn no_secret_reaches_the_apps_log_sink() {
+        if !support::alone("invites::sdk::no_secret_reaches_the_apps_log_sink") {
+            return;
+        }
+        let sunk = Sunk::default();
+        // Every crate the apps link the core from, at TRACE: what a
+        // sink can be given at most.
+        let filter = [
+            "spoolframe_client_ffi",
+            "spoolframe_client_sdk",
+            "spoolframe_hls_bridge",
+            "spoolframe_protocol",
+            "spoolframe_types",
+        ]
+        .map(|krate| format!("{krate}=trace"))
+        .join(",");
+        assert_eq!(
+            spoolframe_client_ffi::set_log_sink(Arc::new(sunk.clone()), filter),
+            Ok(true)
+        );
+
+        let invites = invites("sdk-invite-log-sink").await;
+        let created = invites.create(create_user()).await;
+        let id = invites.server.server.id().to_string();
+        let storage = Arc::new(MemoryStorage::default());
+        let client = support::sdk_client(storage.clone(), device())
+            .await
+            .unwrap();
+        let lookup = "https://relay-user:relay-pa55word@127.0.0.1:9/pkarr?token=lookup-t0ken";
+        let link = format!("{}&lookup={lookup}", created.share_link);
+        let mut tokens_given = Vec::new();
+
+        let joined = client
+            .redeem_invite(&link, "mum", None, PASSWORD)
+            .await
+            .unwrap();
+        tokens_given.extend(tokens(&storage, &id).await);
+        let pin = "482915";
+        joined.set_pin(pin, None).await.unwrap();
+        joined.set_pin_required(None, true).await.unwrap();
+        client.close().await;
+
+        let client = support::sdk_client(storage.clone(), device())
+            .await
+            .unwrap();
+        let addrs = invites.server.server.addr().ip_addrs().copied().collect();
+        client.add_address(&id, addrs).unwrap();
+        let mum = client
+            .profiles(&id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.user().username == "mum")
+            .unwrap();
+        assert!(mum.user().locked);
+        mum.unlock(pin).await.unwrap();
+        mum.libraries().await.unwrap();
+        tokens_given.extend(tokens(&storage, &id).await);
+        // Signed in again with the password: still behind the PIN here.
+        client.sign_in(&id, "mum", PASSWORD, false).await.unwrap();
+        tokens_given.extend(tokens(&storage, &id).await);
+
+        let portable = spoolframe_client_sdk::portable::Portable::new(storage.clone());
+        let (_, phrase) = portable.create("Mum").await.unwrap();
+        let phrase = phrase.to_string();
+        let elsewhere = Arc::new(MemoryStorage::default());
+        spoolframe_client_sdk::portable::Portable::new(elsewhere)
+            .recover(&phrase, "Mum")
+            .await
+            .unwrap();
+        // A server looked up at an address typed with a user, a password
+        // and a token: refused, or looked up without them; nothing
+        // answers there either way.
+        for typed in [
+            "https://lookup-user:lookup-pa55@127.0.0.1:9/x?token=lookup-qu3ry",
+            "127.0.0.1:9/x?token=lookup-qu3ry#lookup-qu3ry",
+        ] {
+            assert!(client.look_up_server(typed).await.is_err(), "{typed}");
+        }
+        client.close().await;
+        invites.server.stop().await;
+
+        // The sink is handed lines on a thread of its own: one logged
+        // now comes after every line above, so once it is there, they
+        // all are.
+        let last = "the secrets test's last line";
+        tracing::info!(target: "spoolframe_client_sdk", "{last}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !sunk.0.lock().unwrap().contains(last) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the sink was not handed the last line"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let text = sunk.0.lock().unwrap().clone();
+        assert!(
+            text.contains("spoolframe_client_sdk"),
+            "the sink was handed the SDK's lines: {text}"
+        );
+        assert!(!tokens_given.is_empty(), "the server gave tokens");
+        let mut secrets = vec![
+            ("the invite code", created.code.clone()),
+            ("the password", PASSWORD.to_owned()),
+            ("the PIN", pin.to_owned()),
+            ("the recovery phrase", phrase),
+            ("the lookup URL's password", "relay-pa55word".to_owned()),
+            ("the lookup URL's token", "lookup-t0ken".to_owned()),
+            ("a looked-up address's user", "lookup-user".to_owned()),
+            ("a looked-up address's password", "lookup-pa55".to_owned()),
+            ("a looked-up address's token", "lookup-qu3ry".to_owned()),
+        ];
+        secrets.extend(tokens_given.into_iter().map(|t| ("a session token", t)));
+        for (what, secret) in secrets {
+            assert!(!text.contains(&secret), "{what} reached the sink:\n{text}");
+        }
+    }
 }
 
 /// An account made with an invite and an app passkey, no password:

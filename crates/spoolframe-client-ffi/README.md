@@ -36,8 +36,9 @@ Everything is typed. Nothing is passed as JSON.
 - `SpoolClient` (the device), `SpoolSession` (a user on a server),
   `SpoolPlayback` (one item playing), `SpoolMarkers` (its skip buttons),
   `SpoolPortable` (portable identities), `SpoolPairing` and `SpoolPairingOffer` are objects;
-  `CoreStorage` and `AppSecurityKey` are traits the app implements. Or, for `CoreStorage`, `FileStorage(root,
-  cipher)`: a file per key under `root`, each written whole and renamed
+  `CoreStorage`, `AppSecurityKey` and `TraceContextSource` ("Tracing",
+  below) are traits the app implements. Or, for `CoreStorage`,
+  `FileStorage(root, cipher)`: a file per key under `root`, each written whole and renamed
   into place, the secrets sealed by the app's `SecretCipher` (`seal`,
   `unseal`; on Android a Keystore key). Open it with
   `SpoolClient.openFiles`: on Android, `open` aborts the app.
@@ -372,6 +373,127 @@ val link = when (playback.wan()) {
 
 ```swift
 let link = playback.wan().map { $0 ? "WAN" : "LAN" } ?? "not told"
+```
+
+## Tracing
+
+Give `SpoolClient.open` (or `openFiles`) a `TraceContextSource`, and each
+call carries the app's current OpenTelemetry span as a W3C
+`traceparent`: the server's span of the request is that span's child, so
+one trace runs from the app to the server. The parameter is optional;
+with none, no trace is sent.
+
+`currentTraceparent()` answers with the span the app has current now,
+`00-<32 hex trace id>-<16 hex span id>-<2 hex flags>` in lowercase, or
+`null`/`nil`. Anything else is no trace: the request is sent without one,
+never refused, and the core says so at debug level (never with the
+value). A source that throws is no trace too.
+
+It is called as each call into the core starts, on the thread that made
+the call: in Kotlin, the coroutine's thread, with its context; in Swift,
+inside the calling task. So it reads the span that is current where the
+app made the call, as `Span.current()` and task-locals do. The work then
+runs on the core's own threads, which carry that answer with them,
+including a playback's start, seek, track change and restart. What
+the core does in the background (reconnects, downloads, the offline
+cache) is part of no app call, and sends no trace.
+
+Work that several calls wait on at once runs once, and carries the trace
+of the call that started it: a reconnect, a playback's
+`playback_revision`. The calls that joined it are not its parents.
+
+Asking on the caller's thread relies on how UniFFI 0.32's Kotlin and
+Swift bindings poll an async call: first from inside the foreign side's
+`suspendCancellableCoroutine` / `withUnsafeContinuation`, on the thread
+that awaits it. A UniFFI upgrade that polls elsewhere leaves every call
+with no trace: check it with the core's trace tests before taking one.
+
+It runs before the request takes a playback's revision lock, but other
+locks of the core's may be held (a playback's change holds its own). It
+must return at once, and must not call into the core.
+
+In Kotlin, OpenTelemetry's context is a `ThreadLocal`: in a coroutine,
+make the call with the span's context as a coroutine element
+(`opentelemetry-extension-kotlin`), so it is current on whichever thread
+the coroutine runs.
+
+```kotlin
+object Tracer : TraceContextSource {
+    override fun currentTraceparent(): String? {
+        val span = Span.current().spanContext
+        return if (span.isValid) "00-${span.traceId}-${span.spanId}-${span.traceFlags.asHex()}" else null
+    }
+}
+
+val client = SpoolClient.openFiles(storage, device, trace = Tracer)
+
+suspend fun libraries(session: SpoolSession, span: Span) =
+    withContext(Context.current().with(span).asContextElement()) {
+        session.libraries() // carries `span`
+    }
+```
+
+In Swift, use a context manager that keeps the active span in a task-local
+(OpenTelemetry Swift's default on Apple platforms), and make the call
+inside the span's task:
+
+```swift
+final class Tracer: TraceContextSource {
+    func currentTraceparent() -> String? {
+        guard let span = OpenTelemetry.instance.contextProvider.activeSpan?.context else { return nil }
+        let flags = span.traceFlags.sampled ? "01" : "00"
+        return "00-\(span.traceId.hexString)-\(span.spanId.hexString)-\(flags)"
+    }
+}
+
+let client = try await SpoolClient.open(storage: storage, device: device, trace: Tracer())
+let span = tracer.spanBuilder(spanName: "libraries").startSpan()
+let libraries = try await OpenTelemetry.instance.contextProvider.withActiveSpan(span) {
+    try await session.libraries() // carries `span`
+}
+span.end()
+```
+
+## Logs
+
+The core logs with `tracing`. Android shows nothing a library writes to
+stderr, so hand the log to the app instead: `setLogSink(sink, filter)`
+with a `LogSink` (`log(level, target, message)`) gives it every line at
+`filter` or above. `filter` is a `tracing` filter, a level (`info`) or
+levels per target (`spoolframe_client_sdk=debug,info`); one that does
+not parse is `InvalidInput`.
+
+- Once per process, before `SpoolClient.open`. It answers true once the
+  sink is in place; false, and the sink is not used, when a log already
+  was. Another library's Rust `log` logger does not stop it.
+- Only the Spoolframe crates' lines are handed over. Their fields carry
+  no tokens, passwords, PINs or recovery phrases, and a relay's or a
+  lookup's URL is logged with no user, password or query. Other crates'
+  lines (iroh, rustls) are never handed over, nor even made.
+- The sink is called on a thread of the core's own, never one that runs
+  requests. Up to 1024 lines wait for a slow sink; past that, lines are
+  dropped. A line the sink throws on is lost, not the log. The count of
+  lines lost comes after the lines that waited, with the next line or a
+  second later.
+- Never hand the sink's lines back to the core, nor log from the sink
+  through anything that feeds the core's log: each line would make
+  another.
+- `SPOOLFRAME_RUST_LOG` still writes the log to stderr as well, for
+  debugging on a desktop.
+
+```kotlin
+setLogSink(object : LogSink {
+    override fun log(level: LogLevel, target: String, message: String) {
+        val priority = when (level) {
+            LogLevel.ERROR -> Log.ERROR
+            LogLevel.WARN -> Log.WARN
+            LogLevel.INFO -> Log.INFO
+            LogLevel.DEBUG -> Log.DEBUG
+            LogLevel.TRACE -> Log.VERBOSE
+        }
+        Log.println(priority, "spoolframe", "$target: $message")
+    }
+}, "info")
 ```
 
 ## From the Coldsteel registry

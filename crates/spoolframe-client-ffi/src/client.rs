@@ -17,6 +17,7 @@ use crate::portable::SpoolPortable;
 use crate::runtime::run;
 use crate::session::SpoolSession;
 use crate::storage::{Bridge, CoreStorage, FileStorage};
+use crate::trace::TraceContextSource;
 use crate::values::{DeviceCapabilities, ScreenCapabilities};
 
 /// What the app says about this device.
@@ -77,8 +78,11 @@ pub fn catalog_cache_capacity() -> u32 {
     crate::values::count(sdk::CacheConfig::default().capacity)
 }
 
-/// The SDK's options for `device`.
-fn options_of(device: &DeviceSpec) -> sdk::ClientOptions {
+/// The SDK's options for `device`, each request's trace from `trace`.
+fn options_of(
+    device: &DeviceSpec,
+    trace: Option<Arc<dyn TraceContextSource>>,
+) -> sdk::ClientOptions {
     let mut options = sdk::ClientOptions {
         relays: device.relays,
         experimental: device.experimental,
@@ -87,6 +91,7 @@ fn options_of(device: &DeviceSpec) -> sdk::ClientOptions {
             capacity: capacity as usize,
         }),
         language: device.language.clone(),
+        trace: trace.map(crate::trace::source),
         ..sdk::ClientOptions::default()
     };
     if device.meta_libraries {
@@ -187,6 +192,7 @@ impl SpoolClient {
     async fn open_on(
         storage: Arc<dyn CoreStorage>,
         device: DeviceSpec,
+        trace: Option<Arc<dyn TraceContextSource>>,
     ) -> Result<Arc<Self>, SpoolError> {
         // `SPOOLFRAME_RUST_LOG=<filter>` (e.g. `spoolframe_client_sdk=debug`):
         // the core's own log to stderr, for debugging. Nothing in a shipped
@@ -197,7 +203,7 @@ impl SpoolClient {
                 .with_writer(std::io::stderr)
                 .try_init();
         }
-        let options = options_of(&device);
+        let options = options_of(&device, trace);
         let device = sdk::Device {
             name: device.name,
             client_name: device.client_name,
@@ -215,13 +221,16 @@ impl SpoolClient {
 impl SpoolClient {
     /// Open this device: its key from `storage` (made on first start), and
     /// an endpoint that listens for servers on the LAN without announcing
-    /// itself.
-    #[uniffi::constructor]
+    /// itself. With `trace`, each request carries the app's current span
+    /// (`TraceContextSource`), so the server's span is its child; with
+    /// none (the default), no trace is sent.
+    #[uniffi::constructor(default(trace = None))]
     pub async fn open(
         storage: Arc<dyn CoreStorage>,
         device: DeviceSpec,
+        trace: Option<Arc<dyn TraceContextSource>>,
     ) -> Result<Arc<Self>, SpoolError> {
-        Self::open_on(storage, device).await
+        Self::open_on(storage, device, trace).await
     }
 
     /// `open` on the crate's own [`FileStorage`]. On Android prefer this:
@@ -229,12 +238,13 @@ impl SpoolClient {
     /// through Kotlin and back. That works (its cipher is called on a
     /// thread of its own, never nested in the Kotlin call, which once
     /// aborted ART), but here the cipher is the one callback.
-    #[uniffi::constructor]
+    #[uniffi::constructor(default(trace = None))]
     pub async fn open_files(
         storage: Arc<FileStorage>,
         device: DeviceSpec,
+        trace: Option<Arc<dyn TraceContextSource>>,
     ) -> Result<Arc<Self>, SpoolError> {
-        Self::open_on(storage, device).await
+        Self::open_on(storage, device, trace).await
     }
 
     /// Show a pairing code as this device, called `name`: only with
@@ -1000,10 +1010,10 @@ mod tests {
         let root = dir.display().to_string();
         let storage = || FileStorage::new(root.clone(), Arc::new(PlainCipher)).unwrap();
 
-        let first = SpoolClient::open_files(storage(), device(None))
+        let first = SpoolClient::open_files(storage(), device(None), None)
             .await
             .unwrap();
-        let second = SpoolClient::open_files(storage(), device(None))
+        let second = SpoolClient::open_files(storage(), device(None), None)
             .await
             .unwrap();
 
@@ -1018,7 +1028,24 @@ mod tests {
             language: Some("en-US".into()),
             ..device(None)
         };
-        assert_eq!(options_of(&spec).language.as_deref(), Some("en-US"));
+        assert_eq!(options_of(&spec, None).language.as_deref(), Some("en-US"));
+    }
+
+    struct NoSpan;
+
+    impl TraceContextSource for NoSpan {
+        fn current_traceparent(&self) -> Option<String> {
+            None
+        }
+    }
+
+    /// The trace source given to `open` is the SDK's: each request asks
+    /// it. With none (the default), the SDK sends no trace.
+    #[test]
+    fn a_trace_source_given_to_open_is_the_sdks() {
+        let source: Arc<dyn TraceContextSource> = Arc::new(NoSpan);
+        assert!(options_of(&device(None), Some(source)).trace.is_some());
+        assert!(options_of(&device(None), None).trace.is_none());
     }
 
     /// P9-12: the meta libraries are named only when the app opts in;
@@ -1029,10 +1056,10 @@ mod tests {
             meta_libraries: true,
             ..device(None)
         };
-        let default = options_of(&device(None)).features;
+        let default = options_of(&device(None), None).features;
         assert!(!default.contains(sdk::Feature::MetaLibraries));
         assert_eq!(
-            options_of(&opted).features,
+            options_of(&opted, None).features,
             default | sdk::Feature::MetaLibraries
         );
         assert_eq!(default, sdk::Features::all() - sdk::Feature::MetaLibraries);
@@ -1042,8 +1069,8 @@ mod tests {
     fn a_device_asks_for_the_catalog_cache_by_its_capacity() {
         assert_eq!(
             [
-                options_of(&device(Some(500))).catalog_cache,
-                options_of(&device(None)).catalog_cache,
+                options_of(&device(Some(500)), None).catalog_cache,
+                options_of(&device(None), None).catalog_cache,
             ],
             [Some(sdk::CacheConfig { capacity: 500 }), None]
         );

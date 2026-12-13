@@ -7399,6 +7399,7 @@ dependencies = [
  "async-trait",
  "camino",
  "jni 0.22.4",
+ "log",
  "ndk-context",
  "serde_json",
  "spoolframe-client-sdk",
@@ -7408,6 +7409,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-log",
  "tracing-subscriber",
  "uniffi",
  "uniffi_bindgen",
@@ -7484,6 +7486,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

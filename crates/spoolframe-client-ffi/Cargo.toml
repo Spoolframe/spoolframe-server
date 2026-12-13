@@ -55,6 +55,9 @@ tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "net"
 tracing = { workspace = true }
 # The core's log on stderr, only with SPOOLFRAME_RUST_LOG set (client.rs).
 tracing-subscriber = { workspace = true, features = ["fmt"] }
+# The `log` crate's records into the log sink too (logs.rs), when no
+# other logger holds them.
+tracing-log = { workspace = true }
 uniffi = { workspace = true }
 
 # The `android` feature (android.rs).
@@ -64,6 +67,8 @@ ndk-context = { workspace = true, optional = true }
 
 [dev-dependencies]
 camino = { workspace = true }
+# A logger of another library's, in place before the log sink (logs.rs).
+log = { workspace = true }
 tokio = { workspace = true, features = ["macros", "test-util"] }
 # cargo-metadata: each crate's uniffi.toml, found as an app's bindgen
 # finds it (tests/bindings.rs).

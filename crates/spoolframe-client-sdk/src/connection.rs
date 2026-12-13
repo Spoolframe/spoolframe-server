@@ -205,7 +205,8 @@ impl ServerConnection {
             spoolframe_protocol::Response::Ok(Reply::ServerInfo(info)) => info,
             spoolframe_protocol::Response::Ok(other) => {
                 return Err(refusal(SdkError::Protocol(format!(
-                    "Hello answered with {other:?}"
+                    "Hello answered with {}",
+                    other.name()
                 ))));
             }
             // The one `Hello` a server refuses is one of a revision it does

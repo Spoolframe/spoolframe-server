@@ -2,6 +2,7 @@
 //! ([`ManagedPlayback::change_tracks`]).
 
 use super::{ManagedPlayback, Restart};
+use crate::call_scope::in_this_call;
 use crate::{Playback, SdkError};
 use spoolframe_protocol::Selection;
 
@@ -48,7 +49,7 @@ impl ManagedPlayback {
         let this = self.clone();
         self.0
             .runtime
-            .spawn(async move {
+            .spawn(in_this_call(async move {
                 let _control = this.0.control.lock().await;
                 let old = this.live()?;
                 this.flush_locked().await?;
@@ -62,7 +63,7 @@ impl ManagedPlayback {
                 .await?;
                 this.0.state.lock().position = Some(position);
                 Ok(this.snapshot())
-            })
+            }))
             .await
             .map_err(|e| SdkError::Protocol(format!("playback control task ended: {e}")))?
     }

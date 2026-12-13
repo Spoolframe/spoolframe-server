@@ -34,7 +34,7 @@ impl Session {
     async fn timing_call(&self, request: Request) -> Result<SubtitleTiming, SdkError> {
         match self.call(request).await? {
             Reply::SubtitleTiming(timing) => Ok(timing),
-            other => Err(SdkError::Protocol(format!("unexpected reply {other:?}"))),
+            other => Err(crate::session::unexpected(other)),
         }
     }
 

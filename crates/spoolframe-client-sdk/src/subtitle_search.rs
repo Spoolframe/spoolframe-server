@@ -97,7 +97,7 @@ impl Session {
             .await?
         {
             Reply::SubtitleResults(found) => Ok(found),
-            other => Err(SdkError::Protocol(format!("unexpected reply {other:?}"))),
+            other => Err(crate::session::unexpected(other)),
         }
     }
 
@@ -118,7 +118,7 @@ impl Session {
             .await?
         {
             Reply::SubtitleDownloaded(got) => Ok(got),
-            other => Err(SdkError::Protocol(format!("unexpected reply {other:?}"))),
+            other => Err(crate::session::unexpected(other)),
         }
     }
 
@@ -138,7 +138,7 @@ impl Session {
             .await?
         {
             Reply::Done => Ok(()),
-            other => Err(SdkError::Protocol(format!("unexpected reply {other:?}"))),
+            other => Err(crate::session::unexpected(other)),
         }
     }
 }

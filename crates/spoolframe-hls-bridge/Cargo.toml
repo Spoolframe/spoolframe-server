@@ -47,6 +47,8 @@ hyper = { workspace = true, features = ["http1", "client"] }
 tokio = { workspace = true }
 # The in-memory source in tests/http.rs.
 parking_lot = { workspace = true }
+# What the bridge logs, read back in tests/http.rs.
+tracing-subscriber = { workspace = true }
 
 # They fetch from the bridge over HTTP.
 [[test]]

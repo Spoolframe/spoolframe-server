@@ -559,7 +559,22 @@ fn empty() -> Body {
 mod tests {
     use super::*;
     use crate::bridge::MenuEntry;
-    use crate::resource::{attribute, confine, language_tag, placeholder, with_menu};
+    use crate::resource::{attribute, confine, language_tag, placeholder, shown, with_menu};
+
+    /// A refused reference is logged by where it points, never by what
+    /// it carries.
+    #[test]
+    fn a_refused_reference_is_shown_without_credentials_query_or_payload() {
+        for (reference, logged) in [
+            ("https://u:pa55@cdn.example:8443/a/seg0.m4s?token=t#f", "https://cdn.example:8443/a/seg0.m4s"),
+            ("//u:pa55@cdn.example/seg0.m4s", "//cdn.example/seg0.m4s"),
+            ("data:text/plain,t0ken", "data:"),
+            ("../other/seg0.m4s?sig=t0ken", "../other/seg0.m4s"),
+            ("file:///etc/passwd", "file:///etc/passwd"),
+        ] {
+            assert_eq!(shown(reference), logged, "{reference}");
+        }
+    }
 
     #[test]
     fn playlists_name_only_their_own_resources() {

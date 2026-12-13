@@ -1260,6 +1260,177 @@ async fn the_sdk_sends_its_app_s_trace() {
     client.close().await;
 }
 
+/// The FFI's `SpoolClient.open(…, trace)` is `ClientOptions::trace` for
+/// the apps: a request carries the traceparent the app's
+/// `TraceContextSource` gives, so the server's span is the app's span's
+/// child. The source answers as OpenTelemetry's `Span.current()` does:
+/// only on the thread that made the call (a Java ThreadLocal, Swift's
+/// TaskLocal), so it is asked there, not on the core's own threads. Two
+/// calls at once from two threads each carry their own. A value that is
+/// not a traceparent is no trace: the request is still answered, and its
+/// span is a root of its own.
+#[tokio::test]
+async fn the_ffi_sends_the_trace_its_app_gives() {
+    if !support::alone("telemetry::the_ffi_sends_the_trace_its_app_gives") {
+        return;
+    }
+    use spoolframe_client_ffi::{CoreStorage, DeviceSpec, SpoolClient, TraceContextSource};
+
+    #[derive(Default)]
+    struct Memory(std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>);
+    type Kept = Result<Option<Vec<u8>>, spoolframe_client_ffi::StorageFailure>;
+    impl Memory {
+        fn get(&self, key: String) -> Kept {
+            Ok(self.0.lock().unwrap().get(&key).cloned())
+        }
+        fn put(&self, key: String, value: Option<Vec<u8>>) {
+            let mut kept = self.0.lock().unwrap();
+            match value {
+                Some(value) => kept.insert(key, value),
+                None => kept.remove(&key),
+            };
+        }
+    }
+    impl CoreStorage for Memory {
+        fn secret(&self, key: String) -> Kept {
+            self.get(format!("secret/{key}"))
+        }
+        fn set_secret(
+            &self,
+            key: String,
+            value: Option<Vec<u8>>,
+        ) -> Result<(), spoolframe_client_ffi::StorageFailure> {
+            self.put(format!("secret/{key}"), value);
+            Ok(())
+        }
+        fn data(&self, key: String) -> Kept {
+            self.get(format!("data/{key}"))
+        }
+        fn set_data(
+            &self,
+            key: String,
+            value: Option<Vec<u8>>,
+        ) -> Result<(), spoolframe_client_ffi::StorageFailure> {
+            self.put(format!("data/{key}"), value);
+            Ok(())
+        }
+    }
+
+    std::thread_local! {
+        /// The span current on this thread, as the app's tracer has it.
+        static CURRENT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    }
+    /// The app's tracer: it answers with the span current on the thread
+    /// that asks, and with none on any other.
+    struct App;
+    impl TraceContextSource for App {
+        fn current_traceparent(&self) -> Option<String> {
+            CURRENT.with_borrow(Clone::clone)
+        }
+    }
+
+    let traced = Traced::start("trace-ffi").await;
+    traced.server.add_user("alice", "correct horse", None).await;
+    let client = SpoolClient::open(
+        Arc::new(Memory::default()),
+        DeviceSpec {
+            name: "phone".into(),
+            client_name: "trace-ffi-test".into(),
+            client_version: "0".into(),
+            platform: spoolframe_client_sdk::types::Platform::Android,
+            capabilities: spoolframe_client_ffi::values::DeviceCapabilities::default(),
+            relays: false,
+            experimental: spoolframe_client_sdk::Experimental::default(),
+            downloads_dir: None,
+            catalog_cache: None,
+            language: None,
+            meta_libraries: false,
+        },
+        Some(Arc::new(App)),
+    )
+    .await
+    .unwrap();
+    let server = traced.server.server.id().to_string();
+    let addrs = traced
+        .server
+        .server
+        .addr()
+        .ip_addrs()
+        .map(ToString::to_string)
+        .collect();
+    client.add_address(server.clone(), addrs).unwrap();
+    client.connect(server.clone()).await.unwrap();
+    client.pin(server.clone(), true).await.unwrap();
+    let alice = client
+        .sign_in(server, "alice".into(), "correct horse".into(), false)
+        .await
+        .unwrap();
+
+    // Two calls at once, each from a thread of its own with its own span
+    // current, as two screens' coroutines would make them.
+    let apps = [
+        ("4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7"),
+        ("0af7651916cd43dd8448eb211c80319c", "b7ad6b7169203331"),
+    ];
+    // Threads of the app's own, not this runtime's: the server runs on
+    // this test's thread, so the callers must not hold it.
+    let both = Arc::new(std::sync::Barrier::new(apps.len()));
+    let callers: Vec<_> = apps
+        .into_iter()
+        .map(|(trace_id, span_id)| {
+            let (alice, both) = (alice.clone(), both.clone());
+            std::thread::spawn(move || {
+                CURRENT.set(Some(format!("00-{trace_id}-{span_id}-01")));
+                let caller = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                both.wait();
+                caller.block_on(alice.libraries()).map(drop)
+            })
+        })
+        .collect();
+    tokio::task::spawn_blocking(move || {
+        for caller in callers {
+            caller.join().unwrap().unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    CURRENT.set(Some("00-not-a-traceparent".into()));
+    alice.libraries().await.unwrap();
+
+    traced
+        .until_spans("the libraries requests' spans", |spans| {
+            named(spans, "client request")
+                .iter()
+                .filter(|s| attribute(&s.attributes, "request").as_deref() == Some("libraries"))
+                .count()
+                == 3
+        })
+        .await;
+    let spans = traced.spans().await;
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let parents: Vec<(String, String)> = named(&spans, "client request")
+        .into_iter()
+        .filter(|s| attribute(&s.attributes, "request").as_deref() == Some("libraries"))
+        .map(|s| (hex(&s.trace_id), hex(&s.parent_span_id)))
+        .collect();
+    for (trace_id, span_id) in apps {
+        assert!(
+            parents.contains(&(trace_id.to_owned(), span_id.to_owned())),
+            "each calling thread's span is its request's parent: {parents:?}"
+        );
+    }
+    assert!(
+        parents.iter().any(|(trace, parent)| {
+            apps.iter().all(|(app, _)| trace != app) && parent.is_empty()
+        }),
+        "a value that is not a traceparent leaves a root: {parents:?}"
+    );
+    client.close().await;
+}
+
 /// Proposal 4, R0: an image read is a `resource` span with what the
 /// connection allowed when it was taken, and under it the wait for the
 /// catalog's original, the resize and the write, each with its size. A

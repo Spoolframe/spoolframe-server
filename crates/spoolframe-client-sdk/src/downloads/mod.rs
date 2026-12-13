@@ -443,7 +443,7 @@ impl Session {
             .await?
         {
             Reply::DownloadOptions(info) => Ok(info),
-            other => Err(SdkError::Protocol(format!("unexpected reply {other:?}"))),
+            other => Err(crate::session::unexpected(other)),
         }
     }
 }

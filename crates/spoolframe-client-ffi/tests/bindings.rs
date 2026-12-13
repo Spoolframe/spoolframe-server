@@ -197,7 +197,12 @@ fn kotlin_bindings_compile() {
 const MARKERS_IN_KOTLIN: &str = "
 import java.time.Duration
 import uniffi.spoolframe_client_ffi.AudioOutput
+import uniffi.spoolframe_client_ffi.CoreStorage
 import uniffi.spoolframe_client_ffi.DeviceCapabilities
+import uniffi.spoolframe_client_ffi.DeviceSpec
+import uniffi.spoolframe_client_ffi.FileStorage
+import uniffi.spoolframe_client_ffi.SpoolClient
+import uniffi.spoolframe_client_ffi.TraceContextSource
 import uniffi.spoolframe_client_ffi.PlaybackStart
 import uniffi.spoolframe_client_ffi.SpoolException
 import uniffi.spoolframe_client_ffi.SpoolMarkers
@@ -320,6 +325,21 @@ suspend fun playPassingThrough(
     }
     return session.openPlayback(id, null, null, PlaybackQuality.Auto, null, audio = audio)
 }
+
+// Opened as before `trace` was added: two arguments still compile.
+suspend fun openAsBefore(storage: CoreStorage, device: DeviceSpec): SpoolClient =
+    SpoolClient.open(storage, device)
+
+suspend fun openFilesAsBefore(storage: FileStorage, device: DeviceSpec): SpoolClient =
+    SpoolClient.openFiles(storage, device)
+
+// With the app's tracer, as the README shows it.
+object Tracer : TraceContextSource {
+    override fun currentTraceparent(): String? = null
+}
+
+suspend fun openTraced(storage: FileStorage, device: DeviceSpec): SpoolClient =
+    SpoolClient.openFiles(storage, device, trace = Tracer)
 
 suspend fun playDecodedProgressively(
     session: SpoolSession,
@@ -446,6 +466,24 @@ func playPassingThrough(
     }
     return try await session.openPlayback(
         id: id, start: nil, tracks: nil, quality: .auto, display: nil, audio: audio)
+}
+
+// Opened as before `trace` was added: two arguments still compile.
+func openAsBefore(_ storage: CoreStorage, _ device: DeviceSpec) async throws -> SpoolClient {
+    try await SpoolClient.open(storage: storage, device: device)
+}
+
+func openFilesAsBefore(_ storage: FileStorage, _ device: DeviceSpec) async throws -> SpoolClient {
+    try await SpoolClient.openFiles(storage: storage, device: device)
+}
+
+// With the app's tracer, as the README shows it.
+final class Tracer: TraceContextSource {
+    func currentTraceparent() -> String? { nil }
+}
+
+func openTraced(_ storage: CoreStorage, _ device: DeviceSpec) async throws -> SpoolClient {
+    try await SpoolClient.open(storage: storage, device: device, trace: Tracer())
 }
 
 func playDecodedProgressively(

@@ -2,6 +2,7 @@
 //! restart budget, and why one is over for good.
 
 use super::{ManagedPlayback, Restart};
+use crate::call_scope::in_this_call;
 use crate::{Playback, SdkError};
 
 /// Why the app asks for a playback to be started again.
@@ -75,7 +76,7 @@ impl ManagedPlayback {
         let this = self.clone();
         self.0
             .runtime
-            .spawn(async move { this.restart_inner(cause).await })
+            .spawn(in_this_call(async move { this.restart_inner(cause).await }))
             .await
             .map_err(|e| SdkError::Protocol(format!("playback control task ended: {e}")))?
     }

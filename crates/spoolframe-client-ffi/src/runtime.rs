@@ -18,7 +18,8 @@ static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
 });
 
 /// Run `work` on the SDK's runtime; the foreign caller awaits it from its
-/// own executor. Dropping this future aborts `work`, but the UniFFI Swift
+/// own executor. Its requests carry the app's span current on the
+/// caller's thread as the call started (`TraceContextSource`). Dropping this future aborts `work`, but the UniFFI Swift
 /// bindings never drop it when a Swift task is cancelled: a call that must
 /// stop early needs its own cancel (as `PendingSignIn::cancel`).
 pub(crate) async fn run<T, F>(work: F) -> T
@@ -32,7 +33,11 @@ where
             self.0.abort();
         }
     }
-    let task = RUNTIME.spawn(work);
+    // Here, before the first await: UniFFI polls an exported async
+    // function first on the thread the app awaits it from, so the app's
+    // current span is there to be asked (trace.rs).
+    let trace = crate::trace::capture();
+    let task = RUNTIME.spawn(crate::trace::within(trace, work));
     let _cancel = AbortOnDrop(task.abort_handle());
     match task.await {
         Ok(value) => value,
@@ -52,7 +57,7 @@ where
     T: Send + 'static,
 {
     let (done, answer) = std::sync::mpsc::sync_channel(1);
-    let task = RUNTIME.spawn(work);
+    let task = RUNTIME.spawn(crate::trace::within(crate::trace::capture(), work));
     RUNTIME.spawn(async move {
         let _ = done.send(task.await);
     });

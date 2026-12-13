@@ -273,9 +273,8 @@ impl Session {
                 ..
             } => Ok(artwork),
             ResourceResponse::Error { error } => Err(self.failed(error).await),
-            other => Err(SdkError::Protocol(format!(
-                "unexpected answer to an upload: {other:?}"
-            ))),
+            // Never its Debug, which the log would be handed.
+            _ => Err(SdkError::Protocol("unexpected answer to an upload".into())),
         }
     }
 
