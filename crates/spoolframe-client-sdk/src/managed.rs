@@ -225,6 +225,20 @@ pub trait PlaybackBackend: Send + Sync + 'static {
             .await
             .map(ChunkStream::from)
     }
+    /// [`Self::read`], its bytes handed on as they arrive
+    /// ([`Session::read_stream`]). A backend that reads whole keeps the
+    /// default: its bytes, as one piece, of a size it does not know (0);
+    /// [`ManagedPlayback::read_stream`] says the playback's.
+    async fn open_read(
+        &self,
+        handle: &PlaybackHandle,
+        offset: u64,
+        length: u64,
+    ) -> Result<ChunkStream, SdkError> {
+        self.read(handle, offset, length)
+            .await
+            .map(|bytes| ChunkStream::whole(bytes, 0))
+    }
     /// [`Self::read_chunk`], its bytes handed on as they arrive
     /// ([`Session::read_chunk_stream`]). A backend that reads whole
     /// keeps the default: its chunk, as one piece.
@@ -396,6 +410,9 @@ impl PlaybackBackend for Session {
         l: u64,
     ) -> Result<ChunkStream, SdkError> {
         Session::read_segment_stream(self, h, e, v, n, o, l).await
+    }
+    async fn open_read(&self, h: &PlaybackHandle, o: u64, l: u64) -> Result<ChunkStream, SdkError> {
+        Session::read_stream(self, h, o, l).await
     }
     async fn open_chunk(
         &self,
@@ -1210,6 +1227,36 @@ impl ManagedPlayback {
         keeper.direct(self.snapshot().size, offset, &bytes).await;
         self.read_ahead();
         Ok(bytes)
+    }
+
+    /// [`Self::read`], its bytes handed on as they arrive: a direct
+    /// reader answers a read from the first bytes of a block while the
+    /// rest is on the link. A playback the server ended is resumed when
+    /// it is opened; an error part-way through the body ends the stream:
+    /// open another from `offset + received()`. A track kept as it plays
+    /// is read whole, as [`Self::read`] reads it, so the keeper gets its
+    /// bytes.
+    ///
+    /// Its `size` is the file's, whoever read it: a body read whole knows
+    /// none of its own, and a caller ending at a `size` of 0 stopped after
+    /// its first range.
+    pub async fn read_stream(&self, offset: u64, length: u64) -> Result<ChunkStream, SdkError> {
+        if self.0.keeper.get().is_some() {
+            let bytes = self.read(offset, length).await?;
+            return Ok(ChunkStream::whole(bytes, self.snapshot().size));
+        }
+        let backend = &self.0.backend;
+        let stream = self
+            .resuming(None, move |p| async move {
+                let mut stream = backend.open_read(&p.handle, offset, length).await?;
+                if stream.size == 0 {
+                    stream.size = p.size;
+                }
+                Ok(stream)
+            })
+            .await?;
+        self.read_now();
+        Ok(stream)
     }
 
     async fn read_remote(&self, offset: u64, length: u64) -> Result<Vec<u8>, SdkError> {
@@ -3002,6 +3049,20 @@ mod tests {
         );
         p.finish(Duration::from_secs(90)).await.unwrap();
         assert_eq!(*b.events.lock(), vec!["progress:2:90", "stop:2"]);
+    }
+    /// A direct read streamed by a backend that reads whole says the
+    /// file's size, as a streaming one does: a caller ending at `size`
+    /// stopped after its first range when it said 0.
+    #[tokio::test]
+    async fn a_direct_stream_read_whole_says_the_files_size() {
+        let b = Arc::new(Backend::default());
+        let p = open(b.clone()).await;
+        let stream = p.read_stream(0, 1).await.unwrap();
+        let size = stream.size;
+        assert_eq!(
+            (size, stream.into_chunk().await.unwrap().bytes),
+            (100, vec![42])
+        );
     }
     /// An admin's Stop (P3-15) is the end: the playback is not started
     /// again behind the viewer's back, as an expired one is.

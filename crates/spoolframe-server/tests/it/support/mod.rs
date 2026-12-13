@@ -2453,6 +2453,20 @@ const INSIDE_NETNS: &str = "SPOOLFRAME_TEST_PRIVATE_LAN";
 /// Returns `true` in the copy inside, which then runs the test's body;
 /// `false` in the outer one, which has nothing left to do.
 pub fn private_netns(module: &str, test: &str) -> bool {
+    in_netns(module, test, "true", false)
+}
+
+/// [`private_netns`], loopback shaped by `setup` (a shell command run in
+/// the namespace before the test, such as a `tc qdisc` of netem): a real
+/// QUIC connection over a link of a given rate and round trip. What the
+/// copy inside printed is printed here too: these tests measure. Where
+/// the kernel has no such qdisc (no `sch_netem`), the test says so and
+/// is skipped: `true` never comes back, and the outer copy passes.
+pub fn private_netns_with(module: &str, test: &str, setup: &str) -> bool {
+    in_netns(module, test, setup, true)
+}
+
+fn in_netns(module: &str, test: &str, setup: &str, measures: bool) -> bool {
     if std::env::var_os(INSIDE_NETNS).is_some() {
         return true;
     }
@@ -2463,10 +2477,11 @@ pub fn private_netns(module: &str, test: &str) -> bool {
     let test = format!("{module}::{test}");
     let output = std::process::Command::new("unshare")
         .args(["--user", "--map-root-user", "--net", "sh", "-ec"])
-        .arg(
+        .arg(format!(
             "ip link set lo up; ip link set lo multicast on; \
-             ip route add 224.0.0.0/4 dev lo; exec \"$0\" --exact \"$1\" --nocapture",
-        )
+             ip route add 224.0.0.0/4 dev lo; {setup}; \
+             exec \"$0\" --exact \"$1\" --include-ignored --nocapture",
+        ))
         .arg(&exe)
         .arg(&test)
         .env(INSIDE_NETNS, "1")
@@ -2477,8 +2492,15 @@ pub fn private_netns(module: &str, test: &str) -> bool {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    if !output.status.success() && log.contains("qdisc kind is unknown") {
+        eprintln!("skipped: {test} needs a qdisc this kernel lacks (`{setup}`):\n{log}");
+        return false;
+    }
     assert!(output.status.success(), "{test} in a private LAN:\n{log}");
     assert!(log.contains("1 passed"), "{test} did not run:\n{log}");
+    if measures {
+        eprint!("{log}");
+    }
     false
 }
 
@@ -2641,9 +2663,21 @@ impl Refusing {
     }
 }
 
-/// A port that was just free: nothing is listening on it.
+/// A port nothing listens on, held for the rest of the test process so no
+/// other test's stand-in server can take it and answer there.
 pub fn closed_port_url() -> String {
-    format!("http://127.0.0.1:{}", free_port())
+    // One for the whole process: a socket held per call was a descriptor
+    // and a port gone for good each time.
+    static HELD: std::sync::OnceLock<Refusing> = std::sync::OnceLock::new();
+    HELD.get_or_init(Refusing::bound).url()
+}
+
+/// The closed port is one, whoever asks.
+mod closed_port {
+    #[tokio::test]
+    async fn every_closed_port_url_is_the_one_port_held() {
+        assert_eq!(super::closed_port_url(), super::closed_port_url());
+    }
 }
 
 /// A running server, stopped with SIGTERM when dropped, and everything it

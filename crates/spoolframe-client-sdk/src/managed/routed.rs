@@ -144,6 +144,9 @@ impl PlaybackBackend for Routed {
     ) -> Result<ChunkStream, SdkError> {
         PlaybackBackend::open_segment(&self.on(), h, e, v, n, o, l).await
     }
+    async fn open_read(&self, h: &PlaybackHandle, o: u64, l: u64) -> Result<ChunkStream, SdkError> {
+        PlaybackBackend::open_read(&self.on(), h, o, l).await
+    }
     async fn open_chunk(
         &self,
         h: &PlaybackHandle,

@@ -439,6 +439,21 @@ enum ChunkBody {
     Arriving(crate::connection::BodyStream),
     /// A backend that reads whole hands its chunk on at once.
     Whole(Option<Vec<u8>>),
+    /// A test backend's body, as its simulated link lets it through.
+    #[cfg(all(test, feature = "media-readers"))]
+    Pieces(Pieces),
+}
+
+#[cfg(all(test, feature = "media-readers"))]
+pub(crate) struct Pieces(
+    pub(crate) futures_util::stream::BoxStream<'static, Result<Vec<u8>, SdkError>>,
+);
+
+#[cfg(all(test, feature = "media-readers"))]
+impl std::fmt::Debug for Pieces {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Pieces")
+    }
 }
 
 impl ChunkStream {
@@ -449,6 +464,10 @@ impl ChunkStream {
         let piece = match &mut self.body {
             ChunkBody::Arriving(body) => body.next().await?,
             ChunkBody::Whole(bytes) => bytes.take().filter(|b| !b.is_empty()),
+            #[cfg(all(test, feature = "media-readers"))]
+            ChunkBody::Pieces(Pieces(pieces)) => {
+                futures_util::StreamExt::next(pieces).await.transpose()?
+            }
         };
         if let Some(piece) = &piece {
             self.received += piece.len() as u64;
@@ -472,6 +491,34 @@ impl ChunkStream {
             size: self.size,
             complete: self.complete,
             epoch: self.epoch,
+        })
+    }
+}
+
+#[cfg(all(test, feature = "media-readers"))]
+impl ChunkStream {
+    /// A body of `sent` bytes arriving as `pieces` yields them.
+    pub(crate) fn pieces(sent: u64, size: u64, pieces: Pieces) -> Self {
+        Self {
+            sent,
+            size,
+            complete: true,
+            epoch: 0,
+            body: ChunkBody::Pieces(pieces),
+            received: 0,
+        }
+    }
+}
+
+impl ChunkStream {
+    /// A direct read's bytes, read whole, handed on as one piece, of a
+    /// file of `size` bytes: a caller ending at `size` reads on to there.
+    pub(crate) fn whole(bytes: Vec<u8>, size: u64) -> Self {
+        Self::from(Chunk {
+            bytes,
+            size,
+            complete: true,
+            epoch: 0,
         })
     }
 }
@@ -2501,7 +2548,36 @@ impl Session {
             segment,
             variant,
         };
-        match self.read_media_open(&request).await? {
+        self.open_media(&request, false).await
+    }
+
+    /// [`Session::read`], its bytes handed on as they arrive: a direct
+    /// reader answers a read from the first bytes of a block while the
+    /// rest is on the link. The read is timed whole, as [`Session::read`]
+    /// is; `sent` may be less than `length`: ask again from where it
+    /// stopped.
+    pub async fn read_stream(
+        &self,
+        handle: &PlaybackHandle,
+        offset: u64,
+        length: u64,
+    ) -> Result<ChunkStream, SdkError> {
+        let request = MediaRead {
+            session: self.token.clone(),
+            handle: handle.clone(),
+            offset,
+            length,
+            epoch: 0,
+            segment: None,
+            variant: 0,
+        };
+        self.open_media(&request, true).await
+    }
+
+    /// `request`'s answer, its body to read as it arrives; `direct` as
+    /// [`Self::read_media`] takes it.
+    async fn open_media(&self, request: &MediaRead, direct: bool) -> Result<ChunkStream, SdkError> {
+        match self.read_media_open(request, direct).await? {
             (MediaReadResponse::Ok(reply), Some(body)) => Ok(ChunkStream {
                 sent: reply.sent,
                 size: reply.size,
@@ -2583,13 +2659,14 @@ impl Session {
     async fn read_media_open(
         &self,
         request: &MediaRead,
+        direct: bool,
     ) -> Result<(MediaReadResponse, Option<crate::connection::BodyStream>), SdkError> {
         let timeouts = self.client.inner.timeouts;
         let revision = self
             .client
             .playback_revision(self.server, &self.token, &request.handle)
             .await?;
-        let metering = self.metering(false);
+        let metering = self.metering(direct);
         self.client
             .on_connection(self.server, Some(&self.token), true, |conn| {
                 let metering = metering.clone();
