@@ -434,6 +434,79 @@ async fn a_file_the_area_did_not_write_is_kept() {
     server.stop().await;
 }
 
+/// The folders a server from before the ownership mark has: the copy
+/// pool's tracks in `optimized.dir`, the downloads area in its
+/// `downloads`, neither marked and neither with a `making` (as a restored
+/// backup can leave them). Both are adopted, their files kept.
+#[tokio::test]
+async fn a_pool_and_downloads_area_from_before_the_mark_are_adopted() {
+    use spoolframe_server::store::optimized::{CopyState, CopyVideo, NewCopy};
+    use spoolframe_types::VideoCodec;
+    let server = server("downloads-adopt-layout", ServerOptions::default()).await;
+    write_film(&server);
+    let copy = server
+        .pool()
+        .request(NewCopy {
+            media_id: movie().id().to_string(),
+            media_path: server.media.display().to_string(),
+            source_stamp: spoolframe_server::files::stamp_text(&server.media)
+                .await
+                .unwrap(),
+            target: CopyTarget::Profile("Mobile".into()),
+            video: CopyVideo {
+                codec: VideoCodec::H264,
+                height: 144,
+                max_bitrate: Some(200_000),
+                tone_map: false,
+                copied: false,
+            },
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while server
+        .pool()
+        .progress(&copy.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .state
+        != CopyState::Ready
+    {
+        assert!(Instant::now() < deadline, "the copy is never made");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let tracks: Vec<PathBuf> = server
+        .store
+        .optimized_tracks()
+        .await
+        .unwrap()
+        .iter()
+        .map(|t| server.pool().track_file(&t.id))
+        .collect();
+    let (download, _) = ready(&server, &linux_first_audio(&server).await.id).await;
+    let pool = server.dir.join("optimized");
+    let area = pool.join("downloads");
+    assert!(download.starts_with(&area) && !tracks.is_empty());
+    let dir = server.dir.clone();
+    server.stop().await;
+    for folder in [&pool, &area] {
+        std::fs::remove_file(folder.join(spoolframe_server::files::OWNED_MARK)).unwrap();
+        std::fs::remove_dir_all(folder.join("making")).unwrap();
+    }
+    let server = TestServer::start_in(dir).await;
+    assert_eq!(
+        (
+            pool.join(spoolframe_server::files::OWNED_MARK).exists(),
+            area.join(spoolframe_server::files::OWNED_MARK).exists(),
+            tracks.iter().all(|t| t.exists()),
+            download.exists(),
+        ),
+        (true, true, true, true)
+    );
+    server.stop().await;
+}
+
 /// The file written again, after its download was cancelled and asked
 /// for anew, is the same bytes: a device's SHA-256 check holds.
 #[tokio::test]

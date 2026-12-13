@@ -1934,7 +1934,9 @@ fn recent(user: &ApiSessionUser, now: i64) -> RpcResult<()> {
 /// (`opensubtitles.*`, `subdl.*`, `subtitles.sources`, PX-02): the keys
 /// and the account the server signs in with, each a reference to one of
 /// its environment variables, and which sites are sent the items'
-/// ids and file hashes.
+/// ids and file hashes. And the copy and download areas (`optimized.*`,
+/// `downloads.*`): the server removes the files it no longer wants
+/// there, so a folder named by mistake, or on purpose, loses some.
 fn sensitive_setting(key: &str) -> bool {
     key.starts_with("admin.")
         || key.starts_with("opensubtitles.")
@@ -1946,6 +1948,8 @@ fn sensitive_setting(key: &str) -> bool {
         || key.starts_with("media.")
         || key.starts_with("network.")
         || key.starts_with("telemetry.")
+        || key.starts_with("optimized.")
+        || key.starts_with("downloads.")
         // Turning federation on lets other servers pair with this one:
         // Settings' Sensitive block, with the public address and proxies.
         || key == "experimental.federation"
@@ -5947,6 +5951,14 @@ mod lookup_document_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The areas the server removes files from ask for a recent sign-in.
+    #[test]
+    fn the_copy_and_download_areas_need_a_recent_sign_in() {
+        for key in ["optimized.dir", "optimized.max_size_mb", "downloads.dir"] {
+            assert!(sensitive_setting(key), "{key}");
+        }
+    }
 
     #[test]
     fn the_build_s_revision_is_what_the_build_named_or_none() {

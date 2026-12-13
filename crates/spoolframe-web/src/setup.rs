@@ -514,6 +514,18 @@ pub fn optimized_changes(
     Ok(changes)
 }
 
+/// `changes` with those that need a recent sign-in first (the copy and
+/// download areas', `optimized.*` and `downloads.*`), each group in its
+/// order: a save the server refuses for an old sign-in has saved nothing
+/// yet, and goes again whole once the admin confirms it is them.
+pub fn sensitive_first<V>(changes: Vec<(&'static str, V)>) -> Vec<(&'static str, V)> {
+    let sensitive = |key: &str| key.starts_with("optimized.") || key.starts_with("downloads.");
+    let (mut first, rest): (Vec<_>, Vec<_>) =
+        changes.into_iter().partition(|(key, _)| sensitive(key));
+    first.extend(rest);
+    first
+}
+
 /// What `transcode.gpu_filters` does, under its switch.
 pub const GPU_FILTERS_NOTE: &str = "Faster and uses less CPU, but colours or subtitle placement \
      may differ slightly; falls back to the CPU where the GPU can't.";

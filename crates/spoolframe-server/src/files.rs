@@ -54,18 +54,80 @@ pub fn create_private_where_asked(path: &Path) -> std::io::Result<std::fs::File>
         .open(path)
 }
 
-/// `dir` and its `making` directory, each private ([`private_dir`]), and
-/// `making` emptied of what a stopped server was writing there: whether
-/// it held anything. An error names the directory it is about.
+/// The file the server keeps in the copy pool's and the download area's
+/// directory, saying it is the server's own: what it may chmod and empty
+/// a `making` of at start.
+pub const OWNED_MARK: &str = ".spoolframe-owned";
+
+/// The server's claim on area `dir` (`setting` names it): whether it may
+/// treat `dir` as its own. One with [`OWNED_MARK`] is; so is one missing
+/// or empty, and one from before the mark: `in_use` (a file the store
+/// names is in it), or its `making` holds only names `ours` takes. Any
+/// other is someone else's folder, refused untouched, saying what to do.
+fn claim_area(
+    dir: &Path,
+    making: &Path,
+    setting: &str,
+    in_use: bool,
+    ours: impl Fn(&str) -> bool,
+) -> std::io::Result<()> {
+    let mark = dir.join(OWNED_MARK);
+    let owned = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => return Err(e),
+        Ok(mut entries) => {
+            std::fs::symlink_metadata(&mark).is_ok_and(|m| m.is_file())
+                || entries.next().is_none()
+                || in_use
+                || holds_only(making, ours)
+        }
+    };
+    if !owned {
+        return Err(std::io::Error::other(format!(
+            "{setting} is {}, which holds files the server did not put there: set {setting} \
+             to a new or empty directory, or, if it is this server's own, create the empty \
+             file {}",
+            dir.display(),
+            mark.display()
+        )));
+    }
+    private_dir(dir)?;
+    if std::fs::symlink_metadata(&mark).is_err() {
+        replace_private(
+            &mark,
+            b"spoolframe-server keeps its files here and removes those it no longer wants.\n",
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether `making` is a directory whose every entry `ours` takes.
+fn holds_only(making: &Path, ours: impl Fn(&str) -> bool) -> bool {
+    if !std::fs::symlink_metadata(making).is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    std::fs::read_dir(making).is_ok_and(|entries| {
+        entries
+            .into_iter()
+            .all(|e| e.is_ok_and(|e| e.file_name().to_str().is_some_and(&ours)))
+    })
+}
+
+/// `dir` claimed ([`claim_area`]) and its `making` directory private and
+/// emptied of what a stopped server was writing there: whether it held
+/// anything. An error names the directory it is about.
 pub fn fresh_making_dir(
     dir: &Path,
     making: &Path,
+    setting: &str,
+    in_use: bool,
+    ours: impl Fn(&str) -> bool,
 ) -> Result<bool, (std::path::PathBuf, std::io::Error)> {
     let at = |dir: &Path| {
         let dir = dir.to_path_buf();
         move |e| (dir, e)
     };
-    private_dir(dir).map_err(at(dir))?;
+    claim_area(dir, making, setting, in_use, ours).map_err(at(dir))?;
     let removed = match std::fs::remove_dir_all(making) {
         Ok(()) => true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,

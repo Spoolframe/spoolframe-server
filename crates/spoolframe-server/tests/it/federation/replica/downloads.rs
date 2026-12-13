@@ -113,7 +113,9 @@ fn unauthenticated(response: &Response) -> bool {
 /// download area, and no byte sent from it.
 fn sb_holds_no_download(pair: &Pair) -> bool {
     let area = pair.sb.dir.join("optimized").join("downloads");
-    let files = walk(&area);
+    // The area's own mark is no download.
+    let mark = area.join(spoolframe_server::files::OWNED_MARK);
+    let files: Vec<_> = walk(&area).into_iter().filter(|f| *f != mark).collect();
     files.is_empty() && pair.sb.downloads.sent() == 0
 }
 

@@ -1586,8 +1586,12 @@ fn PlaybackFields(
     let mut optimized_dir = use_signal(|| text(&settings, "optimized.dir"));
     let mut error = use_signal(|| None::<String>);
     let mut busy = use_signal(|| false);
+    // `optimized.*` (the server removes files there): from an old session,
+    // "Confirm it's you" first, then the same save again, the fields as
+    // they were left.
+    let confirming = use_signal(|| None::<String>);
     let s = settings.clone();
-    let on_save = move |_| {
+    let on_save = use_callback(move |()| {
         let s = s.clone();
         let changes = (|| -> Result<Vec<(&str, Option<Value>)>, String> {
             let scratch = match scratch().trim() {
@@ -1612,7 +1616,7 @@ fn PlaybackFields(
                 &optimized_size(),
                 &optimized_dir(),
             )?);
-            Ok(changes)
+            Ok(setup::sensitive_first(changes))
         })();
         let changes = match changes {
             Ok(changes) => changes,
@@ -1625,11 +1629,12 @@ fn PlaybackFields(
         spawn(async move {
             match save(&s, changes).await {
                 Ok(()) => on_done.call(()),
+                Err(e) if asks_to_confirm(&e, confirming, "changing the optimized versions") => {}
                 Err(e) => error.set(Some(e.explain())),
             }
             busy.set(false);
         });
-    };
+    });
     let encoders = status
         .as_ref()
         .map(|s| s.transcoding.video_encoders.clone())
@@ -1805,6 +1810,7 @@ fn PlaybackFields(
             Alert { text }
         }
         Footer { mode: Mode::Wizard, step: "playback", busy: busy(), on_save, on_discard: move |_| on_reload.call(()) }
+        ConfirmItsYou { asking: confirming, on_confirmed: move |_| on_save.call(()) }
     }
 }
 

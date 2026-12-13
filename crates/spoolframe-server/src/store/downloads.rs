@@ -381,6 +381,20 @@ impl Store {
         .await?)
     }
 
+    /// Whether a download's file is one the area wrote in the directory
+    /// `prefix` is, with its trailing `/`: named `<content key>.<ext>`
+    /// right in it. A file sent as it is, the media file, is no such.
+    pub async fn download_written_in(&self, prefix: &str) -> Result<bool, StoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM downloads \
+             WHERE substr(file, 1, length(?1) + length(content_key) + 1) \
+                   = ?1 || content_key || '.')",
+        )
+        .bind(prefix)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     /// Every download, oldest first.
     pub async fn downloads(&self) -> Result<Vec<DownloadRow>, StoreError> {
         let rows = sqlx::query(concat!(
@@ -643,6 +657,38 @@ mod tests {
             ),
             (Some("ab".to_owned()), None)
         );
+    }
+
+    /// A file the area wrote is in its directory alone: not in one above
+    /// it, and a file sent as it is (the media file) is in none.
+    #[tokio::test]
+    async fn a_download_s_file_is_found_in_the_directory_it_was_written_in() {
+        let store = test_store("downloads-written-in").await;
+        let key = "ab".repeat(32);
+        let as_is = "cd".repeat(32);
+        for (key, file) in [
+            (key.as_str(), format!("/d/{key}.mkv")),
+            (as_is.as_str(), "/films/Alien.mkv".to_owned()),
+        ] {
+            store
+                .put_download(asked("local:a", key, key))
+                .await
+                .unwrap();
+            let ready = StoredState::Ready {
+                file,
+                size_bytes: 10,
+                sha256: "ab".into(),
+            };
+            store
+                .set_download_state(Of::Content(key), &ready)
+                .await
+                .unwrap();
+        }
+        let mut found = Vec::new();
+        for prefix in ["/d/", "/", "/films/", "/e/"] {
+            found.push(store.download_written_in(prefix).await.unwrap());
+        }
+        assert_eq!(found, [true, false, false, false]);
     }
 
     /// G8-01: past a pair's users' `keep` most recently used downloads, the

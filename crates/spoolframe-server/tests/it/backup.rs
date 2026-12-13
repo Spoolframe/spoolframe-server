@@ -60,6 +60,9 @@ pub(crate) async fn lived_in(dir: &Path) {
     write("cache/previews/1.jpg", b"preview");
     write("subtitles/film.srt", b"1\n");
     write("optimized/film.mp4", b"copy");
+    // As every pool since PX-37 leaves it: its `making`, which is how a
+    // pool from before the ownership mark is known for the server's.
+    std::fs::create_dir_all(dir.join("optimized/making")).unwrap();
     write("relay-acme/cert.pem", b"cert");
     write("server.ucl", b"the config file");
     write("spoolframe.db.pre-0012", b"an old copy");

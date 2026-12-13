@@ -633,6 +633,17 @@ async fn restarted(s: &Setup, test: &str) -> Pool {
 
 /// [`restarted`], with binge-ahead on or off.
 async fn restarted_as(s: &Setup, test: &str, binge_ahead: bool) -> Pool {
+    started_in(s, test, &s.dir, binge_ahead).await.unwrap()
+}
+
+/// A pool started over `dir`, with `s`'s store and no place in the
+/// budget.
+async fn started_in(
+    s: &Setup,
+    test: &str,
+    dir: &Path,
+    binge_ahead: bool,
+) -> Result<Pool, PoolError> {
     let bin = std::env::temp_dir().join(format!(
         "spoolframe-optimized-bin-{test}-{}",
         uuid::Uuid::new_v4().simple()
@@ -659,14 +670,13 @@ async fn restarted_as(s: &Setup, test: &str, binge_ahead: bool) -> Pool {
             catalog_changes: None,
         },
         &OptimizedSettings {
-            dir: s.dir.clone(),
+            dir: dir.to_path_buf(),
             max_size_bytes: 1 << 30,
             binge_ahead,
         },
         Duration::from_secs(600),
     )
     .await
-    .unwrap()
 }
 
 /// A track a stopped server was making: its row `making` and a part.
@@ -722,6 +732,151 @@ async fn a_whole_file_copy_0_13_left_is_removed_at_start_and_a_track_stays() {
     s.pool.stop();
     let _pool = restarted(&s, "restart-strays").await;
     assert_eq!((stray.exists(), s.kept(&track)), (false, true));
+}
+
+/// `optimized.dir` pointed at a media folder: only names the pool made
+/// (32 lowercase hex digits) are its to remove; the media stays.
+#[tokio::test]
+async fn a_file_the_pool_did_not_name_survives_the_start() {
+    let s = setup("restart-media", "exit 1", 0, 1 << 30).await;
+    let kept = [
+        "Alien (1979).mkv",
+        "0123456789ABCDEF0123456789ABCDEF.mkv",
+        "0123456789abcdef0123456789abcde.mkv",
+        "0123456789abcdef0123456789abcdef-1.mkv",
+    ]
+    .map(|name| s.dir.join(name));
+    for file in &kept {
+        std::fs::write(file, "a film").unwrap();
+    }
+    s.pool.stop();
+    let _pool = restarted(&s, "restart-media").await;
+    assert_eq!(kept.map(|f| f.exists()), [true; 4]);
+}
+
+// The ownership mark the pool keeps in its directory.
+use crate::files::OWNED_MARK as MARK;
+
+fn mode_of(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// `optimized.dir` set to a folder of someone else's, with a `making`
+/// of its own: the pool neither closes the folder nor empties `making`,
+/// and does not start, saying what to do.
+#[tokio::test]
+async fn a_folder_the_pool_does_not_own_is_left_alone_and_refused() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let s = setup("foreign-dir", "exit 1", 0, 1 << 30).await;
+    let theirs = s._tmp.as_ref().join("theirs");
+    std::fs::create_dir_all(theirs.join("making")).unwrap();
+    std::fs::write(theirs.join("Alien (1979).mkv"), "a film").unwrap();
+    std::fs::write(theirs.join("making").join("notes.txt"), "mine").unwrap();
+    std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let refused = started_in(&s, "foreign-dir", &theirs, true).await;
+    assert_eq!(
+        (
+            mode_of(&theirs),
+            theirs.join("making").join("notes.txt").exists(),
+            theirs.join(MARK).exists(),
+        ),
+        (0o755, true, false)
+    );
+    let Err(refused) = refused else {
+        panic!("the pool started in a folder it does not own")
+    };
+    let text = refused.to_string();
+    assert!(
+        text.contains(&theirs.display().to_string()) && text.contains(MARK),
+        "{text}"
+    );
+}
+
+/// A pool from before the mark, with tracks in the store, is adopted:
+/// it starts as before, and is marked.
+#[tokio::test]
+async fn a_pool_with_tracks_from_before_the_mark_is_adopted() {
+    let s = setup("adopt-rows", "exit 1", 0, 1 << 30).await;
+    let copy = s.made("Mobile", 10).await;
+    let track = s.first_track(&copy.id).await;
+    s.pool.stop();
+    let _ = std::fs::remove_file(s.dir.join(MARK));
+    std::fs::write(s.dir.join("making").join("left.txt"), "whatever").unwrap();
+    let _pool = restarted(&s, "adopt-rows").await;
+    assert_eq!(
+        (
+            s.dir.join(MARK).exists(),
+            s.kept(&track),
+            s.dir.join("making").join("left.txt").exists()
+        ),
+        (true, true, false)
+    );
+}
+
+/// One with no tracks left, whose `making` holds only what the pool
+/// writes there, is adopted too.
+#[tokio::test]
+async fn a_pool_whose_making_holds_only_its_files_is_adopted() {
+    let s = setup("adopt-making", "exit 1", 0, 1 << 30).await;
+    s.pool.stop();
+    let _ = std::fs::remove_file(s.dir.join(MARK));
+    let id = "0123456789abcdef0123456789abcdef";
+    std::fs::write(s.dir.join("Notes.txt"), "kept").unwrap();
+    std::fs::write(s.dir.join("making").join(format!("{id}.mkv.part")), "half").unwrap();
+    std::os::unix::fs::symlink(&s.media, s.dir.join("making").join(format!("{id}.input"))).unwrap();
+    let _pool = restarted(&s, "adopt-making").await;
+    assert_eq!(
+        (
+            s.dir.join(MARK).exists(),
+            s.dir.join("making").join(format!("{id}.mkv.part")).exists(),
+            s.dir.join("Notes.txt").exists(),
+        ),
+        (true, false, true)
+    );
+}
+
+/// The store's tracks make a folder the pool's only where their files
+/// are: `optimized.dir` moved to a media folder, on a server with ready
+/// tracks, is refused untouched.
+#[tokio::test]
+async fn a_media_folder_is_refused_though_the_store_has_tracks() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let s = setup("foreign-dir-rows", "exit 1", 0, 1 << 30).await;
+    s.made("Mobile", 10).await;
+    s.pool.stop();
+    let theirs = s._tmp.as_ref().join("theirs");
+    std::fs::create_dir_all(theirs.join("making")).unwrap();
+    std::fs::write(theirs.join("Alien (1979).mkv"), "a film").unwrap();
+    std::fs::write(theirs.join("making").join("notes.txt"), "mine").unwrap();
+    std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let refused = started_in(&s, "foreign-dir-rows", &theirs, true).await;
+    assert_eq!(
+        (
+            refused.is_err(),
+            mode_of(&theirs),
+            theirs.join("making").join("notes.txt").exists(),
+            theirs.join(MARK).exists(),
+        ),
+        (true, 0o755, true, false)
+    );
+}
+
+/// A new folder, or an empty one, is the pool's: made private and marked.
+#[tokio::test]
+async fn a_new_folder_is_marked_as_the_pool_s() {
+    let s = setup("fresh-dir", "exit 1", 0, 1 << 30).await;
+    let empty = s._tmp.as_ref().join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let _fresh = started_in(&s, "fresh-dir", &empty, true).await.unwrap();
+    assert_eq!(
+        (
+            s.dir.join(MARK).exists(),
+            empty.join(MARK).exists(),
+            mode_of(&empty)
+        ),
+        (true, true, 0o700)
+    );
 }
 
 #[tokio::test]

@@ -610,12 +610,10 @@ impl Downloads {
     ) -> Result<Self, DownloadsStartError> {
         let dir = settings.dir.clone();
         let making = dir.join(MAKING_DIR);
-        if crate::files::fresh_making_dir(&dir, &making)
-            .map_err(|(dir, source)| DownloadsStartError::Dir { dir, source })?
-        {
+        let store = sources.store;
+        if claim(&store, &dir, &making).await? {
             tracing::info!(dir = %making.display(), "removed the download files a stopped server was writing");
         }
-        let store = sources.store;
         let failed = store
             .fail_unfinished_downloads(STOPPED, FailureCause::ServerStoppedConverting)
             .await?;
@@ -2188,9 +2186,35 @@ async fn unchanged(path: &Path, stamp: &str) -> bool {
 /// chosen wrongly stays.
 fn written_key(name: &str) -> Option<&str> {
     let (key, extension) = name.split_once('.')?;
-    let key_like = key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     let written = Writes::all().any(|w| w.extension() == extension);
-    (key_like && written).then_some(key)
+    (content_key(key) && written).then_some(key)
+}
+
+/// Area `dir` claimed as the copy pool's folder is, and its `making`
+/// emptied, off the runtime's workers: whether `making` held anything.
+async fn claim(store: &Store, dir: &Path, making: &Path) -> Result<bool, DownloadsStartError> {
+    // One from before the mark is adopted where a download's file is in
+    // it: rows alone are not, as `downloads.dir` may have moved since.
+    let in_use = match dir.join("").to_str() {
+        Some(prefix) => store.download_written_in(prefix).await?,
+        None => false,
+    };
+    tokio::task::spawn_blocking({
+        let (dir, making) = (dir.to_path_buf(), making.to_path_buf());
+        move || crate::files::fresh_making_dir(&dir, &making, "downloads.dir", in_use, content_key)
+    })
+    .await
+    .map_err(|e| DownloadsStartError::Dir {
+        dir: dir.to_path_buf(),
+        source: std::io::Error::other(e),
+    })?
+    .map_err(|(dir, source)| DownloadsStartError::Dir { dir, source })
+}
+
+/// Whether `name` is as a download's content key is (64 lowercase hex
+/// digits): what each directory the area writes in `making` is called.
+fn content_key(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// `wait`, unless `cancelled` says to stop first.
@@ -2391,6 +2415,129 @@ mod tests {
         let now = [state.writing("k", 1), state.writing("k", 0)];
         state.making.remove("k");
         assert_eq!((now, state.writing("k", 1)), ([true, false], false));
+    }
+
+    /// `downloads.dir` set to someone else's folder: neither closed nor
+    /// its `making` emptied, and refused. One the area wrote before the
+    /// mark (only content keys in `making`) is adopted and marked.
+    #[tokio::test]
+    async fn only_a_folder_the_area_owns_is_emptied() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = spoolframe_test_dir::TestDir::new("spoolframe-downloads-claim").await;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let theirs = tmp.as_ref().join("theirs");
+        std::fs::create_dir_all(theirs.join(MAKING_DIR)).unwrap();
+        std::fs::write(theirs.join(MAKING_DIR).join("notes.txt"), "mine").unwrap();
+        std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let refused = crate::files::fresh_making_dir(
+            &theirs,
+            &theirs.join(MAKING_DIR),
+            "downloads.dir",
+            false,
+            content_key,
+        );
+        assert_eq!(
+            (
+                refused.is_err(),
+                mode(&theirs),
+                theirs.join(MAKING_DIR).join("notes.txt").exists()
+            ),
+            (true, 0o755, true)
+        );
+        let ours = tmp.as_ref().join("ours");
+        let key = "0123456789abcdef".repeat(4);
+        std::fs::create_dir_all(ours.join(MAKING_DIR).join(&key)).unwrap();
+        std::fs::write(ours.join(format!("{key}.mkv")), "a download").unwrap();
+        let emptied = crate::files::fresh_making_dir(
+            &ours,
+            &ours.join(MAKING_DIR),
+            "downloads.dir",
+            false,
+            content_key,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                emptied,
+                ours.join(crate::files::OWNED_MARK).exists(),
+                ours.join(format!("{key}.mkv")).exists()
+            ),
+            (true, true, true)
+        );
+    }
+
+    /// A ready download whose file is in `dir`, written as the area
+    /// writes one.
+    async fn ready_in(store: &Store, dir: &Path, key: &str) {
+        let asked = NewDownload {
+            principal: "local:a",
+            media_id: "plex:movie:1",
+            request: "{}",
+            content_key: key,
+            carried: "{}",
+            stamp: "1 2",
+            expected_size: None,
+        };
+        store.put_download(asked).await.unwrap();
+        let file = dir.join(format!("{key}.mkv"));
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(&file, "a download").unwrap();
+        let ready = StoredState::Ready {
+            file: file.display().to_string(),
+            size_bytes: 10,
+            sha256: "ab".into(),
+        };
+        store
+            .set_download_state(Of::Content(key), &ready)
+            .await
+            .unwrap();
+    }
+
+    /// The store's downloads make a folder the area's only where their
+    /// files are: `downloads.dir` moved to a media folder, on a server
+    /// with downloads, is refused untouched.
+    #[tokio::test]
+    async fn a_media_folder_is_refused_though_the_store_has_downloads() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let store = crate::store::tests::test_store("downloads-claim-rows").await;
+        let tmp = spoolframe_test_dir::TestDir::new("spoolframe-downloads-claim-rows").await;
+        ready_in(&store, &tmp.as_ref().join("area"), &"ab".repeat(32)).await;
+        let theirs = tmp.as_ref().join("theirs");
+        std::fs::create_dir_all(theirs.join(MAKING_DIR)).unwrap();
+        std::fs::write(theirs.join("Alien (1979).mkv"), "a film").unwrap();
+        std::fs::write(theirs.join(MAKING_DIR).join("notes.txt"), "mine").unwrap();
+        std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let refused = claim(&store, &theirs, &theirs.join(MAKING_DIR)).await;
+        let mode = std::fs::metadata(&theirs).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            (
+                refused.is_err(),
+                mode,
+                theirs.join(MAKING_DIR).join("notes.txt").exists(),
+                theirs.join(crate::files::OWNED_MARK).exists(),
+            ),
+            (true, 0o755, true, false)
+        );
+    }
+
+    /// An area from before the mark with a download's file in it is
+    /// adopted, whatever its `making` holds.
+    #[tokio::test]
+    async fn an_area_holding_a_download_s_file_is_adopted() {
+        let store = crate::store::tests::test_store("downloads-claim-adopt").await;
+        let tmp = spoolframe_test_dir::TestDir::new("spoolframe-downloads-claim-adopt").await;
+        let area = tmp.as_ref().join("area");
+        ready_in(&store, &area, &"ab".repeat(32)).await;
+        std::fs::create_dir_all(area.join(MAKING_DIR)).unwrap();
+        std::fs::write(area.join(MAKING_DIR).join("left.txt"), "whatever").unwrap();
+        claim(&store, &area, &area.join(MAKING_DIR)).await.unwrap();
+        assert_eq!(
+            (
+                area.join(crate::files::OWNED_MARK).exists(),
+                area.join(format!("{}.mkv", "ab".repeat(32))).exists(),
+            ),
+            (true, true)
+        );
     }
 
     /// Finding 1: the sweep takes only names the area writes.

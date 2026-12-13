@@ -408,11 +408,6 @@ impl Pool {
     ) -> Result<Self, PoolError> {
         let dir = settings.dir.clone();
         let making = dir.join(MAKING_DIR);
-        if crate::files::fresh_making_dir(&dir, &making)
-            .map_err(|(dir, source)| PoolError::Dir { dir, source })?
-        {
-            tracing::info!(dir = %making.display(), "removed the tracks a stopped server was making");
-        }
         let store = sources.store;
         let requeued = store.requeue_interrupted_optimized_tracks().await?;
         if requeued > 0 {
@@ -421,31 +416,64 @@ impl Pool {
                 "tracks a stopped server was making wait again"
             );
         }
-        let mut waiting = Vec::new();
-        let mut named = HashSet::new();
-        for track in store.optimized_tracks().await? {
-            match track.state {
-                CopyState::Ready if !track_file(&dir, &track.id).exists() => {
-                    tracing::warn!(
-                        track = track.id,
-                        "a track's file is gone: it is forgotten, with its copies"
-                    );
-                    store.delete_optimized_track(&track.id).await?;
-                }
-                CopyState::Ready => {
-                    named.insert(format!("{}.mkv", track.id));
-                }
-                CopyState::Waiting => waiting.push(track),
-                _ => {}
+        let tracks = store.optimized_tracks().await?;
+        // Every file look at start in one blocking task: the folder
+        // claimed (a pool from before the mark, with a ready track's file
+        // in it, is adopted; rows alone are not, as `optimized.dir` may
+        // have moved since), `making` emptied, each ready track's file
+        // looked for, and the strays removed.
+        let ready: Vec<String> = tracks
+            .iter()
+            .filter(|t| t.state == CopyState::Ready)
+            .map(|t| t.id.clone())
+            .collect();
+        let (emptied, gone, strays) = tokio::task::spawn_blocking({
+            let (dir, making) = (dir.clone(), making.clone());
+            move || {
+                let in_use = ready.iter().any(|id| {
+                    std::fs::symlink_metadata(track_file(&dir, id)).is_ok_and(|m| m.is_file())
+                });
+                let emptied = crate::files::fresh_making_dir(
+                    &dir,
+                    &making,
+                    "optimized.dir",
+                    in_use,
+                    making_name,
+                )?;
+                let (kept, gone): (Vec<String>, Vec<String>) = ready
+                    .into_iter()
+                    .partition(|id| track_file(&dir, id).exists());
+                let named = kept.iter().map(|id| format!("{id}.mkv")).collect();
+                let strays = remove_strays(&dir, &named);
+                Ok::<_, (PathBuf, std::io::Error)>((emptied, gone, strays))
             }
+        })
+        .await
+        .map_err(|e| PoolError::Dir {
+            dir: dir.clone(),
+            source: std::io::Error::other(e),
+        })?
+        .map_err(|(dir, source)| PoolError::Dir { dir, source })?;
+        if emptied {
+            tracing::info!(dir = %making.display(), "removed the tracks a stopped server was making");
         }
-        let strays = remove_strays(&dir, &named);
+        for id in &gone {
+            tracing::warn!(
+                track = id,
+                "a track's file is gone: it is forgotten, with its copies"
+            );
+            store.delete_optimized_track(id).await?;
+        }
         if strays > 0 {
             tracing::info!(
                 files = strays,
                 "removed the files in optimized.dir no track names (0.13's whole-file copies)"
             );
         }
+        let mut waiting: Vec<TrackRow> = tracks
+            .into_iter()
+            .filter(|t| t.state == CopyState::Waiting)
+            .collect();
         waiting.sort_by(|a, b| (a.requested_at, &a.id).cmp(&(b.requested_at, &b.id)));
         let mut queue = Queue::default();
         for track in waiting {
@@ -695,8 +723,10 @@ fn files_of(dir: &Path, tracks: &[TrackRow]) -> CopyFiles {
     files
 }
 
-/// Remove the `.mkv` files right in `dir` that `named` (the ready
-/// tracks' file names) does not hold: how many.
+/// Remove the `.mkv` files right in `dir` that the pool made and `named`
+/// (the ready tracks' file names) does not hold: how many. Only a name
+/// the pool gives (an id, [`made_name`]) is its: `optimized.dir` set to
+/// a media folder must not cost the media.
 fn remove_strays(dir: &Path, named: &HashSet<String>) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
@@ -705,12 +735,32 @@ fn remove_strays(dir: &Path, named: &HashSet<String>) -> usize {
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let file = entry.file_type().is_ok_and(|t| t.is_file());
-        if file && name.ends_with(".mkv") && !named.contains(&name) {
+        if file && made_name(&name) && !named.contains(&name) {
             remove_file(&entry.path());
             removed += 1;
         }
     }
     removed
+}
+
+/// Whether `name` is one the pool writes in `making`: a track's part,
+/// `<id>.mkv.part`, or the link to its media, `<id>.input`.
+fn making_name(name: &str) -> bool {
+    name.strip_suffix(".mkv.part")
+        .or_else(|| name.strip_suffix(".input"))
+        .is_some_and(track_id)
+}
+
+/// Whether `name` is one the pool writes: `<id>.mkv`, the id a UUID as
+/// 32 lowercase hex digits (`Uuid::simple`), as tracks' ids are and 0.13's
+/// whole-file copies' were.
+fn made_name(name: &str) -> bool {
+    name.strip_suffix(".mkv").is_some_and(track_id)
+}
+
+/// Whether `id` is as a track's is: 32 lowercase hex digits.
+fn track_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// What the worker did with the track at the head of the queue.
