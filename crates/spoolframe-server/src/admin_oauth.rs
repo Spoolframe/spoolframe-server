@@ -11,8 +11,11 @@
 //!   consent page, whose own fetches carry the cookie.
 //! - The client's: the metadata documents, `/register`, `/token` and
 //!   `/mcp` itself. Called from the client's servers or a browser on
-//!   its site, so not held to the web UI's origin, with CORS open to any
-//!   origin and never a cookie read: a token is the only credential.
+//!   its site, so the metadata, `/register` and `/token` are not held to
+//!   the web UI's origin, with CORS open to any origin and never a cookie
+//!   read: a token is the only credential. `/mcp` takes an `Origin` only
+//!   when it is the web UI's or claude.ai's, and a `Host` only when it is
+//!   one of the server's own ([`mcp_guard`]).
 
 use std::collections::HashMap;
 
@@ -28,14 +31,17 @@ use serde_json::json;
 use spoolframe_admin_api::error_code;
 
 use super::{
-    AUTH_BODY_LIMIT, TrustedProxies, as_caller, failure, own_host, parse, refused, request_timeout,
-    security_headers,
+    AUTH_BODY_LIMIT, Origins, TrustedProxies, as_caller, failure, own_host, parse, refused,
+    request_timeout, security_headers,
 };
 use crate::admin::{AdminApi, Peer};
 use crate::oauth::{AuthorizeError, AuthorizeRequest, RegisterError, Scope, TokenError};
 
 /// Where the consent page is: the web UI's, outside its shell.
 const CONSENT_PAGE: &str = "/connect";
+/// The origin of claude.ai, whose remote connector calls `/mcp` from the
+/// browser: taken besides the web UI's.
+const CLAUDE_ORIGIN: &str = "https://claude.ai";
 /// Where the protected resource's metadata is (RFC 9728), for `/mcp`.
 pub(crate) const RESOURCE_METADATA: &str = "/.well-known/oauth-protected-resource/mcp";
 
@@ -53,8 +59,10 @@ pub(super) fn browser_routes() -> Router<AdminApi> {
 
 /// The client's endpoints, with layers of their own: the caller's
 /// address, open CORS, the timeout and the security headers; not the web
-/// UI's origin check, nor its cookie.
-pub(super) fn client_routes(api: AdminApi, proxies: TrustedProxies) -> Router {
+/// UI's cookie. `/mcp` alone is held to the web UI's origins (and
+/// claude.ai's) and the server's own hosts, ahead of CORS and its bearer check.
+pub(super) fn client_routes(api: AdminApi, proxies: TrustedProxies, origins: Origins) -> Router {
+    let guard = McpGuard { origins };
     Router::new()
         .route(
             "/.well-known/oauth-authorization-server",
@@ -75,6 +83,7 @@ pub(super) fn client_routes(api: AdminApi, proxies: TrustedProxies) -> Router {
         .layer(axum::extract::DefaultBodyLimit::max(AUTH_BODY_LIMIT))
         .with_state(api.clone())
         .layer(middleware::from_fn(cors))
+        .layer(middleware::from_fn_with_state(guard, mcp_guard))
         .layer(middleware::from_fn_with_state(api, when_on))
         .layer(middleware::from_fn_with_state(proxies, super::peer))
         .layer(middleware::from_fn(request_timeout))
@@ -88,9 +97,9 @@ const MCP_BODY_LIMIT: usize = 64 * 1024;
 /// `/mcp`: MCP's Streamable HTTP transport, stateless, every answer JSON.
 /// Nothing streams, so a call is held to the listener's request timeout
 /// as any other, and `GET` (a stream from the server) is not offered.
-/// Its own `Host` and `Origin` checks are off: the access token is what
-/// lets a call in, which no other site's page has, and behind a proxy
-/// `Host` is the proxy's to set.
+/// rmcp's own `Host` check is off: its list is fixed, where this
+/// server's addresses are not; [`mcp_guard`] checks `Host` and `Origin`
+/// before a call reaches here.
 fn mcp_service(
     api: AdminApi,
 ) -> rmcp::transport::streamable_http_server::StreamableHttpService<
@@ -109,6 +118,75 @@ fn mcp_service(
             .disable_allowed_hosts()
             .with_max_request_body_bytes(MCP_BODY_LIMIT),
     )
+}
+
+/// What `/mcp` is held to besides its token: the web UI's origins, and
+/// the hosts the server answers as.
+#[derive(Clone)]
+struct McpGuard {
+    origins: Origins,
+}
+
+impl McpGuard {
+    /// Whether `host` (a `Host` header or a URI's authority) names this
+    /// server: its address or localhost, as the web UI's origin check
+    /// takes them, or `admin.public_url`'s host, at any port. The same
+    /// from a trusted proxy as from anyone: a proxy passes on the
+    /// public URL's host, or sets the listener's address.
+    fn host_allowed(&self, host: &str) -> bool {
+        if own_host(host) {
+            return true;
+        }
+        let Ok(authority) = host.parse::<axum::http::uri::Authority>() else {
+            return false;
+        };
+        let public = self
+            .origins
+            .public_url()
+            .and_then(|url| url::Url::parse(url).ok())
+            .and_then(|url| url.host_str().map(str::to_owned));
+        public.is_some_and(|public| public.eq_ignore_ascii_case(authority.host()))
+    }
+}
+
+/// `/mcp`'s request, answered 403 when it carries an `Origin` the web UI's
+/// origin check would refuse, other than claude.ai's, or a `Host` that is not this server's
+/// ([`McpGuard::host_allowed`]); a request without `Host` names its
+/// authority in its URI (HTTP/2). Ahead of CORS, so a preflight is
+/// answered the same, and of the bearer check. A request without
+/// `Origin`, as native clients send, is held to `Host` alone.
+async fn mcp_guard(State(guard): State<McpGuard>, req: Request, next: Next) -> Response<Body> {
+    if req.uri().path() != "/mcp" {
+        return next.run(req).await;
+    }
+    let headers = req.headers();
+    let host = match headers.get(header::HOST) {
+        Some(host) => host.to_str().ok().map(str::to_owned),
+        None => req.uri().authority().map(ToString::to_string),
+    };
+    let host_ok = host.as_deref().is_some_and(|host| guard.host_allowed(host));
+    if !host_ok {
+        tracing::warn!(
+            host = ?headers.get(header::HOST),
+            "MCP request refused: its Host is not the listener's address, localhost or \
+             admin.public_url's host (a reverse proxy must pass on the public URL's host)"
+        );
+        return (StatusCode::FORBIDDEN, "host not allowed").into_response();
+    }
+    if !guard.origins.allow(headers) && !only_origin(headers, CLAUDE_ORIGIN) {
+        tracing::warn!(
+            origin = ?headers.get(header::ORIGIN),
+            "MCP request refused: its Origin is neither the web UI's nor claude.ai's"
+        );
+        return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
+    }
+    next.run(req).await
+}
+
+/// Whether `headers` carry one `Origin`, and it is `origin`.
+fn only_origin(headers: &HeaderMap, origin: &str) -> bool {
+    let mut all = headers.get_all(header::ORIGIN).iter();
+    matches!((all.next(), all.next()), (Some(one), None) if one.as_bytes() == origin.as_bytes())
 }
 
 /// Only a live access token reaches `/mcp`: its user and scopes, read

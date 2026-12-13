@@ -35,6 +35,15 @@ pub(crate) async fn serve_beside(
     server: &TestServer,
     catalog: std::sync::Arc<dyn spoolframe_catalog::Catalog>,
 ) -> SocketAddr {
+    serve_behind(server, catalog, TrustedProxies::default()).await
+}
+
+/// [`serve_beside`], believing `proxies` about whom they carry.
+async fn serve_behind(
+    server: &TestServer,
+    catalog: std::sync::Arc<dyn spoolframe_catalog::Catalog>,
+    proxies: TrustedProxies,
+) -> SocketAddr {
     let origins = Origins::Exactly(ORIGIN.to_owned());
     let (addr, handle) = admin::serve(
         "127.0.0.1:0".parse().unwrap(),
@@ -45,13 +54,14 @@ pub(crate) async fn serve_beside(
                 catalog,
                 watch: server.watch.clone(),
                 playlists: server.playlists.clone(),
+                sharing: server.sharing.clone(),
             }),
             playback: Some(server.debug.clone()),
             artwork: Some(server.artwork.clone()),
             ..crate::admin::admin(server.auth.clone(), None)
         },
         origins,
-        TrustedProxies::default(),
+        proxies,
     )
     .await
     .unwrap();
@@ -171,6 +181,17 @@ impl Mcp {
         }
         Ok(result["structuredContent"].clone())
     }
+}
+
+/// `principal`'s apps list their playlists, which makes Liked and All
+/// while there is music; MCP's list_playlists only reads.
+pub(crate) async fn apps_list_playlists(server: &TestServer, principal: Principal) {
+    let actor = spoolframe_server::principal::Actor {
+        principal,
+        admin: false,
+        federated: false,
+    };
+    server.playlists.list(&actor).await.unwrap();
 }
 
 /// The ids of the items in `list`.
@@ -649,7 +670,8 @@ async fn with_playlists_read_the_playlists_are_read_and_not_changed() {
 async fn like_and_unlike_change_the_user_s_liked() {
     let (server, addr) = beside("mcp-like").await;
     server.catalog.serve_music();
-    user(&server, "alice", Role::Consumer).await;
+    let alice = user(&server, "alice", Role::Consumer).await;
+    apps_list_playlists(&server, alice).await;
     let mcp = Mcp::connect(addr, "alice", &["library:read", "playlists:write"]).await;
     let liked = mcp
         .call("like", json!({ "items": ["plex:album:31"] }))
@@ -1214,7 +1236,8 @@ async fn another_user_s_agent_neither_deletes_nor_shares_a_playlist() {
 async fn a_built_in_playlist_is_not_deleted() {
     let (server, addr) = beside("mcp-delete-builtin").await;
     server.catalog.serve_music();
-    user(&server, "alice", Role::Consumer).await;
+    let alice = user(&server, "alice", Role::Consumer).await;
+    apps_list_playlists(&server, alice).await;
     let mcp = Mcp::connect(addr, "alice", &["playlists:write"]).await;
     let listed = mcp.call("list_playlists", json!({})).await.unwrap();
     let builtins = ids(&listed["playlists"]);
@@ -1398,4 +1421,264 @@ async fn the_owner_s_agent_renames_their_playlist() {
         .await
         .unwrap();
     assert_eq!(page["playlist"]["name"], "Capers");
+}
+
+/// A POST to `/mcp` with `headers` and alice's token, or none: the status.
+async fn posted_with(
+    addr: SocketAddr,
+    token: Option<&str>,
+    headers: &[(&str, &str)],
+) -> StatusCode {
+    let mut request = browser()
+        .post(format!("http://{addr}/mcp"))
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", PROTOCOL)
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
+    if let Some(token) = token {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    request.send().await.unwrap().status()
+}
+
+/// `/mcp` takes an `Origin` only when it is the web UI's, and answers
+/// any other 403 before CORS and before the token is looked at; a call
+/// without one, as native clients make, goes on.
+#[tokio::test]
+async fn mcp_answers_403_to_an_origin_other_than_the_web_ui_s() {
+    let (server, addr) = beside("mcp-origin").await;
+    user(&server, "alice", Role::Consumer).await;
+    let mcp = Mcp::connect(addr, "alice", &["library:read"]).await;
+    let other = [("origin", "https://elsewhere.example")];
+    assert_eq!(
+        posted_with(addr, Some(&mcp.token), &other).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(posted_with(addr, None, &other).await, StatusCode::FORBIDDEN);
+    assert_eq!(
+        posted_with(addr, Some(&mcp.token), &[("origin", "null")]).await,
+        StatusCode::FORBIDDEN
+    );
+    let preflight = browser()
+        .request(reqwest::Method::OPTIONS, format!("http://{addr}/mcp"))
+        .header("origin", "https://elsewhere.example")
+        .header("access-control-request-method", "POST")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preflight.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        posted_with(addr, Some(&mcp.token), &[("origin", ORIGIN)]).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        posted_with(addr, Some(&mcp.token), &[]).await,
+        StatusCode::OK
+    );
+}
+
+/// `/mcp` answers a `Host` that is its listener's address, localhost or
+/// `admin.public_url`'s host, and 403 to any other name.
+#[tokio::test]
+async fn mcp_answers_403_to_a_host_other_than_its_own() {
+    let (server, addr) = beside("mcp-host").await;
+    user(&server, "alice", Role::Consumer).await;
+    let mcp = Mcp::connect(addr, "alice", &["library:read"]).await;
+    for host in ["elsewhere.example", "elsewhere.example:7421"] {
+        assert_eq!(
+            posted_with(addr, Some(&mcp.token), &[("host", host)]).await,
+            StatusCode::FORBIDDEN,
+            "{host}"
+        );
+    }
+    assert_eq!(
+        posted_with(addr, None, &[("host", "elsewhere.example")]).await,
+        StatusCode::FORBIDDEN
+    );
+    let port = addr.port().to_string();
+    for host in [
+        "media.example.org".to_owned(),
+        "MEDIA.example.org:443".to_owned(),
+        format!("localhost:{port}"),
+        format!("127.0.0.1:{port}"),
+        format!("192.168.1.20:{port}"),
+        format!("[::1]:{port}"),
+    ] {
+        assert_eq!(
+            posted_with(addr, Some(&mcp.token), &[("host", &host)]).await,
+            StatusCode::OK,
+            "{host}"
+        );
+    }
+}
+
+/// Behind a reverse proxy on the same machine, named in
+/// `admin.trusted_proxies`, that passes `admin.public_url`'s host on as
+/// `Host`: `/mcp` answers it, and 403 to any other name the proxy passes.
+#[tokio::test]
+async fn mcp_behind_a_trusted_proxy_takes_the_public_url_s_host_only() {
+    let server = TestServer::start("mcp-host-proxy").await;
+    let proxies = TrustedProxies::new(&["127.0.0.1"]).unwrap();
+    let addr = serve_behind(&server, server.catalog.clone(), proxies).await;
+    user(&server, "alice", Role::Consumer).await;
+    let mcp = Mcp::connect(addr, "alice", &["library:read"]).await;
+    let forwarded = |host| [("host", host), ("x-forwarded-for", "203.0.113.9")];
+    assert_eq!(
+        posted_with(addr, Some(&mcp.token), &forwarded("media.example.org")).await,
+        StatusCode::OK
+    );
+    for host in ["elsewhere.example", "elsewhere.example:443"] {
+        assert_eq!(
+            posted_with(addr, Some(&mcp.token), &forwarded(host)).await,
+            StatusCode::FORBIDDEN,
+            "{host}"
+        );
+    }
+    assert_eq!(
+        posted_with(addr, None, &forwarded("elsewhere.example")).await,
+        StatusCode::FORBIDDEN
+    );
+}
+
+/// claude.ai's remote connector calls `/mcp` from its own origin, which
+/// is taken besides the web UI's.
+#[tokio::test]
+async fn mcp_takes_claude_ai_s_origin() {
+    let (server, addr) = beside("mcp-origin-claude").await;
+    user(&server, "alice", Role::Consumer).await;
+    let mcp = Mcp::connect(addr, "alice", &["library:read"]).await;
+    assert_eq!(
+        posted_with(addr, Some(&mcp.token), &[("origin", "https://claude.ai")]).await,
+        StatusCode::OK
+    );
+    for origin in [
+        "http://claude.ai",
+        "https://claude.ai.example",
+        "https://x.claude.ai",
+    ] {
+        assert_eq!(
+            posted_with(addr, Some(&mcp.token), &[("origin", origin)]).await,
+            StatusCode::FORBIDDEN,
+            "{origin}"
+        );
+    }
+}
+
+/// The read tools, and the checks the write tools make before they act,
+/// change nothing: Liked and All are not made by listing, an entry whose
+/// item moved or left is shown as it is, not relinked or dropped, the
+/// playlist's revision stays, and reading an item leaves the user's watch
+/// rows where they are. The user's apps do that upkeep.
+#[tokio::test]
+async fn mcp_reads_change_no_playlist_or_watch_row() {
+    let (server, addr) = beside("mcp-reads-change-nothing").await;
+    server.catalog.serve_music();
+    let alice = user(&server, "alice", Role::Consumer).await;
+    let actor = spoolframe_server::principal::Actor {
+        principal: alice,
+        admin: false,
+        federated: false,
+    };
+    let made = server
+        .playlists
+        .create(
+            &actor,
+            "Heists",
+            spoolframe_protocol::playlists::Kinds {
+                movies: false,
+                episodes: true,
+                tracks: false,
+            },
+            spoolframe_protocol::playlists::Visibility::Personal,
+        )
+        .await
+        .unwrap();
+    let episode =
+        |key: &str| -> spoolframe_types::MediaId { format!("plex:episode:{key}").parse().unwrap() };
+    server
+        .playlists
+        .edit(
+            &actor,
+            &made.id,
+            made.revision,
+            vec![
+                spoolframe_protocol::playlists::PlaylistEdit::Add {
+                    id: episode("12"),
+                    before: None,
+                },
+                spoolframe_protocol::playlists::PlaylistEdit::Add {
+                    id: episode("13"),
+                    before: None,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    server.catalog.rekey(&episode("12"), "912");
+    server.catalog.remove(&episode("13"));
+    // State kept under a key the movie had before.
+    server
+        .store
+        .save_watch(
+            alice,
+            WatchUpdate {
+                external_ids: &["imdb://tt0078748".to_owned()],
+                ..progress("plex:movie:7", None, 30)
+            },
+        )
+        .await
+        .unwrap();
+    server
+        .catalog
+        .give_ids(&"plex:movie:1".parse().unwrap(), &["imdb://tt0078748"]);
+
+    let principal = alice.to_string();
+    let store = &server.store;
+    let snapshot = async || {
+        let revision = store.playlist(&made.id).await.unwrap().unwrap().revision;
+        let entries: Vec<String> = store
+            .playlist_entries(&made.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.media_id)
+            .collect();
+        let playlists = store.playlists_seen_by(&principal).await.unwrap().len();
+        let watch: Vec<String> = store
+            .watch_states(alice, &["plex:movie:7".into(), "plex:movie:1".into()])
+            .await
+            .unwrap()
+            .into_keys()
+            .collect();
+        (revision, entries, playlists, watch)
+    };
+    let before = snapshot().await;
+    assert_eq!(before.2, 1, "Liked and All not made yet");
+
+    let mcp = Mcp::connect(addr, "alice", &["library:read", "playlists:write"]).await;
+    mcp.call("list_playlists", json!({})).await.unwrap();
+    let page = mcp
+        .call("get_playlist", json!({ "playlist": made.id }))
+        .await
+        .unwrap();
+    assert!(page.to_string().contains("plex:episode:912"), "{page}");
+    mcp.call("get_item", json!({ "id": "plex:movie:1" }))
+        .await
+        .unwrap();
+    mcp.call("list_share_candidates", json!({ "playlist": made.id }))
+        .await
+        .unwrap();
+    // A write tool's check before it acts reads the playlist too: here
+    // it is refused after it, without the admin scope.
+    let refused = mcp
+        .call(
+            "share_playlist",
+            json!({ "playlist": made.id, "visibility": "server_wide" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(refused.contains("admin scope"), "{refused}");
+    assert_eq!(snapshot().await, before);
 }

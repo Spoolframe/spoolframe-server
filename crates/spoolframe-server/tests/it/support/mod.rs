@@ -912,6 +912,9 @@ pub struct TestServer {
     /// API beside it shares.
     pub auth: Auth,
     pub catalog: Arc<FakeCatalog>,
+    /// The catalog its clients are served from: the live one the test
+    /// gave, else [`Self::catalog`].
+    pub served: Arc<dyn Catalog>,
     pub media: PathBuf,
     pub dir: StateDir,
     /// Where browsers reach its web UI, if anywhere.
@@ -992,6 +995,7 @@ impl TestServer {
             }
             None => fake.clone(),
         };
+        let served = catalog.clone();
         let tiers = spoolframe_server::hybrid::Tiers {
             memory: 16 << 20,
             disk: 64 << 20,
@@ -1331,6 +1335,7 @@ impl TestServer {
             public_url: options.public_url,
             plex_accounts,
             catalog: fake,
+            served,
             dir,
             media,
             metrics,

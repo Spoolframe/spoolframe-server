@@ -146,10 +146,15 @@ impl Origins {
 
     /// Whether a request with these headers may act. Without `Origin` it
     /// is not a browser acting for another site (browsers send it on every
-    /// POST and WebSocket upgrade): the CLI, curl.
+    /// POST and WebSocket upgrade): the CLI, curl. More than one, or one
+    /// that is not text, is no origin it allows.
     fn allow(&self, headers: &HeaderMap) -> bool {
-        let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
-            return true;
+        let mut all = headers.get_all(header::ORIGIN).iter();
+        let (Some(origin), None) = (all.next(), all.next()) else {
+            return headers.get(header::ORIGIN).is_none();
+        };
+        let Ok(origin) = origin.to_str() else {
+            return false;
         };
         match self {
             Origins::Exactly(allowed) => origin == allowed,
@@ -438,7 +443,7 @@ fn router(
     let web = crate::web::Web::default();
     // MCP's clients' endpoints (PX-42): outside the web UI's origin check
     // and cookie, with layers of their own.
-    let clients = oauth::client_routes(api.clone(), proxies.clone());
+    let clients = oauth::client_routes(api.clone(), proxies.clone(), origins.clone());
     // Anyone can post to these: a sign-in's or a setup's JSON is a few
     // hundred bytes, a passkey's a few KiB (CR-11 N10).
     let auth = Router::new()

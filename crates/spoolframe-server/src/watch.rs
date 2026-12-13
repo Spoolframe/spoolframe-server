@@ -1010,16 +1010,36 @@ impl Watch {
     /// with their state, and how many states there are. An item gone from
     /// the catalog, not served now, or on a Plex server that is down is
     /// left out of the page, as Continue watching leaves it out.
+    ///
+    /// In a request that hides sources from its person (P9-12), the
+    /// page and the count are of what they may see: every state's item
+    /// is looked up first, so a hidden one neither takes a place on the
+    /// page nor counts.
     pub async fn history(
         &self,
         principal: Principal,
         offset: u32,
         limit: u32,
     ) -> Result<(Vec<Item>, u32), WatchError> {
-        let (rows, total) = self.store.watch_history(principal, offset, limit).await?;
-        let mut items = self
-            .look_up(rows.into_iter().map(|row| row.media_id), "watch history")
-            .await?;
+        let (mut items, total) = if crate::catalog::scope::hidden_now().is_some() {
+            let (rows, _) = self.store.watch_history(principal, 0, u32::MAX).await?;
+            let seen = self
+                .look_up(rows.into_iter().map(|row| row.media_id), "watch history")
+                .await?;
+            let total = u32::try_from(seen.len()).unwrap_or(u32::MAX);
+            let page = seen
+                .into_iter()
+                .skip(offset as usize)
+                .take(limit as usize)
+                .collect();
+            (page, total)
+        } else {
+            let (rows, total) = self.store.watch_history(principal, offset, limit).await?;
+            let items = self
+                .look_up(rows.into_iter().map(|row| row.media_id), "watch history")
+                .await?;
+            (items, total)
+        };
         let mut all: Vec<&mut Item> = items.iter_mut().collect();
         self.fill(principal, &mut all).await?;
         Ok((items, total))

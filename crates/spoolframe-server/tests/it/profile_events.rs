@@ -50,6 +50,7 @@ async fn web(server: &TestServer) -> SocketAddr {
                 catalog: server.catalog.clone(),
                 watch: server.watch.clone(),
                 playlists: server.playlists.clone(),
+                sharing: server.sharing.clone(),
             }),
             downloads: Some(server.downloads.clone()),
             ..crate::admin::admin(server.auth.clone(), None)

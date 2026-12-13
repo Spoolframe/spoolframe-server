@@ -191,6 +191,11 @@ async fn serve_parts(
         )),
         spoolframe_server::watch::WatchRules::default(),
     ));
+    // Who each source is shared with (P9-12), rows following the catalog.
+    let sharing = spoolframe_server::sharing::Sharing::load(store.clone(), Some(catalog.clone()))
+        .await
+        .unwrap();
+    tokio::spawn(sharing.clone().follow_catalog());
     let library = library.then(|| {
         let catalog: Arc<dyn spoolframe_catalog::Catalog> = catalog.clone();
         let watch = watch.clone();
@@ -208,13 +213,9 @@ async fn serve_parts(
             ),
             catalog,
             watch,
+            sharing: sharing.clone(),
         }
     });
-    // Who each source is shared with (P9-12), rows following the catalog.
-    let sharing = spoolframe_server::sharing::Sharing::load(store.clone(), Some(catalog.clone()))
-        .await
-        .unwrap();
-    tokio::spawn(sharing.clone().follow_catalog());
     let kept = (catalog.clone(), sharing.clone());
     let (addr, handle) = admin::serve(
         "127.0.0.1:0".parse().unwrap(),

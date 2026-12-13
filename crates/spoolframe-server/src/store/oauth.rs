@@ -24,6 +24,9 @@ pub struct ClientRecord {
 pub struct NewGrant<'a> {
     pub client_id: &'a str,
     pub user: LocalUserId,
+    /// The hash of the web UI session's token the user consents in: the
+    /// grant is kept only while it is live.
+    pub session: &'a str,
     /// Space-separated.
     pub scopes: &'a str,
     pub redirect_uri: &'a str,
@@ -206,11 +209,28 @@ impl Store {
 
     /// Keep a consent and its code. A grant the user gave the client
     /// before is replaced, and its tokens stop working: consent is asked
-    /// each time, and the last one is what holds. The new grant's id.
-    pub async fn grant_oauth(&self, grant: NewGrant<'_>) -> Result<String, StoreError> {
+    /// each time, and the last one is what holds. The new grant's id;
+    /// `None`, and nothing kept, when the session consenting is no longer
+    /// live (revoked, expired, or one that may only change its password)
+    /// or its user is disabled, checked in the same write.
+    pub async fn grant_oauth(&self, grant: NewGrant<'_>) -> Result<Option<String>, StoreError> {
         let id = uuid::Uuid::now_v7().to_string();
         let now = self.now();
         let mut tx = self.begin_write().await?;
+        let live: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM sessions s JOIN users u ON u.id = s.user_id \
+             WHERE s.token_hash = ?1 AND s.user_id = ?2 AND s.kind = 'api' \
+               AND s.revoked_at IS NULL AND s.expires_at > ?3 \
+               AND s.password_change_only = 0 AND u.disabled_at IS NULL",
+        )
+        .bind(grant.session)
+        .bind(grant.user)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if live.is_none() {
+            return Ok(None);
+        }
         sqlx::query("DELETE FROM oauth_grants WHERE client_id = ?1 AND user_id = ?2")
             .bind(grant.client_id)
             .bind(grant.user)
@@ -240,7 +260,7 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(id)
+        Ok(Some(id))
     }
 
     /// Spend the code hashing to `code_hash`, if it is unused and in time.
@@ -471,4 +491,110 @@ async fn insert_tokens(
         .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{state_dir, test_store};
+    use super::*;
+
+    const ALICE: &str = "00000000-0000-7000-8000-000000000001";
+    const BOB: &str = "00000000-0000-7000-8000-000000000002";
+    const CAROL: &str = "00000000-0000-7000-8000-000000000003";
+
+    /// A client, and a grant to it for `user` made at `at`, with a pair
+    /// of tokens and a code.
+    fn granted(grant: &str, user: &str, at: i64) -> String {
+        format!(
+            "INSERT INTO oauth_grants (id, client_id, user_id, scopes, redirect_uri, created_at) \
+               VALUES ('{grant}', 'c', '{user}', 'library:read', 'https://claude.ai/cb', {at}); \
+             INSERT INTO oauth_tokens (token_hash, grant_id, kind, expires_at) \
+               VALUES ('{grant}-a', '{grant}', 'access', 9999999999), \
+                      ('{grant}-r', '{grant}', 'refresh', 9999999999); \
+             INSERT INTO oauth_codes (code_hash, grant_id, redirect_uri, code_challenge, expires_at) \
+               VALUES ('{grant}-c', '{grant}', 'https://claude.ai/cb', 'x', 9999999999);"
+        )
+    }
+
+    /// Carry-over: a database from before the grants ended with their
+    /// user's sessions keeps no grant of a user disabled then, nor one
+    /// made before its user's password last changed; their tokens and
+    /// codes go with them. Other grants stay.
+    #[tokio::test]
+    async fn the_upgrade_ends_grants_a_disable_or_a_new_password_ended_sessions_for() {
+        let dir = state_dir("oauth-grants-migration").await;
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(dir.as_ref().join(super::super::DB_FILE))
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+        let mut before = sqlx::migrate!("./migrations");
+        before.migrations = before
+            .iter()
+            .filter(|m| m.version < 71)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        before.run(&pool).await.unwrap();
+        let rows = format!(
+            "INSERT INTO users (id, username, created_at, disabled_at) \
+               VALUES ('{ALICE}', 'alice', 0, 5), ('{BOB}', 'bob', 0, NULL), \
+                      ('{CAROL}', 'carol', 0, NULL); \
+             INSERT INTO password_credentials (user_id, phc, updated_at) \
+               VALUES ('{ALICE}', 'phc', 1), ('{BOB}', 'phc', 10), ('{CAROL}', 'phc', 1); \
+             INSERT INTO oauth_clients (id, name, redirect_uris, created_at) \
+               VALUES ('c', 'Claude', '[\"https://claude.ai/cb\"]', 0); \
+             {}{}{}",
+            granted("alice-grant", ALICE, 4),
+            granted("bob-grant", BOB, 4),
+            granted("carol-grant", CAROL, 4),
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(rows))
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+
+        let store = Store::open(dir.as_ref()).await.unwrap();
+        let kept: Vec<String> = store
+            .oauth_grants(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|g| g.id)
+            .collect();
+        assert_eq!(kept, ["carol-grant"]);
+        let (tokens, codes): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM oauth_tokens WHERE grant_id != 'carol-grant'), \
+                    (SELECT count(*) FROM oauth_codes WHERE grant_id != 'carol-grant')",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!((tokens, codes), (0, 0));
+    }
+
+    /// A grant a disabled user still has (kept from before the upgrade)
+    /// does not come back with them.
+    #[tokio::test]
+    async fn enabling_a_user_again_brings_back_no_grant() {
+        let store = test_store("oauth-enable").await;
+        let alice = store
+            .add_user("alice", None, "phc", Role::Consumer)
+            .await
+            .unwrap();
+        let rows = format!(
+            "INSERT INTO oauth_clients (id, name, redirect_uris, created_at) \
+               VALUES ('c', 'Claude', '[\"https://claude.ai/cb\"]', 0); \
+             {} \
+             UPDATE users SET disabled_at = 1 WHERE id = '{alice}';",
+            granted("g", &alice.to_string(), i64::MAX / 2),
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(rows))
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        store.enable_user("alice").await.unwrap();
+        assert_eq!(store.oauth_grants(Some(alice)).await.unwrap(), []);
+    }
 }

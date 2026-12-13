@@ -1262,14 +1262,14 @@ impl AdminApi {
         allow: bool,
         scopes: &[String],
     ) -> RpcResult<String> {
-        let (_, user) = self.caller(ext).await?;
+        let (session, user) = self.caller(ext).await?;
         let client = self
             .oauth
             .pending(id, user.role.is_admin())
             .map(|p| p.client_name);
         match self
             .oauth
-            .decide(id, user.user, user.role.is_admin(), allow, scopes)
+            .decide(id, user.user, &session, user.role.is_admin(), allow, scopes)
             .await
         {
             Ok(to) => {
@@ -1280,6 +1280,9 @@ impl AdminApi {
             }
             Err(e @ (DecideError::NoSuchRequest | DecideError::Invalid(_))) => {
                 Err(error(error_code::INVALID_INPUT, e.to_string()))
+            }
+            Err(e @ DecideError::SessionEnded) => {
+                Err(error(error_code::UNAUTHENTICATED, e.to_string()))
             }
             Err(DecideError::Store(e)) => Err(internal(e)),
         }

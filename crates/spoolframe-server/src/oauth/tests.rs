@@ -4,12 +4,15 @@ use spoolframe_types::Role;
 
 use super::*;
 use crate::clock::Clock;
+use crate::store::sessions::SessionBinding;
 use crate::store::tests::{TestStore, test_store};
 
 const RETURN: &str = "https://claude.ai/api/mcp/auth_callback";
 /// A PKCE verifier and its S256 challenge.
 const VERIFIER: &str = "dBjftJeZ4CVP-mJ92K9b9sFvMDqpH9VZlIfqXMQ7fFZ";
 const CHALLENGE: &str = "v5EpdpfSvdxcI3-JDrrt8W3BNL0gE6xL5Fxd211vTEY";
+/// The hash of alice's web UI session's token, which she consents in.
+const SESSION: &str = "alice-session";
 
 struct World {
     oauth: OAuth,
@@ -27,13 +30,15 @@ async fn world(test: &str) -> World {
         .await
         .unwrap();
     let mcp = McpSwitch::default();
-    World {
+    let world = World {
         oauth: OAuth::new(store.store.clone().with_clock(clock.clone()), mcp.clone()),
         mcp,
         clock,
         alice,
         _store: store,
-    }
+    };
+    world.session(SESSION).await;
+    world
 }
 
 fn request(client_id: &str, scope: &str) -> AuthorizeRequest {
@@ -75,7 +80,7 @@ impl World {
         let chosen: Vec<String> = scopes.iter().map(|s| (*s).to_owned()).collect();
         let to = self
             .oauth
-            .decide(&id, user, false, true, &chosen)
+            .decide(&id, user, SESSION, false, true, &chosen)
             .await
             .unwrap();
         param(&to, "code").unwrap()
@@ -87,6 +92,16 @@ impl World {
             .exchange(client_id, &code, RETURN, VERIFIER)
             .await
             .unwrap()
+    }
+
+    /// A live web UI session of alice's, whose token hashes to `hash`.
+    async fn session(&self, hash: &str) {
+        let expires = self.clock.unix_secs() + 3600;
+        self.oauth
+            .store()
+            .create_session(hash, self.alice, &SessionBinding::Api, expires, None)
+            .await
+            .unwrap();
     }
 
     async fn works(&self, access: &str) -> bool {
@@ -259,7 +274,7 @@ async fn an_app_removed_from_the_list_signs_no_one_in() {
     let chosen = ["library:read".to_owned()];
     assert!(matches!(
         w.oauth
-            .decide(&waiting, w.alice, false, true, &chosen)
+            .decide(&waiting, w.alice, SESSION, false, true, &chosen)
             .await,
         Err(DecideError::Invalid(_))
     ));
@@ -339,12 +354,12 @@ async fn a_request_for_playback_is_granted_without_it() {
     // Not offered, so not grantable either.
     let refused = w
         .oauth
-        .decide(&id, w.alice, false, true, &["playback".into()])
+        .decide(&id, w.alice, SESSION, false, true, &["playback".into()])
         .await;
     assert!(matches!(refused, Err(DecideError::Invalid(_))));
     let to = w
         .oauth
-        .decide(&id, w.alice, false, true, &["library:read".into()])
+        .decide(&id, w.alice, SESSION, false, true, &["library:read".into()])
         .await
         .unwrap();
     let tokens = w
@@ -367,7 +382,7 @@ async fn a_non_admin_cannot_be_granted_admin() {
         .unwrap();
     let refused = w
         .oauth
-        .decide(&id, w.alice, false, true, &["admin".into()])
+        .decide(&id, w.alice, SESSION, false, true, &["admin".into()])
         .await;
     assert!(matches!(refused, Err(DecideError::Invalid(_))));
 }
@@ -383,7 +398,7 @@ async fn denying_sends_access_denied_and_grants_nothing() {
         .unwrap();
     let to = w
         .oauth
-        .decide(&id, w.alice, false, false, &[])
+        .decide(&id, w.alice, SESSION, false, false, &[])
         .await
         .unwrap();
     assert_eq!(param(&to, "error").as_deref(), Some("access_denied"));
@@ -392,7 +407,7 @@ async fn denying_sends_access_denied_and_grants_nothing() {
     // Answered once.
     assert!(matches!(
         w.oauth
-            .decide(&id, w.alice, false, true, &["library:read".into()])
+            .decide(&id, w.alice, SESSION, false, true, &["library:read".into()])
             .await,
         Err(DecideError::NoSuchRequest)
     ));
@@ -536,6 +551,125 @@ async fn a_disabled_user_s_tokens_stop_at_once() {
         w.oauth.refresh(&client, &tokens.refresh_token).await,
         Err(TokenError::InvalidGrant)
     ));
+}
+
+/// A grant made under the old password is one whoever knew it may have
+/// made: it ends with the sessions.
+#[tokio::test]
+async fn a_new_password_ends_the_user_s_grants() {
+    let w = world("password-ends-grants").await;
+    let client = w.client().await;
+    let tokens = w.tokens(&client).await;
+    w.oauth
+        .store()
+        .set_password("alice", "phc2", None)
+        .await
+        .unwrap();
+    assert!(!w.works(&tokens.access_token).await);
+    assert!(matches!(
+        w.oauth.refresh(&client, &tokens.refresh_token).await,
+        Err(TokenError::InvalidGrant)
+    ));
+}
+
+/// As with an admin's reset, which ends what rested on the old password.
+#[tokio::test]
+async fn a_password_reset_ends_the_user_s_grants() {
+    let w = world("reset-ends-grants").await;
+    let client = w.client().await;
+    let tokens = w.tokens(&client).await;
+    w.oauth
+        .store()
+        .reset_password("alice", "phc2", i64::MAX)
+        .await
+        .unwrap();
+    assert!(matches!(
+        w.oauth.refresh(&client, &tokens.refresh_token).await,
+        Err(TokenError::InvalidGrant)
+    ));
+}
+
+/// "Sign out everywhere else" ends the user's grants with their other
+/// sessions; the session it was asked from stays.
+#[tokio::test]
+async fn signing_out_everywhere_else_ends_the_user_s_grants() {
+    let w = world("sign-out-elsewhere-ends-grants").await;
+    let client = w.client().await;
+    let tokens = w.tokens(&client).await;
+    w.session("here").await;
+    let store = w.oauth.store();
+    store.revoke_other_sessions(w.alice, "here").await.unwrap();
+    assert!(!w.works(&tokens.access_token).await);
+    assert!(matches!(
+        w.oauth.refresh(&client, &tokens.refresh_token).await,
+        Err(TokenError::InvalidGrant)
+    ));
+    assert!(store.api_session("here").await.unwrap().is_some());
+}
+
+/// A code given before the disable is not traded after it.
+#[tokio::test]
+async fn a_disabled_user_s_code_is_not_traded() {
+    let w = world("disable-ends-codes").await;
+    let client = w.client().await;
+    let code = w.code(&client, w.alice, &["library:read"]).await;
+    w.oauth.store().disable_user("alice").await.unwrap();
+    assert!(
+        w.oauth
+            .exchange(&client, &code, RETURN, VERIFIER)
+            .await
+            .is_err()
+    );
+}
+
+/// Enabling them again brings back no session, and no grant either.
+#[tokio::test]
+async fn a_disabled_user_s_grants_stay_ended_once_enabled_again() {
+    let w = world("disable-ends-grants").await;
+    let client = w.client().await;
+    let tokens = w.tokens(&client).await;
+    w.oauth.store().disable_user("alice").await.unwrap();
+    w.oauth.store().enable_user("alice").await.unwrap();
+    assert!(!w.works(&tokens.access_token).await);
+    assert!(matches!(
+        w.oauth.refresh(&client, &tokens.refresh_token).await,
+        Err(TokenError::InvalidGrant)
+    ));
+}
+
+/// Consent is kept only while the session that gives it is live and its
+/// user enabled: one ended, or a user disabled, after the consent page
+/// opened gives no code and keeps no grant.
+#[tokio::test]
+async fn consent_from_a_session_no_longer_live_keeps_no_grant() {
+    let w = world("consent-session-ended").await;
+    let client = w.client().await;
+    let store = w.oauth.store();
+    for (ended, session) in [("revoked", "consenting-1"), ("disabled", "consenting-2")] {
+        w.session(session).await;
+        let id = w
+            .oauth
+            .authorize(&request(&client, "library:read"))
+            .await
+            .unwrap();
+        match ended {
+            "revoked" => store.revoke_session(session).await.unwrap(),
+            _ => {
+                store.disable_user("alice").await.unwrap();
+            }
+        }
+        let decided = w
+            .oauth
+            .decide(&id, w.alice, session, false, true, &["library:read".into()])
+            .await;
+        assert!(decided.is_err(), "{ended}: {decided:?}");
+        assert_eq!(
+            store.oauth_grants(Some(w.alice)).await.unwrap(),
+            [],
+            "{ended}"
+        );
+        store.enable_user("alice").await.unwrap();
+    }
 }
 
 #[tokio::test]

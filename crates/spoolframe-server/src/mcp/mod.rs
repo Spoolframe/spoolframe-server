@@ -17,6 +17,7 @@
 //! tool's call is kept in the audit list too (`crate::store::audit`).
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::sync::{Arc, LazyLock};
 
 use rmcp::model::{
@@ -30,7 +31,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use spoolframe_catalog::{Catalog, CatalogError};
-use spoolframe_types::{Item, MediaId, Namespace, SearchScope};
+use spoolframe_types::{Item, LibraryId, MediaId, Namespace, SearchScope};
 
 use jsonrpsee::types::ErrorObjectOwned;
 use spoolframe_protocol::playlists::{
@@ -55,13 +56,16 @@ const DEFAULT_PAGE: u32 = 20;
 const TOOLS_TTL_MS: u64 = 5 * 60 * 1000;
 
 /// What the library tools read: the catalog clients browse, each user's
-/// watch state, and playlists. `None` in admin API tests without them,
-/// where those tools say so.
+/// watch state, and playlists, and who may see each source. `None` in
+/// admin API tests without them, where those tools say so.
 #[derive(Clone)]
 pub struct Library {
     pub catalog: Arc<dyn Catalog>,
     pub watch: Arc<crate::watch::Watch>,
     pub playlists: Arc<crate::playlists::Playlists>,
+    /// The sources' sharing (P9-12): a tool reads the catalog without the
+    /// sources narrowed away from its caller, as their apps do.
+    pub sharing: Arc<crate::sharing::Sharing>,
 }
 
 impl std::fmt::Debug for Library {
@@ -99,6 +103,17 @@ impl McpCaller {
             admin: self.may(Scope::Admin),
             federated: false,
         }
+    }
+
+    /// The sources hidden from the user now (P9-12), judged as their apps
+    /// are: an admin, by their role and not the scopes granted, sees every
+    /// source.
+    fn hidden(&self, sharing: &crate::sharing::Sharing) -> BTreeSet<LibraryId> {
+        sharing.hidden_from(&Actor {
+            principal: self.principal(),
+            admin: self.admin,
+            federated: false,
+        })
     }
 
     /// Whether the token covers `scope`: granted, and `admin` only while
@@ -187,8 +202,9 @@ static TOOLS: LazyLock<Vec<Entry>> = LazyLock::new(|| {
                 "list_playlists",
                 "The playlists the user sees: their own, those shared with them and the \
                  server-wide ones, with whether they may change each and where it is pinned. \
-                 First, while there is music, the built-in Liked (the tracks the user liked; \
-                 changed by like and unlike) and All (every track; read-only).",
+                 First, while there is music and once the user's apps have made them, the \
+                 built-in Liked (the tracks the user liked; changed by like and unlike) and \
+                 All (every track; read-only).",
             ))
             .annotate(reads()),
         },
@@ -995,17 +1011,9 @@ impl McpServer {
     async fn get_item(&self, caller: &McpCaller, a: GetItemArgs) -> ToolResult {
         let library = self.library()?;
         let id = media_id(&a.id)?;
+        // A read: state kept under an earlier key is not brought over,
+        // as a client's item screen does, but left for the user's apps.
         let mut found = library.catalog.item(&id).await?;
-        // As a client's item screen does: state kept under an earlier key
-        // comes over.
-        library
-            .watch
-            .relink(
-                caller.principal(),
-                &id,
-                &library.watch.title_key(&found).await,
-            )
-            .await?;
         let mut items: Vec<&mut Item> = std::iter::once(&mut found.item)
             .chain(found.children.iter_mut())
             .collect();
@@ -1073,7 +1081,7 @@ impl McpServer {
 impl McpServer {
     async fn list_playlists(&self, caller: &McpCaller) -> ToolResult {
         let library = self.library()?;
-        let (playlists, _) = library.playlists.list(&caller.actor()).await?;
+        let (playlists, _) = library.playlists.list_as_is(&caller.actor()).await?;
         Ok(json!({ "playlists": playlists.iter().map(playlist_json).collect::<Vec<_>>() }))
     }
 
@@ -1083,7 +1091,7 @@ impl McpServer {
         let limit = a.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
         let page = library
             .playlists
-            .get(&caller.actor(), &a.playlist, offset, limit)
+            .get_as_is(&caller.actor(), &a.playlist, offset, limit)
             .await?;
         Ok(json!({
             "playlist": playlist_json(&page.playlist),
@@ -1161,7 +1169,7 @@ impl McpServer {
     ) -> ToolResult {
         let library = self.library()?;
         let actor = caller.actor();
-        let now = library.playlists.get(&actor, id, 0, 1).await?.playlist;
+        let now = library.playlists.summary_of(&actor, id).await?;
         let server_wide = now.visibility == Visibility::ServerWide
             || update.visibility == Some(Visibility::ServerWide);
         if !server_wide {
@@ -1222,11 +1230,7 @@ impl McpServer {
     async fn delete_playlist(&self, caller: &McpCaller, a: PlaylistArgs) -> ToolResult {
         let library = self.library()?;
         let actor = caller.actor();
-        let now = library
-            .playlists
-            .get(&actor, &a.playlist, 0, 1)
-            .await?
-            .playlist;
+        let now = library.playlists.summary_of(&actor, &a.playlist).await?;
         let server_wide = now.visibility == Visibility::ServerWide;
         if server_wide && !caller.may(Scope::Admin) {
             return Err(needs_admin_scope());
@@ -1407,7 +1411,7 @@ async fn edit_retrying(
 ) -> Result<(Result<u64, ToolError>, bool), ToolError> {
     let mut server_wide = false;
     for _ in 0..EDIT_TRIES {
-        let playlist = library.playlists.get(actor, id, 0, 1).await?.playlist;
+        let playlist = library.playlists.summary_of(actor, id).await?;
         server_wide = playlist.visibility == Visibility::ServerWide;
         if server_wide && !may_admin {
             return Err(needs_admin_scope());
@@ -1536,7 +1540,19 @@ impl ServerHandler for McpServer {
             tracing::warn!(error = %e, "cannot count an MCP call");
         }
         let target = audit_target(request.arguments.as_ref());
-        let answer = self.run(&caller, &name, request.arguments).await;
+        // Served as the client protocol serves the user's apps: every
+        // catalog read the tool makes, through the watch state and the
+        // playlists too, leaves out the sources hidden from them (P9-12).
+        let hidden = self
+            .api
+            .mcp_library()
+            .map(|library| caller.hidden(&library.sharing))
+            .unwrap_or_default();
+        let answer = crate::catalog::scope::within(
+            hidden,
+            Box::pin(self.run(&caller, &name, request.arguments)),
+        )
+        .await;
         let outcome = if answer.is_ok() { "ok" } else { "failed" };
         if entry.scope == Scope::Admin {
             self.audit_result(&caller, &name, target.as_deref(), &answer)

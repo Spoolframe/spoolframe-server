@@ -1936,6 +1936,7 @@ async fn run(
                 catalog: catalog.clone(),
                 watch: watch.clone(),
                 playlists: playlists.clone(),
+                sharing: sharing.clone(),
             }),
             optimized: Some(pool.clone()),
             federation: federation.clone(),

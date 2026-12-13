@@ -283,6 +283,16 @@ struct AllTracks {
     listing: Arc<tokio::sync::Mutex<()>>,
 }
 
+/// Whether a read does the upkeep it finds due: makes Liked and All,
+/// relinks entries whose item moved and drops those whose item left.
+/// The apps' reads do; MCP's, which a user allowed to change nothing,
+/// do not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Upkeep {
+    Do,
+    Skip,
+}
+
 /// All's tracks, when they were listed, and under which catalog.
 struct KeptTracks {
     // Tokio's clock, so a test moves it on rather than sleeping.
@@ -729,9 +739,26 @@ impl Playlists {
         &self,
         actor: &Actor,
     ) -> Result<(Vec<PlaylistSummary>, Vec<PinNote>), PlaylistsError> {
+        self.list_with(actor, Upkeep::Do).await
+    }
+
+    /// [`Self::list`], changing nothing: Liked and All are listed only
+    /// once they are made.
+    pub async fn list_as_is(
+        &self,
+        actor: &Actor,
+    ) -> Result<(Vec<PlaylistSummary>, Vec<PinNote>), PlaylistsError> {
+        self.list_with(actor, Upkeep::Skip).await
+    }
+
+    async fn list_with(
+        &self,
+        actor: &Actor,
+        upkeep: Upkeep,
+    ) -> Result<(Vec<PlaylistSummary>, Vec<PinNote>), PlaylistsError> {
         let principal = actor.principal.to_string();
         let builtins = self.serves_music().await;
-        if builtins {
+        if builtins && upkeep == Upkeep::Do {
             for builtin in [Builtin::Liked, Builtin::All] {
                 self.store.builtin_playlist(&principal, builtin).await?;
             }
@@ -780,13 +807,55 @@ impl Playlists {
     }
 
     /// One playlist and a page of its entries, from `offset`, at most
-    /// `limit` ([`MAX_PAGE`]).
+    /// `limit` ([`MAX_PAGE`]). Entries whose item moved follow it, and
+    /// those whose item left the library are dropped.
     pub async fn get(
         &self,
         actor: &Actor,
         id: &str,
         offset: u32,
         limit: u32,
+    ) -> Result<PlaylistPage, PlaylistsError> {
+        self.get_with(actor, id, offset, limit, Upkeep::Do).await
+    }
+
+    /// [`Self::get`], changing nothing: an entry whose item moved shows
+    /// the item where it is now, one whose item left is left out, and
+    /// neither is written.
+    pub async fn get_as_is(
+        &self,
+        actor: &Actor,
+        id: &str,
+        offset: u32,
+        limit: u32,
+    ) -> Result<PlaylistPage, PlaylistsError> {
+        self.get_with(actor, id, offset, limit, Upkeep::Skip).await
+    }
+
+    /// Playlist `id` as `actor` sees it, without its entries or picture:
+    /// what may be done with it, read and nothing changed.
+    pub async fn summary_of(
+        &self,
+        actor: &Actor,
+        id: &str,
+    ) -> Result<PlaylistSummary, PlaylistsError> {
+        let (row, _) = self.seen(actor, id).await?;
+        let pinned = self.pinned(actor, id).await?;
+        Ok(Self::summary(
+            actor,
+            &row,
+            pinned,
+            &Names::of(&self.store).await?,
+        ))
+    }
+
+    async fn get_with(
+        &self,
+        actor: &Actor,
+        id: &str,
+        offset: u32,
+        limit: u32,
+        upkeep: Upkeep,
     ) -> Result<PlaylistPage, PlaylistsError> {
         let (row, _) = self.seen(actor, id).await?;
         let principal = actor.principal.to_string();
@@ -824,7 +893,9 @@ impl Playlists {
                 .flat_map(|all| all.iter())
                 .map(|track| (track.id(), track))
                 .collect();
-            let mut entries = self.entries_of(actor, &row, stored, &listed).await?;
+            let mut entries = self
+                .entries_of(actor, &row, stored, &listed, upkeep)
+                .await?;
             let total = entries.len() as u32;
             let (start, end) = cut(entries.len(), offset, limit);
             let mut page: Vec<PlaylistEntry> = entries.drain(start..end).collect();
@@ -935,17 +1006,21 @@ impl Playlists {
         row: &PlaylistRow,
     ) -> Result<Vec<PlaylistEntry>, PlaylistsError> {
         let stored = self.store.playlist_entries(&row.id).await?;
-        self.entries_of(actor, row, stored, &HashMap::new()).await
+        self.entries_of(actor, row, stored, &HashMap::new(), Upkeep::Do)
+            .await
     }
 
     /// [`Self::entries`] of the rows `stored`. Those whose item is in
     /// `listed` are taken as it is, their files for readable, unasked.
+    /// Without `upkeep`, moved entries are not relinked nor gone ones
+    /// dropped: they are shown, or left out, as they are.
     async fn entries_of(
         &self,
         actor: &Actor,
         row: &PlaylistRow,
         stored: Vec<EntryRow>,
         listed: &HashMap<&MediaId, &Item>,
+        upkeep: Upkeep,
     ) -> Result<Vec<PlaylistEntry>, PlaylistsError> {
         let ids: Vec<MediaId> = stored
             .iter()
@@ -990,11 +1065,18 @@ impl Playlists {
                     to,
                     ..
                 } => {
-                    let revision = self
-                        .store
-                        .relink_playlist_entry(&row.id, entry.entry_id, &to.to_string())
-                        .await?;
-                    self.told_playlist(&row.id, revision, Some(Seen::of(row)), Some(Seen::of(row)));
+                    if upkeep == Upkeep::Do {
+                        let revision = self
+                            .store
+                            .relink_playlist_entry(&row.id, entry.entry_id, &to.to_string())
+                            .await?;
+                        self.told_playlist(
+                            &row.id,
+                            revision,
+                            Some(Seen::of(row)),
+                            Some(Seen::of(row)),
+                        );
+                    }
                     (item, unavailable)
                 }
                 Resolved::Hidden => continue,
@@ -1013,7 +1095,7 @@ impl Playlists {
                 });
             }
         }
-        if !gone.is_empty() {
+        if !gone.is_empty() && upkeep == Upkeep::Do {
             tracing::info!(playlist = %row.id, entries = gone.len(), "items left the library; dropped from the playlist");
             if let Some(revision) = self.store.drop_playlist_entries(&row.id, &gone).await? {
                 self.told_playlist(&row.id, revision, Some(Seen::of(row)), Some(Seen::of(row)));

@@ -2150,6 +2150,103 @@ async fn a_narrowed_source_is_hidden_from_all_but_its_people() {
     );
 }
 
+/// P9-12: what MCP's tools read for a user is served as their apps are,
+/// without the sources narrowed away from them: a narrowed source's
+/// items are neither found nor read, nor in their watch history.
+#[tokio::test]
+async fn mcp_tools_do_not_serve_a_source_narrowed_away_from_the_user() {
+    let (served, ..) = kids_for_alice("sharing-mcp").await;
+    let bob = served
+        .server
+        .store
+        .user_by_name("bob")
+        .await
+        .unwrap()
+        .unwrap();
+    served
+        .server
+        .store
+        .save_watch(
+            Principal::LocalUser(bob.id),
+            WatchUpdate {
+                media_id: "plex:movie:21",
+                show_id: None,
+                external_ids: &[],
+                position_ms: Some(60_000),
+                duration_ms: Some(400_000),
+                watched: false,
+                unhide: false,
+            },
+        )
+        .await
+        .unwrap();
+    let addr = crate::mcp::serve_beside(&served.server, served.server.served.clone()).await;
+    let mcp = crate::mcp::Mcp::connect(addr, "bob", &["library:read"]).await;
+
+    let found = mcp
+        .call("search", json!({ "query": "bambi" }))
+        .await
+        .unwrap();
+    assert!(!found.to_string().contains("plex:movie:21"), "{found}");
+    let item = mcp.call("get_item", json!({ "id": "plex:movie:21" })).await;
+    assert!(item.unwrap_err().contains("not in the library"));
+    let history = mcp.call("watch_history", json!({})).await.unwrap();
+    assert!(!history.to_string().contains("plex:movie:21"), "{history}");
+    let recent = mcp.call("list_recent", json!({})).await.unwrap();
+    assert!(!recent.to_string().contains("plex:movie:21"), "{recent}");
+}
+
+/// P9-12: MCP's watch history is paged and counted over what the user
+/// may see: a newer row in a source narrowed away from them neither
+/// takes a place on the page nor counts in the total.
+#[tokio::test]
+async fn mcp_watch_history_pages_and_counts_only_what_the_user_sees() {
+    let (served, ..) = kids_for_alice("sharing-mcp-history").await;
+    let bob = served
+        .server
+        .store
+        .user_by_name("bob")
+        .await
+        .unwrap()
+        .unwrap();
+    // Alien (Films) watched first, Bambi (Kids, alice's alone) after.
+    for (media_id, at) in [("plex:movie:11", 1_000), ("plex:movie:21", 2_000)] {
+        served
+            .server
+            .store
+            .save_watch_at(
+                Principal::LocalUser(bob.id),
+                WatchUpdate {
+                    media_id,
+                    show_id: None,
+                    external_ids: &[],
+                    position_ms: Some(60_000),
+                    duration_ms: Some(400_000),
+                    watched: false,
+                    unhide: false,
+                },
+                at,
+            )
+            .await
+            .unwrap();
+    }
+    let addr = crate::mcp::serve_beside(&served.server, served.server.served.clone()).await;
+    let mcp = crate::mcp::Mcp::connect(addr, "bob", &["library:read"]).await;
+
+    let page = mcp
+        .call("watch_history", json!({ "limit": 1 }))
+        .await
+        .unwrap();
+    let ids: Vec<&str> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["plex:movie:11"], "{page}");
+    assert_eq!(page["total"], 1, "{page}");
+}
+
 /// P9-12: a `meta:` id from a client that did not name
 /// `spoolframe:meta-libraries` names nothing.
 #[tokio::test]

@@ -530,7 +530,7 @@ impl Store {
     }
 
     /// Let a disabled user log in again, one who left (PX-47) too: their
-    /// revoked sessions stay revoked.
+    /// revoked sessions stay revoked, and they have no OAuth grant.
     pub async fn enable_user(&self, username: &str) -> Result<(), UserError> {
         let name = normalize_username(username)?;
         let mut tx = self.begin_write().await?;
@@ -539,6 +539,9 @@ impl Store {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        // A grant kept through the disable (one from before a disable
+        // ended them) does not come back with the user.
+        end_oauth_grants(&mut tx, id).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -678,8 +681,8 @@ impl Store {
     /// `expires_at`. Ends what rested on the old password, in one
     /// transaction: every live session of theirs signed in with it, or of
     /// unknown origin (made before sessions kept how they were signed in),
-    /// and every device trusted on the same rule. Sessions signed in with
-    /// a passkey, a sign-on provider or a portable identity's credential
+    /// and every device trusted on the same rule, and every OAuth grant
+    /// (which keeps no origin). Sessions signed in with a passkey, a sign-on provider or a portable identity's credential
     /// stay, as do the passkeys, provider links and ties themselves.
     pub async fn reset_password(
         &self,
@@ -722,6 +725,9 @@ impl Store {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        // A grant does not keep how its user signed in: of unknown
+        // origin, it ends as such a session does.
+        end_oauth_grants(&mut tx, id).await?;
         tx.commit().await?;
         self.note_sessions_ended();
         Ok(Reset { revoked, untrusted })
@@ -729,9 +735,9 @@ impl Store {
 }
 
 /// End every live session of `user` but the one whose token hashes to
-/// `keep`, and remove every device's trust for them (P4-01): their
-/// credentials changed, or they were disabled, so nothing made under the
-/// old state carries on. How many sessions were ended.
+/// `keep`, and remove every device's trust and OAuth grant for them
+/// (P4-01): their credentials changed, or they were disabled, so nothing
+/// made under the old state carries on. How many sessions were ended.
 async fn end_sessions(
     tx: &mut sqlx::Transaction<'_, Sqlite>,
     user: LocalUserId,
@@ -752,7 +758,23 @@ async fn end_sessions(
         .bind(user)
         .execute(&mut **tx)
         .await?;
+    end_oauth_grants(tx, user).await?;
     Ok(revoked)
+}
+
+/// Delete every OAuth grant of `user`: an app's tokens act for them as a
+/// session does, so what ends their sessions ends these too. A disable
+/// alone only hid them, and they came back with the user. Codes and
+/// tokens go with their grant (ON DELETE CASCADE, foreign keys on).
+pub(super) async fn end_oauth_grants(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    user: LocalUserId,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM oauth_grants WHERE user_id = ?1")
+        .bind(user)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 /// A role as the database stores it. `Unknown` is never stored: the

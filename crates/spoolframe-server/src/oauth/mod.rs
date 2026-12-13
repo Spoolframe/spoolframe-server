@@ -355,6 +355,10 @@ pub enum DecideError {
     /// Allowed, with nothing ticked, or a scope that was not offered.
     #[error("{0}")]
     Invalid(String),
+    /// The session consenting ended, or its user was disabled, before
+    /// the consent was kept: nothing was granted.
+    #[error("your session has ended; sign in again")]
+    SessionEnded,
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -626,13 +630,16 @@ impl OAuth {
         })
     }
 
-    /// `user`'s answer to the waiting request `id`: where to send their
+    /// `user`'s answer to the waiting request `id`, given in the web UI
+    /// session whose token hashes to `session`: where to send their
     /// browser, with a code for `chosen` (some of the scopes offered), or
-    /// with `access_denied`. Answered once.
+    /// with `access_denied`. Answered once. A consent is kept only while
+    /// that session is live and `user` enabled.
     pub async fn decide(
         &self,
         id: &str,
         user: LocalUserId,
+        session: &str,
         admin: bool,
         allow: bool,
         chosen: &[String],
@@ -694,10 +701,12 @@ impl OAuth {
         };
         let code = secret();
         let scopes = scope_string(&granted);
-        self.store
+        let kept = self
+            .store
             .grant_oauth(NewGrant {
                 client_id: &request.client_id,
                 user,
+                session,
                 scopes: &scopes,
                 redirect_uri: &request.redirect_uri,
                 code_hash: &hash(&code),
@@ -705,6 +714,9 @@ impl OAuth {
                 code_expires_at: now + CODE.as_secs() as i64,
             })
             .await?;
+        if kept.is_none() {
+            return Err(DecideError::SessionEnded);
+        }
         tracing::info!(client = %request.client_name, user = %user, scopes, "an OAuth client was granted access");
         to.query_pairs_mut().append_pair("code", &code);
         if let Some(state) = &request.state {

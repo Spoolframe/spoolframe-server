@@ -640,8 +640,9 @@ impl Store {
 
     /// Revoke every live session of `user`'s but `keep` (a token hash):
     /// "sign out everywhere else" (P3-03). Every other device's trust for
-    /// them goes too (P4-01), or those devices would resume at once. How
-    /// many were revoked.
+    /// them goes too (P4-01), or those devices would resume at once, and
+    /// their OAuth grants, as every other ending of sessions ends them.
+    /// How many were revoked.
     pub async fn revoke_other_sessions(
         &self,
         user: LocalUserId,
@@ -666,6 +667,7 @@ impl Store {
         .bind(keep)
         .execute(&mut *tx)
         .await?;
+        super::users::end_oauth_grants(&mut tx, user).await?;
         tx.commit().await?;
         self.note_sessions_ended();
         Ok(revoked)
