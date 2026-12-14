@@ -14,6 +14,7 @@ mod lan_info;
 mod leave;
 mod noting;
 mod one_time_password;
+mod pin_required;
 mod playlists;
 mod reachability;
 mod reconnect;

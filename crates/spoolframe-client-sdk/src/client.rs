@@ -1408,12 +1408,15 @@ impl Client {
     ) -> Result<Vec<TrustedProfile>, SdkError> {
         let server = parse_id(endpoint_id)?;
         self.require_pinned(server).await?;
+        let asked = self.inner.downloads.locks.asking();
         match self.call(server, None, Request::TrustedProfiles).await? {
             Reply::TrustedProfiles { profiles } => {
                 // Whether each asks for their PIN here: what locks them
-                // offline.
+                // offline, unless one was required here since it was
+                // asked.
                 for p in &profiles {
-                    self.inner.downloads.locks.seen(
+                    self.inner.downloads.locks.seen_as_of(
+                        asked,
                         &server.to_string(),
                         &p.user_id,
                         p.pin_required,

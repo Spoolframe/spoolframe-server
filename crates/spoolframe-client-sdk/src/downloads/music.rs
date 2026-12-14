@@ -581,6 +581,11 @@ impl Downloads {
         shared.session_made(session);
         let server = session.server();
         let user_id = session.user().user_id.clone();
+        // What comes back names the tracks' files: not for a profile
+        // locked here, as for every other way to read a download.
+        if shared.locked_here(&server, &user_id) {
+            return Err(SdkError::ProfileLocked);
+        }
         let quality = shared.settings().music_quality;
         let mut parents = Parents::default();
         let (name, tracks) = listed(session, &target, &mut parents).await?;
@@ -647,6 +652,12 @@ impl Downloads {
             tracing::warn!(error = %e, "the tracklists of a music download's albums not kept");
         }
         shared.wake.notify_one();
+        // Locked here (relocked, or another profile chosen) while the
+        // tracks were listed and held: what was started stays, but no
+        // file is handed back.
+        if shared.locked_here(&server, &user_id) {
+            return Err(SdkError::ProfileLocked);
+        }
         Ok(shared.music_view(store, &server, &user_id, &stored))
     }
 

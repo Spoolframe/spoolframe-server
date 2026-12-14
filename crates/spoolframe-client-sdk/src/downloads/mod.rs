@@ -479,13 +479,24 @@ impl Downloads {
         let key = store::key_of(&server, kind, id, &source, &tracks);
         shared.session_made(session);
         if let Some(found) = store.find(&key) {
+            // What comes back names the file: not for a profile locked
+            // here, as for every other way to read a download.
+            if shared.locked_here(&server, &user.user_id) {
+                return Err(SdkError::ProfileLocked);
+            }
             // Held by something else so far (another profile's download),
             // it is the user's download now too, watched as they watched
             // it. Only once the server says the user may download it: the
             // file here is no reason they may. Their own again needs no
-            // server.
+            // server, but one the server says is locked is: asked of the
+            // server itself, as what the catalog cache kept may be from
+            // before it locked the profile.
             let watch = if found.holds.contains(&Hold::download(&user.user_id)) {
-                session.item(id).await.ok()
+                match session.item_fresh(id).await {
+                    Ok(detail) => Some(detail),
+                    Err(SdkError::ProfileLocked) => return Err(SdkError::ProfileLocked),
+                    Err(_) => None,
+                }
             } else {
                 session.download_options(id).await?;
                 Some(session.item(id).await?)
@@ -493,6 +504,12 @@ impl Downloads {
             .map(|d| LocalWatch::of(&d.item));
             let m = shared
                 .update(&key, |m| {
+                    // Locked here (relocked, or another profile chosen)
+                    // while the server was asked: still no file, and no
+                    // hold taken for it.
+                    if shared.locked_here(&server, &user.user_id) {
+                        return Err(SdkError::ProfileLocked);
+                    }
                     m.add_hold(&Hold::download(&user.user_id));
                     if let Some(watch) = watch {
                         m.watches.entry(user.user_id.clone()).or_insert(watch);
@@ -1295,6 +1312,13 @@ impl Shared {
         Ok(())
     }
 
+    /// `server`'s `user_id` is locked on this device, as [`Shared::shown`]
+    /// sees it: with a profile shown, the PIN asked for here and not
+    /// given since it was chosen. Nothing is locked with none shown.
+    fn locked_here(&self, server: &str, user_id: &str) -> bool {
+        self.locks.active().is_some() && self.locks.is_locked(server, user_id)
+    }
+
     /// `m` as an app sees it.
     fn view(&self, m: &Manifest) -> LocalDownload {
         let store = self.store.as_ref().expect("a download is on disk");
@@ -1390,6 +1414,16 @@ fn disk(e: std::io::Error) -> SdkError {
     SdkError::Downloads(e.to_string())
 }
 
+/// What `task` returned, awaited: its panic goes on here, as if it had
+/// been this caller's.
+async fn joined<T>(task: tokio::task::JoinHandle<Result<T, SdkError>>) -> Result<T, SdkError> {
+    match task.await {
+        Ok(done) => done,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => Err(SdkError::Downloads(e.to_string())),
+    }
+}
+
 #[cfg(test)]
 #[path = "watch_tests.rs"]
 mod watch_tests;
@@ -1397,3 +1431,7 @@ mod watch_tests;
 #[cfg(test)]
 #[path = "release_tests.rs"]
 mod release_tests;
+
+#[cfg(test)]
+#[path = "start_tests.rs"]
+mod start_tests;

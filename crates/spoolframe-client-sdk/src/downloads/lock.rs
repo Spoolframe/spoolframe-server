@@ -11,7 +11,7 @@
 //! one: a 4 to 8 digit PIN's hash can be tried through.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -82,6 +82,21 @@ pub(crate) struct Locks {
     /// Held across each offline PIN check: one at a time, each seeing the
     /// wrong ones counted before it.
     checking: tokio::sync::Mutex<()>,
+    /// Counts what the server said that changed the locks
+    /// ([`Locks::seen`]), and the count the last save kept: a save that
+    /// failed leaves them apart, so the next word from the server saves
+    /// again even when it changes nothing.
+    said: AtomicU64,
+    kept: AtomicU64,
+    /// Counts the PINs required here ([`Locks::require`]), bumped under
+    /// [`Locks::profiles`]' lock: a read of the server's sent before one
+    /// is older than it ([`Locks::seen_as_of`]).
+    required: AtomicU64,
+    /// The count each profile's PIN was last required here at, by
+    /// [`key`]; changed under [`Locks::profiles`]' lock. A read of the
+    /// server's is older than that profile's requirement alone, not
+    /// another's.
+    required_at: Mutex<BTreeMap<String, u64>>,
 }
 
 /// [`Locks::held_pin`].
@@ -137,11 +152,23 @@ impl Locks {
         }
     }
 
+    /// Save, a failure logged: for what is saved again by the next
+    /// change.
     async fn save(&self) {
+        if let Err(e) = self.try_save().await {
+            tracing::warn!(error = %e, "the offline profile locks were not saved");
+        }
+    }
+
+    /// Save what is in memory now, or say why it could not be.
+    async fn try_save(&self) -> Result<(), SdkError> {
         let Some(storage) = self.storage.get() else {
-            return;
+            return Ok(());
         };
         let _saving = self.saving.lock().await;
+        // Taken under the save's lock, before what is written is read:
+        // every change counted up to here is in it.
+        let said = self.said.load(Ordering::SeqCst);
         // What could not be read is kept aside once, not lost: a newer
         // client's record, or one to look at. Until that is done, it is
         // not written over.
@@ -159,7 +186,7 @@ impl Locks {
             };
             if let Err(e) = kept_aside {
                 tracing::warn!(error = %e, "the unreadable offline profile locks cannot be kept aside; not written over");
-                return;
+                return Err(e.into());
             }
             *self.unread.lock() = None;
         }
@@ -176,9 +203,14 @@ impl Locks {
             }
             serde_json::to_vec(&profiles).expect("locks serialize")
         };
-        if let Err(e) = storage.set_secret(keys::OFFLINE_LOCKS, Some(bytes)).await {
-            tracing::warn!(error = %e, "the offline profile locks were not saved");
-        }
+        storage.set_secret(keys::OFFLINE_LOCKS, Some(bytes)).await?;
+        self.kept.fetch_max(said, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// What the server said last is not all saved yet.
+    fn unsaved(&self) -> bool {
+        self.kept.load(Ordering::SeqCst) < self.said.load(Ordering::SeqCst)
     }
 
     /// Save from where no one waits for it.
@@ -352,23 +384,118 @@ impl Locks {
     }
 
     /// The server said whether `server`'s `user_id` asks for their PIN
-    /// here. Off drops the hash kept.
+    /// here, as this device just set it. Off drops the hash kept.
     pub fn seen(self: &Arc<Self>, server: &str, user_id: &str, pin_required: bool) {
-        let changed = {
-            let mut profiles = self.profiles.lock();
-            let k = key(server, user_id);
-            if pin_required {
-                let lock = profiles.entry(k).or_default();
-                let changed = !lock.pin_required;
-                lock.pin_required = true;
-                changed
-            } else {
-                self.forget(&mut profiles, k)
-            }
-        };
-        if changed {
+        if self.note(server, user_id, pin_required, None) || self.unsaved() {
             self.save_later();
         }
+    }
+
+    /// Taken before a read of the server's that says whether the PIN is
+    /// asked for here, for [`Locks::seen_as_of`].
+    pub fn asking(&self) -> u64 {
+        self.required.load(Ordering::SeqCst)
+    }
+
+    /// [`Locks::seen`], from a read sent at `asked` ([`Locks::asking`]).
+    /// Its off is older than the profile's PIN required here since, so
+    /// it is not taken: the server answered before it heard of it. Its
+    /// on is always taken, and so is what it says of other profiles.
+    pub fn seen_as_of(
+        self: &Arc<Self>,
+        asked: u64,
+        server: &str,
+        user_id: &str,
+        pin_required: bool,
+    ) {
+        if self.note(server, user_id, pin_required, Some(asked)) || self.unsaved() {
+            self.save_later();
+        }
+    }
+
+    /// [`Locks::seen`] in memory: whether that changed anything, counted
+    /// as said if it did.
+    fn note(&self, server: &str, user_id: &str, pin_required: bool, asked: Option<u64>) -> bool {
+        let mut profiles = self.profiles.lock();
+        let k = key(server, user_id);
+        let required_since = |asked: u64| {
+            self.required_at
+                .lock()
+                .get(&k)
+                .is_some_and(|&at| at > asked)
+        };
+        if !pin_required && asked.is_some_and(required_since) {
+            return false;
+        }
+        let changed = if pin_required {
+            let lock = profiles.entry(k).or_default();
+            let changed = !lock.pin_required;
+            lock.pin_required = true;
+            changed
+        } else {
+            self.forget(&mut profiles, k)
+        };
+        if changed {
+            self.said.fetch_add(1, Ordering::SeqCst);
+        }
+        changed
+    }
+
+    /// `server`'s `user_id` asks for their PIN here from now on, as this
+    /// device just told the server: kept before this returns, so a
+    /// restart right after still asks. Locked in memory even when it
+    /// cannot be kept; that is the error, and asking again saves again.
+    ///
+    /// The save is a task of its own, awaited: a caller that stops
+    /// waiting (an app dropping the call once the server took it) does
+    /// not drop the only save of it.
+    pub async fn require(self: &Arc<Self>, server: &str, user_id: &str) -> Result<(), SdkError> {
+        {
+            // Under the profiles' lock, as `note` reads it: a read of the
+            // server's answered after this is either before it or after.
+            let _profiles = self.profiles.lock();
+            let at = self.required.fetch_add(1, Ordering::SeqCst) + 1;
+            self.required_at.lock().insert(key(server, user_id), at);
+        }
+        self.note(server, user_id, true, None);
+        let locks = self.clone();
+        super::joined(tokio::spawn(async move { locks.try_save().await })).await
+    }
+
+    /// Whether `server`'s `user_id` is kept here as asking for their PIN:
+    /// `None` with nothing kept for them. What [`Locks::undo_require`]
+    /// puts back.
+    pub fn required_here(&self, server: &str, user_id: &str) -> Option<bool> {
+        self.profiles
+            .lock()
+            .get(&key(server, user_id))
+            .map(|l| l.pin_required)
+    }
+
+    /// The server refused the PIN [`Locks::require`]d here ahead of it:
+    /// `server`'s `user_id` is kept as it was `before`
+    /// ([`Locks::required_here`]), and saved. A PIN or wrong ones kept
+    /// meanwhile stay.
+    pub async fn undo_require(&self, server: &str, user_id: &str, before: Option<bool>) {
+        {
+            let mut profiles = self.profiles.lock();
+            let k = key(server, user_id);
+            match before {
+                None if profiles
+                    .get(&k)
+                    .is_some_and(|l| l.pin_check.is_none() && l.wrong == 0) =>
+                {
+                    profiles.remove(&k);
+                }
+                before => {
+                    if let Some(lock) = profiles.get_mut(&k) {
+                        lock.pin_required = before.unwrap_or(false);
+                    }
+                }
+            }
+            self.said.fetch_add(1, Ordering::SeqCst);
+        }
+        self.save().await;
     }
 
     /// A session of `server`'s `user_id` started locked: its PIN is asked

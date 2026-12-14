@@ -1554,7 +1554,8 @@ impl Session {
         .await
     }
 
-    async fn item_fresh(&self, id: &MediaId) -> Result<ItemDetail, SdkError> {
+    /// [`Session::item`] from the server, never the catalog cache.
+    pub(crate) async fn item_fresh(&self, id: &MediaId) -> Result<ItemDetail, SdkError> {
         match self.call(Request::Item { id: id.clone() }).await? {
             Reply::Item {
                 item,
@@ -1818,11 +1819,16 @@ impl Session {
     /// The devices this user has signed in from, with where the PIN is
     /// asked for.
     pub async fn devices(&self) -> Result<Vec<DeviceInfo>, SdkError> {
+        let asked = self.locks().asking();
         match self.call(Request::ListDevices).await? {
             Reply::Devices { devices } => {
                 if let Some(here) = devices.iter().find(|d| d.this_device) {
-                    self.locks()
-                        .seen(&self.server(), &self.user.user_id, here.pin_required);
+                    self.locks().seen_as_of(
+                        asked,
+                        &self.server(),
+                        &self.user.user_id,
+                        here.pin_required,
+                    );
                 }
                 Ok(devices)
             }
@@ -1900,21 +1906,67 @@ impl Session {
 
     /// Ask for this user's PIN on `device` (an endpoint id from
     /// [`Session::devices`]; this device for `None`), or stop asking.
+    /// Asked for on this device, it is kept here for offline before the
+    /// server is asked: [`SdkError::Storage`] if the app's secret storage
+    /// cannot keep it (the server has it on already; ask again to keep it
+    /// here). The server refusing it undoes that; a reply lost with its
+    /// connection leaves it asked for here until the server next says
+    /// otherwise ([`Session::devices`]).
     pub async fn set_pin_required(
         &self,
         device: Option<&str>,
         required: bool,
     ) -> Result<(), SdkError> {
-        let own = device.is_none_or(|d| d == self.client.id());
-        self.done(Request::SetPinRequired {
-            device: device.map(str::to_owned),
-            required,
-        })
-        .await?;
-        if own {
-            self.locks()
-                .seen(&self.server(), &self.user.user_id, required);
+        // The server's change and what is kept here of it are one task,
+        // awaited: an app dropping the call while the server answers does
+        // not leave the profile open offline once the server has the PIN
+        // on (Codex review of 0.21.3).
+        let (session, device) = (self.clone(), device.map(str::to_owned));
+        let setting = tokio::spawn(crate::call_scope::in_this_call(async move {
+            session.set_pin_required_now(device, required).await
+        }));
+        match setting.await {
+            Ok(set) => set,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(e) => Err(SdkError::Unavailable(e.to_string())),
         }
+    }
+
+    /// [`Session::set_pin_required`], in its own task.
+    async fn set_pin_required_now(
+        &self,
+        device: Option<String>,
+        required: bool,
+    ) -> Result<(), SdkError> {
+        let own = device.as_deref().is_none_or(|d| d == self.client.id());
+        let (server, user_id) = (self.server(), &self.user.user_id);
+        // Asked for here: kept here before the server is asked, and
+        // saved, so neither a reply lost with its connection nor an app
+        // closed right after leaves the profile open offline once the
+        // server has it on (Codex review of 0.21.3). Only a refusal by
+        // the server undoes it; a lost reply leaves it asked for here,
+        // which is safe, until the server next says otherwise.
+        let required_here = own && required;
+        let before = self.locks().required_here(&server, user_id);
+        let kept = if required_here {
+            Some(self.locks().require(&server, user_id).await)
+        } else {
+            None
+        };
+        if let Err(e) = self
+            .done(Request::SetPinRequired { device, required })
+            .await
+        {
+            if required_here && refused(&e) {
+                self.locks().undo_require(&server, user_id, before).await;
+            }
+            return Err(e);
+        }
+        if own && !required {
+            self.locks().seen(&server, user_id, false);
+        }
+        // Not kept here: the server has it on; asking again keeps it.
+        kept.transpose()?;
         Ok(())
     }
 
@@ -2905,6 +2957,24 @@ impl Session {
             other => Err(unexpected(other)),
         }
     }
+}
+
+/// `e` is the server's refusal of a request: it did not do it. Not a
+/// failure of the connection, a reply lost or the server unable to say,
+/// after which it may have.
+fn refused(e: &SdkError) -> bool {
+    matches!(
+        e,
+        SdkError::SignInRequired
+            | SdkError::RateLimited { .. }
+            | SdkError::NotFound(_)
+            | SdkError::ProfileLocked
+            | SdkError::InvalidInput(_)
+            | SdkError::RecentSignInRequired
+            | SdkError::PasswordChangeRequired
+            | SdkError::Unsupported { .. }
+            | SdkError::NotAllowed
+    )
 }
 
 fn millis(d: Duration) -> u64 {

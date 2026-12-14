@@ -343,3 +343,169 @@ async fn a_pin_kept_by_argon2_0_5_still_checks() {
     let made_now = hash("4321").await.unwrap();
     assert!(verify("4321", made_now).await.unwrap());
 }
+
+/// A storage whose secret writes fail while [`Refusing::refuse`] is set
+/// (the Keychain locked, the disk full), and say when one was tried.
+#[derive(Default)]
+struct Refusing {
+    inner: MemoryStorage,
+    refuse: AtomicBool,
+    tried: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl Storage for Refusing {
+    async fn secret(&self, key: &str) -> Result<Option<Vec<u8>>, crate::storage::StorageError> {
+        self.inner.secret(key).await
+    }
+    async fn set_secret(
+        &self,
+        key: &str,
+        value: Option<Vec<u8>>,
+    ) -> Result<(), crate::storage::StorageError> {
+        let refused = self.refuse.load(Ordering::SeqCst);
+        let set = if refused {
+            Err(crate::storage::StorageError("refused".into()))
+        } else {
+            self.inner.set_secret(key, value).await
+        };
+        self.tried.notify_one();
+        set
+    }
+    async fn data(&self, key: &str) -> Result<Option<Vec<u8>>, crate::storage::StorageError> {
+        self.inner.data(key).await
+    }
+    async fn set_data(
+        &self,
+        key: &str,
+        value: Option<Vec<u8>>,
+    ) -> Result<(), crate::storage::StorageError> {
+        self.inner.set_data(key, value).await
+    }
+}
+
+/// The parent's profile is locked by locks read again from `storage`:
+/// what a restart finds.
+async fn locked_after_restart(storage: Arc<Refusing>) -> bool {
+    let again = Arc::new(Locks::default());
+    again.load(storage).await.unwrap();
+    again.set_active(S, PARENT);
+    again.is_locked(S, PARENT)
+}
+
+/// The server says the PIN is asked for here while the storage refuses
+/// to keep it: said again once the storage takes it, it is kept, not
+/// taken as known already.
+#[tokio::test]
+async fn a_pin_asked_for_that_was_not_kept_is_kept_when_said_again() {
+    let storage = Arc::new(Refusing::default());
+    let locks = Arc::new(Locks::default());
+    locks.load(storage.clone()).await.unwrap();
+    storage.refuse.store(true, Ordering::SeqCst);
+    locks.seen(S, PARENT, true);
+    storage.tried.notified().await;
+    storage.refuse.store(false, Ordering::SeqCst);
+    locks.seen(S, PARENT, true);
+    let kept = tokio::time::timeout(Duration::from_secs(5), async {
+        while !locked_after_restart(storage.clone()).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(kept.is_ok(), "the PIN asked for was never kept");
+}
+
+/// Turning the PIN on here is kept before it is answered: a restart
+/// right after finds the profile locked.
+#[tokio::test]
+async fn a_pin_required_here_is_kept_before_it_is_answered() {
+    let storage = Arc::new(Refusing::default());
+    let locks = Arc::new(Locks::default());
+    locks.load(storage.clone()).await.unwrap();
+    locks.require(S, PARENT).await.unwrap();
+    assert!(locked_after_restart(storage).await);
+}
+
+/// Turning the PIN on here while the storage refuses to keep it is the
+/// call's error; asked again once the storage takes it, it is kept.
+#[tokio::test]
+async fn a_pin_required_here_that_cannot_be_kept_is_an_error_and_kept_when_asked_again() {
+    let storage = Arc::new(Refusing::default());
+    let locks = Arc::new(Locks::default());
+    locks.load(storage.clone()).await.unwrap();
+    storage.refuse.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        locks.require(S, PARENT).await,
+        Err(SdkError::Storage(_))
+    ));
+    assert!(!locked_after_restart(storage.clone()).await);
+    storage.refuse.store(false, Ordering::SeqCst);
+    locks.require(S, PARENT).await.unwrap();
+    assert!(locked_after_restart(storage).await);
+}
+
+/// Codex review of 0.21.3: the caller stops waiting (an app dropping the
+/// call) once the server took the PIN on, while the save waits its turn:
+/// the save still happens.
+#[tokio::test]
+async fn a_pin_required_here_is_kept_when_its_caller_stops_waiting() {
+    use futures_util::FutureExt;
+    let storage = Arc::new(Refusing::default());
+    let locks = Arc::new(Locks::default());
+    locks.load(storage.clone()).await.unwrap();
+    let saving = locks.saving.lock().await;
+    {
+        let mut requiring = std::pin::pin!(locks.require(S, PARENT));
+        assert!((&mut requiring).now_or_never().is_none());
+    }
+    drop(saving);
+    let kept = tokio::time::timeout(Duration::from_secs(5), async {
+        while !locked_after_restart(storage.clone()).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(kept.is_ok(), "the PIN asked for was never kept");
+}
+
+/// Codex review of 0.21.3: the server's answer to a read sent before the
+/// PIN was required here says no PIN is asked for; it arrives after. The
+/// requirement stands, and is kept.
+#[tokio::test]
+async fn an_answer_older_than_a_pin_required_here_does_not_undo_it() {
+    let storage = Arc::new(Refusing::default());
+    let locks = Arc::new(Locks::default());
+    locks.load(storage.clone()).await.unwrap();
+    let asked = locks.asking();
+    locks.require(S, PARENT).await.unwrap();
+    locks.seen_as_of(asked, S, PARENT, false);
+    locks.set_active(S, PARENT);
+    assert!(locks.is_locked(S, PARENT));
+    assert!(locked_after_restart(storage).await);
+}
+
+/// What the server says of a read sent after the PIN was required here
+/// is its word: off is off.
+#[tokio::test]
+async fn an_answer_newer_than_a_pin_required_here_turns_it_off() {
+    let locks = Arc::new(Locks::default());
+    locks.require(S, PARENT).await.unwrap();
+    let asked = locks.asking();
+    locks.seen_as_of(asked, S, PARENT, false);
+    locks.set_active(S, PARENT);
+    assert!(!locks.is_locked(S, PARENT));
+}
+
+/// Codex review of 0.21.3: the child's PIN required here while a read
+/// that says the parent's is off is on its way: that answer is the
+/// parent's, and taken.
+#[tokio::test]
+async fn a_pin_required_for_one_profile_does_not_hold_back_another_s_answer() {
+    let locks = Arc::new(Locks::default());
+    locks.require(S, PARENT).await.unwrap();
+    let asked = locks.asking();
+    locks.require(S, CHILD).await.unwrap();
+    locks.seen_as_of(asked, S, PARENT, false);
+    locks.set_active(S, PARENT);
+    assert!(!locks.is_locked(S, PARENT));
+}

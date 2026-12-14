@@ -53,6 +53,8 @@ struct State {
     open: Mutex<Vec<Connection>>,
     /// `Hello` is refused as the server refuses another protocol revision.
     refuse_hellos: AtomicBool,
+    /// `SetPinRequired` is refused as invalid.
+    refuse_pin_required: AtomicBool,
     /// Answer `LeaveServer` with `LastAdmin` (PX-47), and `WhoAmI` that
     /// the user cannot leave.
     last_admin: AtomicBool,
@@ -189,6 +191,11 @@ impl Stub {
     /// `WhoAmI`.
     pub fn refuse_leaving(&self) {
         self.state.last_admin.store(true, Ordering::SeqCst);
+    }
+
+    /// Refuse every `SetPinRequired` from now on, as invalid.
+    pub fn refuse_pin_required(&self) {
+        self.state.refuse_pin_required.store(true, Ordering::SeqCst);
     }
 
     /// Refuse every `Hello` from now on, as a server refuses one of
@@ -761,6 +768,12 @@ fn answer(
                 server: "Cabin".into(),
             }],
         },
+        Request::SetPinRequired { .. } if state.refuse_pin_required.load(Ordering::SeqCst) => {
+            return Response::Err(Error::InvalidInput {
+                message: "not on this server".into(),
+            });
+        }
+        Request::SetPinRequired { .. } => Reply::Done,
         _ => {
             return Response::Err(Error::Unsupported {
                 request: "not in the stub".into(),

@@ -1,0 +1,277 @@
+//! Starting a download that is on this device already: what it hands
+//! back for a profile that is locked here.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use spoolframe_protocol::{SessionId, UserSummary};
+use spoolframe_types::Role;
+
+use super::*;
+use crate::storage::MemoryStorage;
+use crate::test_fixtures::{device, movie};
+
+const ALICE: &str = "local:alice";
+
+/// A client keeping downloads in a directory of `test`'s own.
+async fn client(test: &str) -> Client {
+    let dir = std::env::temp_dir().join(format!("sf-sdk-start-{test}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let options = crate::ClientOptions {
+        lan_discovery: false,
+        downloads_dir: Some(dir),
+        ..crate::ClientOptions::default()
+    };
+    Client::open_with_options(Arc::new(MemoryStorage::default()), device(), options)
+        .await
+        .unwrap()
+}
+
+/// Alice's session on a server no one answers for: whatever it asks the
+/// server fails, as offline.
+fn alice(client: &Client) -> Session {
+    Session {
+        client: client.clone(),
+        server: iroh::SecretKey::generate().public(),
+        token: SessionId("stub-session".into()),
+        user: UserSummary {
+            user_id: ALICE.into(),
+            display_name: "alice".into(),
+            username: "alice".into(),
+            role: Role::Consumer,
+            locked: false,
+            pin: None,
+            portable: Vec::new(),
+        },
+        can_leave: true,
+        remembered: None,
+        password_change_required: Arc::default(),
+    }
+}
+
+/// A finished film of alice's, held by her, on `session`'s server.
+fn film(session: &Session) -> Manifest {
+    let id: MediaId = "plex:movie:1".parse().unwrap();
+    let server = session.server();
+    let key = store::key_of(
+        &server,
+        EntryKind::Film,
+        &id,
+        &DownloadSource::Original,
+        &DownloadTracks::All,
+    );
+    let mut m = Store::manifest(
+        EntryKind::Film,
+        key,
+        server,
+        ALICE.into(),
+        "alice".into(),
+        movie("plex:movie:1", "Arrival"),
+        MediaTracks::default(),
+        DownloadSource::Original,
+        DownloadTracks::All,
+        LocalWatch::default(),
+        1,
+    );
+    m.phase = DownloadPhase::Done;
+    m
+}
+
+/// Alice's profile is shown and locked on this device, and she downloaded
+/// the film before: starting it again is refused, as reading it is, not
+/// answered with its file.
+#[tokio::test]
+async fn a_locked_profile_starting_its_own_download_again_gets_no_file() {
+    let client = client("locked").await;
+    let session = alice(&client);
+    let m = film(&session);
+    let shared = client.inner.downloads.clone();
+    shared.store().unwrap().write(&m).unwrap();
+    shared.locks.seen(&session.server(), ALICE, true);
+    let downloads = client.downloads();
+    downloads.set_profile(&session.server(), ALICE);
+    assert!(downloads.profile_locked());
+    let started = tokio::time::timeout(
+        Duration::from_secs(30),
+        downloads.start(
+            &session,
+            m.item.id(),
+            DownloadSource::Original,
+            DownloadTracks::All,
+        ),
+    )
+    .await
+    .expect("refused without waiting on the server");
+    assert!(
+        matches!(started, Err(SdkError::ProfileLocked)),
+        "{started:?}"
+    );
+    client.close().await;
+}
+
+/// Unlocked by its owner, the same profile has its download back.
+#[tokio::test]
+async fn an_unlocked_profile_starting_its_own_download_again_gets_it() {
+    let client = client("unlocked").await;
+    let session = alice(&client);
+    let m = film(&session);
+    let shared = client.inner.downloads.clone();
+    shared.store().unwrap().write(&m).unwrap();
+    shared.locks.seen(&session.server(), ALICE, true);
+    let downloads = client.downloads();
+    downloads.set_profile(&session.server(), ALICE);
+    downloads.unlock_offline_by_owner().unwrap();
+    let started = downloads
+        .start(
+            &session,
+            m.item.id(),
+            DownloadSource::Original,
+            DownloadTracks::All,
+        )
+        .await
+        .unwrap();
+    assert_eq!(started.key, m.key);
+    client.close().await;
+}
+
+/// A client keeping downloads in a directory of `test`'s own, and the
+/// catalog reads it makes.
+async fn caching_client(test: &str) -> Client {
+    let dir = std::env::temp_dir().join(format!("sf-sdk-start-{test}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let options = crate::ClientOptions {
+        lan_discovery: false,
+        downloads_dir: Some(dir),
+        catalog_cache: Some(crate::CacheConfig::default()),
+        ..crate::ClientOptions::default()
+    };
+    Client::open_with_options(Arc::new(MemoryStorage::default()), device(), options)
+        .await
+        .unwrap()
+}
+
+/// Codex review of 0.21.3: what the catalog cache kept of the film is no
+/// answer to whether the server has the profile locked now. Starting her
+/// own download again asks the server (no server here, so nothing is
+/// learnt of the film), not the cache, whose answer would be taken as the
+/// server's and give her the watch it kept.
+#[tokio::test]
+async fn starting_ones_own_download_again_asks_the_server_not_the_cache() {
+    use crate::catalog_cache::Value;
+    let client = caching_client("uncached").await;
+    let session = alice(&client);
+    let mut m = film(&session);
+    m.watches.clear();
+    let shared = client.inner.downloads.clone();
+    shared.store().unwrap().write(&m).unwrap();
+    let detail = crate::ItemDetail {
+        item: m.item.clone(),
+        children: Vec::new(),
+        markers: Vec::new(),
+        playlists: Vec::new(),
+        liked: None,
+        liked_children: Vec::new(),
+        copies: None,
+        show_type: None,
+    };
+    session
+        .cached(
+            crate::CatalogKey::Item(m.item.id().clone()),
+            move |_| {
+                let detail = detail.clone();
+                async move { Ok(detail) }
+            },
+            |detail| Value::Item(Box::new(detail)),
+            |value| match value {
+                Value::Item(detail) => Some(*detail),
+                _ => None,
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .downloads()
+        .start(
+            &session,
+            m.item.id(),
+            DownloadSource::Original,
+            DownloadTracks::All,
+        )
+        .await
+        .unwrap();
+    let now = shared.store().unwrap().find(&m.key).unwrap();
+    assert!(!now.watches.contains_key(ALICE), "{:?}", now.watches);
+    client.close().await;
+}
+
+/// Codex review of 0.21.3: alice's profile, open when she starts her own
+/// download again, is locked again (another profile chosen and hers
+/// again) while the start waits on the server: the file is not handed
+/// back.
+#[tokio::test]
+async fn a_profile_locked_while_a_start_waits_gets_no_file() {
+    let client = client("relocked").await;
+    let session = alice(&client);
+    let m = film(&session);
+    let shared = client.inner.downloads.clone();
+    shared.store().unwrap().write(&m).unwrap();
+    shared.locks.seen(&session.server(), ALICE, true);
+    let downloads = client.downloads();
+    downloads.set_profile(&session.server(), ALICE);
+    downloads.unlock_offline_by_owner().unwrap();
+    // Held: the start waits, past its check on entry, before it writes.
+    let writing = shared.manifests.lock().await;
+    let starting = tokio::spawn({
+        let (downloads, session, id) = (downloads.clone(), session.clone(), m.item.id().clone());
+        async move {
+            downloads
+                .start(&session, &id, DownloadSource::Original, DownloadTracks::All)
+                .await
+        }
+    });
+    // The start, run up to its first wait: past its check on entry.
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    downloads.set_profile(&session.server(), "local:bob");
+    downloads.set_profile(&session.server(), ALICE);
+    assert!(downloads.profile_locked());
+    drop(writing);
+    let started = tokio::time::timeout(Duration::from_secs(30), starting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(started, Err(SdkError::ProfileLocked)),
+        "{started:?}"
+    );
+    client.close().await;
+}
+
+/// Opus review of 0.21.3: music started again by a profile locked here
+/// is refused as a film's start is, not answered with its tracks' files.
+#[tokio::test]
+async fn a_locked_profile_starting_music_gets_no_files() {
+    let client = client("locked-music").await;
+    let session = alice(&client);
+    let shared = client.inner.downloads.clone();
+    shared.locks.seen(&session.server(), ALICE, true);
+    let downloads = client.downloads();
+    downloads.set_profile(&session.server(), ALICE);
+    let started = tokio::time::timeout(
+        Duration::from_secs(30),
+        downloads.start_music(
+            &session,
+            MusicTarget::Album {
+                id: "plex:album:1".parse().unwrap(),
+            },
+        ),
+    )
+    .await
+    .expect("refused without waiting on the server");
+    assert!(
+        matches!(started, Err(SdkError::ProfileLocked)),
+        "{started:?}"
+    );
+    client.close().await;
+}
