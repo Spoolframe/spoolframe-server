@@ -1,5 +1,67 @@
 # Changelog
 
+## 0.21.3 (2026-12-13)
+
+- Security, server: fixes in preview sheets and subtitle downloads.
+  Update.
+- Fixed, server: the artwork and preview caches remove only files
+  Spoolframe wrote; a resize or upgrade no longer empties their folder.
+  The caches now keep their data in a `store` folder of their own; a
+  resize replaces it.
+- Upgrade, server: after the upgrade, the previous cache's files at the
+  top of each cache folder (`cache/artwork`, `cache/previews`) are no
+  longer used: remove them with the server stopped to free space.
+- Fixed, server: a preview tile that a hardware decoder gives no frame
+  is made again in software; a film's previews were cut short or
+  repeated a tile before.
+- Fixed, server: a film whose ffprobe timed out, or whose mount or the
+  cache's disk was away, gets its previews at the next play. Before,
+  it had none until the server restarted.
+- Fixed, server: after a restore from a backup, which does not hold the
+  downloaded subtitle files, a missing subtitle file is downloaded
+  again on request. A downloaded subtitle whose file is missing at a
+  start (its volume not mounted yet) is kept, and is not offered as a
+  track until its file is back.
+- Fixed, server: at start, the server removes from the subtitle
+  downloads folder only files it wrote there; other files in it stay.
+- Fixed, server: a downloaded subtitle of an item gone from the catalog
+  can be removed.
+- Changed, SDK: `set_pin_required(None, true)` locks the profile offline
+  from the moment it is sent, saved before the server is asked. A
+  refusal from the server undoes it; a reply lost with its connection
+  leaves it locked until the next `devices()` read. A save that fails
+  is the call's `Storage` error; ask again to save it.
+- Changed, SDK: `Downloads::start` and `start_music` return
+  `ProfileLocked` for a profile locked on this device.
+- Changed, SDK: `Downloads::delete` and `cancel` finish even if their
+  call is dropped, and act for the profile that was active when they
+  were called.
+- Changed, SDK: when the profile that fetches a shared download deletes
+  or cancels it, another profile that holds it takes it on: the
+  download's `user_id` and `username` change to that profile's, and
+  `username` is empty when that profile has no session on the device.
+  A paused or failed download stays paused or failed; a finished film's
+  audio add-ons are fetched as the new profile.
+- Fixed, SDK: two profiles letting go of a shared download at once no
+  longer leave its file on the device held by no one.
+- Fixed, SDK: a device list or trusted-profiles reply sent before a PIN
+  was required here no longer unlocks that profile offline.
+- Fixed, SDK: a download whose failure cannot be written (a full or
+  read-only disk) waits before it is tried again, and no longer holds
+  up the other downloads.
+- Fixed, SDK: download manifests are read and written off the async
+  threads; a slow downloads volume no longer holds up other tasks.
+- Fixed, SDK: a library page read that is given up (a view left
+  mid-scroll, a cancelled call) no longer stops later pages loading.
+- Fixed, SDK: in a converted stream, a seek made while the player is
+  slow to stop no longer starts the encode at the older position.
+- Fixed, SDK: a re-plan while the player loads its first reader gives
+  the player a new reader.
+- Fixed, SDK: a converted stream's buffer stays within its cap while a
+  read waits far ahead. A read given up far ahead keeps what was read
+  before it, and a full buffer keeps the next bytes to read, so the
+  player no longer restarts the encode there.
+
 ## 0.21.2 (2026-12-11)
 
 - Security, server: fixes in OIDC sign-in, the MCP endpoint and subtitle
