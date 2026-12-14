@@ -217,7 +217,7 @@ impl AmdgpuDevInfo {
     /// `DRM_IOCTL_AMDGPU_INFO` Mesa and libdrm ask at start.
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: host_cards (gpus.rs) calls it"
+        reason = "only inside host_cards, which run (spoolframe-server main.rs) calls on the blocking pool (run_blocking)"
     )]
     pub fn read(render: &Path) -> std::io::Result<Self> {
         use std::os::fd::AsRawFd as _;
@@ -331,7 +331,7 @@ impl Default for HostRoots {
 /// `nvidia-drm` has a render node too, and is one card).
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: run (spoolframe-server main.rs) calls it"
+    reason = "blocking by design: its one caller, run (spoolframe-server main.rs), calls it on the blocking pool (run_blocking)"
 )]
 pub fn host_cards(roots: &HostRoots) -> Vec<HostCard> {
     let mut cards: Vec<HostCard> = Vec::new();
@@ -468,7 +468,7 @@ fn pci_address(device: &Path) -> Option<String> {
 /// A PCI device's vendor and device ids, 0 where unreadable.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: host_cards (gpus.rs) calls it"
+    reason = "only inside host_cards, which run (spoolframe-server main.rs) calls on the blocking pool (run_blocking)"
 )]
 fn pci_ids(device: &Path) -> (u16, u16) {
     let read = |file: &str| {
@@ -483,7 +483,7 @@ fn pci_ids(device: &Path) -> (u16, u16) {
 /// The driver bound to a device: its `driver` link's name.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: host_cards (gpus.rs) calls it"
+    reason = "only inside host_cards, which run (spoolframe-server main.rs) calls on the blocking pool (run_blocking)"
 )]
 fn driver(device: &Path) -> String {
     std::fs::read_link(device.join("driver"))
@@ -575,9 +575,12 @@ pub struct Missing {
 /// NVIDIA's cards for `nvenc`, the other render nodes for `vaapi`, and
 /// Intel's for `qsv` (Quick Sync is Intel's alone); `dgpu` and `igpu` by
 /// [`classify`]. A `device` takes the card it names, whatever it is.
+///
+/// It blocks: a `device` is matched by where its path and each render
+/// node lead. On an async task use [`select_off_thread`].
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: detect_now (spoolframe-server transcode.rs) calls it"
+    reason = "runs on the blocking pool (select_off_thread) or in tests"
 )]
 pub fn select(entries: &[GpuEntry], host: &[HostCard]) -> (Vec<Card>, Vec<Missing>) {
     let mut cards: Vec<Card> = Vec::new();
@@ -669,6 +672,17 @@ pub fn select(entries: &[GpuEntry], host: &[HostCard]) -> (Vec<Card>, Vec<Missin
         cards.extend(fresh);
     }
     (cards, missing)
+}
+
+/// [`select`], run on the blocking pool. A panic in it is this one's;
+/// cancelled, which only a runtime shutting down does, it takes nothing.
+pub async fn select_off_thread(
+    entries: Vec<GpuEntry>,
+    host: Vec<HostCard>,
+) -> (Vec<Card>, Vec<Missing>) {
+    crate::on_blocking_pool(move || select(&entries, &host))
+        .await
+        .unwrap_or_default()
 }
 
 /// How much of a job `encoders`, one card's detection, says the card
@@ -887,14 +901,16 @@ impl Ffmpeg for Remembered<'_> {
         if !same_everywhere {
             return self.inner.succeeds(args, scratch, gpu).await;
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "BLOCKING-ON-ASYNC: async succeeds (gpus.rs) calls it"
-        )]
-        if let Some(known) = self.memo.runs.lock().get(args).cloned()
-            && (known.is_err() || writes.is_none_or(Path::exists))
-        {
-            return known;
+        let known = self.memo.runs.lock().get(args).cloned();
+        if let Some(known) = known {
+            // Whether the file is still there, asked off the lock.
+            let wrote = match writes {
+                Some(out) => tokio::fs::try_exists(out).await.unwrap_or(false),
+                None => true,
+            };
+            if known.is_err() || wrote {
+                return known;
+            }
         }
         let ran = self.inner.succeeds(args, scratch, gpu).await;
         self.memo.runs.lock().insert(args.to_vec(), ran.clone());
@@ -1278,8 +1294,9 @@ mod tests {
         let mut host = host_cards(&fake.roots);
         host.push(geforce("0000:41:00.0", 0));
         let by_path = fake.roots.dev.join("dri/by-path/pci-0000:6d:00.0-render");
-        let (cards, missing) = select(
-            &[
+        // As the server selects: off the async workers.
+        let (cards, missing) = select_off_thread(
+            vec![
                 entry(
                     Hardware::Vaapi,
                     Which::Device(by_path.display().to_string()),
@@ -1291,8 +1308,9 @@ mod tests {
                     Which::Device(fake.roots.dev.join("dri/renderD130").display().to_string()),
                 ),
             ],
-            &host,
-        );
+            host,
+        )
+        .await;
         assert_eq!(taken(&cards), [(0, "0000:6d:00.0"), (1, "0000:41:00.0")]);
         assert_eq!(
             cards[0].vaapi_device(),

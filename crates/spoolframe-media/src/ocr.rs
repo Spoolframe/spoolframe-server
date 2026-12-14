@@ -105,7 +105,7 @@ impl Ocr {
     /// Asks `tesseract` which languages it has. If it cannot be run, OCR
     /// is off, and the log says why.
     pub async fn detect(tesseract: &Tool) -> Self {
-        let output = match tesseract.command(&Jail::new(Limits::OCR)) {
+        let output = match tesseract.command_off_thread(Jail::new(Limits::OCR)).await {
             Ok(mut command) => {
                 command.arg("--list-langs");
                 run(

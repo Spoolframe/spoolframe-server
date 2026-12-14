@@ -592,11 +592,7 @@ async fn hvcc_refusal(
     scratch: &Path,
 ) -> Option<String> {
     let dir = scratch.join(format!("hvcc-{encoder}"));
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: async hvcc_refusal (encoders.rs) calls it"
-    )]
-    if let Err(e) = std::fs::create_dir_all(&dir) {
+    if let Err(e) = tokio::fs::create_dir_all(&dir).await {
         tracing::warn!(encoder, error = %e, "cannot make the hvcC test's directory; not tested");
         return None;
     }
@@ -608,22 +604,14 @@ async fn hvcc_refusal(
             gpu.into(),
         )
         .await;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: async hvcc_refusal (encoders.rs) calls it"
-    )]
     let agrees = match (
-        std::fs::read(dir.join("init.mp4")),
-        std::fs::read(dir.join("seg0.m4s")),
+        tokio::fs::read(dir.join("init.mp4")).await,
+        tokio::fs::read(dir.join("seg0.m4s")).await,
     ) {
         (Ok(init), Ok(segment)) => crate::record::hvcc_agrees(&init, &segment),
         _ => None,
     };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: async hvcc_refusal (encoders.rs) calls it"
-    )]
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = tokio::fs::remove_dir_all(&dir).await;
     match agrees {
         Some(true) => None,
         Some(false) => {
@@ -747,11 +735,7 @@ pub async fn detect(ffmpeg: &dyn Ffmpeg, settings: &TranscodeSettings, scratch: 
     // Every run is confined to it, so it is there before the first. Without
     // it no hardware decoder is tried, and the log says why (review
     // 2026-10-11 L61): the summary would say only "hardware decoders: none".
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: async detect (encoders.rs) calls it"
-    )]
-    let scratch_made = match std::fs::create_dir_all(scratch) {
+    let scratch_made = match tokio::fs::create_dir_all(scratch).await {
         Ok(()) => true,
         Err(e) => {
             tracing::error!(
@@ -916,11 +900,7 @@ pub async fn detect(ffmpeg: &dyn Ffmpeg, settings: &TranscodeSettings, scratch: 
             if nvdec_h264 {
                 cuda_sample = Some(file);
             } else {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "BLOCKING-ON-ASYNC: async detect (encoders.rs) calls it"
-                )]
-                let _ = std::fs::remove_file(&file);
+                let _ = tokio::fs::remove_file(&file).await;
             }
         }
     }
@@ -980,11 +960,7 @@ pub async fn detect(ffmpeg: &dyn Ffmpeg, settings: &TranscodeSettings, scratch: 
             )
             .await;
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "BLOCKING-ON-ASYNC: async detect (encoders.rs) calls it"
-        )]
-        let _ = std::fs::remove_file(&sample);
+        let _ = tokio::fs::remove_file(&sample).await;
     }
     // libplacebo's tone map (PGPU-04), on each family whose H.264 encoder
     // works: what its test encodes to.
@@ -1043,9 +1019,14 @@ async fn vaapi_libplacebo(
     settings: &TranscodeSettings,
     failures: &mut Vec<FailedTest>,
 ) -> Option<VulkanDevice> {
+    // The GPU's ids are read from sysfs, on the blocking pool.
+    let node = settings.vaapi_device.clone();
+    let vulkan = crate::on_blocking_pool(move || Vulkan::on(&node))
+        .await
+        .unwrap_or_default();
     let gpu = TestGpu {
         gpu: GpuUse::Vaapi,
-        vulkan: Some(Vulkan::on(&settings.vaapi_device)),
+        vulkan: Some(vulkan),
     };
     if settings.libplacebo_shared_on_amd {
         let shared = libplacebo_test(settings, VulkanDevice::Shared);

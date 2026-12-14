@@ -31,6 +31,21 @@ pub mod vobsub;
 
 pub use keyframe_store::KeyframeStore;
 
+/// `work` run on the blocking pool and awaited: `None` only when it was
+/// cancelled, which only a runtime shutting down does. A panic in it is
+/// resumed here, as if it had been the caller's.
+pub(crate) async fn on_blocking_pool<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(done) => Some(done),
+        Err(e) => match e.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(_) => None,
+        },
+    }
+}
+
 /// One number for the subtitle files beside `media` as they are now (each
 /// one's path, size and modification time), as [`Prober::describe`] keys
 /// its descriptor on them: what tells work done for a film that a sidecar

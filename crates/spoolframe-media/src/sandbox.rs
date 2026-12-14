@@ -143,7 +143,7 @@ pub enum SandboxError {
 /// returned.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: showing (sandbox.rs) calls it"
+    reason = "called only by Sandbox::new and showing, which media_sandbox (spoolframe-server main.rs) runs on the blocking pool"
 )]
 fn resolve_dir(dir: &Path) -> std::io::Result<PathBuf> {
     let dir = std::path::absolute(dir)?;
@@ -448,16 +448,14 @@ impl GpuDevices {
     }
 
     /// One NVIDIA card's: the nodes every NVIDIA run opens and
-    /// `/dev/nvidia<minor>`, and CUDA shown that card alone (`index`, its
-    /// place in PCI order among NVIDIA cards). Those of `dev` that exist.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: devices (gpus.rs) calls it"
-    )]
+    /// `/dev/nvidia<minor>`, of `dev`, and CUDA shown that card alone
+    /// (`index`, its place in PCI order among NVIDIA cards). Named, not
+    /// looked for: a node that is not there gets no rule when a run is
+    /// made ([`Tool::command`], on the blocking pool), so this, which the
+    /// server calls on an async task, touches no file.
     pub fn nvidia_card(dev: &Path, minor: u32, index: u32) -> Self {
         let mut nvidia = nvidia_shared(dev);
         nvidia.push(dev.join(format!("nvidia{minor}")));
-        nvidia.retain(|d| d.exists());
         Self {
             nvidia,
             cuda_visible: Some(index),
@@ -752,7 +750,7 @@ impl Vulkan {
 /// `0x1002`, `0x744c`.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: on (sandbox.rs) calls it"
+    reason = "called only from Vulkan::on, whose callers run it on the blocking pool"
 )]
 fn pci_ids(drm: &Path, node: &Path) -> Option<(u16, u16)> {
     let node = std::fs::canonicalize(node).unwrap_or_else(|_| node.to_path_buf());
@@ -807,6 +805,10 @@ impl Tool {
     /// A command running the program in `jail`, to add the program's
     /// arguments to. An input that may not be read is an error
     /// (`PermissionDenied`).
+    ///
+    /// It blocks: it resolves the program and opens what the jail names.
+    /// On an async task use [`Tool::command_off_thread`], or make and
+    /// spawn it inside [`spawn_off_thread`].
     pub fn command(&self, jail: &Jail) -> std::io::Result<Command> {
         let sandbox = &*self.sandbox.0;
         let (program, ruleset) = match sandbox.landlock {
@@ -914,7 +916,8 @@ impl Tool {
     /// ffprobe on `target`, which must fail: what it said.
     async fn check_run(&self, target: OsString) -> Result<String, String> {
         let mut command = self
-            .command(&Jail::new(Limits::PROBE))
+            .command_off_thread(Jail::new(Limits::PROBE))
+            .await
             .map_err(|e| format!("cannot run {}: {e}", self.program.display()))?;
         command
             .args(["-v", "error", "-i"])
@@ -1371,7 +1374,7 @@ fn environment_from(
 /// file itself.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: command (sandbox.rs) calls it"
+    reason = "reached only through Tool::command and Sandbox::new, which block by design and run on the blocking pool or in tests"
 )]
 fn resolve(program: &Path) -> std::io::Result<PathBuf> {
     let found = if program.components().count() == 1 && !program.is_absolute() {
@@ -1507,7 +1510,7 @@ impl Rules {
     /// only when it `must`.
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: ruleset (sandbox.rs) calls it"
+        reason = "reached only through Tool::command and Sandbox::new, which block by design and run on the blocking pool or in tests"
     )]
     fn allow(
         &mut self,
@@ -1537,7 +1540,7 @@ impl Rules {
     /// rights a file can have.
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: ruleset (sandbox.rs) calls it"
+        reason = "reached only through Tool::command and Sandbox::new, which block by design and run on the blocking pool or in tests"
     )]
     fn allow_file(&mut self, file: File, access: BitFlags<AccessFs>) -> std::io::Result<()> {
         let mut access = access & self.all;
@@ -1557,7 +1560,7 @@ impl Rules {
 /// `path`, opened to be read in a run; `None` if it does not exist.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: command (sandbox.rs) calls it"
+    reason = "reached only through Tool::command and Sandbox::new, which block by design and run on the blocking pool or in tests"
 )]
 fn open_input(path: &Path, sandbox: &Inner, jail: &Jail) -> std::io::Result<Option<File>> {
     let refused = |why: String| {
@@ -2278,12 +2281,33 @@ mod tests {
             [
                 dev.join("nvidiactl"),
                 dev.join("nvidia-uvm"),
+                dev.join("nvidia-uvm-tools"),
                 dev.join("nvidia-modeset"),
+                dev.join("nvidia-caps"),
                 dev.join("nvidia1"),
             ]
         );
         assert!(nvidia.of(GpuUse::Vaapi).is_empty());
         assert_eq!(nvidia.cuda_visible, Some(1));
+    }
+
+    /// An NVIDIA card's nodes are named, not looked for: one that is not
+    /// there (no `nvidia-uvm-tools`, no `nvidia-caps` here) gets no rule,
+    /// and the run is still made.
+    #[tokio::test]
+    async fn a_card_s_node_that_is_not_there_does_not_stop_its_runs() {
+        let tmp = spoolframe_test_dir::TestDir::new("spoolframe-sandbox-gpu-missing").await;
+        let dev = tmp.to_path_buf();
+        for node in ["nvidiactl", "nvidia-uvm", "nvidia0"] {
+            std::fs::write(dev.join(node), "").unwrap();
+        }
+        let gpu = GpuDevices::nvidia_card(&dev, 0, 0);
+        let sandbox =
+            Sandbox::with_landlock(Mode::Required, landlock_abi(), Vec::new(), gpu).unwrap();
+        let made = Tool::new("sh", sandbox)
+            .command_off_thread(Jail::new(Limits::PROBE).gpu(GpuUse::Nvidia))
+            .await;
+        assert!(made.is_ok(), "{:?}", made.err());
     }
 
     /// PGPU-07: a run is told where Intel's QSV runtime is, as the image

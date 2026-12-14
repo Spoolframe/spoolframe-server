@@ -315,8 +315,11 @@ async fn spawn(
     priority: Priority,
 ) -> Result<Vec<CueTime>, OcrError> {
     let program = "subtitle decoder";
+    // Made on the blocking pool: making it resolves the program and
+    // opens what its jail names.
     let mut command = decoder
-        .command(&Jail::new(Limits::DECODE).writes(writable))
+        .command_off_thread(Jail::new(Limits::DECODE).writes(writable))
+        .await
         .map_err(|source| OcrError::Spawn {
             program: program.into(),
             source,
