@@ -269,6 +269,34 @@ async fn reusable(conn: &mut sqlx::SqliteConnection) -> Result<bool, sqlx::Error
     Ok(reusable)
 }
 
+/// The database at `path` in `state_dir`, made empty if missing, and its
+/// WAL and index where there are any, as only the server's user may read
+/// or write them.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only inside spawn_blocking (Store::open, store/mod.rs)"
+)]
+fn make_private(state_dir: &Path, path: &Path) -> Result<(), StoreError> {
+    crate::files::private_file(path).map_err(|source| StoreError::Private {
+        path: path.to_owned(),
+        source,
+    })?;
+    for suffix in ["-wal", "-shm"] {
+        let side = state_dir.join(format!("{DB_FILE}{suffix}"));
+        let private = <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600);
+        match std::fs::set_permissions(&side, private) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(StoreError::Private {
+                    path: side,
+                    source: e,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// The open database.
 #[derive(Debug, Clone)]
 pub struct Store {
@@ -303,30 +331,10 @@ impl Store {
         // Password, PIN and session hashes (PX-11 finding 35): the
         // server's user's only, whatever the umask. SQLite makes the WAL
         // and its index with the database's mode; ones an older server
-        // left are closed here.
-        crate::files::private_file(&path).map_err(|source| StoreError::Private {
-            path: path.clone(),
-            source,
-        })?;
-        for suffix in ["-wal", "-shm"] {
-            let side = state_dir.join(format!("{DB_FILE}{suffix}"));
-            let private =
-                <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600);
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "BLOCKING-ON-ASYNC: async open (store/mod.rs) calls it"
-            )]
-            let made_private = std::fs::set_permissions(&side, private);
-            match made_private {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(StoreError::Private {
-                        path: side,
-                        source: e,
-                    });
-                }
-                _ => {}
-            }
-        }
+        // left are closed here. On the blocking pool: each is a call to
+        // the disk.
+        let (dir, file) = (state_dir.to_owned(), path.clone());
+        crate::files::run_blocking(move || make_private(&dir, &file)).await?;
         let options = SqliteConnectOptions::from_str("sqlite:")
             .map_err(|source| StoreError::Open {
                 path: path.clone(),

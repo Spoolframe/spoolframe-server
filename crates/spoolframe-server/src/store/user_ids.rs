@@ -45,13 +45,11 @@ pub(super) async fn back_up_if_pending(
             return Ok(None);
         }
     }
-    let path = free_backup_path(state_dir);
     // Made empty first, the server's user's only (PX-11 finding 35):
-    // VACUUM INTO fills an empty file, and keeps its mode.
-    crate::files::private_file(&path).map_err(|source| StoreError::Private {
-        path: path.clone(),
-        source,
-    })?;
+    // VACUUM INTO fills an empty file, and keeps its mode. On the
+    // blocking pool, as each is a call to the disk.
+    let dir = state_dir.to_owned();
+    let path = crate::files::run_blocking(move || empty_backup(&dir)).await?;
     // A consistent copy of what is committed, the WAL included, made
     // while the pool is open.
     if let Err(source) = sqlx::query("VACUUM INTO ?1")
@@ -60,11 +58,7 @@ pub(super) async fn back_up_if_pending(
         .await
     {
         // Not left to look like a backup.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "BLOCKING-ON-ASYNC: async back_up_if_pending (store/user_ids.rs) calls it"
-        )]
-        let _ = std::fs::remove_file(&path);
+        let _ = tokio::fs::remove_file(&path).await;
         return Err(StoreError::Backup { path, source });
     }
     tracing::info!(
@@ -75,9 +69,24 @@ pub(super) async fn back_up_if_pending(
     Ok(Some(path))
 }
 
+/// The first free backup path in `state_dir`, made there empty and
+/// private.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: back_up_if_pending (store/user_ids.rs) calls it"
+    reason = "called only inside spawn_blocking (back_up_if_pending)"
+)]
+fn empty_backup(state_dir: &Path) -> Result<PathBuf, StoreError> {
+    let path = free_backup_path(state_dir);
+    crate::files::private_file(&path).map_err(|source| StoreError::Private {
+        path: path.clone(),
+        source,
+    })?;
+    Ok(path)
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only inside spawn_blocking (back_up_if_pending, store/user_ids.rs)"
 )]
 fn free_backup_path(state_dir: &Path) -> PathBuf {
     let first = state_dir.join(BACKUP_FILE);
@@ -108,21 +117,24 @@ pub(super) async fn rename_secrets(pool: &SqlitePool, state_dir: &Path) -> Resul
     let ids: Vec<(i64, String)> = sqlx::query_as("SELECT old_id, new_id FROM legacy_user_ids")
         .fetch_all(pool)
         .await?;
+    // Each look and rename on the blocking pool, together: they are calls
+    // to the disk, and a secret is renamed only to a name found free.
     let secrets = Secrets::new(state_dir);
+    crate::files::run_blocking(move || rename_each(&secrets, ids)).await
+}
+
+/// [`rename_secrets`]' renames, of each `(old, new)` id.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only inside spawn_blocking (rename_secrets, store/user_ids.rs)"
+)]
+fn rename_each(secrets: &Secrets, ids: Vec<(i64, String)>) -> Result<(), StoreError> {
     for (old, new) in ids {
         let from = secrets.path(&secret_name(old));
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "BLOCKING-ON-ASYNC: async rename_secrets (store/user_ids.rs) calls it"
-        )]
         if !from.exists() {
             continue;
         }
         let to = secrets.path(&secret_name(&new));
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "BLOCKING-ON-ASYNC: async rename_secrets (store/user_ids.rs) calls it"
-        )]
         if to.exists() {
             tracing::warn!(
                 old = %from.display(),
@@ -131,10 +143,6 @@ pub(super) async fn rename_secrets(pool: &SqlitePool, state_dir: &Path) -> Resul
             );
             continue;
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "BLOCKING-ON-ASYNC: async rename_secrets (store/user_ids.rs) calls it"
-        )]
         std::fs::rename(&from, &to).map_err(|source| StoreError::RenameSecret {
             from: from.clone(),
             source,
@@ -236,9 +244,13 @@ mod tests {
 
     fn plant_secrets(dir: &Path) {
         let secrets = Secrets::new(dir);
-        secrets.set("plex-account-2", "alice's link").unwrap();
-        secrets.set("plex-account-1", "root's link").unwrap();
-        secrets.set("plex-token", "the server's").unwrap();
+        secrets
+            .set_blocking("plex-account-2", "alice's link")
+            .unwrap();
+        secrets
+            .set_blocking("plex-account-1", "root's link")
+            .unwrap();
+        secrets.set_blocking("plex-token", "the server's").unwrap();
     }
 
     async fn household(test: &str) -> spoolframe_test_dir::TestDir {
@@ -448,17 +460,25 @@ mod tests {
         let ids = ids_by_name(&store).await;
         let secrets = Secrets::new(dir.as_ref());
         assert_eq!(
-            secrets.get(&secret_name(ids["alice"])).unwrap().as_deref(),
+            secrets
+                .get(&secret_name(ids["alice"]))
+                .await
+                .unwrap()
+                .as_deref(),
             Some("alice's link")
         );
         assert_eq!(
-            secrets.get(&secret_name(ids["root"])).unwrap().as_deref(),
+            secrets
+                .get(&secret_name(ids["root"]))
+                .await
+                .unwrap()
+                .as_deref(),
             Some("root's link")
         );
-        assert_eq!(secrets.get("plex-account-2").unwrap(), None);
-        assert_eq!(secrets.get("plex-account-1").unwrap(), None);
+        assert_eq!(secrets.get("plex-account-2").await.unwrap(), None);
+        assert_eq!(secrets.get("plex-account-1").await.unwrap(), None);
         assert_eq!(
-            secrets.get("plex-token").unwrap().as_deref(),
+            secrets.get("plex-token").await.unwrap().as_deref(),
             Some("the server's")
         );
     }
@@ -480,10 +500,10 @@ mod tests {
 
         Store::open(dir.as_ref()).await.unwrap();
         assert_eq!(
-            secrets.get(&secret_name(alice)).unwrap().as_deref(),
+            secrets.get(&secret_name(alice)).await.unwrap().as_deref(),
             Some("alice's link")
         );
-        assert_eq!(secrets.get("plex-account-2").unwrap(), None);
+        assert_eq!(secrets.get("plex-account-2").await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -607,7 +627,7 @@ mod tests {
         assert_eq!(dump(&db).await, before);
         let secrets = Secrets::new(dir.as_ref());
         assert_eq!(
-            secrets.get("plex-account-2").unwrap().as_deref(),
+            secrets.get("plex-account-2").await.unwrap().as_deref(),
             Some("alice's link")
         );
         // The backup was made, and is the database as it was.

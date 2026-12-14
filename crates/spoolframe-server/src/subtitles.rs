@@ -492,7 +492,7 @@ impl Subtitles {
     /// half done is removed.
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: run (main.rs) calls it"
+        reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
     )]
     pub fn new(
         ocr: Ocr,
@@ -1548,7 +1548,7 @@ async fn touch(text: &Path) {
 /// that cannot be read is left alone and logged. The bytes left.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: run (subtitles.rs) calls it"
+    reason = "called only on blocking threads: in spawn_blocking (Subtitles' trimming), or by Subtitles::new, which blocks by design"
 )]
 fn trim(dir: &Path, limit: u64) -> u64 {
     let Ok(entries) = std::fs::read_dir(dir) else {

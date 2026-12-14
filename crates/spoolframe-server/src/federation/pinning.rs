@@ -4,6 +4,11 @@
 //! new key is confirmed, carries nothing; a key that answers as another
 //! server is refused.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made with blocking calls"
+)]
+
 use std::sync::Arc;
 
 use iroh::endpoint::{Connection, presets};

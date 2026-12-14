@@ -18,6 +18,7 @@ use spoolframe_admin_api::{
     NewInvite, NewUser, PlexPinState, Role, SetupRequest, SourceSharing, SourceSharingChange,
     SyncDirection, error_code,
 };
+use spoolframe_server::files::run_blocking;
 
 #[derive(Subcommand)]
 pub enum UserCommand {
@@ -282,7 +283,7 @@ fn direction_name(direction: SyncDirection) -> &'static str {
 
 /// Logged in as an admin, for one command.
 async fn as_admin(listen: SocketAddr) -> Result<WsClient> {
-    let credentials = admin_credentials()?;
+    let credentials = admin_credentials().await?;
     let login = connect(listen, None)
         .await?
         .login(credentials)
@@ -705,7 +706,7 @@ fn api_error(e: ClientError) -> anyhow::Error {
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: setup (admin_cli.rs) calls it"
+    reason = "called only inside spawn_blocking (run_blocking, admin_cli.rs)"
 )]
 fn prompt_line(prompt: &str) -> Result<String> {
     eprint!("{prompt}");
@@ -718,7 +719,7 @@ fn prompt_line(prompt: &str) -> Result<String> {
 /// A new password: from standard input, or typed twice.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: setup (admin_cli.rs) calls it"
+    reason = "called only inside spawn_blocking (run_blocking, admin_cli.rs)"
 )]
 fn new_password(from_stdin: bool) -> Result<String> {
     if from_stdin {
@@ -737,12 +738,17 @@ fn new_password(from_stdin: bool) -> Result<String> {
 /// The admin's own credentials: from the environment, or prompted. Asked
 /// for before the socket is opened: the server closes a connection that
 /// sends nothing in its first 30 s (jsonrpsee 0.26.1), and a prompt can
-/// take longer than that.
+/// take longer than that. Asked on the blocking pool: no async worker is
+/// held for as long as the person takes.
+async fn admin_credentials() -> Result<Credentials> {
+    run_blocking(ask_admin_credentials).await
+}
+
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: as_admin (admin_cli.rs) calls it"
+    reason = "called only inside spawn_blocking (run_blocking, admin_cli.rs)"
 )]
-fn admin_credentials() -> Result<Credentials> {
+fn ask_admin_credentials() -> Result<Credentials> {
     let username = match std::env::var("SPOOLFRAME_ADMIN_USER") {
         Ok(name) => name,
         Err(_) => prompt_line("Admin username: ")?,
@@ -761,15 +767,18 @@ pub async fn setup(
     username: Option<String>,
     password_stdin: bool,
 ) -> Result<()> {
-    let code = match code {
-        Some(code) => code,
-        None => prompt_line("Setup code (from the server's log): ")?,
-    };
-    let username = match username {
-        Some(name) => name,
-        None => prompt_line("Admin username: ")?,
-    };
-    let password = new_password(password_stdin)?;
+    let (code, username, password) = run_blocking(move || -> Result<_> {
+        let code = match code {
+            Some(code) => code,
+            None => prompt_line("Setup code (from the server's log): ")?,
+        };
+        let username = match username {
+            Some(name) => name,
+            None => prompt_line("Admin username: ")?,
+        };
+        Ok((code, username, new_password(password_stdin)?))
+    })
+    .await?;
     let done = connect(listen, None)
         .await?
         .setup(SetupRequest {
@@ -801,11 +810,12 @@ pub async fn user(listen: SocketAddr, command: UserCommand) -> Result<()> {
     // for standard input.
     let new = match &command {
         UserCommand::Add { password_stdin, .. } | UserCommand::Passwd { password_stdin, .. } => {
-            Some(new_password(*password_stdin)?)
+            let from_stdin = *password_stdin;
+            Some(run_blocking(move || new_password(from_stdin)).await?)
         }
         _ => None,
     };
-    let credentials = admin_credentials()?;
+    let credentials = admin_credentials().await?;
     let login = connect(listen, None)
         .await?
         .login(credentials)
@@ -823,39 +833,9 @@ pub async fn user(listen: SocketAddr, command: UserCommand) -> Result<()> {
 /// Set `username`'s PIN, signed in as them with their password: a PIN is
 /// set from a session a real sign-in made, never by an admin.
 async fn pin_set(listen: SocketAddr, username: &str, from_stdin: bool) -> Result<()> {
-    let (password, pin) = if from_stdin {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "BLOCKING-ON-ASYNC: async pin_set (admin_cli.rs) calls it"
-        )]
-        let mut lines = std::io::stdin().lock().lines();
-        let mut next = || -> Result<String> {
-            Ok(lines
-                .next()
-                .context("expected the password, then the PIN, a line each")??
-                .trim_end_matches('\r')
-                .to_owned())
-        };
-        (next()?, next()?)
-    } else {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "BLOCKING-ON-ASYNC: async pin_set (admin_cli.rs) calls it"
-        )]
-        let password = rpassword::prompt_password(format!("Password for {username}: "))?;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "BLOCKING-ON-ASYNC: async pin_set (admin_cli.rs) calls it"
-        )]
-        let pin = rpassword::prompt_password("New PIN (4 to 8 digits): ")?;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "BLOCKING-ON-ASYNC: async pin_set (admin_cli.rs) calls it"
-        )]
-        if rpassword::prompt_password("Repeat it: ")? != pin {
-            bail!("the PINs do not match");
-        }
-        (password, pin)
+    let (password, pin) = {
+        let username = username.to_owned();
+        run_blocking(move || password_and_pin(&username, from_stdin)).await?
     };
     let login = connect(listen, None)
         .await?
@@ -873,6 +853,32 @@ async fn pin_set(listen: SocketAddr, username: &str, from_stdin: bool) -> Result
     result?;
     println!("PIN set for {username}");
     Ok(())
+}
+
+/// `username`'s password and their new PIN: from standard input, a line
+/// each, or prompted, the PIN typed twice.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only inside spawn_blocking (run_blocking, admin_cli.rs)"
+)]
+fn password_and_pin(username: &str, from_stdin: bool) -> Result<(String, String)> {
+    if from_stdin {
+        let mut lines = std::io::stdin().lock().lines();
+        let mut next = || -> Result<String> {
+            Ok(lines
+                .next()
+                .context("expected the password, then the PIN, a line each")??
+                .trim_end_matches('\r')
+                .to_owned())
+        };
+        return Ok((next()?, next()?));
+    }
+    let password = rpassword::prompt_password(format!("Password for {username}: "))?;
+    let pin = rpassword::prompt_password("New PIN (4 to 8 digits): ")?;
+    if rpassword::prompt_password("Repeat it: ")? != pin {
+        bail!("the PINs do not match");
+    }
+    Ok((password, pin))
 }
 
 /// One line of `user devices`: name, endpoint id's start, last use (as
@@ -917,7 +923,7 @@ async fn find_device(api: &WsClient, username: &str, device: &str) -> Result<Str
 /// user's, or with `dry_run` print what would change, logged in as an
 /// admin.
 pub async fn plex_sync(listen: SocketAddr, user: Option<String>, dry_run: bool) -> Result<()> {
-    let credentials = admin_credentials()?;
+    let credentials = admin_credentials().await?;
     let login = connect(listen, None)
         .await?
         .login(credentials)
@@ -984,7 +990,7 @@ fn dns_record_lines(record: &spoolframe_admin_api::DnsRecord) -> String {
 
 /// Print the server's status, logged in as an admin.
 pub async fn status(listen: SocketAddr) -> Result<()> {
-    let credentials = admin_credentials()?;
+    let credentials = admin_credentials().await?;
     let login = connect(listen, None)
         .await?
         .login(credentials)
@@ -1275,7 +1281,7 @@ async fn run(api: &WsClient, command: UserCommand, new_password: Option<String>)
 /// as an admin. The CLI sends no page origin, so the server records its
 /// invites as made by "server CLI".
 pub async fn invite(listen: SocketAddr, command: InviteCommand) -> Result<()> {
-    let credentials = admin_credentials()?;
+    let credentials = admin_credentials().await?;
     let login = connect(listen, None)
         .await?
         .login(credentials)
@@ -1340,7 +1346,7 @@ async fn run_invite(api: &WsClient, command: InviteCommand) -> Result<()> {
 /// List playlists, or set or remove one's cover (PX-53), as the user who
 /// logs in.
 pub async fn playlist(listen: SocketAddr, command: PlaylistCommand) -> Result<()> {
-    let credentials = admin_credentials()?;
+    let credentials = admin_credentials().await?;
     let login = connect(listen, None)
         .await?
         .login(credentials)
@@ -1376,12 +1382,9 @@ async fn run_playlist(
             }
         }
         PlaylistCommand::SetArt { id, file } => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "BLOCKING-ON-ASYNC: async run_playlist (admin_cli.rs) calls it"
-            )]
-            let picture =
-                std::fs::read(&file).with_context(|| format!("cannot read {}", file.display()))?;
+            let picture = tokio::fs::read(&file)
+                .await
+                .with_context(|| format!("cannot read {}", file.display()))?;
             // The picture goes as an HTTP body, as the web UI sends it: a
             // JSON-RPC message is no place for 20 MB.
             let url = format!(
@@ -1418,7 +1421,7 @@ async fn run_playlist(
 
 /// See or change subtitles' timing (PX-03), logged in as an admin.
 pub async fn subtitle(listen: SocketAddr, command: SubtitleCommand) -> Result<()> {
-    let credentials = admin_credentials()?;
+    let credentials = admin_credentials().await?;
     let login = connect(listen, None)
         .await?
         .login(credentials)
@@ -1586,7 +1589,7 @@ fn timing_line(t: &spoolframe_admin_api::SubtitleTimingInfo) -> String {
 
 /// List or revoke portable users' grants (P7-06), logged in as an admin.
 pub async fn grant(listen: SocketAddr, command: GrantCommand) -> Result<()> {
-    let credentials = admin_credentials()?;
+    let credentials = admin_credentials().await?;
     let login = connect(listen, None)
         .await?
         .login(credentials)
@@ -1659,7 +1662,7 @@ fn when(secs: i64) -> String {
 /// applies it. `value` is JSON (`3`, `true`, `[{"from": "/a", "to": "/b"}]`)
 /// or else a string; `None` unsets.
 pub async fn config_change(listen: SocketAddr, key: &str, value: Option<&str>) -> Result<()> {
-    let credentials = admin_credentials()?;
+    let credentials = admin_credentials().await?;
     let login = connect(listen, None)
         .await?
         .login(credentials)
@@ -1697,7 +1700,7 @@ pub async fn config_change(listen: SocketAddr, key: &str, value: Option<&str>) -
 /// `config reload` (PX-33): the running server reads its config again,
 /// and what changed is printed as its log says it.
 pub async fn config_reload(listen: SocketAddr) -> Result<()> {
-    let credentials = admin_credentials()?;
+    let credentials = admin_credentials().await?;
     let login = connect(listen, None)
         .await?
         .login(credentials)

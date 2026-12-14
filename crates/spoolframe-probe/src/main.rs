@@ -162,8 +162,8 @@ struct FederationArgs {
 }
 
 impl FederationArgs {
-    fn run(&self) -> anyhow::Result<FederationRun> {
-        self.run_with_password(password(&self.password_file)?)
+    async fn run(&self) -> anyhow::Result<FederationRun> {
+        self.run_with_password(password(&self.password_file).await?)
     }
 
     /// The run, signing in with `password`.
@@ -232,7 +232,7 @@ async fn main() -> anyhow::Result<ExitCode> {
         anyhow::bail!("a TLS provider was installed before the probe's own");
     }
     if let Some(Command::Federation(fed)) = &args.command {
-        let ok = federation::run_federation(&fed.run()?, |event| {
+        let ok = federation::run_federation(&fed.run().await?, |event| {
             // A line each, flushed, for a script reading as it goes.
             let mut out = std::io::stdout().lock();
             let _ = serde_json::to_writer(&mut out, &event);
@@ -271,7 +271,7 @@ async fn main() -> anyhow::Result<ExitCode> {
     let account = match (&args.username, &args.password_file) {
         (Some(username), Some(file)) => Some(Account {
             username: username.clone(),
-            password: password(file)?,
+            password: password(file).await?,
             web: args.web.as_ref().map(|url| Web {
                 url: url.trim_end_matches('/').to_owned(),
                 origin: args
@@ -285,7 +285,7 @@ async fn main() -> anyhow::Result<ExitCode> {
     let second = match (&args.second_username, &args.second_password_file) {
         (Some(username), Some(file)) => Some(Account {
             username: username.clone(),
-            password: password(file)?,
+            password: password(file).await?,
             web: None,
         }),
         _ => None,
@@ -316,12 +316,9 @@ async fn main() -> anyhow::Result<ExitCode> {
 
 /// The password in `file`, without one trailing newline. Errors name the
 /// file, never its contents.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: main (main.rs) calls it"
-)]
-fn password(file: &Path) -> anyhow::Result<String> {
-    let mut text = std::fs::read_to_string(file)
+async fn password(file: &Path) -> anyhow::Result<String> {
+    let mut text = tokio::fs::read_to_string(file)
+        .await
         .with_context(|| format!("cannot read the password file {}", file.display()))?;
     if text.ends_with('\n') {
         text.pop();

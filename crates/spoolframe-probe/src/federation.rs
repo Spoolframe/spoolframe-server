@@ -14,11 +14,11 @@
 //! It changes nothing but the user's progress on the film played, and
 //! opens no session it does not end.
 
-use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::AsyncWriteExt as _;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -758,13 +758,9 @@ async fn read_all(remote: &RemotePlayback, play: &Play) -> Result<(u64, bool), F
     let size = remote.playback.size;
     let limit = play.max_bytes.map_or(size, |max| max.min(size));
     let read_size = play.read_size.map_or(MAX_READ, |n| n.clamp(1, MAX_READ));
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: async read_all (federation.rs) calls it"
-    )]
     let mut out =
         match &play.out {
-            Some(path) => Some(std::fs::File::create(path).map_err(|e| {
+            Some(path) => Some(tokio::fs::File::create(path).await.map_err(|e| {
                 Failed::other("read", format!("cannot write {}: {e}", path.display()))
             })?),
             None => None,
@@ -782,9 +778,17 @@ async fn read_all(remote: &RemotePlayback, play: &Play) -> Result<(u64, bool), F
         }
         if let Some(file) = &mut out {
             file.write_all(&bytes)
+                .await
                 .map_err(|e| Failed::other("read", format!("cannot write the bytes read: {e}")))?;
         }
         offset += bytes.len() as u64;
+    }
+    // tokio's File hands its last write to the blocking pool and returns:
+    // flushed, the file holds every byte before the run says it read them.
+    if let Some(file) = &mut out {
+        file.flush()
+            .await
+            .map_err(|e| Failed::other("read", format!("cannot write the bytes read: {e}")))?;
     }
     Ok((offset, offset == size))
 }

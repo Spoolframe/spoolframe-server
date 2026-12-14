@@ -28,6 +28,7 @@ use spoolframe_server::config::{ServerConfig, WatchSyncConfig};
 use spoolframe_server::connected::Connected;
 use spoolframe_server::downloads::{DownloadSources, Downloads};
 use spoolframe_server::encode::job::Jobs;
+use spoolframe_server::files::run_blocking;
 use spoolframe_server::identity;
 use spoolframe_server::index_ahead::IndexAhead;
 use spoolframe_server::logs::{self, LogRing, RingLayer};
@@ -697,6 +698,7 @@ async fn relay(
             // directory is under /var/lib/private, root's with mode 0700.
             // It is the owner's, so it is there already, and nothing is
             // made as root.
+            #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
             let dir = if let Some(owner) = owner.as_mut()
                 && let Some(uid) = owner.acting_as()
             {
@@ -704,13 +706,13 @@ async fn relay(
                     .as_root(|| OpenedDir::for_owner(&state_dir, uid))?
                     .with_context(|| format!("cannot open {}", state_dir.display()))?
             } else {
-                #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
                 std::fs::create_dir_all(&state_dir)
                     .with_context(|| format!("cannot make {}", state_dir.display()))?;
                 OpenedDir::by_path(&state_dir)
             };
             // A state directory of its own, never a server's, is checked
             // there.
+            #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
             let key = own_relay::key_in(
                 &dir,
                 spoolframe_server::sealing::Delivery::from_credentials_directory,
@@ -818,8 +820,17 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
     // it touches it, saying how to fix it: root makes nothing there, and
     // would otherwise fail on the first file it made.
     if cli.command.is_none() {
-        spoolframe_server::backup::owner::refuse_root_server(&locations.state_dir)
-            .map_err(anyhow::Error::msg)?;
+        let state_dir = locations.state_dir.clone();
+        run_blocking(move || {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "inside spawn_blocking (run_blocking)"
+            )]
+            let refused = spoolframe_server::backup::owner::refuse_root_server(&state_dir);
+            refused
+        })
+        .await
+        .map_err(anyhow::Error::msg)?;
     }
     // `secrets seal` under `off`, with no sealed key to take out of use,
     // has nothing to do in the state directory: the server keeps its key
@@ -831,10 +842,26 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
         command: SecretsCommand::Seal,
     }) = &cli.command
     {
-        let mode = Layers::provided_sealing(&locations)?;
-        if spoolframe_server::sealing::seal::nothing_to_do(mode, &cli.credential)
-            .with_context(|| format!("cannot look for {}", cli.credential.display()))?
-        {
+        let nothing = {
+            let (locations, credential) = (locations.clone(), cli.credential.clone());
+            run_blocking(move || -> Result<_> {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "inside spawn_blocking (run_blocking)"
+                )]
+                let mode = Layers::provided_sealing(&locations)?;
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "inside spawn_blocking (run_blocking)"
+                )]
+                let nothing = spoolframe_server::sealing::seal::nothing_to_do(mode, &credential);
+                let nothing =
+                    nothing.with_context(|| format!("cannot look for {}", credential.display()))?;
+                Ok(nothing)
+            })
+            .await?
+        };
+        if nothing {
             println!(
                 "secrets.sealing = off, and there is no sealed master key at {}: nothing to do.",
                 cli.credential.display()
@@ -848,8 +875,16 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
     // there.
     let state_dir = &match access {
         Access::StateDir { .. } | Access::RootOnly if spoolframe_server::files::is_root() => {
-            spoolframe_server::backup::owner::pinned(&locations.state_dir)
-                .with_context(|| format!("cannot act on {}", locations.state_dir.display()))?
+            let state_dir = locations.state_dir.clone();
+            run_blocking(move || {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "inside spawn_blocking (run_blocking)"
+                )]
+                let pinned = spoolframe_server::backup::owner::pinned(&state_dir);
+                pinned.with_context(|| format!("cannot act on {}", state_dir.display()))
+            })
+            .await?
         }
         _ => locations.state_dir.clone(),
     };
@@ -859,17 +894,35 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
     // so where that matters (identity restore). The server is given it
     // by systemd.
     let credential = cli.credential.clone();
-    let sealed = match access {
-        Access::StateDir {
-            opens_master_key: true,
-        } if spoolframe_server::files::is_root() => spoolframe_server::sealing::give_from(
-            &credential,
-            &spoolframe_server::sealing::sealer::SystemdCreds,
-        ),
-        Access::StateDir {
-            opens_master_key: true,
-        } => spoolframe_server::sealing::look_for(&credential),
-        _ => spoolframe_server::sealing::Delivery::Absent,
+    let sealed = {
+        let credential = credential.clone();
+        run_blocking(move || match access {
+            Access::StateDir {
+                opens_master_key: true,
+            } if spoolframe_server::files::is_root() => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "inside spawn_blocking (run_blocking)"
+                )]
+                let given = spoolframe_server::sealing::give_from(
+                    &credential,
+                    &spoolframe_server::sealing::sealer::SystemdCreds,
+                );
+                given
+            }
+            Access::StateDir {
+                opens_master_key: true,
+            } => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "inside spawn_blocking (run_blocking)"
+                )]
+                let found = spoolframe_server::sealing::look_for(&credential);
+                found
+            }
+            _ => spoolframe_server::sealing::Delivery::Absent,
+        })
+        .await
     };
     // Then, once, the state directory's owner (RFC-012), for every
     // command that touches it: nothing there is followed as root. A
@@ -881,13 +934,38 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
         command: RelayCommand::Run,
     }) = &cli.command
     {
-        let acting_as = spoolframe_server::backup::owner::acts_as(state_dir)
-            .with_context(|| format!("cannot tell who owns {}", state_dir.display()))?;
+        let acting_as = {
+            let state_dir = state_dir.clone();
+            run_blocking(move || {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "inside spawn_blocking (run_blocking)"
+                )]
+                let acting_as = spoolframe_server::backup::owner::acts_as(&state_dir);
+                acting_as.with_context(|| format!("cannot tell who owns {}", state_dir.display()))
+            })
+            .await?
+        };
         spoolframe_server::own_relay::refuse_root_run(state_dir, acting_as)
             .map_err(anyhow::Error::msg)?;
     }
+    // The owner's ids are the process's, not a thread's: entered on the
+    // blocking pool, they hold for the whole command.
     let mut owner = match access {
-        Access::StateDir { .. } => Some(backup_cli::as_owner(state_dir)?),
+        Access::StateDir { .. } => {
+            let state_dir = state_dir.clone();
+            Some(
+                run_blocking(move || {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "inside spawn_blocking (run_blocking)"
+                    )]
+                    let owner = backup_cli::as_owner(&state_dir);
+                    owner
+                })
+                .await?,
+            )
+        }
         _ => None,
     };
     // What recovers a server, or seals its key before each start, reads
@@ -903,34 +981,76 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
                     password_stdin,
                 }),
             ..
-        }) => return backup_cli::open(&file, &directory, from(password_stdin)).map(|()| None),
+        }) => {
+            return run_blocking(move || {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "inside spawn_blocking (run_blocking)"
+                )]
+                let opened = backup_cli::open(&file, &directory, from(password_stdin));
+                opened
+            })
+            .await
+            .map(|()| None);
+        }
         Some(Command::Restore {
             file,
             replace,
             password_stdin,
         }) => {
-            let password = backup_cli::password(from(password_stdin))?;
-            let owner = owner.as_mut().expect("entered for a restore");
-            let backup = as_root(owner, || backup_cli::open_backup(&file))??;
-            backup_cli::restore(
-                backup,
-                &file,
-                password.as_bytes(),
-                state_dir,
-                replace,
-                &credential,
-            )?;
+            let mut owner = owner.take().expect("entered for a restore");
+            let state_dir = state_dir.clone();
+            // The owner moves with the work, and is left when it ends.
+            run_blocking(move || -> Result<()> {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "inside spawn_blocking (run_blocking)"
+                )]
+                let password = backup_cli::password(from(password_stdin))?;
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "inside spawn_blocking (run_blocking)"
+                )]
+                let backup = as_root(&mut owner, || backup_cli::open_backup(&file))??;
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "inside spawn_blocking (run_blocking)"
+                )]
+                let restored = backup_cli::restore(
+                    backup,
+                    &file,
+                    password.as_bytes(),
+                    &state_dir,
+                    replace,
+                    &credential,
+                );
+                restored?;
+                drop(owner);
+                Ok(())
+            })
+            .await?;
             return Ok(None);
         }
         Some(Command::Secrets {
             command: SecretsCommand::Seal,
         }) => {
-            let mode = Layers::provided_sealing(&locations)?;
+            let mode = {
+                let locations = locations.clone();
+                run_blocking(move || {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "inside spawn_blocking (run_blocking)"
+                    )]
+                    let mode = Layers::provided_sealing(&locations);
+                    mode
+                })
+                .await?
+            };
             let outcome = spoolframe_server::sealing::seal::seal(
                 state_dir,
                 &credential,
                 mode,
-                &spoolframe_server::sealing::sealer::SystemdCreds,
+                Arc::new(spoolframe_server::sealing::sealer::SystemdCreds),
             )
             .await
             .with_context(|| format!("cannot seal the secrets of {}", state_dir.display()))?;
@@ -945,28 +1065,65 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
     }
     // The provided file, as whoever runs this (root's, or the
     // operator's).
-    let provided = Layers::read_provided(&locations)?;
+    let provided = {
+        let locations = locations.clone();
+        run_blocking(move || {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "inside spawn_blocking (run_blocking)"
+            )]
+            let provided = Layers::read_provided(&locations);
+            provided
+        })
+        .await?
+    };
     // One server to a state directory, and no restore under it (RFC-012):
     // taken before the runtime layer is read, so a server never starts on
     // settings a restore then replaced, and held until the process ends.
     // A first start makes the directory, as the key did.
     let state_lock = match cli.command {
         None => {
-            spoolframe_server::files::make_private_dir(state_dir)
-                .with_context(|| format!("cannot make {}", state_dir.display()))?;
-            Some(spoolframe_server::backup::restore::lock_state(state_dir)?)
+            let state_dir = state_dir.clone();
+            Some(
+                run_blocking(move || -> Result<_> {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "inside spawn_blocking (run_blocking)"
+                    )]
+                    let made = spoolframe_server::files::make_private_dir(&state_dir);
+                    made.with_context(|| format!("cannot make {}", state_dir.display()))?;
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "inside spawn_blocking (run_blocking)"
+                    )]
+                    let lock = spoolframe_server::backup::restore::lock_state(&state_dir);
+                    Ok(lock?)
+                })
+                .await?,
+            )
         }
         Some(_) => None,
     };
     // The runtime layer is the owner's file: read as the owner; the
     // server and the admin API's clients only read it, then go back.
-    let runtime = match access {
-        Access::RootOnly => None,
-        Access::StateDir { .. } => Layers::read_runtime(state_dir)?,
-        Access::Server | Access::AdminApi | Access::None => {
-            let _owner = backup_cli::as_owner(state_dir)?;
-            Layers::read_runtime(state_dir)?
-        }
+    let runtime = {
+        let state_dir = state_dir.clone();
+        run_blocking(move || -> Result<_> {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "inside spawn_blocking (run_blocking)"
+            )]
+            let runtime = match access {
+                Access::RootOnly => None,
+                Access::StateDir { .. } => Layers::read_runtime(&state_dir)?,
+                Access::Server | Access::AdminApi | Access::None => {
+                    let _owner = backup_cli::as_owner(&state_dir)?;
+                    Layers::read_runtime(&state_dir)?
+                }
+            };
+            Ok(runtime)
+        })
+        .await?
     };
     let layers = Layers::from_parts(provided, runtime, state_dir)?;
     let config = layers.config()?;
@@ -1000,7 +1157,19 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
         Some(Command::Config {
             command: ConfigCommand::Show,
         }) => {
-            print!("{}", layers.show(&Secrets::new(state_dir)));
+            let shown = {
+                let (layers, secrets) = (layers.clone(), Secrets::new(state_dir));
+                run_blocking(move || {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "inside spawn_blocking (run_blocking)"
+                    )]
+                    let shown = layers.show(&secrets);
+                    shown
+                })
+                .await
+            };
+            print!("{shown}");
             Ok(())
         }
         Some(Command::Config {
@@ -1009,12 +1178,16 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
             let value = match (value, stdin) {
                 (Some(value), false) => value,
                 (None, true) => {
-                    let mut line = String::new();
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "BLOCKING-ON-ASYNC: async serve (main.rs) calls it"
-                    )]
-                    std::io::stdin().read_line(&mut line)?;
+                    // Standard input may be a person typing: read on the
+                    // blocking pool, not an async worker.
+                    let line = tokio::task::spawn_blocking(|| -> std::io::Result<String> {
+                        let mut line = String::new();
+                        #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
+                        std::io::stdin().read_line(&mut line)?;
+                        Ok(line)
+                    })
+                    .await
+                    .context("reading standard input panicked")??;
                     line.trim_end_matches(['\r', '\n']).to_owned()
                 }
                 _ => bail!("give the value, or --stdin"),
@@ -1066,12 +1239,49 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
                 from(password_stdin)
             };
             let file = file.expect("clap requires it without a subcommand");
-            let (password, generated) = backup_cli::new_password(from)?;
+            let mut owner = owner.take().expect("entered for a backup");
+            // The owner moves with each piece of blocking work, and back.
+            let (owner, password, generated, partial, out) = {
+                let file = file.clone();
+                run_blocking(move || -> Result<_> {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "inside spawn_blocking (run_blocking)"
+                    )]
+                    let (password, generated) = backup_cli::new_password(from)?;
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "inside spawn_blocking (run_blocking)"
+                    )]
+                    let (partial, out) = as_root(&mut owner, || backup_cli::partial(&file))??;
+                    Ok((owner, password, generated, partial, out))
+                })
+                .await?
+            };
             let shown = generated.then(|| password.clone());
-            let owner = owner.as_mut().expect("entered for a backup");
-            let (partial, out) = as_root(owner, || backup_cli::partial(&file))??;
-            let made = backup_cli::create(state_dir, &keys, out, &file, password).await?;
-            as_root(owner, || backup_cli::finish(partial, &file, &made, shown))??;
+            let made = match backup_cli::create(state_dir, &keys, out, &file, password).await {
+                Ok(made) => made,
+                Err(e) => {
+                    spoolframe_server::backup::archive::drop_off_the_workers(partial).await;
+                    return Err(e);
+                }
+            };
+            // Still the owner after, for the record in the database.
+            let (_owner, made) = {
+                let file = file.clone();
+                run_blocking(move || -> Result<_> {
+                    let mut owner = owner;
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "inside spawn_blocking (run_blocking)"
+                    )]
+                    as_root(&mut owner, || {
+                        backup_cli::finish(partial, &file, &made, shown)
+                    })??;
+                    Ok((owner, made))
+                })
+                .await?
+            };
             // Only a backup in place, its password said, counts the key
             // as saved: `auto` seals the key on that alone.
             backup_cli::record(state_dir, &made, &file).await;
@@ -1079,35 +1289,81 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
         }
         Some(Command::Identity {
             command: IdentityCommand::Phrase,
-        }) => backup_cli::identity_phrase(state_dir, &keys),
+        }) => {
+            let (state_dir, keys) = (state_dir.clone(), keys.clone());
+            run_blocking(move || {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "inside spawn_blocking (run_blocking)"
+                )]
+                let shown = backup_cli::identity_phrase(&state_dir, &keys);
+                shown
+            })
+            .await
+        }
         Some(Command::Identity {
             command: IdentityCommand::Restore { replace, stdin },
         }) => backup_cli::identity_restore(state_dir, stdin, replace, &sealed).await,
         Some(Command::Identity {
             command: IdentityCommand::New { replace },
-        }) => backup_cli::identity_new(state_dir, replace, &sealed),
+        }) => {
+            let (state_dir, sealed) = (state_dir.clone(), sealed.clone());
+            run_blocking(move || {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "inside spawn_blocking (run_blocking)"
+                )]
+                let made = backup_cli::identity_new(&state_dir, replace, &sealed);
+                made
+            })
+            .await
+        }
         // Run as root, these read (and `id` may make) the keys as the state
         // directory's owner, as the server would: a key root made there
         // would stop the next start.
         Some(Command::Id) => {
-            let key = identity::load_or_create(state_dir, &keys)?;
-            let server_id = identity::load_or_create_server_id(state_dir)?;
+            let (key, server_id) = {
+                let (state_dir, keys) = (state_dir.clone(), keys.clone());
+                run_blocking(move || -> Result<_> {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "inside spawn_blocking (run_blocking)"
+                    )]
+                    let key = identity::load_or_create(&state_dir, &keys)?;
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "inside spawn_blocking (run_blocking)"
+                    )]
+                    let server_id = identity::load_or_create_server_id(&state_dir)?;
+                    Ok((key, server_id))
+                })
+                .await?
+            };
             println!("endpoint id: {}", key.public());
             println!("server id:   {server_id}");
             Ok(())
         }
         Some(Command::Fingerprint) => {
-            println!(
-                "{}",
-                identity::fingerprint(&identity::load_or_create(state_dir, &keys)?)
-            );
+            let key = {
+                let (state_dir, keys) = (state_dir.clone(), keys.clone());
+                run_blocking(move || {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "inside spawn_blocking (run_blocking)"
+                    )]
+                    let key = identity::load_or_create(&state_dir, &keys);
+                    key
+                })
+                .await?
+            };
+            println!("{}", identity::fingerprint(&key));
             Ok(())
         }
         Some(Command::Plex {
             command: PlexCommand::CheckPaths { library },
         }) => {
             check_paths(
-                &plex(&config, &layers, state_dir, &keys)?,
+                &plex(&config, &layers, state_dir, &keys).await?,
                 library.as_deref(),
             )
             .await
@@ -1139,9 +1395,12 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
             command: MediaCommand::Probe { id },
         }) => {
             probe(
-                &plex(&config, &layers, state_dir, &keys)?,
+                &plex(&config, &layers, state_dir, &keys).await?,
                 &id,
-                Tool::new(config.media.ffprobe(), media_sandbox(&config, state_dir)?),
+                Tool::new(
+                    config.media.ffprobe(),
+                    media_sandbox(&config, state_dir).await?,
+                ),
             )
             .await
         }
@@ -1237,7 +1496,7 @@ fn from(stdin: bool) -> PasswordFrom {
 
 /// Every Plex server and library, for the commands that read them
 /// directly.
-fn plex(
+async fn plex(
     config: &ServerConfig,
     layers: &Layers,
     state_dir: &Path,
@@ -1246,7 +1505,7 @@ fn plex(
     // Nothing tells these commands of changes: they read once.
     let changes = spoolframe_plex::Changes::new();
     let secrets = Secrets::with_keys(state_dir, keys.clone());
-    match runtime::plex_catalog(config, layers, &secrets, &changes)? {
+    match runtime::plex_catalog(config, layers, &secrets, &changes).await? {
         Some(plex) => Ok(plex),
         None => bail!("this server is not set up: no Plex server is configured (plex.url)"),
     }
@@ -1257,16 +1516,18 @@ fn plex(
 /// credentials, with no GPU's device nodes: a run on a GPU is given its
 /// one card's (PGPU-05, `Transcoding`). The optimized copies, which are
 /// in the state directory unless `optimized.dir` says otherwise, are read
-/// as media (PX-37): the pool always runs.
-fn media_sandbox(config: &ServerConfig, state_dir: &Path) -> Result<Sandbox> {
+/// as media (PX-37): the pool always runs. Made on the blocking pool: it
+/// resolves paths and probes the kernel's Landlock and seccomp.
+async fn media_sandbox(config: &ServerConfig, state_dir: &Path) -> Result<Sandbox> {
     let mut hidden = vec![state_dir.to_path_buf()];
     hidden.extend(std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from));
-    let sandbox = Sandbox::new(
-        config.media.sandbox()?,
-        hidden,
-        sandbox::GpuDevices::default(),
-    )?;
-    Ok(sandbox.showing(vec![config.optimized.place(state_dir)?.dir])?)
+    let mode = config.media.sandbox()?;
+    let shown = vec![config.optimized.place(state_dir)?.dir];
+    run_blocking(move || -> Result<Sandbox> {
+        let sandbox = Sandbox::new(mode, hidden, sandbox::GpuDevices::default())?;
+        Ok(sandbox.showing(shown)?)
+    })
+    .await
 }
 
 /// Shows the media tools confined here, in this service's own sandbox
@@ -1371,11 +1632,28 @@ async fn run(
     // The master key is found once, here: every secret is opened with it.
     // A state directory a server ran in, its key gone, makes nothing: not
     // a new identity, nor a master key for one.
-    identity::refuse_lost(state_dir)?;
-    let master = Arc::new(spoolframe_server::sealing::prepare(
-        state_dir,
-        &spoolframe_server::sealing::Delivery::from_credentials_directory()?,
-    )?);
+    let master = {
+        let state_dir = state_dir.to_owned();
+        run_blocking(move || -> Result<_> {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "inside spawn_blocking (run_blocking)"
+            )]
+            identity::refuse_lost(&state_dir)?;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "inside spawn_blocking (run_blocking)"
+            )]
+            let delivery = spoolframe_server::sealing::Delivery::from_credentials_directory()?;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "inside spawn_blocking (run_blocking)"
+            )]
+            let master = spoolframe_server::sealing::prepare(&state_dir, &delivery)?;
+            Ok(Arc::new(master))
+        })
+        .await?
+    };
     let sealing = config.secrets.sealing()?;
     // Said as before the key came back from `prepare`: `Plain`, or
     // `Sealed(<what>)`, which the NixOS test reads.
@@ -1391,8 +1669,23 @@ async fn run(
     let keys = Keyring::Known(master.clone());
     let secrets = Secrets::with_keys(state_dir, keys.clone());
     // The key next: if it cannot be loaded nothing else should start.
-    let key = identity::load_or_create(state_dir, &keys)?;
-    let server_id = identity::load_or_create_server_id(state_dir)?;
+    let (key, server_id) = {
+        let (state_dir, keys) = (state_dir.to_owned(), keys.clone());
+        run_blocking(move || -> Result<_> {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "inside spawn_blocking (run_blocking)"
+            )]
+            let key = identity::load_or_create(&state_dir, &keys)?;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "inside spawn_blocking (run_blocking)"
+            )]
+            let server_id = identity::load_or_create_server_id(&state_dir)?;
+            Ok((key, server_id))
+        })
+        .await?
+    };
     let endpoint_id = key.public().to_string();
     // What a person compares with a client's screen before pinning (P1-21).
     tracing::info!(
@@ -1404,7 +1697,9 @@ async fn run(
     // What changed in Plex (RFC-007): the live catalog keeps following it
     // through each catalog that replaces this one.
     let plex_changes = spoolframe_plex::Changes::new();
-    let plex = runtime::plex_catalog(config, layers, &secrets, &plex_changes)?.map(Arc::new);
+    let plex = runtime::plex_catalog(config, layers, &secrets, &plex_changes)
+        .await?
+        .map(Arc::new);
     // One clock for the catalog and the store.
     let clock = spoolframe_server::clock::Clock::default();
     let live = Arc::new(LiveCatalog::with_clock(plex.clone(), clock.clone()));
@@ -1428,28 +1723,47 @@ async fn run(
     }
     // The caches under the state directory, whatever an older server
     // left: each cache closes its own as well.
-    spoolframe_server::files::private_dir(&state_dir.join("cache"))
+    {
+        let cache = state_dir.join("cache");
+        run_blocking(move || {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "inside spawn_blocking (run_blocking)"
+            )]
+            let made = spoolframe_server::files::private_dir(&cache);
+            made
+        })
+        .await
         .with_context(|| format!("cannot prepare the caches in {}", state_dir.display()))?;
-    let sandbox = media_sandbox(config, state_dir)?;
+    }
+    let sandbox = media_sandbox(config, state_dir).await?;
     let ffmpeg = Tool::new(config.media.ffmpeg(), sandbox.clone());
     let ffprobe = Tool::new(config.media.ffprobe(), sandbox.clone());
     check_media_sandbox(config, &ffprobe, state_dir).await?;
     // Bitmap subtitles are decoded by this binary run again, confined as
     // the tools are (finding 45). /proc/self/exe now: the program running,
-    // whatever PATH or a later upgrade says.
+    // whatever PATH or a later upgrade says; read on the blocking pool.
     let decoder = Tool::new(
-        std::env::current_exe().context("cannot find the server's own binary")?,
+        run_blocking(std::env::current_exe)
+            .await
+            .context("cannot find the server's own binary")?,
         sandbox.clone(),
     );
     // Keyframe lists that took a whole file's read, kept across restarts
     // whether or not they are read ahead.
     let keyframes_dir = state_dir.join("cache").join("keyframes");
-    let keyframes = spoolframe_media::KeyframeStore::open(&keyframes_dir).with_context(|| {
+    let keyframes = {
+        let dir = keyframes_dir.clone();
+        run_blocking(move || spoolframe_media::KeyframeStore::open(&dir)).await
+    }
+    .with_context(|| {
         format!(
             "cannot prepare the keyframe cache {}",
             keyframes_dir.display()
         )
     })?;
+    // The host's GPUs, read from sysfs on the blocking pool.
+    let host_cards = run_blocking(|| gpus::host_cards(&gpus::HostRoots::default())).await;
     let prober = Arc::new(
         Prober::new(ffprobe.clone(), Prober::DEFAULT_TIMEOUT).with_keyframe_store(keyframes),
     );
@@ -1461,36 +1775,56 @@ async fn run(
             state_dir.join("cache").join("encoder-test"),
         )
         .with_settings(config.transcode.settings(&config.experimental)?)
-        .on_host(
-            gpus::host_cards(&gpus::HostRoots::default()),
-            Path::new("/dev"),
-        ),
+        .on_host(host_cards, Path::new("/dev")),
     );
     transcode::spawn_detection(transcoding.clone());
     let limits = config.transcode.limits(state_dir)?;
     let sync_settings = config.subtitles.sync_settings(state_dir)?;
     let jobs = Arc::new(
-        Jobs::new(limits.clone(), ffmpeg.clone())
-            .with_context(|| {
-                format!(
-                    "cannot prepare the scratch directory {}",
-                    limits.scratch_dir.display()
-                )
-            })?
-            .with_own_subtitles(sync_settings.dir.clone()),
+        {
+            let (limits, ffmpeg) = (limits.clone(), ffmpeg.clone());
+            run_blocking(move || {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "inside spawn_blocking (run_blocking)"
+                )]
+                let jobs = Jobs::new(limits, ffmpeg);
+                jobs
+            })
+            .await
+        }
+        .with_context(|| {
+            format!(
+                "cannot prepare the scratch directory {}",
+                limits.scratch_dir.display()
+            )
+        })?
+        .with_own_subtitles(sync_settings.dir.clone()),
     );
     let ocr_settings = config.subtitles.ocr_settings(state_dir)?;
     // Found whatever the mode, which may be changed live.
     let ocr = Ocr::detect(&Tool::new(config.media.tesseract(), sandbox.clone())).await;
-    let subtitles = Subtitles::new(ocr, ffmpeg.clone(), ffprobe, decoder.clone(), &ocr_settings)
-        .with_context(|| {
-            format!(
-                "cannot prepare the subtitle cache {}",
-                ocr_settings.cache_dir.display()
-            )
-        })?
-        // Synced subtitles (PX-03) are converted from there.
-        .with_own_dir(sync_settings.dir.clone());
+    let subtitles = {
+        let (ffmpeg, decoder, ocr_settings) =
+            (ffmpeg.clone(), decoder.clone(), ocr_settings.clone());
+        run_blocking(move || {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "inside spawn_blocking (run_blocking)"
+            )]
+            let subtitles = Subtitles::new(ocr, ffmpeg, ffprobe, decoder, &ocr_settings);
+            subtitles
+        })
+        .await
+    }
+    .with_context(|| {
+        format!(
+            "cannot prepare the subtitle cache {}",
+            ocr_settings.cache_dir.display()
+        )
+    })?
+    // Synced subtitles (PX-03) are converted from there.
+    .with_own_dir(sync_settings.dir.clone());
     let decoder_scratch = ocr_settings.cache_dir.join("decoder-check");
     let subtitles = Arc::new(
         if ocr_settings.mode != spoolframe_server::subtitles::OcrMode::Never {
@@ -1541,8 +1875,19 @@ async fn run(
     );
     // Playlists' uploaded covers (PX-53), decoded by the same confined
     // ffmpeg, served through the artwork cache.
-    spoolframe_server::files::private_dir(&state_dir.join("images"))
+    {
+        let images = state_dir.join("images");
+        run_blocking(move || {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "inside spawn_blocking (run_blocking)"
+            )]
+            let made = spoolframe_server::files::private_dir(&images);
+            made
+        })
+        .await
         .with_context(|| format!("cannot prepare the images in {}", state_dir.display()))?;
+    }
     let covers = Arc::new(spoolframe_server::covers::Covers::new(
         state_dir,
         ffmpeg.clone(),
@@ -1587,12 +1932,20 @@ async fn run(
         Err(e) => tracing::warn!(error = %e, "cannot end the subtitle syncs left running"),
     }
     let subtitle_timings = Arc::new(
-        SubtitleTimings::new(
-            store.clone(),
-            ffmpeg.clone(),
-            Arc::new(FfmpegSpeech(ffmpeg.clone())),
-            &sync_settings,
-        )
+        {
+            let (store, ffmpeg, sync_settings) =
+                (store.clone(), ffmpeg.clone(), sync_settings.clone());
+            run_blocking(move || {
+                let speech = Arc::new(FfmpegSpeech(ffmpeg.clone()));
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "inside spawn_blocking (run_blocking)"
+                )]
+                let timings = SubtitleTimings::new(store, ffmpeg, speech, &sync_settings);
+                timings
+            })
+            .await
+        }
         .with_context(|| {
             format!(
                 "cannot prepare the synced subtitles in {}",
@@ -1604,14 +1957,26 @@ async fn run(
     // gets back what was downloaded for it.
     config.opensubtitles.warn_of_half_an_account();
     let subtitle_downloads = Arc::new(
-        SubtitleDownloads::new(
-            store.clone(),
-            catalog.clone(),
-            prober.clone(),
-            subtitle_timings.clone(),
-            sync_settings.dir.join("downloaded"),
-            config.subtitle_downloads()?,
-        )
+        {
+            let (store, catalog, prober, timings, dir, settings) = (
+                store.clone(),
+                catalog.clone(),
+                prober.clone(),
+                subtitle_timings.clone(),
+                sync_settings.dir.join("downloaded"),
+                config.subtitle_downloads()?,
+            );
+            run_blocking(move || {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "inside spawn_blocking (run_blocking)"
+                )]
+                let downloads =
+                    SubtitleDownloads::new(store, catalog, prober, timings, dir, settings);
+                downloads
+            })
+            .await
+        }
         .with_context(|| {
             format!(
                 "cannot prepare the downloaded subtitles in {}",
@@ -1982,13 +2347,22 @@ async fn run(
             federation: federation.clone(),
             downloads: Some(downloads.clone()),
             sharing: Some(sharing.clone()),
-            backups: Some(Arc::new(
-                Backups::new(state_dir, KdfParams::RECOMMENDED)
-                    .with_context(|| {
-                        format!("cannot prepare the backups in {}", state_dir.display())
-                    })?
-                    .with_sealing(master.clone(), sealing),
-            )),
+            backups: Some(Arc::new({
+                let (dir, master) = (state_dir.to_owned(), master.clone());
+                run_blocking(move || -> Result<_> {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "inside spawn_blocking (run_blocking)"
+                    )]
+                    let backups = Backups::new(&dir, KdfParams::RECOMMENDED)
+                        .with_context(|| {
+                            format!("cannot prepare the backups in {}", dir.display())
+                        })?
+                        .with_sealing(master, sealing);
+                    Ok(backups)
+                })
+                .await?
+            })),
         },
         admin_origins,
         admin_proxies,

@@ -964,6 +964,10 @@ impl std::fmt::Debug for SubtitleDownloads {
 
 impl SubtitleDownloads {
     /// Downloads kept in `dir`, set up as `settings` say.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+    )]
     pub fn new(
         store: Store,
         catalog: Arc<dyn Catalog>,
