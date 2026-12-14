@@ -537,3 +537,73 @@ async fn an_override_in_a_library_no_longer_shared_is_listed_without_its_title()
     assert_eq!(listed[0].title, None);
     server.stop().await;
 }
+
+/// `request` by `session` on `tv`, with `operation` (none: as an SDK
+/// from before these went with one).
+async fn with_operation(
+    tv: &TestClient,
+    session: &SessionId,
+    request: Request,
+    operation: Option<spoolframe_protocol::rpc::Operation>,
+) -> Response {
+    tv.wire(&spoolframe_protocol::rpc::RpcRequest {
+        envelope: spoolframe_protocol::RequestEnvelope {
+            session: Some(session.clone()),
+            request,
+        },
+        operation,
+        expected_revision: None,
+        trace: None,
+    })
+    .await
+    .reply
+    .response
+}
+
+/// A block whose answer was lost, sent again after another device
+/// unblocked the show, is answered as the first was: it does not block
+/// the show again over the later choice.
+#[tokio::test]
+async fn a_block_sent_again_does_not_undo_a_later_unblock() {
+    let (server, _pms) = server("next-up-block-retry").await;
+    let (phone, alice) = with_the_feature(&server, "alice").await;
+    let (tv, alice_tv) = with_the_feature(&server, "alice").await;
+    finish(&server, &phone, &alice, 211).await;
+    let block = Request::BlockShowFromNextUp { show: show() };
+    let operation = phone.operation();
+    let first = with_operation(&phone, &alice, block.clone(), Some(operation.clone())).await;
+    assert_eq!(first, Response::Ok(Reply::Done));
+    done(
+        &tv,
+        &alice_tv,
+        Request::UnblockShowFromNextUp { show: show() },
+    )
+    .await;
+
+    let again = with_operation(&phone, &alice, block, Some(operation)).await;
+
+    assert_eq!(again, Response::Ok(Reply::Done));
+    assert_eq!(blocked(&phone, &alice).await, Vec::new());
+    phone.close().await;
+    tv.close().await;
+    server.stop().await;
+}
+
+/// A block, an unblock and an unhide sent with no operation id, as SDKs
+/// sent them before, are still done.
+#[tokio::test]
+async fn a_choice_without_an_operation_id_is_still_done() {
+    let (server, _pms) = server("next-up-no-operation").await;
+    let (tv, alice) = with_the_feature(&server, "alice").await;
+    finish(&server, &tv, &alice, 211).await;
+    for request in [
+        Request::BlockShowFromNextUp { show: show() },
+        Request::UnblockShowFromNextUp { show: show() },
+        Request::UnhideShowFromNextUp { show: show() },
+    ] {
+        let answer = with_operation(&tv, &alice, request.clone(), None).await;
+        assert_eq!(answer, Response::Ok(Reply::Done), "{request:?}");
+    }
+    tv.close().await;
+    server.stop().await;
+}

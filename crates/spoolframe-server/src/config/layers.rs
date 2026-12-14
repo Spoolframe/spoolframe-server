@@ -676,6 +676,7 @@ impl Layers {
     /// as a file is at start.
     pub fn with_set(&self, key: &str, value: Value) -> Result<Self, SettingError> {
         self.changeable(key)?;
+        refuse_raised(key, &value)?;
         let mut changed = self.clone();
         tree::set(&mut changed.runtime, key, value);
         changed.check()?;
@@ -700,6 +701,9 @@ impl Layers {
         let mut changed = self.clone();
         for (key, value) in keys {
             self.changeable(key)?;
+            if let Some(value) = &value {
+                refuse_raised(key, value)?;
+            }
             match value {
                 Some(value) => tree::set(&mut changed.runtime, key, value),
                 None => {
@@ -1059,6 +1063,19 @@ pub fn plain_client_secret(table: &Table) -> Option<String> {
         },
         _ => None,
     })
+}
+
+/// A change of a setting that the server, given it at start, raises to
+/// its least with a warning (`previews.cache_mb`): refused as a change,
+/// so that the admin sees the least at once, and a server set this way
+/// before still starts.
+fn refuse_raised(key: &str, value: &Value) -> Result<(), SettingError> {
+    match (key, value) {
+        ("previews.cache_mb", Value::Int(mb)) => {
+            super::PreviewsConfig::check_cache_mb(*mb).map_err(SettingError::Invalid)
+        }
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]

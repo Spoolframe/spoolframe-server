@@ -2274,10 +2274,13 @@ off their Next up, not one card. Each request takes the show's id
 (`show`); an episode's card has it as `show_id`. Another kind of id is
 `invalid_input`; removing or blocking a show the server does not have
 is `not_found`. Each change answers `done` and is told to the person's
-other devices as `watch_changed` with the show's id. Every request but
-`hide_show_from_next_up` may be sent again on a new connection as it
-is; a hide goes with an operation id, and a retry is answered as the
-first was, since a hide sent later would start the run at its own time.
+other devices as `watch_changed` with the show's id. The list may be
+sent again on a new connection as it is. Each change goes with an
+operation id, and a retry is answered as the first was: a hide sent
+later would start the run at its own time, and any change sent again
+after another device's later one would undo that one. A server still
+does an unhide, a block or an unblock sent without one, as SDKs before
+0.22 sent them.
 None changes progress, watched state or Continue watching.
 
 - `hide_show_from_next_up { show }` ("Remove from Next up") removes the
@@ -3606,6 +3609,10 @@ does not use it: `subtitles.mode` says when forced subtitles show.
 SDH track). A build before `only` reads it as `accept`. `avoid` and
 `only` leave out a hash match too, and every SubDL result is plain and
 not forced.
+
+`DownloadSubtitle` goes with an operation id, and a retry is answered as
+the first was: a paired server's download asked again is counted again.
+A server still does one sent without (an SDK before 0.22).
 
 `DownloadSubtitle` names a `result` a search of the same item listed in
 the last day, and downloads it from its site; another, or one of a site

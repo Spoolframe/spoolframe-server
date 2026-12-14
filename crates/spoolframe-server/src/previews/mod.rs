@@ -311,7 +311,7 @@ impl Previews {
         settings: PreviewSettings,
         sources: PreviewSources,
     ) -> std::io::Result<Arc<Self>> {
-        let maker = Arc::new(make::Ffmpeg(sources.ffmpeg.clone()));
+        let maker = Arc::new(make::Ffmpeg::new(sources.ffmpeg.clone()));
         let default = workers::default_workers();
         tracing::info!(
             workers = settings.workers,
@@ -479,14 +479,24 @@ impl Previews {
         self.stopped.load(Ordering::SeqCst)
     }
 
+    /// Stopped, or turned off (`previews.when`): a set being made is
+    /// given up.
+    fn off(&self) -> bool {
+        self.stopped() || self.settings().when == When::Never
+    }
+
     /// Where `id`'s previews are. Not made yet, they are queued first, as
     /// for a playback: a client asks while it plays.
     pub async fn state(&self, id: &MediaId) -> Result<PreviewState, CatalogError> {
         if !has_pictures(id) {
             return Ok(PreviewState::None);
         }
-        let path = self.sources.catalog.media_path(id).await?;
+        // Off is off for sets made before too.
         let settings = self.settings();
+        if settings.when == When::Never {
+            return Ok(PreviewState::None);
+        }
+        let path = self.sources.catalog.media_path(id).await?;
         let Ok(key) = key(&path, settings.interval).await else {
             // media_path has just read it: gone since.
             return Ok(PreviewState::None);
@@ -495,7 +505,7 @@ impl Previews {
             self.shown.lock().insert(key.clone(), id.clone());
             return Ok(PreviewState::Ready { key, meta });
         }
-        if settings.when == When::Never || self.failed.lock().contains_key(&key) {
+        if self.failed.lock().contains_key(&key) {
             return Ok(PreviewState::None);
         }
         let mut queue = self.lock_queue();
@@ -512,16 +522,16 @@ impl Previews {
         if !has_pictures(id) {
             return Ok(PreviewPeek::None("only films and episodes have previews"));
         }
-        let path = self.sources.catalog.media_path(id).await?;
         let settings = self.settings();
+        if settings.when == When::Never {
+            return Ok(PreviewPeek::None("previews are off (previews.when)"));
+        }
+        let path = self.sources.catalog.media_path(id).await?;
         let Ok(key) = key(&path, settings.interval).await else {
             return Ok(PreviewPeek::None("the file could not be read"));
         };
         if let Some(meta) = self.cache.get(&key).await {
             return Ok(PreviewPeek::Ready(meta));
-        }
-        if settings.when == When::Never {
-            return Ok(PreviewPeek::None("previews are off (previews.when)"));
         }
         if self.failed.lock().contains_key(&key) {
             return Ok(PreviewPeek::None("they could not be made of this file"));
@@ -547,6 +557,9 @@ impl Previews {
     /// the same sources: a scrub fetches its sheets one after another. Its
     /// file is still looked at each time.
     pub async fn sheet(&self, key: &str, n: u32) -> Option<Vec<u8>> {
+        if self.settings().when == When::Never {
+            return None;
+        }
         let shown = self.shown.lock().get(key).cloned()?;
         let change = self.changes.lock().as_ref().map_or(0, |c| *c.borrow());
         let scope = crate::catalog::scope::key_now();
@@ -643,7 +656,8 @@ impl Previews {
             let woken = self.wake.notified();
             tokio::pin!(woken);
             woken.as_mut().enable();
-            if self.stopped.load(Ordering::SeqCst) {
+            // Turned off: the set being made is given up.
+            if self.off() {
                 return false;
             }
             let urgent = self
@@ -720,7 +734,10 @@ impl Previews {
                 );
                 Ok(())
             }
-            Err(_) if self.stopped.load(Ordering::SeqCst) => Ok(()),
+            // Given up, whatever the settings say by now (turned off and
+            // on again meanwhile): nothing of the file's.
+            Err(failure) if failure.given_up => Ok(()),
+            Err(_) if self.off() => Ok(()),
             Err(failure) => {
                 self.failures.inc();
                 // A timeout, a mount or ffmpeg away, the cache's own disk:
@@ -743,27 +760,39 @@ impl Previews {
     ) -> Result<SetMeta, Failure> {
         // The catalog's own first: Plex has made them for most files, and
         // reading them decodes nothing and reads nothing of the file.
-        let tiles = match self.sources.catalog.preview_frames(id).await {
+        let indexed = match self.sources.catalog.preview_frames(id).await {
             Ok(Some(frames)) => match pick(&frames.frames, interval) {
                 Ok(tiles) => {
                     tracing::debug!(%id, frames = frames.frames.len(), "previews from the catalog's index");
-                    tiles
+                    Some(tiles)
                 }
                 Err(e) => {
                     tracing::info!(%id, error = %e, "the catalog's previews are refused; making them");
-                    self.decoded(id, path, key, interval).await?
+                    None
                 }
             },
-            Ok(None) => self.decoded(id, path, key, interval).await?,
+            Ok(None) => None,
             Err(e) => {
                 tracing::info!(%id, error = %e, "cannot read the catalog's previews; making them");
-                self.decoded(id, path, key, interval).await?
+                None
             }
         };
-        let packed = tokio::task::spawn_blocking(move || sheets::pack(&tiles))
-            .await
-            .map_err(Failure::file)?
-            .map_err(Failure::file)?;
+        // A frame of the index that does not decode is the index's
+        // failure, not the file's: the set is made from the file then.
+        let packed = match indexed {
+            Some(tiles) => match pack_with(move || sheets::pack(tiles)).await? {
+                Ok(packed) => packed,
+                Err(e) => {
+                    tracing::info!(%id, error = %e, "the catalog's previews do not read; making them");
+                    self.decode(id, path, key, interval).await?
+                }
+            },
+            None => self.decode(id, path, key, interval).await?,
+        };
+        // Turned off while it was packed: given up, not stored.
+        if self.off() {
+            return Err(Failure::given_up());
+        }
         let meta = SetMeta {
             interval_ms: interval.as_millis() as u64,
             tile_width: packed.tile_width,
@@ -780,26 +809,15 @@ impl Previews {
         Ok(meta)
     }
 
-    /// [`Self::decode`]'s tiles, as [`pick`] gives them.
-    async fn decoded(
-        &self,
-        id: &MediaId,
-        path: &Path,
-        key: &str,
-        interval: Duration,
-    ) -> Result<Vec<Arc<[u8]>>, Failure> {
-        let tiles = self.decode(id, path, key, interval).await?;
-        Ok(tiles.into_iter().map(Arc::from).collect())
-    }
-
-    /// The tiles, decoded from the file with ffmpeg.
+    /// The tiles, decoded from the file with ffmpeg, packed into sheets
+    /// one sheet at a time as they are made.
     async fn decode(
         &self,
         id: &MediaId,
         path: &Path,
         key: &str,
         interval: Duration,
-    ) -> Result<Vec<Vec<u8>>, Failure> {
+    ) -> Result<sheets::Packed, Failure> {
         let descriptor = self
             .sources
             .prober
@@ -837,11 +855,13 @@ impl Previews {
         tokio::fs::create_dir_all(&work)
             .await
             .map_err(Failure::passing)?;
+        let mut packer = sheets::Packer::default();
         let made = make::tiles(
             self.maker.as_ref(),
             &source,
             interval,
             &work,
+            &mut packer,
             || self.go_on(id),
             &|done, total| {
                 if let Some(making) = self.lock_queue().making.get_mut(id) {
@@ -853,8 +873,22 @@ impl Previews {
         // The tiles removed, anything else in `work/<key>` kept, as at
         // start-up; on the blocking pool.
         let _ = tokio::task::spawn_blocking(move || crate::hybrid::clear_tiles(&work)).await;
-        made.map_err(Failure::tile)
+        made.map_err(Failure::tile)?;
+        // The last sheet, part full, on the blocking pool.
+        pack_with(move || packer.finish())
+            .await?
+            .map_err(Failure::file)
     }
+}
+
+/// `packing` on the blocking pool: the packing's own error apart, for the
+/// caller to say whose it is.
+async fn pack_with(
+    packing: impl FnOnce() -> Result<sheets::Packed, String> + Send + 'static,
+) -> Result<Result<sheets::Packed, String>, Failure> {
+    tokio::task::spawn_blocking(packing)
+        .await
+        .map_err(Failure::file)
 }
 
 /// Why a set was not made, and whether that is its file's.
@@ -865,6 +899,9 @@ struct Failure {
     /// or ffmpeg that would not start, the cache's own disk): tried again
     /// at the next play, not remembered in [`Previews::failed`].
     passing: bool,
+    /// Not a failure: the set was given up (previews turned off, the
+    /// server stopping), and is neither counted nor remembered.
+    given_up: bool,
 }
 
 impl Failure {
@@ -873,6 +910,7 @@ impl Failure {
         Self {
             reason: reason.to_string(),
             passing: false,
+            given_up: false,
         }
     }
 
@@ -881,13 +919,28 @@ impl Failure {
         Self {
             reason: reason.to_string(),
             passing: true,
+            given_up: false,
         }
     }
 
-    /// A tile's, as [`make::passing`] tells it.
+    /// Given up.
+    fn given_up() -> Self {
+        Self {
+            reason: format!("{}the previews stopped", make::GIVEN_UP),
+            passing: true,
+            given_up: true,
+        }
+    }
+
+    /// A tile's, as [`make::passing`] and [`make::given_up`] tell it.
     fn tile(reason: String) -> Self {
         let passing = make::passing(&reason);
-        Self { reason, passing }
+        let given_up = make::given_up(&reason);
+        Self {
+            reason,
+            passing,
+            given_up,
+        }
     }
 
     /// ffprobe's: the file's only when ffprobe ran on it and answered.
@@ -900,6 +953,7 @@ impl Failure {
         Self {
             reason: e.to_string(),
             passing,
+            given_up: false,
         }
     }
 }

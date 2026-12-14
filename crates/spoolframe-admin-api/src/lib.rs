@@ -1881,7 +1881,9 @@ pub struct SettingEntry {
     pub restart_pending: bool,
     /// When `restart_pending`, what the server runs with until it starts
     /// again (PX-22): "Now", beside `value`, "After restart". `None` there
-    /// when nothing set it then; always `None` otherwise.
+    /// when nothing set it then. Otherwise, what the server runs with when
+    /// that is not `value`: a value under a least it raises
+    /// (`previews.cache_mb` under 512), "In effect" beside it; else `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running: Option<serde_json::Value>,
     /// The built-in default, as JSON: "default 20 GiB" beside a changed

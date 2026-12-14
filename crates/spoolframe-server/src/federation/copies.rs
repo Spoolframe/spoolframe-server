@@ -143,16 +143,18 @@ impl Viewer<'_> {
             copies,
             titles,
         } = searched;
-        let title = |id: &MediaId| titles.get(id).map(|t| matched(t)).unwrap_or_default();
         results.map(|item| {
             let others = copies.get(item.id()).map_or(&[][..], Vec::as_slice);
-            let copies = self.copies(item.id(), others, &title(item.id()));
+            let title = merged_title(&titles, item.id(), others);
+            let copies = self.copies(item.id(), others, &title);
             SearchHit::new(item, copies)
         })
     }
 
-    /// Each of `searched`'s titles found on several servers with its
-    /// newest progress, whichever copy played (P8-03), in two reads.
+    /// Each of `searched`'s items with a title, with its title's newest
+    /// progress, whichever copy played (P8-03), in two reads: one found
+    /// alone here (a search of one library finds no copies) may have
+    /// been watched on a paired server's.
     pub async fn fill_titles(
         &self,
         watch: &Watch,
@@ -163,11 +165,26 @@ impl Viewer<'_> {
             copies,
             titles,
         } = searched;
-        let mut items: Vec<(&mut Item, &[String])> = crate::search::items_mut(results)
-            .filter(|item| copies.contains_key(item.id()))
+        // Each item's title as its hit has it: every copy's ids together,
+        // so progress kept under one copy's id shows on the merged hit.
+        let merged: HashMap<MediaId, Vec<String>> = crate::search::items_mut(results)
             .map(|item| {
-                let title = titles.get(item.id()).map_or(&[][..], Vec::as_slice);
-                (item, title)
+                let others = copies.get(item.id()).map_or(&[][..], Vec::as_slice);
+                let mut title = merged_title(titles, item.id(), others);
+                // The ids `matched` leaves out (a show's own) still name
+                // the item's progress.
+                for id in titles.get(item.id()).into_iter().flatten() {
+                    if !title.contains(id) {
+                        title.push(id.clone());
+                    }
+                }
+                (item.id().clone(), title)
+            })
+            .collect();
+        let mut items: Vec<(&mut Item, &[String])> = crate::search::items_mut(results)
+            .filter_map(|item| {
+                let title = merged.get(item.id()).filter(|t| !t.is_empty())?;
+                Some((item, title.as_slice()))
             })
             .collect();
         watch.fill_titles(self.principal, &mut items).await
@@ -216,7 +233,7 @@ impl Viewer<'_> {
                 .collect();
             cached.extend(
                 store
-                    .cached_episode_copies(&shows, episode.season, episode.episode)
+                    .cached_episode_copies(&shows, episode.season, episode.episode, year)
                     .await?,
             );
         }
@@ -234,6 +251,25 @@ impl Viewer<'_> {
         }
         Ok(self.copies(id, &others, &ids))
     }
+}
+
+/// The title of `id`, shown with its `others` copies: every copy's ids
+/// [`matched`] by, together, so a choice of Play from saved from one
+/// copy's page holds for the others merged with it.
+fn merged_title(
+    titles: &HashMap<MediaId, Vec<String>>,
+    id: &MediaId,
+    others: &[MediaId],
+) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for copy in std::iter::once(id).chain(others) {
+        for found in titles.get(copy).map(|t| matched(t)).unwrap_or_default() {
+            if !ids.contains(&found) {
+                ids.push(found);
+            }
+        }
+    }
+    ids
 }
 
 #[async_trait]

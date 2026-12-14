@@ -1326,7 +1326,7 @@ pub struct PreviewsConfig {
     #[ucl(default)]
     pub interval_secs: Option<u64>,
     /// The most `state_dir/cache/previews` may hold, in MiB; 4096 if left
-    /// out.
+    /// out, and at least [`Self::MIN_CACHE_MB`].
     #[ucl(default)]
     pub cache_mb: Option<u64>,
     /// The most of them kept in memory, in MiB; 64 if left out.
@@ -1341,9 +1341,49 @@ pub struct PreviewsConfig {
 impl PreviewsConfig {
     pub const DEFAULT_INTERVAL_SECS: u64 = 10;
     pub const DEFAULT_CACHE_MB: u64 = 4096;
+    /// The least `cache_mb` (review R4-10). The disk tier keeps a set
+    /// only whole in one of its blocks, a 64th of it: under 512 MiB a
+    /// block is under 8 MiB, and many films' sets fit none. Such a set is
+    /// kept in memory only, yet counted as put on disk, so the previews
+    /// made ahead stopped while the disk was empty. Measured on 377 sets
+    /// at the default 10 s, the median is 3.7 MB, nine in ten are under
+    /// 5.4 MB, and 99% fit 8 MiB; at 256 MiB, a 4 MiB block, a third did
+    /// not. A three-hour film at 10 s is 11 sheets of at most about
+    /// 600 KiB, 6.6 MiB.
+    pub const MIN_CACHE_MB: u64 = 512;
     /// A quarter of the 256 MiB the caches' memory tiers take by default:
     /// a set is read only while its film is scrubbed.
     pub const DEFAULT_MEMORY_MB: u64 = 64;
+
+    /// `cache_mb` as given, or its default.
+    fn cache_mb(&self) -> u64 {
+        self.cache_mb.unwrap_or(Self::DEFAULT_CACHE_MB)
+    }
+
+    /// `cache_mb` when it is under [`Self::MIN_CACHE_MB`], which
+    /// [`Self::settings`] then takes instead. A server whose file or
+    /// runtime settings already hold one still starts, and says so once;
+    /// a change to one is refused (`Layers::with_set`).
+    pub fn cache_mb_raised(&self) -> Option<u64> {
+        let given = self.cache_mb();
+        (given < Self::MIN_CACHE_MB).then_some(given)
+    }
+
+    /// `value` refused as a change to `previews.cache_mb` when it is under
+    /// [`Self::MIN_CACHE_MB`].
+    pub fn check_cache_mb(value: i64) -> Result<(), ConfigError> {
+        if value < Self::MIN_CACHE_MB as i64 {
+            return Err(ConfigError::Invalid {
+                key: "previews.cache_mb",
+                message: format!(
+                    "{value} MiB is too small: a film's previews would not fit a block of the \
+                     disk cache, a 64th of it; use at least {} MiB",
+                    Self::MIN_CACHE_MB
+                ),
+            });
+        }
+        Ok(())
+    }
 
     pub fn settings(&self) -> Result<PreviewSettings, ConfigError> {
         let when = match self.when.as_deref().unwrap_or("ahead") {
@@ -1377,7 +1417,7 @@ impl PreviewsConfig {
         Ok(PreviewSettings {
             when,
             interval: Duration::from_secs(interval),
-            cache_limit_bytes: self.cache_mb.unwrap_or(Self::DEFAULT_CACHE_MB) << 20,
+            cache_limit_bytes: self.cache_mb().max(Self::MIN_CACHE_MB) << 20,
             memory_limit_bytes: self.memory_mb.unwrap_or(Self::DEFAULT_MEMORY_MB) << 20,
             workers,
         })
@@ -3902,6 +3942,21 @@ mod tests {
         assert_eq!(off.threads, 2);
     }
 
+    /// R4-10: a file's previews cache under the least is raised to it,
+    /// so the server still starts, and said to be.
+    #[test]
+    fn a_previews_cache_under_the_least_is_raised_to_it() {
+        let config =
+            plex(r#"plex { url = "http://nas:32400"; } previews { cache_mb = 100; }"#).unwrap();
+        assert_eq!(
+            config.previews.settings().unwrap().cache_limit_bytes,
+            PreviewsConfig::MIN_CACHE_MB << 20
+        );
+        assert_eq!(config.previews.cache_mb_raised(), Some(100));
+        let config = plex(r#"plex { url = "http://nas:32400"; }"#).unwrap();
+        assert_eq!(config.previews.cache_mb_raised(), None);
+    }
+
     #[test]
     fn previews_are_made_ahead_every_10_s_into_4_gib_by_default() {
         let config = plex(r#"plex { url = "http://nas:32400"; }"#).unwrap();
@@ -3917,7 +3972,7 @@ mod tests {
         );
         let config = plex(
             r#"plex { url = "http://nas:32400"; }
-               previews { when = "on_play"; interval_secs = 5; cache_mb = 100; memory_mb = 16;
+               previews { when = "on_play"; interval_secs = 5; cache_mb = 600; memory_mb = 16;
                           workers = 3; }"#,
         )
         .unwrap();
@@ -3926,7 +3981,7 @@ mod tests {
             PreviewSettings {
                 when: When::OnPlay,
                 interval: Duration::from_secs(5),
-                cache_limit_bytes: 100 << 20,
+                cache_limit_bytes: 600 << 20,
                 memory_limit_bytes: 16 << 20,
                 workers: 3,
             }

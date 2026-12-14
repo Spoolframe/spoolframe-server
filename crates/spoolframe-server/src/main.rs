@@ -555,15 +555,32 @@ fn main() -> Result<()> {
         .enable_all()
         .build()
         .context("cannot start the async runtime")?;
+    // The lines logged written before main returns, by any way out, an
+    // unwinding panic's too: an error is then printed after them. An exit
+    // or an exec runs no drop, and flushes itself.
+    let _flush = FlushLog;
     let restart = runtime.block_on(serve(cli, hardened));
     // The tasks still running end here, and the media tools they ran are
     // killed with them; one stuck in a blocking call is not waited for.
     runtime.shutdown_timeout(std::time::Duration::from_secs(5));
-    match restart? {
-        None => Ok(()),
+    match restart {
+        Ok(None) | Err(_) => restart.map(|_| ()),
         // Not a success: systemd's Restart=on-failure starts it again.
-        Some(RestartMode::Supervisor) => std::process::exit(RESTART_EXIT),
-        Some(RestartMode::InPlace) => restart_in_place(exe, &args),
+        Ok(Some(RestartMode::Supervisor)) => {
+            logs::flush(logs::STOP_WAIT);
+            std::process::exit(RESTART_EXIT)
+        }
+        Ok(Some(RestartMode::InPlace)) => restart_in_place(exe, &args),
+    }
+}
+
+/// Dropped, the lines logged so far are written to stderr
+/// ([`logs::flush`]), waiting [`logs::STOP_WAIT`] at most.
+struct FlushLog;
+
+impl Drop for FlushLog {
+    fn drop(&mut self) {
+        logs::flush(logs::STOP_WAIT);
     }
 }
 
@@ -611,11 +628,18 @@ fn restart_in_place(exe: std::io::Result<PathBuf>, args: &[std::ffi::OsString]) 
                 command.arg0(arg0).args(rest);
             }
             harden::keep_across_exec(&mut command);
+            // The lines so far written before the exec replaces the
+            // process, and with it the stderr thread.
+            logs::flush(logs::STOP_WAIT);
             command.exec()
         }
-        Err(e) => e,
+        Err(e) => {
+            logs::flush(logs::STOP_WAIT);
+            e
+        }
     };
-    tracing::error!(error = %failed, "cannot run the server again in place: it has stopped");
+    // The log's thread is gone: straight to stderr, as main may.
+    eprintln!("cannot run the server again in place: it has stopped: {failed}");
     std::process::exit(1)
 }
 
@@ -792,7 +816,9 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
         .with(telemetry::spans_layer(&tracer))
         .with(filter)
         .with(logs::text_layer(
-            std::io::stderr,
+            // From a thread of its own: a task that logs never waits on
+            // stderr (review R3-7). main flushes it before it ends.
+            logs::stderr(),
             logs::colours(
                 std::io::stderr().is_terminal(),
                 std::env::var_os("NO_COLOR").as_deref(),
@@ -1855,6 +1881,14 @@ async fn run(
         },
     );
     let previews_dir = state_dir.join("cache").join("previews");
+    if let Some(given) = config.previews.cache_mb_raised() {
+        tracing::warn!(
+            given,
+            least = spoolframe_server::config::PreviewsConfig::MIN_CACHE_MB,
+            "previews.cache_mb is under its least, which is taken instead: a film's \
+             previews would not fit a block of the disk cache"
+        );
+    }
     let previews = Previews::start(
         &previews_dir,
         config.previews.settings()?,
@@ -2559,10 +2593,20 @@ fn shutdown_signal() -> Result<impl Future<Output = ()>> {
                 _ = interrupt.recv() => {}
                 _ = terminate.recv() => {}
             }
-            tracing::warn!("a second signal: stopping now, without finishing the shutdown");
+            before_a_forced_exit().await;
             std::process::exit(SECOND_SIGNAL_EXIT);
         });
     })
+}
+
+/// What is said before a second signal's exit, and the lines so far
+/// written.
+async fn before_a_forced_exit() {
+    tracing::warn!("a second signal: stopping now, without finishing the shutdown");
+    // The lines so far written first, on this worker: the blocking pool
+    // may be full of calls stuck on a mount, which is often why a second
+    // signal comes. The flush is bounded: it waits a second at most.
+    logs::flush(logs::FORCED_WAIT);
 }
 
 /// The exit status after a second SIGINT or SIGTERM: 128 + SIGINT, as a
@@ -2676,6 +2720,28 @@ fn examples(out: &mut String, what: &str, failures: &Failures) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A second signal ends the process with every blocking thread busy,
+    /// as with a stalled mount: what it does before the exit takes none.
+    #[test]
+    fn a_second_signal_s_exit_needs_no_blocking_thread() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (busy, stop) = std::sync::mpsc::channel::<()>();
+        let held = runtime.spawn_blocking(move || {
+            let _ = stop.recv();
+        });
+        let done = runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), before_a_forced_exit()).await
+        });
+        drop(busy);
+        runtime.block_on(held).unwrap();
+        assert!(done.is_ok(), "waited on the blocking pool");
+    }
 
     /// Where the sealed master key is kept is one setting for every
     /// command: the ones run as root that open it read the place `secrets

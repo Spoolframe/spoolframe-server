@@ -560,6 +560,40 @@ async fn the_catalog_s_own_index_is_used_and_the_file_is_never_decoded() {
     .await
 }
 
+/// An index one of whose frames does not decode is the index's
+/// failure: the set is made from the file, not failed for good.
+#[tokio::test]
+async fn an_index_with_a_frame_that_does_not_decode_is_made_from_the_file() {
+    crate::catalog::scope::as_server(async move {
+        let setup = setup("plex-index-corrupt", settings()).await;
+        let id = setup.film("film", 30, 0);
+        let mut frames = plex_frames(30);
+        frames.frames[5].jpeg = b"not a jpeg".to_vec();
+        setup.files.indexed.lock().insert("film".into(), frames);
+        let (_, meta) = setup.ready(&id).await;
+        assert_eq!((meta.count, meta.tile_height), (3, 180));
+    })
+    .await
+}
+
+/// Turned off, previews made before are neither offered nor served.
+#[tokio::test]
+async fn turned_off_a_set_made_before_is_not_served() {
+    crate::catalog::scope::as_server(async move {
+        let setup = setup("never-after", settings()).await;
+        let id = setup.film("film", 20, 0);
+        let (key, _) = setup.ready(&id).await;
+        assert!(setup.previews.sheet(&key, 0).await.is_some());
+        setup.previews.set_settings(PreviewSettings {
+            when: When::Never,
+            ..settings()
+        });
+        assert_eq!(setup.previews.state(&id).await.unwrap(), PreviewState::None);
+        assert!(setup.previews.sheet(&key, 0).await.is_none());
+    })
+    .await
+}
+
 #[tokio::test]
 async fn an_index_that_cannot_be_read_is_made_from_the_file() {
     crate::catalog::scope::as_server(async move {
@@ -652,12 +686,19 @@ async fn previews_made_ahead_stop_when_the_cache_is_full_and_a_play_still_gets_i
             "ahead-full",
             PreviewSettings {
                 when: When::Ahead,
-                // Room for one set, and not a byte more.
-                cache_limit_bytes: 1,
+                cache_limit_bytes: 8 << 20,
                 ..settings()
             },
         )
         .await;
+        // Full: a set of about the usual size takes the rest of it. A set
+        // too large for a disk block is not counted, so a test's sets
+        // would never fill it on their own.
+        setup
+            .previews
+            .cache
+            .filled_as((8 << 20) - (64 << 10), 1)
+            .await;
         let a = setup.film("a", 20, 0);
         let b = setup.film("b", 20, 0);
         setup.previews.ahead([a.clone(), b.clone()]);
@@ -679,14 +720,14 @@ async fn previews_made_ahead_stop_when_the_cache_is_full_and_a_play_still_gets_i
         };
         let (key_a, key_b) = (set("a").await, set("b").await);
         assert!(
-            setup.previews.cache.get(&key_a).await.is_some(),
-            "a was made ahead"
+            setup.previews.cache.get(&key_a).await.is_none(),
+            "a was made ahead into a full cache"
         );
         assert!(
             setup.previews.cache.get(&key_b).await.is_none(),
-            "b was made ahead, evicting a"
+            "b was made ahead into a full cache"
         );
-        // b is played: made, though it evicts a.
+        // b is played: made, though the cache is full.
         setup.previews.played(&b);
         setup.ready(&b).await;
     })
@@ -1030,6 +1071,47 @@ async fn a_set_that_timed_out_is_made_again_at_the_next_play() {
             assert!(std::time::Instant::now() < deadline);
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        setup.previews.played(&id);
+        setup.ready(&id).await;
+    })
+    .await
+}
+
+/// A set given up (previews turned off, then on again before the make
+/// heard of it) is not counted or remembered as failed: the next play
+/// makes it. A failure of the file's would be remembered.
+#[tokio::test]
+async fn a_set_given_up_is_made_at_the_next_play_not_remembered_as_failed() {
+    crate::catalog::scope::as_server(async move {
+        struct GivenUpOnce(std::sync::atomic::AtomicBool);
+        #[async_trait]
+        impl make::MakeTile for GivenUpOnce {
+            async fn tile(
+                &self,
+                _: &make::Source,
+                _: bool,
+                _: Duration,
+                _: &Path,
+            ) -> Result<Option<Vec<u8>>, String> {
+                if !self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    return Err("given up: the previews stopped".into());
+                }
+                Ok(Some(sheets::tests::tile(320, 180, 128)))
+            }
+        }
+        let maker = Arc::new(GivenUpOnce(Default::default()));
+        let setup = setup_making("given-up", settings(), "ffmpeg", Some(maker.clone()), None).await;
+        let id = setup.film("a", 30, 0);
+        setup.previews.played(&id);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !maker.0.load(std::sync::atomic::Ordering::SeqCst)
+            || setup.previews.lock_queue().making.contains_key(&id)
+        {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(setup.previews.counts().failed, 0);
+        assert!(setup.previews.failed.lock().is_empty());
         setup.previews.played(&id);
         setup.ready(&id).await;
     })

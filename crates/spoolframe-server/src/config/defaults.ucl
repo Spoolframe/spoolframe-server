@@ -581,7 +581,9 @@ previews {
   interval_secs = 10;
   # The most the previews under the state directory's cache/previews may
   # take, in MiB; the oldest made go first. A two-hour film's are a few
-  # MiB. A change applies at restart, and empties the cache.
+  # MiB. At least 512: the disk keeps a film's whole in a 64th of it, and
+  # a smaller value is taken as 512, with a warning. A change applies at
+  # restart, and empties the cache.
   cache_mb = 4096;
   # The previews kept in memory as well, the films scrubbed last.
   memory_mb = 64;

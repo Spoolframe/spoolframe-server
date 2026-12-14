@@ -1046,12 +1046,14 @@ impl Store {
 
     /// The available episodes of live pairs numbered `episode` of season
     /// `season` of a show with one of `show_ids`: an episode's copies by
-    /// its show's ids, season and number (P8-05), by origin.
+    /// its show's ids, season and number (P8-05), by origin. Aired in
+    /// `year` when both it and the copy have one, as a search merges them.
     pub async fn cached_episode_copies(
         &self,
         show_ids: &[String],
         season: u32,
         episode: u32,
+        year: Option<u16>,
     ) -> Result<Vec<(String, String)>, StoreError> {
         if show_ids.is_empty() {
             return Ok(Vec::new());
@@ -1063,12 +1065,14 @@ impl Store {
              WHERE e.external_id IN (SELECT value FROM json_each(?1)) \
                AND i.kind = 'episode' AND i.unavailable = 0 AND i.position = ?3 \
                AND json_extract(i.body, '$.parent_index') = ?2 \
+               AND (?4 IS NULL OR i.year IS NULL OR i.year = ?4) \
                AND i.origin IN (SELECT server_id FROM federation_peers WHERE revoked_at IS NULL) \
              ORDER BY i.origin, i.item",
         )
         .bind(serde_json::to_string(show_ids).expect("strings serialize"))
         .bind(season)
         .bind(episode)
+        .bind(year)
         .fetch_all(&self.pool)
         .await?)
     }
@@ -1831,6 +1835,57 @@ pub(super) mod tests {
             ]
         );
         assert!(store.evict_cached_files(lower).await.unwrap().is_empty());
+    }
+
+    /// An episode's copies by its show's ids and numbers are of its air
+    /// year when both have one, as a search merges them: another
+    /// edition's same-numbered episode is not one.
+    #[tokio::test]
+    async fn an_episode_s_copies_are_of_its_year() {
+        let (store, peer) = paired("fed-cache-episode-year").await;
+        movies(&store, &peer).await;
+        let show = |key: &str| RemoteItem {
+            kind: RemoteKind::Show,
+            id: format!("plex:show:{key}"),
+            external_ids: vec!["tvdb://7".into()],
+            ..film(key, "Show")
+        };
+        let episode = |key: &str, show: &str, year: u16| RemoteItem {
+            kind: RemoteKind::Episode,
+            id: format!("plex:episode:{key}"),
+            grandparent: Some(format!("plex:show:{show}")),
+            parent_index: Some(1),
+            index: Some(2),
+            year: Some(year),
+            external_ids: Vec::new(),
+            ..film(key, "Pilot")
+        };
+        synced(
+            &store,
+            &peer,
+            "c1",
+            &[
+                show("70").hashed(),
+                show("71").hashed(),
+                episode("1", "70", 2008).hashed(),
+                episode("2", "71", 2011).hashed(),
+            ],
+            &[],
+            true,
+        )
+        .await;
+        let shows = ["tvdb://7".to_owned()];
+        let found = store
+            .cached_episode_copies(&shows, 1, 2, Some(2008))
+            .await
+            .unwrap();
+        let items: Vec<&str> = found.iter().map(|(_, item)| item.as_str()).collect();
+        assert_eq!(items, ["plex:episode:1"]);
+        let any = store
+            .cached_episode_copies(&shows, 1, 2, None)
+            .await
+            .unwrap();
+        assert_eq!(any.len(), 2);
     }
 
     /// A title is found by any part of it, in any case, the ones it

@@ -57,6 +57,38 @@ pub fn server_wait(request: &Request) -> Duration {
     }
 }
 
+/// The requests [`retry_safe`] was true of before 0.22, which take an
+/// operation id since: a server takes them without one too, as SDKs
+/// before it sent them, and does them as it did then.
+pub fn op_id_since_0_22(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::UnhideShowFromNextUp { .. }
+            | Request::BlockShowFromNextUp { .. }
+            | Request::UnblockShowFromNextUp { .. }
+            | Request::DownloadSubtitle { .. }
+    )
+}
+
+/// Whether a server of `server_version` (its Hello's) answers a request
+/// sent again with its operation id as it answered the first. Every
+/// server does, but for the requests [`retry_safe`] was true of before
+/// 0.22, which took an operation id then: a server before 0.22 takes such
+/// a request as safe to do again, whatever its id, and does it again. So
+/// a client sends those again only to a 0.22 server or later.
+pub fn server_replays(request: &Request, server_version: &str) -> bool {
+    if !op_id_since_0_22(request) {
+        return true;
+    }
+    let mut parts = server_version
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|part| part.parse::<u64>().ok());
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(major), Some(minor)) => (major, minor) >= (0, 22),
+        _ => false,
+    }
+}
+
 /// Whether `request` may be sent a second time, on a new connection, when
 /// the first one died before it was answered. Reads and idempotent connection
 /// setup are safe:
@@ -81,11 +113,6 @@ pub fn retry_safe(request: &Request) -> bool {
         | Request::ShowEpisodes { .. }
         // Sets the order to a value: twice is once.
         | Request::SetEpisodeOrder { .. }
-        // Each sets whether a show is off Next up: sent again, it sets the
-        // same.
-        | Request::UnhideShowFromNextUp { .. }
-        | Request::BlockShowFromNextUp { .. }
-        | Request::UnblockShowFromNextUp { .. }
         | Request::ShowsBlockedFromNextUp
         | Request::Search(_)
         | Request::PersonItems { .. }
@@ -145,11 +172,8 @@ pub fn retry_safe(request: &Request) -> bool {
         | Request::SyncSubtitle { .. }
         | Request::UseOriginalSubtitleTiming { .. }
         | Request::SetSubtitleOffset { .. }
-        // A search is a read; the same result is never downloaded
-        // twice (the second gets the first's track); a download removed
-        // twice is removed once.
+        // A search is a read; a download removed twice is removed once.
         | Request::SearchSubtitles { .. }
-        | Request::DownloadSubtitle { .. }
         | Request::RemoveSubtitleDownload { .. }
         // Reads; the same request prepared twice is one download,
         // under one id; a download cancelled twice is cancelled once (the
@@ -278,6 +302,20 @@ pub fn retry_safe(request: &Request) -> bool {
         // run. It goes with an operation id, and the server replays the
         // first answer to a retry.
         | Request::HideShowFromNextUp { .. }
+        // Each sets whether a show is off Next up, but sent again after
+        // another device set the other way, it would undo that device's
+        // choice. Each goes with an operation id, and a retry is answered
+        // as the first was. (A server takes them without one too, as
+        // SDKs before this sent them.)
+        | Request::UnhideShowFromNextUp { .. }
+        | Request::BlockShowFromNextUp { .. }
+        | Request::UnblockShowFromNextUp { .. }
+        // The same result is never downloaded twice (the second gets the
+        // first's track), but a paired server's download asked again is
+        // counted against its day again. It goes with an operation id,
+        // and a retry is answered as the first was. (A server takes it
+        // without one too, as SDKs before this sent it.)
+        | Request::DownloadSubtitle { .. }
         | Request::Unknown => false,
     }
 }

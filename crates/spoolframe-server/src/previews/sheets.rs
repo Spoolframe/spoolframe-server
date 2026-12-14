@@ -4,6 +4,7 @@
 //! rest of it is black.
 
 use std::io::Cursor;
+use std::sync::Arc;
 
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
@@ -52,38 +53,82 @@ fn decode(bytes: &[u8]) -> image::ImageResult<image::DynamicImage> {
     reader.decode()
 }
 
-/// `tiles` (encoded images, in time order) packed into sheets. Every tile
-/// takes the first one's size: they are frames of one film, and one that
-/// differs (a part in another aspect ratio) is scaled to fit. A tile that
-/// is the same bytes as the one before it (an index with fewer frames
-/// than tiles) is decoded once.
-pub fn pack<T: AsRef<[u8]>>(tiles: &[T]) -> Result<Packed, String> {
-    let first = tiles.first().ok_or("no tiles")?;
-    let first = decode(first.as_ref()).map_err(|e| format!("tile 0: {e}"))?;
-    let (tile_width, tile_height) = (first.width(), first.height());
-    if tile_width == 0 || tile_height == 0 {
-        return Err("tile 0 is empty".into());
+/// `tiles` (encoded images, in time order) packed into sheets: a
+/// [`Packer`] given every tile, for tiles that are all in memory already
+/// (a catalog's index).
+pub fn pack(tiles: impl IntoIterator<Item = Arc<[u8]>>) -> Result<Packed, String> {
+    let mut packer = Packer::default();
+    for tile in tiles {
+        if packer.push(tile) {
+            packer.pack_sheet()?;
+        }
     }
-    // Every sheet is ten by ten of these (PX-09 finding 26): the height is
-    // the film's own shape, which a crafted file sets.
-    if tile_width > TILE_WIDTH || tile_height > 2 * tile_width {
-        return Err(format!(
-            "tile 0 is {tile_width}×{tile_height}: no film is that shape"
-        ));
+    packer.finish()
+}
+
+/// Tiles (encoded images, in time order) packed into sheets one sheet at
+/// a time: [`Self::push`] holds at most a sheet's tiles, which
+/// [`Self::pack_sheet`] encodes into a sheet and drops. So making a set
+/// holds a sheet's tiles and the sheets made so far, not every tile of
+/// the film: a 12-hour film at one second is 43,200 tiles, near a GB of
+/// JPEGs, and its sheets a fraction of that (review R4-9).
+///
+/// Every tile takes the first one's size: they are frames of one film,
+/// and one that differs (a part in another aspect ratio) is scaled to
+/// fit. A tile that is the same bytes as the one before it (an index with
+/// fewer frames than tiles, a time with no frame) is decoded once.
+#[derive(Default)]
+pub struct Packer {
+    /// The first tile's size, once it is decoded.
+    size: Option<(u32, u32)>,
+    /// Tiles not packed yet: at most [`PER_SHEET`].
+    pending: Vec<Arc<[u8]>>,
+    /// The last tile decoded, held so that its bytes are not freed and
+    /// another tile's taken for them.
+    last: Option<(Arc<[u8]>, RgbImage)>,
+    sheets: Vec<Vec<u8>>,
+    /// Tiles pushed, over every sheet.
+    count: u32,
+    /// The most tiles [`Self::pending`] held at once.
+    #[cfg(test)]
+    held_most: usize,
+}
+
+impl Packer {
+    /// `tile` added; `true` when a sheet's tiles are held, for
+    /// [`Self::pack_sheet`] before the next push.
+    pub fn push(&mut self, tile: Arc<[u8]>) -> bool {
+        debug_assert!(
+            self.pending.len() < PER_SHEET as usize,
+            "a full sheet not packed"
+        );
+        self.pending.push(tile);
+        self.count += 1;
+        #[cfg(test)]
+        {
+            self.held_most = self.held_most.max(self.pending.len());
+        }
+        self.pending.len() == PER_SHEET as usize
     }
-    let mut sheets = Vec::new();
-    // The last tile decoded, and where its bytes are.
-    let mut last: Option<(*const u8, usize, RgbImage)> = None;
-    for (n, chunk) in tiles.chunks(PER_SHEET as usize).enumerate() {
+
+    /// The tiles held packed into the next sheet; the last sheet, when
+    /// they are fewer than a sheet's, black past them.
+    pub fn pack_sheet(&mut self) -> Result<(), String> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let (tile_width, tile_height) = self.size()?;
+        let n = self.sheets.len();
+        let first_at = n * PER_SHEET as usize;
         let mut sheet = RgbImage::new(tile_width * COLUMNS, tile_height * ROWS);
-        for (i, bytes) in chunk.iter().enumerate() {
-            let at = n * PER_SHEET as usize + i;
-            let bytes = bytes.as_ref();
-            let same = last
+        for (i, bytes) in std::mem::take(&mut self.pending).into_iter().enumerate() {
+            let at = first_at + i;
+            let same = self
+                .last
                 .as_ref()
-                .is_some_and(|(ptr, len, _)| *ptr == bytes.as_ptr() && *len == bytes.len());
+                .is_some_and(|(last, _)| Arc::ptr_eq(last, &bytes));
             if !same {
-                let mut tile = decode(bytes)
+                let mut tile = decode(&bytes)
                     .map_err(|e| format!("tile {at}: {e}"))?
                     .to_rgb8();
                 if tile.dimensions() != (tile_width, tile_height) {
@@ -94,9 +139,9 @@ pub fn pack<T: AsRef<[u8]>>(tiles: &[T]) -> Result<Packed, String> {
                         FilterType::Triangle,
                     );
                 }
-                last = Some((bytes.as_ptr(), bytes.len(), tile));
+                self.last = Some((bytes, tile));
             }
-            let tile = &last.as_ref().expect("decoded above").2;
+            let tile = &self.last.as_ref().expect("decoded above").1;
             let i = i as u32;
             sheet
                 .copy_from(
@@ -110,14 +155,53 @@ pub fn pack<T: AsRef<[u8]>>(tiles: &[T]) -> Result<Packed, String> {
         JpegEncoder::new_with_quality(&mut out, QUALITY)
             .encode_image(&sheet)
             .map_err(|e| format!("sheet {n}: {e}"))?;
-        sheets.push(out.into_inner());
+        self.sheets.push(out.into_inner());
+        Ok(())
     }
-    Ok(Packed {
-        tile_width,
-        tile_height,
-        count: tiles.len() as u32,
-        sheets,
-    })
+
+    /// Every sheet, the tiles still held packed into the last.
+    pub fn finish(mut self) -> Result<Packed, String> {
+        if self.count == 0 {
+            return Err("no tiles".into());
+        }
+        self.pack_sheet()?;
+        let (tile_width, tile_height) = self.size()?;
+        Ok(Packed {
+            tile_width,
+            tile_height,
+            count: self.count,
+            sheets: self.sheets,
+        })
+    }
+
+    /// The most tiles held at once, unpacked.
+    #[cfg(test)]
+    pub fn held_most(&self) -> usize {
+        self.held_most
+    }
+
+    /// Every tile's size: the first's, decoded when the first sheet is
+    /// packed.
+    fn size(&mut self) -> Result<(u32, u32), String> {
+        if let Some(size) = self.size {
+            return Ok(size);
+        }
+        let first = self.pending.first().ok_or("no tiles")?;
+        let first = decode(first).map_err(|e| format!("tile 0: {e}"))?;
+        let (tile_width, tile_height) = (first.width(), first.height());
+        if tile_width == 0 || tile_height == 0 {
+            return Err("tile 0 is empty".into());
+        }
+        // Every sheet is ten by ten of these (PX-09 finding 26): the height is
+        // the film's own shape, which a crafted file sets.
+        if tile_width > TILE_WIDTH || tile_height > 2 * tile_width {
+            return Err(format!(
+                "tile 0 is {tile_width}×{tile_height}: no film is that shape"
+            ));
+        }
+        self.size = Some((tile_width, tile_height));
+        Ok((tile_width, tile_height))
+    }
 }
 
 #[cfg(test)]
@@ -135,8 +219,13 @@ pub(crate) mod tests {
         out.into_inner()
     }
 
+    /// Tiles as [`pack`] takes them, each its own bytes.
+    pub(crate) fn arcs(tiles: &[Vec<u8>]) -> Vec<Arc<[u8]>> {
+        tiles.iter().map(|t| Arc::from(t.as_slice())).collect()
+    }
+
     /// The mean grey of tile `i` of a sheet.
-    fn grey_at(sheet: &[u8], i: u32, width: u32, height: u32) -> u8 {
+    pub(crate) fn grey_at(sheet: &[u8], i: u32, width: u32, height: u32) -> u8 {
         let sheet = image::load_from_memory(sheet).unwrap().to_rgb8();
         let (x, y) = ((i % COLUMNS) * width, (i / COLUMNS) * height);
         let sum: u64 = (0..height)
@@ -152,7 +241,7 @@ pub(crate) mod tests {
         let tiles: Vec<_> = (0..150)
             .map(|i| tile(32, 18, (i % 2) as u8 * 200))
             .collect();
-        let packed = pack(&tiles).unwrap();
+        let packed = pack(arcs(&tiles)).unwrap();
         assert_eq!((packed.tile_width, packed.tile_height), (32, 18));
         assert_eq!(packed.count, 150);
         assert_eq!(packed.sheets.len(), 2);
@@ -167,7 +256,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_tile_of_another_size_is_scaled_to_the_first() {
-        let packed = pack(&[tile(32, 18, 0), tile(64, 48, 255)]).unwrap();
+        let packed = pack(arcs(&[tile(32, 18, 0), tile(64, 48, 255)])).unwrap();
         assert_eq!((packed.tile_width, packed.tile_height), (32, 18));
         assert!(grey_at(&packed.sheets[0], 1, 32, 18) > 230);
     }
@@ -178,10 +267,10 @@ pub(crate) mod tests {
     /// [`TILE_WIDTH`] wide and twice as tall as it is wide.
     #[test]
     fn a_first_tile_of_no_film_s_shape_is_refused() {
-        assert!(pack(&[tile(32, 4000, 0)]).is_err());
-        assert!(pack(&[tile(4000, 18, 0)]).is_err());
+        assert!(pack(arcs(&[tile(32, 4000, 0)])).is_err());
+        assert!(pack(arcs(&[tile(4000, 18, 0)])).is_err());
         // A portrait film, half as wide as it is tall, is still one.
-        assert!(pack(&[tile(32, 64, 0)]).is_ok());
+        assert!(pack(arcs(&[tile(32, 64, 0)])).is_ok());
     }
 
     /// Every tile is decoded under limits, not only the first: a later
@@ -189,12 +278,12 @@ pub(crate) mod tests {
     #[test]
     fn a_later_tile_past_the_limits_is_refused() {
         let tiles = [tile(320, 180, 0), tile(TILE_MOST_SIDE + 1, 1, 0)];
-        let err = pack(&tiles).unwrap_err();
+        let err = pack(arcs(&tiles)).unwrap_err();
         assert!(err.starts_with("tile 1:"), "{err}");
     }
 
     #[test]
     fn no_tiles_is_an_error() {
-        assert!(pack::<Vec<u8>>(&[]).is_err());
+        assert!(pack([]).is_err());
     }
 }

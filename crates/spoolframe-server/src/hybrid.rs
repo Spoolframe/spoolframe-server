@@ -49,6 +49,12 @@ impl Tiers {
         (self.disk() / BLOCKS).clamp(LEAST_BLOCK, largest.max(LEAST_BLOCK))
     }
 
+    /// The block [`open`] lays the disk tier out in for entries of up to
+    /// `largest`: the largest entry it keeps on disk.
+    pub(crate) fn disk_block(&self, largest: u64) -> u64 {
+        self.block(largest.min(MOST_BLOCK))
+    }
+
     /// The memory tier's shards, each a share of it locked on its own: up
     /// to 8, as many as still hold the `largest` entry each (one larger
     /// than its share is not kept in memory).
@@ -96,7 +102,7 @@ where
     K: StorageKey + Clone,
     V: StorageValue,
 {
-    let block = options.tiers.block(options.largest.min(MOST_BLOCK));
+    let block = options.tiers.disk_block(options.largest);
     let disk = options.tiers.disk();
     let layout = format!("store 1, foyer 0.22, disk {disk}, block {block}\n");
     let prepared = {

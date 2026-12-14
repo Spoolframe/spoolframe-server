@@ -626,6 +626,8 @@ fn FieldRow(field: SchemaField) -> Element {
                                 format!("Now: {now} · After restart: {after}")
                             }
                         }
+                    } else if let Some(running) = entry.running.as_ref() {
+                        span { class: "note", "In effect: {settings_marks::shown(key, running)}" }
                     } else {
                         span { class: "note", "Applies after a restart" }
                     }

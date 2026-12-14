@@ -11,14 +11,18 @@
 //! Every run is at the lowest CPU and I/O priority (nice 19, the idle I/O
 //! class), so a playback, or its conversion, never waits on it.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
+
+use parking_lot::Mutex;
 
 use spoolframe_media::encoders::{Hardware, hwaccel_args};
 use spoolframe_media::sandbox::{GpuUse, Jail, Limits, Tool, low_priority, spawn_off_thread};
 
-use super::sheets::TILE_WIDTH;
+use super::sheets::{Packer, TILE_WIDTH};
 use crate::encode::args::TONE_MAP;
 
 /// How long one tile may take before it counts as failed: a seek in a
@@ -33,6 +37,35 @@ const TOOK_OVER: &str = "ffmpeg took over ";
 /// pipe, or the tile in the work directory.
 const CANNOT_READ: &str = "cannot read the tile ";
 
+/// The most of a tile's ffmpeg's error output kept: its last lines, which
+/// say why it failed.
+const STDERR_TAIL: usize = 16 << 10;
+
+/// The last `keep` bytes `from` gives, read to its end: what came before
+/// is dropped as it comes.
+async fn tail(from: Option<impl tokio::io::AsyncRead + Unpin>, keep: usize) -> Vec<u8> {
+    use tokio::io::AsyncReadExt as _;
+    let Some(mut from) = from else {
+        return Vec::new();
+    };
+    let mut kept = Vec::new();
+    let mut chunk = vec![0u8; 8 << 10];
+    while let Ok(n) = from.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        kept.extend_from_slice(&chunk[..n]);
+        if kept.len() > keep {
+            kept.drain(..kept.len() - keep);
+        }
+    }
+    kept
+}
+
+/// How a set's error begins when it was given up (previews turned off, or
+/// the server stopping) rather than failed.
+pub(super) const GIVEN_UP: &str = "given up: ";
+
 /// Whether a set failed for the moment (ffmpeg could not start, a tile
 /// timed out on a slow mount, the work directory could not be read), not
 /// for its file: it is tried again at the next play rather than
@@ -41,6 +74,13 @@ pub fn passing(reason: &str) -> bool {
     [CANNOT_RUN, TOOK_OVER, CANNOT_READ]
         .iter()
         .any(|prefix| reason.starts_with(prefix))
+}
+
+/// Whether a set was given up rather than failed ([`tiles`]'s `go_on`
+/// said no): nothing of its file's, whatever the settings are by the
+/// time it is told.
+pub fn given_up(reason: &str) -> bool {
+    reason.starts_with(GIVEN_UP)
 }
 
 /// What ffmpeg says when its one frame never came.
@@ -127,7 +167,46 @@ pub trait MakeTile: Send + Sync {
 
 /// Tiles made by this ffmpeg.
 #[derive(Debug, Clone)]
-pub struct Ffmpeg(pub Tool);
+pub struct Ffmpeg {
+    tool: Tool,
+    /// The files a tile's launch is opening now, on the blocking pool. A
+    /// launch outlives its tile's deadline when the open stalls on a
+    /// mount, and holds its blocking thread until the mount answers: one
+    /// such per file, not one per play.
+    launching: Arc<Mutex<HashSet<PathBuf>>>,
+}
+
+impl Ffmpeg {
+    pub fn new(tool: Tool) -> Self {
+        Self {
+            tool,
+            launching: Arc::default(),
+        }
+    }
+}
+
+/// A file's tile launch, from before it opens the file until its launch
+/// ends, whether or not anything still waits for it.
+struct Launching {
+    launching: Arc<Mutex<HashSet<PathBuf>>>,
+    input: PathBuf,
+}
+
+impl Launching {
+    /// `None` while a launch for `input` has not ended yet.
+    fn begin(launching: &Arc<Mutex<HashSet<PathBuf>>>, input: &Path) -> Option<Self> {
+        launching.lock().insert(input.to_owned()).then(|| Self {
+            launching: launching.clone(),
+            input: input.to_owned(),
+        })
+    }
+}
+
+impl Drop for Launching {
+    fn drop(&mut self) {
+        self.launching.lock().remove(&self.input);
+    }
+}
 
 #[async_trait::async_trait]
 impl MakeTile for Ffmpeg {
@@ -138,24 +217,33 @@ impl MakeTile for Ffmpeg {
         at: Duration,
         out: &Path,
     ) -> Result<Option<Vec<u8>>, String> {
-        tile(&self.0, source, hardware, at, out).await
+        let launching = Launching::begin(&self.launching, &source.input).ok_or_else(|| {
+            format!(
+                "{TOOK_OVER}{TILE_TIMEOUT:?} before, and that tile's launch has not ended: \
+                 the file is not opened again until it does"
+            )
+        })?;
+        tile(&self.tool, source, hardware, at, out, launching).await
     }
 }
 
-/// Make every tile of `source`, telling `done` how many are made. Before
-/// each tile `go_on` is awaited: it may hold the work back (previews
-/// made ahead wait while an encode runs, P3-13), keeping the tiles made
-/// so far, and `false` gives the file up. A tile whose seek finds no
-/// frame repeats the one before it, and at the end is left out; a
-/// failure with none before is the film's.
+/// Make every tile of `source` into `packer`, telling `done` how many are
+/// made. Each sheet is packed (on the blocking pool) as soon as its tiles
+/// are made, and its tiles dropped: the tiles of a whole film are never
+/// held at once (review R4-9). Before each tile `go_on` is awaited: it
+/// may hold the work back (previews made ahead wait while an encode runs,
+/// P3-13), keeping the tiles made so far, and `false` gives the file up.
+/// A tile whose seek finds no frame repeats the one before it, and at the
+/// end is left out; a failure with none before is the film's.
 pub async fn tiles<F, G>(
     maker: &dyn MakeTile,
     source: &Source,
     interval: Duration,
     work: &Path,
+    packer: &mut Packer,
     go_on: G,
     done: &(dyn Fn(usize, usize) + Send + Sync),
-) -> Result<Vec<Vec<u8>>, String>
+) -> Result<(), String>
 where
     G: Fn() -> F,
     F: Future<Output = bool>,
@@ -170,12 +258,14 @@ where
     }
     let times = times(source.duration, interval);
     let mut hardware = source.hardware.is_some();
-    let mut tiles: Vec<Vec<u8>> = Vec::with_capacity(times.len());
-    // How many tiles there are up to the last real picture.
-    let mut real = 0;
+    // The last real picture, and how many times with no frame came after
+    // it: they repeat it once a picture follows them, and are left out
+    // if none does.
+    let mut last: Option<Arc<[u8]>> = None;
+    let mut repeats = 0usize;
     for (i, at) in times.iter().enumerate() {
         if !go_on().await {
-            return Err("stopped".into());
+            return Err(format!("{GIVEN_UP}the previews stopped"));
         }
         let out = work.join(format!("{i}.jpg"));
         let mut made = maker.tile(source, hardware, *at, &out).await;
@@ -186,14 +276,24 @@ where
                 "hardware decoding fails for previews; going on in software"
             );
             hardware = false;
-            made = maker.tile(source, false, *at, &out).await;
+            // A path of its own: the first attempt's late I/O, if it timed
+            // out, never meets this one's.
+            let again = work.join(format!("{i}-sw.jpg"));
+            made = maker.tile(source, false, *at, &again).await;
+            let _ = tokio::fs::remove_file(&again).await;
         }
-        match (made, tiles.last()) {
+        match (made, &last) {
             (Ok(Some(bytes)), _) => {
-                tiles.push(bytes);
-                real = tiles.len();
+                if let Some(before) = &last {
+                    for _ in 0..std::mem::take(&mut repeats) {
+                        add(packer, before.clone()).await?;
+                    }
+                }
+                let bytes: Arc<[u8]> = bytes.into();
+                add(packer, bytes.clone()).await?;
+                last = Some(bytes);
             }
-            (Ok(None), Some(before)) => tiles.push(before.clone()),
+            (Ok(None), Some(_)) => repeats += 1,
             (Ok(None), None) => return Err(format!("no frame at {at:?}")),
             (Err(e), _) => return Err(e),
         }
@@ -201,18 +301,54 @@ where
         done(i + 1, times.len());
     }
     // No picture at the end (the sound goes on past it) is no tile: a
-    // time past the last one shows the last.
-    tiles.truncate(real);
-    Ok(tiles)
+    // time past the last one shows the last. The repeats still counted
+    // are left out.
+    Ok(())
 }
 
-/// One tile: its JPEG, or `None` when ffmpeg found no frame there.
+/// `tile` given to `packer`, and the sheet it fills packed on the
+/// blocking pool.
+async fn add(packer: &mut Packer, tile: Arc<[u8]>) -> Result<(), String> {
+    if !packer.push(tile) {
+        return Ok(());
+    }
+    let mut taken = std::mem::take(packer);
+    let (back, packed) = tokio::task::spawn_blocking(move || {
+        let packed = taken.pack_sheet();
+        (taken, packed)
+    })
+    .await
+    .map_err(|e| format!("packing a sheet: {e}"))?;
+    *packer = back;
+    packed
+}
+
+/// One tile: its JPEG, or `None` when ffmpeg found no frame there. All of
+/// it is within [`TILE_TIMEOUT`]: the old tile removed, the launch, the
+/// run and the read back. `launching` ends with the launch.
 async fn tile(
     ffmpeg: &Tool,
     source: &Source,
     hardware: bool,
     at: Duration,
     out: &Path,
+    launching: Launching,
+) -> Result<Option<Vec<u8>>, String> {
+    tokio::time::timeout(
+        TILE_TIMEOUT,
+        tile_within(ffmpeg, source, hardware, at, out, launching),
+    )
+    .await
+    .map_err(|_| format!("{TOOK_OVER}{TILE_TIMEOUT:?} for the tile at {at:?}"))?
+}
+
+async fn tile_within(
+    ffmpeg: &Tool,
+    source: &Source,
+    hardware: bool,
+    at: Duration,
+    out: &Path,
+    launching: Launching,
 ) -> Result<Option<Vec<u8>>, String> {
     let _ = tokio::fs::remove_file(out).await;
     // The GPU it decodes on, when it does: VA-API's render node or
@@ -231,9 +367,13 @@ async fn tile(
     }
     let args = tile_args(source, hardware, at, out);
     let tool = ffmpeg.clone();
-    // Made and spawned on the blocking pool: the input is opened, the
-    // sandbox set up and the program exec'd, all synchronously.
-    let child = spawn_off_thread(move |launch| {
+    // The input is opened, the sandbox set up and the program exec'd on
+    // the blocking pool, under the tile's deadline: an open that stalls
+    // on a mount does not hold a worker's slot past it. A launch given up
+    // on before its fork makes none (`spawn_off_thread`); a child is
+    // killed with its handle. The launch ends `launching` when it ends.
+    let mut child = spawn_off_thread(move |launch| {
+        let _launching = launching;
         let mut command = tool.command(&jail)?;
         command
             .args(args)
@@ -246,11 +386,11 @@ async fn tile(
     })
     .await
     .map_err(|e| format!("{CANNOT_RUN}{}: {e}", ffmpeg.program().display()))?;
-    let output = tokio::time::timeout(TILE_TIMEOUT, child.wait_with_output())
-        .await
-        .map_err(|_| format!("{TOOK_OVER}{TILE_TIMEOUT:?} for the tile at {at:?}"))?
-        .map_err(|e| format!("{CANNOT_READ}at {at:?} from ffmpeg: {e}"))?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    // Only the end of what it says is read: all of it is kept nowhere.
+    let stderr = child.stderr.take();
+    let (status, stderr) = tokio::join!(child.wait(), tail(stderr, STDERR_TAIL));
+    let status = status.map_err(|e| format!("{CANNOT_READ}at {at:?} from ffmpeg: {e}"))?;
+    let stderr = String::from_utf8_lossy(&stderr);
     // A seek past the last frame (the sound runs on a little after the
     // picture, so the file is longer than its video) is not a failure:
     // there is just no picture there. ffmpeg 9 says nothing was written
@@ -258,15 +398,12 @@ async fn tile(
     // so only in software. On hardware it is a failure, and the tile is
     // made again in software, which tells the two apart.
     let on_hardware = hardware && source.hardware.is_some();
-    if stderr.contains(NOTHING_WRITTEN) && (output.status.success() || !on_hardware) {
+    if stderr.contains(NOTHING_WRITTEN) && (status.success() || !on_hardware) {
         return Ok(None);
     }
-    if !output.status.success() {
+    if !status.success() {
         let last = stderr.lines().last().unwrap_or("no message").trim();
-        return Err(format!(
-            "ffmpeg failed at {at:?} ({}): {last}",
-            output.status
-        ));
+        return Err(format!("ffmpeg failed at {at:?} ({status}): {last}"));
     }
     match tokio::fs::read(out).await {
         Ok(bytes) if !bytes.is_empty() => Ok(Some(bytes)),
@@ -279,6 +416,14 @@ async fn tile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Of a long error output, only its end is kept.
+    #[tokio::test]
+    async fn only_the_end_of_ffmpeg_s_errors_is_kept() {
+        let said: Vec<u8> = (0..100_000u32).map(|n| (n % 251) as u8).collect();
+        let kept = tail(Some(&said[..]), 1000).await;
+        assert_eq!(kept, said[said.len() - 1000..]);
+    }
     use spoolframe_media::sandbox::IOPRIO_WHO_PROCESS;
 
     fn source(hdr: bool, hardware: Option<Hardware>) -> Source {
@@ -339,12 +484,136 @@ mod tests {
             &source,
             Duration::from_secs(10),
             Path::new("/nonexistent"),
+            &mut Packer::default(),
             || async { true },
             &|_, _| {},
         )
         .await;
-        assert!(made.is_err(), "made {} tiles", made.map_or(0, |t| t.len()));
+        assert!(made.is_err());
         assert_eq!(maker.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    /// A set whose `go_on` says no is given up, not failed: for its file
+    /// or for the moment.
+    #[tokio::test]
+    async fn a_set_stopped_before_its_end_is_given_up_not_failed() {
+        let maker = Counting::default();
+        let made = tiles(
+            &maker,
+            &source(false, None),
+            Duration::from_secs(10),
+            Path::new("/nonexistent"),
+            &mut Packer::default(),
+            || async { false },
+            &|_, _| {},
+        )
+        .await;
+        let reason = made.unwrap_err();
+        assert!(given_up(&reason), "{reason}");
+        assert_eq!(maker.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    /// While a file's tile launch has not ended (stuck opening it on a
+    /// mount), its next tile opens nothing and fails for the moment; once
+    /// it ends, the file is opened again.
+    #[tokio::test]
+    async fn a_file_whose_launch_is_stuck_is_not_opened_again_until_it_ends() {
+        let ffmpeg = Ffmpeg::new(Tool::unconfined("/nonexistent/ffmpeg"));
+        let source = source(false, None);
+        let stuck = Launching::begin(&ffmpeg.launching, &source.input).unwrap();
+        let out = Path::new("/nonexistent/0.jpg");
+        let refused = ffmpeg
+            .tile(&source, false, Duration::ZERO, out)
+            .await
+            .unwrap_err();
+        assert!(
+            passing(&refused) && refused.contains("not opened again"),
+            "{refused}"
+        );
+        drop(stuck);
+        let tried = ffmpeg
+            .tile(&source, false, Duration::ZERO, out)
+            .await
+            .unwrap_err();
+        assert!(tried.starts_with(CANNOT_RUN), "{tried}");
+        assert!(ffmpeg.launching.lock().is_empty());
+    }
+
+    /// A maker of real tiles, light and dark by turns, with no frame at
+    /// the times in `none` (tile numbers, at ten seconds each).
+    struct Striped {
+        none: Vec<std::ops::Range<u64>>,
+    }
+
+    #[async_trait::async_trait]
+    impl MakeTile for Striped {
+        async fn tile(
+            &self,
+            _: &Source,
+            _: bool,
+            at: Duration,
+            _: &Path,
+        ) -> Result<Option<Vec<u8>>, String> {
+            let i = at.as_secs() / 10;
+            if self.none.iter().any(|r| r.contains(&i)) {
+                return Ok(None);
+            }
+            Ok(Some(crate::previews::sheets::tests::tile(
+                32,
+                18,
+                (i % 2) as u8 * 200,
+            )))
+        }
+    }
+
+    /// `count` tiles made by `maker` into a packer, and the packer.
+    async fn made(maker: &Striped, count: u64) -> Packer {
+        let source = Source {
+            duration: Duration::from_secs(count * 10),
+            ..source(false, None)
+        };
+        let mut packer = Packer::default();
+        tiles(
+            maker,
+            &source,
+            Duration::from_secs(10),
+            Path::new("/nonexistent"),
+            &mut packer,
+            || async { true },
+            &|_, _| {},
+        )
+        .await
+        .unwrap();
+        packer
+    }
+
+    /// R4-9: a film's tiles are packed a sheet at a time as they are made,
+    /// not held all together until the last: never more than a sheet's.
+    #[tokio::test]
+    async fn a_film_s_tiles_are_held_a_sheet_at_a_time() {
+        use super::super::sheets::PER_SHEET;
+        let packer = made(&Striped { none: Vec::new() }, 350).await;
+        assert_eq!(packer.held_most(), PER_SHEET as usize);
+        let packed = packer.finish().unwrap();
+        assert_eq!((packed.count, packed.sheets.len()), (350, 4));
+    }
+
+    /// Times with no frame repeat the tile before them, even across a
+    /// sheet's end; at the end of the film they are left out.
+    #[tokio::test]
+    async fn times_with_no_frame_repeat_the_one_before_and_at_the_end_are_none() {
+        use super::super::sheets::tests::grey_at;
+        let maker = Striped {
+            none: vec![95..105, 240..250],
+        };
+        let packed = made(&maker, 250).await.finish().unwrap();
+        assert_eq!(packed.count, 240);
+        assert_eq!(packed.sheets.len(), 3);
+        // Tile 94 is dark; 95 to 104 repeat it, on both sheets.
+        assert!(grey_at(&packed.sheets[0], 99, 32, 18) < 20);
+        assert!(grey_at(&packed.sheets[1], 4, 32, 18) < 20);
+        // Tile 105 is light again.
+        assert!(grey_at(&packed.sheets[1], 5, 32, 18) > 180);
     }
 
     /// ffmpeg 9.0.2 on a seek past the last picture, or on a decoder that
@@ -371,8 +640,9 @@ mod tests {
             ..source(false, hardware)
         };
         let out = tmp.as_ref().join("0.jpg");
-        let ffmpeg = Tool::unconfined(ffmpeg);
-        tile(&ffmpeg, &source, hardware.is_some(), Duration::ZERO, &out).await
+        Ffmpeg::new(Tool::unconfined(ffmpeg))
+            .tile(&source, hardware.is_some(), Duration::ZERO, &out)
+            .await
     }
 
     /// A hardware decoder that gave ffmpeg no frame failed: the tile is

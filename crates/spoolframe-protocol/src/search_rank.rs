@@ -355,6 +355,7 @@ pub fn year_of(item: &Item) -> Option<u16> {
     match item {
         Item::Movie(v) => v.year,
         Item::Show(v) => v.year,
+        Item::Episode(v) => v.year,
         Item::Album(v) => v.year,
         _ => None,
     }

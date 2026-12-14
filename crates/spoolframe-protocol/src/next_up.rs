@@ -20,9 +20,10 @@
 //! Next up too.
 //!
 //! Each has its undo (`UnhideShowFromNextUp`, `UnblockShowFromNextUp`)
-//! for an "Undo" toast. A hide goes with an operation id: a retry is
+//! for an "Undo" toast. Each change goes with an operation id: a retry is
 //! answered as the first was, as a hide sent later would start its run
-//! at its own time. Neither changes the show's progress or watched
+//! at its own time, and any change sent again after another device's
+//! later one would undo it. Neither changes the show's progress or watched
 //! state, nor Continue watching: an episode in progress stays there.
 
 use std::time::SystemTime;

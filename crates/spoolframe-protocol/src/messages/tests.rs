@@ -3823,7 +3823,14 @@ fn subtitle_search_round_trips() {
             Duration::ZERO,
         ),
     ] {
-        assert!(crate::policy::retry_safe(&request));
+        // A download goes with an operation id: a retry would count a
+        // paired server's twice.
+        let download = matches!(request, Request::DownloadSubtitle { .. });
+        assert_eq!(
+            crate::policy::retry_safe(&request),
+            !download,
+            "{request:?}"
+        );
         assert_eq!(crate::policy::server_wait(&request), wait);
         round_trip(RequestEnvelope {
             session: Some(SessionId("s".into())),
@@ -5237,9 +5244,10 @@ fn a_pre_0_20_servers_text_reads_as_text() {
 }
 
 /// Removing a show from Next up (`spoolframe:next-up-remove`): each
-/// request names the show and belongs to the feature; all but the hide
-/// may be sent again as they are; the list answers each blocked show,
-/// with the show itself when the server can say.
+/// request names the show and belongs to the feature; each change goes
+/// with an operation id, the list is sent again as it is; the list
+/// answers each blocked show, with the show itself when the server can
+/// say.
 #[test]
 fn next_up_requests_belong_to_next_up_remove() {
     let show: MediaId = "plex:show:3".parse().unwrap();
@@ -5261,10 +5269,11 @@ fn next_up_requests_belong_to_next_up_remove() {
     ] {
         round_trip(request.clone());
         assert_eq!(request.feature(), Some(crate::Feature::NextUpRemove));
-        // A hide sent again would start its run at the second's time: it
-        // goes with an operation id, and a retry replays the first.
-        let hide = matches!(request, Request::HideShowFromNextUp { .. });
-        assert_eq!(crate::policy::retry_safe(&request), !hide, "{request:?}");
+        // A change sent again could undo another device's later one, or
+        // (a hide) start its run at the second's time: each goes with an
+        // operation id, and a retry replays the first. The list is a read.
+        let read = matches!(request, Request::ShowsBlockedFromNextUp);
+        assert_eq!(crate::policy::retry_safe(&request), read, "{request:?}");
     }
     let blocked = Reply::ShowsBlockedFromNextUp {
         shows: vec![crate::next_up::BlockedShow {
@@ -5285,4 +5294,29 @@ fn next_up_requests_belong_to_next_up_remove() {
     let without: Result<crate::next_up::BlockedShow, _> =
         serde_json::from_value(serde_json::json!({"id": "plex:show:3", "blocked_at": 1}));
     assert!(without.is_err());
+}
+
+/// The four requests that took an operation id in 0.22 are sent again
+/// only to a server that replays them: a 0.22 one or later. Every other
+/// request is sent again as before.
+#[test]
+fn a_request_with_an_op_id_since_0_22_is_sent_again_only_to_a_0_22_server() {
+    let download = Request::DownloadSubtitle {
+        id: "plex:movie:1".parse().unwrap(),
+        result: "opensubtitles:1".into(),
+    };
+    let block = Request::BlockShowFromNextUp {
+        show: "plex:show:3".parse().unwrap(),
+    };
+    for request in [&download, &block] {
+        assert!(!crate::policy::server_replays(request, "0.21.3"));
+        assert!(!crate::policy::server_replays(request, "unknown"));
+        assert!(crate::policy::server_replays(request, "0.22.0"));
+        assert!(crate::policy::server_replays(
+            request,
+            "0.22.0-beta.1.gab12d3b"
+        ));
+        assert!(crate::policy::server_replays(request, "1.0.0"));
+    }
+    assert!(crate::policy::server_replays(&Request::Libraries, "0.20.0"));
 }

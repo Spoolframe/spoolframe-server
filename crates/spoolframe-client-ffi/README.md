@@ -11,6 +11,12 @@ proprietary app may link it. It never depends on an AGPL crate
 is MPL-2.0, whose copyleft is per file: an app links it under its own
 license.
 
+A Rust crate of an app's own that exports these crates' types through
+UniFFI (a function that takes a `DeviceSpec`, a record that holds an
+`Item`) uses the same UniFFI version as they do: they implement that
+version's traits only, and an export through another does not compile.
+Move to a new UniFFI when the SDK does, as with the bindings.
+
 ## What crosses
 
 Everything is typed. Nothing is passed as JSON.

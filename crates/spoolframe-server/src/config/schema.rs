@@ -726,7 +726,7 @@ pub const BOUNDS: &[(&str, i64, Option<i64>)] = &[
     ("network.uplink.per_stream.mbps", 0, None),
     ("optimized.max_size_mb", 1, None),
     ("plex.watch_sync.interval_secs", 10, None),
-    ("previews.cache_mb", 0, None),
+    ("previews.cache_mb", 512, None),
     ("previews.interval_secs", 1, None),
     ("previews.memory_mb", 0, None),
     ("previews.workers", 1, Some(4294967295)),

@@ -106,6 +106,25 @@ impl Store {
     ) -> Result<(), StoreError> {
         let principal = principal.to_string();
         let mut tx = self.begin_write().await?;
+        if !external_ids.is_empty() {
+            // A row at the key whose ids are known and share none of these
+            // is another show's, one Plex gave the key before (a rebuild):
+            // it goes, so this show takes neither its block nor its run,
+            // nor adds its ids to it.
+            sqlx::query(
+                "DELETE FROM next_up_hidden WHERE principal = ?1 AND media_id = ?2 \
+                 AND EXISTS (SELECT 1 FROM next_up_hidden_ids \
+                             WHERE principal = ?1 AND media_id = ?2) \
+                 AND NOT EXISTS (SELECT 1 FROM next_up_hidden_ids \
+                                 WHERE principal = ?1 AND media_id = ?2 \
+                                   AND external_id IN (SELECT value FROM json_each(?3)))",
+            )
+            .bind(&principal)
+            .bind(show_id)
+            .bind(serde_json::to_string(external_ids).expect("strings serialize"))
+            .execute(&mut *tx)
+            .await?;
+        }
         sqlx::query(upsert)
             .bind(&principal)
             .bind(show_id)
@@ -330,7 +349,10 @@ async fn clear(
 /// End, in `tx`, every removed run of `principal` that an episode of show
 /// `show_id` (with `show_ids`) turning watched as of `at` ends: a row
 /// that holds the show ([`holds`]) removed no later than `at`. A row
-/// with no block goes; a blocked one keeps its block.
+/// with no block goes; a blocked one keeps its block. With no
+/// `show_ids` (Plex's sync knows none), the ids kept for `show_id` stand
+/// for them: else a finish on another copy than the removed one would
+/// match the row by its key alone, and never end it.
 pub(super) async fn end_runs(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     principal: &str,
@@ -338,7 +360,21 @@ pub(super) async fn end_runs(
     show_ids: &[String],
     at: i64,
 ) -> Result<(), StoreError> {
-    for row in hidden_rows(&mut **tx, principal).await? {
+    let rows = hidden_rows(&mut **tx, principal).await?;
+    if !rows.iter().any(|row| row.hidden_through.is_some()) {
+        return Ok(());
+    }
+    let kept: Vec<String>;
+    let show_ids = if show_ids.is_empty() {
+        kept = sqlx::query_scalar("SELECT external_id FROM show_external_ids WHERE show_id = ?1")
+            .bind(show_id)
+            .fetch_all(&mut **tx)
+            .await?;
+        &kept
+    } else {
+        show_ids
+    };
+    for row in rows {
         if row.hidden_through.is_some_and(|removed| removed <= at)
             && holds(&row.show_id, &row.external_ids, show_id, show_ids)
         {
@@ -535,6 +571,104 @@ mod tests {
         };
         store.save_watch(ALICE, copy).await.unwrap();
         assert!(!kept_out(&store, ALICE).await);
+    }
+
+    /// A finish that names no show ids (Plex's sync pulls none) on
+    /// another copy ends the run by the ids kept for that copy's show.
+    #[tokio::test]
+    async fn a_finish_with_no_ids_on_another_copy_ends_the_run_by_its_kept_ids() {
+        let store = store("next-up-copy-kept-ids").await;
+        let ids = ["tvdb://7".to_owned()];
+        store.hide_next_up(ALICE, SHOW, &ids).await.unwrap();
+        let other = "plex:show:8";
+        store.keep_show_ids(other, &ids).await.unwrap();
+        let pulled = WatchUpdate {
+            show_id: Some(other),
+            ..episode("plex:episode:81", true)
+        };
+        store
+            .save_watch_at(ALICE, pulled, store.now() + 5)
+            .await
+            .unwrap();
+        assert!(!kept_out(&store, ALICE).await);
+    }
+
+    /// An episode watched on a paired server's copy, then marked watched
+    /// here after a remove, does not turn watched: its state was folded
+    /// in from the copy, so the run goes on.
+    #[tokio::test]
+    async fn marking_an_episode_watched_on_another_copy_does_not_end_the_run() {
+        let store = store("next-up-folded-watched").await;
+        let now = store.now();
+        let remote = "fed:episode:aaaaaaaaaaaaaaaa:plex:episode:72";
+        let copy = WatchUpdate {
+            show_id: Some("fed:show:aaaaaaaaaaaaaaaa:plex:show:7"),
+            ..episode(remote, true)
+        };
+        store.save_watch_at(ALICE, copy, now - 10).await.unwrap();
+        store.hide_next_up(ALICE, SHOW, &[]).await.unwrap();
+
+        store
+            .save_title_watch(
+                ALICE,
+                episode("plex:episode:72", true),
+                &[remote.to_owned()],
+                Some(now + 5),
+            )
+            .await
+            .unwrap();
+        assert!(kept_out(&store, ALICE).await);
+    }
+
+    /// An episode watched long ago on a paired server's copy, then
+    /// unwatched here, then finished here after a remove, turns watched:
+    /// the title's newest state was unwatched, so the run ends.
+    #[tokio::test]
+    async fn finishing_an_episode_unwatched_since_another_copy_s_watch_ends_the_run() {
+        let store = store("next-up-folded-older").await;
+        let now = store.now();
+        let remote = "fed:episode:aaaaaaaaaaaaaaaa:plex:episode:72";
+        let copy = WatchUpdate {
+            show_id: Some("fed:show:aaaaaaaaaaaaaaaa:plex:show:7"),
+            ..episode(remote, true)
+        };
+        store.save_watch_at(ALICE, copy, now - 20).await.unwrap();
+        store
+            .save_watch_at(ALICE, episode("plex:episode:72", false), now - 10)
+            .await
+            .unwrap();
+        store.hide_next_up(ALICE, SHOW, &[]).await.unwrap();
+
+        store
+            .save_title_watch(
+                ALICE,
+                episode("plex:episode:72", true),
+                &[remote.to_owned()],
+                Some(now + 5),
+            )
+            .await
+            .unwrap();
+        assert!(!kept_out(&store, ALICE).await);
+    }
+
+    /// A key Plex gave to another show (its ids and the row's both known,
+    /// and disjoint) starts a row of its own: the earlier show's block is
+    /// not the new one's, and undoing the new one's remove leaves it on
+    /// Next up.
+    #[tokio::test]
+    async fn another_show_at_a_row_s_key_does_not_take_its_block() {
+        let store = store("next-up-reused-key").await;
+        store
+            .block_next_up(ALICE, SHOW, &["tvdb://1".to_owned()])
+            .await
+            .unwrap();
+        let other = ["tvdb://2".to_owned()];
+        store.hide_next_up(ALICE, SHOW, &other).await.unwrap();
+        store.unhide_next_up(ALICE, SHOW).await.unwrap();
+
+        let hidden = store.next_up_hidden(ALICE).await.unwrap();
+        let out = super::kept_out(&hidden, &[(SHOW.to_owned(), other.to_vec())]);
+        assert!(out.is_empty(), "{hidden:?}");
     }
 
     /// Home reads every row with its ids by the ids table's key, not by a

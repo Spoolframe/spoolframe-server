@@ -125,7 +125,7 @@ impl Store {
     ) -> Result<(), StoreError> {
         let principal = principal.to_string();
         let mut tx = self.begin_write().await?;
-        write_watch(&mut tx, &principal, &update, updated_at).await?;
+        write_watch(&mut tx, &principal, &update, updated_at, None).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -151,7 +151,7 @@ impl Store {
         if stored.is_some_and(|stored| stored >= updated_at) {
             return Ok(false);
         }
-        write_watch(&mut tx, &principal, &update, updated_at).await?;
+        write_watch(&mut tx, &principal, &update, updated_at, None).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -180,7 +180,7 @@ impl Store {
         if stored.as_ref() != seen {
             return Ok(false);
         }
-        write_watch(&mut tx, &principal, &update, updated_at).await?;
+        write_watch(&mut tx, &principal, &update, updated_at, None).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -208,8 +208,22 @@ impl Store {
         .bind(update.media_id)
         .fetch_optional(&mut *tx)
         .await?;
+        // The title's newest state, under its key or a folded one: what
+        // an offline write must be newer than, and whether the title was
+        // watched before this write (Next up's runs end when it turns
+        // watched).
+        let newest: Option<(i64, bool)> = sqlx::query_as(
+            "SELECT updated_at, watched FROM watch_state WHERE principal = ?1 \
+             AND (media_id = ?2 OR media_id IN (SELECT value FROM json_each(?3))) \
+             ORDER BY updated_at DESC LIMIT 1",
+        )
+        .bind(&principal)
+        .bind(update.media_id)
+        .bind(serde_json::to_string(folded).expect("strings serialize"))
+        .fetch_optional(&mut *tx)
+        .await?;
         if let Some(at) = at
-            && before.as_ref().is_some_and(|row| row.updated_at >= at)
+            && newest.is_some_and(|(updated_at, _)| updated_at >= at)
         {
             return Ok(None);
         }
@@ -218,6 +232,7 @@ impl Store {
             &principal,
             &update,
             at.unwrap_or_else(|| self.now()),
+            newest.map(|(_, watched)| watched),
         )
         .await?;
         for row in folded {
@@ -712,11 +727,14 @@ async fn clear_hidden<'e>(
 /// turning watched here ends the removed runs of its show
 /// ([`super::next_up::end_runs`]), as of `updated_at`, in the same
 /// transaction: written after a remove, it ends it, whatever the second.
+/// `was_watched`: whether the title was watched before, read across the
+/// rows folded into this one; `None`, by this row alone.
 async fn write_watch(
     tx: &mut sqlx::Transaction<'_, Sqlite>,
     principal: &str,
     update: &WatchUpdate<'_>,
     updated_at: i64,
+    was_watched: Option<bool>,
 ) -> Result<(), StoreError> {
     // What the row was, for a write of watched only: whether it turns
     // watched now, and its show when the write does not name one
@@ -775,9 +793,9 @@ async fn write_watch(
     if let Some(show) = update.show_id {
         super::next_up::keep_show_ids(tx, show, update.show_ids).await?;
     }
-    let (was_watched, kept_show) = before.unwrap_or_default();
+    let (row_watched, kept_show) = before.unwrap_or_default();
     if update.watched
-        && !was_watched
+        && !was_watched.unwrap_or(row_watched)
         && let Some(show) = update.show_id.map(str::to_owned).or(kept_show)
     {
         super::next_up::end_runs(tx, principal, &show, update.show_ids, updated_at).await?;
@@ -866,6 +884,35 @@ mod tests {
         assert_eq!(
             (older, newer, first, positions),
             (false, true, true, vec![Some(3_000), Some(4_000)])
+        );
+    }
+
+    /// P8-03: an offline write older than a paired server's copy's state
+    /// of the title is not made, and the copy's newer state stays.
+    #[tokio::test]
+    async fn a_title_write_older_than_a_folded_copy_s_state_is_not_made() {
+        let store = store("title-older").await;
+        let remote = "fed:movie:aaaaaaaaaaaaaaaa:plex:movie:1";
+        store
+            .save_watch_at(ALICE, at(remote, 5_000, &[]), 300)
+            .await
+            .unwrap();
+        let written = store
+            .save_title_watch(
+                ALICE,
+                at("plex:movie:1", 1_000, &[]),
+                &[remote.to_owned()],
+                Some(200),
+            )
+            .await
+            .unwrap();
+        let kept = store
+            .watch_states(ALICE, &[remote.to_owned()])
+            .await
+            .unwrap();
+        assert_eq!(
+            (written, kept.get(remote).and_then(|row| row.position_ms)),
+            (None, Some(5_000))
         );
     }
 

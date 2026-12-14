@@ -89,7 +89,7 @@ impl foyer::Code for Set {
 
 /// About the largest set kept on disk: a three-hour film's at 5 s is
 /// about 10 MB. A larger one is kept in memory only.
-const LARGEST: u64 = 16 << 20;
+pub(crate) const LARGEST: u64 = 16 << 20;
 
 /// The file that says how much has been put on disk since the disk tier
 /// was laid out: `<bytes> <sets>`.
@@ -256,6 +256,14 @@ impl Cache {
         set.value().sheets.get(n as usize).cloned()
     }
 
+    /// Counted as holding `bytes` in `sets` on disk, as a test's start.
+    #[cfg(test)]
+    pub(crate) async fn filled_as(&self, bytes: u64, sets: u64) {
+        let filled = Filled { bytes, sets };
+        *self.filled.lock().await = filled;
+        *self.seen.lock() = filled;
+    }
+
     /// Keep `sheets` as the set under `key`: in memory now, on disk as
     /// soon as it is written there, whole.
     pub async fn store(&self, key: &str, meta: SetMeta, sheets: &[Vec<u8>]) -> std::io::Result<()> {
@@ -265,6 +273,12 @@ impl Cache {
         };
         let bytes = set.bytes() as u64;
         self.cache.insert(key.to_owned(), set);
+        // A set larger than a disk block is kept in memory only: not
+        // counted as put on disk, which would stop the previews made
+        // ahead while the disk has room.
+        if key.len() as u64 + bytes > self.tiers.disk_block(LARGEST) {
+            return Ok(());
+        }
         let mut filled = self.filled.lock().await;
         filled.bytes += bytes;
         filled.sets += 1;
@@ -314,6 +328,19 @@ mod tests {
 
     fn in_memory(cache: &Cache, key: &str) -> bool {
         cache.cache.memory().contains(key)
+    }
+
+    /// A set larger than a disk block is kept in memory only, and not
+    /// counted as put on disk; one that fits is.
+    #[tokio::test]
+    async fn a_set_too_large_for_a_disk_block_is_not_counted_on_disk() {
+        let (_tmp, path) = dir("oversized").await;
+        // A 64th of 8 MiB: blocks of 128 KiB.
+        let cache = Cache::open(&path, tiers(16 << 20, 8 << 20)).await.unwrap();
+        put(&cache, "large", 200).await;
+        assert_eq!(cache.total(), 0);
+        put(&cache, "small", 2).await;
+        assert!(cache.total() > 0);
     }
 
     /// The memory tier keeps the sets used last, within its limit; a set it

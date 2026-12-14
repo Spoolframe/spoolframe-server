@@ -2376,6 +2376,11 @@ impl Client {
         self.not_signed_out(&link, session)?;
         let conn = link.connection(self).await?;
         let feature = request.feature();
+        // Sent again on a new connection only where the server answers it
+        // as it did the first: not one of the 0.22 operation ids to an
+        // older server, which would do it again.
+        let replayed =
+            spoolframe_protocol::policy::server_replays(&request, &conn.info.server_version);
         let operation = (!retry_safe(&request)).then(|| Operation {
             id: uuid::Uuid::now_v7().to_string(),
             instance: conn.instance.id.clone(),
@@ -2401,7 +2406,7 @@ impl Client {
             attempts += 1;
             tracing::Span::current().record("attempts", attempts);
             let reply = self
-                .on_connection(server, session, true, |conn| {
+                .on_connection(server, session, replayed, |conn| {
                     let wire = &wire;
                     async move {
                         // A feature's calls are reached only through `On` or
@@ -2417,7 +2422,7 @@ impl Client {
                     }
                 })
                 .await;
-            match (reply, retry_until) {
+            match (reply, retry_until.filter(|_| replayed)) {
                 (Err(e), Some(until))
                     if e.is_transport() && tokio::time::Instant::now() + ASK_AGAIN < until =>
                 {

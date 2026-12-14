@@ -239,16 +239,34 @@ async fn found_in(
         return Ok((catalog.search(query).await?, HashMap::new()));
     };
     let (own, theirs) = tokio::join!(catalog.search(query), peers.cache.search(query));
-    let mut own = own?;
     let theirs = match theirs {
         Ok(theirs) => theirs,
         Err(e) => {
             tracing::warn!(error = %e, "search: the paired servers' cache is left out");
-            return Ok((own, HashMap::new()));
+            return Ok((own?, HashMap::new()));
         }
     };
+    let mut own = match own {
+        Ok(own) => own,
+        // This server's Plex away: the paired servers' items are still
+        // found, as their libraries are still browsed. What the request
+        // may not see is refused as before. With none found there, the
+        // search fails as Plex did: not a search that found nothing.
+        Err(e @ (CatalogError::Unreachable { .. } | CatalogError::Backend { .. }))
+            if theirs.groups.iter().any(|g| !g.items.is_empty()) =>
+        {
+            tracing::warn!(error = %e, "search: this server's own libraries are left out");
+            Found::of(
+                theirs
+                    .groups
+                    .iter()
+                    .map(|g| FoundGroup::empty(g.kind))
+                    .collect(),
+            )
+        }
+        Err(e) => return Err(e),
+    };
     own.titles.extend(theirs.titles);
-    let limit = usize::try_from(query.limit).unwrap_or(usize::MAX);
     let mut copies = HashMap::new();
     for group in &mut own.groups {
         let Some(more) = theirs.groups.iter().find(|g| g.kind == group.kind) else {
@@ -258,9 +276,11 @@ async fn found_in(
             .into_iter()
             .chain(more.items.iter().cloned())
             .collect();
-        let (mut items, merged) = merged(items, &own.titles, peers.preferred).await;
+        // All of them: the ranker picks the top match of every one found,
+        // a paired server's exact title among them, and cuts each group
+        // to the limit after.
+        let (items, merged) = merged(items, &own.titles, peers.preferred).await;
         let gone: usize = merged.values().map(Vec::len).sum();
-        items.truncate(limit);
         group.items = items;
         group.total = group
             .total
@@ -300,25 +320,46 @@ async fn merged(
             .unwrap_or_default();
         let server = item.id().origin().map(str::to_owned);
         let year = year_of(&item);
-        let same = found.iter_mut().find(|t| {
+        let fits = |t: &Title| {
             !ids.is_disjoint(&t.ids)
                 && same_year(t.year, year)
                 && t.copies
                     .iter()
                     .all(|c| c.id().origin() != server.as_deref())
-        });
-        match same {
-            Some(title) => {
-                title.ids.extend(ids);
-                title.year = title.year.or(year);
-                title.copies.push(item);
-            }
-            None => found.push(Title {
+        };
+        let same: Vec<usize> = (0..found.len()).filter(|&n| fits(&found[n])).collect();
+        let Some((&first, rest)) = same.split_first() else {
+            found.push(Title {
                 ids,
                 year,
                 copies: vec![item],
-            }),
+            });
+            continue;
+        };
+        // The item joins every title it shares an id with: titles it
+        // links (one copy with TMDB's id, one with IMDb's, it with both)
+        // are one, whichever came first, where their servers and years
+        // allow. Later ones fold into the first found.
+        for &n in rest.iter().rev() {
+            let (into, from) = (&found[first], &found[n]);
+            let mergeable = same_year(into.year, from.year)
+                && from.copies.iter().all(|c| {
+                    into.copies
+                        .iter()
+                        .all(|d| c.id().origin() != d.id().origin())
+                });
+            if mergeable {
+                let from = found.remove(n);
+                let into = &mut found[first];
+                into.ids.extend(from.ids);
+                into.year = into.year.or(from.year);
+                into.copies.extend(from.copies);
+            }
         }
+        let title = &mut found[first];
+        title.ids.extend(ids);
+        title.year = title.year.or(year);
+        title.copies.push(item);
     }
     let mut shown = Vec::with_capacity(found.len());
     let mut copies = HashMap::new();
@@ -1154,6 +1195,182 @@ mod tests {
         let (shown, copies) = merge(&[&here, &there, &other], &titles, &Prefers::default()).await;
         assert_eq!(shown.len(), 2);
         assert_eq!(copies[here.id()], [there.id().clone()]);
+    }
+
+    /// A catalog whose every search finds `found`'s films, or fails as a
+    /// Plex server that is down does.
+    struct Fixed(Option<Vec<Item>>);
+
+    #[async_trait]
+    impl Catalog for Fixed {
+        async fn libraries(&self) -> Result<Vec<spoolframe_types::Library>, CatalogError> {
+            unreachable!()
+        }
+        async fn items(
+            &self,
+            _: &spoolframe_types::LibraryId,
+            _: spoolframe_catalog::Page,
+        ) -> Result<spoolframe_catalog::ItemPage, CatalogError> {
+            unreachable!()
+        }
+        async fn item(
+            &self,
+            _: &MediaId,
+        ) -> Result<spoolframe_catalog::ItemWithChildren, CatalogError> {
+            unreachable!()
+        }
+        async fn external_ids(&self, _: &MediaId) -> Result<Vec<String>, CatalogError> {
+            unreachable!()
+        }
+        async fn search(&self, query: &SearchQuery) -> Result<Found, CatalogError> {
+            let Some(items) = &self.0 else {
+                return Err(CatalogError::Unreachable {
+                    url: "http://pms".into(),
+                    call: "GET /hubs/search".into(),
+                    source: "down".into(),
+                });
+            };
+            Ok(Found::of(
+                query
+                    .kinds
+                    .iter()
+                    .map(|&kind| FoundGroup {
+                        items: if kind == SearchKind::Movies {
+                            items.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        total: if kind == SearchKind::Movies {
+                            items.len() as u32
+                        } else {
+                            0
+                        },
+                        ..FoundGroup::empty(kind)
+                    })
+                    .collect(),
+            ))
+        }
+        async fn person_items(&self, _: &PersonId) -> Result<Vec<Item>, CatalogError> {
+            unreachable!()
+        }
+        async fn media_path(&self, _: &MediaId) -> Result<std::path::PathBuf, CatalogError> {
+            unreachable!()
+        }
+        async fn recently_added(&self, _: u32) -> Result<Vec<Item>, CatalogError> {
+            unreachable!()
+        }
+        async fn authorize_artwork(
+            &self,
+            _: &spoolframe_types::ArtworkId,
+        ) -> Result<(), CatalogError> {
+            unreachable!()
+        }
+        async fn artwork(
+            &self,
+            _: &spoolframe_types::ArtworkId,
+        ) -> Result<spoolframe_catalog::Image, CatalogError> {
+            unreachable!()
+        }
+    }
+
+    async fn searched(own: Fixed, theirs: Fixed, query: &str, limit: u32) -> SearchResults {
+        let peers = Peers {
+            cache: &theirs,
+            preferred: &Prefers::default(),
+        };
+        let request = SearchRequest {
+            query: query.into(),
+            ..request(SearchScope::Movies, None, limit)
+        };
+        search_with(&own, Some(&peers), &request, 2026)
+            .await
+            .unwrap()
+            .results
+    }
+
+    /// A paired server's exact title is the top match though this
+    /// server's own found as many as are shown.
+    #[tokio::test]
+    async fn a_paired_server_s_exact_title_is_not_cut_before_it_is_ranked() {
+        let own = Fixed(Some(vec![
+            movie("1", "Alien Resurrection", 1997),
+            movie("2", "Aliens", 1986),
+        ]));
+        let theirs = Fixed(Some(vec![on(SA, movie("7", "Alien", 1979))]));
+        let results = searched(own, theirs, "alien", 1).await;
+        let Some(TopResult::Item(top)) = &results.top else {
+            panic!("no top: {results:?}");
+        };
+        assert_eq!(top.id(), on(SA, movie("7", "Alien", 1979)).id());
+    }
+
+    /// This server's Plex down, a search still finds the paired servers'
+    /// items.
+    #[tokio::test]
+    async fn this_server_s_plex_down_leaves_the_paired_servers_items() {
+        let theirs = Fixed(Some(vec![on(SA, movie("7", "Alien", 1979))]));
+        let results = searched(Fixed(None), theirs, "alien", 10).await;
+        let found: Vec<String> = results
+            .groups
+            .iter()
+            .flat_map(|g| keys(&g.items))
+            .chain(match &results.top {
+                Some(TopResult::Item(item)) => vec![item.id().to_string()],
+                _ => Vec::new(),
+            })
+            .collect();
+        assert_eq!(found, [on(SA, movie("7", "Alien", 1979)).id().to_string()]);
+    }
+
+    /// This server's Plex down and the paired servers finding nothing:
+    /// the search fails as Plex did, not as a search that found nothing.
+    #[tokio::test]
+    async fn this_server_s_plex_down_and_nothing_paired_is_plex_s_error() {
+        let peers = Peers {
+            cache: &Fixed(Some(Vec::new())),
+            preferred: &Prefers::default(),
+        };
+        let request = SearchRequest {
+            query: "alien".into(),
+            ..request(SearchScope::Movies, None, 10)
+        };
+        let searched = search_with(&Fixed(None), Some(&peers), &request, 2026).await;
+        assert!(
+            matches!(searched, Err(CatalogError::Unreachable { .. })),
+            "{searched:?}"
+        );
+    }
+
+    /// A copy with two ids joins the two titles each of its ids found:
+    /// one result, whichever order the copies came in.
+    #[tokio::test]
+    async fn a_copy_with_both_ids_joins_the_two_titles_they_found() {
+        let here = movie("1", "Alien", 1979);
+        let sa = on(SA, movie("7", "Alien", 1979));
+        let sc = on(SC, movie("8", "Alien", 1979));
+        let titles = titled(&[
+            (&here, &["tmdb://348"]),
+            (&sa, &["imdb://tt0078748"]),
+            (&sc, &["tmdb://348", "imdb://tt0078748"]),
+        ]);
+        let (shown, copies) = merge(&[&here, &sa, &sc], &titles, &Prefers::default()).await;
+        assert_eq!(shown, ["plex:movie:1"]);
+        let mut others: Vec<String> = copies[here.id()].iter().map(ToString::to_string).collect();
+        others.sort();
+        let mut want = vec![sa.id().to_string(), sc.id().to_string()];
+        want.sort();
+        assert_eq!(others, want);
+    }
+
+    /// An episode's air year counts as a film's: two of one show's id,
+    /// season and number that aired in years apart are two.
+    #[test]
+    fn an_episode_has_its_air_year() {
+        let Item::Episode(mut aired) = episode("9", "Pilot", "5") else {
+            unreachable!()
+        };
+        aired.year = Some(2008);
+        assert_eq!(year_of(&Item::Episode(aired)), Some(2008));
     }
 
     /// Two copies on one server keep their own results: only servers'

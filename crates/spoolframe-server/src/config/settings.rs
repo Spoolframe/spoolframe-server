@@ -212,7 +212,7 @@ pub const SETTINGS: &[Setting] = &[
     live("previews.when").about(Area::Media, "When previews are made", "When frame previews for scrubbing are made."),
     live("previews.interval_secs").about(Area::Media, "Picture every", "The time between two pictures.").advanced(),
     // The disk tier is laid out at start (crate::hybrid).
-    restart("previews.cache_mb").about(Area::Media, "Previews cache", "The oldest go first; a two-hour film’s take a few MiB.").advanced(),
+    restart("previews.cache_mb").about(Area::Media, "Previews cache", "The oldest go first; a two-hour film’s take a few MiB. At least 512 MiB, so that a film’s fit a 64th of it.").advanced(),
     live("previews.memory_mb").about(Area::Media, "Previews in memory", "The films scrubbed last, kept in memory as well.").advanced(),
     live("previews.workers").about(Area::Media, "Made at once", "Previews made at the same time."),
     // The pool is built at start (PX-37).

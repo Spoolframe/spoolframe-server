@@ -260,6 +260,13 @@ impl ConnectionState {
 /// tell how it came to be direct, and the rest left out.
 const LOGGED_PATHS: usize = 8;
 
+/// A request [`spoolframe_protocol::policy::retry_safe`] once called
+/// retry-safe, and now sent with an operation id: one sent without (an
+/// SDK from before) is still done, as it was then, rather than refused.
+fn once_retry_safe(request: &Request) -> bool {
+    spoolframe_protocol::policy::op_id_since_0_22(request)
+}
+
 /// `addr`, the path a connection goes by, as the log names it: `relay`
 /// and its URL; or `direct` and the address, `lan` for one on the LAN
 /// (PX-46: in one of this host's subnets, a global IPv6 address in the
@@ -1349,6 +1356,7 @@ impl ClientProtocol {
         };
         if spoolframe_protocol::policy::retry_safe(&wire.envelope.request)
             || matches!(wire.envelope.request, Request::Unknown)
+            || (wire.operation.is_none() && once_retry_safe(&wire.envelope.request))
         {
             return execute(wire).await;
         }

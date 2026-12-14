@@ -375,9 +375,14 @@ impl RuntimeSettings {
                 .map(|v| layers::shown(setting.key, v).to_json()),
             apply,
             restart_pending,
-            running: restart_pending
-                .then(|| running.map(|v| layers::shown(setting.key, v).to_json()))
-                .flatten(),
+            running: if restart_pending {
+                running.map(|v| layers::shown(setting.key, v).to_json())
+            } else {
+                raised(
+                    setting.key,
+                    value.map(|v| layers::shown(setting.key, v).to_json()),
+                )
+            },
             default: layers
                 .default_of(setting.key)
                 .map(|v| layers::shown(setting.key, v).to_json()),
@@ -861,12 +866,35 @@ pub async fn to_the_end<T: Send + 'static>(
     .await
 }
 
+/// What the server runs with for setting `key` when that is not `value`
+/// itself: a value under a least it raises (`previews.cache_mb`), shown
+/// beside it on the settings page.
+fn raised(key: &str, value: Option<serde_json::Value>) -> Option<serde_json::Value> {
+    let least = match key {
+        "previews.cache_mb" => crate::config::PreviewsConfig::MIN_CACHE_MB,
+        _ => return None,
+    };
+    let given = value?.as_u64()?;
+    (given < least).then(|| least.into())
+}
+
 #[cfg(test)]
 #[allow(
     clippy::disallowed_methods,
     reason = "test code: fixtures are made and checked with blocking calls"
 )]
 pub(crate) mod tests {
+
+    /// A previews cache under the least is shown with the least in
+    /// effect; one at or over it, and any other setting, with nothing.
+    #[test]
+    fn a_raised_previews_cache_is_shown_in_effect() {
+        let mb = |n: u64| Some(serde_json::Value::from(n));
+        assert_eq!(super::raised("previews.cache_mb", mb(100)), mb(512));
+        assert_eq!(super::raised("previews.cache_mb", mb(4096)), None);
+        assert_eq!(super::raised("previews.memory_mb", mb(1)), None);
+    }
+
     use super::*;
     use crate::test_support::alone;
 

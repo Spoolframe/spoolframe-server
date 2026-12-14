@@ -9,9 +9,12 @@
   }`, `BlockShowFromNextUp { show }`, `UnblockShowFromNextUp { show }`
   and `ShowsBlockedFromNextUp`, the reply
   `Reply::ShowsBlockedFromNextUp { shows }`, and `BlockedShow { id,
-  show, blocked_at }` in the new module `next_up`. All but
-  `HideShowFromNextUp` are retry-safe; a hide goes with an operation id,
-  and a retry is answered as the first was.
+  show, blocked_at }` in the new module `next_up`. The list is
+  retry-safe; each change goes with an operation id, and a retry is
+  answered as the first was, so a retry cannot undo a later choice made
+  on another device. The SDK sends a change again after a lost answer
+  only to a 0.22 server or later (`policy::server_replays`): an older
+  one would do it again.
 - Added, server: a person can take a show off their Next up. "Remove
   from Next up" removes the show's current run: it is back with the
   next episode once they finish another episode of it. "Never in Next
@@ -70,12 +73,14 @@
   would serve as root and, with ACME, make its certificate cache as
   root in that user's directory, which the user could then not renew.
   Run it as the directory's owner, or through its systemd unit.
-- Changed, server and relay: a command run as root over a state
-  directory root owns refuses it when its group or others may write it,
-  as it already refused such a directory above it. Root acts there as
-  root, so a member of that group could have put files for it to read.
-  Make the directory root's alone (`chmod go-w`), or give it to the
-  user the server runs as.
+- Changed, server and relay: the server, or a command, run as root over
+  a state directory root owns refuses it when its group or others may
+  write it, as it already refused such a directory above it; the server
+  run as root now refuses one under a directory another user owns or
+  may write, as the commands did. Root acts there as root, so a member
+  of that group could have put files for it to read. Make the directory
+  root's alone (`chmod go-w <dir>`, as the message says), or give it to
+  the user the server runs as.
 - Fixed, relay: when `relay run` stops (SIGTERM from systemd, or
   SIGINT), it closes the endpoint it asks the main server through
   rather than dropping it. A clean close no longer logs "ERROR
@@ -98,13 +103,24 @@
   JNA's cleaner on every API level. UniFFI's fix for a panic while an
   async call's future is dropped, which aborts the app, is not in
   0.33.0, only in its unreleased changes; the SDK takes 0.33.1 when it
-  ships. The SDK still builds with rustc 1.98.
+  ships. The SDK still builds with rustc 1.98. A Rust crate of your own
+  that exports the SDK's types through its own UniFFI scaffolding (a
+  function taking a `DeviceSpec`, a record holding an `Item`, a
+  `spoolframe_protocol::Feature`) moves to UniFFI 0.33 in the same step
+  and regenerates it: the types implement 0.33's `Lift` and `Lower`, not
+  0.32's, and a 0.32 export of them does not compile.
 - Changed, protocol: `Request::DownloadSubtitle` is no longer
   retry-safe (`policy::retry_safe`): it goes with an operation id, and
   a retry is answered as the first was, so a retry after a lost answer
   no longer counts a paired server's download twice. The SDK sends the
   id itself. A server still takes the request without one, from an
   older SDK.
+- Changed, protocol and SDK: `UnhideShowFromNextUp`,
+  `BlockShowFromNextUp`, `UnblockShowFromNextUp` and `DownloadSubtitle`
+  sent with an operation id across a server restart now fail with
+  `ServerRestarted`, as every request with an operation id does, rather
+  than being sent again. An app shows the error and lets the person ask
+  again; the request may have been done before the restart.
 - Changed, server: `opensubtitles.api_url`, `subdl.api_url` and
   `subdl.download_url` take `http://` only on localhost: the account's
   password and the API key go to them. Another `http://` URL is refused
@@ -117,12 +133,18 @@
   - A download not found by the file's hash, its request cancelled while
     it was kept, was never synced to the film, not even when asked for
     again. Its keeping syncs it now.
-  - A sign-in to OpenSubtitles that failed or timed out was counted as a
-    download asked of the site, and five kept a paired server's users
-    from downloading for a day. The server signs in before it counts.
+  - A sign-in to OpenSubtitles that failed or timed out, a download
+    given up while it waited for its turn, or one whose token the site
+    refused before a new sign-in failed was counted as a download asked
+    of the site, and five kept a paired server's users from downloading
+    for a day. A download is counted only from when it is asked.
   - A result found by the file's hash stayed a hash match for a day
     after the film's file was replaced, so its download was not synced.
-    It is a match only for the file that was searched.
+    It is a match only for the file that was searched, checked again
+    as results are offered and as the download is kept.
+  - A download being synced to its film held the site's downloads and
+    its downloader's limit: a slow media mount held up every download
+    from the site. They are let go once the download is kept.
   - A search waiting its turn still went to the site after the site
     said to wait (HTTP 429), and a 429 on a subtitle file did not hold
     the site's other calls back. Both wait now, and a shorter wait said
@@ -132,9 +154,74 @@
   - A changed OpenSubtitles or SubDL setting made its HTTPS client on an
     async thread, which reads the system's CA certificates, and a system
     with none stopped the server. The client is made on the blocking
-    pool, and with no CA certificates the server logs an error and keeps
-    the sites as they were.
+    pool. With no CA certificates a change is refused, not saved; a
+    server that starts with none logs an error and starts with subtitle
+    downloads off.
   - Subtitle archives are checked more strictly.
+- Fixed, server: previews.
+  - Turned off (`previews.when = never`), previews made before were
+    still offered and served, and a set being made went on. Off is off
+    for them now, and the set being made stops.
+  - A Plex index with a frame that does not decode failed the film's
+    previews until its file changed or the server restarted. They are
+    made from the file then.
+  - A tile's two minutes started only once ffmpeg ran: opening the film
+    on a stalled mount held a preview worker for good. The two minutes
+    now cover the start and the tile's own file too, and only the end of
+    ffmpeg's error output is kept in memory. A file whose open is still
+    stuck is not opened again until that open ends.
+  - Previews turned off and on again while a set was being made could
+    remember the film as failed until a restart. A set given up is not
+    a failure.
+  - Making a film's previews held every picture of it in memory until
+    the last was made: near a GB for a 12-hour recording at one second.
+    Each sheet of 100 is packed as soon as its pictures are made, so
+    at most a sheet's pictures are held. The sheets are as before.
+- Changed, server: `previews.cache_mb` is at least 512 (MiB). The disk
+  keeps a film's previews whole in a 64th of the cache. Under 512, many
+  films' did not fit and were kept in memory only, yet counted as on
+  disk, so making previews ahead stopped long before the disk was full.
+  The web settings and `config set` refuse a smaller value. A server
+  whose config file or settings already hold one still starts, takes
+  512 instead and logs a warning once; the settings page shows 512 in
+  effect beside it (`SettingEntry::running`). A set too large for the
+  disk's block is no longer counted as on disk.
+- Changed, server: the log is written to stderr by a thread of its
+  own, so a slow reader of stderr (a pipe, the journal under load) no
+  longer holds up the server's work. It is still stderr, so the
+  journal gets it as before. Under a burst past the lines that may
+  wait, the server waits up to a second for room; a stderr that takes
+  nothing for that long has its lines dropped and counted, rather than
+  holding the server up. A stop, a restart or a restart in place waits
+  up to 5 s for the lines logged before it to be written; a second
+  signal, up to a second.
+- Fixed, server: search over paired servers.
+  - This server's Plex down failed the whole search; the paired
+    servers' items are found now. When they find nothing either, the
+    search fails as Plex did.
+  - The results were cut to the limit before the top match was picked,
+    so a paired server's exact title could be lost behind this server's
+    near ones.
+  - Copies merged in the order they came: a copy with both a TMDB and an
+    IMDb id now joins the two titles each id found, as one result.
+  - "Play from" saved from one copy's page, and progress kept under one
+    copy's id, are found through every copy merged with it, not the
+    shown one's ids alone.
+  - An episode's page offered a paired server's copy of another
+    edition's same-numbered episode; its copies are of its air year now,
+    as a search merges them.
+  - Progress kept offline was saved over a newer state from a copy on
+    another server, and an episode finished after it was unwatched here
+    did not count as a finish for Next up if another copy was once
+    watched: a title's newest state is read across its copies.
+  - Progress from a copy on another server shows on every item found
+    with a title, not only on titles found on several servers in this
+    search (a search of one library finds none).
+- Fixed, protocol: `search_rank::year_of` gives an episode's air year
+  (`Episode::year`), as it gives a film's: two episodes of one show's
+  id, season and number that aired in different years are not merged,
+  and a search for a year offers no episode of that year as one of
+  another.
 - Changed, server: subtitle sync finds speech with earshot 2.0.0, a new
   voice model, in place of 1.2. It reads the same 16 ms frames of 16 kHz
   audio and calls a frame speech at the same score. On ten minutes of
