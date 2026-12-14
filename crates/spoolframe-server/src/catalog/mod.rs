@@ -365,41 +365,33 @@ impl LiveCatalog {
     }
 
     /// The sources this view hides: its own, else those of the request
-    /// it serves ([`scope`]).
-    /// Work that lost whose it is ([`scope::carry`]) hides every
-    /// configured source, so a reply kept for it is never the whole
-    /// catalog's, and is served none ([`Self::current`]).
-    fn view(&self) -> Option<Arc<BTreeSet<LibraryId>>> {
-        if self.hidden.is_none() && scope::serves_nothing() {
-            let every = self
-                .composite()
-                .and_then(|c| {
-                    c.configured()
-                        .map(|l| l.iter().map(|s| s.library.id.clone()).collect())
-                })
-                .unwrap_or_default();
-            return Some(Arc::new(every));
-        }
-        self.hidden.clone().or_else(scope::hidden_now)
+    /// it serves ([`scope`]). Asked of the task first, whatever the view:
+    /// work served nothing (no scope, or lost by [`scope::carry`]) is
+    /// served nothing, before any reply kept for a view is looked up, and
+    /// a narrowed view moved into such work is no way around it.
+    fn view(&self) -> Result<Option<Arc<BTreeSet<LibraryId>>>, CatalogError> {
+        let seen = match scope::seen_now() {
+            scope::Seen::Nothing => return Err(CatalogError::NotSetUp),
+            scope::Seen::Everything => None,
+            scope::Seen::Without(hidden) => Some(hidden),
+        };
+        Ok(self.hidden.clone().or(seen))
     }
 
     /// The composite this view serves now: the whole one, or the one
     /// without its hidden sources, made once per catalog. Nothing, to
-    /// work that lost whose it is.
+    /// work served nothing.
     fn current(&self) -> Result<Arc<Composite>, CatalogError> {
-        if self.hidden.is_none() && scope::serves_nothing() {
-            return Err(CatalogError::NotSetUp);
-        }
-        let Some(hidden) = &self.view() else {
+        let Some(hidden) = self.view()? else {
             return self.composite().ok_or(CatalogError::NotSetUp);
         };
         let mut scoped = self.shared.scoped.lock();
-        if let Some(made) = scoped.get(hidden) {
+        if let Some(made) = scoped.get(&hidden) {
             return Ok(made.clone());
         }
         let now = self.composite().ok_or(CatalogError::NotSetUp)?;
-        let made = Arc::new(now.without(hidden));
-        scoped.insert(hidden.clone(), made.clone());
+        let made = Arc::new(now.without(&hidden));
+        scoped.insert(hidden, made.clone());
         Ok(made)
     }
 }
@@ -412,7 +404,7 @@ impl Catalog for LiveCatalog {
         self.shared
             .replies
             .read(
-                self.view().as_ref(),
+                self.view()?.as_ref(),
                 Call::Libraries,
                 &self.tags(&Call::Libraries),
                 |r| match r {
@@ -434,7 +426,7 @@ impl Catalog for LiveCatalog {
         self.shared
             .replies
             .read(
-                self.view().as_ref(),
+                self.view()?.as_ref(),
                 call,
                 &tags,
                 |r| match r {
@@ -512,7 +504,7 @@ impl Catalog for LiveCatalog {
             .shared
             .replies
             .read_noted(
-                self.view().as_ref(),
+                self.view()?.as_ref(),
                 call,
                 &tags,
                 |r| match r {
@@ -532,10 +524,17 @@ impl Catalog for LiveCatalog {
         let tags = Self::item_tags(&call, show);
         self.shared
             .replies
-            .read(self.view().as_ref(), call, &tags, list, Reply::List, || {
-                let (current, show) = (self.current(), show.clone());
-                async move { current?.episodes(&show).await }
-            })
+            .read(
+                self.view()?.as_ref(),
+                call,
+                &tags,
+                list,
+                Reply::List,
+                || {
+                    let (current, show) = (self.current(), show.clone());
+                    async move { current?.episodes(&show).await }
+                },
+            )
             .await
     }
 
@@ -559,7 +558,7 @@ impl Catalog for LiveCatalog {
         self.shared
             .replies
             .read(
-                self.view().as_ref(),
+                self.view()?.as_ref(),
                 call,
                 &tags,
                 |r| match r {
@@ -689,7 +688,7 @@ impl Catalog for LiveCatalog {
         self.shared
             .replies
             .read(
-                self.view().as_ref(),
+                self.view()?.as_ref(),
                 Call::PersonItems(id.to_string()),
                 &self.tags(&Call::PersonItems(id.to_string())),
                 list,
@@ -718,7 +717,7 @@ impl Catalog for LiveCatalog {
         self.shared
             .replies
             .read(
-                self.view().as_ref(),
+                self.view()?.as_ref(),
                 Call::RecentlyAdded(limit),
                 &self.tags(&Call::RecentlyAdded(limit)),
                 list,
@@ -834,16 +833,19 @@ mod tests {
 
     #[tokio::test]
     async fn without_plex_every_call_is_not_set_up() {
-        let live = LiveCatalog::default();
-        assert!(matches!(
-            live.libraries().await,
-            Err(CatalogError::NotSetUp)
-        ));
-        let id: MediaId = "plex:movie:1".parse().unwrap();
-        assert!(matches!(
-            live.media_path(&id).await,
-            Err(CatalogError::NotSetUp)
-        ));
+        crate::catalog::scope::as_server(async move {
+            let live = LiveCatalog::default();
+            assert!(matches!(
+                live.libraries().await,
+                Err(CatalogError::NotSetUp)
+            ));
+            let id: MediaId = "plex:movie:1".parse().unwrap();
+            assert!(matches!(
+                live.media_path(&id).await,
+                Err(CatalogError::NotSetUp)
+            ));
+        })
+        .await
     }
 
     #[test]
@@ -868,61 +870,67 @@ mod tests {
     /// still goes to Plex.
     #[tokio::test]
     async fn fed_ids_go_to_the_cache_through_every_composite() {
-        let single = || {
-            let plex = PlexCatalog::new("http://127.0.0.1:9".parse().unwrap(), None).unwrap();
-            Some(Arc::new(Composite::single("Tower", plex)))
-        };
-        let live = LiveCatalog::new(single());
-        let fed: MediaId = "fed:movie:mzxw6ytbojtg633c:plex:1".parse().unwrap();
-        assert!(matches!(
-            live.item(&fed).await,
-            Err(CatalogError::NotServed(_))
-        ));
-        let cache = crate::test_support::FakeCatalog::new("/nowhere/movie.mkv".into());
-        live.set_peers(Arc::new(cache));
-        // The fake says it has no such key: it was asked.
-        assert!(matches!(
-            live.item(&fed).await,
-            Err(CatalogError::NotFound(_))
-        ));
-        live.replace(single());
-        assert!(matches!(
-            live.item(&fed).await,
-            Err(CatalogError::NotFound(_))
-        ));
-        let plex: MediaId = "plex:movie:1".parse().unwrap();
-        assert!(matches!(
-            live.item(&plex).await,
-            Err(CatalogError::Unreachable { .. })
-        ));
+        crate::catalog::scope::as_server(async move {
+            let single = || {
+                let plex = PlexCatalog::new("http://127.0.0.1:9".parse().unwrap(), None).unwrap();
+                Some(Arc::new(Composite::single("Tower", plex)))
+            };
+            let live = LiveCatalog::new(single());
+            let fed: MediaId = "fed:movie:mzxw6ytbojtg633c:plex:1".parse().unwrap();
+            assert!(matches!(
+                live.item(&fed).await,
+                Err(CatalogError::NotServed(_))
+            ));
+            let cache = crate::test_support::FakeCatalog::new("/nowhere/movie.mkv".into());
+            live.set_peers(Arc::new(cache));
+            // The fake says it has no such key: it was asked.
+            assert!(matches!(
+                live.item(&fed).await,
+                Err(CatalogError::NotFound(_))
+            ));
+            live.replace(single());
+            assert!(matches!(
+                live.item(&fed).await,
+                Err(CatalogError::NotFound(_))
+            ));
+            let plex: MediaId = "plex:movie:1".parse().unwrap();
+            assert!(matches!(
+                live.item(&plex).await,
+                Err(CatalogError::Unreachable { .. })
+            ));
+        })
+        .await
     }
 
     /// Items read by id are kept, and a replaced catalog forgets them as
     /// it forgets its replies, also when it serves the same Plex catalog.
     #[tokio::test]
     async fn a_replace_forgets_the_items_read_lately() {
-        use wiremock::matchers::path;
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-        let server = MockServer::start().await;
-        Mock::given(path("/library/metadata/7"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "MediaContainer": {"librarySectionID": 1, "Metadata": [{
-                    "ratingKey": "7", "type": "movie", "title": "Seven",
-                }]}
-            })))
-            .mount(&server)
-            .await;
-        let plex = PlexCatalog::new(server.uri().parse().unwrap(), None).unwrap();
-        let composite = Arc::new(Composite::single("Tower", plex));
-        let live = LiveCatalog::new(Some(composite.clone()));
-        let seven: [MediaId; 1] = ["plex:movie:7".parse().unwrap()];
-        let asked = async || server.received_requests().await.unwrap().len();
-        assert_eq!(live.items_by_id(&seven).await.unwrap().len(), 1);
-        live.items_by_id(&seven).await.unwrap();
-        assert_eq!(asked().await, 1, "read again within its time");
-        live.replace(Some(composite));
-        live.items_by_id(&seven).await.unwrap();
-        assert_eq!(asked().await, 2, "kept past a replace");
+        crate::catalog::scope::as_server(async move {
+            use wiremock::matchers::path;
+            use wiremock::{Mock, MockServer, ResponseTemplate};
+            let server = MockServer::start().await;
+            Mock::given(path("/library/metadata/7"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "MediaContainer": {"librarySectionID": 1, "Metadata": [{
+                        "ratingKey": "7", "type": "movie", "title": "Seven",
+                    }]}
+                })))
+                .mount(&server)
+                .await;
+            let plex = PlexCatalog::new(server.uri().parse().unwrap(), None).unwrap();
+            let composite = Arc::new(Composite::single("Tower", plex));
+            let live = LiveCatalog::new(Some(composite.clone()));
+            let seven: [MediaId; 1] = ["plex:movie:7".parse().unwrap()];
+            let asked = async || server.received_requests().await.unwrap().len();
+            assert_eq!(live.items_by_id(&seven).await.unwrap().len(), 1);
+            live.items_by_id(&seven).await.unwrap();
+            assert_eq!(asked().await, 1, "read again within its time");
+            live.replace(Some(composite));
+            live.items_by_id(&seven).await.unwrap();
+            assert_eq!(asked().await, 2, "kept past a replace");
+        })
+        .await
     }
 
     /// A fake PMS: `/library/metadata/1,2,…` answers each key, section 1
@@ -991,54 +999,60 @@ mod tests {
     /// own item read, each answer in the order asked.
     #[tokio::test]
     async fn items_kept_reads_films_and_episodes_at_one_go_and_a_show_alone() {
-        let server = items_pms().await;
-        let plex = PlexCatalog::new(server.uri().parse().unwrap(), None).unwrap();
-        let live = LiveCatalog::new(Some(Arc::new(Composite::single("Tower", plex))));
-        let mut wanted = plex_ids(MediaKind::Episode, 20..=25);
-        wanted.extend(plex_ids(MediaKind::Show, [50]));
-        wanted.extend(plex_ids(MediaKind::Movie, [1, 2]));
-        let found: Vec<MediaId> = live
-            .items_kept(&wanted)
-            .await
-            .into_iter()
-            .map(|f| f.unwrap().0.id().clone())
-            .collect();
-        assert_eq!(found, wanted);
-        let asked = asked(&server).await;
-        assert_eq!(
-            asked
-                .iter()
-                .filter(|p| *p == "/library/metadata/20,21,22,23,24,25,1,2")
-                .count(),
-            1,
-            "{asked:?}"
-        );
-        assert!(
-            asked.contains(&"/library/metadata/50".to_owned()),
-            "{asked:?}"
-        );
-        assert_eq!(
-            asked.len(),
-            3,
-            "the batch, the show and its seasons: {asked:?}"
-        );
+        crate::catalog::scope::as_server(async move {
+            let server = items_pms().await;
+            let plex = PlexCatalog::new(server.uri().parse().unwrap(), None).unwrap();
+            let live = LiveCatalog::new(Some(Arc::new(Composite::single("Tower", plex))));
+            let mut wanted = plex_ids(MediaKind::Episode, 20..=25);
+            wanted.extend(plex_ids(MediaKind::Show, [50]));
+            wanted.extend(plex_ids(MediaKind::Movie, [1, 2]));
+            let found: Vec<MediaId> = live
+                .items_kept(&wanted)
+                .await
+                .into_iter()
+                .map(|f| f.unwrap().0.id().clone())
+                .collect();
+            assert_eq!(found, wanted);
+            let asked = asked(&server).await;
+            assert_eq!(
+                asked
+                    .iter()
+                    .filter(|p| *p == "/library/metadata/20,21,22,23,24,25,1,2")
+                    .count(),
+                1,
+                "{asked:?}"
+            );
+            assert!(
+                asked.contains(&"/library/metadata/50".to_owned()),
+                "{asked:?}"
+            );
+            assert_eq!(
+                asked.len(),
+                3,
+                "the batch, the show and its seasons: {asked:?}"
+            );
+        })
+        .await
     }
 
     /// An item of a library the view does not serve is not found, as it
     /// was read alone; one gone from Plex too.
     #[tokio::test]
     async fn items_kept_leaves_out_what_the_view_does_not_serve() {
-        let server = items_pms().await;
-        let plex = PlexCatalog::new(server.uri().parse().unwrap(), None)
-            .unwrap()
-            .serving(Some(["1".to_owned()].into()));
-        let live = LiveCatalog::new(Some(Arc::new(Composite::single("Tower", plex))));
-        let found = live.items_kept(&plex_ids(MediaKind::Movie, [1, 101])).await;
-        assert!(found[0].is_ok());
-        assert!(
-            matches!(found[1], Err(CatalogError::NotFound(_))),
-            "{found:?}"
-        );
+        crate::catalog::scope::as_server(async move {
+            let server = items_pms().await;
+            let plex = PlexCatalog::new(server.uri().parse().unwrap(), None)
+                .unwrap()
+                .serving(Some(["1".to_owned()].into()));
+            let live = LiveCatalog::new(Some(Arc::new(Composite::single("Tower", plex))));
+            let found = live.items_kept(&plex_ids(MediaKind::Movie, [1, 101])).await;
+            assert!(found[0].is_ok());
+            assert!(
+                matches!(found[1], Err(CatalogError::NotFound(_))),
+                "{found:?}"
+            );
+        })
+        .await
     }
 
     #[test]
@@ -1145,19 +1159,22 @@ mod tests {
     async fn a_scoped_view_serves_its_sources_and_is_made_once_per_catalog() {
         let live = LiveCatalog::new(Some(two_libraries()));
         let hidden: BTreeSet<LibraryId> = ["plex:2".parse().unwrap()].into();
-        assert_eq!(listed(&live).await, ["plex:1", "plex:2"]);
-        assert_eq!(listed(&live.scoped(hidden.clone())).await, ["plex:1"]);
-        assert_eq!(listed(&live.scoped(hidden.clone())).await, ["plex:1"]);
-        assert_eq!(listed(&live).await, ["plex:1", "plex:2"]);
-        assert_eq!(live.scopes(), 1);
-        // Nothing hidden is the whole catalog, with no scope made.
-        let whole = live.scoped(BTreeSet::new());
-        assert!(whole.hidden().is_empty());
-        assert_eq!(listed(&whole).await, ["plex:1", "plex:2"]);
-        assert_eq!(live.scopes(), 1);
-        live.replace(Some(two_libraries()));
-        assert_eq!(live.scopes(), 0);
-        assert_eq!(listed(&live.scoped(hidden.clone())).await, ["plex:1"]);
+        scope::whole("a test", async {
+            assert_eq!(listed(&live).await, ["plex:1", "plex:2"]);
+            assert_eq!(listed(&live.scoped(hidden.clone())).await, ["plex:1"]);
+            assert_eq!(listed(&live.scoped(hidden.clone())).await, ["plex:1"]);
+            assert_eq!(listed(&live).await, ["plex:1", "plex:2"]);
+            assert_eq!(live.scopes(), 1);
+            // Nothing hidden is the whole catalog, with no scope made.
+            let whole = live.scoped(BTreeSet::new());
+            assert!(whole.hidden().is_empty());
+            assert_eq!(listed(&whole).await, ["plex:1", "plex:2"]);
+            assert_eq!(live.scopes(), 1);
+            live.replace(Some(two_libraries()));
+            assert_eq!(live.scopes(), 0);
+            assert_eq!(listed(&live.scoped(hidden.clone())).await, ["plex:1"]);
+        })
+        .await;
         // A request's hidden sources narrow the catalog it calls.
         let in_request = scope::within(hidden, listed(&live)).await;
         assert_eq!(in_request, ["plex:1"]);
@@ -1168,7 +1185,8 @@ mod tests {
     #[tokio::test]
     async fn work_that_lost_its_request_is_served_nothing() {
         let live = LiveCatalog::new(Some(two_libraries()));
-        assert_eq!(listed(&live).await, ["plex:1", "plex:2"]);
+        let all = scope::whole("a test", listed(&live)).await;
+        assert_eq!(all, ["plex:1", "plex:2"]);
         let lost = scope::carry_as(false, async { live.libraries().await }).await;
         assert!(matches!(lost, Err(CatalogError::NotSetUp)), "{lost:?}");
         let item = scope::carry_as(false, async {
@@ -1178,22 +1196,68 @@ mod tests {
         assert!(matches!(item, Err(CatalogError::NotSetUp)), "{item:?}");
     }
 
+    /// A view narrowed for a person, moved into work that lost whose it
+    /// is, is served nothing too: not the sources it still has.
+    #[tokio::test]
+    async fn a_narrowed_view_in_work_that_lost_its_request_is_served_nothing() {
+        let live = LiveCatalog::new(Some(two_libraries()));
+        let narrowed = live.scoped(["plex:2".parse().unwrap()].into());
+        let lost = scope::carry_as(false, async { narrowed.libraries().await }).await;
+        assert!(matches!(lost, Err(CatalogError::NotSetUp)), "{lost:?}");
+        let item = scope::carry_as(false, async {
+            narrowed.item(&"plex:movie:1".parse().unwrap()).await
+        })
+        .await;
+        assert!(matches!(item, Err(CatalogError::NotSetUp)), "{item:?}");
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "catalog read outside any scope")]
+    async fn a_narrowed_view_read_with_no_scope_panics_in_a_test_build() {
+        let live = LiveCatalog::new(Some(two_libraries()));
+        let narrowed = live.scoped(["plex:2".parse().unwrap()].into());
+        drop(narrowed.libraries().await);
+    }
+
+    /// Work served nothing is never handed a reply kept for a person who
+    /// may see no source: an empty list is an answer, and it has none.
+    #[tokio::test]
+    async fn work_served_nothing_is_not_handed_a_person_s_empty_reply() {
+        let live = LiveCatalog::new(Some(two_libraries()));
+        let every: BTreeSet<LibraryId> =
+            ["plex:1".parse().unwrap(), "plex:2".parse().unwrap()].into();
+        let none = scope::within(every, listed(&live)).await;
+        assert!(none.is_empty(), "{none:?}");
+        let lost = scope::carry_as(false, async { live.libraries().await }).await;
+        assert!(matches!(lost, Err(CatalogError::NotSetUp)), "{lost:?}");
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "catalog read outside any scope")]
+    async fn a_read_with_no_scope_panics_in_a_test_build() {
+        let live = LiveCatalog::new(Some(two_libraries()));
+        drop(live.libraries().await);
+    }
+
     #[tokio::test]
     async fn a_replaced_catalog_serves_the_next_call() {
-        let live = LiveCatalog::default();
-        let plex = PlexCatalog::new("http://127.0.0.1:9".parse().unwrap(), None).unwrap();
-        live.replace(Some(Arc::new(Composite::single("Tower", plex))));
-        // Plex is not there, but it is asked: the call is no longer
-        // refused as not set up.
-        assert!(matches!(
-            live.libraries().await,
-            Err(CatalogError::Unreachable { .. })
-        ));
-        live.replace(None);
-        assert!(matches!(
-            live.libraries().await,
-            Err(CatalogError::NotSetUp)
-        ));
+        crate::catalog::scope::as_server(async move {
+            let live = LiveCatalog::default();
+            let plex = PlexCatalog::new("http://127.0.0.1:9".parse().unwrap(), None).unwrap();
+            live.replace(Some(Arc::new(Composite::single("Tower", plex))));
+            // Plex is not there, but it is asked: the call is no longer
+            // refused as not set up.
+            assert!(matches!(
+                live.libraries().await,
+                Err(CatalogError::Unreachable { .. })
+            ));
+            live.replace(None);
+            assert!(matches!(
+                live.libraries().await,
+                Err(CatalogError::NotSetUp)
+            ));
+        })
+        .await
     }
 
     /// Track `key` on `disc`, number `number`, as a catalog lists it.
@@ -1332,14 +1396,17 @@ mod tests {
     /// disc order whatever order that server sent.
     #[tokio::test]
     async fn the_live_catalog_serves_a_paired_server_s_album_in_disc_order() {
-        let plex = PlexCatalog::new("http://127.0.0.1:9".parse().unwrap(), None).unwrap();
-        let live = LiveCatalog::new(Some(Arc::new(Composite::single("Tower", plex))));
-        live.set_peers(Arc::new(Interleaved));
-        let fed: MediaId = "fed:album:mzxw6ytbojtg633c:plex:31".parse().unwrap();
-        let shown = live.item(&fed).await.unwrap();
-        assert_eq!(keys(&shown.children), ["c", "a", "d", "b"]);
-        let (kept, _) = live.item_kept(&fed).await.unwrap();
-        assert_eq!(keys(&kept.children), ["c", "a", "d", "b"]);
+        crate::catalog::scope::as_server(async move {
+            let plex = PlexCatalog::new("http://127.0.0.1:9".parse().unwrap(), None).unwrap();
+            let live = LiveCatalog::new(Some(Arc::new(Composite::single("Tower", plex))));
+            live.set_peers(Arc::new(Interleaved));
+            let fed: MediaId = "fed:album:mzxw6ytbojtg633c:plex:31".parse().unwrap();
+            let shown = live.item(&fed).await.unwrap();
+            assert_eq!(keys(&shown.children), ["c", "a", "d", "b"]);
+            let (kept, _) = live.item_kept(&fed).await.unwrap();
+            assert_eq!(keys(&kept.children), ["c", "a", "d", "b"]);
+        })
+        .await
     }
 
     /// RFC-007's events, as production Plex sent them (fixtures of the
@@ -1437,111 +1504,129 @@ mod tests {
 
         #[tokio::test]
         async fn an_edit_shows_on_the_next_read_and_another_item_stays_kept() {
-            let titles = Arc::new(Mutex::new(vec![("1001", "Before"), ("7", "Other")]));
-            let server = pms(titles.clone()).await;
-            let live = live(&server);
-            assert_eq!(title(&live.item(&film("1001")).await.unwrap()), "Before");
-            live.item(&film("7")).await.unwrap();
-            titles.lock()[0].1 = "After";
-            follow(&live, EDIT);
-            assert_eq!(title(&live.item(&film("1001")).await.unwrap()), "After");
-            assert_eq!(title(&live.item(&film("7")).await.unwrap()), "Other");
-            assert_eq!(asked(&server, "/library/metadata/1001").await, 2);
-            assert_eq!(asked(&server, "/library/metadata/7").await, 1, "kept");
+            crate::catalog::scope::as_server(async move {
+                let titles = Arc::new(Mutex::new(vec![("1001", "Before"), ("7", "Other")]));
+                let server = pms(titles.clone()).await;
+                let live = live(&server);
+                assert_eq!(title(&live.item(&film("1001")).await.unwrap()), "Before");
+                live.item(&film("7")).await.unwrap();
+                titles.lock()[0].1 = "After";
+                follow(&live, EDIT);
+                assert_eq!(title(&live.item(&film("1001")).await.unwrap()), "After");
+                assert_eq!(title(&live.item(&film("7")).await.unwrap()), "Other");
+                assert_eq!(asked(&server, "/library/metadata/1001").await, 2);
+                assert_eq!(asked(&server, "/library/metadata/7").await, 1, "kept");
+            })
+            .await
         }
 
         #[tokio::test]
         async fn an_add_shows_on_the_next_page_read() {
-            let titles = Arc::new(Mutex::new(vec![("7", "Other")]));
-            let server = pms(titles.clone()).await;
-            let live = live(&server);
-            let library: LibraryId = "plex:2".parse().unwrap();
-            let page = Page {
-                offset: 0,
-                limit: 50,
-            };
-            assert_eq!(live.items(&library, page).await.unwrap().items.len(), 1);
-            titles.lock().push(("1001", "Added"));
-            assert_eq!(
-                live.items(&library, page).await.unwrap().items.len(),
-                1,
-                "kept within its minute"
-            );
-            follow(&live, ADD);
-            assert_eq!(live.items(&library, page).await.unwrap().items.len(), 2);
+            crate::catalog::scope::as_server(async move {
+                let titles = Arc::new(Mutex::new(vec![("7", "Other")]));
+                let server = pms(titles.clone()).await;
+                let live = live(&server);
+                let library: LibraryId = "plex:2".parse().unwrap();
+                let page = Page {
+                    offset: 0,
+                    limit: 50,
+                };
+                assert_eq!(live.items(&library, page).await.unwrap().items.len(), 1);
+                titles.lock().push(("1001", "Added"));
+                assert_eq!(
+                    live.items(&library, page).await.unwrap().items.len(),
+                    1,
+                    "kept within its minute"
+                );
+                follow(&live, ADD);
+                assert_eq!(live.items(&library, page).await.unwrap().items.len(), 2);
+            })
+            .await
         }
 
         #[tokio::test]
         async fn a_delete_shows_on_the_next_read() {
-            let titles = Arc::new(Mutex::new(vec![("2003", "Deleted soon")]));
-            let server = pms(titles.clone()).await;
-            let live = live(&server);
-            live.item(&film("2003")).await.unwrap();
-            titles.lock().clear();
-            follow(&live, DELETE);
-            assert!(matches!(
-                live.item(&film("2003")).await,
-                Err(CatalogError::NotFound(_))
-            ));
+            crate::catalog::scope::as_server(async move {
+                let titles = Arc::new(Mutex::new(vec![("2003", "Deleted soon")]));
+                let server = pms(titles.clone()).await;
+                let live = live(&server);
+                live.item(&film("2003")).await.unwrap();
+                titles.lock().clear();
+                follow(&live, DELETE);
+                assert!(matches!(
+                    live.item(&film("2003")).await,
+                    Err(CatalogError::NotFound(_))
+                ));
+            })
+            .await
         }
 
         /// A flush of an item: its next read asks Plex, and another
         /// item's stays kept.
         #[tokio::test]
         async fn a_flushed_item_is_read_again_and_another_stays_kept() {
-            let titles = Arc::new(Mutex::new(vec![("1001", "Before"), ("7", "Other")]));
-            let server = pms(titles.clone()).await;
-            let live = live(&server);
-            live.item(&film("1001")).await.unwrap();
-            live.item(&film("7")).await.unwrap();
-            titles.lock()[0].1 = "After";
-            live.flush(&flush::Flush::Item(film("1001")));
-            assert_eq!(title(&live.item(&film("1001")).await.unwrap()), "After");
-            live.item(&film("7")).await.unwrap();
-            assert_eq!(asked(&server, "/library/metadata/1001").await, 2);
-            assert_eq!(asked(&server, "/library/metadata/7").await, 1, "kept");
+            crate::catalog::scope::as_server(async move {
+                let titles = Arc::new(Mutex::new(vec![("1001", "Before"), ("7", "Other")]));
+                let server = pms(titles.clone()).await;
+                let live = live(&server);
+                live.item(&film("1001")).await.unwrap();
+                live.item(&film("7")).await.unwrap();
+                titles.lock()[0].1 = "After";
+                live.flush(&flush::Flush::Item(film("1001")));
+                assert_eq!(title(&live.item(&film("1001")).await.unwrap()), "After");
+                live.item(&film("7")).await.unwrap();
+                assert_eq!(asked(&server, "/library/metadata/1001").await, 2);
+                assert_eq!(asked(&server, "/library/metadata/7").await, 1, "kept");
+            })
+            .await
         }
 
         /// A flush of a library: its next page asks Plex, and an item's
         /// details stay kept.
         #[tokio::test]
         async fn a_flushed_library_is_read_again_and_an_item_stays_kept() {
-            let titles = Arc::new(Mutex::new(vec![("7", "Other")]));
-            let server = pms(titles.clone()).await;
-            let live = live(&server);
-            let library: LibraryId = "plex:2".parse().unwrap();
-            let page = Page {
-                offset: 0,
-                limit: 50,
-            };
-            live.items(&library, page).await.unwrap();
-            live.item(&film("7")).await.unwrap();
-            titles.lock().push(("1001", "Added"));
-            live.flush(&flush::Flush::Library(library.clone()));
-            assert_eq!(live.items(&library, page).await.unwrap().items.len(), 2);
-            live.item(&film("7")).await.unwrap();
-            assert_eq!(asked(&server, "/library/sections/2/all").await, 2);
-            assert_eq!(asked(&server, "/library/metadata/7").await, 1, "kept");
+            crate::catalog::scope::as_server(async move {
+                let titles = Arc::new(Mutex::new(vec![("7", "Other")]));
+                let server = pms(titles.clone()).await;
+                let live = live(&server);
+                let library: LibraryId = "plex:2".parse().unwrap();
+                let page = Page {
+                    offset: 0,
+                    limit: 50,
+                };
+                live.items(&library, page).await.unwrap();
+                live.item(&film("7")).await.unwrap();
+                titles.lock().push(("1001", "Added"));
+                live.flush(&flush::Flush::Library(library.clone()));
+                assert_eq!(live.items(&library, page).await.unwrap().items.len(), 2);
+                live.item(&film("7")).await.unwrap();
+                assert_eq!(asked(&server, "/library/sections/2/all").await, 2);
+                assert_eq!(asked(&server, "/library/metadata/7").await, 1, "kept");
+            })
+            .await
         }
 
         /// A flush of everything: both an item and a page ask Plex again.
         #[tokio::test]
         async fn a_flush_of_everything_reads_every_entry_again() {
-            let titles = Arc::new(Mutex::new(vec![("7", "Other")]));
-            let server = pms(titles).await;
-            let live = live(&server);
-            let library: LibraryId = "plex:2".parse().unwrap();
-            let page = Page {
-                offset: 0,
-                limit: 50,
-            };
-            live.items(&library, page).await.unwrap();
-            live.item(&film("7")).await.unwrap();
-            live.flush(&flush::Flush::Everything);
-            live.items(&library, page).await.unwrap();
-            live.item(&film("7")).await.unwrap();
-            assert_eq!(asked(&server, "/library/sections/2/all").await, 2);
-            assert_eq!(asked(&server, "/library/metadata/7").await, 2);
+            crate::catalog::scope::as_server(async move {
+                let titles = Arc::new(Mutex::new(vec![("7", "Other")]));
+                let server = pms(titles).await;
+                let live = live(&server);
+                let library: LibraryId = "plex:2".parse().unwrap();
+                let page = Page {
+                    offset: 0,
+                    limit: 50,
+                };
+                live.items(&library, page).await.unwrap();
+                live.item(&film("7")).await.unwrap();
+                live.flush(&flush::Flush::Everything);
+                live.items(&library, page).await.unwrap();
+                live.item(&film("7")).await.unwrap();
+                assert_eq!(asked(&server, "/library/sections/2/all").await, 2);
+                assert_eq!(asked(&server, "/library/metadata/7").await, 2);
+            })
+            .await
         }
 
         /// One stream per Plex server, following the catalog as it is

@@ -627,9 +627,17 @@ where
         }
         let method = request.method_name().to_owned();
         let api = self.api.clone();
+        // Every `admin_*` and `federation_*` method is an admin's alone
+        // (each checks the caller's role first, or the setup code). A
+        // `me_*` method is a person's: it names their scope itself.
+        let admins = method.starts_with("admin_") || method.starts_with("federation_");
         let answered = self.inner.call(request);
         async move {
-            let response = answered.await;
+            let response = if admins {
+                crate::catalog::scope::whole("the admin is served every library", answered).await
+            } else {
+                answered.await
+            };
             if let Some(code) = response.as_error_code() {
                 api.refused(Channel::AdminApi, &method, &caller, code).await;
             }
@@ -1432,7 +1440,13 @@ async fn catalog_artwork(State(api): State<AdminApi>, req: Request) -> Response<
         return (StatusCode::BAD_REQUEST, "id, and a size clients use").into_response();
     };
     let ext = as_caller(&req);
-    match api.catalog_image(&ext, &id, size).await {
+    // Admins only (`catalog_image` checks the role), as `admin.*` is.
+    let image = crate::catalog::scope::whole(
+        "the admin is served every library's artwork",
+        api.catalog_image(&ext, &id, size),
+    )
+    .await;
+    match image {
         Ok(image) if !is_raster(&image.content_type) => {
             // An SVG runs script when opened by itself (PX-11, PX-09
             // finding 13); nothing but the three is served to a browser.

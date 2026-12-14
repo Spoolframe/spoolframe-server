@@ -41,7 +41,7 @@ async fn a_search_reads_each_result_without_the_key_in_its_link() {
         .expect(1)
         .mount(&server)
         .await;
-    let site = Site::new(account(&server));
+    let site = Site::new(account(&server)).unwrap();
     let found = site.search(&film()).await.unwrap();
     assert_eq!(
         found.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(),
@@ -85,7 +85,7 @@ async fn nothing_found_is_no_result_and_a_used_up_key_is_said() {
         })))
         .mount(&server)
         .await;
-    let site = Site::new(account(&server));
+    let site = Site::new(account(&server)).unwrap();
     assert_eq!(site.search(&film()).await.unwrap(), Vec::new());
     let bad_key = Query {
         imdb_id: Some("tt7654321".into()),
@@ -116,7 +116,7 @@ async fn told_to_wait_it_waits() {
         .expect(1)
         .mount(&server)
         .await;
-    let site = Site::new(account(&server));
+    let site = Site::new(account(&server)).unwrap();
     assert_eq!(
         site.search(&film()).await,
         Err(SiteError::RateLimited {
@@ -141,7 +141,7 @@ async fn a_download_is_the_path_with_the_key_in_a_header() {
         .expect(1)
         .mount(&server)
         .await;
-    let site = Site::new(account(&server));
+    let site = Site::new(account(&server)).unwrap();
     let got = site
         .download("/subtitle/3172974-3188291.zip")
         .await
@@ -174,7 +174,7 @@ async fn a_download_past_the_cap_is_refused() {
         ]))
         .mount(&server)
         .await;
-    let site = Site::new(account(&server));
+    let site = Site::new(account(&server)).unwrap();
     assert!(matches!(
         site.download("/subtitle/1-2.zip").await,
         Err(SiteError::TooLarge(_))

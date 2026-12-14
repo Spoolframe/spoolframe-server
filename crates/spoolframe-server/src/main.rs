@@ -872,9 +872,12 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
     // Root acts on the state directory only by a path no one but root
     // can change (RFC-012): its real one, every directory above it
     // root's alone. Who owns it, and so who root acts as, is decided
-    // there.
+    // there. The server run as root too: it acts there as root, so the
+    // directory itself is root's alone as well.
     let state_dir = &match access {
-        Access::StateDir { .. } | Access::RootOnly if spoolframe_server::files::is_root() => {
+        Access::StateDir { .. } | Access::RootOnly | Access::Server
+            if spoolframe_server::files::is_root() =>
+        {
             let state_dir = locations.state_dir.clone();
             run_blocking(move || {
                 #[expect(
@@ -1139,7 +1142,17 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
     let done = match cli.command {
         None => {
             let lock = state_lock.expect("taken for the server");
-            return run(&config, &layers, state_dir, lock, ring, swap, tracer).await;
+            // Start-up and shutdown are the server's own work (P9-12).
+            // No request inherits this: the client endpoint, the admin
+            // listener and every loop are tasks `run` spawns, and a
+            // task-local stays with the task that set it; each of those
+            // names its own scope. `run` itself only starts them, waits
+            // for the signal to stop, and stops them.
+            return spoolframe_server::catalog::scope::whole(
+                "start-up and shutdown are the server's own",
+                run(&config, &layers, state_dir, lock, ring, swap, tracer),
+            )
+            .await;
         }
         Some(Command::Config {
             command: ConfigCommand::Defaults,
@@ -1362,9 +1375,10 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
         Some(Command::Plex {
             command: PlexCommand::CheckPaths { library },
         }) => {
-            check_paths(
-                &plex(&config, &layers, state_dir, &keys).await?,
-                library.as_deref(),
+            let plex = plex(&config, &layers, state_dir, &keys).await?;
+            spoolframe_server::catalog::scope::whole(
+                "the CLI checks the paths of every library",
+                check_paths(&plex, library.as_deref()),
             )
             .await
         }
@@ -1394,13 +1408,14 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
         Some(Command::Media {
             command: MediaCommand::Probe { id },
         }) => {
-            probe(
-                &plex(&config, &layers, state_dir, &keys).await?,
-                &id,
-                Tool::new(
-                    config.media.ffprobe(),
-                    media_sandbox(&config, state_dir).await?,
-                ),
+            let plex = plex(&config, &layers, state_dir, &keys).await?;
+            let ffprobe = Tool::new(
+                config.media.ffprobe(),
+                media_sandbox(&config, state_dir).await?,
+            );
+            spoolframe_server::catalog::scope::whole(
+                "the CLI probes any item of the catalog",
+                probe(&plex, &id, ffprobe),
             )
             .await
         }

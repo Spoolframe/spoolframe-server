@@ -31,11 +31,40 @@ pub enum ShareError {
     Store(#[from] StoreError),
 }
 
+/// Why a pair's item is placed in the whole catalog: what the pair may
+/// reach is its grants, which the place found is held to here, wherever
+/// it is asked from (a redemption, a session's read, an answer).
+const BY_GRANTS: &str = "a paired server's item is placed, then held to its grants here";
+
 impl Federation {
     /// The libraries shared with live pair `peer` now, the oldest grant
     /// first.
     pub async fn grants(&self, peer: &str) -> Result<Vec<GrantRecord>, StoreError> {
         self.store().live_grants(peer).await
+    }
+
+    /// The libraries this server serves now that are not shared with
+    /// live pair `peer`: what the pair's reads of the catalog are served
+    /// without ([`crate::catalog::scope::within`]), so a read checks the
+    /// item's library now, not one it was sent from.
+    pub(crate) async fn unshared_with(
+        &self,
+        peer: &str,
+    ) -> Result<std::collections::BTreeSet<LibraryId>, ShareError> {
+        let granted: std::collections::HashSet<String> = self
+            .grants(peer)
+            .await?
+            .into_iter()
+            .map(|g| g.library)
+            .collect();
+        Ok(
+            crate::catalog::scope::whole(BY_GRANTS, self.catalog.libraries())
+                .await?
+                .into_iter()
+                .map(|l| l.id)
+                .filter(|id| !granted.contains(&id.to_string()))
+                .collect(),
+        )
     }
 
     /// The libraries this server serves now that it could share: its
@@ -193,8 +222,7 @@ impl Federation {
         if !self.store().is_granted(peer, library).await? {
             return Ok(None);
         }
-        Ok(self
-            .shareable()
+        Ok(crate::catalog::scope::whole(BY_GRANTS, self.shareable())
             .await?
             .into_iter()
             .find(|l| l.id.to_string() == library))
@@ -213,7 +241,9 @@ impl Federation {
         if id.namespace() == Namespace::Federated {
             return Ok(None);
         }
-        let Some(library) = self.catalog.library_of(id).await? else {
+        let Some(library) =
+            crate::catalog::scope::whole(BY_GRANTS, self.catalog.library_of(id)).await?
+        else {
             return Ok(None);
         };
         Ok(self

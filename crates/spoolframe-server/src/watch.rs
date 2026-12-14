@@ -1103,7 +1103,14 @@ impl Watch {
         offset: u32,
         limit: u32,
     ) -> Result<(Vec<Item>, u32), WatchError> {
-        let (mut items, total) = if crate::catalog::scope::hidden_now().is_some() {
+        use crate::catalog::scope::{Seen, seen_now};
+        let narrowed = match seen_now() {
+            Seen::Everything => false,
+            Seen::Without(_) => true,
+            // Not even how many: the count is of what may be seen.
+            Seen::Nothing => return Ok((Vec::new(), 0)),
+        };
+        let (mut items, total) = if narrowed {
             let (rows, _) = self.store.watch_history(principal, 0, u32::MAX).await?;
             let seen = self
                 .look_up(rows.into_iter().map(|row| row.media_id), "watch history")

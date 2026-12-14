@@ -882,26 +882,35 @@ mod tests {
 
     #[tokio::test]
     async fn a_backdrop_is_scanned_after_its_original_is_fetched() {
-        let (cache, _, _kept) = scanning("faces-backdrop").await;
-        cache.get(&backdrop(1), ArtworkSize::Medium).await.unwrap();
-        assert_eq!(scans(&cache, &backdrop(1)).await, Some(0));
+        crate::catalog::scope::as_person(async move {
+            let (cache, _, _kept) = scanning("faces-backdrop").await;
+            cache.get(&backdrop(1), ArtworkSize::Medium).await.unwrap();
+            assert_eq!(scans(&cache, &backdrop(1)).await, Some(0));
+        })
+        .await
     }
 
     /// Its original is not kept here, but it is scanned here all the same.
     #[tokio::test]
     async fn a_paired_server_s_backdrop_is_scanned_when_it_is_fetched() {
-        let (cache, _, _kept) = scanning("faces-federated").await;
-        let id = ArtworkId::federated("mzxw6ytbojtg633c", &backdrop(1)).unwrap();
-        cache.get(&id, ArtworkSize::Original).await.unwrap();
-        assert_eq!(scans(&cache, &id).await, Some(0));
+        crate::catalog::scope::as_person(async move {
+            let (cache, _, _kept) = scanning("faces-federated").await;
+            let id = ArtworkId::federated("mzxw6ytbojtg633c", &backdrop(1)).unwrap();
+            cache.get(&id, ArtworkSize::Original).await.unwrap();
+            assert_eq!(scans(&cache, &id).await, Some(0));
+        })
+        .await
     }
 
     #[tokio::test]
     async fn a_poster_is_not_scanned() {
-        let (cache, _, _kept) = scanning("faces-poster").await;
-        cache.get(&id(1), ArtworkSize::Original).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(cache.faces().unwrap().scanned(), 0);
+        crate::catalog::scope::as_person(async move {
+            let (cache, _, _kept) = scanning("faces-poster").await;
+            cache.get(&id(1), ArtworkSize::Original).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(cache.faces().unwrap().scanned(), 0);
+        })
+        .await
     }
 
     #[tokio::test]
@@ -917,40 +926,49 @@ mod tests {
 
     #[tokio::test]
     async fn the_backlog_does_not_fetch_an_original_it_has() {
-        let (off, catalog, _tmp) = cache("faces-kept", ROOMY).await;
-        off.get(&backdrop(1), ArtworkSize::Original).await.unwrap();
-        let store = crate::store::tests::test_store("faces-kept-store").await;
-        let on = off.with_faces((*store).clone()).unwrap();
-        assert!(on.scan_backlog(&backdrop(1)).await);
-        assert_eq!(fetches(&catalog), 1);
+        crate::catalog::scope::as_person(async move {
+            let (off, catalog, _tmp) = cache("faces-kept", ROOMY).await;
+            off.get(&backdrop(1), ArtworkSize::Original).await.unwrap();
+            let store = crate::store::tests::test_store("faces-kept-store").await;
+            let on = off.with_faces((*store).clone()).unwrap();
+            assert!(on.scan_backlog(&backdrop(1)).await);
+            assert_eq!(fetches(&catalog), 1);
+        })
+        .await
     }
 
     #[tokio::test]
     async fn without_the_feature_nothing_is_scanned() {
-        let (cache, _, _tmp) = cache("faces-off", ROOMY).await;
-        cache
-            .get(&backdrop(1), ArtworkSize::Original)
-            .await
-            .unwrap();
-        assert!(cache.faces().is_none());
-        assert!(!cache.scan_backlog(&backdrop(1)).await);
+        crate::catalog::scope::as_person(async move {
+            let (cache, _, _tmp) = cache("faces-off", ROOMY).await;
+            cache
+                .get(&backdrop(1), ArtworkSize::Original)
+                .await
+                .unwrap();
+            assert!(cache.faces().is_none());
+            assert!(!cache.scan_backlog(&backdrop(1)).await);
+        })
+        .await
     }
 
     #[tokio::test]
     async fn removing_a_library_denies_cached_originals_and_resized_images() {
-        let (cache, catalog, _dir) = cache("authorization", ROOMY).await;
-        cache.get(&id(1), ArtworkSize::Small).await.unwrap();
-        let fetched = catalog.fetches.load(Ordering::SeqCst);
-        catalog.denied.store(true, Ordering::SeqCst);
-        // The library removed: the catalog is replaced.
-        catalog.changed.send_modify(|n| *n += 1);
-        for size in [ArtworkSize::Small, ArtworkSize::Original] {
-            assert!(matches!(
-                cache.get(&id(1), size).await,
-                Err(ArtworkError::Catalog(CatalogError::NotServed(_)))
-            ));
-        }
-        assert_eq!(catalog.fetches.load(Ordering::SeqCst), fetched);
+        crate::catalog::scope::as_person(async move {
+            let (cache, catalog, _dir) = cache("authorization", ROOMY).await;
+            cache.get(&id(1), ArtworkSize::Small).await.unwrap();
+            let fetched = catalog.fetches.load(Ordering::SeqCst);
+            catalog.denied.store(true, Ordering::SeqCst);
+            // The library removed: the catalog is replaced.
+            catalog.changed.send_modify(|n| *n += 1);
+            for size in [ArtworkSize::Small, ArtworkSize::Original] {
+                assert!(matches!(
+                    cache.get(&id(1), size).await,
+                    Err(ArtworkError::Catalog(CatalogError::NotServed(_)))
+                ));
+            }
+            assert_eq!(catalog.fetches.load(Ordering::SeqCst), fetched);
+        })
+        .await
     }
 
     /// A cached poster asked for again is not authorized with the catalog
@@ -958,96 +976,116 @@ mod tests {
     /// Review 2026-10-11 H3.
     #[tokio::test]
     async fn a_cached_image_is_not_authorized_again_until_the_catalog_changes() {
-        let (cache, catalog, _dir) = cache("authorized-once", ROOMY).await;
-        let asked = || catalog.authorizations.load(Ordering::SeqCst);
-        for _ in 0..3 {
+        crate::catalog::scope::as_person(async move {
+            let (cache, catalog, _dir) = cache("authorized-once", ROOMY).await;
+            let asked = || catalog.authorizations.load(Ordering::SeqCst);
+            for _ in 0..3 {
+                cache.get(&id(1), ArtworkSize::Small).await.unwrap();
+            }
+            assert_eq!(asked(), 1);
+            catalog.changed.send_modify(|n| *n += 1);
             cache.get(&id(1), ArtworkSize::Small).await.unwrap();
-        }
-        assert_eq!(asked(), 1);
-        catalog.changed.send_modify(|n| *n += 1);
-        cache.get(&id(1), ArtworkSize::Small).await.unwrap();
-        assert_eq!(asked(), 2);
+            assert_eq!(asked(), 2);
+        })
+        .await
     }
 
     /// RFC-007: a flush of everything has the catalog asked again which
     /// images are served, and keeps the images.
     #[tokio::test]
     async fn a_flush_of_everything_has_a_cached_image_authorized_again() {
-        let (cache, catalog, _dir) = cache("authorized-flushed", ROOMY).await;
-        let asked = || catalog.authorizations.load(Ordering::SeqCst);
-        cache.get(&id(1), ArtworkSize::Small).await.unwrap();
-        let fetched = fetches(&catalog);
-        cache.forget_authorized();
-        cache.get(&id(1), ArtworkSize::Small).await.unwrap();
-        assert_eq!(asked(), 2);
-        assert_eq!(fetches(&catalog), fetched, "the image itself is kept");
+        crate::catalog::scope::as_person(async move {
+            let (cache, catalog, _dir) = cache("authorized-flushed", ROOMY).await;
+            let asked = || catalog.authorizations.load(Ordering::SeqCst);
+            cache.get(&id(1), ArtworkSize::Small).await.unwrap();
+            let fetched = fetches(&catalog);
+            cache.forget_authorized();
+            cache.get(&id(1), ArtworkSize::Small).await.unwrap();
+            assert_eq!(asked(), 2);
+            assert_eq!(fetches(&catalog), fetched, "the image itself is kept");
+        })
+        .await
     }
 
     /// A check under way when everything is flushed: what it says is
     /// not kept, and the next request asks the catalog again.
     #[tokio::test]
     async fn a_check_under_way_through_a_flush_is_not_kept() {
-        let (cache, catalog, _dir) = cache("authorized-across-flush", ROOMY).await;
-        let asked = || catalog.authorizations.load(Ordering::SeqCst);
-        catalog.holding.send_replace(true);
-        let image = id(1);
-        let (got, ()) = tokio::join!(cache.get(&image, ArtworkSize::Small), async {
-            while asked() == 0 {
-                tokio::task::yield_now().await;
-            }
-            cache.forget_authorized();
-            catalog.holding.send_replace(false);
-        });
-        got.unwrap();
-        cache.get(&id(1), ArtworkSize::Small).await.unwrap();
-        assert_eq!(asked(), 2, "kept past the flush");
+        crate::catalog::scope::as_person(async move {
+            let (cache, catalog, _dir) = cache("authorized-across-flush", ROOMY).await;
+            let asked = || catalog.authorizations.load(Ordering::SeqCst);
+            catalog.holding.send_replace(true);
+            let image = id(1);
+            let (got, ()) = tokio::join!(cache.get(&image, ArtworkSize::Small), async {
+                while asked() == 0 {
+                    tokio::task::yield_now().await;
+                }
+                cache.forget_authorized();
+                catalog.holding.send_replace(false);
+            });
+            got.unwrap();
+            cache.get(&id(1), ArtworkSize::Small).await.unwrap();
+            assert_eq!(asked(), 2, "kept past the flush");
+        })
+        .await
     }
 
     #[tokio::test]
     async fn a_second_request_is_served_from_the_cache() {
-        let (cache, catalog, _dir) = cache("hit", ROOMY).await;
-        let first = cache.get(&id(1), ArtworkSize::Original).await.unwrap();
-        let second = cache.get(&id(1), ArtworkSize::Original).await.unwrap();
-        assert_eq!(first, second);
-        assert_eq!(fetches(&catalog), 1);
-        assert_eq!(
-            cache.counts(),
-            ArtworkCounts {
-                requests: 2,
-                hits: 1
-            }
-        );
-        let stats = cache.stats();
-        assert_eq!((stats.hits, stats.misses), (1, 1));
-        assert!(stats.memory_bytes > 0);
+        crate::catalog::scope::as_person(async move {
+            let (cache, catalog, _dir) = cache("hit", ROOMY).await;
+            let first = cache.get(&id(1), ArtworkSize::Original).await.unwrap();
+            let second = cache.get(&id(1), ArtworkSize::Original).await.unwrap();
+            assert_eq!(first, second);
+            assert_eq!(fetches(&catalog), 1);
+            assert_eq!(
+                cache.counts(),
+                ArtworkCounts {
+                    requests: 2,
+                    hits: 1
+                }
+            );
+            let stats = cache.stats();
+            assert_eq!((stats.hits, stats.misses), (1, 1));
+            assert!(stats.memory_bytes > 0);
+        })
+        .await
     }
 
     #[tokio::test]
     async fn parallel_requests_share_one_fetch() {
-        let (cache, catalog, _dir) = cache("single-flight", ROOMY).await;
-        let cache = Arc::new(cache);
-        let tasks: Vec<_> = (0..8)
-            .map(|_| {
-                let cache = cache.clone();
-                tokio::spawn(async move { cache.get(&id(1), ArtworkSize::Small).await.unwrap() })
-            })
-            .collect();
-        for t in tasks {
-            t.await.unwrap();
-        }
-        assert_eq!(fetches(&catalog), 1);
+        crate::catalog::scope::as_person(async move {
+            let (cache, catalog, _dir) = cache("single-flight", ROOMY).await;
+            let cache = Arc::new(cache);
+            let tasks: Vec<_> = (0..8)
+                .map(|_| {
+                    let cache = cache.clone();
+                    tokio::spawn(crate::catalog::scope::carry(async move {
+                        cache.get(&id(1), ArtworkSize::Small).await.unwrap()
+                    }))
+                })
+                .collect();
+            for t in tasks {
+                t.await.unwrap();
+            }
+            assert_eq!(fetches(&catalog), 1);
+        })
+        .await
     }
 
     #[tokio::test]
     async fn sizes_are_made_from_one_fetch_of_the_original() {
-        let (cache, catalog, _dir) = cache("sizes", ROOMY).await;
-        let small = cache.get(&id(1), ArtworkSize::Small).await.unwrap();
-        let medium = cache.get(&id(1), ArtworkSize::Medium).await.unwrap();
-        assert_eq!(fetches(&catalog), 1);
-        assert_eq!(small.content_type, "image/jpeg");
-        assert_eq!(image::load_from_memory(&small.bytes).unwrap().width(), 320);
-        assert_eq!(image::load_from_memory(&medium.bytes).unwrap().width(), 640);
-        assert_ne!(small.etag, medium.etag);
+        crate::catalog::scope::as_person(async move {
+            let (cache, catalog, _dir) = cache("sizes", ROOMY).await;
+            let small = cache.get(&id(1), ArtworkSize::Small).await.unwrap();
+            let medium = cache.get(&id(1), ArtworkSize::Medium).await.unwrap();
+            assert_eq!(fetches(&catalog), 1);
+            assert_eq!(small.content_type, "image/jpeg");
+            assert_eq!(image::load_from_memory(&small.bytes).unwrap().width(), 320);
+            assert_eq!(image::load_from_memory(&medium.bytes).unwrap().width(), 640);
+            assert_ne!(small.etag, medium.etag);
+        })
+        .await
     }
 
     /// A paired server's original is kept by the federation cache alone
@@ -1055,23 +1093,29 @@ mod tests {
     /// are kept here as any other's.
     #[tokio::test]
     async fn a_paired_server_s_original_is_not_kept_twice() {
-        let (cache, catalog, _dir) = cache("fed-originals", ROOMY).await;
-        let theirs = ArtworkId::federated("aaaaaaaaaaaaaaaa", &id(1)).unwrap();
-        for _ in 0..2 {
-            cache.get(&theirs, ArtworkSize::Original).await.unwrap();
-        }
-        assert_eq!(fetches(&catalog), 2);
-        for _ in 0..2 {
-            cache.get(&theirs, ArtworkSize::Small).await.unwrap();
-        }
-        assert_eq!(fetches(&catalog), 3, "the size is made once");
+        crate::catalog::scope::as_person(async move {
+            let (cache, catalog, _dir) = cache("fed-originals", ROOMY).await;
+            let theirs = ArtworkId::federated("aaaaaaaaaaaaaaaa", &id(1)).unwrap();
+            for _ in 0..2 {
+                cache.get(&theirs, ArtworkSize::Original).await.unwrap();
+            }
+            assert_eq!(fetches(&catalog), 2);
+            for _ in 0..2 {
+                cache.get(&theirs, ArtworkSize::Small).await.unwrap();
+            }
+            assert_eq!(fetches(&catalog), 3, "the size is made once");
+        })
+        .await
     }
 
     #[tokio::test]
     async fn a_size_larger_than_the_original_is_not_scaled_up() {
-        let (cache, _, _dir) = cache("no-upscale", ROOMY).await;
-        let large = cache.get(&id(1), ArtworkSize::Large).await.unwrap();
-        assert_eq!(image::load_from_memory(&large.bytes).unwrap().width(), 800);
+        crate::catalog::scope::as_person(async move {
+            let (cache, _, _dir) = cache("no-upscale", ROOMY).await;
+            let large = cache.get(&id(1), ArtworkSize::Large).await.unwrap();
+            assert_eq!(image::load_from_memory(&large.bytes).unwrap().width(), 800);
+        })
+        .await
     }
 
     fn in_memory(cache: &ArtworkCache, n: u32) -> bool {
@@ -1083,63 +1127,72 @@ mod tests {
     /// lets go of is still served from disk, without the catalog.
     #[tokio::test]
     async fn memory_keeps_the_most_recently_used_and_disk_the_rest() {
-        let one = png(800, 400).len() as u64 + 64;
-        // Room for two originals in memory.
-        let tiers = Tiers {
-            memory: one * 2 + one / 2,
-            ..ROOMY
-        };
-        let (cache, catalog, _dir) = cache("evict", tiers).await;
-        cache.get(&id(1), ArtworkSize::Original).await.unwrap();
-        cache.get(&id(2), ArtworkSize::Original).await.unwrap();
-        // Use 1 again, so 2 is the least recently used.
-        cache.get(&id(1), ArtworkSize::Original).await.unwrap();
-        cache.get(&id(3), ArtworkSize::Original).await.unwrap();
-        assert!(
-            cache.memory_bytes() <= tiers.memory,
-            "{}",
-            cache.memory_bytes()
-        );
-        assert!(in_memory(&cache, 1) && in_memory(&cache, 3));
-        assert!(!in_memory(&cache, 2), "2 should have left memory");
-        assert!(cache.stats().evictions >= 1);
-        assert_eq!(fetches(&catalog), 3);
-        cache.get(&id(2), ArtworkSize::Original).await.unwrap();
-        assert_eq!(fetches(&catalog), 3, "2 should be read from disk");
+        crate::catalog::scope::as_person(async move {
+            let one = png(800, 400).len() as u64 + 64;
+            // Room for two originals in memory.
+            let tiers = Tiers {
+                memory: one * 2 + one / 2,
+                ..ROOMY
+            };
+            let (cache, catalog, _dir) = cache("evict", tiers).await;
+            cache.get(&id(1), ArtworkSize::Original).await.unwrap();
+            cache.get(&id(2), ArtworkSize::Original).await.unwrap();
+            // Use 1 again, so 2 is the least recently used.
+            cache.get(&id(1), ArtworkSize::Original).await.unwrap();
+            cache.get(&id(3), ArtworkSize::Original).await.unwrap();
+            assert!(
+                cache.memory_bytes() <= tiers.memory,
+                "{}",
+                cache.memory_bytes()
+            );
+            assert!(in_memory(&cache, 1) && in_memory(&cache, 3));
+            assert!(!in_memory(&cache, 2), "2 should have left memory");
+            assert!(cache.stats().evictions >= 1);
+            assert_eq!(fetches(&catalog), 3);
+            cache.get(&id(2), ArtworkSize::Original).await.unwrap();
+            assert_eq!(fetches(&catalog), 3, "2 should be read from disk");
+        })
+        .await
     }
 
     #[tokio::test]
     async fn a_restart_keeps_what_is_on_disk() {
-        let catalog = Arc::new(Counting::default());
-        let (_dir, path) = dir("restart").await;
-        let first = ArtworkCache::open(&path, ROOMY, catalog.clone())
-            .await
-            .unwrap();
-        first.get(&id(1), ArtworkSize::Small).await.unwrap();
-        first.close().await;
-        drop(first);
-        let again = ArtworkCache::open(&path, ROOMY, catalog.clone())
-            .await
-            .unwrap();
-        let small = again.get(&id(1), ArtworkSize::Small).await.unwrap();
-        assert_eq!(small.content_type, "image/jpeg");
-        assert_eq!(fetches(&catalog), 1);
-        // Its blocks were written: they take room on disk.
-        assert!(again.stats().disk_bytes.unwrap() > 0);
+        crate::catalog::scope::as_person(async move {
+            let catalog = Arc::new(Counting::default());
+            let (_dir, path) = dir("restart").await;
+            let first = ArtworkCache::open(&path, ROOMY, catalog.clone())
+                .await
+                .unwrap();
+            first.get(&id(1), ArtworkSize::Small).await.unwrap();
+            first.close().await;
+            drop(first);
+            let again = ArtworkCache::open(&path, ROOMY, catalog.clone())
+                .await
+                .unwrap();
+            let small = again.get(&id(1), ArtworkSize::Small).await.unwrap();
+            assert_eq!(small.content_type, "image/jpeg");
+            assert_eq!(fetches(&catalog), 1);
+            // Its blocks were written: they take room on disk.
+            assert!(again.stats().disk_bytes.unwrap() > 0);
+        })
+        .await
     }
 
     #[tokio::test]
     async fn a_missing_image_is_not_cached_and_says_not_found() {
-        let (cache, catalog, _dir) = cache("missing", ROOMY).await;
-        let missing = ArtworkId::new(Namespace::Plex, "/library/metadata/1/thumb/404").unwrap();
-        for _ in 0..2 {
-            assert!(matches!(
-                cache.get(&missing, ArtworkSize::Original).await,
-                Err(ArtworkError::Catalog(CatalogError::NotFound(_)))
-            ));
-        }
-        assert_eq!(fetches(&catalog), 2);
-        assert_eq!(cache.memory_bytes(), 0);
+        crate::catalog::scope::as_person(async move {
+            let (cache, catalog, _dir) = cache("missing", ROOMY).await;
+            let missing = ArtworkId::new(Namespace::Plex, "/library/metadata/1/thumb/404").unwrap();
+            for _ in 0..2 {
+                assert!(matches!(
+                    cache.get(&missing, ArtworkSize::Original).await,
+                    Err(ArtworkError::Catalog(CatalogError::NotFound(_)))
+                ));
+            }
+            assert_eq!(fetches(&catalog), 2);
+            assert_eq!(cache.memory_bytes(), 0);
+        })
+        .await
     }
 
     #[tokio::test]

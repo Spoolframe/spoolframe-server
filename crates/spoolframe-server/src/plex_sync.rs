@@ -68,6 +68,9 @@ const SETTLE: Duration = Duration::from_secs(5);
 /// progress changes every few seconds.
 const CHANGE_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Why the sync's tasks read the whole catalog (P9-12).
+const WHOLE_CATALOG: &str = "Plex watch sync matches every library's state";
+
 /// One side's state of one item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct State {
@@ -1461,7 +1464,7 @@ impl WatchSync {
         let sync = self.clone();
         // Before anything else can link: none is missed.
         let mut links = self.accounts.changes();
-        tokio::spawn(async move {
+        tokio::spawn(crate::catalog::scope::whole(WHOLE_CATALOG, async move {
             sync.reconcile(&changes).await;
             loop {
                 let user = match links.recv().await {
@@ -1481,7 +1484,7 @@ impl WatchSync {
                     Err(e) => tracing::warn!(user = %user, error = %e, "cannot read a Plex link"),
                 }
             }
-        });
+        }));
     }
 
     /// Follow every user linked to Plex now and no one else: at start,
@@ -1522,10 +1525,10 @@ impl WatchSync {
         // A run still going under another link stops, and keeps nothing.
         self.runs(user).relinked();
         let sync = self.clone();
-        let task = tokio::spawn(async move {
+        let task = tokio::spawn(crate::catalog::scope::whole(WHOLE_CATALOG, async move {
             let principal = Principal::LocalUser(user);
             schedule(sync.interval, changes, principal, || sync.run_logged(user)).await;
-        });
+        }));
         let before = self.tasks.lock().insert(user, task.abort_handle());
         if let Some(before) = before {
             before.abort();

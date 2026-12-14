@@ -3125,7 +3125,12 @@ impl ClientProtocol {
     async fn source_of_item(&self, media_id: &str) -> Option<String> {
         let id: MediaId = media_id.parse().ok()?;
         let catalog = &self.services.catalog;
-        match crate::catalog::scope::whole(async { catalog.library_of(&id).await }).await {
+        match crate::catalog::scope::whole(
+            "a download's source is placed by the whole catalog, hidden or not",
+            async { catalog.library_of(&id).await },
+        )
+        .await
+        {
             Ok(Some(library)) => Some(library.to_string()),
             _ => None,
         }
@@ -3152,25 +3157,26 @@ impl ClientProtocol {
         }
     }
 
-    /// Of `items` (ids as written), those in a source hidden from the
-    /// person whose request this runs in (P9-12): each placed by the whole
-    /// catalog, a Plex request apiece, so only asked when one is hidden.
-    /// One that cannot be placed now is not held hidden.
-    async fn hidden_items<'a>(&self, items: impl Iterator<Item = &'a str>) -> HashSet<String> {
-        let Some(hidden) = crate::catalog::scope::hidden_now() else {
-            return HashSet::new();
+    /// Of `who`'s downloads `ids`, those of a source hidden from them
+    /// (P9-12), by the source recorded when each was prepared, as a read
+    /// of it is ([`Self::download_shown`]): Plex not answering never shows
+    /// one hidden as available, and one from before sources were recorded
+    /// that cannot be placed now is held hidden. To work served nothing,
+    /// every one is.
+    async fn hidden_downloads<'a>(
+        &self,
+        who: &Who,
+        ids: impl Iterator<Item = &'a String>,
+    ) -> HashSet<String> {
+        use crate::catalog::scope::{Seen, seen_now};
+        let hidden = match seen_now() {
+            Seen::Everything => return HashSet::new(),
+            Seen::Nothing => return ids.cloned().collect(),
+            Seen::Without(hidden) => hidden,
         };
-        let (catalog, hidden) = (&self.services.catalog, &hidden);
-        let placed = items.filter_map(|text| {
-            let id: MediaId = text.parse().ok()?;
-            Some(async move {
-                let library =
-                    crate::catalog::scope::whole(async { catalog.library_of(&id).await }).await;
-                matches!(library, Ok(Some(library)) if hidden.contains(&library))
-                    .then(|| text.to_owned())
-            })
-        });
-        futures_util::future::join_all(placed)
+        let shown = ids
+            .map(|id| async { (!self.download_shown(who, id, &hidden).await).then(|| id.clone()) });
+        futures_util::future::join_all(shown)
             .await
             .into_iter()
             .flatten()
@@ -6129,9 +6135,7 @@ impl ClientProtocol {
                     .statuses(&principal, &ids)
                     .await
                     .map_err(downloads_error)?;
-                let hidden = self
-                    .hidden_items(statuses.values().map(|status| status.media_id.as_str()))
-                    .await;
+                let hidden = self.hidden_downloads(&who, statuses.keys()).await;
                 // P8-07: those of a paired server's items, as it says.
                 let mut remote = match federation {
                     Some(federation) if !matches!(who, Who::Remote(_)) => federation
@@ -6162,7 +6166,7 @@ impl ClientProtocol {
                                 status.expected_size,
                             );
                             // P9-12: of a source no longer shared with them.
-                            if hidden.contains(&status.media_id) {
+                            if hidden.contains(&info.id) {
                                 no_longer_shared(&mut info);
                             }
                             downloads.push(info);

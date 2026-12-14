@@ -137,6 +137,23 @@ exist: clippy only warns of it, and the ban would then be on nothing. A
 path that exists on one target only, as `std::os::unix::fs`'s do not on
 wasm32, is marked `allow-invalid = true`.
 
+## Catalog scope
+
+Every catalog read in the server names whose it is
+(`crate::catalog::scope`): a person's request runs in
+`scope::within(hidden, ..)`, and the server's own work (the admin,
+background jobs, paired sync, start-up, the CLI commands that read it) in
+`scope::whole(reason, ..)`, wrapped where the task or loop begins. A task
+spawned from a request takes `scope::carry`; a helper that spawns
+whatever it is handed (`runtime::to_the_end`) takes `scope::pass_on`,
+which keeps the caller's scope, if any, and makes none up. A read in
+neither panics in debug and test builds and is served nothing in a
+release build: never work around that with `whole` on a person's path.
+Code that asks the scope itself matches all three of `scope::seen_now()`
+(everything, everything but some, nothing). A test names the scope it
+means (`scope::as_person`, `scope::as_server`), and a test server's stop
+fails if any read named none, even in a task nobody joined.
+
 ## Web UI
 
 `crates/spoolframe-web` is a Dioxus app. It is bundled to wasm and embedded

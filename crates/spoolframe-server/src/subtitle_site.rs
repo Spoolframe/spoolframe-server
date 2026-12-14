@@ -64,11 +64,12 @@ impl SiteError {
 
 /// A client for one site's calls, taking `timeout` each, that follows a
 /// redirect only over HTTPS to a host `is_site` says is the site's own
-/// (at most three).
+/// (at most three). Blocking: it reads the system's CA roots, and fails
+/// without any.
 pub fn client(
     timeout: Duration,
     is_site: impl Fn(&url::Url) -> bool + Send + Sync + 'static,
-) -> reqwest::Client {
+) -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
         .user_agent(concat!("Spoolframe v", env!("CARGO_PKG_VERSION")))
         .timeout(timeout)
@@ -82,7 +83,6 @@ pub fn client(
             }
         }))
         .build()
-        .expect("a client with rustls and no proxy settings builds")
 }
 
 /// `path` under the API at `base`.
@@ -116,8 +116,24 @@ impl Pacer {
     }
 
     /// Wait for this call's turn; `RateLimited` at once while the site
-    /// said to wait.
+    /// said to wait, and when it said so while this call waited its
+    /// turn (to a call made meanwhile).
     pub async fn turn(&self) -> Result<(), SiteError> {
+        self.not_told_to_wait()?;
+        let mut last = self.last_call.lock().await;
+        if let Some(at) = *last {
+            let next = at + self.interval;
+            if next > Instant::now() {
+                tokio::time::sleep_until(next.into()).await;
+            }
+        }
+        self.not_told_to_wait()?;
+        *last = Some(Instant::now());
+        Ok(())
+    }
+
+    /// `RateLimited` while the site said to wait.
+    fn not_told_to_wait(&self) -> Result<(), SiteError> {
         if let Some(until) = *self.wait_until.lock() {
             let now = Instant::now();
             if until > now {
@@ -126,24 +142,20 @@ impl Pacer {
                 });
             }
         }
-        let mut last = self.last_call.lock().await;
-        if let Some(at) = *last {
-            let next = at + self.interval;
-            if next > Instant::now() {
-                tokio::time::sleep_until(next.into()).await;
-            }
-        }
-        *last = Some(Instant::now());
         Ok(())
     }
 
     /// The site answered 429: no call for `retry_after` seconds (1 if it
-    /// did not say, at most an hour). What the caller is told.
+    /// did not say, at most an hour), or until it said before, if later.
+    /// What the caller is told.
     pub fn told_to_wait(&self, retry_after: Option<u64>) -> SiteError {
         let wait = Duration::from_secs(retry_after.unwrap_or(1).clamp(1, 3600));
-        *self.wait_until.lock() = Some(Instant::now() + wait);
+        let mut until = self.wait_until.lock();
+        let now = Instant::now();
+        let later = until.map_or(now + wait, |kept| kept.max(now + wait));
+        *until = Some(later);
         SiteError::RateLimited {
-            retry_after_ms: wait.as_millis() as u64,
+            retry_after_ms: (later - now).as_millis() as u64,
         }
     }
 }
@@ -216,13 +228,30 @@ mod tests {
             .respond_with(ResponseTemplate::new(200))
             .mount(&site)
             .await;
-        let http = client(Duration::from_secs(5), |_| true);
+        let http = client(Duration::from_secs(5), |_| true).unwrap();
         let response = http
             .get(format!("{}/start", site.uri()))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), 302);
+    }
+
+    /// A call that waited its turn while the site said to wait is not
+    /// sent; a shorter wait said later does not end a longer one.
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_call_is_not_sent_once_the_site_says_to_wait() {
+        let pacer = Pacer::new(Duration::from_secs(1));
+        pacer.turn().await.unwrap();
+        let queued = pacer.turn();
+        tokio::pin!(queued);
+        assert!(futures_util::poll!(queued.as_mut()).is_pending());
+        pacer.told_to_wait(Some(60));
+        assert!(matches!(queued.await, Err(SiteError::RateLimited { .. })));
+        let SiteError::RateLimited { retry_after_ms } = pacer.told_to_wait(Some(1)) else {
+            unreachable!()
+        };
+        assert!(retry_after_ms > 50_000, "{retry_after_ms}");
     }
 
     /// A user is told the server's own words of a failure, never the

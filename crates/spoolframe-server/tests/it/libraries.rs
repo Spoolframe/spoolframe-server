@@ -3413,6 +3413,81 @@ async fn a_download_s_source_is_recorded_and_an_unplaced_one_fails_closed() {
     );
 }
 
+/// Review of the fail-closed scope: a download's status follows the
+/// source recorded when it was prepared, as its reads do, so Plex not
+/// answering never shows one of a hidden source as available; and one
+/// from before sources were recorded that cannot be placed now is not
+/// shown available either.
+#[tokio::test]
+async fn a_download_s_status_follows_its_recorded_source_while_plex_cannot_say() {
+    let (tower, served, _, _, _, _) = kids_on_tower_with(
+        "sharing-download-status",
+        ServerOptions {
+            real_media: true,
+            ..ServerOptions::default()
+        },
+    )
+    .await;
+    let film = served.server.dir.join("tower").join("Alien.mkv");
+    std::fs::create_dir_all(film.parent().unwrap()).unwrap();
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25"])
+        .args(["-t", "1", "-pix_fmt", "yuv420p", "-c:v", "libx264"])
+        .arg(&film)
+        .status()
+        .expect("ffmpeg runs");
+    assert!(made.success());
+    let bob = served.server.client().await;
+    crate::downloads_wire::hello(&bob, spoolframe_types::Platform::Linux).await;
+    let bob_session = bob.login("bob", "correct horse").await;
+    let prepared = bob
+        .call(
+            Some(&bob_session),
+            Request::PrepareDownload {
+                id: media("plex:movie:11"),
+                source: spoolframe_protocol::downloads::DownloadSource::Original,
+                tracks: spoolframe_protocol::downloads::DownloadTracks::All,
+                device: None,
+            },
+        )
+        .await;
+    let Response::Ok(Reply::Download(info)) = prepared else {
+        panic!("not prepared: {prepared:?}");
+    };
+    crate::downloads_wire::ready(&bob, &bob_session, &info.id).await;
+    let unavailable =
+        async || match crate::downloads_wire::status(&bob, &bob_session, &info.id).await {
+            Response::Ok(Reply::Downloads { downloads, .. }) => downloads[0].no_longer_available,
+            other => panic!("no status: {other:?}"),
+        };
+    assert!(!unavailable().await, "of a source shared with bob");
+
+    Mock::given(method("GET"))
+        .and(path("/library/metadata/11"))
+        .respond_with(ResponseTemplate::new(500))
+        .with_priority(1)
+        .mount(&tower)
+        .await;
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(served.server.dir.join("spoolframe.db")),
+    )
+    .await
+    .unwrap();
+    // From before sources were recorded, and Plex cannot say where.
+    sqlx::query("UPDATE downloads SET source = NULL")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(unavailable().await, "shown though its source is unknown");
+    // Recorded in a source hidden from bob, while Plex cannot say.
+    sqlx::query("UPDATE downloads SET source = 'plex:2'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(unavailable().await, "shown though its source is hidden");
+}
+
 /// P9-12: Home's rows, and Next up's kept answers, follow a source's
 /// sharing as it changes: an item in progress shows while its source is
 /// shared with the person, and not once it is narrowed again.

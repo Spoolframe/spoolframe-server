@@ -288,44 +288,47 @@ impl Plays {
         // person has not left, so their state is not moved off it. The
         // rest is the store's. A spawned task carries no request's scope;
         // saying so here keeps it from reading as one that lost it.
-        runtime.spawn(crate::catalog::scope::whole(async move {
-            let id = item.id();
-            if let Err(e) = watch.relink(principal, id, &title).await {
-                tracing::warn!(%id, error = %e, "its state could not be re-linked");
-            }
-            let media_id = id.to_string();
-            let (show_id, album_id, artist_id) = match &item {
-                Item::Episode(e) => (Some(e.show_id.to_string()), None, None),
-                Item::Track(t) => (
-                    None,
-                    Some(t.album_id.to_string()),
-                    Some(t.artist_id.to_string()),
-                ),
-                _ => (None, None, None),
-            };
-            let season_id = match &item {
-                Item::Episode(e) => Some(e.season_id.to_string()),
-                _ => None,
-            };
-            let new = NewPlay {
-                media_id: &media_id,
-                kind,
-                show_id: show_id.as_deref(),
-                album_id: album_id.as_deref(),
-                artist_id: artist_id.as_deref(),
-                external_ids: &title,
-                duration_ms,
-                endpoint_id: Some(&endpoint_id),
-                device_name: device_name.as_deref(),
-                playback_id: playback_id.as_deref(),
-                source: source.as_ref(),
-                season_id: season_id.as_deref(),
-            };
-            match watch.store.open_play(principal, new).await {
-                Ok(row) => *opening = Some(row),
-                Err(e) => tracing::warn!(%id, error = %e, "its play could not be opened"),
-            }
-        }));
+        runtime.spawn(crate::catalog::scope::whole(
+            "relink asks whether a copy left the catalog, not whether it is hidden",
+            async move {
+                let id = item.id();
+                if let Err(e) = watch.relink(principal, id, &title).await {
+                    tracing::warn!(%id, error = %e, "its state could not be re-linked");
+                }
+                let media_id = id.to_string();
+                let (show_id, album_id, artist_id) = match &item {
+                    Item::Episode(e) => (Some(e.show_id.to_string()), None, None),
+                    Item::Track(t) => (
+                        None,
+                        Some(t.album_id.to_string()),
+                        Some(t.artist_id.to_string()),
+                    ),
+                    _ => (None, None, None),
+                };
+                let season_id = match &item {
+                    Item::Episode(e) => Some(e.season_id.to_string()),
+                    _ => None,
+                };
+                let new = NewPlay {
+                    media_id: &media_id,
+                    kind,
+                    show_id: show_id.as_deref(),
+                    album_id: album_id.as_deref(),
+                    artist_id: artist_id.as_deref(),
+                    external_ids: &title,
+                    duration_ms,
+                    endpoint_id: Some(&endpoint_id),
+                    device_name: device_name.as_deref(),
+                    playback_id: playback_id.as_deref(),
+                    source: source.as_ref(),
+                    season_id: season_id.as_deref(),
+                };
+                match watch.store.open_play(principal, new).await {
+                    Ok(row) => *opening = Some(row),
+                    Err(e) => tracing::warn!(%id, error = %e, "its play could not be opened"),
+                }
+            },
+        ));
     }
 
     /// The play `handle` got to `position`: it moves on. Written at most

@@ -30,7 +30,7 @@ async fn a_search_sends_the_key_and_its_query_in_order_and_reads_each_file() {
         .expect(1)
         .mount(&server)
         .await;
-    let site = Site::new(account(&server, false));
+    let site = Site::new(account(&server, false)).unwrap();
     let found = site
         .search(&Query {
             moviehash: Some("00000000000200FF".into()),
@@ -77,7 +77,7 @@ async fn told_to_wait_it_waits() {
         .expect(1)
         .mount(&server)
         .await;
-    let site = Site::new(account(&server, false));
+    let site = Site::new(account(&server, false)).unwrap();
     let query = Query {
         query: Some("film".into()),
         languages: "en".into(),
@@ -102,7 +102,7 @@ async fn calls_are_spaced_out() {
         .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"data":[]}"#))
         .mount(&server)
         .await;
-    let site = Site::new(account(&server, false));
+    let site = Site::new(account(&server, false)).unwrap();
     let query = Query {
         languages: "en".into(),
         ..Query::default()
@@ -158,7 +158,7 @@ async fn a_download_signs_in_and_fetches_the_link() {
         .respond_with(ResponseTemplate::new(200).set_body_string("subtitle"))
         .mount(&server)
         .await;
-    let site = Site::new(account(&server, true));
+    let site = Site::new(account(&server, true)).unwrap();
     let got = site.download(101, None).await.unwrap();
     assert_eq!(got.bytes, b"subtitle");
     assert_eq!(got.requests, Some(1));
@@ -181,7 +181,7 @@ async fn an_exhausted_account_says_when_it_resets() {
         })))
         .mount(&server)
         .await;
-    let site = Site::new(account(&server, false));
+    let site = Site::new(account(&server, false)).unwrap();
     assert_eq!(
         site.download(101, Some("srt")).await,
         Err(SiteError::QuotaExhausted {
@@ -202,7 +202,7 @@ async fn a_link_away_from_the_site_is_refused() {
         })))
         .mount(&server)
         .await;
-    let site = Site::new(account(&server, false));
+    let site = Site::new(account(&server, false)).unwrap();
     assert!(matches!(
         site.download(101, None).await,
         Err(SiteError::Unreadable(_))
@@ -225,7 +225,7 @@ async fn a_file_past_the_cap_is_refused() {
         .respond_with(ResponseTemplate::new(200).set_body_bytes(big))
         .mount(&server)
         .await;
-    let site = Site::new(account(&server, false));
+    let site = Site::new(account(&server, false)).unwrap();
     assert!(matches!(
         site.download(101, None).await,
         Err(SiteError::TooLarge(_))
@@ -242,7 +242,7 @@ async fn a_wrong_key_is_refused_with_the_site_s_word() {
         )
         .mount(&server)
         .await;
-    let site = Site::new(account(&server, false));
+    let site = Site::new(account(&server, false)).unwrap();
     let refused = site
         .search(&Query {
             languages: "en".into(),
@@ -273,7 +273,8 @@ async fn an_unreachable_site_is_said_so() {
         api_url: nothing_listens(),
         username: None,
         password: None,
-    });
+    })
+    .unwrap();
     assert!(matches!(
         site.search(&Query::default()).await,
         Err(SiteError::Unreachable(_))
@@ -379,4 +380,129 @@ fn a_search_result_s_names_are_bounded() {
         .max()
         .unwrap();
     assert!(longest <= MAX_NAME, "{longest}");
+}
+
+/// A FIFO in the media file's place is refused at once, not waited on
+/// for a writer.
+#[tokio::test]
+async fn a_fifo_is_not_hashed_nor_waited_on() {
+    let tmp = spoolframe_test_dir::TestDir::new("spoolframe-os-hash-fifo").await;
+    let path = tmp.as_ref().join("film.mkv");
+    let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    let (send, hashed) = std::sync::mpsc::channel();
+    std::thread::spawn(move || send.send(movie_hash(&path).map_err(|e| e.kind())));
+    let hashed = hashed
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("waited on the FIFO");
+    assert_eq!(hashed, Err(std::io::ErrorKind::InvalidInput));
+}
+
+/// A 429 on the granted file holds the site's other calls back, as one
+/// on the API does.
+#[tokio::test]
+async fn a_429_on_the_file_holds_the_site_back() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/download"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "link": format!("{}/files/7", server.uri()),
+            "remaining": 5
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/files/7"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "120"))
+        .mount(&server)
+        .await;
+    let site = Site::new(account(&server, false)).unwrap();
+    assert!(matches!(
+        site.download(7, None).await,
+        Err(SiteError::RateLimited { .. })
+    ));
+    assert!(matches!(
+        site.search(&Query::default()).await,
+        Err(SiteError::RateLimited { .. })
+    ));
+    let asked = server.received_requests().await.unwrap();
+    assert!(asked.iter().all(|r| r.url.path() != "/api/v1/subtitles"));
+}
+
+/// What a grant told its charge: asks sent, and answered.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Counted {
+    sent: usize,
+    answered: usize,
+}
+
+impl Charge for Counted {
+    fn sending(&mut self) {
+        self.sent += 1;
+    }
+    fn answered(&mut self) {
+        self.answered += 1;
+    }
+}
+
+/// A grant given up while it waits for its turn asked the site nothing:
+/// nothing is charged.
+#[tokio::test]
+async fn a_grant_given_up_before_its_turn_charges_nothing() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"data":[]}"#))
+        .mount(&server)
+        .await;
+    let site = Site::new(account(&server, false)).unwrap();
+    site.search(&Query {
+        languages: "en".into(),
+        ..Query::default()
+    })
+    .await
+    .unwrap();
+    let mut charge = Counted::default();
+    let given_up = tokio::time::timeout(MIN_INTERVAL / 5, site.grant(101, None, &mut charge)).await;
+    assert!(given_up.is_err());
+    assert_eq!(charge, Counted::default());
+}
+
+/// A token the site refuses, then a sign-in that fails: the one ask sent
+/// was answered (refused), so nothing is left uncertain.
+#[tokio::test]
+async fn a_refused_token_then_a_failed_sign_in_leaves_nothing_uncertain() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "token": "tok",
+            "status": 200
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/login"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/download"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+            "message": "invalid token"
+        })))
+        .mount(&server)
+        .await;
+    let site = Site::new(account(&server, true)).unwrap();
+    let mut charge = Counted::default();
+    let granted = site.grant(101, None, &mut charge).await;
+    assert!(granted.is_err());
+    assert_eq!(
+        charge,
+        Counted {
+            sent: 1,
+            answered: 1
+        }
+    );
 }

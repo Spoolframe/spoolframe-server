@@ -462,65 +462,68 @@ pub(crate) async fn alice(server: &TestServer) -> Actor {
 
 #[tokio::test]
 async fn a_track_added_to_or_removed_from_a_followed_playlist_shows_up() {
-    let server = TestServer::start("music-playlist-changes").await;
-    server.add_user("alice", PASSWORD, None).await;
-    let actor = alice(&server).await;
-    let playlists = &server.playlists;
-    let made = playlists
-        .create(
-            &actor,
-            "Road trip",
-            Kinds {
-                tracks: true,
-                ..Kinds::default()
-            },
-            Visibility::Shared { with: vec![] },
-        )
-        .await
-        .unwrap();
-    let add = |key: &str| PlaylistEdit::Add {
-        id: track_id(key),
-        before: None,
-    };
-    let revision = playlists
-        .edit(&actor, &made.id, made.revision, vec![add("32")])
-        .await
-        .unwrap()
-        .0;
-    let (laptop, session) = device(&server, Platform::Linux, "alice").await;
-    let ask = |since| {
-        changes(
-            &laptop,
-            &session,
-            vec![],
-            vec![made.id.clone()],
-            false,
-            since,
-        )
-    };
-    let (first, cursor) = ask(None).await;
-    let revision = playlists
-        .edit(&actor, &made.id, revision, vec![add("35")])
-        .await
-        .unwrap()
-        .0;
-    let (added, cursor) = ask(Some(cursor)).await;
-    let entry = server.store.playlist_entries(&made.id).await.unwrap()[0].entry_id;
-    playlists
-        .edit(
-            &actor,
-            &made.id,
-            revision,
-            vec![PlaylistEdit::Remove { entry }],
-        )
-        .await
-        .unwrap();
-    let (removed, _) = ask(Some(cursor)).await;
-    assert_eq!(
-        [&first[0], &added[0], &removed[0]].map(|c| c.tracks.clone()),
-        [tracks(&["32"]), tracks(&["32", "35"]), tracks(&["35"])]
-    );
-    server.stop().await;
+    spoolframe_server::catalog::scope::as_person(async move {
+        let server = TestServer::start("music-playlist-changes").await;
+        server.add_user("alice", PASSWORD, None).await;
+        let actor = alice(&server).await;
+        let playlists = &server.playlists;
+        let made = playlists
+            .create(
+                &actor,
+                "Road trip",
+                Kinds {
+                    tracks: true,
+                    ..Kinds::default()
+                },
+                Visibility::Shared { with: vec![] },
+            )
+            .await
+            .unwrap();
+        let add = |key: &str| PlaylistEdit::Add {
+            id: track_id(key),
+            before: None,
+        };
+        let revision = playlists
+            .edit(&actor, &made.id, made.revision, vec![add("32")])
+            .await
+            .unwrap()
+            .0;
+        let (laptop, session) = device(&server, Platform::Linux, "alice").await;
+        let ask = |since| {
+            changes(
+                &laptop,
+                &session,
+                vec![],
+                vec![made.id.clone()],
+                false,
+                since,
+            )
+        };
+        let (first, cursor) = ask(None).await;
+        let revision = playlists
+            .edit(&actor, &made.id, revision, vec![add("35")])
+            .await
+            .unwrap()
+            .0;
+        let (added, cursor) = ask(Some(cursor)).await;
+        let entry = server.store.playlist_entries(&made.id).await.unwrap()[0].entry_id;
+        playlists
+            .edit(
+                &actor,
+                &made.id,
+                revision,
+                vec![PlaylistEdit::Remove { entry }],
+            )
+            .await
+            .unwrap();
+        let (removed, _) = ask(Some(cursor)).await;
+        assert_eq!(
+            [&first[0], &added[0], &removed[0]].map(|c| c.tracks.clone()),
+            [tracks(&["32"]), tracks(&["32", "35"]), tracks(&["35"])]
+        );
+        server.stop().await;
+    })
+    .await
 }
 
 #[tokio::test]

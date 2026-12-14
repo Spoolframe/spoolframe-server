@@ -373,36 +373,39 @@ async fn request_done(server: &TestServer, id: &str) {
 /// demand plays remuxed from its copy, with no live encode.
 #[tokio::test]
 async fn with_binge_ahead_off_a_playback_plays_a_ready_on_demand_copy() {
-    let (server, client, session) = ready_off("optimized-off", "ac3").await;
-    server
-        .store
-        .put_optimized_profile(&Profile {
-            name: "Small".into(),
-            video_codec: VideoCodec::H264,
-            height: 360,
-            max_bitrate: 1_000_000,
-        })
-        .await
-        .unwrap();
-    let request = server
-        .pool()
-        .put_request(Asked {
-            scope: Scope::Item(movie().id().clone()),
-            profile: "Small".into(),
-            pinned: false,
-            created_by: "admin".into(),
-        })
-        .await
-        .unwrap();
-    request_done(&server, &request.row.id).await;
-    let (_, plan) = start(&client, &session).await;
-    assert_eq!(
-        spoolframe_server::planner::Kind::of(&plan),
-        spoolframe_server::planner::Kind::Remux,
-        "{plan:?}"
-    );
-    client.close().await;
-    server.stop().await;
+    spoolframe_server::catalog::scope::as_server(async move {
+        let (server, client, session) = ready_off("optimized-off", "ac3").await;
+        server
+            .store
+            .put_optimized_profile(&Profile {
+                name: "Small".into(),
+                video_codec: VideoCodec::H264,
+                height: 360,
+                max_bitrate: 1_000_000,
+            })
+            .await
+            .unwrap();
+        let request = server
+            .pool()
+            .put_request(Asked {
+                scope: Scope::Item(movie().id().clone()),
+                profile: "Small".into(),
+                pinned: false,
+                created_by: "admin".into(),
+            })
+            .await
+            .unwrap();
+        request_done(&server, &request.row.id).await;
+        let (_, plan) = start(&client, &session).await;
+        assert_eq!(
+            spoolframe_server::planner::Kind::of(&plan),
+            spoolframe_server::planner::Kind::Remux,
+            "{plan:?}"
+        );
+        client.close().await;
+        server.stop().await;
+    })
+    .await
 }
 
 /// The copy stores the film's DTS converted, alone: its video is the

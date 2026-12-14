@@ -414,120 +414,157 @@ async fn age_the_list() {
 /// on a large library took longer than a client waits.
 #[tokio::test]
 async fn a_second_page_of_all_does_not_list_the_libraries_again() {
-    let h = harness(
-        "second-page",
+    crate::catalog::scope::as_person(async move {
+        let h = harness(
+            "second-page",
+            Big::new(Duration::ZERO, Duration::ZERO),
+            |p| p,
+        )
+        .await;
+        let first = h.page(0).await;
+        assert_eq!(first.total, 2 * TRACKS);
+        let listed = h.listed();
+        let second = h.page(MAX_PAGE).await;
+        assert_eq!(second.offset, MAX_PAGE);
+        assert_eq!(h.listed(), listed, "the second page listed the libraries");
+    })
+    .await
+}
+
+/// Work served nothing is handed no track of All, not the whole list
+/// kept for everyone: not on a page, nor in its counts.
+#[tokio::test]
+async fn work_served_nothing_is_handed_no_track_of_all() {
+    let h = crate::catalog::scope::as_person(harness(
+        "served-nothing",
         Big::new(Duration::ZERO, Duration::ZERO),
         |p| p,
-    )
+    ))
     .await;
-    let first = h.page(0).await;
-    assert_eq!(first.total, 2 * TRACKS);
-    let listed = h.listed();
-    let second = h.page(MAX_PAGE).await;
-    assert_eq!(second.offset, MAX_PAGE);
-    assert_eq!(h.listed(), listed, "the second page listed the libraries");
+    let seen = crate::catalog::scope::as_person(h.page(0)).await;
+    assert_eq!(seen.total, 2 * TRACKS);
+    let lost = crate::catalog::scope::as_lost(h.page(0)).await;
+    assert_eq!((lost.total, lost.entries.len()), (0, 0));
 }
 
 /// Playing All and listing what comes up next use the same list.
 #[tokio::test]
 async fn playing_all_and_its_upcoming_do_not_list_the_libraries_again() {
-    let h = harness("play", Big::new(Duration::ZERO, Duration::ZERO), |p| p).await;
-    h.page(0).await;
-    let listed = h.listed();
-    let first = h
-        .playlists
-        .play(&h.alice, &h.all, None, PlaySettings::default())
-        .await
-        .unwrap()
-        .unwrap();
-    h.playlists
-        .next(&h.alice, &h.all, first.entry)
-        .await
-        .unwrap()
-        .unwrap();
-    h.playlists.upcoming(&h.alice, &h.all, 10).await.unwrap();
-    assert_eq!(h.listed(), listed);
+    crate::catalog::scope::as_person(async move {
+        let h = harness("play", Big::new(Duration::ZERO, Duration::ZERO), |p| p).await;
+        h.page(0).await;
+        let listed = h.listed();
+        let first = h
+            .playlists
+            .play(&h.alice, &h.all, None, PlaySettings::default())
+            .await
+            .unwrap()
+            .unwrap();
+        h.playlists
+            .next(&h.alice, &h.all, first.entry)
+            .await
+            .unwrap()
+            .unwrap();
+        h.playlists.upcoming(&h.alice, &h.all, 10).await.unwrap();
+        assert_eq!(h.listed(), listed);
+    })
+    .await
 }
 
 /// A listing leaves out a track's stream details: a page has what asking
 /// of its files brought, on All and on a long stored playlist.
 #[tokio::test]
 async fn a_page_keeps_what_asking_of_its_files_brought() {
-    let music = Big::new(Duration::ZERO, Duration::ZERO).answering_many();
-    let h = harness("details", music, |p| p).await;
-    let rate = |entry: &PlaylistEntry| match &entry.item {
-        Item::Track(track) => track.sample_rate,
-        _ => None,
-    };
-    let all = h.page(0).await;
-    assert_eq!(rate(&all.entries[0]), Some(96_000));
-    let keys: Vec<u32> = (1..=300).collect();
-    let id = h.stored(&keys).await;
-    let page = h.playlists.get(&h.alice, &id, 0, 100).await.unwrap();
-    assert_eq!(rate(&page.entries[0]), Some(96_000));
+    crate::catalog::scope::as_person(async move {
+        let music = Big::new(Duration::ZERO, Duration::ZERO).answering_many();
+        let h = harness("details", music, |p| p).await;
+        let rate = |entry: &PlaylistEntry| match &entry.item {
+            Item::Track(track) => track.sample_rate,
+            _ => None,
+        };
+        let all = h.page(0).await;
+        assert_eq!(rate(&all.entries[0]), Some(96_000));
+        let keys: Vec<u32> = (1..=300).collect();
+        let id = h.stored(&keys).await;
+        let page = h.playlists.get(&h.alice, &id, 0, 100).await.unwrap();
+        assert_eq!(rate(&page.entries[0]), Some(96_000));
+    })
+    .await
 }
 
 /// A page's 200 files are looked at a few at once, as a playlist's own
 /// entries are, not one after another.
 #[tokio::test]
 async fn a_page_of_all_looks_at_its_files_a_few_at_once() {
-    let h = harness(
-        "files",
-        Big::new(Duration::ZERO, Duration::from_millis(5)),
-        |p| p,
-    )
-    .await;
-    let page = h.page(0).await;
-    assert_eq!(page.entries.len(), MAX_PAGE as usize);
-    let most = h.music.most_looking.load(Ordering::SeqCst);
-    assert!(
-        (2..=CATALOG_FETCHES).contains(&most),
-        "{most} files looked at at once"
-    );
+    crate::catalog::scope::as_person(async move {
+        let h = harness(
+            "files",
+            Big::new(Duration::ZERO, Duration::from_millis(5)),
+            |p| p,
+        )
+        .await;
+        let page = h.page(0).await;
+        assert_eq!(page.entries.len(), MAX_PAGE as usize);
+        let most = h.music.most_looking.load(Ordering::SeqCst);
+        assert!(
+            (2..=CATALOG_FETCHES).contains(&most),
+            "{most} files looked at at once"
+        );
+    })
+    .await
 }
 
 /// A page of All on a catalog that answers for many at once is one
 /// question, however many it lists; 100 requests were 90% of a read.
 #[tokio::test]
 async fn a_page_of_all_asks_of_its_files_once() {
-    let music = Big::new(Duration::ZERO, Duration::ZERO).answering_many();
-    let h = harness("many", music, |p| p).await;
-    h.page(0).await;
-    assert_eq!(h.music.asked_many.load(Ordering::SeqCst), 1);
-    assert_eq!(h.music.files_alone.load(Ordering::SeqCst), 0);
+    crate::catalog::scope::as_person(async move {
+        let music = Big::new(Duration::ZERO, Duration::ZERO).answering_many();
+        let h = harness("many", music, |p| p).await;
+        h.page(0).await;
+        assert_eq!(h.music.asked_many.load(Ordering::SeqCst), 1);
+        assert_eq!(h.music.files_alone.load(Ordering::SeqCst), 0);
+    })
+    .await
 }
 
 /// One whose file cannot be read is said so.
 #[tokio::test]
 async fn a_page_says_which_files_cannot_be_read() {
-    let music = Big::new(Duration::ZERO, Duration::ZERO).answering_many();
-    let h = harness("many-unreadable", music, |p| p).await;
-    let unreadable = plex_track(UNREADABLE);
-    let page = h.first_tracks_of_library_1().await;
-    let entry = page.iter().find(|e| *e.item.id() == unreadable).unwrap();
-    assert!(entry.unavailable);
-    assert_eq!(
-        page.iter().filter(|e| e.unavailable).count(),
-        1,
-        "the others are readable"
-    );
+    crate::catalog::scope::as_person(async move {
+        let music = Big::new(Duration::ZERO, Duration::ZERO).answering_many();
+        let h = harness("many-unreadable", music, |p| p).await;
+        let unreadable = plex_track(UNREADABLE);
+        let page = h.first_tracks_of_library_1().await;
+        let entry = page.iter().find(|e| *e.item.id() == unreadable).unwrap();
+        assert!(entry.unavailable);
+        assert_eq!(
+            page.iter().filter(|e| e.unavailable).count(),
+            1,
+            "the others are readable"
+        );
+    })
+    .await
 }
 
 /// A stored playlist of thousands is not a request per entry: every read
 /// of it asked two of each, at any page, for its total.
 #[tokio::test]
 async fn a_large_stored_playlist_asks_for_its_entries_at_one_go() {
-    let music = Big::new(Duration::ZERO, Duration::ZERO).answering_many();
-    let h = harness("many-stored", music, |p| p).await;
-    let id = h.stored(&(1..=3000).collect::<Vec<_>>()).await;
-    let page = h.playlists.get(&h.alice, &id, 0, 100).await.unwrap();
-    assert_eq!((page.total, page.playable), (3000, 2999));
-    assert_eq!(page.entries.len(), 100);
-    assert_eq!(h.music.files_alone.load(Ordering::SeqCst), 0);
-    assert!(
-        h.music.items_alone.load(Ordering::SeqCst) <= super::MOSAIC_LOOKUPS,
-        "only its picture's"
-    );
+    crate::catalog::scope::as_person(async move {
+        let music = Big::new(Duration::ZERO, Duration::ZERO).answering_many();
+        let h = harness("many-stored", music, |p| p).await;
+        let id = h.stored(&(1..=3000).collect::<Vec<_>>()).await;
+        let page = h.playlists.get(&h.alice, &id, 0, 100).await.unwrap();
+        assert_eq!((page.total, page.playable), (3000, 2999));
+        assert_eq!(page.entries.len(), 100);
+        assert_eq!(h.music.files_alone.load(Ordering::SeqCst), 0);
+        assert!(
+            h.music.items_alone.load(Ordering::SeqCst) <= super::MOSAIC_LOOKUPS,
+            "only its picture's"
+        );
+    })
+    .await
 }
 
 /// With All's list at hand, a page of a large stored playlist asks the
@@ -536,55 +573,64 @@ async fn a_large_stored_playlist_asks_for_its_entries_at_one_go() {
 /// only the track on the page is known not to be.
 #[tokio::test]
 async fn a_large_stored_playlist_asks_only_of_its_page_with_all_at_hand() {
-    let music = Big::new(Duration::ZERO, Duration::ZERO).answering_many();
-    let h = harness("many-page", music, |p| p).await;
-    h.page(0).await;
-    let id = h
-        .stored_with_gone(&(1..=3000).collect::<Vec<_>>(), TRACKS + 1)
-        .await;
-    h.music.most_many.store(0, Ordering::SeqCst);
-    let first = h.playlists.get(&h.alice, &id, 0, 100).await.unwrap();
-    assert_eq!(h.music.most_many.load(Ordering::SeqCst), 100, "the page");
-    assert_eq!(first.total, 3000, "its row dropped");
-    assert_eq!(first.playable, 2999);
-    assert_eq!(first.entries[2].item.id(), &plex_track(UNREADABLE));
-    assert!(first.entries[2].unavailable);
-    let second = h.playlists.get(&h.alice, &id, 100, 100).await.unwrap();
-    assert_eq!(second.offset, 100);
-    assert_eq!(second.entries[0].item.id(), &plex_track(1_000_101));
-    assert_eq!(second.playable, 3000, "its page is all readable");
-    assert_eq!(h.music.files_alone.load(Ordering::SeqCst), 0);
+    crate::catalog::scope::as_person(async move {
+        let music = Big::new(Duration::ZERO, Duration::ZERO).answering_many();
+        let h = harness("many-page", music, |p| p).await;
+        h.page(0).await;
+        let id = h
+            .stored_with_gone(&(1..=3000).collect::<Vec<_>>(), TRACKS + 1)
+            .await;
+        h.music.most_many.store(0, Ordering::SeqCst);
+        let first = h.playlists.get(&h.alice, &id, 0, 100).await.unwrap();
+        assert_eq!(h.music.most_many.load(Ordering::SeqCst), 100, "the page");
+        assert_eq!(first.total, 3000, "its row dropped");
+        assert_eq!(first.playable, 2999);
+        assert_eq!(first.entries[2].item.id(), &plex_track(UNREADABLE));
+        assert!(first.entries[2].unavailable);
+        let second = h.playlists.get(&h.alice, &id, 100, 100).await.unwrap();
+        assert_eq!(second.offset, 100);
+        assert_eq!(second.entries[0].item.id(), &plex_track(1_000_101));
+        assert_eq!(second.playable, 3000, "its page is all readable");
+        assert_eq!(h.music.files_alone.load(Ordering::SeqCst), 0);
+    })
+    .await
 }
 
 /// An entry the catalog no longer has still drops out, asked alone, and
 /// the rest are not; the same track twice is two entries.
 #[tokio::test]
 async fn an_entry_left_out_of_the_answer_is_resolved_alone() {
-    let music = Big::new(Duration::ZERO, Duration::ZERO).answering_many();
-    let h = harness("many-gone", music, |p| p).await;
-    let gone = TRACKS + 1;
-    let id = h.stored_with_gone(&[1, 2, 2], gone).await;
-    let page = h.playlists.get(&h.alice, &id, 0, 100).await.unwrap();
-    let keys: Vec<&str> = page.entries.iter().map(|e| e.item.id().key()).collect();
-    assert_eq!(keys, ["1000001", "1000002", "1000002"]);
-    assert_eq!(page.total, 3);
-    assert_eq!(
-        h.playlists.store.playlist_entries(&id).await.unwrap().len(),
-        3
-    );
-    assert_eq!(h.music.files_alone.load(Ordering::SeqCst), 0);
+    crate::catalog::scope::as_person(async move {
+        let music = Big::new(Duration::ZERO, Duration::ZERO).answering_many();
+        let h = harness("many-gone", music, |p| p).await;
+        let gone = TRACKS + 1;
+        let id = h.stored_with_gone(&[1, 2, 2], gone).await;
+        let page = h.playlists.get(&h.alice, &id, 0, 100).await.unwrap();
+        let keys: Vec<&str> = page.entries.iter().map(|e| e.item.id().key()).collect();
+        assert_eq!(keys, ["1000001", "1000002", "1000002"]);
+        assert_eq!(page.total, 3);
+        assert_eq!(
+            h.playlists.store.playlist_entries(&id).await.unwrap().len(),
+            3
+        );
+        assert_eq!(h.music.files_alone.load(Ordering::SeqCst), 0);
+    })
+    .await
 }
 
 /// A scan shows in All once the list is older than it is kept for: the
 /// read that finds it old starts the listing, and a read after has it.
 #[tokio::test]
 async fn a_scan_shows_in_all_after_the_list_is_kept_for() {
-    let h = harness("scan", Big::new(Duration::ZERO, Duration::ZERO), |p| p).await;
-    assert_eq!(h.page(0).await.total, 2 * TRACKS);
-    h.music.add_track(2);
-    assert_eq!(h.page(0).await.total, 2 * TRACKS, "kept a while");
-    age_the_list().await;
-    h.until_total(2 * TRACKS + 1).await;
+    crate::catalog::scope::as_person(async move {
+        let h = harness("scan", Big::new(Duration::ZERO, Duration::ZERO), |p| p).await;
+        assert_eq!(h.page(0).await.total, 2 * TRACKS);
+        h.music.add_track(2);
+        assert_eq!(h.page(0).await.total, 2 * TRACKS, "kept a while");
+        age_the_list().await;
+        h.until_total(2 * TRACKS + 1).await;
+    })
+    .await
 }
 
 /// The bug: past the time the list is kept, opening All waited for every
@@ -592,41 +638,50 @@ async fn a_scan_shows_in_all_after_the_list_is_kept_for() {
 /// everyone else reading All meanwhile.
 #[tokio::test]
 async fn an_old_list_is_read_while_the_libraries_are_listed_once_behind_it() {
-    let h = harness("behind", Big::new(Duration::ZERO, Duration::ZERO), |p| p).await;
-    h.page(0).await;
-    let listed = h.listed();
-    h.music.add_track(1);
-    age_the_list().await;
-    let held = h.music.listing.write().await;
-    let (first, second) = tokio::join!(h.page_at_once(0), h.page_at_once(MAX_PAGE));
-    assert_eq!(first.total, 2 * TRACKS, "the old list");
-    assert_eq!(second.total, 2 * TRACKS, "the old list");
-    h.page_at_once(0).await;
-    assert_eq!(h.listed(), listed + 2, "each library listed once");
-    drop(held);
-    h.until_total(2 * TRACKS + 1).await;
+    crate::catalog::scope::as_person(async move {
+        let h = harness("behind", Big::new(Duration::ZERO, Duration::ZERO), |p| p).await;
+        h.page(0).await;
+        let listed = h.listed();
+        h.music.add_track(1);
+        age_the_list().await;
+        let held = h.music.listing.write().await;
+        let (first, second) = tokio::join!(h.page_at_once(0), h.page_at_once(MAX_PAGE));
+        assert_eq!(first.total, 2 * TRACKS, "the old list");
+        assert_eq!(second.total, 2 * TRACKS, "the old list");
+        h.page_at_once(0).await;
+        assert_eq!(h.listed(), listed + 2, "each library listed once");
+        drop(held);
+        h.until_total(2 * TRACKS + 1).await;
+    })
+    .await
 }
 
 /// A Plex server that is down now leaves the list there is.
 #[tokio::test]
 async fn an_old_list_is_read_while_the_libraries_cannot_be_listed() {
-    let h = harness("down", Big::new(Duration::ZERO, Duration::ZERO), |p| p).await;
-    h.page(0).await;
-    h.music.down.store(true, Ordering::SeqCst);
-    age_the_list().await;
-    assert_eq!(h.page(0).await.total, 2 * TRACKS);
+    crate::catalog::scope::as_person(async move {
+        let h = harness("down", Big::new(Duration::ZERO, Duration::ZERO), |p| p).await;
+        h.page(0).await;
+        h.music.down.store(true, Ordering::SeqCst);
+        age_the_list().await;
+        assert_eq!(h.page(0).await.total, 2 * TRACKS);
+    })
+    .await
 }
 
 /// The first to open All after a start does not list the libraries: they
 /// are listed ahead of it.
 #[tokio::test]
 async fn all_is_listed_ahead_of_its_first_read() {
-    let h = harness("ahead", Big::new(Duration::ZERO, Duration::ZERO), |p| p).await;
-    h.playlists.keep_all_listed();
-    h.until_kept().await;
-    let _held = h.music.listing.write().await;
-    assert_eq!(h.page_at_once(0).await.total, 2 * TRACKS);
-    assert_eq!(h.listed(), 2, "no read listed them");
+    crate::catalog::scope::as_person(async move {
+        let h = harness("ahead", Big::new(Duration::ZERO, Duration::ZERO), |p| p).await;
+        h.playlists.keep_all_listed();
+        h.until_kept().await;
+        let _held = h.music.listing.write().await;
+        assert_eq!(h.page_at_once(0).await.total, 2 * TRACKS);
+        assert_eq!(h.listed(), 2, "no read listed them");
+    })
+    .await
 }
 
 /// A replaced catalog is listed with no read to ask for it.
@@ -649,35 +704,41 @@ async fn a_replaced_catalog_lists_all_ahead_of_the_next_read() {
 /// read: what it served may be gone.
 #[tokio::test]
 async fn a_read_under_a_replaced_catalog_waits_for_its_list() {
-    let (replaced, changes) = tokio::sync::watch::channel(0u64);
-    let h = harness("waits", Big::new(Duration::ZERO, Duration::ZERO), |p| {
-        p.with_catalog_changes(changes)
+    crate::catalog::scope::as_person(async move {
+        let (replaced, changes) = tokio::sync::watch::channel(0u64);
+        let h = harness("waits", Big::new(Duration::ZERO, Duration::ZERO), |p| {
+            p.with_catalog_changes(changes)
+        })
+        .await;
+        h.playlists.keep_all_listed();
+        h.until_total(2 * TRACKS).await;
+        let held = h.music.listing.write().await;
+        h.music.add_track(1);
+        replaced.send_modify(|n| *n += 1);
+        h.until_listed(4).await;
+        let read = h.page(0);
+        let waited = tokio::time::timeout(Duration::from_millis(50), read).await;
+        assert!(waited.is_err(), "the replaced catalog's list was read");
+        drop(held);
+        assert_eq!(h.page(0).await.total, 2 * TRACKS + 1);
     })
-    .await;
-    h.playlists.keep_all_listed();
-    h.until_total(2 * TRACKS).await;
-    let held = h.music.listing.write().await;
-    h.music.add_track(1);
-    replaced.send_modify(|n| *n += 1);
-    h.until_listed(4).await;
-    let read = h.page(0);
-    let waited = tokio::time::timeout(Duration::from_millis(50), read).await;
-    assert!(waited.is_err(), "the replaced catalog's list was read");
-    drop(held);
-    assert_eq!(h.page(0).await.total, 2 * TRACKS + 1);
+    .await
 }
 
 /// A replaced catalog (a library added, removed or changed) lists All
 /// again at once.
 #[tokio::test]
 async fn a_replaced_catalog_lists_all_again_at_once() {
-    let (replaced, changes) = tokio::sync::watch::channel(0u64);
-    let h = harness("replaced", Big::new(Duration::ZERO, Duration::ZERO), |p| {
-        p.with_catalog_changes(changes)
+    crate::catalog::scope::as_person(async move {
+        let (replaced, changes) = tokio::sync::watch::channel(0u64);
+        let h = harness("replaced", Big::new(Duration::ZERO, Duration::ZERO), |p| {
+            p.with_catalog_changes(changes)
+        })
+        .await;
+        assert_eq!(h.page(0).await.total, 2 * TRACKS);
+        h.music.add_track(1);
+        replaced.send_modify(|n| *n += 1);
+        assert_eq!(h.page(0).await.total, 2 * TRACKS + 1);
     })
-    .await;
-    assert_eq!(h.page(0).await.total, 2 * TRACKS);
-    h.music.add_track(1);
-    replaced.send_modify(|n| *n += 1);
-    assert_eq!(h.page(0).await.total, 2 * TRACKS + 1);
+    .await
 }

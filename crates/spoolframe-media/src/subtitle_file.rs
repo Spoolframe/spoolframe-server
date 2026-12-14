@@ -112,6 +112,64 @@ pub fn keep(bytes: &[u8]) -> Result<Kept, FileError> {
     })
 }
 
+/// What the end-of-directory records near the end of the zip archive
+/// `bytes` say of its directory: each one a reader might take, as one may
+/// hide in another's comment.
+#[derive(Debug, PartialEq, Eq)]
+enum Listed {
+    /// The most entries any of them lists.
+    Entries(usize),
+    /// One of them leads to a ZIP64 record (a size, an offset or a count
+    /// saturated), or a ZIP64 record or locator is there: its count is
+    /// what a reader takes, and no subtitle archive needs one.
+    Zip64,
+    /// No record, which a reader refuses anyway.
+    None,
+}
+
+fn listed(bytes: &[u8]) -> Listed {
+    // The record is 22 bytes, then a comment of up to 64 KiB; a ZIP64
+    // record and its locator come just before it.
+    const RECORD: usize = 22;
+    const ZIP64: usize = 56 + 20;
+    let from = bytes
+        .len()
+        .saturating_sub(ZIP64 + RECORD + usize::from(u16::MAX));
+    let tail = &bytes[from..];
+    if tail
+        .windows(4)
+        .any(|w| w == b"PK\x06\x06" || w == b"PK\x06\x07")
+    {
+        return Listed::Zip64;
+    }
+    let mut most = None;
+    for at in (0..tail.len().saturating_sub(RECORD - 1))
+        .filter(|&at| tail[at..].starts_with(b"PK\x05\x06"))
+    {
+        let u16_at = |n: usize| u16::from_le_bytes([tail[at + n], tail[at + n + 1]]);
+        let u32_at = |n: usize| {
+            u32::from_le_bytes([
+                tail[at + n],
+                tail[at + n + 1],
+                tail[at + n + 2],
+                tail[at + n + 3],
+            ])
+        };
+        // Entries on this disk and in all, the directory's size and
+        // where it starts: any saturated sends a reader to ZIP64's.
+        if u16_at(8) == u16::MAX
+            || u16_at(10) == u16::MAX
+            || u32_at(12) == u32::MAX
+            || u32_at(16) == u32::MAX
+        {
+            return Listed::Zip64;
+        }
+        let entries = usize::from(u16_at(8).max(u16_at(10)));
+        most = Some(most.map_or(entries, |m: usize| m.max(entries)));
+    }
+    most.map_or(Listed::None, Listed::Entries)
+}
+
 /// Whether `bytes` is a zip archive, by its first local header.
 pub fn is_archive(bytes: &[u8]) -> bool {
     bytes.starts_with(b"PK\x03\x04")
@@ -132,6 +190,21 @@ pub fn unpack(bytes: &[u8], episode: Option<(u32, u32)>) -> Result<Vec<u8>, File
         return Err(FileError::TooLarge);
     }
     let bad = |e: zip::result::ZipError| FileError::BadArchive(e.to_string());
+    // Counted before it is read: reading it indexes every entry its
+    // directory lists, as many as fit in its size.
+    match listed(bytes) {
+        Listed::Entries(listed) if listed > MAX_ARCHIVE_ENTRIES => {
+            return Err(FileError::BadArchive(format!(
+                "it lists {listed} entries, more than {MAX_ARCHIVE_ENTRIES}"
+            )));
+        }
+        Listed::Zip64 => {
+            return Err(FileError::BadArchive(
+                "it has a ZIP64 directory, which no subtitle archive needs".into(),
+            ));
+        }
+        Listed::Entries(_) | Listed::None => {}
+    }
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(bad)?;
     if archive.len() > MAX_ARCHIVE_ENTRIES {
         return Err(FileError::BadArchive(format!(
@@ -382,6 +455,55 @@ mod tests {
             zip.write_all(bytes).unwrap();
         }
         zip.finish().unwrap().into_inner()
+    }
+
+    /// An archive whose directory lists more entries than any subtitle
+    /// archive has is refused by its count, before its directory is
+    /// read: tens of thousands fit in its size.
+    #[test]
+    fn an_archive_listing_too_many_entries_is_refused_before_it_is_read() {
+        let mut archive = zipped(&[("Film.srt", SRT.as_bytes())]);
+        let record = archive.len() - 22;
+        assert!(archive[record..].starts_with(b"PK\x05\x06"));
+        for field in [8, 10] {
+            archive[record + field..record + field + 2].copy_from_slice(&5000u16.to_le_bytes());
+        }
+        let Err(FileError::BadArchive(why)) = unpack(&archive, None) else {
+            panic!("not refused");
+        };
+        assert!(why.contains("5000 entries"), "{why}");
+    }
+
+    /// An archive whose classic end record lists one entry but points to
+    /// a ZIP64 one, which lists thousands, is refused by the pre-check: a
+    /// reader takes the ZIP64 record's count.
+    #[test]
+    fn an_archive_with_a_zip64_directory_is_refused_before_it_is_read() {
+        let archive = zipped(&[("Film.srt", SRT.as_bytes())]);
+        let record = archive.len() - 22;
+        let field32 = |at: usize| u32::from_le_bytes(archive[at..at + 4].try_into().unwrap());
+        let (size, offset) = (field32(record + 12), field32(record + 16));
+        let mut zip64 = archive[..record].to_vec();
+        let at64 = zip64.len() as u64;
+        zip64.extend_from_slice(b"PK\x06\x06");
+        zip64.extend_from_slice(&44u64.to_le_bytes());
+        zip64.extend_from_slice(&[45, 0, 45, 0]);
+        zip64.extend_from_slice(&[0; 8]);
+        zip64.extend_from_slice(&5000u64.to_le_bytes());
+        zip64.extend_from_slice(&5000u64.to_le_bytes());
+        zip64.extend_from_slice(&u64::from(size).to_le_bytes());
+        zip64.extend_from_slice(&u64::from(offset).to_le_bytes());
+        zip64.extend_from_slice(b"PK\x06\x07");
+        zip64.extend_from_slice(&0u32.to_le_bytes());
+        zip64.extend_from_slice(&at64.to_le_bytes());
+        zip64.extend_from_slice(&1u32.to_le_bytes());
+        let mut end = archive[record..].to_vec();
+        end[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        zip64.extend_from_slice(&end);
+        let Err(FileError::BadArchive(why)) = unpack(&zip64, None) else {
+            panic!("not refused");
+        };
+        assert!(why.contains("ZIP64"), "{why}");
     }
 
     #[test]

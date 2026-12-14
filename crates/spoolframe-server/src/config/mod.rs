@@ -343,15 +343,20 @@ fn trimmed(value: &Option<String>) -> Option<&str> {
     value.as_deref().map(str::trim).filter(|v| !v.is_empty())
 }
 
-/// A subtitle site's URL, `default` if left out.
+/// A subtitle site's URL, `default` if left out: HTTPS, or HTTP on a
+/// loopback host (a test's). The account's password and key go to it, so
+/// plain HTTP across a network would show them to anyone on the way.
 fn site_url(key: &'static str, value: Option<&str>, default: &str) -> Result<Url, ConfigError> {
     let text = value.unwrap_or(default);
     Url::parse(text)
         .ok()
-        .filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+        .filter(|u| {
+            u.host_str().is_some()
+                && (u.scheme() == "https" || (u.scheme() == "http" && on_loopback(u)))
+        })
         .ok_or_else(|| ConfigError::Invalid {
             key,
-            message: format!("{text:?} is not an http(s) URL"),
+            message: format!("{text:?} is not an https URL (http only on localhost)"),
         })
 }
 
@@ -3657,6 +3662,24 @@ mod tests {
                 matches!(opensubtitles(block), Err(ConfigError::Invalid { .. })),
                 "{block}"
             );
+        }
+    }
+
+    /// The account's password goes to the API: over HTTPS, or HTTP only
+    /// to this machine.
+    #[test]
+    fn opensubtitles_takes_plain_http_only_on_localhost() {
+        let api = |url: &str| opensubtitles(&format!(r#"api_url = "{url}";"#));
+        assert!(matches!(
+            api("http://api.example.com/api/v1"),
+            Err(ConfigError::Invalid { .. })
+        ));
+        for url in [
+            "https://api.example.com/api/v1",
+            "http://127.0.0.1:8080/api/v1",
+            "http://localhost:8080/api/v1",
+        ] {
+            assert!(api(url).is_ok(), "{url}");
         }
     }
 

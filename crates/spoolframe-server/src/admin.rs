@@ -2300,6 +2300,21 @@ impl AdminApi {
             .is_some_and(|s| s.user == user))
     }
 
+    /// The sources hidden from `principal` (P9-12), for a `me.*` call
+    /// to read the catalog [`crate::catalog::scope::within`].
+    async fn hidden_from_user(
+        &self,
+        principal: Principal,
+    ) -> std::collections::BTreeSet<spoolframe_types::LibraryId> {
+        match &self.sharing {
+            Some(sharing) => {
+                let actor = crate::principal::local_actor(self.auth.store(), principal).await;
+                sharing.hidden_from(&actor)
+            }
+            None => Default::default(),
+        }
+    }
+
     /// The title of the series or movie `scope` names, if the catalog
     /// answers by `until`.
     async fn title_of(&self, scope: &str, until: tokio::time::Instant) -> Option<String> {
@@ -3062,24 +3077,30 @@ impl MeApiServer for AdminApi {
         // One wait for all the titles: a list of overrides is not held up
         // by Plex being down.
         let until = tokio::time::Instant::now() + TITLE_WAIT;
-        let mut entries = Vec::with_capacity(overrides.len());
-        for (scope, picked) in overrides {
-            entries.push(TrackOverrideEntry {
-                title: self.title_of(&scope, until).await,
-                id: scope,
-                audio: picked.audio.map(|a| AudioPick {
-                    language: a.language,
-                    role: a.role,
-                }),
-                subtitle: picked.subtitle.map(|s| match s {
-                    SubtitleChoice::Track { language, role } => {
-                        SubtitlePick::Track { language, role }
-                    }
-                    SubtitleChoice::Off => SubtitlePick::Off,
-                }),
-            });
-        }
-        Ok(entries)
+        // Titled as the caller's own catalog serves them (P9-12): one in
+        // a library not shared with them is listed by its id alone.
+        let hidden = self.hidden_from_user(Principal::LocalUser(user.user)).await;
+        let titled = async {
+            let mut entries = Vec::with_capacity(overrides.len());
+            for (scope, picked) in overrides {
+                entries.push(TrackOverrideEntry {
+                    title: self.title_of(&scope, until).await,
+                    id: scope,
+                    audio: picked.audio.map(|a| AudioPick {
+                        language: a.language,
+                        role: a.role,
+                    }),
+                    subtitle: picked.subtitle.map(|s| match s {
+                        SubtitleChoice::Track { language, role } => {
+                            SubtitlePick::Track { language, role }
+                        }
+                        SubtitleChoice::Off => SubtitlePick::Off,
+                    }),
+                });
+            }
+            entries
+        };
+        Ok(crate::catalog::scope::within(hidden, titled).await)
     }
 
     async fn clear_track_override(&self, ext: &Extensions, id: String) -> RpcResult<()> {
@@ -3103,13 +3124,7 @@ impl MeApiServer for AdminApi {
         // Titles as the caller's own catalog serves them (P9-12): a show
         // in a library no longer shared with them is listed by its id,
         // so they can still lift the block, but not named.
-        let hidden = match &self.sharing {
-            Some(sharing) => {
-                let actor = crate::principal::local_actor(self.auth.store(), principal).await;
-                sharing.hidden_from(&actor)
-            }
-            None => Default::default(),
-        };
+        let hidden = self.hidden_from_user(principal).await;
         // One wait for all the titles, as the track overrides have: the
         // list is not held up by Plex being down.
         let until = tokio::time::Instant::now() + TITLE_WAIT;

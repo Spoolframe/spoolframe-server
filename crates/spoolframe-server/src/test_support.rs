@@ -298,12 +298,37 @@ impl FakeCatalog {
     /// the request this runs in may not see: not served it, nor found
     /// for it by its external ids, as a view without that section.
     fn hidden_here(&self, id: &MediaId) -> bool {
-        crate::catalog::scope::hidden_now().is_some_and(|hidden| {
-            self.moved
+        use crate::catalog::scope::{Seen, seen_now};
+        match seen_now() {
+            Seen::Everything => false,
+            Seen::Nothing => true,
+            Seen::Without(hidden) => self
+                .moved
                 .lock()
                 .get(id)
-                .is_some_and(|library| hidden.contains(library))
-        })
+                .is_some_and(|library| hidden.contains(library)),
+        }
+    }
+
+    /// Whether image `id` is of an item ([`poster_of`] its key) moved to
+    /// a library the request this runs in may not see: not served, as a
+    /// Plex view without that section authorizes it.
+    fn artwork_hidden_here(&self, id: &ArtworkId) -> bool {
+        let Some(key) = id
+            .key()
+            .strip_prefix("/library/metadata/")
+            .and_then(|rest| rest.split('/').next())
+        else {
+            return false;
+        };
+        let moved: Vec<MediaId> = self
+            .moved
+            .lock()
+            .keys()
+            .filter(|item| item.key() == key)
+            .cloned()
+            .collect();
+        moved.iter().any(|item| self.hidden_here(item))
     }
 
     /// Give `id` the key `key`, as a rebuilt library does: the old key is
@@ -934,6 +959,11 @@ impl Catalog for FakeCatalog {
     /// show is in no library. An item moved is in the library it was
     /// moved to.
     async fn library_of(&self, id: &MediaId) -> Result<Option<LibraryId>, CatalogError> {
+        // As the live catalog does, it asks whose read this is: one that
+        // names no one panics here too.
+        if crate::catalog::scope::seen_now() == crate::catalog::scope::Seen::Nothing {
+            return Err(CatalogError::NotSetUp);
+        }
         if self.current(id).is_none() {
             return Err(CatalogError::NotFound(id.to_string()));
         }
@@ -1046,6 +1076,9 @@ impl Catalog for FakeCatalog {
     async fn artwork(&self, id: &ArtworkId) -> Result<Image, CatalogError> {
         self.artwork_asks
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.artwork_hidden_here(id) {
+            return Err(CatalogError::NotServed(id.to_string()));
+        }
         if *self.failing_images.lock() {
             return Err(CatalogError::Backend {
                 url: "the fake PMS".into(),

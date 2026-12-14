@@ -561,52 +561,58 @@ mod tests {
     /// tracks) is chosen by it, until it is cleared from either episode.
     #[tokio::test]
     async fn a_pick_on_one_episode_carries_to_the_next_until_cleared() {
-        let store = test_store("tracks-override").await;
-        let catalog = FakeCatalog::new(PathBuf::from("/nonexistent/movie.mkv"));
-        let (e12, e13) = (episode("12", "11", 1, 1), episode("13", "11", 1, 2));
-        let (e12, e13) = (e12.id(), e13.id());
-        let always = english(SubtitleMode::Always, SdhPreference::Accept);
-        store.set_track_preferences(ALICE, &always).await.unwrap();
-        // On episode 12 the viewer turns subtitles off.
-        let picked = Selection {
-            audio: Some(2),
-            subtitle: None,
-        };
-        let scope = override_scope(&catalog, e12).await.unwrap();
-        let remembered = TrackOverride::from_selection(&b99(), picked);
-        store
-            .set_track_override(ALICE, &scope, &remembered)
-            .await
-            .unwrap();
+        crate::catalog::scope::as_person(async move {
+            let store = test_store("tracks-override").await;
+            let catalog = FakeCatalog::new(PathBuf::from("/nonexistent/movie.mkv"));
+            let (e12, e13) = (episode("12", "11", 1, 1), episode("13", "11", 1, 2));
+            let (e12, e13) = (e12.id(), e13.id());
+            let always = english(SubtitleMode::Always, SdhPreference::Accept);
+            store.set_track_preferences(ALICE, &always).await.unwrap();
+            // On episode 12 the viewer turns subtitles off.
+            let picked = Selection {
+                audio: Some(2),
+                subtitle: None,
+            };
+            let scope = override_scope(&catalog, e12).await.unwrap();
+            let remembered = TrackOverride::from_selection(&b99(), picked);
+            store
+                .set_track_override(ALICE, &scope, &remembered)
+                .await
+                .unwrap();
 
-        let chosen_for = async |id| {
-            let scope = override_scope(&catalog, id).await.unwrap();
-            let preferences = store.track_preferences(ALICE).await.unwrap();
-            let remembered = store.track_override(ALICE, &scope).await.unwrap();
-            choose(&b99(), &preferences, remembered.as_ref())
-        };
-        let next = chosen_for(e13).await;
-        assert_eq!(next.selection.subtitle, None);
-        assert_eq!(next.subtitle, TrackReason::Override);
-        assert_eq!(next.audio, TrackReason::Override);
+            let chosen_for = async |id| {
+                let scope = override_scope(&catalog, id).await.unwrap();
+                let preferences = store.track_preferences(ALICE).await.unwrap();
+                let remembered = store.track_override(ALICE, &scope).await.unwrap();
+                choose(&b99(), &preferences, remembered.as_ref())
+            };
+            let next = chosen_for(e13).await;
+            assert_eq!(next.selection.subtitle, None);
+            assert_eq!(next.subtitle, TrackReason::Override);
+            assert_eq!(next.audio, TrackReason::Override);
 
-        let scope = override_scope(&catalog, e13).await.unwrap();
-        store.clear_track_override(ALICE, &scope).await.unwrap();
-        assert_eq!(chosen_for(e13).await.subtitle, TrackReason::Preferences);
+            let scope = override_scope(&catalog, e13).await.unwrap();
+            store.clear_track_override(ALICE, &scope).await.unwrap();
+            assert_eq!(chosen_for(e13).await.subtitle, TrackReason::Preferences);
+        })
+        .await
     }
 
     #[tokio::test]
     async fn an_override_of_anything_but_an_episode_is_its_own() {
-        let catalog = FakeCatalog::new(PathBuf::from("/nonexistent/movie.mkv"));
-        let movie = crate::test_support::movie();
-        assert_eq!(
-            override_scope(&catalog, movie.id()).await.unwrap(),
-            movie.id().to_string()
-        );
-        let e15 = episode("15", "14", 2, 1);
-        assert_eq!(
-            override_scope(&catalog, e15.id()).await.unwrap(),
-            "plex:show:10"
-        );
+        crate::catalog::scope::as_person(async move {
+            let catalog = FakeCatalog::new(PathBuf::from("/nonexistent/movie.mkv"));
+            let movie = crate::test_support::movie();
+            assert_eq!(
+                override_scope(&catalog, movie.id()).await.unwrap(),
+                movie.id().to_string()
+            );
+            let e15 = episode("15", "14", 2, 1);
+            assert_eq!(
+                override_scope(&catalog, e15.id()).await.unwrap(),
+                "plex:show:10"
+            );
+        })
+        .await
     }
 }

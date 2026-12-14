@@ -537,131 +537,134 @@ async fn an_album_added_to_a_followed_artist_comes_down_on_the_next_connect() {
 /// unless its album is downloaded too.
 #[tokio::test]
 async fn a_downloaded_playlist_s_added_track_comes_down_and_a_removed_one_goes_unless_held() {
-    let server = music_server("sdk-music-playlist").await;
-    let actor = alice_actor(&server).await;
-    let playlists = &server.playlists;
-    let made = playlists
-        .create(
-            &actor,
-            "Road trip",
-            Kinds {
-                tracks: true,
-                ..Kinds::default()
-            },
-            Visibility::Shared { with: vec![] },
-        )
-        .await
-        .unwrap();
-    let add = |key: &str| PlaylistEdit::Add {
-        id: track_id(key),
-        before: None,
-    };
-    let revision = playlists
-        .edit(&actor, &made.id, made.revision, vec![add("32")])
-        .await
-        .unwrap()
-        .0;
-    let dir = TestDir::new("spoolframe-sdk-music-playlist").await;
-    let storage = Arc::new(MemoryStorage::default());
-    let client = device(&server, &storage, &dir).await;
-    let session = alice(&server, &client).await;
-    let user = session.user().user_id.clone();
-    let downloads = client.downloads();
-    downloads
-        .start_music(
-            &session,
-            MusicTarget::Album {
-                id: album("31").id().clone(),
-            },
-        )
-        .await
-        .unwrap();
-    downloads
-        .start_music(
-            &session,
-            MusicTarget::Playlist {
-                id: made.id.clone(),
-            },
-        )
-        .await
-        .unwrap();
-    settled(&client).await;
-    let kept = || {
-        let mut keys: Vec<String> = downloads
-            .music_tracks()
-            .into_iter()
-            .filter(|t| t.phase == DownloadPhase::Done)
-            .map(|t| t.item.id().key().to_owned())
-            .collect();
-        keys.sort();
-        keys
-    };
-    let first = kept();
-
-    // 35 added, 32 (also on the album) removed.
-    let entry_of = |key: &'static str| {
-        let store = server.store.clone();
-        let id = made.id.clone();
-        async move {
-            store
-                .playlist_entries(&id)
-                .await
-                .unwrap()
-                .into_iter()
-                .find(|e| e.media_id == track_id(key).to_string())
-                .unwrap()
-                .entry_id
-        }
-    };
-    let revision = playlists
-        .edit(
-            &actor,
-            &made.id,
-            revision,
-            vec![
-                add("35"),
-                PlaylistEdit::Remove {
-                    entry: entry_of("32").await,
+    spoolframe_server::catalog::scope::as_person(async move {
+        let server = music_server("sdk-music-playlist").await;
+        let actor = alice_actor(&server).await;
+        let playlists = &server.playlists;
+        let made = playlists
+            .create(
+                &actor,
+                "Road trip",
+                Kinds {
+                    tracks: true,
+                    ..Kinds::default()
                 },
-            ],
-        )
-        .await
-        .unwrap()
-        .0;
-    downloads.sync_music(&session).await.unwrap();
-    settled(&client).await;
-    let changed = kept();
-    let music = offline(&client, &server, &user);
-    let listed = downloaded_playlist(&music, &made.id)
-        .tracks
-        .iter()
-        .map(|t| t.item.id().key().to_owned())
-        .collect::<Vec<_>>();
+                Visibility::Shared { with: vec![] },
+            )
+            .await
+            .unwrap();
+        let add = |key: &str| PlaylistEdit::Add {
+            id: track_id(key),
+            before: None,
+        };
+        let revision = playlists
+            .edit(&actor, &made.id, made.revision, vec![add("32")])
+            .await
+            .unwrap()
+            .0;
+        let dir = TestDir::new("spoolframe-sdk-music-playlist").await;
+        let storage = Arc::new(MemoryStorage::default());
+        let client = device(&server, &storage, &dir).await;
+        let session = alice(&server, &client).await;
+        let user = session.user().user_id.clone();
+        let downloads = client.downloads();
+        downloads
+            .start_music(
+                &session,
+                MusicTarget::Album {
+                    id: album("31").id().clone(),
+                },
+            )
+            .await
+            .unwrap();
+        downloads
+            .start_music(
+                &session,
+                MusicTarget::Playlist {
+                    id: made.id.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        settled(&client).await;
+        let kept = || {
+            let mut keys: Vec<String> = downloads
+                .music_tracks()
+                .into_iter()
+                .filter(|t| t.phase == DownloadPhase::Done)
+                .map(|t| t.item.id().key().to_owned())
+                .collect();
+            keys.sort();
+            keys
+        };
+        let first = kept();
 
-    // 35, held by the playlist alone, removed.
-    playlists
-        .edit(
-            &actor,
-            &made.id,
-            revision,
-            vec![PlaylistEdit::Remove {
-                entry: entry_of("35").await,
-            }],
-        )
-        .await
-        .unwrap();
-    downloads.sync_music(&session).await.unwrap();
-    assert_eq!(
-        (first, changed, listed, kept()),
-        (
-            vec!["32".to_owned(), "33".to_owned()],
-            vec!["32".to_owned(), "33".to_owned(), "35".to_owned()],
-            vec!["35".to_owned()],
-            vec!["32".to_owned(), "33".to_owned()],
-        )
-    );
-    client.close().await;
-    server.stop().await;
+        // 35 added, 32 (also on the album) removed.
+        let entry_of = |key: &'static str| {
+            let store = server.store.clone();
+            let id = made.id.clone();
+            async move {
+                store
+                    .playlist_entries(&id)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|e| e.media_id == track_id(key).to_string())
+                    .unwrap()
+                    .entry_id
+            }
+        };
+        let revision = playlists
+            .edit(
+                &actor,
+                &made.id,
+                revision,
+                vec![
+                    add("35"),
+                    PlaylistEdit::Remove {
+                        entry: entry_of("32").await,
+                    },
+                ],
+            )
+            .await
+            .unwrap()
+            .0;
+        downloads.sync_music(&session).await.unwrap();
+        settled(&client).await;
+        let changed = kept();
+        let music = offline(&client, &server, &user);
+        let listed = downloaded_playlist(&music, &made.id)
+            .tracks
+            .iter()
+            .map(|t| t.item.id().key().to_owned())
+            .collect::<Vec<_>>();
+
+        // 35, held by the playlist alone, removed.
+        playlists
+            .edit(
+                &actor,
+                &made.id,
+                revision,
+                vec![PlaylistEdit::Remove {
+                    entry: entry_of("35").await,
+                }],
+            )
+            .await
+            .unwrap();
+        downloads.sync_music(&session).await.unwrap();
+        assert_eq!(
+            (first, changed, listed, kept()),
+            (
+                vec!["32".to_owned(), "33".to_owned()],
+                vec!["32".to_owned(), "33".to_owned(), "35".to_owned()],
+                vec!["35".to_owned()],
+                vec!["32".to_owned(), "33".to_owned()],
+            )
+        );
+        client.close().await;
+        server.stop().await;
+    })
+    .await
 }
 
 /// On a mobile network with cellular downloads off nothing is fetched; on
@@ -963,64 +966,67 @@ async fn road_trip(server: &TestServer, keys: &[&str]) -> (String, u64) {
 /// the device stays connected: no reconnect, no sync asked for.
 #[tokio::test]
 async fn a_track_added_to_a_downloaded_playlist_comes_down_while_connected() {
-    let server = music_server("sdk-music-live-add").await;
-    let (playlist, revision) = road_trip(&server, &["32"]).await;
-    let dir = TestDir::new("spoolframe-sdk-music-live-add").await;
-    let storage = Arc::new(MemoryStorage::default());
-    let client = device(&server, &storage, &dir).await;
-    let session = alice(&server, &client).await;
-    let user = session.user().user_id.clone();
-    client
-        .downloads()
-        .start_music(
-            &session,
-            MusicTarget::Playlist {
-                id: playlist.clone(),
-            },
-        )
-        .await
-        .unwrap();
-    settled(&client).await;
-    let first = whole(&client);
+    spoolframe_server::catalog::scope::as_person(async move {
+        let server = music_server("sdk-music-live-add").await;
+        let (playlist, revision) = road_trip(&server, &["32"]).await;
+        let dir = TestDir::new("spoolframe-sdk-music-live-add").await;
+        let storage = Arc::new(MemoryStorage::default());
+        let client = device(&server, &storage, &dir).await;
+        let session = alice(&server, &client).await;
+        let user = session.user().user_id.clone();
+        client
+            .downloads()
+            .start_music(
+                &session,
+                MusicTarget::Playlist {
+                    id: playlist.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        settled(&client).await;
+        let first = whole(&client);
 
-    // Added from elsewhere: the server's own edit, not this device's.
-    let actor = alice_actor(&server).await;
-    server
-        .playlists
-        .edit(
-            &actor,
-            &playlist,
-            revision,
-            vec![PlaylistEdit::Add {
-                id: track_id("35"),
-                before: None,
-            }],
-        )
-        .await
-        .unwrap();
-    followed_to(&client, &["32", "35"]).await;
-    let music = offline(&client, &server, &user);
-    let listed = downloaded_playlist(&music, &playlist);
-    assert_eq!(
-        (
-            first,
-            listed
-                .tracks
-                .iter()
-                .map(|t| t.item.id().key().to_owned())
-                .collect::<Vec<_>>(),
-            std::fs::read(&listed.tracks[1].file_path).unwrap() == source(&server, "35"),
-            connected(&client, &server),
-        ),
-        (
-            vec!["32".to_owned()],
-            vec!["32".to_owned(), "35".to_owned()],
-            true,
-            true,
-        )
-    );
-    client.close().await;
-    server.stop().await;
+        // Added from elsewhere: the server's own edit, not this device's.
+        let actor = alice_actor(&server).await;
+        server
+            .playlists
+            .edit(
+                &actor,
+                &playlist,
+                revision,
+                vec![PlaylistEdit::Add {
+                    id: track_id("35"),
+                    before: None,
+                }],
+            )
+            .await
+            .unwrap();
+        followed_to(&client, &["32", "35"]).await;
+        let music = offline(&client, &server, &user);
+        let listed = downloaded_playlist(&music, &playlist);
+        assert_eq!(
+            (
+                first,
+                listed
+                    .tracks
+                    .iter()
+                    .map(|t| t.item.id().key().to_owned())
+                    .collect::<Vec<_>>(),
+                std::fs::read(&listed.tracks[1].file_path).unwrap() == source(&server, "35"),
+                connected(&client, &server),
+            ),
+            (
+                vec!["32".to_owned()],
+                vec!["32".to_owned(), "35".to_owned()],
+                true,
+                true,
+            )
+        );
+        client.close().await;
+        server.stop().await;
+    })
+    .await
 }
 
 /// Tracks removed from a downloaded playlist on the server go while the
@@ -1028,78 +1034,81 @@ async fn a_track_added_to_a_downloaded_playlist_comes_down_while_connected() {
 /// 32 stays, as its album is downloaded too.
 #[tokio::test]
 async fn a_track_removed_from_a_downloaded_playlist_goes_while_connected_unless_held() {
-    let server = music_server("sdk-music-live-remove").await;
-    let (playlist, revision) = road_trip(&server, &["32", "35"]).await;
-    let dir = TestDir::new("spoolframe-sdk-music-live-remove").await;
-    let storage = Arc::new(MemoryStorage::default());
-    let client = device(&server, &storage, &dir).await;
-    let session = alice(&server, &client).await;
-    let user = session.user().user_id.clone();
-    let downloads = client.downloads();
-    downloads
-        .start_music(
-            &session,
-            MusicTarget::Album {
-                id: album("31").id().clone(),
-            },
-        )
-        .await
-        .unwrap();
-    downloads
-        .start_music(
-            &session,
-            MusicTarget::Playlist {
-                id: playlist.clone(),
-            },
-        )
-        .await
-        .unwrap();
-    settled(&client).await;
-    let first = whole(&client);
-    let file_35 = downloads
-        .music_tracks()
-        .into_iter()
-        .find(|t| t.item.id().key() == "35")
-        .and_then(|t| t.file_path)
-        .unwrap();
+    spoolframe_server::catalog::scope::as_person(async move {
+        let server = music_server("sdk-music-live-remove").await;
+        let (playlist, revision) = road_trip(&server, &["32", "35"]).await;
+        let dir = TestDir::new("spoolframe-sdk-music-live-remove").await;
+        let storage = Arc::new(MemoryStorage::default());
+        let client = device(&server, &storage, &dir).await;
+        let session = alice(&server, &client).await;
+        let user = session.user().user_id.clone();
+        let downloads = client.downloads();
+        downloads
+            .start_music(
+                &session,
+                MusicTarget::Album {
+                    id: album("31").id().clone(),
+                },
+            )
+            .await
+            .unwrap();
+        downloads
+            .start_music(
+                &session,
+                MusicTarget::Playlist {
+                    id: playlist.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        settled(&client).await;
+        let first = whole(&client);
+        let file_35 = downloads
+            .music_tracks()
+            .into_iter()
+            .find(|t| t.item.id().key() == "35")
+            .and_then(|t| t.file_path)
+            .unwrap();
 
-    let removes = server
-        .store
-        .playlist_entries(&playlist)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|e| PlaylistEdit::Remove { entry: e.entry_id })
-        .collect();
-    let actor = alice_actor(&server).await;
-    server
-        .playlists
-        .edit(&actor, &playlist, revision, removes)
-        .await
-        .unwrap();
-    followed_to(&client, &["32", "33"]).await;
-    let music = offline(&client, &server, &user);
-    assert_eq!(
-        (
-            first,
-            file_35.exists(),
-            downloaded_playlist(&music, &playlist).tracks.len(),
-            marks(&music),
-            connected(&client, &server),
-        ),
-        (
-            vec!["32".to_owned(), "33".to_owned(), "35".to_owned()],
-            false,
-            0,
-            vec![
-                ("32".to_owned(), OfflineMark::Download),
-                ("33".to_owned(), OfflineMark::Download),
-            ],
-            true,
-        )
-    );
-    client.close().await;
-    server.stop().await;
+        let removes = server
+            .store
+            .playlist_entries(&playlist)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| PlaylistEdit::Remove { entry: e.entry_id })
+            .collect();
+        let actor = alice_actor(&server).await;
+        server
+            .playlists
+            .edit(&actor, &playlist, revision, removes)
+            .await
+            .unwrap();
+        followed_to(&client, &["32", "33"]).await;
+        let music = offline(&client, &server, &user);
+        assert_eq!(
+            (
+                first,
+                file_35.exists(),
+                downloaded_playlist(&music, &playlist).tracks.len(),
+                marks(&music),
+                connected(&client, &server),
+            ),
+            (
+                vec!["32".to_owned(), "33".to_owned(), "35".to_owned()],
+                false,
+                0,
+                vec![
+                    ("32".to_owned(), OfflineMark::Download),
+                    ("33".to_owned(), OfflineMark::Download),
+                ],
+                true,
+            )
+        );
+        client.close().await;
+        server.stop().await;
+    })
+    .await
 }
 
 /// The final review of 0.21.2: a track a downloaded playlist lost, which
@@ -1107,67 +1116,70 @@ async fn a_track_removed_from_a_downloaded_playlist_goes_while_connected_unless_
 /// go of by a later sync, not held for good.
 #[tokio::test]
 async fn a_removed_track_not_let_go_of_goes_at_a_later_sync() {
-    use std::os::unix::fs::PermissionsExt;
-    let server = music_server("sdk-music-release-again").await;
-    let (playlist, revision) = road_trip(&server, &["32", "35"]).await;
-    let dir = TestDir::new("spoolframe-sdk-music-release-again").await;
-    let storage = Arc::new(MemoryStorage::default());
-    let client = device(&server, &storage, &dir).await;
-    let session = alice(&server, &client).await;
-    let downloads = client.downloads();
-    downloads
-        .start_music(
-            &session,
-            MusicTarget::Playlist {
-                id: playlist.clone(),
-            },
-        )
-        .await
-        .unwrap();
-    settled(&client).await;
-    let file_35 = downloads
-        .music_tracks()
-        .into_iter()
-        .find(|t| t.item.id().key() == "35")
-        .and_then(|t| t.file_path)
-        .unwrap();
-    // The tracks' folder: a track is taken off by a rename in it.
-    let tracks = file_35.parent().unwrap().parent().unwrap().to_path_buf();
-    let mode = |mode| std::fs::set_permissions(&tracks, std::fs::Permissions::from_mode(mode));
+    spoolframe_server::catalog::scope::as_person(async move {
+        use std::os::unix::fs::PermissionsExt;
+        let server = music_server("sdk-music-release-again").await;
+        let (playlist, revision) = road_trip(&server, &["32", "35"]).await;
+        let dir = TestDir::new("spoolframe-sdk-music-release-again").await;
+        let storage = Arc::new(MemoryStorage::default());
+        let client = device(&server, &storage, &dir).await;
+        let session = alice(&server, &client).await;
+        let downloads = client.downloads();
+        downloads
+            .start_music(
+                &session,
+                MusicTarget::Playlist {
+                    id: playlist.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        settled(&client).await;
+        let file_35 = downloads
+            .music_tracks()
+            .into_iter()
+            .find(|t| t.item.id().key() == "35")
+            .and_then(|t| t.file_path)
+            .unwrap();
+        // The tracks' folder: a track is taken off by a rename in it.
+        let tracks = file_35.parent().unwrap().parent().unwrap().to_path_buf();
+        let mode = |mode| std::fs::set_permissions(&tracks, std::fs::Permissions::from_mode(mode));
 
-    mode(0o555).unwrap();
-    let entry_35 = server
-        .store
-        .playlist_entries(&playlist)
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|e| e.media_id == track_id("35").to_string())
-        .unwrap()
-        .entry_id;
-    let actor = alice_actor(&server).await;
-    server
-        .playlists
-        .edit(
-            &actor,
-            &playlist,
-            revision,
-            vec![PlaylistEdit::Remove { entry: entry_35 }],
-        )
-        .await
-        .unwrap();
-    // Failed here, or in the follower before it.
-    let _ = downloads.sync_music(&session).await;
-    let held_while_failing = file_35.exists();
-    mode(0o755).unwrap();
-    downloads.sync_music(&session).await.unwrap();
-    assert_eq!(
-        (held_while_failing, file_35.exists()),
-        (true, false),
-        "let go of once it can be"
-    );
-    client.close().await;
-    server.stop().await;
+        mode(0o555).unwrap();
+        let entry_35 = server
+            .store
+            .playlist_entries(&playlist)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|e| e.media_id == track_id("35").to_string())
+            .unwrap()
+            .entry_id;
+        let actor = alice_actor(&server).await;
+        server
+            .playlists
+            .edit(
+                &actor,
+                &playlist,
+                revision,
+                vec![PlaylistEdit::Remove { entry: entry_35 }],
+            )
+            .await
+            .unwrap();
+        // Failed here, or in the follower before it.
+        let _ = downloads.sync_music(&session).await;
+        let held_while_failing = file_35.exists();
+        mode(0o755).unwrap();
+        downloads.sync_music(&session).await.unwrap();
+        assert_eq!(
+            (held_while_failing, file_35.exists()),
+            (true, false),
+            "let go of once it can be"
+        );
+        client.close().await;
+        server.stop().await;
+    })
+    .await
 }
 
 /// The cursor kept in the device's `music.json` under `dir`.
@@ -1193,87 +1205,93 @@ fn kept_cursor(dir: &Path) -> Option<String> {
 /// given, rather than drop it.
 #[tokio::test]
 async fn a_live_ask_about_liked_alone_keeps_the_cursor() {
-    let server = music_server("sdk-music-live-cursor").await;
-    let actor = alice_actor(&server).await;
-    server
-        .playlists
-        .like(&actor, &[track_id("33")])
-        .await
-        .unwrap();
-    let dir = TestDir::new("spoolframe-sdk-music-live-cursor").await;
-    let storage = Arc::new(MemoryStorage::default());
-    let client = device(&server, &storage, &dir).await;
-    let session = alice(&server, &client).await;
-    client
-        .downloads()
-        .start_music(&session, MusicTarget::Liked)
-        .await
-        .unwrap();
-    settled(&client).await;
-    server
-        .playlists
-        .like(&actor, &[track_id("35")])
-        .await
-        .unwrap();
-    followed_to(&client, &["33", "35"]).await;
-    assert!(kept_cursor(&dir).is_some(), "the cursor was dropped");
-    client.close().await;
-    server.stop().await;
+    spoolframe_server::catalog::scope::as_person(async move {
+        let server = music_server("sdk-music-live-cursor").await;
+        let actor = alice_actor(&server).await;
+        server
+            .playlists
+            .like(&actor, &[track_id("33")])
+            .await
+            .unwrap();
+        let dir = TestDir::new("spoolframe-sdk-music-live-cursor").await;
+        let storage = Arc::new(MemoryStorage::default());
+        let client = device(&server, &storage, &dir).await;
+        let session = alice(&server, &client).await;
+        client
+            .downloads()
+            .start_music(&session, MusicTarget::Liked)
+            .await
+            .unwrap();
+        settled(&client).await;
+        server
+            .playlists
+            .like(&actor, &[track_id("35")])
+            .await
+            .unwrap();
+        followed_to(&client, &["33", "35"]).await;
+        assert!(kept_cursor(&dir).is_some(), "the cursor was dropped");
+        client.close().await;
+        server.stop().await;
+    })
+    .await
 }
 
 /// A track liked elsewhere while Liked is downloaded comes down while the
 /// device stays connected (`LikedChanged`).
 #[tokio::test]
 async fn a_track_liked_elsewhere_comes_down_while_connected() {
-    let server = music_server("sdk-music-live-liked").await;
-    let actor = alice_actor(&server).await;
-    server
-        .playlists
-        .like(&actor, &[track_id("33")])
-        .await
-        .unwrap();
-    let dir = TestDir::new("spoolframe-sdk-music-live-liked").await;
-    let storage = Arc::new(MemoryStorage::default());
-    let client = device(&server, &storage, &dir).await;
-    let session = alice(&server, &client).await;
-    let user = session.user().user_id.clone();
-    client
-        .downloads()
-        .start_music(&session, MusicTarget::Liked)
-        .await
-        .unwrap();
-    settled(&client).await;
-    let first = whole(&client);
+    spoolframe_server::catalog::scope::as_person(async move {
+        let server = music_server("sdk-music-live-liked").await;
+        let actor = alice_actor(&server).await;
+        server
+            .playlists
+            .like(&actor, &[track_id("33")])
+            .await
+            .unwrap();
+        let dir = TestDir::new("spoolframe-sdk-music-live-liked").await;
+        let storage = Arc::new(MemoryStorage::default());
+        let client = device(&server, &storage, &dir).await;
+        let session = alice(&server, &client).await;
+        let user = session.user().user_id.clone();
+        client
+            .downloads()
+            .start_music(&session, MusicTarget::Liked)
+            .await
+            .unwrap();
+        settled(&client).await;
+        let first = whole(&client);
 
-    server
-        .playlists
-        .like(&actor, &[track_id("35")])
-        .await
-        .unwrap();
-    followed_to(&client, &["33", "35"]).await;
-    assert_eq!(
-        (
-            first,
-            offline(&client, &server, &user)
-                .playlists
-                .iter()
-                .find(|p| p.target == MusicTarget::Liked)
-                .expect("Liked is listed offline")
-                .tracks
-                .iter()
-                .map(|t| t.item.id().key().to_owned())
-                .collect::<Vec<_>>(),
-            connected(&client, &server),
-        ),
-        (
-            vec!["33".to_owned()],
-            // Liked newest first.
-            vec!["35".to_owned(), "33".to_owned()],
-            true,
-        )
-    );
-    client.close().await;
-    server.stop().await;
+        server
+            .playlists
+            .like(&actor, &[track_id("35")])
+            .await
+            .unwrap();
+        followed_to(&client, &["33", "35"]).await;
+        assert_eq!(
+            (
+                first,
+                offline(&client, &server, &user)
+                    .playlists
+                    .iter()
+                    .find(|p| p.target == MusicTarget::Liked)
+                    .expect("Liked is listed offline")
+                    .tracks
+                    .iter()
+                    .map(|t| t.item.id().key().to_owned())
+                    .collect::<Vec<_>>(),
+                connected(&client, &server),
+            ),
+            (
+                vec!["33".to_owned()],
+                // Liked newest first.
+                vec!["35".to_owned(), "33".to_owned()],
+                true,
+            )
+        );
+        client.close().await;
+        server.stop().await;
+    })
+    .await
 }
 
 /// A music download says where it is over its tracks, and each track's
@@ -1340,45 +1358,48 @@ fn road_trip_offline(
 /// offline with nothing here. An edit from elsewhere is read again.
 #[tokio::test]
 async fn a_playlist_never_opened_is_kept_for_offline_and_read_again_when_it_changes() {
-    let server = music_server("sdk-music-playlist-cache").await;
-    let (playlist, revision) = road_trip(&server, &["32", "33"]).await;
-    let dir = TestDir::new("spoolframe-sdk-music-playlist-cache").await;
-    let storage = Arc::new(MemoryStorage::default());
-    let client = device(&server, &storage, &dir).await;
-    let session = alice(&server, &client).await;
-    let user = session.user().user_id.clone();
-    let kept = eventually(Duration::from_secs(30), || {
-        road_trip_offline(&client, &server, &user).is_some()
-    })
-    .await;
-    let first = road_trip_offline(&client, &server, &user);
+    spoolframe_server::catalog::scope::as_person(async move {
+        let server = music_server("sdk-music-playlist-cache").await;
+        let (playlist, revision) = road_trip(&server, &["32", "33"]).await;
+        let dir = TestDir::new("spoolframe-sdk-music-playlist-cache").await;
+        let storage = Arc::new(MemoryStorage::default());
+        let client = device(&server, &storage, &dir).await;
+        let session = alice(&server, &client).await;
+        let user = session.user().user_id.clone();
+        let kept = eventually(Duration::from_secs(30), || {
+            road_trip_offline(&client, &server, &user).is_some()
+        })
+        .await;
+        let first = road_trip_offline(&client, &server, &user);
 
-    let actor = alice_actor(&server).await;
-    server
-        .playlists
-        .edit(
-            &actor,
-            &playlist,
-            revision,
-            vec![PlaylistEdit::Add {
-                id: track_id("35"),
-                before: None,
-            }],
-        )
-        .await
-        .unwrap();
-    let reread = eventually(Duration::from_secs(30), || {
-        road_trip_offline(&client, &server, &user).is_some_and(|(total, _, _)| total == Some(3))
+        let actor = alice_actor(&server).await;
+        server
+            .playlists
+            .edit(
+                &actor,
+                &playlist,
+                revision,
+                vec![PlaylistEdit::Add {
+                    id: track_id("35"),
+                    before: None,
+                }],
+            )
+            .await
+            .unwrap();
+        let reread = eventually(Duration::from_secs(30), || {
+            road_trip_offline(&client, &server, &user).is_some_and(|(total, _, _)| total == Some(3))
+        })
+        .await;
+        assert_eq!(
+            (kept, first, reread),
+            (
+                true,
+                Some((Some(2), 0, vec!["32".to_owned(), "33".to_owned()])),
+                true
+            )
+        );
+        client.close().await;
+        server.stop().await;
     })
-    .await;
-    assert_eq!(
-        (kept, first, reread),
-        (
-            true,
-            Some((Some(2), 0, vec!["32".to_owned(), "33".to_owned()])),
-            true
-        )
-    );
-    client.close().await;
-    server.stop().await;
+    .await
 }

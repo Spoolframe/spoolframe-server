@@ -440,201 +440,216 @@ async fn alice_and_bob(h: &Harness) {
 
 #[tokio::test]
 async fn each_watch_state_is_the_user_s_own() {
-    let h = harness("own-state").await;
-    alice_and_bob(&h).await;
-    use WatchedState::*;
-    assert_eq!(
-        h.all(h.alice, &movies(), None, watched(&[Watched])).await,
-        ["1"]
-    );
-    assert_eq!(
-        h.all(h.alice, &movies(), None, watched(&[InProgress]))
-            .await,
-        ["3"]
-    );
-    // Heat, glanced at, is not started.
-    assert_eq!(
-        h.all(h.alice, &movies(), None, watched(&[Unwatched])).await,
-        ["2", "4", "5", "6"]
-    );
-    assert_eq!(
-        h.all(h.alice, &movies(), None, watched(&[Watched, InProgress]))
-            .await,
-        ["1", "3"]
-    );
-    // Bob's watched is not Alice's.
-    assert_eq!(
-        h.all(h.bob, &movies(), None, watched(&[Watched])).await,
-        ["6"]
-    );
-    assert_eq!(
-        h.all(h.bob, &movies(), None, watched(&[Unwatched])).await,
-        ["1", "2", "3", "4", "5"]
-    );
+    crate::catalog::scope::as_person(async move {
+        let h = harness("own-state").await;
+        alice_and_bob(&h).await;
+        use WatchedState::*;
+        assert_eq!(
+            h.all(h.alice, &movies(), None, watched(&[Watched])).await,
+            ["1"]
+        );
+        assert_eq!(
+            h.all(h.alice, &movies(), None, watched(&[InProgress]))
+                .await,
+            ["3"]
+        );
+        // Heat, glanced at, is not started.
+        assert_eq!(
+            h.all(h.alice, &movies(), None, watched(&[Unwatched])).await,
+            ["2", "4", "5", "6"]
+        );
+        assert_eq!(
+            h.all(h.alice, &movies(), None, watched(&[Watched, InProgress]))
+                .await,
+            ["1", "3"]
+        );
+        // Bob's watched is not Alice's.
+        assert_eq!(
+            h.all(h.bob, &movies(), None, watched(&[Watched])).await,
+            ["6"]
+        );
+        assert_eq!(
+            h.all(h.bob, &movies(), None, watched(&[Unwatched])).await,
+            ["1", "2", "3", "4", "5"]
+        );
+    })
+    .await
 }
 
 #[tokio::test]
 async fn last_played_puts_the_never_played_last_both_ways() {
-    let h = harness("last-played").await;
-    alice_and_bob(&h).await;
-    assert_eq!(
-        h.all(h.alice, &movies(), sort(SortKey::LastPlayed, true), None)
-            .await,
-        ["3", "5", "1", "2", "4", "6"]
-    );
-    assert_eq!(
-        h.all(h.alice, &movies(), sort(SortKey::LastPlayed, false), None)
-            .await,
-        ["1", "5", "3", "2", "4", "6"]
-    );
-    // Bob's plays order Bob's list.
-    assert_eq!(
-        h.all(h.bob, &movies(), sort(SortKey::LastPlayed, true), None)
-            .await,
-        ["6", "1", "2", "3", "4", "5"]
-    );
+    crate::catalog::scope::as_person(async move {
+        let h = harness("last-played").await;
+        alice_and_bob(&h).await;
+        assert_eq!(
+            h.all(h.alice, &movies(), sort(SortKey::LastPlayed, true), None)
+                .await,
+            ["3", "5", "1", "2", "4", "6"]
+        );
+        assert_eq!(
+            h.all(h.alice, &movies(), sort(SortKey::LastPlayed, false), None)
+                .await,
+            ["1", "5", "3", "2", "4", "6"]
+        );
+        // Bob's plays order Bob's list.
+        assert_eq!(
+            h.all(h.bob, &movies(), sort(SortKey::LastPlayed, true), None)
+                .await,
+            ["6", "1", "2", "3", "4", "5"]
+        );
+    })
+    .await
 }
 
 #[tokio::test]
 async fn the_watch_state_combines_with_the_catalog_s_sort_and_filter() {
-    let h = harness("combined").await;
-    alice_and_bob(&h).await;
-    let unwatched_comedies = Some(ItemFilter {
-        watched: vec![WatchedState::Unwatched],
-        genres: vec!["comedy".into()],
-        ..ItemFilter::default()
-    });
-    assert_eq!(
-        h.all(
-            h.alice,
-            &movies(),
-            sort(SortKey::Released, true),
-            unwatched_comedies
-        )
-        .await,
-        ["6", "2"]
-    );
-    let comedies = Some(ItemFilter {
-        genres: vec!["Comedy".into()],
-        ..ItemFilter::default()
-    });
-    assert_eq!(
-        h.all(
-            h.alice,
-            &movies(),
-            sort(SortKey::LastPlayed, true),
-            comedies
-        )
-        .await,
-        ["3", "2", "6"]
-    );
+    crate::catalog::scope::as_person(async move {
+        let h = harness("combined").await;
+        alice_and_bob(&h).await;
+        let unwatched_comedies = Some(ItemFilter {
+            watched: vec![WatchedState::Unwatched],
+            genres: vec!["comedy".into()],
+            ..ItemFilter::default()
+        });
+        assert_eq!(
+            h.all(
+                h.alice,
+                &movies(),
+                sort(SortKey::Released, true),
+                unwatched_comedies
+            )
+            .await,
+            ["6", "2"]
+        );
+        let comedies = Some(ItemFilter {
+            genres: vec!["Comedy".into()],
+            ..ItemFilter::default()
+        });
+        assert_eq!(
+            h.all(
+                h.alice,
+                &movies(),
+                sort(SortKey::LastPlayed, true),
+                comedies
+            )
+            .await,
+            ["3", "2", "6"]
+        );
+    })
+    .await
 }
 
 #[tokio::test]
 async fn a_show_is_watched_when_every_episode_is() {
-    let h = harness("shows").await;
-    let andor = show_id("10");
-    let bluey = show_id("20");
-    // Andor: two of three watched. Bluey: both. Chernobyl: none.
-    h.saw(
-        h.alice,
-        &episode_id("11"),
-        Some(&andor),
-        State::Watched,
-        100,
-    )
-    .await;
-    h.saw(
-        h.alice,
-        &episode_id("12"),
-        Some(&andor),
-        State::Watched,
-        500,
-    )
-    .await;
-    h.saw(
-        h.alice,
-        &episode_id("21"),
-        Some(&bluey),
-        State::Watched,
-        200,
-    )
-    .await;
-    h.saw(
-        h.alice,
-        &episode_id("22"),
-        Some(&bluey),
-        State::Watched,
-        300,
-    )
-    .await;
-    use WatchedState::*;
-    assert_eq!(
-        h.all(h.alice, &tv(), None, watched(&[Watched])).await,
-        ["20"]
-    );
-    assert_eq!(
-        h.all(h.alice, &tv(), None, watched(&[InProgress])).await,
-        ["10"]
-    );
-    assert_eq!(
-        h.all(h.alice, &tv(), None, watched(&[Unwatched])).await,
-        ["30"]
-    );
-    // By its latest episode: Andor at 500, Bluey at 300.
-    assert_eq!(
-        h.all(h.alice, &tv(), sort(SortKey::LastPlayed, true), None)
-            .await,
-        ["10", "20", "30"]
-    );
-    // Bob has seen none of it.
-    assert_eq!(
-        h.all(h.bob, &tv(), None, watched(&[Unwatched])).await,
-        ["10", "20", "30"]
-    );
+    crate::catalog::scope::as_person(async move {
+        let h = harness("shows").await;
+        let andor = show_id("10");
+        let bluey = show_id("20");
+        // Andor: two of three watched. Bluey: both. Chernobyl: none.
+        h.saw(
+            h.alice,
+            &episode_id("11"),
+            Some(&andor),
+            State::Watched,
+            100,
+        )
+        .await;
+        h.saw(
+            h.alice,
+            &episode_id("12"),
+            Some(&andor),
+            State::Watched,
+            500,
+        )
+        .await;
+        h.saw(
+            h.alice,
+            &episode_id("21"),
+            Some(&bluey),
+            State::Watched,
+            200,
+        )
+        .await;
+        h.saw(
+            h.alice,
+            &episode_id("22"),
+            Some(&bluey),
+            State::Watched,
+            300,
+        )
+        .await;
+        use WatchedState::*;
+        assert_eq!(
+            h.all(h.alice, &tv(), None, watched(&[Watched])).await,
+            ["20"]
+        );
+        assert_eq!(
+            h.all(h.alice, &tv(), None, watched(&[InProgress])).await,
+            ["10"]
+        );
+        assert_eq!(
+            h.all(h.alice, &tv(), None, watched(&[Unwatched])).await,
+            ["30"]
+        );
+        // By its latest episode: Andor at 500, Bluey at 300.
+        assert_eq!(
+            h.all(h.alice, &tv(), sort(SortKey::LastPlayed, true), None)
+                .await,
+            ["10", "20", "30"]
+        );
+        // Bob has seen none of it.
+        assert_eq!(
+            h.all(h.bob, &tv(), None, watched(&[Unwatched])).await,
+            ["10", "20", "30"]
+        );
+    })
+    .await
 }
 
 #[tokio::test]
 async fn pages_with_ties_never_repeat_or_skip_and_walk_once() {
-    let h = harness("pages").await;
-    // Three played at the same moment: ties, in title order.
-    for key in ["4", "2", "6"] {
-        h.saw(h.alice, &movie_id(key), None, State::Started, 100)
-            .await;
-    }
-    let order = sort(SortKey::LastPlayed, true);
-    let whole = h.all(h.alice, &movies(), order, None).await;
-    assert_eq!(whole, ["2", "4", "6", "1", "3", "5"]);
-    let walks = h.shelf.walks.load(Ordering::SeqCst);
-    let mut paged = Vec::new();
-    for offset in (0..6).step_by(4) {
-        let (keys, total) = h
-            .page(h.alice, &movies(), order, None, Page { offset, limit: 4 })
+    crate::catalog::scope::as_person(async move {
+        let h = harness("pages").await;
+        // Three played at the same moment: ties, in title order.
+        for key in ["4", "2", "6"] {
+            h.saw(h.alice, &movie_id(key), None, State::Started, 100)
+                .await;
+        }
+        let order = sort(SortKey::LastPlayed, true);
+        let whole = h.all(h.alice, &movies(), order, None).await;
+        assert_eq!(whole, ["2", "4", "6", "1", "3", "5"]);
+        let walks = h.shelf.walks.load(Ordering::SeqCst);
+        let mut paged = Vec::new();
+        for offset in (0..6).step_by(4) {
+            let (keys, total) = h
+                .page(h.alice, &movies(), order, None, Page { offset, limit: 4 })
+                .await
+                .unwrap();
+            assert_eq!(total, 6);
+            paged.extend(keys);
+        }
+        assert_eq!(paged, whole);
+        assert_eq!(
+            h.shelf.walks.load(Ordering::SeqCst),
+            walks,
+            "the pages after the first use the walk kept"
+        );
+        let (past, total) = h
+            .page(
+                h.alice,
+                &movies(),
+                order,
+                None,
+                Page {
+                    offset: 6,
+                    limit: 4,
+                },
+            )
             .await
             .unwrap();
-        assert_eq!(total, 6);
-        paged.extend(keys);
-    }
-    assert_eq!(paged, whole);
-    assert_eq!(
-        h.shelf.walks.load(Ordering::SeqCst),
-        walks,
-        "the pages after the first use the walk kept"
-    );
-    let (past, total) = h
-        .page(
-            h.alice,
-            &movies(),
-            order,
-            None,
-            Page {
-                offset: 6,
-                limit: 4,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!((past.len(), total), (0, 6));
+        assert_eq!((past.len(), total), (0, 6));
+    })
+    .await
 }
 
 /// P9-12: a walk kept for a person is kept under the sources hidden from
@@ -642,64 +657,70 @@ async fn pages_with_ties_never_repeat_or_skip_and_walk_once() {
 /// rather than serve ids from a walk made in the old scope.
 #[tokio::test]
 async fn a_walk_is_kept_apart_for_each_scope() {
-    let h = harness("walk-scope").await;
-    let order = sort(SortKey::LastPlayed, true);
-    let hidden: std::collections::BTreeSet<spoolframe_types::LibraryId> =
-        ["plex:2".parse().unwrap()].into();
-    crate::catalog::scope::within(hidden.clone(), h.all(h.alice, &movies(), order, None)).await;
-    let walks = h.shelf.walks.load(Ordering::SeqCst);
-    crate::catalog::scope::within(hidden, h.all(h.alice, &movies(), order, None)).await;
-    assert_eq!(
-        h.shelf.walks.load(Ordering::SeqCst),
-        walks,
-        "same scope, walk kept"
-    );
-    h.all(h.alice, &movies(), order, None).await;
-    assert_eq!(
-        h.shelf.walks.load(Ordering::SeqCst),
-        walks + 1,
-        "another scope walks again"
-    );
+    crate::catalog::scope::as_person(async move {
+        let h = harness("walk-scope").await;
+        let order = sort(SortKey::LastPlayed, true);
+        let hidden: std::collections::BTreeSet<spoolframe_types::LibraryId> =
+            ["plex:2".parse().unwrap()].into();
+        crate::catalog::scope::within(hidden.clone(), h.all(h.alice, &movies(), order, None)).await;
+        let walks = h.shelf.walks.load(Ordering::SeqCst);
+        crate::catalog::scope::within(hidden, h.all(h.alice, &movies(), order, None)).await;
+        assert_eq!(
+            h.shelf.walks.load(Ordering::SeqCst),
+            walks,
+            "same scope, walk kept"
+        );
+        h.all(h.alice, &movies(), order, None).await;
+        assert_eq!(
+            h.shelf.walks.load(Ordering::SeqCst),
+            walks + 1,
+            "another scope walks again"
+        );
+    })
+    .await
 }
 
 #[tokio::test]
 async fn a_change_of_the_user_s_state_is_seen_at_once() {
-    let h = harness("forget").await;
-    let unwatched = watched(&[WatchedState::Unwatched]);
-    assert_eq!(
-        h.all(h.alice, &movies(), None, unwatched.clone())
+    crate::catalog::scope::as_person(async move {
+        let h = harness("forget").await;
+        let unwatched = watched(&[WatchedState::Unwatched]);
+        assert_eq!(
+            h.all(h.alice, &movies(), None, unwatched.clone())
+                .await
+                .len(),
+            6
+        );
+        h.saw(h.alice, &movie_id("1"), None, State::Watched, 100)
+            .await;
+        // Saved straight to the store: the walk kept still says six.
+        assert_eq!(
+            h.all(h.alice, &movies(), None, unwatched.clone())
+                .await
+                .len(),
+            6
+        );
+        // Saved through the watch state, as a client's mark is: the walk is
+        // forgotten, and both are seen.
+        h.watch
+            .mark(h.alice, &movie_id("2"), true, None)
             .await
-            .len(),
-        6
-    );
-    h.saw(h.alice, &movie_id("1"), None, State::Watched, 100)
-        .await;
-    // Saved straight to the store: the walk kept still says six.
-    assert_eq!(
-        h.all(h.alice, &movies(), None, unwatched.clone())
+            .unwrap();
+        assert_eq!(
+            h.all(h.alice, &movies(), None, unwatched.clone()).await,
+            ["3", "4", "5", "6"]
+        );
+        // Bob's walk is his own, and stays.
+        let bob_s = h.all(h.bob, &movies(), None, unwatched.clone()).await;
+        h.watch
+            .mark(h.alice, &movie_id("3"), true, None)
             .await
-            .len(),
-        6
-    );
-    // Saved through the watch state, as a client's mark is: the walk is
-    // forgotten, and both are seen.
-    h.watch
-        .mark(h.alice, &movie_id("2"), true, None)
-        .await
-        .unwrap();
-    assert_eq!(
-        h.all(h.alice, &movies(), None, unwatched.clone()).await,
-        ["3", "4", "5", "6"]
-    );
-    // Bob's walk is his own, and stays.
-    let bob_s = h.all(h.bob, &movies(), None, unwatched.clone()).await;
-    h.watch
-        .mark(h.alice, &movie_id("3"), true, None)
-        .await
-        .unwrap();
-    let walks = h.shelf.walks.load(Ordering::SeqCst);
-    assert_eq!(h.all(h.bob, &movies(), None, unwatched).await, bob_s);
-    assert_eq!(h.shelf.walks.load(Ordering::SeqCst), walks);
+            .unwrap();
+        let walks = h.shelf.walks.load(Ordering::SeqCst);
+        assert_eq!(h.all(h.bob, &movies(), None, unwatched).await, bob_s);
+        assert_eq!(h.shelf.walks.load(Ordering::SeqCst), walks);
+    })
+    .await
 }
 
 #[tokio::test]
@@ -881,46 +902,52 @@ fn a_walk_whose_section_changed_is_not_used() {
 /// for one walk.
 #[tokio::test]
 async fn pages_asked_at_once_walk_once() {
-    let h = harness("at-once").await;
-    let order = sort(SortKey::LastPlayed, true);
-    let page = |offset| Page { offset, limit: 3 };
-    let (first, second) = futures_util::future::join(
-        h.page(h.alice, &movies(), order, None, page(0)),
-        h.page(h.alice, &movies(), order, None, page(3)),
-    )
-    .await;
-    let mut paged = first.unwrap().0;
-    paged.extend(second.unwrap().0);
-    assert_eq!(h.shelf.walks.load(Ordering::SeqCst), 1);
-    assert_eq!(paged, h.all(h.alice, &movies(), order, None).await);
+    crate::catalog::scope::as_person(async move {
+        let h = harness("at-once").await;
+        let order = sort(SortKey::LastPlayed, true);
+        let page = |offset| Page { offset, limit: 3 };
+        let (first, second) = futures_util::future::join(
+            h.page(h.alice, &movies(), order, None, page(0)),
+            h.page(h.alice, &movies(), order, None, page(3)),
+        )
+        .await;
+        let mut paged = first.unwrap().0;
+        paged.extend(second.unwrap().0);
+        assert_eq!(h.shelf.walks.load(Ordering::SeqCst), 1);
+        assert_eq!(paged, h.all(h.alice, &movies(), order, None).await);
+    })
+    .await
 }
 
 /// A walk under way when the person marks an item is neither kept nor
 /// joined: what it read may be from before the mark.
 #[tokio::test]
 async fn a_walk_under_way_when_the_state_changes_is_not_kept() {
-    use futures_util::FutureExt as _;
-    let h = harness("under-way").await;
-    let unwatched = watched(&[WatchedState::Unwatched]);
-    let all = Page {
-        offset: 0,
-        limit: 100,
-    };
-    let library = movies();
-    h.shelf.held.send_replace(true);
-    let mut first = Box::pin(h.page(h.alice, &library, None, unwatched.clone(), all));
-    // Walking, held there.
-    assert!(first.as_mut().now_or_never().is_none());
-    assert_eq!(h.shelf.walks.load(Ordering::SeqCst), 1);
-    h.watch
-        .mark(h.alice, &movie_id("2"), true, None)
-        .await
-        .unwrap();
-    h.shelf.held.send_replace(false);
-    first.await.unwrap();
-    let after = h.all(h.alice, &movies(), None, unwatched).await;
-    assert_eq!(h.shelf.walks.load(Ordering::SeqCst), 2, "walked again");
-    assert!(!after.contains(&"2".to_owned()), "{after:?}");
+    crate::catalog::scope::as_person(async move {
+        use futures_util::FutureExt as _;
+        let h = harness("under-way").await;
+        let unwatched = watched(&[WatchedState::Unwatched]);
+        let all = Page {
+            offset: 0,
+            limit: 100,
+        };
+        let library = movies();
+        h.shelf.held.send_replace(true);
+        let mut first = Box::pin(h.page(h.alice, &library, None, unwatched.clone(), all));
+        // Walking, held there.
+        assert!(first.as_mut().now_or_never().is_none());
+        assert_eq!(h.shelf.walks.load(Ordering::SeqCst), 1);
+        h.watch
+            .mark(h.alice, &movie_id("2"), true, None)
+            .await
+            .unwrap();
+        h.shelf.held.send_replace(false);
+        first.await.unwrap();
+        let after = h.all(h.alice, &movies(), None, unwatched).await;
+        assert_eq!(h.shelf.walks.load(Ordering::SeqCst), 2, "walked again");
+        assert!(!after.contains(&"2".to_owned()), "{after:?}");
+    })
+    .await
 }
 
 /// A page asked after the library changed in Plex, while a walk begun
@@ -928,23 +955,26 @@ async fn a_walk_under_way_when_the_state_changes_is_not_kept() {
 /// way having read the listing from before.
 #[tokio::test]
 async fn a_walk_under_way_when_the_library_changes_in_plex_is_not_joined() {
-    use futures_util::FutureExt as _;
-    let h = harness("plex-under-way").await;
-    let unwatched = watched(&[WatchedState::Unwatched]);
-    let all = Page {
-        offset: 0,
-        limit: 100,
-    };
-    let library = movies();
-    h.shelf.held.send_replace(true);
-    let mut first = Box::pin(h.page(h.alice, &library, None, unwatched.clone(), all));
-    assert!(first.as_mut().now_or_never().is_none());
-    h.changes
-        .touch([spoolframe_plex::Tag::section("plex", "1")]);
-    let mut second = Box::pin(h.page(h.alice, &library, None, unwatched, all));
-    assert!(second.as_mut().now_or_never().is_none());
-    assert_eq!(h.shelf.walks.load(Ordering::SeqCst), 2, "joined the walk");
-    h.shelf.held.send_replace(false);
-    first.await.unwrap();
-    second.await.unwrap();
+    crate::catalog::scope::as_person(async move {
+        use futures_util::FutureExt as _;
+        let h = harness("plex-under-way").await;
+        let unwatched = watched(&[WatchedState::Unwatched]);
+        let all = Page {
+            offset: 0,
+            limit: 100,
+        };
+        let library = movies();
+        h.shelf.held.send_replace(true);
+        let mut first = Box::pin(h.page(h.alice, &library, None, unwatched.clone(), all));
+        assert!(first.as_mut().now_or_never().is_none());
+        h.changes
+            .touch([spoolframe_plex::Tag::section("plex", "1")]);
+        let mut second = Box::pin(h.page(h.alice, &library, None, unwatched, all));
+        assert!(second.as_mut().now_or_never().is_none());
+        assert_eq!(h.shelf.walks.load(Ordering::SeqCst), 2, "joined the walk");
+        h.shelf.held.send_replace(false);
+        first.await.unwrap();
+        second.await.unwrap();
+    })
+    .await
 }

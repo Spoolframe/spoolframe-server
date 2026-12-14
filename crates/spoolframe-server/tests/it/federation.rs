@@ -2591,6 +2591,27 @@ mod sharing {
         ));
         sa.stop().await;
     }
+
+    /// An image sent while its item's library was shared goes no more
+    /// once the item moves to a library that is not, though the record of
+    /// what was sent, and the old library's grant, stay.
+    #[tokio::test]
+    async fn artwork_goes_no_more_once_its_item_moves_to_an_unshared_library() {
+        let (sa, dialed, peer, _sb) = paired("fed-sharing-artwork-moved").await;
+        sa.catalog.show_posters();
+        sa.catalog.serve_music();
+        share(&sa, &peer, "plex:1").await;
+        let poster = poster_of("1").to_string();
+        sync(&dialed, "plex:1", None).await.unwrap();
+        assert!(dialed.artwork(&poster).await.is_ok());
+        sa.catalog.move_to(
+            spoolframe_server::test_support::movie().id(),
+            spoolframe_server::test_support::music_library().id,
+        );
+        let moved = dialed.artwork(&poster).await;
+        assert!(moved.is_err(), "sent from where it is no longer");
+        sa.stop().await;
+    }
 }
 
 // P8-02 on the server a library is shared with: SB pairs with SA, SA
@@ -3404,38 +3425,41 @@ mod replica {
     /// poster fetched as it came. Nothing of it is in SB's own libraries.
     #[tokio::test]
     async fn a_shared_library_is_cached_and_served_from_the_cache() {
-        let pair = Pair::start("fed-replica-movies").await;
-        pair.sa.catalog.show_posters();
-        pair.share("plex:1").await;
-        pair.refresh().await;
-        assert!(federation(&pair.sb).online(pair.origin()));
-        assert_eq!(pair.titles("plex:1").await.unwrap(), ["Alien"]);
-        let alien = pair.fed(movie().id());
-        let found = pair.cache.item(&alien).await.unwrap();
-        assert_eq!(found.item.id(), &alien);
-        assert_eq!(found.external_ids, ["test://1"]);
-        let Item::Movie(film) = &found.item else {
-            panic!("not a film");
-        };
-        assert_eq!(film.year, Some(1979));
-        let poster = pair.fed_artwork(&poster_of("1"));
-        assert_eq!(film.artwork[0].id, poster);
-        let image = pair.cache.artwork(&poster).await.unwrap();
-        assert_eq!(image.content_type, "image/png");
-        // Its file gone, it is fetched from SA again when asked for.
-        let files = pair.sb.dir.join("cache").join("federation");
-        assert!(files.join(pair.origin()).is_dir());
-        std::fs::remove_dir_all(&files).unwrap();
-        assert_eq!(pair.cache.artwork(&poster).await.unwrap(), image);
-        assert!(files.join(pair.origin()).is_dir());
-        assert_eq!(
-            pair.cache.library_of(&alien).await.unwrap(),
-            Some(pair.fed_library("plex:1"))
-        );
-        // SB's own libraries are as they were: none. The client protocol
-        // adds the cache's, and only for an app that names the feature.
-        assert!(pair.cache.libraries().await.unwrap().is_empty());
-        pair.stop().await;
+        spoolframe_server::catalog::scope::as_server(async move {
+            let pair = Pair::start("fed-replica-movies").await;
+            pair.sa.catalog.show_posters();
+            pair.share("plex:1").await;
+            pair.refresh().await;
+            assert!(federation(&pair.sb).online(pair.origin()));
+            assert_eq!(pair.titles("plex:1").await.unwrap(), ["Alien"]);
+            let alien = pair.fed(movie().id());
+            let found = pair.cache.item(&alien).await.unwrap();
+            assert_eq!(found.item.id(), &alien);
+            assert_eq!(found.external_ids, ["test://1"]);
+            let Item::Movie(film) = &found.item else {
+                panic!("not a film");
+            };
+            assert_eq!(film.year, Some(1979));
+            let poster = pair.fed_artwork(&poster_of("1"));
+            assert_eq!(film.artwork[0].id, poster);
+            let image = pair.cache.artwork(&poster).await.unwrap();
+            assert_eq!(image.content_type, "image/png");
+            // Its file gone, it is fetched from SA again when asked for.
+            let files = pair.sb.dir.join("cache").join("federation");
+            assert!(files.join(pair.origin()).is_dir());
+            std::fs::remove_dir_all(&files).unwrap();
+            assert_eq!(pair.cache.artwork(&poster).await.unwrap(), image);
+            assert!(files.join(pair.origin()).is_dir());
+            assert_eq!(
+                pair.cache.library_of(&alien).await.unwrap(),
+                Some(pair.fed_library("plex:1"))
+            );
+            // SB's own libraries are as they were: none. The client protocol
+            // adds the cache's, and only for an app that names the feature.
+            assert!(pair.cache.libraries().await.unwrap().is_empty());
+            pair.stop().await;
+        })
+        .await
     }
 
     /// A sync is measured on both sides: SB counts it, with its time and
@@ -3962,31 +3986,34 @@ mod replica {
     /// went is fetched again when it is asked for.
     #[tokio::test]
     async fn artwork_past_the_cap_goes_and_is_fetched_again() {
-        let pair = Pair::start_with(
-            "fed-replica-cap",
-            ServerOptions {
-                federation_cache_max_bytes: 1,
-                ..ServerOptions::default()
-            },
-        )
-        .await;
-        pair.sa.catalog.show_posters();
-        pair.share("plex:1").await;
-        pair.refresh().await;
-        let files = pair
-            .sb
-            .dir
-            .join("cache")
-            .join("federation")
-            .join(pair.origin());
-        let kept = |dir: &std::path::Path| {
-            std::fs::read_dir(dir).map_or(0, |d| d.filter(|f| f.is_ok()).count())
-        };
-        assert_eq!(kept(&files), 0, "the poster is over the cap");
-        let poster = pair.fed_artwork(&poster_of("1"));
-        assert!(pair.cache.artwork(&poster).await.is_ok());
-        assert_eq!(kept(&files), 0);
-        pair.stop().await;
+        spoolframe_server::catalog::scope::as_server(async move {
+            let pair = Pair::start_with(
+                "fed-replica-cap",
+                ServerOptions {
+                    federation_cache_max_bytes: 1,
+                    ..ServerOptions::default()
+                },
+            )
+            .await;
+            pair.sa.catalog.show_posters();
+            pair.share("plex:1").await;
+            pair.refresh().await;
+            let files = pair
+                .sb
+                .dir
+                .join("cache")
+                .join("federation")
+                .join(pair.origin());
+            let kept = |dir: &std::path::Path| {
+                std::fs::read_dir(dir).map_or(0, |d| d.filter(|f| f.is_ok()).count())
+            };
+            assert_eq!(kept(&files), 0, "the poster is over the cap");
+            let poster = pair.fed_artwork(&poster_of("1"));
+            assert!(pair.cache.artwork(&poster).await.is_ok());
+            assert_eq!(kept(&files), 0);
+            pair.stop().await;
+        })
+        .await
     }
 
     /// A sync's posters are fetched by the replica's next tick, outside
@@ -4043,125 +4070,140 @@ mod replica {
     /// type it says it is.
     #[tokio::test]
     async fn only_an_image_is_kept_of_a_paired_server_s_artwork() {
-        let pair = Pair::start("fed-replica-not-images").await;
-        pair.sa.catalog.show_posters();
-        pair.sa.catalog.bogus_images("text/html");
-        pair.share("plex:1").await;
-        pair.refresh().await;
-        let poster = pair.fed_artwork(&poster_of("1"));
-        for content_type in ["text/html", "image/png"] {
-            pair.sa.catalog.bogus_images(content_type);
-            assert!(pair.cache.artwork(&poster).await.is_err(), "{content_type}");
-        }
-        assert_eq!(kept(&pair.files()), 0);
-        pair.stop().await;
+        spoolframe_server::catalog::scope::as_server(async move {
+            let pair = Pair::start("fed-replica-not-images").await;
+            pair.sa.catalog.show_posters();
+            pair.sa.catalog.bogus_images("text/html");
+            pair.share("plex:1").await;
+            pair.refresh().await;
+            let poster = pair.fed_artwork(&poster_of("1"));
+            for content_type in ["text/html", "image/png"] {
+                pair.sa.catalog.bogus_images(content_type);
+                assert!(pair.cache.artwork(&poster).await.is_err(), "{content_type}");
+            }
+            assert_eq!(kept(&pair.files()), 0);
+            pair.stop().await;
+        })
+        .await
     }
 
     /// SA gains a film: SB has it at its next sync, without anything
     /// else done.
     #[tokio::test]
     async fn an_item_sa_adds_is_cached_at_the_next_sync() {
-        let pair = Pair::start("fed-replica-adds").await;
-        let alien = id(MediaKind::Movie, "1");
-        pair.sa.catalog.not_yet(&alien);
-        pair.share("plex:1").await;
-        pair.refresh().await;
-        assert!(pair.titles("plex:1").await.unwrap().is_empty());
-        pair.sa.catalog.gain(&alien);
-        pair.refresh().await;
-        assert_eq!(pair.titles("plex:1").await.unwrap(), ["Alien"]);
-        pair.stop().await;
+        spoolframe_server::catalog::scope::as_server(async move {
+            let pair = Pair::start("fed-replica-adds").await;
+            let alien = id(MediaKind::Movie, "1");
+            pair.sa.catalog.not_yet(&alien);
+            pair.share("plex:1").await;
+            pair.refresh().await;
+            assert!(pair.titles("plex:1").await.unwrap().is_empty());
+            pair.sa.catalog.gain(&alien);
+            pair.refresh().await;
+            assert_eq!(pair.titles("plex:1").await.unwrap(), ["Alien"]);
+            pair.stop().await;
+        })
+        .await
     }
 
     /// SA revokes the grant: SB's next sync drops the library, and the
     /// film and its artwork with it.
     #[tokio::test]
     async fn a_revoked_grant_drops_the_cached_library() {
-        let pair = Pair::start("fed-replica-revoke").await;
-        pair.sa.catalog.show_posters();
-        pair.share("plex:1").await;
-        pair.refresh().await;
-        let alien = pair.fed(movie().id());
-        assert!(pair.cache.item(&alien).await.is_ok());
-        federation(&pair.sa)
-            .unshare(&pair.sb_on_sa, "plex:1", "alice")
-            .await
-            .unwrap();
-        pair.refresh().await;
-        assert!(matches!(
-            pair.cache.item(&alien).await,
-            Err(CatalogError::NotFound(_))
-        ));
-        assert!(matches!(
-            pair.titles("plex:1").await,
-            Err(CatalogError::NotFound(_))
-        ));
-        assert!(
-            pair.cache
-                .authorize_artwork(&pair.fed_artwork(&poster_of("1")))
+        spoolframe_server::catalog::scope::as_server(async move {
+            let pair = Pair::start("fed-replica-revoke").await;
+            pair.sa.catalog.show_posters();
+            pair.share("plex:1").await;
+            pair.refresh().await;
+            let alien = pair.fed(movie().id());
+            assert!(pair.cache.item(&alien).await.is_ok());
+            federation(&pair.sa)
+                .unshare(&pair.sb_on_sa, "plex:1", "alice")
                 .await
-                .is_err()
-        );
-        pair.stop().await;
+                .unwrap();
+            pair.refresh().await;
+            assert!(matches!(
+                pair.cache.item(&alien).await,
+                Err(CatalogError::NotFound(_))
+            ));
+            assert!(matches!(
+                pair.titles("plex:1").await,
+                Err(CatalogError::NotFound(_))
+            ));
+            assert!(
+                pair.cache
+                    .authorize_artwork(&pair.fed_artwork(&poster_of("1")))
+                    .await
+                    .is_err()
+            );
+            pair.stop().await;
+        })
+        .await
     }
 
     /// With SA offline, SB still browses what it cached, its poster too,
     /// and says SA is offline.
     #[tokio::test]
     async fn with_sa_offline_the_cache_is_still_served() {
-        let pair = Pair::start("fed-replica-offline").await;
-        pair.sa.catalog.show_posters();
-        pair.share("plex:1").await;
-        pair.refresh().await;
-        pair.posters_fetched(1).await;
-        let Pair { sa, sb, cache, .. } = pair;
-        let origin = sa.server_id.to_string();
-        sa.stop().await;
-        until(|| async { !federation(&sb).online(&origin) }).await;
-        let alien = MediaId::federated(&origin, movie().id()).unwrap();
-        assert_eq!(title(&cache.item(&alien).await.unwrap().item), "Alien");
-        let poster = ArtworkId::federated(&origin, &poster_of("1")).unwrap();
-        assert!(cache.artwork(&poster).await.is_ok());
-        sb.stop().await;
+        spoolframe_server::catalog::scope::as_server(async move {
+            let pair = Pair::start("fed-replica-offline").await;
+            pair.sa.catalog.show_posters();
+            pair.share("plex:1").await;
+            pair.refresh().await;
+            pair.posters_fetched(1).await;
+            let Pair { sa, sb, cache, .. } = pair;
+            let origin = sa.server_id.to_string();
+            sa.stop().await;
+            until(|| async { !federation(&sb).online(&origin) }).await;
+            let alien = MediaId::federated(&origin, movie().id()).unwrap();
+            assert_eq!(title(&cache.item(&alien).await.unwrap().item), "Alien");
+            let poster = ArtworkId::federated(&origin, &poster_of("1")).unwrap();
+            assert!(cache.artwork(&poster).await.is_ok());
+            sb.stop().await;
+        })
+        .await
     }
 
     /// A shared music library replicates whole: the artist, its albums,
     /// their tracks, and the library's tracks at once.
     #[tokio::test]
     async fn a_music_library_replicates_artists_albums_and_tracks() {
-        let pair = Pair::start("fed-replica-music").await;
-        pair.sa.catalog.serve_music();
-        pair.share("plex:2").await;
-        pair.refresh().await;
-        assert_eq!(pair.titles("plex:2").await.unwrap(), ["Daft Punk"]);
-        let artist = pair
-            .cache
-            .item(&pair.fed(&id(MediaKind::Artist, "30")))
-            .await
-            .unwrap();
-        assert_eq!(
-            artist.children.iter().map(title).collect::<Vec<_>>(),
-            ["Discovery", "Homework"]
-        );
-        let album = pair
-            .cache
-            .item(&pair.fed(&id(MediaKind::Album, "31")))
-            .await
-            .unwrap();
-        let Item::Track(first) = &album.children[0] else {
-            panic!("not a track");
-        };
-        // In the album's order, with its ids the origin's.
-        assert_eq!(first.track, Some(1));
-        assert_eq!(first.album_id, pair.fed(&id(MediaKind::Album, "31")));
-        assert_eq!(first.artist_id, pair.fed(&id(MediaKind::Artist, "30")));
-        let tracks = pair
-            .cache
-            .tracks(&pair.fed_library("plex:2"))
-            .await
-            .unwrap();
-        assert_eq!(tracks.len(), 3);
-        pair.stop().await;
+        spoolframe_server::catalog::scope::as_server(async move {
+            let pair = Pair::start("fed-replica-music").await;
+            pair.sa.catalog.serve_music();
+            pair.share("plex:2").await;
+            pair.refresh().await;
+            assert_eq!(pair.titles("plex:2").await.unwrap(), ["Daft Punk"]);
+            let artist = pair
+                .cache
+                .item(&pair.fed(&id(MediaKind::Artist, "30")))
+                .await
+                .unwrap();
+            assert_eq!(
+                artist.children.iter().map(title).collect::<Vec<_>>(),
+                ["Discovery", "Homework"]
+            );
+            let album = pair
+                .cache
+                .item(&pair.fed(&id(MediaKind::Album, "31")))
+                .await
+                .unwrap();
+            let Item::Track(first) = &album.children[0] else {
+                panic!("not a track");
+            };
+            // In the album's order, with its ids the origin's.
+            assert_eq!(first.track, Some(1));
+            assert_eq!(first.album_id, pair.fed(&id(MediaKind::Album, "31")));
+            assert_eq!(first.artist_id, pair.fed(&id(MediaKind::Artist, "30")));
+            let tracks = pair
+                .cache
+                .tracks(&pair.fed_library("plex:2"))
+                .await
+                .unwrap();
+            assert_eq!(tracks.len(), 3);
+            pair.stop().await;
+        })
+        .await
     }
 
     /// A user holds at most `Limits::tokens.per_user` play tokens of SA's at
@@ -4991,99 +5033,108 @@ mod replica {
     /// Continue watching. Everything else of SA's goes.
     #[tokio::test]
     async fn unpairing_keeps_only_what_a_user_holds_and_flags_it() {
-        let pair = Pair::start("fed-replica-unpair").await;
-        pair.sa.catalog.show_posters();
-        pair.sa.catalog.serve_music();
-        pair.share("plex:1").await;
-        pair.share("plex:2").await;
-        pair.refresh().await;
-        let alien = pair.fed(movie().id());
-        let artist = pair.fed(&id(MediaKind::Artist, "30"));
-        pair.sb.add_user("bob", "correct horse", None).await;
-        let bob = pair.sb.store.user_by_name("bob").await.unwrap().unwrap().id;
-        pair.sb
-            .store
-            .save_watch(
-                spoolframe_server::principal::Principal::LocalUser(bob),
-                WatchUpdate {
-                    media_id: &alien.to_string(),
-                    show_id: None,
-                    external_ids: &[],
-                    show_ids: &[],
-                    position_ms: Some(2_400_000),
-                    duration_ms: Some(7_020_000),
-                    watched: false,
-                    unhide: true,
-                },
-            )
-            .await
-            .unwrap();
-        federation(&pair.sb)
-            .unpair(&pair.sa_on_sb, "bob")
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!federation(&pair.sb).online(pair.origin()));
-        assert!(matches!(
-            pair.cache.item(&alien).await,
-            Err(CatalogError::NotServed(_))
-        ));
-        let (kept, reach) = pair.cache.item_kept(&alien).await.unwrap();
-        assert_eq!(
-            (title(&kept.item), reach),
-            ("Alien".to_owned(), spoolframe_catalog::Reach::Gone)
-        );
-        assert!(matches!(
-            pair.cache.item_kept(&artist).await,
-            Err(CatalogError::NotFound(_))
-        ));
-        assert!(
-            pair.cache
-                .authorize_artwork(&pair.fed_artwork(&poster_of("1")))
-                .await
-                .is_err()
-        );
-        assert!(
+        spoolframe_server::catalog::scope::as_server(async move {
+            let pair = Pair::start("fed-replica-unpair").await;
+            pair.sa.catalog.show_posters();
+            pair.sa.catalog.serve_music();
+            pair.share("plex:1").await;
+            pair.share("plex:2").await;
+            pair.refresh().await;
+            let alien = pair.fed(movie().id());
+            let artist = pair.fed(&id(MediaKind::Artist, "30"));
+            pair.sb.add_user("bob", "correct horse", None).await;
+            let bob = pair.sb.store.user_by_name("bob").await.unwrap().unwrap().id;
             pair.sb
                 .store
-                .cached_libraries(None)
+                .save_watch(
+                    spoolframe_server::principal::Principal::LocalUser(bob),
+                    WatchUpdate {
+                        media_id: &alien.to_string(),
+                        show_id: None,
+                        external_ids: &[],
+                        show_ids: &[],
+                        position_ms: Some(2_400_000),
+                        duration_ms: Some(7_020_000),
+                        watched: false,
+                        unhide: true,
+                    },
+                )
+                .await
+                .unwrap();
+            federation(&pair.sb)
+                .unpair(&pair.sa_on_sb, "bob")
                 .await
                 .unwrap()
-                .is_empty()
-        );
-        pair.stop().await;
+                .unwrap();
+            assert!(!federation(&pair.sb).online(pair.origin()));
+            assert!(matches!(
+                pair.cache.item(&alien).await,
+                Err(CatalogError::NotServed(_))
+            ));
+            let (kept, reach) = pair.cache.item_kept(&alien).await.unwrap();
+            assert_eq!(
+                (title(&kept.item), reach),
+                ("Alien".to_owned(), spoolframe_catalog::Reach::Gone)
+            );
+            assert!(matches!(
+                pair.cache.item_kept(&artist).await,
+                Err(CatalogError::NotFound(_))
+            ));
+            assert!(
+                pair.cache
+                    .authorize_artwork(&pair.fed_artwork(&poster_of("1")))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                pair.sb
+                    .store
+                    .cached_libraries(None)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            pair.stop().await;
+        })
+        .await
     }
 
     /// SB syncs on connecting, without being asked: started again after
     /// SA shared a library, it has it soon after.
     #[tokio::test]
     async fn sb_syncs_on_connecting() {
-        let pair = Pair::start("fed-replica-connect").await;
-        pair.share("plex:1").await;
-        let Pair { sa, sb, .. } = pair;
-        let dir = sb.dir.clone();
-        sb.stop().await;
-        let (sb, cache) = sb_in(dir).await;
-        let alien = MediaId::federated(sa.server_id.as_str(), movie().id()).unwrap();
-        until(|| async { cache.item(&alien).await.is_ok() }).await;
-        assert!(federation(&sb).online(sa.server_id.as_str()));
-        sa.stop().await;
-        sb.stop().await;
+        spoolframe_server::catalog::scope::as_server(async move {
+            let pair = Pair::start("fed-replica-connect").await;
+            pair.share("plex:1").await;
+            let Pair { sa, sb, .. } = pair;
+            let dir = sb.dir.clone();
+            sb.stop().await;
+            let (sb, cache) = sb_in(dir).await;
+            let alien = MediaId::federated(sa.server_id.as_str(), movie().id()).unwrap();
+            until(|| async { cache.item(&alien).await.is_ok() }).await;
+            assert!(federation(&sb).online(sa.server_id.as_str()));
+            sa.stop().await;
+            sb.stop().await;
+        })
+        .await
     }
 
     /// The admin's Refresh: an admin syncs a pair now; another id is no
     /// pair.
     #[tokio::test]
     async fn the_admin_refresh_syncs_now() {
-        let pair = Pair::start("fed-replica-refresh").await;
-        pair.share("plex:1").await;
-        assert!(matches!(
-            federation(&pair.sb).refresh("no-such").await,
-            Err(spoolframe_server::federation::ReplicaError::NoSuchPeer(_))
-        ));
-        pair.refresh().await;
-        assert_eq!(pair.titles("plex:1").await.unwrap(), ["Alien"]);
-        pair.stop().await;
+        spoolframe_server::catalog::scope::as_server(async move {
+            let pair = Pair::start("fed-replica-refresh").await;
+            pair.share("plex:1").await;
+            assert!(matches!(
+                federation(&pair.sb).refresh("no-such").await,
+                Err(spoolframe_server::federation::ReplicaError::NoSuchPeer(_))
+            ));
+            pair.refresh().await;
+            assert_eq!(pair.titles("plex:1").await.unwrap(), ["Alien"]);
+            pair.stop().await;
+        })
+        .await
     }
 
     impl Pair {
@@ -5196,32 +5247,35 @@ mod replica {
     /// though the cache has the item.
     #[tokio::test]
     async fn mcp_reaches_no_paired_server_s_item_by_its_id() {
-        use crate::mcp::{Mcp, serve_beside, user};
-        let pair = Pair::start("fed-replica-mcp").await;
-        pair.share("plex:1").await;
-        pair.refresh().await;
-        let alien = pair.fed(movie().id());
-        assert!(pair.cache.item(&alien).await.is_ok(), "cached");
-        let addr = serve_beside(&pair.sb, pair.cache.clone()).await;
-        user(&pair.sb, "bob", spoolframe_types::Role::Consumer).await;
-        let mcp = Mcp::connect(addr, "bob", &["library:read", "playlists:write"]).await;
-        let id = alien.to_string();
-        let got = mcp.call("get_item", serde_json::json!({ "id": id })).await;
-        assert!(
-            got.as_ref().unwrap_err().contains("not in the library"),
-            "{got:?}"
-        );
-        let marked = mcp
-            .call(
-                "set_watched",
-                serde_json::json!({ "id": id, "watched": true }),
-            )
-            .await;
-        assert!(
-            marked.as_ref().unwrap_err().contains("not in the library"),
-            "{marked:?}"
-        );
-        pair.stop().await;
+        spoolframe_server::catalog::scope::as_server(async move {
+            use crate::mcp::{Mcp, serve_beside, user};
+            let pair = Pair::start("fed-replica-mcp").await;
+            pair.share("plex:1").await;
+            pair.refresh().await;
+            let alien = pair.fed(movie().id());
+            assert!(pair.cache.item(&alien).await.is_ok(), "cached");
+            let addr = serve_beside(&pair.sb, pair.cache.clone()).await;
+            user(&pair.sb, "bob", spoolframe_types::Role::Consumer).await;
+            let mcp = Mcp::connect(addr, "bob", &["library:read", "playlists:write"]).await;
+            let id = alien.to_string();
+            let got = mcp.call("get_item", serde_json::json!({ "id": id })).await;
+            assert!(
+                got.as_ref().unwrap_err().contains("not in the library"),
+                "{got:?}"
+            );
+            let marked = mcp
+                .call(
+                    "set_watched",
+                    serde_json::json!({ "id": id, "watched": true }),
+                )
+                .await;
+            assert!(
+                marked.as_ref().unwrap_err().contains("not in the library"),
+                "{marked:?}"
+            );
+            pair.stop().await;
+        })
+        .await
     }
 
     /// The media path (P8-04).

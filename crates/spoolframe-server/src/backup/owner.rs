@@ -135,19 +135,56 @@ pub fn pinned(state_dir: &Path) -> io::Result<std::path::PathBuf> {
         }
         pinned.push(name);
     }
-    for dir in real.ancestors().skip(usize::from(pinned == real)) {
+    for (n, dir) in real.ancestors().enumerate() {
         let meta = std::fs::metadata(dir)?;
-        if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
-            return Err(io::Error::other(format!(
-                "{} is above the state directory {} and may be changed by someone but root: \
-             root will not act there, where a link could lead it anywhere. Run this as the \
-             state directory's owner instead",
-                dir.display(),
-                pinned.display()
+        let itself = n == 0 && pinned == real;
+        if open_to_others(meta.uid(), meta.mode(), itself) {
+            return Err(io::Error::other(open_refusal(
+                dir,
+                &pinned,
+                itself,
+                meta.uid(),
             )));
         }
     }
     Ok(pinned)
+}
+
+/// Why root does not act through `dir`, which user `uid` owns, at or
+/// (not `itself`) above the state directory `state_dir`, and the way out:
+/// a directory of root's that others may write is made root's alone; one
+/// of another user's leaves running as the state directory's owner.
+fn open_refusal(dir: &Path, state_dir: &Path, itself: bool, uid: u32) -> String {
+    let place = if itself { "is" } else { "is above" };
+    let fix = if uid == 0 {
+        format!(
+            "Make it root's alone, `chmod go-w {}`, or run this as the state directory's \
+             owner instead",
+            dir.display()
+        )
+    } else {
+        "Run this as the state directory's owner instead".to_owned()
+    };
+    format!(
+        "{} {place} the state directory {} and may be changed by someone but root: root \
+         will not act there, where a link could lead it anywhere. {fix}",
+        dir.display(),
+        state_dir.display()
+    )
+}
+
+/// Whether a directory of user `uid` and `mode` lets someone but root
+/// change what root does through it. Above the state directory: any not
+/// root's, or that its group or others may write. The state directory
+/// `itself`: root's, that its group or others may write, as root then
+/// acts there as root; one another user owns, root acts in as that user.
+fn open_to_others(uid: u32, mode: u32, itself: bool) -> bool {
+    let written_by_others = mode & 0o022 != 0;
+    if itself {
+        uid == 0 && written_by_others
+    } else {
+        uid != 0 || written_by_others
+    }
 }
 
 /// A state directory a command works in: by its path, or, when root
@@ -424,6 +461,29 @@ mod tests {
             pinned(Path::new("/no-such-dir-here/state")).unwrap(),
             Path::new("/no-such-dir-here/state")
         );
+    }
+
+    /// A state directory root acts in as root may be written by root
+    /// alone, as the directories above it; one another user owns is that
+    /// user's to make writable, as root acts there as them.
+    #[test]
+    fn root_acts_as_root_only_in_a_state_directory_root_alone_may_change() {
+        assert!(open_to_others(0, 0o40775, true), "group-writable, root's");
+        assert!(open_to_others(0, 0o40757, true), "world-writable, root's");
+        assert!(!open_to_others(0, 0o40755, true));
+        assert!(!open_to_others(1000, 0o40775, true), "acts as its owner");
+        assert!(open_to_others(1000, 0o40755, false), "above, not root's");
+        assert!(open_to_others(0, 0o40775, false), "above, group-writable");
+        assert!(!open_to_others(0, 0o40755, false));
+    }
+
+    /// A directory of root's that others may write is made root's alone
+    /// by the message's command; one of another user's is left to them.
+    #[test]
+    fn a_refusal_says_how_to_make_a_directory_root_s_alone() {
+        let (dir, state) = (Path::new("/srv/sf"), Path::new("/srv/sf"));
+        assert!(open_refusal(dir, state, true, 0).contains("`chmod go-w /srv/sf`"));
+        assert!(!open_refusal(Path::new("/home/a"), state, false, 1000).contains("chmod"));
     }
 
     /// Opened for its owner, a directory is reached through

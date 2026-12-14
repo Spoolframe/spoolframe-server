@@ -144,7 +144,8 @@ pub struct Site {
 }
 
 impl Site {
-    pub fn new(account: Account) -> Self {
+    /// Blocking: its client reads the system's CA roots ([`client`]).
+    pub fn new(account: Account) -> Result<Self, reqwest::Error> {
         let hosts = [
             account.api_url.host_str().map(str::to_owned),
             account.download_url.host_str().map(str::to_owned),
@@ -153,12 +154,12 @@ impl Site {
             let host = url.host_str();
             hosts.iter().flatten().any(|h| Some(h.as_str()) == host)
                 || host.is_some_and(|h| h == "subdl.com" || h.ends_with(".subdl.com"))
-        });
-        Self {
+        })?;
+        Ok(Self {
             account,
             http,
             pacer: Pacer::new(MIN_INTERVAL),
-        }
+        })
     }
 
     /// The subtitles `query` finds: SubDL's first page.

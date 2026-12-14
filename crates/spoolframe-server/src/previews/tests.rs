@@ -52,7 +52,11 @@ impl Catalog for Files {
     }
     async fn media_path(&self, id: &MediaId) -> Result<PathBuf, CatalogError> {
         self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let hidden = crate::catalog::scope::hidden_now().unwrap_or_default();
+        let hidden = match crate::catalog::scope::seen_now() {
+            crate::catalog::scope::Seen::Without(hidden) => hidden,
+            crate::catalog::scope::Seen::Everything => Default::default(),
+            crate::catalog::scope::Seen::Nothing => unreachable!("every test names its scope"),
+        };
         if let Some(library) = self.libraries.lock().get(id.key())
             && hidden.contains(library)
         {
@@ -228,45 +232,51 @@ fn grey_of_span(s: u32, offset: u32) -> f64 {
 
 #[tokio::test]
 async fn a_film_gets_a_tile_every_interval_and_1_23_40_shows_that_moment() {
-    let setup = setup("moment", settings()).await;
-    // 85 minutes: past 1:23:40.
-    let id = setup.film("long", 5100, 0);
-    let (key, meta) = setup.ready(&id).await;
-    assert_eq!(meta.count, 510);
-    assert_eq!(meta.interval_ms, 10_000);
-    assert_eq!((meta.columns, meta.rows), (10, 10));
-    assert_eq!(meta.sheets, 6);
-    assert_eq!((meta.tile_width, meta.tile_height), (320, 180));
-    // 1:23:40 is 5020 s: tile 502 of the set, the 3rd of sheet 5. The
-    // picture there is span 502's, or, within one interval, the one before.
-    let i = (5_020_000 / meta.interval_ms) as u32;
-    let grey = setup.grey(&key, &meta, i).await;
-    let near = [501, 502].map(|s| grey_of_span(s, 0));
-    assert!(
-        near.iter().any(|g| (g - grey).abs() < 5.0),
-        "tile {i} is grey {grey:.1}, not one of {near:?}"
-    );
-    // And not a tile far from it.
-    assert!((grey_of_span(510, 0) - grey).abs() > 5.0);
+    crate::catalog::scope::as_server(async move {
+        let setup = setup("moment", settings()).await;
+        // 85 minutes: past 1:23:40.
+        let id = setup.film("long", 5100, 0);
+        let (key, meta) = setup.ready(&id).await;
+        assert_eq!(meta.count, 510);
+        assert_eq!(meta.interval_ms, 10_000);
+        assert_eq!((meta.columns, meta.rows), (10, 10));
+        assert_eq!(meta.sheets, 6);
+        assert_eq!((meta.tile_width, meta.tile_height), (320, 180));
+        // 1:23:40 is 5020 s: tile 502 of the set, the 3rd of sheet 5. The
+        // picture there is span 502's, or, within one interval, the one before.
+        let i = (5_020_000 / meta.interval_ms) as u32;
+        let grey = setup.grey(&key, &meta, i).await;
+        let near = [501, 502].map(|s| grey_of_span(s, 0));
+        assert!(
+            near.iter().any(|g| (g - grey).abs() < 5.0),
+            "tile {i} is grey {grey:.1}, not one of {near:?}"
+        );
+        // And not a tile far from it.
+        assert!((grey_of_span(510, 0) - grey).abs() > 5.0);
+    })
+    .await
 }
 
 #[tokio::test]
 async fn a_replaced_file_gets_new_previews() {
-    let setup = setup("replaced", settings()).await;
-    let id = setup.film("film", 30, 0);
-    let (first, meta) = setup.ready(&id).await;
-    assert!((setup.grey(&first, &meta, 0).await - grey_of_span(0, 0)).abs() < 5.0);
-    // A new rip under the same name: brighter, and longer.
-    std::thread::sleep(Duration::from_millis(20));
-    setup.film("film", 40, 100);
-    assert!(matches!(
-        setup.previews.state(&id).await.unwrap(),
-        PreviewState::Making { .. }
-    ));
-    let (second, meta) = setup.ready(&id).await;
-    assert_ne!(first, second);
-    assert_eq!(meta.count, 4);
-    assert!((setup.grey(&second, &meta, 0).await - grey_of_span(0, 100)).abs() < 5.0);
+    crate::catalog::scope::as_server(async move {
+        let setup = setup("replaced", settings()).await;
+        let id = setup.film("film", 30, 0);
+        let (first, meta) = setup.ready(&id).await;
+        assert!((setup.grey(&first, &meta, 0).await - grey_of_span(0, 0)).abs() < 5.0);
+        // A new rip under the same name: brighter, and longer.
+        std::thread::sleep(Duration::from_millis(20));
+        setup.film("film", 40, 100);
+        assert!(matches!(
+            setup.previews.state(&id).await.unwrap(),
+            PreviewState::Making { .. }
+        ));
+        let (second, meta) = setup.ready(&id).await;
+        assert_ne!(first, second);
+        assert_eq!(meta.count, 4);
+        assert!((setup.grey(&second, &meta, 0).await - grey_of_span(0, 100)).abs() < 5.0);
+    })
+    .await
 }
 
 #[tokio::test]
@@ -281,81 +291,93 @@ async fn music_has_no_previews() {
 
 #[tokio::test]
 async fn never_makes_none() {
-    let setup = setup(
-        "never",
-        PreviewSettings {
-            when: When::Never,
-            ..settings()
-        },
-    )
-    .await;
-    let id = setup.film("film", 20, 0);
-    setup.previews.played(&id);
-    assert_eq!(setup.previews.state(&id).await.unwrap(), PreviewState::None);
-    // Turned on while running: made from the next ask.
-    setup.previews.set_settings(settings());
-    setup.ready(&id).await;
+    crate::catalog::scope::as_server(async move {
+        let setup = setup(
+            "never",
+            PreviewSettings {
+                when: When::Never,
+                ..settings()
+            },
+        )
+        .await;
+        let id = setup.film("film", 20, 0);
+        setup.previews.played(&id);
+        assert_eq!(setup.previews.state(&id).await.unwrap(), PreviewState::None);
+        // Turned on while running: made from the next ask.
+        setup.previews.set_settings(settings());
+        setup.ready(&id).await;
+    })
+    .await
 }
 
 #[tokio::test]
 async fn a_file_without_pictures_fails_once_and_is_not_made_again() {
-    let setup = setup("no-video", settings()).await;
-    let path = setup.tmp.as_ref().join("sound.mka");
-    let status = std::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=d=5"])
-        .arg(&path)
-        .status()
-        .unwrap();
-    assert!(status.success());
-    setup
-        .previews
-        .sources
-        .catalog
-        .media_path(&film("x"))
-        .await
-        .unwrap_err();
-    setup.files.files.lock().insert("sound".into(), path);
-    let id = film("sound");
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while setup.previews.state(&id).await.unwrap() != PreviewState::None {
-        assert!(std::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let counts = setup.previews.counts();
-    assert_eq!((counts.done, counts.failed), (0, 1));
+    crate::catalog::scope::as_server(async move {
+        let setup = setup("no-video", settings()).await;
+        let path = setup.tmp.as_ref().join("sound.mka");
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=d=5"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        setup
+            .previews
+            .sources
+            .catalog
+            .media_path(&film("x"))
+            .await
+            .unwrap_err();
+        setup.files.files.lock().insert("sound".into(), path);
+        let id = film("sound");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while setup.previews.state(&id).await.unwrap() != PreviewState::None {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let counts = setup.previews.counts();
+        assert_eq!((counts.done, counts.failed), (0, 1));
+    })
+    .await
 }
 
 /// What is made, and what waits, is counted (P3-14).
 #[tokio::test]
 async fn a_set_made_is_counted_done() {
-    let setup = setup("counted", settings()).await;
-    let id = setup.film("film", 20, 0);
-    assert_eq!(setup.previews.counts(), PreviewCounts::default());
-    setup.ready(&id).await;
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while setup.previews.counts().done == 0 {
-        assert!(std::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let counts = setup.previews.counts();
-    assert_eq!((counts.done, counts.failed, counts.queued), (1, 0, 0));
+    crate::catalog::scope::as_server(async move {
+        let setup = setup("counted", settings()).await;
+        let id = setup.film("film", 20, 0);
+        assert_eq!(setup.previews.counts(), PreviewCounts::default());
+        setup.ready(&id).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while setup.previews.counts().done == 0 {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let counts = setup.previews.counts();
+        assert_eq!((counts.done, counts.failed, counts.queued), (1, 0, 0));
+    })
+    .await
 }
 
 #[tokio::test]
 async fn previews_wait_for_nothing_but_the_one_being_made() {
-    // Two films asked for at once: one is made while the other waits,
-    // then the other.
-    let setup = setup("queue", settings()).await;
-    let a = setup.film("a", 600, 0);
-    let b = setup.film("b", 20, 0);
-    setup.previews.played(&a);
-    setup.previews.played(&b);
-    assert!(matches!(
-        setup.previews.state(&b).await.unwrap(),
-        PreviewState::Making { done_percent: 0 }
-    ));
-    setup.ready(&a).await;
-    setup.ready(&b).await;
+    crate::catalog::scope::as_server(async move {
+        // Two films asked for at once: one is made while the other waits,
+        // then the other.
+        let setup = setup("queue", settings()).await;
+        let a = setup.film("a", 600, 0);
+        let b = setup.film("b", 20, 0);
+        setup.previews.played(&a);
+        setup.previews.played(&b);
+        assert!(matches!(
+            setup.previews.state(&b).await.unwrap(),
+            PreviewState::Making { done_percent: 0 }
+        ));
+        setup.ready(&a).await;
+        setup.ready(&b).await;
+    })
+    .await
 }
 
 #[test]
@@ -395,54 +417,60 @@ fn ffmpeg_reading(path: &Path) -> usize {
 
 #[tokio::test]
 async fn a_stopping_server_gives_up_the_film_being_made() {
-    let setup = setup("stop", settings()).await;
-    let id = setup.film("long", 7200, 0);
-    let path = setup.files.files.lock()["long"].clone();
-    setup.previews.played(&id);
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        if let PreviewState::Making { done_percent } = setup.previews.state(&id).await.unwrap()
-            && done_percent > 0
-        {
-            break;
+    crate::catalog::scope::as_server(async move {
+        let setup = setup("stop", settings()).await;
+        let id = setup.film("long", 7200, 0);
+        let path = setup.files.files.lock()["long"].clone();
+        setup.previews.played(&id);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if let PreviewState::Making { done_percent } = setup.previews.state(&id).await.unwrap()
+                && done_percent > 0
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "never started");
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(std::time::Instant::now() < deadline, "never started");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    setup.previews.stop();
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while ffmpeg_reading(&path) > 0 || !setup.previews.lock_queue().making.is_empty() {
-        assert!(std::time::Instant::now() < deadline, "still making");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    // Given up, not failed, and nothing is left of its work.
-    assert!(setup.previews.failed.lock().is_empty());
-    assert_eq!(
-        std::fs::read_dir(setup.tmp.as_ref().join("previews").join(WORK))
-            .map(|d| d.count())
-            .unwrap_or(0),
-        0
-    );
-    assert_eq!(setup.previews.cache_total(), 0);
+        setup.previews.stop();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while ffmpeg_reading(&path) > 0 || !setup.previews.lock_queue().making.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "still making");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Given up, not failed, and nothing is left of its work.
+        assert!(setup.previews.failed.lock().is_empty());
+        assert_eq!(
+            std::fs::read_dir(setup.tmp.as_ref().join("previews").join(WORK))
+                .map(|d| d.count())
+                .unwrap_or(0),
+            0
+        );
+        assert_eq!(setup.previews.cache_total(), 0);
+    })
+    .await
 }
 
 /// Review of 0.21.3: litter a desktop left in a set's `work/<key>`
 /// stays when its tiles are cleaned up after making it, as at start-up.
 #[tokio::test]
 async fn making_a_set_keeps_litter_in_its_work_directory() {
-    let setup = setup("work-litter", settings()).await;
-    let id = setup.film("litter", 30, 0);
-    let path = setup.files.files.lock()["litter"].clone();
-    let key = key(&path, settings().interval).await.unwrap();
-    let work = setup.tmp.as_ref().join("previews").join(WORK).join(&key);
-    std::fs::create_dir_all(&work).unwrap();
-    std::fs::write(work.join(".DS_Store"), b"theirs").unwrap();
-    setup.previews.played(&id);
-    let (made, _) = setup.ready(&id).await;
-    assert_eq!(made, key);
-    assert!(work.join(".DS_Store").exists());
-    let left: Vec<_> = std::fs::read_dir(&work).unwrap().collect();
-    assert_eq!(left.len(), 1, "{left:?}");
+    crate::catalog::scope::as_server(async move {
+        let setup = setup("work-litter", settings()).await;
+        let id = setup.film("litter", 30, 0);
+        let path = setup.files.files.lock()["litter"].clone();
+        let key = key(&path, settings().interval).await.unwrap();
+        let work = setup.tmp.as_ref().join("previews").join(WORK).join(&key);
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join(".DS_Store"), b"theirs").unwrap();
+        setup.previews.played(&id);
+        let (made, _) = setup.ready(&id).await;
+        assert_eq!(made, key);
+        assert!(work.join(".DS_Store").exists());
+        let left: Vec<_> = std::fs::read_dir(&work).unwrap().collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+    })
+    .await
 }
 
 /// A sheet found served to someone who sees its film's library is not
@@ -451,40 +479,46 @@ async fn making_a_set_keeps_litter_in_its_work_directory() {
 /// the first.
 #[tokio::test]
 async fn a_sheet_is_served_only_to_whom_its_film_s_library_is_shared_with() {
-    use crate::catalog::scope::within;
-    let s = setup("sheet-hidden", settings()).await;
-    let id = s.film("kids", 30, 0);
-    let kids = LibraryId::new(Namespace::Plex, "7").unwrap();
-    s.files.libraries.lock().insert("kids".into(), kids.clone());
-    let (key, _) = s.ready(&id).await;
-    let shown = within(Default::default(), s.previews.sheet(&key, 0)).await;
-    assert!(shown.is_some());
-    let hidden = within([kids].into(), s.previews.sheet(&key, 0)).await;
-    assert!(
-        hidden.is_none(),
-        "served to someone its library is hidden from"
-    );
-    let again = within(Default::default(), s.previews.sheet(&key, 0)).await;
-    assert!(again.is_some(), "refused to someone else, then to its own");
+    crate::catalog::scope::as_server(async move {
+        use crate::catalog::scope::within;
+        let s = setup("sheet-hidden", settings()).await;
+        let id = s.film("kids", 30, 0);
+        let kids = LibraryId::new(Namespace::Plex, "7").unwrap();
+        s.files.libraries.lock().insert("kids".into(), kids.clone());
+        let (key, _) = s.ready(&id).await;
+        let shown = within(Default::default(), s.previews.sheet(&key, 0)).await;
+        assert!(shown.is_some());
+        let hidden = within([kids].into(), s.previews.sheet(&key, 0)).await;
+        assert!(
+            hidden.is_none(),
+            "served to someone its library is hidden from"
+        );
+        let again = within(Default::default(), s.previews.sheet(&key, 0)).await;
+        assert!(again.is_some(), "refused to someone else, then to its own");
+    })
+    .await
 }
 
 #[tokio::test]
 async fn sound_that_runs_on_past_the_picture_adds_no_tiles() {
-    let setup = setup("longer-sound", settings()).await;
-    // 30 s of picture and 33 s of sound: a 33 s file.
-    let path = setup.tmp.as_ref().join("film.mkv");
-    let status = std::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-y"])
-        .args(["-f", "lavfi", "-i", "testsrc2=size=64x36:rate=5:d=30"])
-        .args(["-f", "lavfi", "-i", "sine=d=33"])
-        .args(["-c:v", "libx264", "-g", "10", "-c:a", "aac"])
-        .arg(&path)
-        .status()
-        .unwrap();
-    assert!(status.success());
-    setup.files.files.lock().insert("film".into(), path);
-    let (_, meta) = setup.ready(&film("film")).await;
-    assert_eq!(meta.count, 3);
+    crate::catalog::scope::as_server(async move {
+        let setup = setup("longer-sound", settings()).await;
+        // 30 s of picture and 33 s of sound: a 33 s file.
+        let path = setup.tmp.as_ref().join("film.mkv");
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y"])
+            .args(["-f", "lavfi", "-i", "testsrc2=size=64x36:rate=5:d=30"])
+            .args(["-f", "lavfi", "-i", "sine=d=33"])
+            .args(["-c:v", "libx264", "-g", "10", "-c:a", "aac"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        setup.files.files.lock().insert("film".into(), path);
+        let (_, meta) = setup.ready(&film("film")).await;
+        assert_eq!(meta.count, 3);
+    })
+    .await
 }
 
 /// Frames every 2 s for `secs`, each of grey `at_s × 4`, as Plex's index
@@ -502,34 +536,40 @@ fn plex_frames(secs: u64) -> PreviewFrames {
 
 #[tokio::test]
 async fn the_catalog_s_own_index_is_used_and_the_file_is_never_decoded() {
-    // No ffmpeg at all: the set can only come from the index.
-    let setup = setup_with("plex-index", settings(), "/nonexistent/ffmpeg").await;
-    let path = setup.tmp.as_ref().join("film.mkv");
-    std::fs::write(&path, b"a film").unwrap();
-    setup.files.files.lock().insert("film".into(), path);
-    setup
-        .files
-        .indexed
-        .lock()
-        .insert("film".into(), plex_frames(60));
-    let (key, meta) = setup.ready(&film("film")).await;
-    // 0, 10, … 60 s.
-    assert_eq!(meta.count, 7);
-    assert_eq!((meta.tile_width, meta.tile_height), (320, 132));
-    for i in 0..7 {
-        let grey = setup.grey(&key, &meta, i).await;
-        let want = f64::from(i * 5 * 8);
-        assert!((grey - want).abs() < 4.0, "tile {i}: {grey:.1}, not {want}");
-    }
+    crate::catalog::scope::as_server(async move {
+        // No ffmpeg at all: the set can only come from the index.
+        let setup = setup_with("plex-index", settings(), "/nonexistent/ffmpeg").await;
+        let path = setup.tmp.as_ref().join("film.mkv");
+        std::fs::write(&path, b"a film").unwrap();
+        setup.files.files.lock().insert("film".into(), path);
+        setup
+            .files
+            .indexed
+            .lock()
+            .insert("film".into(), plex_frames(60));
+        let (key, meta) = setup.ready(&film("film")).await;
+        // 0, 10, … 60 s.
+        assert_eq!(meta.count, 7);
+        assert_eq!((meta.tile_width, meta.tile_height), (320, 132));
+        for i in 0..7 {
+            let grey = setup.grey(&key, &meta, i).await;
+            let want = f64::from(i * 5 * 8);
+            assert!((grey - want).abs() < 4.0, "tile {i}: {grey:.1}, not {want}");
+        }
+    })
+    .await
 }
 
 #[tokio::test]
 async fn an_index_that_cannot_be_read_is_made_from_the_file() {
-    let setup = setup("plex-index-broken", settings()).await;
-    let id = setup.film("film", 30, 0);
-    setup.files.broken.lock().insert("film".into());
-    let (_, meta) = setup.ready(&id).await;
-    assert_eq!((meta.count, meta.tile_height), (3, 180));
+    crate::catalog::scope::as_server(async move {
+        let setup = setup("plex-index-broken", settings()).await;
+        let id = setup.film("film", 30, 0);
+        setup.files.broken.lock().insert("film".into());
+        let (_, meta) = setup.ready(&id).await;
+        assert_eq!((meta.count, meta.tile_height), (3, 180));
+    })
+    .await
 }
 
 #[test]
@@ -607,47 +647,50 @@ fn a_file_being_made_ahead_that_is_played_is_made_at_once_where_it_is() {
 
 #[tokio::test]
 async fn previews_made_ahead_stop_when_the_cache_is_full_and_a_play_still_gets_its_own() {
-    let setup = setup(
-        "ahead-full",
-        PreviewSettings {
-            when: When::Ahead,
-            // Room for one set, and not a byte more.
-            cache_limit_bytes: 1,
-            ..settings()
-        },
-    )
-    .await;
-    let a = setup.film("a", 20, 0);
-    let b = setup.film("b", 20, 0);
-    setup.previews.ahead([a.clone(), b.clone()]);
-    let idle = |previews: &Previews| {
-        let queue = previews.lock_queue();
-        queue.making.is_empty() && queue.ahead.is_empty()
-    };
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while !idle(&setup.previews) {
+    crate::catalog::scope::as_server(async move {
+        let setup = setup(
+            "ahead-full",
+            PreviewSettings {
+                when: When::Ahead,
+                // Room for one set, and not a byte more.
+                cache_limit_bytes: 1,
+                ..settings()
+            },
+        )
+        .await;
+        let a = setup.film("a", 20, 0);
+        let b = setup.film("b", 20, 0);
+        setup.previews.ahead([a.clone(), b.clone()]);
+        let idle = |previews: &Previews| {
+            let queue = previews.lock_queue();
+            queue.making.is_empty() && queue.ahead.is_empty()
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !idle(&setup.previews) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the queue never emptied"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let set = |name: &str| {
+            let path = setup.files.files.lock()[name].clone();
+            async move { key(&path, Duration::from_secs(10)).await.unwrap() }
+        };
+        let (key_a, key_b) = (set("a").await, set("b").await);
         assert!(
-            std::time::Instant::now() < deadline,
-            "the queue never emptied"
+            setup.previews.cache.get(&key_a).await.is_some(),
+            "a was made ahead"
         );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let set = |name: &str| {
-        let path = setup.files.files.lock()[name].clone();
-        async move { key(&path, Duration::from_secs(10)).await.unwrap() }
-    };
-    let (key_a, key_b) = (set("a").await, set("b").await);
-    assert!(
-        setup.previews.cache.get(&key_a).await.is_some(),
-        "a was made ahead"
-    );
-    assert!(
-        setup.previews.cache.get(&key_b).await.is_none(),
-        "b was made ahead, evicting a"
-    );
-    // b is played: made, though it evicts a.
-    setup.previews.played(&b);
-    setup.ready(&b).await;
+        assert!(
+            setup.previews.cache.get(&key_b).await.is_none(),
+            "b was made ahead, evicting a"
+        );
+        // b is played: made, though it evicts a.
+        setup.previews.played(&b);
+        setup.ready(&b).await;
+    })
+    .await
 }
 
 fn keys(ids: &[MediaId]) -> Vec<&str> {
@@ -742,99 +785,111 @@ fn ahead_settings(workers: usize) -> PreviewSettings {
 
 #[tokio::test]
 async fn previews_made_ahead_wait_while_an_encode_runs_and_go_on_where_they_were() {
-    let mut gated = gated("ahead-pause", ahead_settings(1)).await;
-    let a = gated.setup.film("a", 30, 0);
-    gated.setup.previews.ahead([a.clone()]);
-    assert_eq!(gated.next_asked().await, ("a".into(), 0));
-    // A conversion starts while tile 0 is being made: that one is
-    // finished, and the next waits.
-    let encode = gated.setup.encoding.begin();
-    gated.permits.add_permits(1);
-    gated.until_paused(&a).await;
-    assert!(
-        gated.asked.try_recv().is_err(),
-        "a tile was made beside the encode"
-    );
-    // It ends: on from tile 1, tile 0 kept.
-    drop(encode);
-    assert_eq!(gated.next_asked().await, ("a".into(), 1));
-    gated.permits.add_permits(2);
-    let (_, meta) = gated.setup.ready(&a).await;
-    assert_eq!(meta.count, 3);
+    crate::catalog::scope::as_server(async move {
+        let mut gated = gated("ahead-pause", ahead_settings(1)).await;
+        let a = gated.setup.film("a", 30, 0);
+        gated.setup.previews.ahead([a.clone()]);
+        assert_eq!(gated.next_asked().await, ("a".into(), 0));
+        // A conversion starts while tile 0 is being made: that one is
+        // finished, and the next waits.
+        let encode = gated.setup.encoding.begin();
+        gated.permits.add_permits(1);
+        gated.until_paused(&a).await;
+        assert!(
+            gated.asked.try_recv().is_err(),
+            "a tile was made beside the encode"
+        );
+        // It ends: on from tile 1, tile 0 kept.
+        drop(encode);
+        assert_eq!(gated.next_asked().await, ("a".into(), 1));
+        gated.permits.add_permits(2);
+        let (_, meta) = gated.setup.ready(&a).await;
+        assert_eq!(meta.count, 3);
+    })
+    .await
 }
 
 #[tokio::test]
 async fn nothing_is_started_ahead_while_an_encode_runs_but_a_played_film_is_made_at_once() {
-    let mut gated = gated("on-play-encoding", ahead_settings(4)).await;
-    let a = gated.setup.film("a", 30, 0);
-    let b = gated.setup.film("b", 30, 0);
-    let encode = gated.setup.encoding.begin();
-    gated.setup.previews.ahead([a.clone()]);
-    gated.setup.previews.played(&b);
-    // b, though the encode runs; a, made ahead, is not started.
-    assert_eq!(gated.next_asked().await, ("b".into(), 0));
-    gated.permits.add_permits(3);
-    assert_eq!(gated.next_asked().await, ("b".into(), 1));
-    assert_eq!(gated.next_asked().await, ("b".into(), 2));
-    gated.setup.ready(&b).await;
-    assert!(
-        gated.asked.try_recv().is_err(),
-        "a was started beside the encode"
-    );
-    assert!(gated.setup.previews.lock_queue().ahead.contains(&a));
-    drop(encode);
-    assert_eq!(gated.next_asked().await, ("a".into(), 0));
+    crate::catalog::scope::as_server(async move {
+        let mut gated = gated("on-play-encoding", ahead_settings(4)).await;
+        let a = gated.setup.film("a", 30, 0);
+        let b = gated.setup.film("b", 30, 0);
+        let encode = gated.setup.encoding.begin();
+        gated.setup.previews.ahead([a.clone()]);
+        gated.setup.previews.played(&b);
+        // b, though the encode runs; a, made ahead, is not started.
+        assert_eq!(gated.next_asked().await, ("b".into(), 0));
+        gated.permits.add_permits(3);
+        assert_eq!(gated.next_asked().await, ("b".into(), 1));
+        assert_eq!(gated.next_asked().await, ("b".into(), 2));
+        gated.setup.ready(&b).await;
+        assert!(
+            gated.asked.try_recv().is_err(),
+            "a was started beside the encode"
+        );
+        assert!(gated.setup.previews.lock_queue().ahead.contains(&a));
+        drop(encode);
+        assert_eq!(gated.next_asked().await, ("a".into(), 0));
+    })
+    .await
 }
 
 #[tokio::test]
 async fn a_film_held_back_by_an_encode_goes_on_at_once_when_it_is_played() {
-    let mut gated = gated("promoted", ahead_settings(1)).await;
-    let a = gated.setup.film("a", 30, 0);
-    gated.setup.previews.ahead([a.clone()]);
-    assert_eq!(gated.next_asked().await, ("a".into(), 0));
-    let _encode = gated.setup.encoding.begin();
-    gated.permits.add_permits(1);
-    gated.until_paused(&a).await;
-    // Played: on from tile 1 in the worker it was in, the encode still
-    // running.
-    gated.setup.previews.played(&a);
-    assert_eq!(gated.next_asked().await, ("a".into(), 1));
-    gated.permits.add_permits(2);
-    gated.setup.ready(&a).await;
+    crate::catalog::scope::as_server(async move {
+        let mut gated = gated("promoted", ahead_settings(1)).await;
+        let a = gated.setup.film("a", 30, 0);
+        gated.setup.previews.ahead([a.clone()]);
+        assert_eq!(gated.next_asked().await, ("a".into(), 0));
+        let _encode = gated.setup.encoding.begin();
+        gated.permits.add_permits(1);
+        gated.until_paused(&a).await;
+        // Played: on from tile 1 in the worker it was in, the encode still
+        // running.
+        gated.setup.previews.played(&a);
+        assert_eq!(gated.next_asked().await, ("a".into(), 1));
+        gated.permits.add_permits(2);
+        gated.setup.ready(&a).await;
+    })
+    .await
 }
 
 #[tokio::test]
 async fn n_workers_make_n_files_ahead_at_once() {
-    let mut gated = gated("workers", ahead_settings(2)).await;
-    let films = ["a", "b", "c"].map(|k| gated.setup.film(k, 30, 0));
-    gated.setup.previews.ahead(films.clone());
-    let mut first = [gated.next_asked().await, gated.next_asked().await];
-    first.sort();
-    assert_eq!(first, [("a".into(), 0), ("b".into(), 0)]);
-    {
-        let queue = gated.setup.previews.lock_queue();
-        assert_eq!(queue.making.len(), 2);
-        assert_eq!(
-            keys(&queue.ahead.iter().cloned().collect::<Vec<_>>()),
-            ["c"]
-        );
-    }
-    // a and b finish; c follows.
-    gated.permits.add_permits(6);
-    let mut seen = HashSet::new();
-    while !seen.contains("c") {
-        seen.insert(gated.next_asked().await.0);
-    }
-    gated.permits.add_permits(3);
-    for id in &films {
-        let path = gated.setup.files.files.lock()[id.key()].clone();
-        let key = key(&path, Duration::from_secs(10)).await.unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while gated.setup.previews.cache.get(&key).await.is_none() {
-            assert!(std::time::Instant::now() < deadline, "{id} not made");
-            tokio::time::sleep(Duration::from_millis(5)).await;
+    crate::catalog::scope::as_server(async move {
+        let mut gated = gated("workers", ahead_settings(2)).await;
+        let films = ["a", "b", "c"].map(|k| gated.setup.film(k, 30, 0));
+        gated.setup.previews.ahead(films.clone());
+        let mut first = [gated.next_asked().await, gated.next_asked().await];
+        first.sort();
+        assert_eq!(first, [("a".into(), 0), ("b".into(), 0)]);
+        {
+            let queue = gated.setup.previews.lock_queue();
+            assert_eq!(queue.making.len(), 2);
+            assert_eq!(
+                keys(&queue.ahead.iter().cloned().collect::<Vec<_>>()),
+                ["c"]
+            );
         }
-    }
+        // a and b finish; c follows.
+        gated.permits.add_permits(6);
+        let mut seen = HashSet::new();
+        while !seen.contains("c") {
+            seen.insert(gated.next_asked().await.0);
+        }
+        gated.permits.add_permits(3);
+        for id in &films {
+            let path = gated.setup.files.files.lock()[id.key()].clone();
+            let key = key(&path, Duration::from_secs(10)).await.unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while gated.setup.previews.cache.get(&key).await.is_none() {
+                assert!(std::time::Instant::now() < deadline, "{id} not made");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    })
+    .await
 }
 
 /// With no room in the cache, a set made ahead is not made, and Plex is
@@ -843,18 +898,21 @@ async fn n_workers_make_n_files_ahead_at_once() {
 /// 2026-10-11 M13.
 #[tokio::test]
 async fn a_full_cache_asks_plex_nothing_for_previews_made_ahead() {
-    let full = PreviewSettings {
-        cache_limit_bytes: 0,
-        ..settings()
-    };
-    let setup = setup("full-cache", full).await;
-    let asked = || setup.files.asked.load(std::sync::atomic::Ordering::SeqCst);
-    let id = film("not-here");
-    setup.previews.make(&id, false).await.unwrap();
-    assert_eq!(asked(), 0);
-    // A play's set is made whatever the room: Plex is asked.
-    setup.previews.make(&id, true).await.unwrap();
-    assert_eq!(asked(), 1);
+    crate::catalog::scope::as_server(async move {
+        let full = PreviewSettings {
+            cache_limit_bytes: 0,
+            ..settings()
+        };
+        let setup = setup("full-cache", full).await;
+        let asked = || setup.files.asked.load(std::sync::atomic::Ordering::SeqCst);
+        let id = film("not-here");
+        setup.previews.make(&id, false).await.unwrap();
+        assert_eq!(asked(), 0);
+        // A play's set is made whatever the room: Plex is asked.
+        setup.previews.make(&id, true).await.unwrap();
+        assert_eq!(asked(), 1);
+    })
+    .await
 }
 
 /// A scrub's sheet fetches ask Plex once a minute, not per sheet, and a
@@ -862,27 +920,30 @@ async fn a_full_cache_asks_plex_nothing_for_previews_made_ahead() {
 /// M16).
 #[tokio::test]
 async fn sheets_fetched_again_ask_the_catalog_once_and_scale_once() {
-    let setup = setup_with("sheet-again", settings(), "/nonexistent/ffmpeg").await;
-    let path = setup.tmp.as_ref().join("film.mkv");
-    std::fs::write(&path, b"a film").unwrap();
-    setup.files.files.lock().insert("film".into(), path);
-    setup
-        .files
-        .indexed
-        .lock()
-        .insert("film".into(), plex_frames(60));
-    let (key, _) = setup.ready(&film("film")).await;
-    let asked = || setup.files.asked.load(std::sync::atomic::Ordering::SeqCst);
-    let before = asked();
-    for _ in 0..5 {
-        assert!(setup.previews.sheet(&key, 0).await.is_some());
-    }
-    assert_eq!(asked() - before, 1, "one check for five fetches");
-    let small = setup.previews.sheet_at(&key, 0, 160).await.unwrap();
-    let again = setup.previews.sheet_at(&key, 0, 160).await.unwrap();
-    assert!(Arc::ptr_eq(&small, &again), "scaled once, then kept");
-    let decoded = image::load_from_memory(&small).unwrap();
-    assert!(decoded.width() <= 160);
+    crate::catalog::scope::as_server(async move {
+        let setup = setup_with("sheet-again", settings(), "/nonexistent/ffmpeg").await;
+        let path = setup.tmp.as_ref().join("film.mkv");
+        std::fs::write(&path, b"a film").unwrap();
+        setup.files.files.lock().insert("film".into(), path);
+        setup
+            .files
+            .indexed
+            .lock()
+            .insert("film".into(), plex_frames(60));
+        let (key, _) = setup.ready(&film("film")).await;
+        let asked = || setup.files.asked.load(std::sync::atomic::Ordering::SeqCst);
+        let before = asked();
+        for _ in 0..5 {
+            assert!(setup.previews.sheet(&key, 0).await.is_some());
+        }
+        assert_eq!(asked() - before, 1, "one check for five fetches");
+        let small = setup.previews.sheet_at(&key, 0, 160).await.unwrap();
+        let again = setup.previews.sheet_at(&key, 0, 160).await.unwrap();
+        assert!(Arc::ptr_eq(&small, &again), "scaled once, then kept");
+        let decoded = image::load_from_memory(&small).unwrap();
+        assert!(decoded.width() <= 160);
+    })
+    .await
 }
 
 /// A slow film holds up only itself: a second film played after it has
@@ -890,23 +951,26 @@ async fn sheets_fetched_again_ask_the_catalog_once_and_scale_once() {
 /// 2026-10-11 M17).
 #[tokio::test]
 async fn a_slow_film_does_not_hold_up_the_next_played() {
-    let mut gated = gated("two-urgent", settings()).await;
-    let a = gated.setup.film("a", 30, 0);
-    let b = gated.setup.film("b", 30, 0);
-    gated.setup.previews.played(&a);
-    gated.setup.previews.played(&b);
-    let mut started = std::collections::HashSet::new();
-    for _ in 0..2 {
-        let (film, _) = tokio::time::timeout(Duration::from_secs(10), gated.asked.recv())
-            .await
-            .expect("only one film is being made")
-            .unwrap();
-        started.insert(film);
-    }
-    assert_eq!(started.len(), 2, "{started:?}");
-    gated.permits.add_permits(1000);
-    gated.setup.ready(&a).await;
-    gated.setup.ready(&b).await;
+    crate::catalog::scope::as_server(async move {
+        let mut gated = gated("two-urgent", settings()).await;
+        let a = gated.setup.film("a", 30, 0);
+        let b = gated.setup.film("b", 30, 0);
+        gated.setup.previews.played(&a);
+        gated.setup.previews.played(&b);
+        let mut started = std::collections::HashSet::new();
+        for _ in 0..2 {
+            let (film, _) = tokio::time::timeout(Duration::from_secs(10), gated.asked.recv())
+                .await
+                .expect("only one film is being made")
+                .unwrap();
+            started.insert(film);
+        }
+        assert_eq!(started.len(), 2, "{started:?}");
+        gated.permits.add_permits(1000);
+        gated.setup.ready(&a).await;
+        gated.setup.ready(&b).await;
+    })
+    .await
 }
 
 /// Two items of one file (the film in two libraries) make its set once:
@@ -914,22 +978,25 @@ async fn a_slow_film_does_not_hold_up_the_next_played() {
 /// L20.
 #[tokio::test]
 async fn two_items_of_one_file_make_its_previews_once() {
-    let mut gated = gated("one-file-twice", settings()).await;
-    let a = gated.setup.film("a", 30, 0);
-    let path = gated.setup.files.files.lock()["a"].clone();
-    gated.setup.files.files.lock().insert("twin".into(), path);
-    let twin = film("twin");
-    gated.setup.previews.played(&a);
-    gated.setup.previews.played(&twin);
-    gated.permits.add_permits(1000);
-    let (one, _) = gated.setup.ready(&a).await;
-    let (other, _) = gated.setup.ready(&twin).await;
-    assert_eq!(one, other);
-    let mut asked = 0;
-    while gated.asked.try_recv().is_ok() {
-        asked += 1;
-    }
-    assert_eq!(asked, 3, "30 s at 10 s is 3 tiles, made once");
+    crate::catalog::scope::as_server(async move {
+        let mut gated = gated("one-file-twice", settings()).await;
+        let a = gated.setup.film("a", 30, 0);
+        let path = gated.setup.files.files.lock()["a"].clone();
+        gated.setup.files.files.lock().insert("twin".into(), path);
+        let twin = film("twin");
+        gated.setup.previews.played(&a);
+        gated.setup.previews.played(&twin);
+        gated.permits.add_permits(1000);
+        let (one, _) = gated.setup.ready(&a).await;
+        let (other, _) = gated.setup.ready(&twin).await;
+        assert_eq!(one, other);
+        let mut asked = 0;
+        while gated.asked.try_recv().is_ok() {
+            asked += 1;
+        }
+        assert_eq!(asked, 3, "30 s at 10 s is 3 tiles, made once");
+    })
+    .await
 }
 
 /// A tile that fails for the moment (a timeout) fails the set, but the next
@@ -937,33 +1004,36 @@ async fn two_items_of_one_file_make_its_previews_once() {
 /// 2026-10-11 L21.
 #[tokio::test]
 async fn a_set_that_timed_out_is_made_again_at_the_next_play() {
-    struct TimesOutOnce(std::sync::atomic::AtomicBool);
-    #[async_trait]
-    impl make::MakeTile for TimesOutOnce {
-        async fn tile(
-            &self,
-            _: &make::Source,
-            _: bool,
-            _: Duration,
-            _: &Path,
-        ) -> Result<Option<Vec<u8>>, String> {
-            if !self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                return Err("ffmpeg took over 120s for the tile at 0s".into());
+    crate::catalog::scope::as_server(async move {
+        struct TimesOutOnce(std::sync::atomic::AtomicBool);
+        #[async_trait]
+        impl make::MakeTile for TimesOutOnce {
+            async fn tile(
+                &self,
+                _: &make::Source,
+                _: bool,
+                _: Duration,
+                _: &Path,
+            ) -> Result<Option<Vec<u8>>, String> {
+                if !self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    return Err("ffmpeg took over 120s for the tile at 0s".into());
+                }
+                Ok(Some(sheets::tests::tile(320, 180, 128)))
             }
-            Ok(Some(sheets::tests::tile(320, 180, 128)))
         }
-    }
-    let maker = Arc::new(TimesOutOnce(Default::default()));
-    let setup = setup_making("timed-out", settings(), "ffmpeg", Some(maker), None).await;
-    let id = setup.film("a", 30, 0);
-    setup.previews.played(&id);
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while setup.previews.counts().failed == 0 {
-        assert!(std::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    setup.previews.played(&id);
-    setup.ready(&id).await;
+        let maker = Arc::new(TimesOutOnce(Default::default()));
+        let setup = setup_making("timed-out", settings(), "ffmpeg", Some(maker), None).await;
+        let id = setup.film("a", 30, 0);
+        setup.previews.played(&id);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while setup.previews.counts().failed == 0 {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        setup.previews.played(&id);
+        setup.ready(&id).await;
+    })
+    .await
 }
 
 /// A frame a sparse index repeats over many tiles is one copy, shared.
@@ -990,6 +1060,7 @@ fn tiles_that_show_one_frame_share_its_bytes() {
 /// remembered as failed until the server restarted.
 #[tokio::test]
 async fn a_probe_that_timed_out_is_made_again_at_the_next_play() {
+    crate::catalog::scope::as_server(async move {
     let scripts = spoolframe_test_dir::TestDir::new("spoolframe-previews-slow-probe").await;
     let ffprobe = scripts.as_ref().join("ffprobe");
     let once = scripts.as_ref().join("once");
@@ -1010,4 +1081,5 @@ async fn a_probe_that_timed_out_is_made_again_at_the_next_play() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     setup.ready(&id).await;
+}).await
 }

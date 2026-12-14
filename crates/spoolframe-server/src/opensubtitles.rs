@@ -262,16 +262,17 @@ pub struct Site {
 }
 
 impl Site {
-    pub fn new(account: Account) -> Self {
+    /// Blocking: its client reads the system's CA roots ([`client`]).
+    pub fn new(account: Account) -> Result<Self, reqwest::Error> {
         let api_host = account.api_url.host_str().map(str::to_owned);
         // The download's file is served from one of the site's hosts.
-        let http = client(CALL_TIMEOUT, move |url| site_host(url, api_host.as_deref()));
-        Self {
+        let http = client(CALL_TIMEOUT, move |url| site_host(url, api_host.as_deref()))?;
+        Ok(Self {
             account,
             http,
             pacer: Pacer::new(MIN_INTERVAL),
             session: tokio::sync::Mutex::new(None),
-        }
+        })
     }
 
     /// The subtitles `query` finds: the first page, the site's best.
@@ -290,7 +291,7 @@ impl Site {
         file_id: u64,
         sub_format: Option<&str>,
     ) -> Result<Downloaded, SiteError> {
-        let granted = self.grant(file_id, sub_format).await?;
+        let granted = self.grant(file_id, sub_format, &mut ()).await?;
         let bytes = self.fetch_granted(&granted).await?;
         Ok(Downloaded {
             bytes,
@@ -311,10 +312,14 @@ impl Site {
 
     /// Ask the site for file `file_id`, as `sub_format` when given: where
     /// to fetch it, and the account's count, the download spent by then.
+    /// `charge` is told as each ask goes out, after its turn and any
+    /// sign-in, and when the site answered it: an ask it is never told
+    /// the answer of is one the site may have spent.
     pub async fn grant(
         &self,
         file_id: u64,
         sub_format: Option<&str>,
+        charge: &mut dyn Charge,
     ) -> Result<Granted, SiteError> {
         let mut retried = false;
         loop {
@@ -330,33 +335,51 @@ impl Site {
             if let Some(session) = &session {
                 request = request.bearer_auth(&session.token);
             }
-            let answer = match self.call(request).await {
-                // A token the site no longer takes: sign in again, once.
+            let asked = async {
+                let answer = self.call_as(request, Some(&mut *charge)).await?;
+                let answer: DownloadAnswer = serde_json::from_slice(&answer)
+                    .map_err(|e| SiteError::Unreadable(e.to_string()))?;
+                let link = url::Url::parse(&answer.link)
+                    .map_err(|e| SiteError::Unreadable(format!("the download link: {e}")))?;
+                if !site_host(&link, self.account.api_url.host_str())
+                    || !(link.scheme() == "https" || link.scheme() == self.account.api_url.scheme())
+                {
+                    return Err(SiteError::Unreadable(
+                        "the download link leads away from the site".into(),
+                    ));
+                }
+                Ok(Granted {
+                    link,
+                    requests: answer.requests.and_then(|n| u32::try_from(n).ok()),
+                    remaining: answer.remaining.and_then(|n| u32::try_from(n).ok()),
+                    resets_at: answer.reset_time_utc.as_deref().and_then(utc_seconds),
+                })
+            }
+            .await;
+            match asked {
+                // The site failed on it, or said what does not read: it
+                // may have spent it all the same.
+                Err(SiteError::Unreachable(_) | SiteError::Unreadable(_)) => return asked,
+                // A token the site no longer takes: refused, so nothing
+                // spent; sign in again, once.
                 Err(SiteError::Refused { status: 401, .. }) if session.is_some() && !retried => {
+                    charge.answered();
                     *self.session.lock().await = None;
                     retried = true;
-                    continue;
                 }
-                other => other?,
-            };
-            let answer: DownloadAnswer = serde_json::from_slice(&answer)
-                .map_err(|e| SiteError::Unreadable(e.to_string()))?;
-            let link = url::Url::parse(&answer.link)
-                .map_err(|e| SiteError::Unreadable(format!("the download link: {e}")))?;
-            if !site_host(&link, self.account.api_url.host_str())
-                || !(link.scheme() == "https" || link.scheme() == self.account.api_url.scheme())
-            {
-                return Err(SiteError::Unreadable(
-                    "the download link leads away from the site".into(),
-                ));
+                asked => {
+                    charge.answered();
+                    return asked;
+                }
             }
-            return Ok(Granted {
-                link,
-                requests: answer.requests.and_then(|n| u32::try_from(n).ok()),
-                remaining: answer.remaining.and_then(|n| u32::try_from(n).ok()),
-                resets_at: answer.reset_time_utc.as_deref().and_then(utc_seconds),
-            });
         }
+    }
+
+    /// Sign in now, if there is an account and no token, or an old one:
+    /// before a download is asked, so a sign-in that fails is no download
+    /// asked of the site.
+    pub async fn sign_in(&self) -> Result<(), SiteError> {
+        self.session().await.map(drop)
     }
 
     /// The account's token, signing in when there is none or it is old;
@@ -394,10 +417,23 @@ impl Site {
 
     /// `request` sent with the key, in its turn, and its answer's body.
     async fn call(&self, request: reqwest::RequestBuilder) -> Result<Vec<u8>, SiteError> {
+        self.call_as(request, None).await
+    }
+
+    /// [`Site::call`], `charge` told just before it goes out.
+    async fn call_as(
+        &self,
+        request: reqwest::RequestBuilder,
+        charge: Option<&mut dyn Charge>,
+    ) -> Result<Vec<u8>, SiteError> {
         let request = request
             .header("Api-Key", builtin_key())
             .header(reqwest::header::ACCEPT, "application/json");
-        let response = self.send(request).await?;
+        self.pacer.turn().await?;
+        if let Some(charge) = charge {
+            charge.sending();
+        }
+        let response = crate::subtitle_site::send(request).await?;
         let status = response.status();
         if status.is_success() {
             return read_capped(response, MAX_JSON).await;
@@ -421,6 +457,10 @@ impl Site {
     async fn fetch(&self, link: url::Url, max: usize) -> Result<Vec<u8>, SiteError> {
         let response = self.send(self.http.get(link)).await?;
         let status = response.status();
+        // Its 429 holds the site's other calls back as the API's does.
+        if status.as_u16() == 429 {
+            return Err(self.pacer.told_to_wait(retry_after(&response)));
+        }
         if !status.is_success() {
             return Err(SiteError::Unreachable(format!(
                 "the subtitle file: {status}"
@@ -435,6 +475,21 @@ impl Site {
         self.pacer.turn().await?;
         crate::subtitle_site::send(request).await
     }
+}
+
+/// What a download asked of the site is counted by ([`Site::grant`]).
+pub trait Charge: Send {
+    /// An ask goes out now: the site may spend a download from here on.
+    fn sending(&mut self);
+    /// The site answered the last ask: what it spent, it says, or it
+    /// refused.
+    fn answered(&mut self);
+}
+
+/// Nothing counted.
+impl Charge for () {
+    fn sending(&mut self) {}
+    fn answered(&mut self) {}
 }
 
 /// Whether `url` is on the site: the API's own host, or one of
@@ -559,16 +614,29 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 /// The OpenSubtitles hash of the file at `path`, 16 hex digits: its size
 /// plus the sum of its first and last 64 KiB as little-endian 64-bit
 /// words, wrapping. `None` for a file under 128 KiB, which the site does
-/// not hash.
+/// not hash. Anything but a regular file is refused: opened without
+/// waiting, so a FIFO put in the media file's place does not hold the
+/// thread until something writes to it.
 #[expect(
     clippy::disallowed_methods,
     reason = "called only inside spawn_blocking (subtitle_downloads)"
 )]
 pub fn movie_hash(path: &std::path::Path) -> std::io::Result<Option<String>> {
     use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::OpenOptionsExt as _;
     const CHUNK: u64 = 64 * 1024;
-    let mut file = std::fs::File::open(path)?;
-    let size = file.metadata()?.len();
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let size = meta.len();
     if size < 2 * CHUNK {
         return Ok(None);
     }

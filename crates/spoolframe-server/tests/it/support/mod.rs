@@ -1864,8 +1864,18 @@ impl TestServer {
         }
     }
 
+    /// Stop the server, and fail the test if any catalog read named no
+    /// scope while it ran (P9-12): such a read panics, but in a task
+    /// nobody joins that panic is only logged. The count is the
+    /// process's, so this holds under nextest, a process per test.
     pub async fn stop(self) {
         self.server.shutdown().await;
+        assert_eq!(
+            spoolframe_server::catalog::scope::unscoped_reads(),
+            0,
+            "a catalog read named no scope, or a spawn carried none: see the \
+             panic logged above"
+        );
     }
 
     /// Stop and start again on the same directory (key, database), as a

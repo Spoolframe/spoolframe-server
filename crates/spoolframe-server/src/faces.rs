@@ -310,7 +310,16 @@ async fn backdrops(catalog: &dyn Catalog) -> Vec<ArtworkId> {
 /// Scan the backlog, one backdrop at a time, while `artwork` exists: soon
 /// after start, every [`SWEEP_EVERY`], and when the catalog changes, so a
 /// new image is often ready before anyone is shown it.
-pub async fn sweep(
+pub async fn sweep(artwork: Weak<ArtworkCache>, pace: Pace, changes: Option<watch::Receiver<u64>>) {
+    crate::catalog::scope::whole(
+        "faces are found in every library's backdrops",
+        sweep_backdrops(artwork, pace, changes),
+    )
+    .await;
+}
+
+/// [`sweep`], on the whole catalog.
+async fn sweep_backdrops(
     artwork: Weak<ArtworkCache>,
     pace: Pace,
     mut changes: Option<watch::Receiver<u64>>,

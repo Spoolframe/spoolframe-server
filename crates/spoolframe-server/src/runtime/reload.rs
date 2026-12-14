@@ -160,7 +160,7 @@ impl RuntimeSettings {
         };
         *self.layers.lock() = fresh.clone();
         if !reloaded.applied.is_empty() {
-            self.apply(&fresh, plex, "config", by).await;
+            self.apply(&fresh, plex, None, "config", by).await;
         }
         Ok((reloaded, fresh, config))
     }

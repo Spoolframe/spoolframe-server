@@ -202,7 +202,10 @@ pub fn spawn(
     store: Store,
 ) {
     let previews = Arc::downgrade(previews);
-    tokio::spawn(async move { sweep_loop(previews, catalog, episodes, store).await });
+    tokio::spawn(crate::catalog::scope::whole(
+        "previews made ahead sweep every library",
+        async move { sweep_loop(previews, catalog, episodes, store).await },
+    ));
 }
 
 async fn sweep_loop(

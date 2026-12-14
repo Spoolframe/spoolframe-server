@@ -873,12 +873,14 @@ async fn downloads_stay_when_their_site_is_turned_off() {
 
     // SubDL out of `subtitles.sources`, then no site at all.
     let downloads = &server.debug.subtitle_downloads;
-    downloads.configure(Settings {
-        sites: vec![sites.sites[0].clone()],
-        daily_limit_per_user: 0,
-        daily_limit_per_peer: 0,
-    });
-    downloads.configure(Settings::default());
+    downloads
+        .configure(Settings {
+            sites: vec![sites.sites[0].clone()],
+            daily_limit_per_user: 0,
+            daily_limit_per_peer: 0,
+        })
+        .await;
+    downloads.configure(Settings::default()).await;
     assert_eq!(search(&alice, &session).await, Err(Error::NoSubtitleSource));
 
     let seen = tracks(&bob, &bob_session).await;

@@ -217,75 +217,90 @@ fn season_id(key: &str) -> MediaId {
 
 #[tokio::test]
 async fn progress_past_the_threshold_marks_watched() {
-    let h = harness("threshold").await;
-    let id = movie().id().clone();
-    // The fake movie is 7020 s long: 95% is 6669 s.
-    h.progress(h.alice, &id, 6669).await;
-    let state = h.state_of(h.alice, &id).await;
-    assert!(state.watched);
-    assert_eq!(state.position, None);
+    crate::catalog::scope::as_person(async move {
+        let h = harness("threshold").await;
+        let id = movie().id().clone();
+        // The fake movie is 7020 s long: 95% is 6669 s.
+        h.progress(h.alice, &id, 6669).await;
+        let state = h.state_of(h.alice, &id).await;
+        assert!(state.watched);
+        assert_eq!(state.position, None);
+    })
+    .await
 }
 
 #[tokio::test]
 async fn under_a_minute_is_not_in_progress() {
-    let h = harness("not-started").await;
-    let id = movie().id().clone();
-    h.progress(h.alice, &id, 30).await;
-    assert_eq!(h.state_of(h.alice, &id).await.position, None);
-    assert!(h.home(h.alice).await.continue_watching.is_empty());
+    crate::catalog::scope::as_person(async move {
+        let h = harness("not-started").await;
+        let id = movie().id().clone();
+        h.progress(h.alice, &id, 30).await;
+        assert_eq!(h.state_of(h.alice, &id).await.position, None);
+        assert!(h.home(h.alice).await.continue_watching.is_empty());
+    })
+    .await
 }
 
 #[tokio::test]
 async fn fast_updates_are_coalesced() {
-    let h = harness("throttle").await;
-    let id = movie().id().clone();
-    h.progress(h.alice, &id, 600).await;
-    // Within the throttle: not written.
-    h.progress(h.alice, &id, 610).await;
-    h.progress(h.alice, &id, 620).await;
-    assert_eq!(
-        h.state_of(h.alice, &id).await.position,
-        Some(Duration::from_secs(600))
-    );
-    // Crossing into watched is always written.
-    h.progress(h.alice, &id, 6900).await;
-    assert!(h.state_of(h.alice, &id).await.watched);
+    crate::catalog::scope::as_person(async move {
+        let h = harness("throttle").await;
+        let id = movie().id().clone();
+        h.progress(h.alice, &id, 600).await;
+        // Within the throttle: not written.
+        h.progress(h.alice, &id, 610).await;
+        h.progress(h.alice, &id, 620).await;
+        assert_eq!(
+            h.state_of(h.alice, &id).await.position,
+            Some(Duration::from_secs(600))
+        );
+        // Crossing into watched is always written.
+        h.progress(h.alice, &id, 6900).await;
+        assert!(h.state_of(h.alice, &id).await.watched);
+    })
+    .await
 }
 
 /// Once the throttle interval has passed, the next report is written.
 #[tokio::test]
 async fn an_update_after_the_throttle_interval_is_written() {
-    let h = harness("throttle-over").await;
-    let id = movie().id().clone();
-    h.progress(h.alice, &id, 600).await;
-    h.clock
-        .advance(h.watch.rules().throttle - Duration::from_secs(1));
-    h.progress(h.alice, &id, 610).await;
-    assert_eq!(
-        h.state_of(h.alice, &id).await.position,
-        Some(Duration::from_secs(600))
-    );
-    h.clock.advance(Duration::from_secs(1));
-    h.progress(h.alice, &id, 620).await;
-    assert_eq!(
-        h.state_of(h.alice, &id).await.position,
-        Some(Duration::from_secs(620))
-    );
+    crate::catalog::scope::as_person(async move {
+        let h = harness("throttle-over").await;
+        let id = movie().id().clone();
+        h.progress(h.alice, &id, 600).await;
+        h.clock
+            .advance(h.watch.rules().throttle - Duration::from_secs(1));
+        h.progress(h.alice, &id, 610).await;
+        assert_eq!(
+            h.state_of(h.alice, &id).await.position,
+            Some(Duration::from_secs(600))
+        );
+        h.clock.advance(Duration::from_secs(1));
+        h.progress(h.alice, &id, 620).await;
+        assert_eq!(
+            h.state_of(h.alice, &id).await.position,
+            Some(Duration::from_secs(620))
+        );
+    })
+    .await
 }
 
 /// A play shorter than the throttle stops where it stopped: the report
 /// the throttle held is written at the stop, not lost with the playback.
 #[tokio::test]
 async fn a_stop_writes_the_report_the_throttle_held() {
-    let h = harness("throttle-stop").await;
-    let id = movie().id().clone();
-    h.progress(h.alice, &id, 1800).await;
-    h.progress(h.alice, &id, 1806).await;
-    h.watch.stopped(h.alice, &id, None).await.unwrap();
-    assert_eq!(
-        h.state_of(h.alice, &id).await.position,
-        Some(Duration::from_secs(1806))
-    );
+    crate::catalog::scope::as_person(async move {
+        let h = harness("throttle-stop").await;
+        let id = movie().id().clone();
+        h.progress(h.alice, &id, 1800).await;
+        h.progress(h.alice, &id, 1806).await;
+        h.watch.stopped(h.alice, &id, None).await.unwrap();
+        assert_eq!(
+            h.state_of(h.alice, &id).await.position,
+            Some(Duration::from_secs(1806))
+        );
+    })
+    .await
 }
 
 /// A new playback started soon after the last one's write has all its
@@ -293,35 +308,41 @@ async fn a_stop_writes_the_report_the_throttle_held() {
 /// not the last playback's place.
 #[tokio::test]
 async fn a_short_play_right_after_another_keeps_its_own_stop() {
-    let h = harness("throttle-next").await;
-    let id = movie().id().clone();
-    h.progress(h.alice, &id, 3008).await;
-    h.watch.stopped(h.alice, &id, None).await.unwrap();
-    h.progress(h.alice, &id, 1800).await;
-    h.progress(h.alice, &id, 1806).await;
-    h.watch.stopped(h.alice, &id, None).await.unwrap();
-    assert_eq!(
-        h.state_of(h.alice, &id).await.position,
-        Some(Duration::from_secs(1806))
-    );
+    crate::catalog::scope::as_person(async move {
+        let h = harness("throttle-next").await;
+        let id = movie().id().clone();
+        h.progress(h.alice, &id, 3008).await;
+        h.watch.stopped(h.alice, &id, None).await.unwrap();
+        h.progress(h.alice, &id, 1800).await;
+        h.progress(h.alice, &id, 1806).await;
+        h.watch.stopped(h.alice, &id, None).await.unwrap();
+        assert_eq!(
+            h.state_of(h.alice, &id).await.position,
+            Some(Duration::from_secs(1806))
+        );
+    })
+    .await
 }
 
 /// A held report outlives the throttle until its stop: another item's
 /// write meanwhile does not let it go.
 #[tokio::test]
 async fn a_held_report_is_kept_for_its_stop_past_the_throttle() {
-    let h = harness("throttle-held").await;
-    let id = movie().id().clone();
-    let other = episode("15", "14", 2, 1).id().clone();
-    h.progress(h.alice, &id, 1800).await;
-    h.progress(h.alice, &id, 1806).await;
-    h.clock.advance(h.watch.rules().throttle);
-    h.progress(h.alice, &other, 600).await;
-    h.watch.stopped(h.alice, &id, None).await.unwrap();
-    assert_eq!(
-        h.state_of(h.alice, &id).await.position,
-        Some(Duration::from_secs(1806))
-    );
+    crate::catalog::scope::as_person(async move {
+        let h = harness("throttle-held").await;
+        let id = movie().id().clone();
+        let other = episode("15", "14", 2, 1).id().clone();
+        h.progress(h.alice, &id, 1800).await;
+        h.progress(h.alice, &id, 1806).await;
+        h.clock.advance(h.watch.rules().throttle);
+        h.progress(h.alice, &other, 600).await;
+        h.watch.stopped(h.alice, &id, None).await.unwrap();
+        assert_eq!(
+            h.state_of(h.alice, &id).await.position,
+            Some(Duration::from_secs(1806))
+        );
+    })
+    .await
 }
 
 /// What judged the throttle is let go once the throttle has passed:
@@ -329,199 +350,238 @@ async fn a_held_report_is_kept_for_its_stop_past_the_throttle() {
 /// 2026-10-11 N7.2).
 #[tokio::test]
 async fn writes_past_the_throttle_are_forgotten() {
-    let h = harness("throttle-forgotten").await;
-    let id = movie().id().clone();
-    h.progress(h.alice, &id, 600).await;
-    h.progress(h.bob, &id, 600).await;
-    assert_eq!(h.watch.written.lock().len(), 2);
-    h.clock.advance(h.watch.rules().throttle);
-    h.progress(h.alice, &id, 700).await;
-    // Bob's write is past the throttle and gone; Alice's new one stays.
-    assert_eq!(h.watch.written.lock().len(), 1);
+    crate::catalog::scope::as_person(async move {
+        let h = harness("throttle-forgotten").await;
+        let id = movie().id().clone();
+        h.progress(h.alice, &id, 600).await;
+        h.progress(h.bob, &id, 600).await;
+        assert_eq!(h.watch.written.lock().len(), 2);
+        h.clock.advance(h.watch.rules().throttle);
+        h.progress(h.alice, &id, 700).await;
+        // Bob's write is past the throttle and gone; Alice's new one stays.
+        assert_eq!(h.watch.written.lock().len(), 1);
+    })
+    .await
 }
 
 /// The end of an item is throttled like the rest of it: one write at the
 /// crossing into watched, not one per report after it.
 #[tokio::test]
 async fn fast_updates_after_the_crossing_into_watched_are_coalesced() {
-    let h = harness("throttle-watched").await;
-    let id = movie().id().clone();
-    h.progress(h.alice, &id, 6900).await;
-    h.progress(h.alice, &id, 6910).await;
-    h.progress(h.alice, &id, 6920).await;
-    let rows = h.store.all_watch(h.alice).await.unwrap();
-    assert_eq!(rows.len(), 1);
-    assert!(rows[0].watched);
-    assert_eq!(rows[0].position_ms, Some(6_900_000));
+    crate::catalog::scope::as_person(async move {
+        let h = harness("throttle-watched").await;
+        let id = movie().id().clone();
+        h.progress(h.alice, &id, 6900).await;
+        h.progress(h.alice, &id, 6910).await;
+        h.progress(h.alice, &id, 6920).await;
+        let rows = h.store.all_watch(h.alice).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].watched);
+        assert_eq!(rows[0].position_ms, Some(6_900_000));
+    })
+    .await
 }
 
 /// Episode 15 is 2640 s long, with credits from 2400 s to its end: without
 /// them it would be watched at 95%, 2508 s.
 #[tokio::test]
 async fn an_item_is_watched_at_the_start_of_credits_that_run_to_its_end() {
-    let h = harness("credits").await;
-    let id = episode("15", "14", 2, 1).id().clone();
-    h.progress(h.alice, &id, 2399).await;
-    let state = h.state_of(h.alice, &id).await;
-    assert!(!state.watched);
-    assert_eq!(state.position, Some(Duration::from_secs(2399)));
-    h.progress(h.bob, &id, 2400).await;
-    assert!(h.state_of(h.bob, &id).await.watched);
+    crate::catalog::scope::as_person(async move {
+        let h = harness("credits").await;
+        let id = episode("15", "14", 2, 1).id().clone();
+        h.progress(h.alice, &id, 2399).await;
+        let state = h.state_of(h.alice, &id).await;
+        assert!(!state.watched);
+        assert_eq!(state.position, Some(Duration::from_secs(2399)));
+        h.progress(h.bob, &id, 2400).await;
+        assert!(h.state_of(h.bob, &id).await.watched);
+    })
+    .await
 }
 
 /// The crossing into watched is written inside the throttle interval, and
 /// is judged there by the same credits as the write before it.
 #[tokio::test]
 async fn the_crossing_at_the_credits_is_written_within_the_throttle() {
-    let h = harness("credits-throttle").await;
-    let id = episode("15", "14", 2, 1).id().clone();
-    h.progress(h.alice, &id, 2380).await;
-    // Before the credits: no crossing, so not written.
-    h.progress(h.alice, &id, 2390).await;
-    let state = h.state_of(h.alice, &id).await;
-    assert!(!state.watched);
-    assert_eq!(state.position, Some(Duration::from_secs(2380)));
-    h.progress(h.alice, &id, 2400).await;
-    assert!(h.state_of(h.alice, &id).await.watched);
+    crate::catalog::scope::as_person(async move {
+        let h = harness("credits-throttle").await;
+        let id = episode("15", "14", 2, 1).id().clone();
+        h.progress(h.alice, &id, 2380).await;
+        // Before the credits: no crossing, so not written.
+        h.progress(h.alice, &id, 2390).await;
+        let state = h.state_of(h.alice, &id).await;
+        assert!(!state.watched);
+        assert_eq!(state.position, Some(Duration::from_secs(2380)));
+        h.progress(h.alice, &id, 2400).await;
+        assert!(h.state_of(h.alice, &id).await.watched);
+    })
+    .await
 }
 
 /// An item with no such credits is watched at 95% and not before: episode
 /// 12 is probed as 1309.472 seconds: 95% falls between 1243 and 1244 seconds.
 #[tokio::test]
 async fn an_item_without_credits_that_run_to_its_end_is_watched_at_95_percent() {
-    let h = harness("no-credits").await;
-    let id = episode("12", "11", 1, 1).id().clone();
-    h.progress(h.alice, &id, 1243).await;
-    let state = h.state_of(h.alice, &id).await;
-    assert!(!state.watched);
-    assert_eq!(state.position, Some(Duration::from_secs(1243)));
-    h.progress(h.bob, &id, 1244).await;
-    assert!(h.state_of(h.bob, &id).await.watched);
+    crate::catalog::scope::as_person(async move {
+        let h = harness("no-credits").await;
+        let id = episode("12", "11", 1, 1).id().clone();
+        h.progress(h.alice, &id, 1243).await;
+        let state = h.state_of(h.alice, &id).await;
+        assert!(!state.watched);
+        assert_eq!(state.position, Some(Duration::from_secs(1243)));
+        h.progress(h.bob, &id, 1244).await;
+        assert!(h.state_of(h.bob, &id).await.watched);
+    })
+    .await
 }
 
 #[tokio::test]
 async fn continue_watching_is_newest_first() {
-    let h = harness("continue").await;
-    let movie_id = movie().id().clone();
-    let episode_id = episode("13", "11", 1, 2).id().clone();
-    h.progress(h.alice, &movie_id, 600).await;
-    // updated_at has one-second resolution.
-    h.clock.advance(Duration::from_secs(1));
-    h.progress(h.alice, &episode_id, 300).await;
-    let home = h.home(h.alice).await;
-    assert_eq!(
-        ids(&home.continue_watching),
-        [episode_id.to_string(), movie_id.to_string()]
-    );
-    let Item::Episode(e) = &home.continue_watching[0] else {
-        panic!("not an episode");
-    };
-    assert_eq!(e.playback.position, Some(Duration::from_secs(300)));
+    crate::catalog::scope::as_person(async move {
+        let h = harness("continue").await;
+        let movie_id = movie().id().clone();
+        let episode_id = episode("13", "11", 1, 2).id().clone();
+        h.progress(h.alice, &movie_id, 600).await;
+        // updated_at has one-second resolution.
+        h.clock.advance(Duration::from_secs(1));
+        h.progress(h.alice, &episode_id, 300).await;
+        let home = h.home(h.alice).await;
+        assert_eq!(
+            ids(&home.continue_watching),
+            [episode_id.to_string(), movie_id.to_string()]
+        );
+        let Item::Episode(e) = &home.continue_watching[0] else {
+            panic!("not an episode");
+        };
+        assert_eq!(e.playback.position, Some(Duration::from_secs(300)));
+    })
+    .await
 }
 
 #[tokio::test]
 async fn marking_a_season_watched_marks_its_episodes() {
-    let h = harness("mark-season").await;
-    h.mark(h.alice, &season_id("11"), true).await;
-    for e in [episode("12", "11", 1, 1), episode("13", "11", 1, 2)] {
-        assert!(h.state_of(h.alice, e.id()).await.watched, "{}", e.id());
-    }
-    // Only that season, and only for alice.
-    assert!(
-        !h.state_of(h.alice, episode("15", "14", 2, 1).id())
-            .await
-            .watched
-    );
-    assert!(
-        !h.state_of(h.bob, episode("12", "11", 1, 1).id())
-            .await
-            .watched
-    );
+    crate::catalog::scope::as_person(async move {
+        let h = harness("mark-season").await;
+        h.mark(h.alice, &season_id("11"), true).await;
+        for e in [episode("12", "11", 1, 1), episode("13", "11", 1, 2)] {
+            assert!(h.state_of(h.alice, e.id()).await.watched, "{}", e.id());
+        }
+        // Only that season, and only for alice.
+        assert!(
+            !h.state_of(h.alice, episode("15", "14", 2, 1).id())
+                .await
+                .watched
+        );
+        assert!(
+            !h.state_of(h.bob, episode("12", "11", 1, 1).id())
+                .await
+                .watched
+        );
+    })
+    .await
 }
 
 #[tokio::test]
 async fn marking_a_show_watched_marks_every_episode_and_unmarking_clears_them() {
-    let h = harness("mark-show").await;
-    let all = [
-        episode("21", "20", 0, 1),
-        episode("12", "11", 1, 1),
-        episode("13", "11", 1, 2),
-        episode("15", "14", 2, 1),
-    ];
-    h.mark(h.alice, show().id(), true).await;
-    for e in &all {
-        assert!(h.state_of(h.alice, e.id()).await.watched, "{}", e.id());
-    }
-    h.mark(h.alice, &season_id("11"), false).await;
-    assert!(!h.state_of(h.alice, all[1].id()).await.watched);
-    assert!(!h.state_of(h.alice, all[2].id()).await.watched);
-    assert!(h.state_of(h.alice, all[3].id()).await.watched);
+    crate::catalog::scope::as_person(async move {
+        let h = harness("mark-show").await;
+        let all = [
+            episode("21", "20", 0, 1),
+            episode("12", "11", 1, 1),
+            episode("13", "11", 1, 2),
+            episode("15", "14", 2, 1),
+        ];
+        h.mark(h.alice, show().id(), true).await;
+        for e in &all {
+            assert!(h.state_of(h.alice, e.id()).await.watched, "{}", e.id());
+        }
+        h.mark(h.alice, &season_id("11"), false).await;
+        assert!(!h.state_of(h.alice, all[1].id()).await.watched);
+        assert!(!h.state_of(h.alice, all[2].id()).await.watched);
+        assert!(h.state_of(h.alice, all[3].id()).await.watched);
+    })
+    .await
 }
 
 #[tokio::test]
 async fn next_up_crosses_a_season_boundary() {
-    let h = harness("next-up").await;
-    h.mark(h.alice, episode("12", "11", 1, 1).id(), true).await;
-    h.mark(h.alice, episode("13", "11", 1, 2).id(), true).await;
-    // Season 2, episode 1; specials (season 0) are skipped.
-    assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:15"]);
+    crate::catalog::scope::as_person(async move {
+        let h = harness("next-up").await;
+        h.mark(h.alice, episode("12", "11", 1, 1).id(), true).await;
+        h.mark(h.alice, episode("13", "11", 1, 2).id(), true).await;
+        // Season 2, episode 1; specials (season 0) are skipped.
+        assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:15"]);
+    })
+    .await
 }
 
 #[tokio::test]
 async fn next_up_is_after_the_latest_watched_episode() {
-    let h = harness("next-up-gap").await;
-    // Watched E2 but not E1: next up is what follows E2.
-    h.mark(h.alice, episode("13", "11", 1, 2).id(), true).await;
-    assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:15"]);
+    crate::catalog::scope::as_person(async move {
+        let h = harness("next-up-gap").await;
+        // Watched E2 but not E1: next up is what follows E2.
+        h.mark(h.alice, episode("13", "11", 1, 2).id(), true).await;
+        assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:15"]);
+    })
+    .await
 }
 
 /// A panic while the next-up cache is locked (PX-10) does not break Home
 /// for everyone after it: the lock does not poison.
 #[tokio::test]
 async fn next_up_works_after_a_panic_while_its_cache_was_locked() {
-    let h = harness("next-up-after-panic").await;
-    h.mark(h.alice, episode("12", "11", 1, 1).id(), true).await;
-    let panicked = std::thread::scope(|s| {
-        s.spawn(|| {
-            let _held = h.watch.next_up.lock();
-            panic!("a bug while the next-up cache is held");
-        })
-        .join()
-        .is_err()
-    });
-    assert!(panicked);
-    assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:13"]);
+    crate::catalog::scope::as_person(async move {
+        let h = harness("next-up-after-panic").await;
+        h.mark(h.alice, episode("12", "11", 1, 1).id(), true).await;
+        let panicked = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _held = h.watch.next_up.lock();
+                panic!("a bug while the next-up cache is held");
+            })
+            .join()
+            .is_err()
+        });
+        assert!(panicked);
+        assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:13"]);
+    })
+    .await
 }
 
 /// A rewatch: the whole show was watched once, and the person is back at
 /// the start. Next up follows what they watched last, not the finale.
 #[tokio::test]
 async fn next_up_follows_the_most_recently_watched_episode() {
-    let h = harness("next-up-rewatch").await;
-    h.mark(h.alice, episode("15", "14", 2, 1).id(), true).await;
-    // updated_at has one-second resolution.
-    h.clock.advance(Duration::from_secs(1));
-    h.mark(h.alice, episode("12", "11", 1, 1).id(), true).await;
-    assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:13"]);
+    crate::catalog::scope::as_person(async move {
+        let h = harness("next-up-rewatch").await;
+        h.mark(h.alice, episode("15", "14", 2, 1).id(), true).await;
+        // updated_at has one-second resolution.
+        h.clock.advance(Duration::from_secs(1));
+        h.mark(h.alice, episode("12", "11", 1, 1).id(), true).await;
+        assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:13"]);
+    })
+    .await
 }
 
 /// The same film in two libraries: two items with the same external ids.
 /// Each keeps its own state.
 #[tokio::test]
 async fn a_second_copy_of_a_film_does_not_take_the_first_copy_s_state() {
-    let h = harness("two-copies").await;
-    let first = movie().id().clone();
-    let second = second_copy().id().clone();
-    h.progress(h.alice, &first, 600).await;
-    assert_eq!(h.state_of(h.alice, &second).await, PlaybackState::default());
-    assert_eq!(
-        h.state_of(h.alice, &first).await.position,
-        Some(Duration::from_secs(600))
-    );
-    assert_eq!(
-        ids(&h.home(h.alice).await.continue_watching),
-        [first.to_string()]
-    );
+    crate::catalog::scope::as_person(async move {
+        let h = harness("two-copies").await;
+        let first = movie().id().clone();
+        let second = second_copy().id().clone();
+        h.progress(h.alice, &first, 600).await;
+        assert_eq!(h.state_of(h.alice, &second).await, PlaybackState::default());
+        assert_eq!(
+            h.state_of(h.alice, &first).await.position,
+            Some(Duration::from_secs(600))
+        );
+        assert_eq!(
+            ids(&h.home(h.alice).await.continue_watching),
+            [first.to_string()]
+        );
+    })
+    .await
 }
 
 /// `id`'s state as an app that names the federation feature is shown it
@@ -562,33 +622,39 @@ async fn rows(h: &Harness, who: Principal) -> Vec<String> {
 /// Continue watching.
 #[tokio::test]
 async fn a_title_s_progress_is_shared_by_its_copies_across_servers() {
-    let h = harness("one-per-title").await;
-    let theirs = fed_copy().id().clone();
-    let own = movie().id().clone();
-    h.progress(h.alice, &theirs, 2400).await;
-    assert_eq!(
-        title_state_of(&h, h.alice, &own).await.position,
-        Some(Duration::from_secs(2400))
-    );
-    h.clock.advance(Duration::from_secs(60));
-    h.progress(h.alice, &own, 1800).await;
-    assert_eq!(
-        title_state_of(&h, h.alice, &theirs).await.position,
-        Some(Duration::from_secs(1800))
-    );
-    assert_eq!(rows(&h, h.alice).await, [own.to_string()], "folded");
-    let home = h.watch.home_as(h.alice, true).await.unwrap();
-    assert_eq!(ids(&home.continue_watching), [own.to_string()]);
+    crate::catalog::scope::as_person(async move {
+        let h = harness("one-per-title").await;
+        let theirs = fed_copy().id().clone();
+        let own = movie().id().clone();
+        h.progress(h.alice, &theirs, 2400).await;
+        assert_eq!(
+            title_state_of(&h, h.alice, &own).await.position,
+            Some(Duration::from_secs(2400))
+        );
+        h.clock.advance(Duration::from_secs(60));
+        h.progress(h.alice, &own, 1800).await;
+        assert_eq!(
+            title_state_of(&h, h.alice, &theirs).await.position,
+            Some(Duration::from_secs(1800))
+        );
+        assert_eq!(rows(&h, h.alice).await, [own.to_string()], "folded");
+        let home = h.watch.home_as(h.alice, true).await.unwrap();
+        assert_eq!(ids(&home.continue_watching), [own.to_string()]);
+    })
+    .await
 }
 
 /// MCP's watch history names no feature: a paired server's items are not
 /// in it, nor counted (L2).
 #[tokio::test]
 async fn watch_history_leaves_a_paired_server_s_items_out() {
-    let h = harness("fed-history").await;
-    h.progress(h.alice, fed_copy().id(), 2400).await;
-    let (items, total) = h.watch.history(h.alice, 0, 10).await.unwrap();
-    assert_eq!((items.len(), total), (0, 0));
+    crate::catalog::scope::as_person(async move {
+        let h = harness("fed-history").await;
+        h.progress(h.alice, fed_copy().id(), 2400).await;
+        let (items, total) = h.watch.history(h.alice, 0, 10).await.unwrap();
+        assert_eq!((items.len(), total), (0, 0));
+    })
+    .await
 }
 
 /// This server's own copy keeps its state when a paired server's copy of
@@ -596,22 +662,25 @@ async fn watch_history_leaves_a_paired_server_s_items_out() {
 /// progress is written to this server's row, which keeps its key.
 #[tokio::test]
 async fn a_paired_server_s_copy_never_takes_the_own_copy_s_state() {
-    let h = harness("own-copy-kept").await;
-    let theirs = fed_copy().id().clone();
-    let own = movie().id().clone();
-    h.progress(h.alice, &own, 600).await;
-    assert_eq!(
-        title_state_of(&h, h.alice, &theirs).await.position,
-        Some(Duration::from_secs(600))
-    );
-    assert_eq!(rows(&h, h.alice).await, [own.to_string()], "not moved");
-    h.clock.advance(Duration::from_secs(60));
-    h.progress(h.alice, &theirs, 2400).await;
-    assert_eq!(rows(&h, h.alice).await, [own.to_string()]);
-    assert_eq!(
-        h.state_of(h.alice, &own).await.position,
-        Some(Duration::from_secs(2400))
-    );
+    crate::catalog::scope::as_person(async move {
+        let h = harness("own-copy-kept").await;
+        let theirs = fed_copy().id().clone();
+        let own = movie().id().clone();
+        h.progress(h.alice, &own, 600).await;
+        assert_eq!(
+            title_state_of(&h, h.alice, &theirs).await.position,
+            Some(Duration::from_secs(600))
+        );
+        assert_eq!(rows(&h, h.alice).await, [own.to_string()], "not moved");
+        h.clock.advance(Duration::from_secs(60));
+        h.progress(h.alice, &theirs, 2400).await;
+        assert_eq!(rows(&h, h.alice).await, [own.to_string()]);
+        assert_eq!(
+            h.state_of(h.alice, &own).await.position,
+            Some(Duration::from_secs(2400))
+        );
+    })
+    .await
 }
 
 /// A paired server's copy of a title played here reaches watched within
@@ -620,15 +689,18 @@ async fn a_paired_server_s_copy_never_takes_the_own_copy_s_state() {
 /// holds no row.
 #[tokio::test]
 async fn a_paired_copy_s_progress_reaches_watched_within_the_throttle() {
-    let h = harness("fed-copy-watched").await;
-    let theirs = fed_copy().id().clone();
-    let own = movie().id().clone();
-    h.progress(h.alice, &own, 600).await;
-    h.clock.advance(Duration::from_secs(60));
-    h.progress(h.alice, &theirs, 2400).await;
-    // Within the throttle, at 98% of the 7020 s film.
-    h.progress(h.alice, &theirs, 6900).await;
-    assert!(h.state_of(h.alice, &own).await.watched);
+    crate::catalog::scope::as_person(async move {
+        let h = harness("fed-copy-watched").await;
+        let theirs = fed_copy().id().clone();
+        let own = movie().id().clone();
+        h.progress(h.alice, &own, 600).await;
+        h.clock.advance(Duration::from_secs(60));
+        h.progress(h.alice, &theirs, 2400).await;
+        // Within the throttle, at 98% of the 7020 s film.
+        h.progress(h.alice, &theirs, 6900).await;
+        assert!(h.state_of(h.alice, &own).await.watched);
+    })
+    .await
 }
 
 /// An episode played here and its copy on a paired server are one title,
@@ -636,59 +708,68 @@ async fn a_paired_copy_s_progress_reaches_watched_within_the_throttle() {
 /// lands on the row the episode's own play wrote.
 #[tokio::test]
 async fn an_episode_s_copies_land_on_one_row() {
-    let h = harness("episode-one-row").await;
-    let own = episode("12", "11", 1, 1).id().clone();
-    let theirs = MediaId::federated(FED_ORIGIN, &own).unwrap();
-    h.progress(h.alice, &own, 300).await;
-    h.clock.advance(Duration::from_secs(60));
-    h.progress(h.alice, &theirs, 600).await;
-    assert_eq!(rows(&h, h.alice).await, [own.to_string()]);
-    assert_eq!(
-        h.state_of(h.alice, &own).await.position,
-        Some(Duration::from_secs(600))
-    );
+    crate::catalog::scope::as_person(async move {
+        let h = harness("episode-one-row").await;
+        let own = episode("12", "11", 1, 1).id().clone();
+        let theirs = MediaId::federated(FED_ORIGIN, &own).unwrap();
+        h.progress(h.alice, &own, 300).await;
+        h.clock.advance(Duration::from_secs(60));
+        h.progress(h.alice, &theirs, 600).await;
+        assert_eq!(rows(&h, h.alice).await, [own.to_string()]);
+        assert_eq!(
+            h.state_of(h.alice, &own).await.position,
+            Some(Duration::from_secs(600))
+        );
+    })
+    .await
 }
 
 /// Offline (PX-38), a paired server's film is synced as the server's own
 /// are (P8-03).
 #[tokio::test]
 async fn a_paired_server_s_film_watched_offline_is_synced() {
-    let h = harness("fed-offline").await;
-    let theirs = fed_copy().id().clone();
-    let now = h.store.now();
-    let synced = h
-        .watch
-        .offline(
-            h.alice,
-            vec![(
-                theirs.clone(),
-                Offline {
-                    position: Some(Duration::from_secs(1200)),
-                    watched: None,
-                    at: now,
-                    device_now: now,
-                },
-            )],
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(synced, [Synced::Applied]);
-    assert_eq!(
-        h.state_of(h.alice, &theirs).await.position,
-        Some(Duration::from_secs(1200))
-    );
+    crate::catalog::scope::as_person(async move {
+        let h = harness("fed-offline").await;
+        let theirs = fed_copy().id().clone();
+        let now = h.store.now();
+        let synced = h
+            .watch
+            .offline(
+                h.alice,
+                vec![(
+                    theirs.clone(),
+                    Offline {
+                        position: Some(Duration::from_secs(1200)),
+                        watched: None,
+                        at: now,
+                        device_now: now,
+                    },
+                )],
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(synced, [Synced::Applied]);
+        assert_eq!(
+            h.state_of(h.alice, &theirs).await.position,
+            Some(Duration::from_secs(1200))
+        );
+    })
+    .await
 }
 
 #[tokio::test]
 async fn a_second_copy_of_a_film_does_not_take_the_first_copy_s_hide() {
-    let h = harness("two-copies-hide").await;
-    let first = movie().id().clone();
-    h.progress(h.alice, &first, 600).await;
-    h.hide(h.alice, &first).await;
-    h.state_of(h.alice, second_copy().id()).await;
-    let hidden = h.store.hidden(h.alice).await.unwrap();
-    assert_eq!(hidden, [first.to_string()].into());
+    crate::catalog::scope::as_person(async move {
+        let h = harness("two-copies-hide").await;
+        let first = movie().id().clone();
+        h.progress(h.alice, &first, 600).await;
+        h.hide(h.alice, &first).await;
+        h.state_of(h.alice, second_copy().id()).await;
+        let hidden = h.store.hidden(h.alice).await.unwrap();
+        assert_eq!(hidden, [first.to_string()].into());
+    })
+    .await
 }
 
 /// The key the film had before Plex gave it a new one.
@@ -721,44 +802,53 @@ async fn started_under_the_old_key(h: &Harness) {
 /// key is another film's now.
 #[tokio::test]
 async fn state_under_a_key_that_now_holds_another_film_moves_to_the_new_key() {
-    let h = harness("relink-other-film").await;
-    let id = movie().id().clone();
-    started_under_the_old_key(&h).await;
-    h.catalog.set_old_key(
-        &old_key(),
-        OldKey::AnotherItem(vec!["test://another-film".into()]),
-    );
-    assert_eq!(
-        h.state_of(h.alice, &id).await.position,
-        Some(Duration::from_secs(600))
-    );
+    crate::catalog::scope::as_person(async move {
+        let h = harness("relink-other-film").await;
+        let id = movie().id().clone();
+        started_under_the_old_key(&h).await;
+        h.catalog.set_old_key(
+            &old_key(),
+            OldKey::AnotherItem(vec!["test://another-film".into()]),
+        );
+        assert_eq!(
+            h.state_of(h.alice, &id).await.position,
+            Some(Duration::from_secs(600))
+        );
+    })
+    .await
 }
 
 /// The old key is a show's now: the item still opens, with its state.
 #[tokio::test]
 async fn state_under_a_key_that_now_holds_another_kind_moves_to_the_new_key() {
-    let h = harness("relink-other-kind").await;
-    let id = movie().id().clone();
-    started_under_the_old_key(&h).await;
-    h.catalog.set_old_key(&old_key(), OldKey::AnotherKind);
-    assert_eq!(
-        h.state_of(h.alice, &id).await.position,
-        Some(Duration::from_secs(600))
-    );
+    crate::catalog::scope::as_person(async move {
+        let h = harness("relink-other-kind").await;
+        let id = movie().id().clone();
+        started_under_the_old_key(&h).await;
+        h.catalog.set_old_key(&old_key(), OldKey::AnotherKind);
+        assert_eq!(
+            h.state_of(h.alice, &id).await.position,
+            Some(Duration::from_secs(600))
+        );
+    })
+    .await
 }
 
 /// The old key is one this catalog does not serve (the state was written
 /// with another catalog, P9).
 #[tokio::test]
 async fn state_under_another_catalog_s_key_moves_to_the_new_key() {
-    let h = harness("relink-foreign").await;
-    let id = movie().id().clone();
-    started_under_the_old_key(&h).await;
-    h.catalog.set_old_key(&old_key(), OldKey::Foreign);
-    assert_eq!(
-        h.state_of(h.alice, &id).await.position,
-        Some(Duration::from_secs(600))
-    );
+    crate::catalog::scope::as_person(async move {
+        let h = harness("relink-foreign").await;
+        let id = movie().id().clone();
+        started_under_the_old_key(&h).await;
+        h.catalog.set_old_key(&old_key(), OldKey::Foreign);
+        assert_eq!(
+            h.state_of(h.alice, &id).await.position,
+            Some(Duration::from_secs(600))
+        );
+    })
+    .await
 }
 
 /// A catalog that cannot say what the old key holds: the item opens
@@ -766,20 +856,23 @@ async fn state_under_another_catalog_s_key_moves_to_the_new_key() {
 /// next look once the catalog answers.
 #[tokio::test]
 async fn state_stays_while_the_catalog_cannot_answer_for_the_old_key() {
-    let h = harness("relink-unreachable").await;
-    let id = movie().id().clone();
-    started_under_the_old_key(&h).await;
-    h.catalog.set_old_key(&old_key(), OldKey::Unreachable);
-    assert_eq!(h.state_of(h.alice, &id).await, PlaybackState::default());
-    let rows = h.store.all_watch(h.alice).await.unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].media_id, old_key().to_string());
+    crate::catalog::scope::as_person(async move {
+        let h = harness("relink-unreachable").await;
+        let id = movie().id().clone();
+        started_under_the_old_key(&h).await;
+        h.catalog.set_old_key(&old_key(), OldKey::Unreachable);
+        assert_eq!(h.state_of(h.alice, &id).await, PlaybackState::default());
+        let rows = h.store.all_watch(h.alice).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].media_id, old_key().to_string());
 
-    h.catalog.forget_old_key(&old_key());
-    assert_eq!(
-        h.state_of(h.alice, &id).await.position,
-        Some(Duration::from_secs(600))
-    );
+        h.catalog.forget_old_key(&old_key());
+        assert_eq!(
+            h.state_of(h.alice, &id).await.position,
+            Some(Duration::from_secs(600))
+        );
+    })
+    .await
 }
 
 /// The second copy has no state, so each look at it asks whether the
@@ -787,29 +880,35 @@ async fn state_stays_while_the_catalog_cannot_answer_for_the_old_key() {
 /// answer is kept for the next look.
 #[tokio::test]
 async fn looks_at_a_second_copy_ask_about_the_first_copy_once() {
-    let h = harness("two-copies-asked-once").await;
-    let first = movie().id().clone();
-    let second = second_copy().id().clone();
-    h.progress(h.alice, &first, 600).await;
-    h.catalog.take_calls(&first);
-    h.state_of(h.alice, &second).await;
-    h.state_of(h.alice, &second).await;
-    assert_eq!(h.catalog.take_calls(&first), ["external_ids"]);
+    crate::catalog::scope::as_person(async move {
+        let h = harness("two-copies-asked-once").await;
+        let first = movie().id().clone();
+        let second = second_copy().id().clone();
+        h.progress(h.alice, &first, 600).await;
+        h.catalog.take_calls(&first);
+        h.state_of(h.alice, &second).await;
+        h.state_of(h.alice, &second).await;
+        assert_eq!(h.catalog.take_calls(&first), ["external_ids"]);
+    })
+    .await
 }
 
 /// The answer is kept for [`SAME_ITEM_CACHE`] only: a real re-key is
 /// seen at most that long after it.
 #[tokio::test]
 async fn a_look_at_a_second_copy_after_the_cache_asks_again() {
-    let h = harness("two-copies-asked-again").await;
-    let first = movie().id().clone();
-    let second = second_copy().id().clone();
-    h.progress(h.alice, &first, 600).await;
-    h.state_of(h.alice, &second).await;
-    h.catalog.take_calls(&first);
-    h.clock.advance(SAME_ITEM_CACHE);
-    h.state_of(h.alice, &second).await;
-    assert_eq!(h.catalog.take_calls(&first), ["external_ids"]);
+    crate::catalog::scope::as_person(async move {
+        let h = harness("two-copies-asked-again").await;
+        let first = movie().id().clone();
+        let second = second_copy().id().clone();
+        h.progress(h.alice, &first, 600).await;
+        h.state_of(h.alice, &second).await;
+        h.catalog.take_calls(&first);
+        h.clock.advance(SAME_ITEM_CACHE);
+        h.state_of(h.alice, &second).await;
+        assert_eq!(h.catalog.take_calls(&first), ["external_ids"]);
+    })
+    .await
 }
 
 /// Continue watching, Next up and Recently added are read from the
@@ -817,167 +916,197 @@ async fn a_look_at_a_second_copy_after_the_cache_asks_again() {
 /// three are in flight. One after another, there is never more than one.
 #[tokio::test]
 async fn home_reads_its_three_rows_at_once() {
-    let h = harness("home-at-once").await;
-    let film = movie().id().clone();
-    h.progress(h.alice, &film, 600).await;
-    h.mark(h.alice, episode("12", "11", 1, 1).id(), true).await;
-    let gate = crate::test_support::Gate::new(3);
-    h.catalog.hold(gate.clone());
-    let home = h.home(h.alice).await;
-    assert_eq!(gate.most(), 3);
-    assert_eq!(ids(&home.continue_watching), [film.to_string()]);
-    assert_eq!(ids(&home.next_up), ["plex:episode:13"]);
-    assert_eq!(ids(&home.recently_added), [film.to_string()]);
+    crate::catalog::scope::as_person(async move {
+        let h = harness("home-at-once").await;
+        let film = movie().id().clone();
+        h.progress(h.alice, &film, 600).await;
+        h.mark(h.alice, episode("12", "11", 1, 1).id(), true).await;
+        let gate = crate::test_support::Gate::new(3);
+        h.catalog.hold(gate.clone());
+        let home = h.home(h.alice).await;
+        assert_eq!(gate.most(), 3);
+        assert_eq!(ids(&home.continue_watching), [film.to_string()]);
+        assert_eq!(ids(&home.next_up), ["plex:episode:13"]);
+        assert_eq!(ids(&home.recently_added), [film.to_string()]);
+    })
+    .await
 }
 
 #[tokio::test]
 async fn home_lists_recently_added() {
-    let h = harness("recent").await;
-    assert_eq!(
-        ids(&h.home(h.alice).await.recently_added),
-        [movie().id().to_string()]
-    );
+    crate::catalog::scope::as_person(async move {
+        let h = harness("recent").await;
+        assert_eq!(
+            ids(&h.home(h.alice).await.recently_added),
+            [movie().id().to_string()]
+        );
+    })
+    .await
 }
 
 #[tokio::test]
 async fn a_hidden_movie_leaves_only_that_user_s_home_and_keeps_its_state() {
-    let h = harness("hide-movie").await;
-    let id = movie().id().clone();
-    h.progress(h.alice, &id, 600).await;
-    h.progress(h.bob, &id, 600).await;
-    h.hide(h.alice, &id).await;
-    assert!(h.home(h.alice).await.continue_watching.is_empty());
-    assert_eq!(
-        ids(&h.home(h.bob).await.continue_watching),
-        [id.to_string()]
-    );
-    // Resume still resumes.
-    assert_eq!(
-        h.state_of(h.alice, &id).await.position,
-        Some(Duration::from_secs(600))
-    );
+    crate::catalog::scope::as_person(async move {
+        let h = harness("hide-movie").await;
+        let id = movie().id().clone();
+        h.progress(h.alice, &id, 600).await;
+        h.progress(h.bob, &id, 600).await;
+        h.hide(h.alice, &id).await;
+        assert!(h.home(h.alice).await.continue_watching.is_empty());
+        assert_eq!(
+            ids(&h.home(h.bob).await.continue_watching),
+            [id.to_string()]
+        );
+        // Resume still resumes.
+        assert_eq!(
+            h.state_of(h.alice, &id).await.position,
+            Some(Duration::from_secs(600))
+        );
+    })
+    .await
 }
 
 #[tokio::test]
 async fn playing_a_hidden_movie_brings_it_back() {
-    let h = harness("hide-play").await;
-    let id = movie().id().clone();
-    h.progress(h.alice, &id, 600).await;
-    h.hide(h.alice, &id).await;
-    // Within the write throttle of the last update: not written, but played.
-    h.progress(h.alice, &id, 610).await;
-    assert_eq!(
-        ids(&h.home(h.alice).await.continue_watching),
-        [id.to_string()]
-    );
+    crate::catalog::scope::as_person(async move {
+        let h = harness("hide-play").await;
+        let id = movie().id().clone();
+        h.progress(h.alice, &id, 600).await;
+        h.hide(h.alice, &id).await;
+        // Within the write throttle of the last update: not written, but played.
+        h.progress(h.alice, &id, 610).await;
+        assert_eq!(
+            ids(&h.home(h.alice).await.continue_watching),
+            [id.to_string()]
+        );
+    })
+    .await
 }
 
 /// Removing an episode removes that card only: playing another episode of
 /// the show does not bring it back, as playing it does.
 #[tokio::test]
 async fn a_removed_episode_stays_removed_when_another_episode_is_played() {
-    let h = harness("hide-episode").await;
-    let watched = episode("12", "11", 1, 1).id().clone();
-    let started = episode("13", "11", 1, 2).id().clone();
-    h.mark(h.alice, &watched, true).await;
-    h.progress(h.alice, &started, 300).await;
-    h.hide(h.alice, &started).await;
-    let hidden = h.home(h.alice).await;
-    assert!(hidden.continue_watching.is_empty());
-    // Recently added is not Continue watching.
-    assert!(!hidden.recently_added.is_empty());
+    crate::catalog::scope::as_person(async move {
+        let h = harness("hide-episode").await;
+        let watched = episode("12", "11", 1, 1).id().clone();
+        let started = episode("13", "11", 1, 2).id().clone();
+        h.mark(h.alice, &watched, true).await;
+        h.progress(h.alice, &started, 300).await;
+        h.hide(h.alice, &started).await;
+        let hidden = h.home(h.alice).await;
+        assert!(hidden.continue_watching.is_empty());
+        // Recently added is not Continue watching.
+        assert!(!hidden.recently_added.is_empty());
 
-    h.mark(h.alice, &watched, true).await;
-    assert!(h.home(h.alice).await.continue_watching.is_empty());
+        h.mark(h.alice, &watched, true).await;
+        assert!(h.home(h.alice).await.continue_watching.is_empty());
+    })
+    .await
 }
 
 /// Lanterns S1E8 and Banshee S3E9, on the user's server: the episode after
 /// the one watched is started, and was in both rows.
 #[tokio::test]
 async fn an_episode_in_progress_is_in_continue_watching_and_not_in_next_up() {
-    let h = harness("one-row-started").await;
-    h.mark(h.alice, episode("12", "11", 1, 1).id(), true).await;
-    let started = episode("13", "11", 1, 2).id().clone();
-    h.progress(h.alice, &started, 300).await;
-    let home = h.home(h.alice).await;
-    assert_eq!(ids(&home.continue_watching), [started.to_string()]);
-    assert!(home.next_up.is_empty(), "{:?}", ids(&home.next_up));
+    crate::catalog::scope::as_person(async move {
+        let h = harness("one-row-started").await;
+        h.mark(h.alice, episode("12", "11", 1, 1).id(), true).await;
+        let started = episode("13", "11", 1, 2).id().clone();
+        h.progress(h.alice, &started, 300).await;
+        let home = h.home(h.alice).await;
+        assert_eq!(ids(&home.continue_watching), [started.to_string()]);
+        assert!(home.next_up.is_empty(), "{:?}", ids(&home.next_up));
+    })
+    .await
 }
 
 /// Vigil, on the user's server: S2E3 in progress, and Next up showed S1E2,
 /// the episode after an older one watched.
 #[tokio::test]
 async fn a_show_with_a_later_episode_in_progress_has_nothing_in_next_up() {
-    let h = harness("one-row-later").await;
-    h.mark(h.alice, episode("12", "11", 1, 1).id(), true).await;
-    h.progress(h.alice, episode("15", "14", 2, 1).id(), 300)
-        .await;
-    assert!(h.home(h.alice).await.next_up.is_empty());
+    crate::catalog::scope::as_person(async move {
+        let h = harness("one-row-later").await;
+        h.mark(h.alice, episode("12", "11", 1, 1).id(), true).await;
+        h.progress(h.alice, episode("15", "14", 2, 1).id(), 300)
+            .await;
+        assert!(h.home(h.alice).await.next_up.is_empty());
+    })
+    .await
 }
 
 #[tokio::test]
 async fn finishing_the_episode_in_progress_puts_the_next_one_in_next_up() {
-    let h = harness("one-row-finished").await;
-    h.mark(h.alice, episode("12", "11", 1, 1).id(), true).await;
-    let started = episode("13", "11", 1, 2).id().clone();
-    h.progress(h.alice, &started, 300).await;
-    assert!(h.home(h.alice).await.next_up.is_empty());
-    // Probed as 1309.472 s: watched at 95%.
-    h.progress(h.alice, &started, 1300).await;
-    let home = h.home(h.alice).await;
-    assert!(home.continue_watching.is_empty());
-    assert_eq!(ids(&home.next_up), ["plex:episode:15"]);
+    crate::catalog::scope::as_person(async move {
+        let h = harness("one-row-finished").await;
+        h.mark(h.alice, episode("12", "11", 1, 1).id(), true).await;
+        let started = episode("13", "11", 1, 2).id().clone();
+        h.progress(h.alice, &started, 300).await;
+        assert!(h.home(h.alice).await.next_up.is_empty());
+        // Probed as 1309.472 s: watched at 95%.
+        h.progress(h.alice, &started, 1300).await;
+        let home = h.home(h.alice).await;
+        assert!(home.continue_watching.is_empty());
+        assert_eq!(ids(&home.next_up), ["plex:episode:15"]);
+    })
+    .await
 }
 
 /// More items in progress than Continue watching shows: a show whose
 /// episode in progress is past the row is still kept out of Next up.
 #[tokio::test]
 async fn a_show_in_progress_past_the_row_is_kept_out_of_next_up() {
-    let h = harness("one-row-past-the-row").await;
-    h.mark(h.alice, episode("12", "11", 1, 1).id(), true).await;
-    h.progress(h.alice, episode("15", "14", 2, 1).id(), 300)
-        .await;
-    // updated_at has one-second resolution.
-    h.clock.advance(Duration::from_secs(1));
-    for n in 0..ROW {
-        let media_id = format!("plex:movie:{}", 100 + n);
-        h.store
-            .save_watch(
-                h.alice,
-                WatchUpdate {
-                    media_id: &media_id,
-                    show_id: None,
-                    external_ids: &[],
-                    show_ids: &[],
-                    position_ms: Some(600_000),
-                    duration_ms: Some(7_000_000),
-                    watched: false,
-                    unhide: true,
-                },
-            )
-            .await
-            .unwrap();
-    }
-    assert!(h.home(h.alice).await.next_up.is_empty());
+    crate::catalog::scope::as_person(async move {
+        let h = harness("one-row-past-the-row").await;
+        h.mark(h.alice, episode("12", "11", 1, 1).id(), true).await;
+        h.progress(h.alice, episode("15", "14", 2, 1).id(), 300)
+            .await;
+        // updated_at has one-second resolution.
+        h.clock.advance(Duration::from_secs(1));
+        for n in 0..ROW {
+            let media_id = format!("plex:movie:{}", 100 + n);
+            h.store
+                .save_watch(
+                    h.alice,
+                    WatchUpdate {
+                        media_id: &media_id,
+                        show_id: None,
+                        external_ids: &[],
+                        show_ids: &[],
+                        position_ms: Some(600_000),
+                        duration_ms: Some(7_000_000),
+                        watched: false,
+                        unhide: true,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        assert!(h.home(h.alice).await.next_up.is_empty());
+    })
+    .await
 }
 
 /// "Remove" on a Next up card removes that episode, not the show; once it
 /// is watched, the one after it is next up.
 #[tokio::test]
 async fn removing_a_next_up_episode_removes_only_that_episode() {
-    let h = harness("hide-next-up").await;
-    h.mark(h.alice, episode("12", "11", 1, 1).id(), true).await;
-    let next = episode("13", "11", 1, 2).id().clone();
-    assert_eq!(ids(&h.home(h.alice).await.next_up), [next.to_string()]);
-    h.hide(h.alice, &next).await;
-    assert!(h.home(h.alice).await.next_up.is_empty());
-    assert_eq!(
-        h.store.hidden(h.alice).await.unwrap(),
-        [next.to_string()].into()
-    );
+    crate::catalog::scope::as_person(async move {
+        let h = harness("hide-next-up").await;
+        h.mark(h.alice, episode("12", "11", 1, 1).id(), true).await;
+        let next = episode("13", "11", 1, 2).id().clone();
+        assert_eq!(ids(&h.home(h.alice).await.next_up), [next.to_string()]);
+        h.hide(h.alice, &next).await;
+        assert!(h.home(h.alice).await.next_up.is_empty());
+        assert_eq!(
+            h.store.hidden(h.alice).await.unwrap(),
+            [next.to_string()].into()
+        );
 
-    h.mark(h.alice, &next, true).await;
-    assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:15"]);
+        h.mark(h.alice, &next, true).await;
+        assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:15"]);
+    })
+    .await
 }
 
 /// "Remove" on a Continue watching episode removes that card: another
@@ -985,52 +1114,61 @@ async fn removing_a_next_up_episode_removes_only_that_episode() {
 /// brings it back.
 #[tokio::test]
 async fn removing_an_episode_in_progress_leaves_the_show_s_others() {
-    let h = harness("hide-in-progress").await;
-    let first = episode("13", "11", 1, 2).id().clone();
-    let second = episode("15", "14", 2, 1).id().clone();
-    h.progress(h.alice, &first, 300).await;
-    // updated_at has one-second resolution.
-    h.clock.advance(Duration::from_secs(1));
-    h.progress(h.alice, &second, 300).await;
-    h.hide(h.alice, &first).await;
-    assert_eq!(
-        ids(&h.home(h.alice).await.continue_watching),
-        [second.to_string()]
-    );
+    crate::catalog::scope::as_person(async move {
+        let h = harness("hide-in-progress").await;
+        let first = episode("13", "11", 1, 2).id().clone();
+        let second = episode("15", "14", 2, 1).id().clone();
+        h.progress(h.alice, &first, 300).await;
+        // updated_at has one-second resolution.
+        h.clock.advance(Duration::from_secs(1));
+        h.progress(h.alice, &second, 300).await;
+        h.hide(h.alice, &first).await;
+        assert_eq!(
+            ids(&h.home(h.alice).await.continue_watching),
+            [second.to_string()]
+        );
 
-    // Within the write throttle: not written, but played.
-    h.progress(h.alice, &first, 310).await;
-    assert_eq!(
-        ids(&h.home(h.alice).await.continue_watching),
-        [second.to_string(), first.to_string()]
-    );
+        // Within the write throttle: not written, but played.
+        h.progress(h.alice, &first, 310).await;
+        assert_eq!(
+            ids(&h.home(h.alice).await.continue_watching),
+            [second.to_string(), first.to_string()]
+        );
+    })
+    .await
 }
 
 /// Only a card that shows keeps its show out of Next up.
 #[tokio::test]
 async fn a_removed_episode_in_progress_does_not_keep_its_show_out_of_next_up() {
-    let h = harness("hide-in-progress-next-up").await;
-    let started = episode("15", "14", 2, 1).id().clone();
-    h.progress(h.alice, &started, 300).await;
-    h.hide(h.alice, &started).await;
-    h.clock.advance(Duration::from_secs(1));
-    h.mark(h.alice, episode("12", "11", 1, 1).id(), true).await;
-    let home = h.home(h.alice).await;
-    assert!(home.continue_watching.is_empty());
-    assert_eq!(ids(&home.next_up), ["plex:episode:13"]);
+    crate::catalog::scope::as_person(async move {
+        let h = harness("hide-in-progress-next-up").await;
+        let started = episode("15", "14", 2, 1).id().clone();
+        h.progress(h.alice, &started, 300).await;
+        h.hide(h.alice, &started).await;
+        h.clock.advance(Duration::from_secs(1));
+        h.mark(h.alice, episode("12", "11", 1, 1).id(), true).await;
+        let home = h.home(h.alice).await;
+        assert!(home.continue_watching.is_empty());
+        assert_eq!(ids(&home.next_up), ["plex:episode:13"]);
+    })
+    .await
 }
 
 #[tokio::test]
 async fn unhide_restores_at_once() {
-    let h = harness("unhide").await;
-    let id = movie().id().clone();
-    h.progress(h.alice, &id, 600).await;
-    h.hide(h.alice, &id).await;
-    h.watch.unhide(h.alice, &id, None).await.unwrap();
-    assert_eq!(
-        ids(&h.home(h.alice).await.continue_watching),
-        [id.to_string()]
-    );
+    crate::catalog::scope::as_person(async move {
+        let h = harness("unhide").await;
+        let id = movie().id().clone();
+        h.progress(h.alice, &id, 600).await;
+        h.hide(h.alice, &id).await;
+        h.watch.unhide(h.alice, &id, None).await.unwrap();
+        assert_eq!(
+            ids(&h.home(h.alice).await.continue_watching),
+            [id.to_string()]
+        );
+    })
+    .await
 }
 
 /// PX-52: one counted play of `media_id`, by `who`, with the film's
@@ -1086,26 +1224,32 @@ async fn play_count(h: &Harness, who: Principal, item: Item) -> u32 {
 /// as its watch state does.
 #[tokio::test]
 async fn plays_under_an_old_key_move_to_the_new_key() {
-    let h = harness("plays-relink").await;
-    played_under(&h, h.alice, &old_key().to_string()).await;
-    h.catalog.set_old_key(
-        &old_key(),
-        OldKey::AnotherItem(vec!["test://another-film".into()]),
-    );
-    assert_eq!(play_count(&h, h.alice, movie()).await, 1);
-    assert_eq!(play_count(&h, h.bob, movie()).await, 0);
-    let rows = h.store.all_plays(h.alice).await.unwrap();
-    assert_eq!(rows[0].media_id, movie().id().to_string());
+    crate::catalog::scope::as_person(async move {
+        let h = harness("plays-relink").await;
+        played_under(&h, h.alice, &old_key().to_string()).await;
+        h.catalog.set_old_key(
+            &old_key(),
+            OldKey::AnotherItem(vec!["test://another-film".into()]),
+        );
+        assert_eq!(play_count(&h, h.alice, movie()).await, 1);
+        assert_eq!(play_count(&h, h.bob, movie()).await, 0);
+        let rows = h.store.all_plays(h.alice).await.unwrap();
+        assert_eq!(rows[0].media_id, movie().id().to_string());
+    })
+    .await
 }
 
 /// The same film in a second library shares its external ids: the copy
 /// played is still there, so its plays stay its own.
 #[tokio::test]
 async fn a_copy_s_plays_stay_with_it() {
-    let h = harness("plays-copy").await;
-    played_under(&h, h.alice, &movie().id().to_string()).await;
-    assert_eq!(play_count(&h, h.alice, second_copy()).await, 0);
-    assert_eq!(play_count(&h, h.alice, movie()).await, 1);
+    crate::catalog::scope::as_person(async move {
+        let h = harness("plays-copy").await;
+        played_under(&h, h.alice, &movie().id().to_string()).await;
+        assert_eq!(play_count(&h, h.alice, second_copy()).await, 0);
+        assert_eq!(play_count(&h, h.alice, movie()).await, 1);
+    })
+    .await
 }
 
 /// A paired server's item's play, which has no playback here, is closed
@@ -1230,129 +1374,150 @@ async fn alice_finished_12(test: &str) -> Harness {
 /// episode finished: the run stays removed.
 #[tokio::test]
 async fn a_rewrite_of_a_watched_episode_does_not_end_a_removed_run() {
-    let h = alice_finished_12("next-up-rewrite").await;
-    h.watch.hide_show(h.alice, &the_show(), None).await.unwrap();
-    let twelve = episode("12", "11", 1, 1).id().clone();
+    crate::catalog::scope::as_person(async move {
+        let h = alice_finished_12("next-up-rewrite").await;
+        h.watch.hide_show(h.alice, &the_show(), None).await.unwrap();
+        let twelve = episode("12", "11", 1, 1).id().clone();
 
-    h.clock
-        .advance(h.watch.rules().throttle + Duration::from_secs(2));
-    // The stand-in probe makes an episode 1309 s long: 1300 s is watched.
-    h.progress(h.alice, &twelve, 1300).await;
-    assert!(h.state_of(h.alice, &twelve).await.watched);
-    assert_eq!(ids(&h.home(h.alice).await.next_up), Vec::<String>::new());
-    h.clock.advance(Duration::from_secs(2));
-    h.mark(h.alice, &twelve, true).await;
+        h.clock
+            .advance(h.watch.rules().throttle + Duration::from_secs(2));
+        // The stand-in probe makes an episode 1309 s long: 1300 s is watched.
+        h.progress(h.alice, &twelve, 1300).await;
+        assert!(h.state_of(h.alice, &twelve).await.watched);
+        assert_eq!(ids(&h.home(h.alice).await.next_up), Vec::<String>::new());
+        h.clock.advance(Duration::from_secs(2));
+        h.mark(h.alice, &twelve, true).await;
 
-    assert_eq!(ids(&h.home(h.alice).await.next_up), Vec::<String>::new());
+        assert_eq!(ids(&h.home(h.alice).await.next_up), Vec::<String>::new());
+    })
+    .await
 }
 
 /// An episode finished before the remove but written after it (a Plex
 /// sync, an offline device) is not one finished after the remove.
 #[tokio::test]
 async fn a_watch_dated_before_the_remove_does_not_end_the_run() {
-    let h = alice_finished_12("next-up-late-write").await;
-    let before = h.store.clock().unix_secs() - 1;
-    h.watch.hide_show(h.alice, &the_show(), None).await.unwrap();
-    h.clock.advance(Duration::from_secs(2));
+    crate::catalog::scope::as_person(async move {
+        let h = alice_finished_12("next-up-late-write").await;
+        let before = h.store.clock().unix_secs() - 1;
+        h.watch.hide_show(h.alice, &the_show(), None).await.unwrap();
+        h.clock.advance(Duration::from_secs(2));
 
-    let thirteen = episode("13", "11", 1, 2).id().to_string();
-    let show = the_show().to_string();
-    let synced = WatchUpdate {
-        unhide: false,
-        ..watched_episode(&thirteen, &show)
-    };
-    h.store
-        .save_watch_at(h.alice, synced, before)
-        .await
-        .unwrap();
+        let thirteen = episode("13", "11", 1, 2).id().to_string();
+        let show = the_show().to_string();
+        let synced = WatchUpdate {
+            unhide: false,
+            ..watched_episode(&thirteen, &show)
+        };
+        h.store
+            .save_watch_at(h.alice, synced, before)
+            .await
+            .unwrap();
 
-    assert_eq!(ids(&h.home(h.alice).await.next_up), Vec::<String>::new());
+        assert_eq!(ids(&h.home(h.alice).await.next_up), Vec::<String>::new());
+    })
+    .await
 }
 
 /// An episode finished after the remove does end the run: the one after
 /// it is offered.
 #[tokio::test]
 async fn an_episode_finished_after_the_remove_ends_the_run() {
-    let h = alice_finished_12("next-up-new-run").await;
-    h.watch.hide_show(h.alice, &the_show(), None).await.unwrap();
-    h.clock.advance(Duration::from_secs(2));
-    h.mark(h.alice, episode("13", "11", 1, 2).id(), true).await;
-    assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:15"]);
+    crate::catalog::scope::as_person(async move {
+        let h = alice_finished_12("next-up-new-run").await;
+        h.watch.hide_show(h.alice, &the_show(), None).await.unwrap();
+        h.clock.advance(Duration::from_secs(2));
+        h.mark(h.alice, episode("13", "11", 1, 2).id(), true).await;
+        assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:15"]);
+    })
+    .await
 }
 
 /// A block on a paired server's copy of the show keeps this server's
 /// copy out too: the person blocked the show, whichever copy they saw.
 #[tokio::test]
 async fn a_block_on_another_copy_keeps_the_show_out() {
-    let h = alice_finished_12("next-up-block-copy").await;
-    h.watch
-        .block_show(h.alice, &the_show_s_fed_copy(), None)
-        .await
-        .unwrap();
-    assert_eq!(ids(&h.home(h.alice).await.next_up), Vec::<String>::new());
-    h.watch
-        .unblock_show(h.alice, &the_show_s_fed_copy(), None)
-        .await
-        .unwrap();
-    assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:13"]);
+    crate::catalog::scope::as_person(async move {
+        let h = alice_finished_12("next-up-block-copy").await;
+        h.watch
+            .block_show(h.alice, &the_show_s_fed_copy(), None)
+            .await
+            .unwrap();
+        assert_eq!(ids(&h.home(h.alice).await.next_up), Vec::<String>::new());
+        h.watch
+            .unblock_show(h.alice, &the_show_s_fed_copy(), None)
+            .await
+            .unwrap();
+        assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:13"]);
+    })
+    .await
 }
 
 /// So does a remove on another copy, until an episode is finished after
 /// it, on either copy.
 #[tokio::test]
 async fn a_remove_on_another_copy_takes_the_show_s_run_out() {
-    let h = alice_finished_12("next-up-hide-copy").await;
-    h.watch
-        .hide_show(h.alice, &the_show_s_fed_copy(), None)
-        .await
-        .unwrap();
-    assert_eq!(ids(&h.home(h.alice).await.next_up), Vec::<String>::new());
-    h.clock.advance(Duration::from_secs(2));
-    h.mark(h.alice, episode("13", "11", 1, 2).id(), true).await;
-    assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:15"]);
+    crate::catalog::scope::as_person(async move {
+        let h = alice_finished_12("next-up-hide-copy").await;
+        h.watch
+            .hide_show(h.alice, &the_show_s_fed_copy(), None)
+            .await
+            .unwrap();
+        assert_eq!(ids(&h.home(h.alice).await.next_up), Vec::<String>::new());
+        h.clock.advance(Duration::from_secs(2));
+        h.mark(h.alice, episode("13", "11", 1, 2).id(), true).await;
+        assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:15"]);
+    })
+    .await
 }
 
 /// A block kept under the show's earlier key moves to its key now when
 /// an episode of it is saved, as its state would.
 #[tokio::test]
 async fn a_block_follows_the_show_to_its_new_key() {
-    let h = harness("next-up-relink").await;
-    let ids_now = h.catalog.external_ids(&the_show()).await.unwrap();
-    h.store
-        .block_next_up(h.alice, "plex:show:9", &ids_now)
-        .await
-        .unwrap();
+    crate::catalog::scope::as_person(async move {
+        let h = harness("next-up-relink").await;
+        let ids_now = h.catalog.external_ids(&the_show()).await.unwrap();
+        h.store
+            .block_next_up(h.alice, "plex:show:9", &ids_now)
+            .await
+            .unwrap();
 
-    h.mark(h.alice, episode("12", "11", 1, 1).id(), true).await;
+        h.mark(h.alice, episode("12", "11", 1, 1).id(), true).await;
 
-    let blocked: Vec<String> = h
-        .store
-        .next_up_blocks(h.alice)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|(show, _)| show)
-        .collect();
-    assert_eq!(blocked, [the_show().to_string()]);
+        let blocked: Vec<String> = h
+            .store
+            .next_up_blocks(h.alice)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(show, _)| show)
+            .collect();
+        assert_eq!(blocked, [the_show().to_string()]);
+    })
+    .await
 }
 
 /// Shows kept out leave room: with more shows watched lately than Next
 /// up walks, the blocked ones do not crowd out one that is not.
 #[tokio::test]
 async fn blocked_shows_leave_room_in_next_up() {
-    // Home not read before the rows are made: nothing kept.
-    let h = alice_watched_12("next-up-room").await;
-    h.clock.advance(Duration::from_secs(2));
-    for n in 0..NEXT_UP_SHOWS {
-        let show = format!("plex:show:{}", 200 + n);
-        let episode = format!("plex:episode:{}", 400 + n);
-        h.store
-            .save_watch(h.alice, watched_episode(&episode, &show))
-            .await
-            .unwrap();
-        h.store.block_next_up(h.alice, &show, &[]).await.unwrap();
-    }
-    assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:13"]);
+    crate::catalog::scope::as_person(async move {
+        // Home not read before the rows are made: nothing kept.
+        let h = alice_watched_12("next-up-room").await;
+        h.clock.advance(Duration::from_secs(2));
+        for n in 0..NEXT_UP_SHOWS {
+            let show = format!("plex:show:{}", 200 + n);
+            let episode = format!("plex:episode:{}", 400 + n);
+            h.store
+                .save_watch(h.alice, watched_episode(&episode, &show))
+                .await
+                .unwrap();
+            h.store.block_next_up(h.alice, &show, &[]).await.unwrap();
+        }
+        assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:13"]);
+    })
+    .await
 }
 
 /// Alice finished episode 12; Home not read yet, so nothing is kept.
@@ -1366,157 +1531,183 @@ async fn alice_watched_12(test: &str) -> Harness {
 /// marked unwatched again does not bring the old remove back.
 #[tokio::test]
 async fn a_run_once_ended_stays_ended() {
-    let h = alice_finished_12("next-up-ended").await;
-    h.watch.hide_show(h.alice, &the_show(), None).await.unwrap();
-    h.clock.advance(Duration::from_secs(2));
-    let thirteen = episode("13", "11", 1, 2).id().clone();
-    h.mark(h.alice, &thirteen, true).await;
-    h.mark(h.alice, &thirteen, false).await;
-    assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:13"]);
+    crate::catalog::scope::as_person(async move {
+        let h = alice_finished_12("next-up-ended").await;
+        h.watch.hide_show(h.alice, &the_show(), None).await.unwrap();
+        h.clock.advance(Duration::from_secs(2));
+        let thirteen = episode("13", "11", 1, 2).id().clone();
+        h.mark(h.alice, &thirteen, true).await;
+        h.mark(h.alice, &thirteen, false).await;
+        assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:13"]);
+    })
+    .await
 }
 
 /// Within one second: an episode finished after the remove ends it; a
 /// remove after the finish takes the new run. Order is by the writes.
 #[tokio::test]
 async fn a_finish_and_a_remove_in_the_same_second_go_by_their_order() {
-    let h = alice_finished_12("next-up-same-second").await;
-    h.watch.hide_show(h.alice, &the_show(), None).await.unwrap();
-    h.mark(h.alice, episode("13", "11", 1, 2).id(), true).await;
-    assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:15"]);
+    crate::catalog::scope::as_person(async move {
+        let h = alice_finished_12("next-up-same-second").await;
+        h.watch.hide_show(h.alice, &the_show(), None).await.unwrap();
+        h.mark(h.alice, episode("13", "11", 1, 2).id(), true).await;
+        assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:15"]);
 
-    h.watch.hide_show(h.alice, &the_show(), None).await.unwrap();
-    assert_eq!(ids(&h.home(h.alice).await.next_up), Vec::<String>::new());
+        h.watch.hide_show(h.alice, &the_show(), None).await.unwrap();
+        assert_eq!(ids(&h.home(h.alice).await.next_up), Vec::<String>::new());
+    })
+    .await
 }
 
 /// A block on one copy keeps its ids when another copy is removed and put
 /// back: the block still holds the show.
 #[tokio::test]
 async fn a_block_keeps_its_ids_when_another_copy_is_removed() {
-    let h = alice_finished_12("next-up-block-ids").await;
-    h.watch
-        .block_show(h.alice, &the_show_s_fed_copy(), None)
-        .await
-        .unwrap();
-    h.watch.hide_show(h.alice, &the_show(), None).await.unwrap();
-    h.watch
-        .unhide_show(h.alice, &the_show(), None)
-        .await
-        .unwrap();
-    assert_eq!(ids(&h.home(h.alice).await.next_up), Vec::<String>::new());
+    crate::catalog::scope::as_person(async move {
+        let h = alice_finished_12("next-up-block-ids").await;
+        h.watch
+            .block_show(h.alice, &the_show_s_fed_copy(), None)
+            .await
+            .unwrap();
+        h.watch.hide_show(h.alice, &the_show(), None).await.unwrap();
+        h.watch
+            .unhide_show(h.alice, &the_show(), None)
+            .await
+            .unwrap();
+        assert_eq!(ids(&h.home(h.alice).await.next_up), Vec::<String>::new());
+    })
+    .await
 }
 
 /// A block kept under a key Plex gave to another show, whose ids differ,
 /// does not hold that show.
 #[tokio::test]
 async fn a_block_does_not_hold_another_show_under_its_old_key() {
-    let h = alice_watched_12("next-up-key-reused").await;
-    h.store
-        .block_next_up(
-            h.alice,
-            &the_show().to_string(),
-            &["tvdb://elsewhere".to_owned()],
-        )
-        .await
-        .unwrap();
-    assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:13"]);
+    crate::catalog::scope::as_person(async move {
+        let h = alice_watched_12("next-up-key-reused").await;
+        h.store
+            .block_next_up(
+                h.alice,
+                &the_show().to_string(),
+                &["tvdb://elsewhere".to_owned()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:13"]);
+    })
+    .await
 }
 
 /// Home asks the catalog nothing more to judge which shows are kept out:
 /// a show's ids are the ones kept as its episodes were saved.
 #[tokio::test]
 async fn home_asks_the_catalog_nothing_to_keep_shows_out() {
-    let h = alice_watched_12("next-up-no-lookups").await;
-    h.store
-        .block_next_up(h.alice, "plex:show:77", &["tvdb://77".to_owned()])
-        .await
-        .unwrap();
-    let unknown = watched_episode("plex:episode:300", "plex:show:300");
-    h.store.save_watch(h.alice, unknown).await.unwrap();
-    h.catalog.take_every_call();
-    h.home(h.alice).await;
-    let asked: Vec<_> = h
-        .catalog
-        .take_every_call()
-        .into_iter()
-        .filter(|(method, _)| *method == "external_ids")
-        .collect();
-    assert_eq!(asked, []);
+    crate::catalog::scope::as_person(async move {
+        let h = alice_watched_12("next-up-no-lookups").await;
+        h.store
+            .block_next_up(h.alice, "plex:show:77", &["tvdb://77".to_owned()])
+            .await
+            .unwrap();
+        let unknown = watched_episode("plex:episode:300", "plex:show:300");
+        h.store.save_watch(h.alice, unknown).await.unwrap();
+        h.catalog.take_every_call();
+        h.home(h.alice).await;
+        let asked: Vec<_> = h
+            .catalog
+            .take_every_call()
+            .into_iter()
+            .filter(|(method, _)| *method == "external_ids")
+            .collect();
+        assert_eq!(asked, []);
+    })
+    .await
 }
 
 /// Removing or blocking a show takes its ids from the lookup that found
 /// it: one catalog call.
 #[tokio::test]
 async fn a_remove_looks_the_show_up_once() {
-    let h = harness("next-up-one-lookup").await;
-    h.catalog.take_calls(&the_show());
-    h.watch.hide_show(h.alice, &the_show(), None).await.unwrap();
-    assert_eq!(h.catalog.take_calls(&the_show()), ["item"]);
+    crate::catalog::scope::as_person(async move {
+        let h = harness("next-up-one-lookup").await;
+        h.catalog.take_calls(&the_show());
+        h.watch.hide_show(h.alice, &the_show(), None).await.unwrap();
+        assert_eq!(h.catalog.take_calls(&the_show()), ["item"]);
+    })
+    .await
 }
 
 /// The row stays full when the shows kept out outnumber the rows that
 /// keep them: one block holding two copies, more shows behind them.
 #[tokio::test]
 async fn next_up_walks_past_every_show_kept_out() {
-    let h = alice_watched_12("next-up-refill").await;
-    h.clock.advance(Duration::from_secs(2));
-    let blocked_ids = ["tvdb://blocked".to_owned()];
-    h.store
-        .block_next_up(h.alice, "plex:show:500", &blocked_ids)
-        .await
-        .unwrap();
-    // Newest first: two copies of the blocked show, then shows enough to
-    // fill the row but one.
-    let mut keys: Vec<(String, String, Vec<String>)> = (0..NEXT_UP_SHOWS - 1)
-        .map(|n| {
-            (
-                format!("plex:show:{}", 200 + n),
-                format!("plex:episode:{}", 400 + n),
-                Vec::new(),
-            )
-        })
-        .collect();
-    keys.push((
-        "plex:show:501".into(),
-        "plex:episode:601".into(),
-        blocked_ids.to_vec(),
-    ));
-    keys.push((
-        "plex:show:500".into(),
-        "plex:episode:600".into(),
-        blocked_ids.to_vec(),
-    ));
-    for (show, episode, show_ids) in &keys {
-        h.clock.advance(Duration::from_secs(1));
-        // Saved with the show's ids, which keeps them as the show's.
-        let watched = WatchUpdate {
-            show_ids,
-            ..watched_episode(episode, show)
-        };
-        h.store.save_watch(h.alice, watched).await.unwrap();
-    }
-    assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:13"]);
+    crate::catalog::scope::as_person(async move {
+        let h = alice_watched_12("next-up-refill").await;
+        h.clock.advance(Duration::from_secs(2));
+        let blocked_ids = ["tvdb://blocked".to_owned()];
+        h.store
+            .block_next_up(h.alice, "plex:show:500", &blocked_ids)
+            .await
+            .unwrap();
+        // Newest first: two copies of the blocked show, then shows enough to
+        // fill the row but one.
+        let mut keys: Vec<(String, String, Vec<String>)> = (0..NEXT_UP_SHOWS - 1)
+            .map(|n| {
+                (
+                    format!("plex:show:{}", 200 + n),
+                    format!("plex:episode:{}", 400 + n),
+                    Vec::new(),
+                )
+            })
+            .collect();
+        keys.push((
+            "plex:show:501".into(),
+            "plex:episode:601".into(),
+            blocked_ids.to_vec(),
+        ));
+        keys.push((
+            "plex:show:500".into(),
+            "plex:episode:600".into(),
+            blocked_ids.to_vec(),
+        ));
+        for (show, episode, show_ids) in &keys {
+            h.clock.advance(Duration::from_secs(1));
+            // Saved with the show's ids, which keeps them as the show's.
+            let watched = WatchUpdate {
+                show_ids,
+                ..watched_episode(episode, show)
+            };
+            h.store.save_watch(h.alice, watched).await.unwrap();
+        }
+        assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:13"]);
+    })
+    .await
 }
 
 /// A walk begun before a show was blocked, and done after, is not kept:
 /// the next Home has the block.
 #[tokio::test]
 async fn a_walk_from_before_a_change_is_not_kept() {
-    let h = alice_watched_12("next-up-stale-walk").await;
-    let gate = crate::test_support::Gate::new(3);
-    h.catalog.hold(gate.clone());
-    let watch = h.watch.clone();
-    let alice = h.alice;
-    let walking = tokio::spawn(async move { watch.home(alice).await.unwrap() });
-    while gate.most() < 2 {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    h.store
-        .block_next_up(h.alice, &the_show().to_string(), &[])
-        .await
-        .unwrap();
-    h.watch.next_up_changed(h.alice, &the_show(), None);
-    walking.await.unwrap();
-    assert_eq!(ids(&h.home(h.alice).await.next_up), Vec::<String>::new());
+    crate::catalog::scope::as_person(async move {
+        let h = alice_watched_12("next-up-stale-walk").await;
+        let gate = crate::test_support::Gate::new(3);
+        h.catalog.hold(gate.clone());
+        let watch = h.watch.clone();
+        let alice = h.alice;
+        let walking = tokio::spawn(crate::catalog::scope::carry(async move {
+            watch.home(alice).await.unwrap()
+        }));
+        while gate.most() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        h.store
+            .block_next_up(h.alice, &the_show().to_string(), &[])
+            .await
+            .unwrap();
+        h.watch.next_up_changed(h.alice, &the_show(), None);
+        walking.await.unwrap();
+        assert_eq!(ids(&h.home(h.alice).await.next_up), Vec::<String>::new());
+    })
+    .await
 }
 
 /// A finish Plex's sync brings in ends a removed run on the next Home,
@@ -1524,49 +1715,55 @@ async fn a_walk_from_before_a_change_is_not_kept() {
 /// state to sync back.
 #[tokio::test]
 async fn a_finish_pulled_from_plex_ends_the_run_at_once() {
-    let h = alice_finished_12("next-up-pulled").await;
-    h.watch.hide_show(h.alice, &the_show(), None).await.unwrap();
-    assert_eq!(ids(&h.home(h.alice).await.next_up), Vec::<String>::new());
-    let mut told = h.watch.changes();
-    h.clock.advance(Duration::from_secs(2));
-    let thirteen = episode("13", "11", 1, 2).id().clone();
-    let key = thirteen.to_string();
-    let show = the_show().to_string();
-    let pulled = WatchUpdate {
-        unhide: false,
-        ..watched_episode(&key, &show)
-    };
-    h.store
-        .save_watch_at(h.alice, pulled, h.store.clock().unix_secs())
-        .await
-        .unwrap();
-    h.watch.pulled(h.alice, &thirteen);
-    assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:15"]);
-    let change = told.try_recv().unwrap();
-    assert!(change.shown && !change.written, "{change:?}");
+    crate::catalog::scope::as_person(async move {
+        let h = alice_finished_12("next-up-pulled").await;
+        h.watch.hide_show(h.alice, &the_show(), None).await.unwrap();
+        assert_eq!(ids(&h.home(h.alice).await.next_up), Vec::<String>::new());
+        let mut told = h.watch.changes();
+        h.clock.advance(Duration::from_secs(2));
+        let thirteen = episode("13", "11", 1, 2).id().clone();
+        let key = thirteen.to_string();
+        let show = the_show().to_string();
+        let pulled = WatchUpdate {
+            unhide: false,
+            ..watched_episode(&key, &show)
+        };
+        h.store
+            .save_watch_at(h.alice, pulled, h.store.clock().unix_secs())
+            .await
+            .unwrap();
+        h.watch.pulled(h.alice, &thirteen);
+        assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:15"]);
+        let change = told.try_recv().unwrap();
+        assert!(change.shown && !change.written, "{change:?}");
+    })
+    .await
 }
 
 /// A connection without the federation feature is not listed a paired
 /// server's show it blocked elsewhere.
 #[tokio::test]
 async fn a_paired_server_s_block_is_listed_only_to_a_federated_connection() {
-    let h = harness("next-up-list-fed").await;
-    h.watch
-        .block_show(h.alice, &the_show_s_fed_copy(), None)
-        .await
-        .unwrap();
-    let listed = |federated| {
-        let h = &h;
-        async move {
-            h.watch
-                .blocked_shows(h.alice, federated)
-                .await
-                .unwrap()
-                .into_iter()
-                .map(|b| b.id)
-                .collect::<Vec<_>>()
-        }
-    };
-    assert_eq!(listed(false).await, []);
-    assert_eq!(listed(true).await, [the_show_s_fed_copy()]);
+    crate::catalog::scope::as_person(async move {
+        let h = harness("next-up-list-fed").await;
+        h.watch
+            .block_show(h.alice, &the_show_s_fed_copy(), None)
+            .await
+            .unwrap();
+        let listed = |federated| {
+            let h = &h;
+            async move {
+                h.watch
+                    .blocked_shows(h.alice, federated)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|b| b.id)
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(listed(false).await, []);
+        assert_eq!(listed(true).await, [the_show_s_fed_copy()]);
+    })
+    .await
 }

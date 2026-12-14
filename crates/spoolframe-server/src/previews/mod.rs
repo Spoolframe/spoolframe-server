@@ -941,7 +941,10 @@ async fn urgent_loop(previews: Weak<Previews>, wake: Arc<Notify>) {
                 break;
             };
             let previews = now.clone();
-            running.spawn(async move { previews.work(&id, true).await });
+            running.spawn(crate::catalog::scope::whole(
+                "a sheet is made once for everyone who plays its film",
+                async move { previews.work(&id, true).await },
+            ));
         }
         drop(now);
         if running.is_empty() {
@@ -979,7 +982,10 @@ async fn ahead_loop(
                 break;
             };
             let previews = now.clone();
-            running.spawn(async move { previews.work(&id, false).await });
+            running.spawn(crate::catalog::scope::whole(
+                "previews made ahead are for every library",
+                async move { previews.work(&id, false).await },
+            ));
         }
         drop(now);
         tokio::select! {

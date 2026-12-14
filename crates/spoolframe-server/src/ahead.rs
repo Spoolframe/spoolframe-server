@@ -140,7 +140,10 @@ impl AheadWalk {
             fed: Mutex::default(),
             again: AtomicBool::new(false),
         });
-        tokio::spawn(walk_loop(Arc::downgrade(&walk), walk.wake.clone(), changes));
+        tokio::spawn(crate::catalog::scope::whole(
+            "work made ahead walks every library",
+            walk_loop(Arc::downgrade(&walk), walk.wake.clone(), changes),
+        ));
         walk
     }
 
@@ -240,9 +243,15 @@ impl<J: AheadJob> AheadWorker<J> {
         let weak = Arc::downgrade(&worker);
         walk.feed(weak.clone());
         if let Some(changes) = changes {
-            tokio::spawn(follow(weak.clone(), changes));
+            tokio::spawn(crate::catalog::scope::whole(
+                "work made ahead follows every library's changes",
+                follow(weak.clone(), changes),
+            ));
         }
-        tokio::spawn(work_loop(weak, walk.wake.clone()));
+        tokio::spawn(crate::catalog::scope::whole(
+            "work made ahead is for every library",
+            work_loop(weak, walk.wake.clone()),
+        ));
         worker
     }
 

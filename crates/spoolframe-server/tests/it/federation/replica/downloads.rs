@@ -399,10 +399,14 @@ async fn a_revoked_grant_ends_the_download_and_sb_marks_it_unavailable() {
     let remote = granted.download.clone().unwrap();
     let device = app_from(&pair.sa, &app).await;
     let session = redeemed(&device, &granted.token).await.session;
-    federation(&pair.sa)
-        .unshare(&pair.sb_on_sa, "plex:1", "alice")
-        .await
-        .unwrap();
+    // As the admin does, whose methods are the server's own work.
+    spoolframe_server::catalog::scope::as_server(federation(&pair.sa).unshare(
+        &pair.sb_on_sa,
+        "plex:1",
+        "alice",
+    ))
+    .await
+    .unwrap();
     assert!(
         pair.sa.store.downloads().await.unwrap().is_empty(),
         "SA's download is cancelled"

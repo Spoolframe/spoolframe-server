@@ -283,43 +283,53 @@ impl Federation {
     /// The upkeep, each tick.
     fn spawn_upkeep(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
-        tokio::spawn(async move {
-            loop {
-                let Some(this) = weak.upgrade() else {
-                    return;
-                };
-                if !this.endpoint_open() {
-                    return;
+        tokio::spawn(crate::catalog::scope::whole(
+            "the paired servers' upkeep is the server's own",
+            async move {
+                loop {
+                    let Some(this) = weak.upgrade() else {
+                        return;
+                    };
+                    if !this.endpoint_open() {
+                        return;
+                    }
+                    this.upkeep().await;
+                    drop(this);
+                    tokio::time::sleep(TICK).await;
                 }
-                this.upkeep().await;
-                drop(this);
-                tokio::time::sleep(TICK).await;
-            }
-        });
+            },
+        ));
     }
+
+    /// Why the paired servers' sync reads the whole catalog: it is the
+    /// server's own, and each pair is sent what its grants share.
+    const PAIRED_SYNC: &str = "paired sync is the server's own, by the pairs' grants";
 
     /// The pairs, each tick, and when woken.
     fn spawn_tending(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
-        tokio::spawn(async move {
-            let mut tended = HashMap::new();
-            let places = Arc::new(tokio::sync::Semaphore::new(PAIRS_AT_ONCE));
-            loop {
-                let Some(this) = weak.upgrade() else {
-                    return;
-                };
-                if !this.endpoint_open() {
-                    return;
+        tokio::spawn(crate::catalog::scope::whole(
+            Self::PAIRED_SYNC,
+            async move {
+                let mut tended = HashMap::new();
+                let places = Arc::new(tokio::sync::Semaphore::new(PAIRS_AT_ONCE));
+                loop {
+                    let Some(this) = weak.upgrade() else {
+                        return;
+                    };
+                    if !this.endpoint_open() {
+                        return;
+                    }
+                    this.tend_all(&mut tended, &places).await;
+                    let wake = this.wake.clone();
+                    drop(this);
+                    tokio::select! {
+                        () = tokio::time::sleep(TICK) => {}
+                        () = wake.notified() => {}
+                    }
                 }
-                this.tend_all(&mut tended, &places).await;
-                let wake = this.wake.clone();
-                drop(this);
-                tokio::select! {
-                    () = tokio::time::sleep(TICK) => {}
-                    () = wake.notified() => {}
-                }
-            }
-        });
+            },
+        ));
     }
 
     /// Whether this server's endpoint is up, and not closed since.
@@ -395,25 +405,28 @@ impl Federation {
                 continue;
             };
             let (this, places) = (self.clone(), places.clone());
-            tokio::spawn(async move {
-                let Ok(place) = places.acquire_owned().await else {
-                    return;
-                };
-                this.tend(&peer, &mut state).await;
-                // When it was last online, for "offline since" once it is not.
-                if this.connected(&peer.endpoint_id)
-                    && let Err(e) = this.store().peer_seen(&peer.id).await
-                {
-                    tracing::warn!(error = %e, "cannot keep when a paired server was seen");
-                }
-                // The place is for dials and syncs: the sweep, up to
-                // SWEEP_WAIT, must not hold one from the other pairs. It
-                // is still one at a time per pair, by `state`, held to the
-                // end of the task.
-                drop(place);
-                // Within a while: the rest come at the next tick.
-                let _ = tokio::time::timeout(SWEEP_WAIT, this.sweep_posters(&peer)).await;
-            });
+            tokio::spawn(crate::catalog::scope::whole(
+                Self::PAIRED_SYNC,
+                async move {
+                    let Ok(place) = places.acquire_owned().await else {
+                        return;
+                    };
+                    this.tend(&peer, &mut state).await;
+                    // When it was last online, for "offline since" once it is not.
+                    if this.connected(&peer.endpoint_id)
+                        && let Err(e) = this.store().peer_seen(&peer.id).await
+                    {
+                        tracing::warn!(error = %e, "cannot keep when a paired server was seen");
+                    }
+                    // The place is for dials and syncs: the sweep, up to
+                    // SWEEP_WAIT, must not hold one from the other pairs. It
+                    // is still one at a time per pair, by `state`, held to the
+                    // end of the task.
+                    drop(place);
+                    // Within a while: the rest come at the next tick.
+                    let _ = tokio::time::timeout(SWEEP_WAIT, this.sweep_posters(&peer)).await;
+                },
+            ));
         }
     }
 

@@ -1223,195 +1223,219 @@ mod on_demand {
     /// though it is the least recently used, and the newer copy goes.
     #[tokio::test]
     async fn over_budget_a_pinned_copy_stays_and_an_unpinned_one_goes() {
-        let s = setup("on-demand-pinned", "exit 1", 0, 250).await;
-        let request = s
-            .pool
-            .put_request(asked(the_film(), "Mobile (H.264)", false))
-            .await
-            .unwrap();
-        let pinned = s.on_demand_copy(&request.row.id, movie().id(), None).await;
-        // Pinned past the check (these tests' budget is bytes, not
-        // films), before it is made: the pool's own sweep runs whenever
-        // it is woken.
-        s.store
-            .set_optimized_request_pinned(&request.row.id, true)
-            .await
-            .unwrap();
-        s.make_ready(&pinned, 100).await;
-        s.store.clock().advance(Duration::from_secs(60));
-        let newer = s.made("TV", 100).await;
-        let (pinned_video, newer_video) = (
-            s.first_track(&pinned.id).await,
-            s.first_track(&newer.id).await,
-        );
-        s.pool.sweep().await.unwrap();
-        assert_eq!((s.kept(&pinned_video), s.kept(&newer_video)), (true, false));
+        crate::catalog::scope::as_server(async move {
+            let s = setup("on-demand-pinned", "exit 1", 0, 250).await;
+            let request = s
+                .pool
+                .put_request(asked(the_film(), "Mobile (H.264)", false))
+                .await
+                .unwrap();
+            let pinned = s.on_demand_copy(&request.row.id, movie().id(), None).await;
+            // Pinned past the check (these tests' budget is bytes, not
+            // films), before it is made: the pool's own sweep runs whenever
+            // it is woken.
+            s.store
+                .set_optimized_request_pinned(&request.row.id, true)
+                .await
+                .unwrap();
+            s.make_ready(&pinned, 100).await;
+            s.store.clock().advance(Duration::from_secs(60));
+            let newer = s.made("TV", 100).await;
+            let (pinned_video, newer_video) = (
+                s.first_track(&pinned.id).await,
+                s.first_track(&newer.id).await,
+            );
+            s.pool.sweep().await.unwrap();
+            assert_eq!((s.kept(&pinned_video), s.kept(&newer_video)), (true, false));
+        })
+        .await
     }
 
     /// Deleting the request unpins its copy: over budget, it goes as any
     /// other.
     #[tokio::test]
     async fn a_copy_whose_pinned_request_is_deleted_is_evicted_again() {
-        let s = setup("on-demand-unpinned", "exit 1", 0, 150).await;
-        let request = s
-            .pool
-            .put_request(asked(the_film(), "Mobile (H.264)", false))
-            .await
-            .unwrap();
-        let copy = s.on_demand_copy(&request.row.id, movie().id(), None).await;
-        s.store
-            .set_optimized_request_pinned(&request.row.id, true)
-            .await
-            .unwrap();
-        s.make_ready(&copy, 100).await;
-        s.pool.sweep().await.unwrap();
-        assert_eq!(
-            s.state(&copy.id).await,
-            Some(CopyState::Ready),
-            "kept while pinned"
-        );
-        assert!(s.pool.delete_request(&request.row.id).await.unwrap());
-        s.pool.sweep().await.unwrap();
-        // Its two tracks are 200 bytes: one goes, and the copy with it.
-        assert_eq!(s.state(&copy.id).await, None);
+        crate::catalog::scope::as_server(async move {
+            let s = setup("on-demand-unpinned", "exit 1", 0, 150).await;
+            let request = s
+                .pool
+                .put_request(asked(the_film(), "Mobile (H.264)", false))
+                .await
+                .unwrap();
+            let copy = s.on_demand_copy(&request.row.id, movie().id(), None).await;
+            s.store
+                .set_optimized_request_pinned(&request.row.id, true)
+                .await
+                .unwrap();
+            s.make_ready(&copy, 100).await;
+            s.pool.sweep().await.unwrap();
+            assert_eq!(
+                s.state(&copy.id).await,
+                Some(CopyState::Ready),
+                "kept while pinned"
+            );
+            assert!(s.pool.delete_request(&request.row.id).await.unwrap());
+            s.pool.sweep().await.unwrap();
+            // Its two tracks are 200 bytes: one goes, and the copy with it.
+            assert_eq!(s.state(&copy.id).await, None);
+        })
+        .await
     }
 
     /// The film in `Mobile` is about 3.9 GB at its bitrate over the
     /// catalog's 117 minutes: a 1 GiB pool cannot hold it pinned.
     #[tokio::test]
     async fn a_pinned_request_the_budget_cannot_hold_is_refused() {
-        let s = setup("on-demand-over-budget", "exit 1", 0, 1 << 30).await;
-        let refused = s
-            .pool
-            .put_request(asked(the_film(), "Mobile (H.264)", true))
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(refused, RequestError::OverBudget { .. })
-                && refused.to_string().contains("optimized.max_size_mb")
-                && s.store.optimized_requests().await.unwrap().is_empty(),
-            "{refused}"
-        );
+        crate::catalog::scope::as_server(async move {
+            let s = setup("on-demand-over-budget", "exit 1", 0, 1 << 30).await;
+            let refused = s
+                .pool
+                .put_request(asked(the_film(), "Mobile (H.264)", true))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(refused, RequestError::OverBudget { .. })
+                    && refused.to_string().contains("optimized.max_size_mb")
+                    && s.store.optimized_requests().await.unwrap().is_empty(),
+                "{refused}"
+            );
+        })
+        .await
     }
 
     /// Unpinned, the same request is taken: it holds no place.
     #[tokio::test]
     async fn an_unpinned_request_the_budget_cannot_hold_is_taken() {
-        let s = setup("on-demand-unpinned-big", "exit 1", 0, 1 << 30).await;
-        let request = s
-            .pool
-            .put_request(asked(the_film(), "Mobile (H.264)", false))
-            .await
-            .unwrap();
-        assert_eq!(request.items, 1);
+        crate::catalog::scope::as_server(async move {
+            let s = setup("on-demand-unpinned-big", "exit 1", 0, 1 << 30).await;
+            let request = s
+                .pool
+                .put_request(asked(the_film(), "Mobile (H.264)", false))
+                .await
+                .unwrap();
+            assert_eq!(request.items, 1);
+        })
+        .await
     }
 
     /// Pinning a request later is refused the same way.
     #[tokio::test]
     async fn pinning_a_request_the_budget_cannot_hold_is_refused() {
-        let s = setup("on-demand-pin-later", "exit 1", 0, 1 << 30).await;
-        let request = s
-            .pool
-            .put_request(asked(the_film(), "Mobile (H.264)", false))
-            .await
-            .unwrap();
-        let refused = s.pool.pin_request(&request.row.id, true).await;
-        assert!(
-            matches!(refused, Err(RequestError::OverBudget { .. })),
-            "{refused:?}"
-        );
+        crate::catalog::scope::as_server(async move {
+            let s = setup("on-demand-pin-later", "exit 1", 0, 1 << 30).await;
+            let request = s
+                .pool
+                .put_request(asked(the_film(), "Mobile (H.264)", false))
+                .await
+                .unwrap();
+            let refused = s.pool.pin_request(&request.row.id, true).await;
+            assert!(
+                matches!(refused, Err(RequestError::OverBudget { .. })),
+                "{refused:?}"
+            );
+        })
+        .await
     }
 
     /// After its profile's video changed, the film is asked for again: a
     /// new copy whose video track is made with the new bitrate.
     #[tokio::test]
     async fn a_profile_edit_asks_for_the_request_s_copy_again_with_the_new_video() {
-        let s = setup("on-demand-remake", "exit 1", 0, 1 << 30).await;
-        let request = s
-            .pool
-            .put_request(asked(the_film(), "Mobile (H.264)", false))
-            .await
-            .unwrap();
-        let old = s.on_demand_copy(&request.row.id, movie().id(), None).await;
-        s.make_ready(&old, 100).await;
-        let written = s
-            .store
-            .put_optimized_profile(&Profile {
-                name: "Mobile (H.264)".into(),
-                video_codec: VideoCodec::H264,
-                height: 1080,
-                max_bitrate: 6_000_000,
-            })
-            .await
-            .unwrap();
-        assert!(written.changed);
-        assert_eq!(s.pool.remake("Mobile (H.264)").await.unwrap(), 1);
-        let new = s
-            .on_demand_copy(&request.row.id, movie().id(), Some(&old.id))
-            .await;
-        let video = s.tracks(&new.id).await[0].clone();
-        assert_eq!(
-            (
-                new.id != old.id,
-                video.recipe.key(),
-                s.pool.queued().contains(&video.id)
-            ),
-            (true, "video:h264:90:6000000:same".to_owned(), true)
-        );
+        crate::catalog::scope::as_server(async move {
+            let s = setup("on-demand-remake", "exit 1", 0, 1 << 30).await;
+            let request = s
+                .pool
+                .put_request(asked(the_film(), "Mobile (H.264)", false))
+                .await
+                .unwrap();
+            let old = s.on_demand_copy(&request.row.id, movie().id(), None).await;
+            s.make_ready(&old, 100).await;
+            let written = s
+                .store
+                .put_optimized_profile(&Profile {
+                    name: "Mobile (H.264)".into(),
+                    video_codec: VideoCodec::H264,
+                    height: 1080,
+                    max_bitrate: 6_000_000,
+                })
+                .await
+                .unwrap();
+            assert!(written.changed);
+            assert_eq!(s.pool.remake("Mobile (H.264)").await.unwrap(), 1);
+            let new = s
+                .on_demand_copy(&request.row.id, movie().id(), Some(&old.id))
+                .await;
+            let video = s.tracks(&new.id).await[0].clone();
+            assert_eq!(
+                (
+                    new.id != old.id,
+                    video.recipe.key(),
+                    s.pool.queued().contains(&video.id)
+                ),
+                (true, "video:h264:90:6000000:same".to_owned(), true)
+            );
+        })
+        .await
     }
 
     /// A season is a kept rule: the episode its season gains after the
     /// request is asked for too.
     #[tokio::test]
     async fn a_season_rule_asks_for_an_episode_the_season_gains_later() {
-        let s = setup("on-demand-follow", "exit 1", 0, 1 << 30).await;
-        s.write_episodes();
-        let later = media(MediaKind::Episode, "13");
-        s.catalog.not_yet(&later);
-        let request = s
-            .pool
-            .put_request(asked(
-                Scope::Season(media(MediaKind::Season, "11")),
-                "Mobile (H.264)",
-                false,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(request.items, 1);
-        // The asker looks at the rules once as it starts, then not for an
-        // hour: once it has asked for the first episode, that look is
-        // over. Gained before it, the episode would be its, not this
-        // follow's.
-        s.on_demand_copy(&request.row.id, &media(MediaKind::Episode, "12"), None)
-            .await;
-        s.catalog.gain(&later);
-        assert_eq!(s.pool.follow_requests().await.unwrap(), 1);
-        let copy = s.on_demand_copy(&request.row.id, &later, None).await;
-        assert_eq!(copy.state, CopyState::Waiting);
+        crate::catalog::scope::as_server(async move {
+            let s = setup("on-demand-follow", "exit 1", 0, 1 << 30).await;
+            s.write_episodes();
+            let later = media(MediaKind::Episode, "13");
+            s.catalog.not_yet(&later);
+            let request = s
+                .pool
+                .put_request(asked(
+                    Scope::Season(media(MediaKind::Season, "11")),
+                    "Mobile (H.264)",
+                    false,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(request.items, 1);
+            // The asker looks at the rules once as it starts, then not for an
+            // hour: once it has asked for the first episode, that look is
+            // over. Gained before it, the episode would be its, not this
+            // follow's.
+            s.on_demand_copy(&request.row.id, &media(MediaKind::Episode, "12"), None)
+                .await;
+            s.catalog.gain(&later);
+            assert_eq!(s.pool.follow_requests().await.unwrap(), 1);
+            let copy = s.on_demand_copy(&request.row.id, &later, None).await;
+            assert_eq!(copy.state, CopyState::Waiting);
+        })
+        .await
     }
 
     /// An on-demand track waits behind a download's, though asked for
     /// first.
     #[tokio::test]
     async fn a_download_s_track_waits_before_an_on_demand_one() {
-        let s = setup("on-demand-lane", "exit 1", 0, 1 << 30).await;
-        // Another codec than TV's: the two copies share no track.
-        let request = s
-            .pool
-            .put_request(asked(the_film(), "Mobile (H.264)", false))
-            .await
-            .unwrap();
-        let on_demand = s.on_demand_copy(&request.row.id, movie().id(), None).await;
-        let last = s.first_track(&on_demand.id).await;
-        let download = s
-            .pool
-            .request(super::asked(&s.media, "TV").await)
-            .await
-            .unwrap();
-        let first = s.first_track(&download.id).await;
-        let queued = s.pool.queued();
-        let at = |id: &str| queued.iter().position(|q| q == id);
-        assert!(at(&first) < at(&last), "{queued:?}");
+        crate::catalog::scope::as_server(async move {
+            let s = setup("on-demand-lane", "exit 1", 0, 1 << 30).await;
+            // Another codec than TV's: the two copies share no track.
+            let request = s
+                .pool
+                .put_request(asked(the_film(), "Mobile (H.264)", false))
+                .await
+                .unwrap();
+            let on_demand = s.on_demand_copy(&request.row.id, movie().id(), None).await;
+            let last = s.first_track(&on_demand.id).await;
+            let download = s
+                .pool
+                .request(super::asked(&s.media, "TV").await)
+                .await
+                .unwrap();
+            let first = s.first_track(&download.id).await;
+            let queued = s.pool.queued();
+            let at = |id: &str| queued.iter().position(|q| q == id);
+            assert!(at(&first) < at(&last), "{queued:?}");
+        })
+        .await
     }
 
     #[tokio::test]
@@ -1520,134 +1544,164 @@ mod binge {
 
     #[tokio::test]
     async fn a_playback_from_an_ahead_copy_asks_for_the_next_with_that_copy_s_video() {
-        let s = setup("binge-chain", "exit 1", 0, 1 << 30).await;
-        let played = s
-            .pool
-            .request(NewCopy {
-                video: ON_COPY,
-                ..asked_ahead(&s.media).await
-            })
-            .await
-            .unwrap();
-        let mut w = watcher(&s, "13", "11", 1, 2).await.unwrap();
-        let row = w.look(&s.pool, from_copy(&played)).await.unwrap();
-        assert_eq!(
-            (row.media_id.as_str(), row.target, row.video),
-            ("plex:episode:15", CopyTarget::Ahead, ON_COPY)
-        );
+        crate::catalog::scope::as_person(async move {
+            let s = setup("binge-chain", "exit 1", 0, 1 << 30).await;
+            let played = s
+                .pool
+                .request(NewCopy {
+                    video: ON_COPY,
+                    ..asked_ahead(&s.media).await
+                })
+                .await
+                .unwrap();
+            let mut w = watcher(&s, "13", "11", 1, 2).await.unwrap();
+            let row = w.look(&s.pool, from_copy(&played)).await.unwrap();
+            assert_eq!(
+                (row.media_id.as_str(), row.target, row.video),
+                ("plex:episode:15", CopyTarget::Ahead, ON_COPY)
+            );
+        })
+        .await
     }
 
     #[tokio::test]
     async fn a_playback_from_a_profile_copy_asks_for_nothing() {
-        let s = setup("binge-profile-copy", "exit 1", 0, 1 << 30).await;
-        let played = s.made("Mobile", 100).await;
-        let mut w = watcher(&s, "12", "11", 1, 1).await.unwrap();
-        w.look(&s.pool, from_copy(&played)).await;
-        assert_eq!(s.pool.queued(), Vec::<String>::new());
+        crate::catalog::scope::as_person(async move {
+            let s = setup("binge-profile-copy", "exit 1", 0, 1 << 30).await;
+            let played = s.made("Mobile", 100).await;
+            let mut w = watcher(&s, "12", "11", 1, 1).await.unwrap();
+            w.look(&s.pool, from_copy(&played)).await;
+            assert_eq!(s.pool.queued(), Vec::<String>::new());
+        })
+        .await
     }
 
     #[tokio::test]
     async fn an_encode_not_caught_up_asks_for_no_copy() {
-        let s = setup("binge-not-yet", "exit 1", 0, 1 << 30).await;
-        let mut w = watcher(&s, "12", "11", 1, 1).await.unwrap();
-        w.look(&s.pool, seen(encoding(ENCODE), false)).await;
-        assert!(s.pool.queued().is_empty());
+        crate::catalog::scope::as_person(async move {
+            let s = setup("binge-not-yet", "exit 1", 0, 1 << 30).await;
+            let mut w = watcher(&s, "12", "11", 1, 1).await.unwrap();
+            w.look(&s.pool, seen(encoding(ENCODE), false)).await;
+            assert!(s.pool.queued().is_empty());
+        })
+        .await
     }
 
     #[tokio::test]
     async fn a_caught_up_encode_asks_for_the_next_episode_s_copy_with_its_plan() {
-        let s = setup("binge-asks", "exit 1", 0, 1 << 30).await;
-        let mut w = watcher(&s, "12", "11", 1, 1).await.unwrap();
-        w.look(&s.pool, seen(encoding(ENCODE), false)).await;
-        let row = w.look(&s.pool, seen(encoding(ENCODE), true)).await.unwrap();
-        assert_eq!(
-            (row.media_id.as_str(), row.target, row.video),
-            (
-                "plex:episode:13",
-                CopyTarget::Ahead,
-                CopyVideo {
-                    codec: VideoCodec::H264,
-                    height: 720,
-                    max_bitrate: Some(3_000_000),
-                    tone_map: false,
-                    copied: false,
-                }
-            )
-        );
+        crate::catalog::scope::as_person(async move {
+            let s = setup("binge-asks", "exit 1", 0, 1 << 30).await;
+            let mut w = watcher(&s, "12", "11", 1, 1).await.unwrap();
+            w.look(&s.pool, seen(encoding(ENCODE), false)).await;
+            let row = w.look(&s.pool, seen(encoding(ENCODE), true)).await.unwrap();
+            assert_eq!(
+                (row.media_id.as_str(), row.target, row.video),
+                (
+                    "plex:episode:13",
+                    CopyTarget::Ahead,
+                    CopyVideo {
+                        codec: VideoCodec::H264,
+                        height: 720,
+                        max_bitrate: Some(3_000_000),
+                        tone_map: false,
+                        copied: false,
+                    }
+                )
+            );
+        })
+        .await
     }
 
     #[tokio::test]
     async fn the_last_episode_of_a_season_asks_for_the_next_season_s_first() {
-        let s = setup("binge-season", "exit 1", 0, 1 << 30).await;
-        let mut w = watcher(&s, "13", "11", 1, 2).await.unwrap();
-        let row = w.look(&s.pool, seen(encoding(ENCODE), true)).await.unwrap();
-        assert_eq!(row.media_id, "plex:episode:15");
+        crate::catalog::scope::as_person(async move {
+            let s = setup("binge-season", "exit 1", 0, 1 << 30).await;
+            let mut w = watcher(&s, "13", "11", 1, 2).await.unwrap();
+            let row = w.look(&s.pool, seen(encoding(ENCODE), true)).await.unwrap();
+            assert_eq!(row.media_id, "plex:episode:15");
+        })
+        .await
     }
 
     #[tokio::test]
     async fn the_show_s_last_episode_asks_for_nothing() {
-        let s = setup("binge-last", "exit 1", 0, 1 << 30).await;
-        assert!(watcher(&s, "15", "14", 2, 1).await.is_none());
+        crate::catalog::scope::as_person(async move {
+            let s = setup("binge-last", "exit 1", 0, 1 << 30).await;
+            assert!(watcher(&s, "15", "14", 2, 1).await.is_none());
+        })
+        .await
     }
 
     #[tokio::test]
     async fn a_remux_asks_for_no_copy() {
-        let s = setup("binge-remux", "exit 1", 0, 1 << 30).await;
-        let mut w = watcher(&s, "12", "11", 1, 1).await.unwrap();
-        let remux = encoding(ConvertedVideo::Copy {
-            codec: VideoCodec::H264,
-            dolby_vision: false,
-        });
-        w.look(&s.pool, seen(remux, true)).await;
-        assert!(s.pool.queued().is_empty());
+        crate::catalog::scope::as_person(async move {
+            let s = setup("binge-remux", "exit 1", 0, 1 << 30).await;
+            let mut w = watcher(&s, "12", "11", 1, 1).await.unwrap();
+            let remux = encoding(ConvertedVideo::Copy {
+                codec: VideoCodec::H264,
+                dolby_vision: false,
+            });
+            w.look(&s.pool, seen(remux, true)).await;
+            assert!(s.pool.queued().is_empty());
+        })
+        .await
     }
 
     #[tokio::test]
     async fn an_audio_only_conversion_asks_for_no_copy() {
-        let s = setup("binge-audio", "exit 1", 0, 1 << 30).await;
-        let mut w = watcher(&s, "12", "11", 1, 1).await.unwrap();
-        let audio = PlaybackPlan::Converted {
-            delivery: Delivery::Progressive,
-            container: Container::Matroska,
-            video: Some(ConvertedVideo::Copy {
-                codec: VideoCodec::H264,
-                dolby_vision: false,
-            }),
-            audio: Some(ConvertedAudio {
-                index: 0,
-                action: AudioAction::Encode {
-                    codec: AudioCodec::Aac,
-                    channels: 2,
-                    bitrate: 192_000,
-                },
-            }),
-            subtitle: None,
-            ladder: Vec::new(),
-            reasons: Vec::new(),
-            source_codec: None,
-        };
-        w.look(&s.pool, seen(audio, true)).await;
-        assert!(s.pool.queued().is_empty());
+        crate::catalog::scope::as_person(async move {
+            let s = setup("binge-audio", "exit 1", 0, 1 << 30).await;
+            let mut w = watcher(&s, "12", "11", 1, 1).await.unwrap();
+            let audio = PlaybackPlan::Converted {
+                delivery: Delivery::Progressive,
+                container: Container::Matroska,
+                video: Some(ConvertedVideo::Copy {
+                    codec: VideoCodec::H264,
+                    dolby_vision: false,
+                }),
+                audio: Some(ConvertedAudio {
+                    index: 0,
+                    action: AudioAction::Encode {
+                        codec: AudioCodec::Aac,
+                        channels: 2,
+                        bitrate: 192_000,
+                    },
+                }),
+                subtitle: None,
+                ladder: Vec::new(),
+                reasons: Vec::new(),
+                source_codec: None,
+            };
+            w.look(&s.pool, seen(audio, true)).await;
+            assert!(s.pool.queued().is_empty());
+        })
+        .await
     }
 
     #[tokio::test]
     async fn a_playback_asks_for_the_next_copy_once() {
-        let s = setup("binge-once", "exit 1", 0, 1 << 30).await;
-        let mut w = watcher(&s, "12", "11", 1, 1).await.unwrap();
-        w.look(&s.pool, seen(encoding(ENCODE), true)).await;
-        let again = w.look(&s.pool, seen(encoding(ENCODE), true)).await;
-        assert!(again.is_none());
+        crate::catalog::scope::as_person(async move {
+            let s = setup("binge-once", "exit 1", 0, 1 << 30).await;
+            let mut w = watcher(&s, "12", "11", 1, 1).await.unwrap();
+            w.look(&s.pool, seen(encoding(ENCODE), true)).await;
+            let again = w.look(&s.pool, seen(encoding(ENCODE), true)).await;
+            assert!(again.is_none());
+        })
+        .await
     }
 
     #[tokio::test]
     async fn watching_keeps_the_ahead_copy_wanted_past_a_day() {
-        let s = setup("binge-keeps", "exit 1", 0, 1 << 30).await;
-        let mut w = watcher(&s, "12", "11", 1, 1).await.unwrap();
-        let row = w.look(&s.pool, seen(encoding(ENCODE), true)).await.unwrap();
-        s.store.clock().advance(UNPLAYED - Duration::from_secs(60));
-        w.look(&s.pool, seen(encoding(ENCODE), true)).await;
-        s.store.clock().advance(Duration::from_secs(120));
-        s.pool.cancel_unplayed().await.unwrap();
-        assert_eq!(s.state(&row.id).await, Some(CopyState::Waiting));
+        crate::catalog::scope::as_server(async move {
+            let s = setup("binge-keeps", "exit 1", 0, 1 << 30).await;
+            let mut w = watcher(&s, "12", "11", 1, 1).await.unwrap();
+            let row = w.look(&s.pool, seen(encoding(ENCODE), true)).await.unwrap();
+            s.store.clock().advance(UNPLAYED - Duration::from_secs(60));
+            w.look(&s.pool, seen(encoding(ENCODE), true)).await;
+            s.store.clock().advance(Duration::from_secs(120));
+            s.pool.cancel_unplayed().await.unwrap();
+            assert_eq!(s.state(&row.id).await, Some(CopyState::Waiting));
+        })
+        .await
     }
 }

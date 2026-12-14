@@ -501,58 +501,64 @@ async fn one_user_s_likes_are_not_another_s() {
 /// was made again.
 #[tokio::test]
 async fn all_is_every_track_one_may_see_and_follows_a_scan() {
-    let h = harness("all").await;
-    assert_eq!(h.keys(&h.alice, Builtin::All).await.len(), 12);
-    let bobs = h.keys(&h.bob, Builtin::All).await;
-    assert_eq!(bobs.len(), 11);
-    assert!(!bobs.contains(&"103".to_owned()));
+    crate::catalog::scope::as_person(async move {
+        let h = harness("all").await;
+        assert_eq!(h.keys(&h.alice, Builtin::All).await.len(), 12);
+        let bobs = h.keys(&h.bob, Builtin::All).await;
+        assert_eq!(bobs.len(), 11);
+        assert!(!bobs.contains(&"103".to_owned()));
 
-    let new = h.music.add_album(3);
-    // Tokio's clock moved on, not slept through.
-    tokio::time::pause();
-    tokio::time::advance(ALL_KEPT_FOR).await;
-    tokio::time::resume();
-    let all = h.builtin(&h.alice, Builtin::All).await;
-    let reads = async {
-        loop {
-            let got = h.playlists.get(&h.alice, &all.id, 0, MAX_PAGE);
-            let page = got.await.unwrap();
-            if page.total != 12 {
-                return page;
+        let new = h.music.add_album(3);
+        // Tokio's clock moved on, not slept through.
+        tokio::time::pause();
+        tokio::time::advance(ALL_KEPT_FOR).await;
+        tokio::time::resume();
+        let all = h.builtin(&h.alice, Builtin::All).await;
+        let reads = async {
+            loop {
+                let got = h.playlists.get(&h.alice, &all.id, 0, MAX_PAGE);
+                let page = got.await.unwrap();
+                if page.total != 12 {
+                    return page;
+                }
+                // Listed behind the read that found the list old.
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
-            // Listed behind the read that found the list old.
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-    };
-    let waits_for = std::time::Duration::from_secs(10);
-    let page = tokio::time::timeout(waits_for, reads).await.unwrap();
-    assert_eq!((page.total, page.playable), (15, 15));
-    assert!(
-        page.entries
-            .iter()
-            .any(|e| e.item.id() == &id(MediaKind::Track, new + 1))
-    );
-    assert_eq!(page.playlist.revision, all.revision, "no edit");
+        };
+        let waits_for = std::time::Duration::from_secs(10);
+        let page = tokio::time::timeout(waits_for, reads).await.unwrap();
+        assert_eq!((page.total, page.playable), (15, 15));
+        assert!(
+            page.entries
+                .iter()
+                .any(|e| e.item.id() == &id(MediaKind::Track, new + 1))
+        );
+        assert_eq!(page.playlist.revision, all.revision, "no edit");
+    })
+    .await
 }
 
 #[tokio::test]
 async fn liked_and_all_are_listed_first() {
-    let h = harness("listed").await;
-    h.playlists
-        .create(
-            &h.alice,
-            "Aardvark mix",
-            Kinds {
-                tracks: true,
-                ..Kinds::default()
-            },
-            Visibility::Personal,
-        )
-        .await
-        .unwrap();
-    let (list, _) = h.playlists.list(&h.alice).await.unwrap();
-    let order: Vec<_> = list.iter().map(|p| p.builtin).collect();
-    assert_eq!(order, [Some(Builtin::Liked), Some(Builtin::All), None]);
+    crate::catalog::scope::as_person(async move {
+        let h = harness("listed").await;
+        h.playlists
+            .create(
+                &h.alice,
+                "Aardvark mix",
+                Kinds {
+                    tracks: true,
+                    ..Kinds::default()
+                },
+                Visibility::Personal,
+            )
+            .await
+            .unwrap();
+        let (list, _) = h.playlists.list(&h.alice).await.unwrap();
+        let order: Vec<_> = list.iter().map(|p| p.builtin).collect();
+        assert_eq!(order, [Some(Builtin::Liked), Some(Builtin::All), None]);
+    })
+    .await
 }
 
 /// Liked shows on an album's and its artist's screens as any playlist
@@ -572,61 +578,67 @@ async fn liked_is_among_the_playlists_holding_an_album_and_all_is_not() {
 /// an album, as its entries are named by their tracks.
 #[tokio::test]
 async fn all_plays_in_order_and_goes_on_after_a_scan() {
-    let h = harness("play-all").await;
-    let all = h.builtin(&h.alice, Builtin::All).await;
-    let first = h
-        .playlists
-        .play(&h.alice, &all.id, None, PlaySettings::default())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(first.item.id(), &track(101));
-    let second = h
-        .playlists
-        .next(&h.alice, &all.id, first.entry)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(second.item.id(), &track(102));
-    h.music.add_album(2);
-    let third = h
-        .playlists
-        .next(&h.alice, &all.id, second.entry)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(third.item.id(), &track(103));
-    let page = h.playlists.get(&h.alice, &all.id, 0, 1).await.unwrap();
-    assert_eq!(page.place, Some(third.entry));
+    crate::catalog::scope::as_person(async move {
+        let h = harness("play-all").await;
+        let all = h.builtin(&h.alice, Builtin::All).await;
+        let first = h
+            .playlists
+            .play(&h.alice, &all.id, None, PlaySettings::default())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.item.id(), &track(101));
+        let second = h
+            .playlists
+            .next(&h.alice, &all.id, first.entry)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.item.id(), &track(102));
+        h.music.add_album(2);
+        let third = h
+            .playlists
+            .next(&h.alice, &all.id, second.entry)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(third.item.id(), &track(103));
+        let page = h.playlists.get(&h.alice, &all.id, 0, 1).await.unwrap();
+        assert_eq!(page.place, Some(third.entry));
+    })
+    .await
 }
 
 #[tokio::test]
 async fn shuffle_on_all_plays_the_whole_library_once_a_round() {
-    let h = harness("shuffle-all").await;
-    let all = h.builtin(&h.alice, Builtin::All).await;
-    let shuffled = PlaySettings {
-        shuffle: true,
-        repeat: Repeat::All,
-        skip_watched: false,
-    };
-    let mut next = h
-        .playlists
-        .play(&h.alice, &all.id, None, shuffled)
-        .await
-        .unwrap();
-    let mut played = Vec::new();
-    for _ in 0..12 {
-        let now = next.expect("repeat all never ends");
-        played.push(now.item.id().key().to_owned());
-        next = h
+    crate::catalog::scope::as_person(async move {
+        let h = harness("shuffle-all").await;
+        let all = h.builtin(&h.alice, Builtin::All).await;
+        let shuffled = PlaySettings {
+            shuffle: true,
+            repeat: Repeat::All,
+            skip_watched: false,
+        };
+        let mut next = h
             .playlists
-            .next(&h.alice, &all.id, now.entry)
+            .play(&h.alice, &all.id, None, shuffled)
             .await
             .unwrap();
-    }
-    played.sort();
-    let every: Vec<String> = (101..=112).map(|k| k.to_string()).collect();
-    assert_eq!(played, every);
+        let mut played = Vec::new();
+        for _ in 0..12 {
+            let now = next.expect("repeat all never ends");
+            played.push(now.item.id().key().to_owned());
+            next = h
+                .playlists
+                .next(&h.alice, &all.id, now.entry)
+                .await
+                .unwrap();
+        }
+        played.sort();
+        let every: Vec<String> = (101..=112).map(|k| k.to_string()).collect();
+        assert_eq!(played, every);
+    })
+    .await
 }
 
 #[tokio::test]

@@ -769,6 +769,10 @@ impl Federation {
     }
 }
 
+/// Why a paired server's asks are answered from the whole catalog: what
+/// it is shared is the federation's grants, which each answer checks.
+const PAIRS: &str = "a paired server is answered by its grants, checked here";
+
 #[async_trait::async_trait]
 impl Shares for Federation {
     #[tracing::instrument(
@@ -781,19 +785,22 @@ impl Shares for Federation {
         )
     )]
     async fn shares_changed(&self, server_id: &ServerId, endpoint: iroh::EndpointId) {
-        // Only from the pair's key now (X8-01), as every request.
-        let peer = self.pair(server_id, endpoint).await;
-        self.answered(PeerRequest::SharesChanged, unshared_as(&peer));
-        let Ok(peer) = peer else {
-            return;
-        };
-        tracing::debug!(
-            peer = %peer.id,
-            server_id = %server_id,
-            "a paired server's shares changed: it is synced soon"
-        );
-        self.notices.noticed(&peer.id);
-        self.wake.notify_one();
+        crate::catalog::scope::whole(PAIRS, async move {
+            // Only from the pair's key now (X8-01), as every request.
+            let peer = self.pair(server_id, endpoint).await;
+            self.answered(PeerRequest::SharesChanged, unshared_as(&peer));
+            let Ok(peer) = peer else {
+                return;
+            };
+            tracing::debug!(
+                peer = %peer.id,
+                server_id = %server_id,
+                "a paired server's shares changed: it is synced soon"
+            );
+            self.notices.noticed(&peer.id);
+            self.wake.notify_one();
+        })
+        .await
     }
 
     #[tracing::instrument(
@@ -810,9 +817,12 @@ impl Shares for Federation {
         server_id: &ServerId,
         endpoint: iroh::EndpointId,
     ) -> Result<Vec<SharedLibrary>, Unshared> {
-        let answered = self.answer_libraries(server_id, endpoint).await;
-        self.answered(PeerRequest::Libraries, unshared_as(&answered));
-        answered
+        crate::catalog::scope::whole(PAIRS, async move {
+            let answered = self.answer_libraries(server_id, endpoint).await;
+            self.answered(PeerRequest::Libraries, unshared_as(&answered));
+            answered
+        })
+        .await
     }
 
     #[tracing::instrument(
@@ -830,9 +840,12 @@ impl Shares for Federation {
         endpoint: iroh::EndpointId,
         sync: &SyncLibrary,
     ) -> Result<SyncAnswer, Unshared> {
-        let answered = self.answer_sync(server_id, endpoint, sync).await;
-        self.answered(PeerRequest::Sync, unshared_as(&answered));
-        answered
+        crate::catalog::scope::whole(PAIRS, async move {
+            let answered = self.answer_sync(server_id, endpoint, sync).await;
+            self.answered(PeerRequest::Sync, unshared_as(&answered));
+            answered
+        })
+        .await
     }
 
     #[tracing::instrument(
@@ -850,9 +863,12 @@ impl Shares for Federation {
         endpoint: iroh::EndpointId,
         id: &str,
     ) -> Result<(String, Vec<u8>), Unshared> {
-        let answered = self.answer_artwork(server_id, endpoint, id).await;
-        self.answered(PeerRequest::Artwork, unshared_as(&answered));
-        answered
+        crate::catalog::scope::whole(PAIRS, async move {
+            let answered = self.answer_artwork(server_id, endpoint, id).await;
+            self.answered(PeerRequest::Artwork, unshared_as(&answered));
+            answered
+        })
+        .await
     }
 
     #[tracing::instrument(
@@ -870,17 +886,21 @@ impl Shares for Federation {
         endpoint: iroh::EndpointId,
         assertion: &AssertUser,
     ) -> Result<TokenGranted, AssertionRefused> {
-        let answered = if self
-            .answering
-            .allowed(server_id.as_str(), Ask::Assertion, &self.limits())
-        {
-            self.mint(server_id, endpoint, assertion).await
-        } else {
-            tracing::info!(server_id = %server_id, "a paired server vouches too fast");
-            Err(AssertionRefused::Unavailable)
-        };
-        self.answered(PeerRequest::Assertion, asserted_as(&answered));
-        answered
+        crate::catalog::scope::whole(PAIRS, async move {
+            let answered =
+                if self
+                    .answering
+                    .allowed(server_id.as_str(), Ask::Assertion, &self.limits())
+                {
+                    self.mint(server_id, endpoint, assertion).await
+                } else {
+                    tracing::info!(server_id = %server_id, "a paired server vouches too fast");
+                    Err(AssertionRefused::Unavailable)
+                };
+            self.answered(PeerRequest::Assertion, asserted_as(&answered));
+            answered
+        })
+        .await
     }
 
     #[tracing::instrument(
@@ -898,9 +918,12 @@ impl Shares for Federation {
         endpoint: iroh::EndpointId,
         ask: &SubtitleSearchAsk,
     ) -> Result<SubtitleSearch, spoolframe_protocol::Error> {
-        let answered = self.answer_search(server_id, endpoint, ask).await;
-        self.answered(PeerRequest::Subtitles, protocol_as(&answered));
-        answered
+        crate::catalog::scope::whole(PAIRS, async move {
+            let answered = self.answer_search(server_id, endpoint, ask).await;
+            self.answered(PeerRequest::Subtitles, protocol_as(&answered));
+            answered
+        })
+        .await
     }
 
     #[tracing::instrument(
@@ -918,9 +941,12 @@ impl Shares for Federation {
         endpoint: iroh::EndpointId,
         ask: &SubtitleDownloadAsk,
     ) -> Result<SubtitleDownloaded, spoolframe_protocol::Error> {
-        let answered = self.answer_download(server_id, endpoint, ask).await;
-        self.answered(PeerRequest::Subtitles, protocol_as(&answered));
-        answered
+        crate::catalog::scope::whole(PAIRS, async move {
+            let answered = self.answer_download(server_id, endpoint, ask).await;
+            self.answered(PeerRequest::Subtitles, protocol_as(&answered));
+            answered
+        })
+        .await
     }
 
     #[tracing::instrument(
@@ -938,9 +964,12 @@ impl Shares for Federation {
         endpoint: iroh::EndpointId,
         ask: &SubtitleRemovalAsk,
     ) -> Result<(), spoolframe_protocol::Error> {
-        let answered = self.answer_removal(server_id, endpoint, ask).await;
-        self.answered(PeerRequest::Subtitles, protocol_as(&answered));
-        answered
+        crate::catalog::scope::whole(PAIRS, async move {
+            let answered = self.answer_removal(server_id, endpoint, ask).await;
+            self.answered(PeerRequest::Subtitles, protocol_as(&answered));
+            answered
+        })
+        .await
     }
 }
 
@@ -1081,7 +1110,15 @@ impl Federation {
             return Err(Unshared::NotShared);
         }
         let artwork: ArtworkId = id.parse().map_err(|_| Unshared::NotShared)?;
-        match self.catalog.artwork(&artwork).await {
+        // Sent from a library still shared is not enough: its item may
+        // have moved since to one that is not. Read as the pair, so the
+        // image's item is held to the library it is in now.
+        let unshared = self
+            .unshared_with(&peer.id)
+            .await
+            .map_err(|e| unavailable("artwork", e))?;
+        let read = crate::catalog::scope::within(unshared, self.catalog.artwork(&artwork));
+        match read.await {
             Ok(image) => Ok((image.content_type, image.bytes)),
             Err(CatalogError::NotFound(_) | CatalogError::NotServed(_)) => Err(Unshared::NotFound),
             Err(e) => Err(unavailable("artwork", e)),
@@ -1246,28 +1283,34 @@ mod tests {
     /// and walked again at the next walk.
     #[tokio::test]
     async fn shows_past_the_most_kept_are_walked_again() {
-        let (_store, catalog, federation, library) = branching("fed-walk-budget").await;
-        federation.set_limits(Limits {
-            branch_items: 0,
-            ..Limits::default()
-        });
-        federation.walk(&library).await.unwrap();
-        assert!(asked_of(&catalog).contains("plex:show:10"));
-        federation.walk(&library).await.unwrap();
-        assert!(asked_of(&catalog).contains("plex:show:10"), "kept");
-        assert!(federation.answering.branches.lock().is_empty());
+        crate::catalog::scope::as_server(async move {
+            let (_store, catalog, federation, library) = branching("fed-walk-budget").await;
+            federation.set_limits(Limits {
+                branch_items: 0,
+                ..Limits::default()
+            });
+            federation.walk(&library).await.unwrap();
+            assert!(asked_of(&catalog).contains("plex:show:10"));
+            federation.walk(&library).await.unwrap();
+            assert!(asked_of(&catalog).contains("plex:show:10"), "kept");
+            assert!(federation.answering.branches.lock().is_empty());
+        })
+        .await
     }
 
     /// A show and an artist whose listing says the same as at the last
     /// walk are sent as walked then: nothing of them is read again.
     #[tokio::test]
     async fn an_unchanged_show_or_artist_is_not_read_again() {
-        let (_store, catalog, federation, library) = branching("fed-walk-unchanged").await;
-        let first = federation.walk(&library).await.unwrap();
-        assert!(asked_of(&catalog).contains("plex:show:10"));
-        let again = federation.walk(&library).await.unwrap();
-        assert_eq!(asked_of(&catalog), HashSet::new());
-        assert_eq!(again, first);
+        crate::catalog::scope::as_server(async move {
+            let (_store, catalog, federation, library) = branching("fed-walk-unchanged").await;
+            let first = federation.walk(&library).await.unwrap();
+            assert!(asked_of(&catalog).contains("plex:show:10"));
+            let again = federation.walk(&library).await.unwrap();
+            assert_eq!(asked_of(&catalog), HashSet::new());
+            assert_eq!(again, first);
+        })
+        .await
     }
 
     /// A show whose listing has another episode count, or another time
@@ -1275,34 +1318,37 @@ mod tests {
     /// what is sent is the same.
     #[tokio::test]
     async fn a_show_whose_listing_changed_is_read_again_alone() {
-        use crate::test_support::show;
-        let (_store, catalog, federation, library) = branching("fed-walk-changed").await;
-        let first = federation.walk(&library).await.unwrap();
-        catalog.take_every_call();
-        let changes = [
-            Facts {
-                leaves: Some(5),
-                ..Facts::default()
-            },
-            Facts {
-                leaves: Some(5),
-                updated_at: Some(1_700_000_000),
-                ..Facts::default()
-            },
-        ];
-        for facts in changes {
-            catalog.set_listed_facts(show().id(), facts);
-            let walked = federation.walk(&library).await.unwrap();
-            let asked = asked_of(&catalog);
-            assert!(asked.contains("plex:show:10"), "{asked:?}");
-            assert!(
-                asked
-                    .iter()
-                    .all(|id| !id.starts_with("plex:artist") && !id.starts_with("plex:album")),
-                "{asked:?}"
-            );
-            assert_eq!(walked, first);
-        }
+        crate::catalog::scope::as_server(async move {
+            use crate::test_support::show;
+            let (_store, catalog, federation, library) = branching("fed-walk-changed").await;
+            let first = federation.walk(&library).await.unwrap();
+            catalog.take_every_call();
+            let changes = [
+                Facts {
+                    leaves: Some(5),
+                    ..Facts::default()
+                },
+                Facts {
+                    leaves: Some(5),
+                    updated_at: Some(1_700_000_000),
+                    ..Facts::default()
+                },
+            ];
+            for facts in changes {
+                catalog.set_listed_facts(show().id(), facts);
+                let walked = federation.walk(&library).await.unwrap();
+                let asked = asked_of(&catalog);
+                assert!(asked.contains("plex:show:10"), "{asked:?}");
+                assert!(
+                    asked
+                        .iter()
+                        .all(|id| !id.starts_with("plex:artist") && !id.starts_with("plex:album")),
+                    "{asked:?}"
+                );
+                assert_eq!(walked, first);
+            }
+        })
+        .await
     }
 
     /// A kept show or artist is read again once it is as old as
@@ -1310,24 +1356,27 @@ mod tests {
     /// one episode reaches the pairs within it.
     #[tokio::test]
     async fn a_kept_show_or_artist_is_read_again_past_its_age() {
-        let (_store, catalog, mut federation, library) = branching("fed-walk-aged").await;
-        let changes = Changes::new();
-        changes.set_following("plex", true);
-        federation.answering.follow(changes);
-        let now = Instant::now();
-        let first = federation.walk_at(&library, now).await.unwrap();
-        catalog.take_every_call();
-        let within = now + BRANCH_KEPT_FOR - Duration::from_secs(1);
-        federation.walk_at(&library, within).await.unwrap();
-        assert_eq!(asked_of(&catalog), HashSet::new());
-        let past = federation
-            .walk_at(&library, now + BRANCH_KEPT_FOR)
-            .await
-            .unwrap();
-        let asked = asked_of(&catalog);
-        assert!(asked.contains("plex:show:10"), "{asked:?}");
-        assert!(asked.contains("plex:artist:30"), "{asked:?}");
-        assert_eq!(past, first);
+        crate::catalog::scope::as_server(async move {
+            let (_store, catalog, mut federation, library) = branching("fed-walk-aged").await;
+            let changes = Changes::new();
+            changes.set_following("plex", true);
+            federation.answering.follow(changes);
+            let now = Instant::now();
+            let first = federation.walk_at(&library, now).await.unwrap();
+            catalog.take_every_call();
+            let within = now + BRANCH_KEPT_FOR - Duration::from_secs(1);
+            federation.walk_at(&library, within).await.unwrap();
+            assert_eq!(asked_of(&catalog), HashSet::new());
+            let past = federation
+                .walk_at(&library, now + BRANCH_KEPT_FOR)
+                .await
+                .unwrap();
+            let asked = asked_of(&catalog);
+            assert!(asked.contains("plex:show:10"), "{asked:?}");
+            assert!(asked.contains("plex:artist:30"), "{asked:?}");
+            assert_eq!(past, first);
+        })
+        .await
     }
 
     /// RFC-007: while its Plex server's event stream is down, a kept show
@@ -1336,65 +1385,74 @@ mod tests {
     /// up, for [`BRANCH_KEPT_FOR`].
     #[tokio::test]
     async fn while_the_stream_is_down_a_kept_show_is_reused_only_within_today_s_limit() {
-        let (_store, catalog, mut federation, library) = branching("fed-walk-down").await;
-        let changes = Changes::new();
-        federation.answering.follow(changes.clone());
-        let now = Instant::now();
-        federation.walk_at(&library, now).await.unwrap();
-        catalog.take_every_call();
-        let within = now + BRANCH_KEPT_WHILE_DOWN - Duration::from_secs(1);
-        federation.walk_at(&library, within).await.unwrap();
-        assert_eq!(asked_of(&catalog), HashSet::new());
-        let past = now + BRANCH_KEPT_WHILE_DOWN;
-        federation.walk_at(&library, past).await.unwrap();
-        let asked = asked_of(&catalog);
-        assert!(asked.contains("plex:show:10"), "{asked:?}");
-        assert!(asked.contains("plex:artist:30"), "{asked:?}");
-        changes.set_following("plex", true);
-        federation
-            .walk_at(&library, past + BRANCH_KEPT_WHILE_DOWN)
-            .await
-            .unwrap();
-        assert_eq!(asked_of(&catalog), HashSet::new(), "the stream is up");
-        changes.set_following("plex", false);
-        federation
-            .walk_at(&library, past + BRANCH_KEPT_WHILE_DOWN)
-            .await
-            .unwrap();
-        assert!(asked_of(&catalog).contains("plex:show:10"), "down again");
+        crate::catalog::scope::as_server(async move {
+            let (_store, catalog, mut federation, library) = branching("fed-walk-down").await;
+            let changes = Changes::new();
+            federation.answering.follow(changes.clone());
+            let now = Instant::now();
+            federation.walk_at(&library, now).await.unwrap();
+            catalog.take_every_call();
+            let within = now + BRANCH_KEPT_WHILE_DOWN - Duration::from_secs(1);
+            federation.walk_at(&library, within).await.unwrap();
+            assert_eq!(asked_of(&catalog), HashSet::new());
+            let past = now + BRANCH_KEPT_WHILE_DOWN;
+            federation.walk_at(&library, past).await.unwrap();
+            let asked = asked_of(&catalog);
+            assert!(asked.contains("plex:show:10"), "{asked:?}");
+            assert!(asked.contains("plex:artist:30"), "{asked:?}");
+            changes.set_following("plex", true);
+            federation
+                .walk_at(&library, past + BRANCH_KEPT_WHILE_DOWN)
+                .await
+                .unwrap();
+            assert_eq!(asked_of(&catalog), HashSet::new(), "the stream is up");
+            changes.set_following("plex", false);
+            federation
+                .walk_at(&library, past + BRANCH_KEPT_WHILE_DOWN)
+                .await
+                .unwrap();
+            assert!(asked_of(&catalog).contains("plex:show:10"), "down again");
+        })
+        .await
     }
 
     /// A kept show or artist is built from fresh reads only: no reply
     /// answered stale, up to ten minutes old, is kept for hours with it.
     #[tokio::test]
     async fn a_kept_show_or_artist_is_read_fresh_only() {
-        let (_store, catalog, federation, library) = branching("fed-walk-fresh").await;
-        federation.walk(&library).await.unwrap();
-        let fresh: HashSet<String> = catalog
-            .take_fresh_calls()
-            .into_iter()
-            .map(|(_, id)| id.to_string())
-            .collect();
-        for id in ["plex:show:10", "plex:artist:30"] {
-            assert!(fresh.contains(id), "{id} not read fresh: {fresh:?}");
-        }
+        crate::catalog::scope::as_server(async move {
+            let (_store, catalog, federation, library) = branching("fed-walk-fresh").await;
+            federation.walk(&library).await.unwrap();
+            let fresh: HashSet<String> = catalog
+                .take_fresh_calls()
+                .into_iter()
+                .map(|(_, id)| id.to_string())
+                .collect();
+            for id in ["plex:show:10", "plex:artist:30"] {
+                assert!(fresh.contains(id), "{id} not read fresh: {fresh:?}");
+            }
+        })
+        .await
     }
 
     /// RFC-007: an episode edited in Plex drops its show's kept walk at
     /// once, by the show's `children` tag; the artist's stays kept.
     #[tokio::test]
     async fn a_change_under_a_kept_show_reads_it_again_at_once() {
-        let (_store, catalog, mut federation, library) = branching("fed-walk-event").await;
-        let changes = Changes::new();
-        federation.answering.follow(changes.clone());
-        let now = Instant::now();
-        federation.walk_at(&library, now).await.unwrap();
-        catalog.take_every_call();
-        changes.touch([Tag::item("plex", "11"), Tag::children("plex", "10")]);
-        federation.walk_at(&library, now).await.unwrap();
-        let asked = asked_of(&catalog);
-        assert!(asked.contains("plex:show:10"), "{asked:?}");
-        assert!(!asked.contains("plex:artist:30"), "{asked:?}");
+        crate::catalog::scope::as_server(async move {
+            let (_store, catalog, mut federation, library) = branching("fed-walk-event").await;
+            let changes = Changes::new();
+            federation.answering.follow(changes.clone());
+            let now = Instant::now();
+            federation.walk_at(&library, now).await.unwrap();
+            catalog.take_every_call();
+            changes.touch([Tag::item("plex", "11"), Tag::children("plex", "10")]);
+            federation.walk_at(&library, now).await.unwrap();
+            let asked = asked_of(&catalog);
+            assert!(asked.contains("plex:show:10"), "{asked:?}");
+            assert!(!asked.contains("plex:artist:30"), "{asked:?}");
+        })
+        .await
     }
 
     /// A change of a kept show's section alone (another item edited, or a
@@ -1402,17 +1460,20 @@ mod tests {
     /// whether it changed.
     #[tokio::test]
     async fn a_change_in_a_kept_show_s_section_leaves_it_kept() {
-        let (_store, catalog, mut federation, library) = branching("fed-walk-section").await;
-        let changes = Changes::new();
-        federation.answering.follow(changes.clone());
-        let now = Instant::now();
-        federation.walk_at(&library, now).await.unwrap();
-        catalog.take_every_call();
-        changes.touch([Tag::item("plex", "99"), Tag::section("plex", "1")]);
-        federation.walk_at(&library, now).await.unwrap();
-        let asked = asked_of(&catalog);
-        assert!(!asked.contains("plex:show:10"), "{asked:?}");
-        assert!(!asked.contains("plex:artist:30"), "{asked:?}");
+        crate::catalog::scope::as_server(async move {
+            let (_store, catalog, mut federation, library) = branching("fed-walk-section").await;
+            let changes = Changes::new();
+            federation.answering.follow(changes.clone());
+            let now = Instant::now();
+            federation.walk_at(&library, now).await.unwrap();
+            catalog.take_every_call();
+            changes.touch([Tag::item("plex", "99"), Tag::section("plex", "1")]);
+            federation.walk_at(&library, now).await.unwrap();
+            let asked = asked_of(&catalog);
+            assert!(!asked.contains("plex:show:10"), "{asked:?}");
+            assert!(!asked.contains("plex:artist:30"), "{asked:?}");
+        })
+        .await
     }
 
     /// Plex rescans each section every 20 to 45 minutes. One that finds
@@ -1420,80 +1481,90 @@ mod tests {
     /// artists are reused through it.
     #[tokio::test]
     async fn a_rescan_that_changes_nothing_leaves_the_walks_kept() {
-        use spoolframe_plex::events::{Follower, Frames, read};
-        const SCAN: &str = include_str!("../../../spoolframe-plex/src/events/fixtures/scan.sse");
-        let (_store, catalog, mut federation, library) = branching("fed-walk-rescan").await;
-        let changes = Changes::new();
-        federation.answering.follow(changes.clone());
-        let now = Instant::now();
-        let first = federation.walked(&library).await.unwrap();
-        federation.walk_at(&library, now).await.unwrap();
-        catalog.take_every_call();
-        // The fixture's scan, of section 1, without its items.
-        let rescan: String = SCAN
-            .lines()
-            .filter(|line| !line.starts_with('#'))
-            .collect::<Vec<_>>()
-            .join("\n")
-            .split("\n\n")
-            .filter(|frame| frame.contains("event: activity"))
-            .map(|frame| {
-                format!(
-                    "{}\n\n",
-                    frame.replace(r#""librarySectionID":"3""#, r#""librarySectionID":"1""#)
-                )
-            })
-            .collect();
-        let mut follower = Follower::new("plex");
-        for frame in Frames::default().push(rescan.as_bytes()).unwrap() {
-            changes.touch(follower.follow(&read(&frame).unwrap(), None));
-        }
-        let again = federation.walked(&library).await.unwrap();
-        assert!(Arc::ptr_eq(&first, &again), "the library walked again");
-        federation.walk_at(&library, now).await.unwrap();
-        let asked = asked_of(&catalog);
-        assert!(!asked.contains("plex:show:10"), "{asked:?}");
+        crate::catalog::scope::as_server(async move {
+            use spoolframe_plex::events::{Follower, Frames, read};
+            const SCAN: &str =
+                include_str!("../../../spoolframe-plex/src/events/fixtures/scan.sse");
+            let (_store, catalog, mut federation, library) = branching("fed-walk-rescan").await;
+            let changes = Changes::new();
+            federation.answering.follow(changes.clone());
+            let now = Instant::now();
+            let first = federation.walked(&library).await.unwrap();
+            federation.walk_at(&library, now).await.unwrap();
+            catalog.take_every_call();
+            // The fixture's scan, of section 1, without its items.
+            let rescan: String = SCAN
+                .lines()
+                .filter(|line| !line.starts_with('#'))
+                .collect::<Vec<_>>()
+                .join("\n")
+                .split("\n\n")
+                .filter(|frame| frame.contains("event: activity"))
+                .map(|frame| {
+                    format!(
+                        "{}\n\n",
+                        frame.replace(r#""librarySectionID":"3""#, r#""librarySectionID":"1""#)
+                    )
+                })
+                .collect();
+            let mut follower = Follower::new("plex");
+            for frame in Frames::default().push(rescan.as_bytes()).unwrap() {
+                changes.touch(follower.follow(&read(&frame).unwrap(), None));
+            }
+            let again = federation.walked(&library).await.unwrap();
+            assert!(Arc::ptr_eq(&first, &again), "the library walked again");
+            federation.walk_at(&library, now).await.unwrap();
+            let asked = asked_of(&catalog);
+            assert!(!asked.contains("plex:show:10"), "{asked:?}");
+        })
+        .await
     }
 
     /// RFC-007: a library's walk is reused within its minute until its
     /// section changes; then the next sync walks it again.
     #[tokio::test]
     async fn a_library_walk_is_not_reused_once_its_section_changed() {
-        let (_store, _catalog, mut federation, library) = branching("fed-walked-event").await;
-        let changes = Changes::new();
-        federation.answering.follow(changes.clone());
-        let first = federation.walked(&library).await.unwrap();
-        let again = federation.walked(&library).await.unwrap();
-        assert!(Arc::ptr_eq(&first, &again), "reused");
-        changes.touch([Tag::section("plex", "1")]);
-        let after = federation.walked(&library).await.unwrap();
-        assert!(!Arc::ptr_eq(&first, &after), "walked again");
+        crate::catalog::scope::as_server(async move {
+            let (_store, _catalog, mut federation, library) = branching("fed-walked-event").await;
+            let changes = Changes::new();
+            federation.answering.follow(changes.clone());
+            let first = federation.walked(&library).await.unwrap();
+            let again = federation.walked(&library).await.unwrap();
+            assert!(Arc::ptr_eq(&first, &again), "reused");
+            changes.touch([Tag::section("plex", "1")]);
+            let after = federation.walked(&library).await.unwrap();
+            assert!(!Arc::ptr_eq(&first, &after), "walked again");
+        })
+        .await
     }
 
     /// A show no longer listed is not kept past the walk that found it
     /// gone; a library walked no longer within the age goes at the tick.
     #[tokio::test]
     async fn kept_shows_go_with_the_listing() {
-        use crate::test_support::artist;
-        let (_store, catalog, federation, library) = branching("fed-walk-gone").await;
-        let now = Instant::now();
-        federation.walk_at(&library, now).await.unwrap();
-        catalog.list_too(vec![artist()]);
-        federation.walk_at(&library, now).await.unwrap();
-        let kept = |federation: &Federation| -> Vec<String> {
-            let branches = federation.answering.branches.lock();
-            let mut kept: Vec<String> = branches
-                .get("plex:1")
-                .map(|b| b.keys().cloned().collect())
-                .unwrap_or_default();
-            kept.sort();
-            kept
-        };
-        assert_eq!(kept(&federation), ["plex:artist:30"]);
-        federation.answering.prune_branches(now);
-        assert_eq!(kept(&federation), ["plex:artist:30"]);
-        federation.answering.prune_branches(now + BRANCH_KEPT_FOR);
-        assert_eq!(kept(&federation), Vec::<String>::new());
+        crate::catalog::scope::as_server(async move {
+            use crate::test_support::artist;
+            let (_store, catalog, federation, library) = branching("fed-walk-gone").await;
+            let now = Instant::now();
+            federation.walk_at(&library, now).await.unwrap();
+            catalog.list_too(vec![artist()]);
+            federation.walk_at(&library, now).await.unwrap();
+            let kept = |federation: &Federation| -> Vec<String> {
+                let branches = federation.answering.branches.lock();
+                let mut kept: Vec<String> = branches
+                    .get("plex:1")
+                    .map(|b| b.keys().cloned().collect())
+                    .unwrap_or_default();
+                kept.sort();
+                kept
+            };
+            assert_eq!(kept(&federation), ["plex:artist:30"]);
+            federation.answering.prune_branches(now);
+            assert_eq!(kept(&federation), ["plex:artist:30"]);
+            federation.answering.prune_branches(now + BRANCH_KEPT_FOR);
+            assert_eq!(kept(&federation), Vec::<String>::new());
+        })
+        .await
     }
 
     /// M8-02: a pair that names no cursor kept, again and again, is

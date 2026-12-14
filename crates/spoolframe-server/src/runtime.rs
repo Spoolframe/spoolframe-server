@@ -486,9 +486,23 @@ impl RuntimeSettings {
         } else {
             Plex::Same
         };
+        // The subtitle sites' clients too: settings whose client cannot
+        // be made (no CA roots) are refused, not saved and left unused.
+        let subtitle_sites = match (&self.live.subtitle_downloads, changed.config()) {
+            (Some(downloads), Ok(config)) => match config.subtitle_downloads() {
+                Ok(settings) => Some(downloads.prepare(settings).await.map_err(|message| {
+                    SettingError::Invalid(ConfigError::Invalid {
+                        key: "subtitles.sources",
+                        message,
+                    })
+                })?),
+                Err(_) => None,
+            },
+            _ => None,
+        };
         write_runtime(&changed).await.map_err(ChangeError::Write)?;
         *self.layers.lock() = changed.clone();
-        self.apply(&changed, plex, key, by).await;
+        self.apply(&changed, plex, subtitle_sites, key, by).await;
         Ok(())
     }
 
@@ -529,7 +543,7 @@ impl RuntimeSettings {
         }
         // Never the value: only that it changed, and who changed it.
         tracing::info!(by, server, set = value.is_some(), "secret setting changed");
-        self.apply(&layers, Plex::Remake, &secret, by).await;
+        self.apply(&layers, Plex::Remake, None, &secret, by).await;
         Ok(())
     }
 
@@ -584,8 +598,16 @@ impl RuntimeSettings {
     /// Bring the live settings to what `layers` say. Every one is set
     /// again (it is cheap), but the Plex catalog only when its settings
     /// or token changed: a new one starts without the old one's
-    /// connections.
-    async fn apply(&self, layers: &Layers, plex: Plex, key: &str, by: &str) {
+    /// connections. `subtitle_sites`: the subtitle sites' settings
+    /// prepared before they were saved, if they were.
+    async fn apply(
+        &self,
+        layers: &Layers,
+        plex: Plex,
+        subtitle_sites: Option<crate::subtitle_downloads::Prepared>,
+        key: &str,
+        by: &str,
+    ) {
         // Checked when the change was made; a failure here is a file
         // changed under the server, and only logged.
         let config = match layers.config() {
@@ -635,7 +657,10 @@ impl RuntimeSettings {
             (&live.subtitle_downloads, config.subtitle_downloads())
         {
             config.opensubtitles.warn_of_half_an_account();
-            downloads.configure(settings);
+            match subtitle_sites {
+                Some(prepared) => downloads.install(prepared),
+                None => downloads.configure(settings).await,
+            }
         }
         if let (Some(uplink), Ok(settings)) = (&live.uplink, config.network.uplink()) {
             uplink.set_settings(settings);
@@ -819,7 +844,8 @@ impl RuntimeSettings {
 /// `work` run to its end in a task of its own, and awaited: a caller
 /// that goes away (an admin RPC whose client left) does not cut it off
 /// halfway. It runs in the caller's span, under the caller's subscriber,
-/// as [`crate::files::run_blocking`] does: what it logs is the caller's.
+/// as [`crate::files::run_blocking`] does: what it logs is the caller's,
+/// and its catalog reads are served as the caller's are.
 /// A panic in it is resumed here.
 pub async fn to_the_end<T: Send + 'static>(
     work: impl std::future::Future<Output = T> + Send + 'static,
@@ -827,6 +853,8 @@ pub async fn to_the_end<T: Send + 'static>(
     use tracing::Instrument as _;
     use tracing::instrument::WithSubscriber as _;
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    // In the caller's catalog scope too (P9-12).
+    let work = crate::catalog::scope::pass_on(work);
     crate::files::joined(tokio::spawn(
         work.in_current_span().with_subscriber(dispatch),
     ))

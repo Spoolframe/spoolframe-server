@@ -311,10 +311,14 @@ struct Listed {
 }
 
 impl Listed {
-    /// The tracks the request this runs in may see.
+    /// The tracks the request this runs in may see: none to work served
+    /// nothing.
     fn seen(&self) -> Arc<[Item]> {
-        let Some(hidden) = crate::catalog::scope::hidden_now() else {
-            return self.tracks.clone();
+        use crate::catalog::scope::{Seen, seen_now};
+        let hidden = match seen_now() {
+            Seen::Everything => return self.tracks.clone(),
+            Seen::Nothing => return Arc::new([]),
+            Seen::Without(hidden) => hidden,
         };
         self.tracks
             .iter()
@@ -394,11 +398,13 @@ impl AllTracks {
         let generation = self.generation();
         let at = tokio::time::Instant::now();
         // From the whole catalog, whoever's read it is for.
-        let (tracks, from): (Vec<Item>, Vec<LibraryId>) =
-            crate::catalog::scope::whole(self.listed())
-                .await?
-                .into_iter()
-                .unzip();
+        let (tracks, from): (Vec<Item>, Vec<LibraryId>) = crate::catalog::scope::whole(
+            "All's tracks are shared, filtered per reader",
+            self.listed(),
+        )
+        .await?
+        .into_iter()
+        .unzip();
         let tracks = Listed {
             tracks: tracks.into(),
             from: from.into(),
@@ -1194,7 +1200,10 @@ impl Playlists {
         // everyone's question, and dropping the entry is everyone's loss.
         // One only hidden from this reader has not left; `item` below
         // says it is not served to them.
-        let found = crate::catalog::scope::whole(self.catalog.find_external(id.kind(), &ids));
+        let found = crate::catalog::scope::whole(
+            "whether an entry's item left the catalog is everyone's question",
+            self.catalog.find_external(id.kind(), &ids),
+        );
         let Some(to) = found.await? else {
             return Ok(Resolved::Gone);
         };

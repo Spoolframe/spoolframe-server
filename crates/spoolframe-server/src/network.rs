@@ -1081,11 +1081,16 @@ impl Server {
                 .close_signed_out(services.auth.clone(), services.playbacks.clone()),
         );
         let unserved = services.catalog_changes.clone().map(|changes| {
-            tokio::spawn(end_unserved_playbacks_on_change(
-                changes,
-                services.catalog.clone(),
-                services.playbacks.clone(),
-                services.federation.clone(),
+            // Served to nobody at all, not hidden from one person:
+            // theirs is `end_hidden_playbacks_on_sharing`.
+            tokio::spawn(crate::catalog::scope::whole(
+                "whether a playing item is still served to anyone",
+                end_unserved_playbacks_on_change(
+                    changes,
+                    services.catalog.clone(),
+                    services.playbacks.clone(),
+                    services.federation.clone(),
+                ),
             ))
         });
         let unshared = tokio::spawn(end_hidden_playbacks_on_sharing(

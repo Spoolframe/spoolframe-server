@@ -107,8 +107,9 @@ struct Site {
     client: Client,
     /// One download at a time: a result asked for twice at once is
     /// downloaded once, and the site's quota is counted in order. Another
-    /// site's downloads do not wait for it.
-    downloading: tokio::sync::Mutex<()>,
+    /// site's downloads do not wait for it. Held by the download's keeping
+    /// ([`Finishing`]) to its end, through a request cancelled meanwhile.
+    downloading: Arc<tokio::sync::Mutex<()>>,
     /// The account's count, as the site said it at the last download:
     /// none until then, and never from SubDL, which does not say.
     account: Mutex<Option<AccountSaid>>,
@@ -204,20 +205,61 @@ impl Site {
         (uncertain.len(), mine)
     }
 
-    fn of(kind: &SiteKind) -> Arc<Site> {
+    /// Blocking: its client reads the system's CA roots.
+    fn of(kind: &SiteKind) -> Result<Arc<Site>, reqwest::Error> {
         let client = match kind {
             SiteKind::OpenSubtitles(account) => {
-                Client::OpenSubtitles(opensubtitles::Site::new(account.clone()))
+                Client::OpenSubtitles(opensubtitles::Site::new(account.clone())?)
             }
-            SiteKind::SubDl(account) => Client::SubDl(subdl::Site::new(account.clone())),
+            SiteKind::SubDl(account) => Client::SubDl(subdl::Site::new(account.clone())?),
         };
-        Arc::new(Site {
+        Ok(Arc::new(Site {
             client,
-            downloading: tokio::sync::Mutex::new(()),
+            downloading: Arc::default(),
             account: Mutex::new(None),
             uncertain: Mutex::new(Vec::new()),
-        })
+        }))
     }
+}
+
+/// What makes a site's client: [`Site::of`], or a stand-in in tests.
+type MakeSite = fn(&SiteKind) -> Result<Arc<Site>, String>;
+
+/// [`Site::of`], its error said.
+fn made(kind: &SiteKind) -> Result<Arc<Site>, String> {
+    Site::of(kind).map_err(|e| format!("cannot make an HTTPS client: {e}"))
+}
+
+/// The sites for `wanted`, in its order: each one of `had` whose account
+/// is the same kept, the others made by `make`. Blocking ([`Site::of`]).
+fn sites_for(
+    had: &[(Arc<Site>, SiteSettings)],
+    wanted: Vec<SiteSettings>,
+    make: MakeSite,
+) -> Result<Vec<(Arc<Site>, SiteSettings)>, String> {
+    wanted
+        .into_iter()
+        .map(|wanted| {
+            let kept = had
+                .iter()
+                .find(|(_, had)| had.kind == wanted.kind)
+                .map(|(site, _)| site.clone());
+            let site = match kept {
+                Some(site) => site,
+                None => make(&wanted.kind)?,
+            };
+            Ok((site, wanted))
+        })
+        .collect()
+}
+
+/// New settings with their sites' clients made ([`SubtitleDownloads::prepare`]),
+/// to install.
+#[derive(Debug)]
+pub struct Prepared {
+    sites: Vec<(Arc<Site>, SiteSettings)>,
+    per_user: u32,
+    per_peer: u32,
 }
 
 /// The sites in use, each with the settings it came from.
@@ -336,6 +378,27 @@ impl<'a> Asking<'a> {
             .position(|(t, by)| *t == self.at && *by == self.by)
         {
             uncertain.remove(at);
+        }
+    }
+}
+
+/// A download's asks of a site ([`opensubtitles::Site::grant`]): each
+/// one an [`Asking`] from when it goes out until the site answers it.
+struct Asks<'a> {
+    site: &'a Site,
+    by: &'a str,
+    store: &'a Store,
+    asking: Option<Asking<'a>>,
+}
+
+impl opensubtitles::Charge for Asks<'_> {
+    fn sending(&mut self) {
+        self.asking = Some(Asking::new(self.site, self.by, self.store.now()));
+    }
+
+    fn answered(&mut self) {
+        if let Some(asking) = self.asking.take() {
+            asking.answered();
         }
     }
 }
@@ -535,6 +598,9 @@ struct Offer {
     forced: bool,
     origin: SubtitleOrigin,
     hash_match: bool,
+    /// The file the search hashed, and its stamp then: a hash match is
+    /// one for that file only.
+    hashed: Option<(PathBuf, (u64, u128))>,
 }
 
 impl Offer {
@@ -561,6 +627,7 @@ impl Offer {
                 SubtitleOrigin::Human
             },
             hash_match: found.hash_match,
+            hashed: None,
         }
     }
 
@@ -582,6 +649,7 @@ impl Offer {
             forced: false,
             origin: SubtitleOrigin::Human,
             hash_match: false,
+            hashed: None,
         }
     }
 
@@ -673,13 +741,15 @@ pub struct SubtitleDownloads {
 }
 
 /// The holds on a download's keeping: before its file is written, once the
-/// file is in place and before its row is, and once the row is written.
+/// file is in place and before its row is, once the row is written, and
+/// before a download not matched by hash is synced.
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Default)]
 pub struct KeepHolds {
     pub writing: crate::test_holds::Held,
     pub recording: crate::test_holds::Held,
     pub recorded: crate::test_holds::Held,
+    pub syncing: crate::test_holds::Held,
 }
 
 /// Each downloader's downloads a site spent that are not kept as rows yet,
@@ -762,11 +832,18 @@ struct Finishing {
     replacing: Option<String>,
     bytes: Vec<u8>,
     limit: crate::keyed_locks::Guard,
+    /// The site's one download at a time ([`Site::downloading`]): a
+    /// second asking for the same result waits, then finds this one's row.
+    one: tokio::sync::OwnedMutexGuard<()>,
     /// The media file's downloads' hold ([`SubtitleDownloads::files`]),
     /// until it is given them.
     file_hold: crate::keyed_locks::Guard,
     /// Where the download is counted until its row is.
     spent: Arc<Spent>,
+    /// Synced once kept, by the item's id, when it was not found by the
+    /// file's hash (PX-03): by the keeping, so a request cancelled
+    /// meanwhile still has it synced.
+    sync: Option<(MediaId, Arc<SubtitleTimings>)>,
     #[cfg(any(test, feature = "test-support"))]
     holds: Arc<KeepHolds>,
 }
@@ -787,12 +864,17 @@ async fn finish(finishing: Finishing) -> Result<(), DownloadError> {
         replacing,
         bytes,
         limit,
+        one,
         file_hold,
         spent,
+        sync,
         #[cfg(any(test, feature = "test-support"))]
         holds,
     } = finishing;
-    let (_limit, _file_hold) = (limit, file_hold);
+    // Held until the row is kept and the media file given it; not
+    // through the sync, which a slow mount can hold up for every
+    // download from the site.
+    let held = (limit, one, file_hold);
     let file = file_of(&dir, &row);
     // The media file's downloads with this one, as the transaction that
     // kept it read them.
@@ -860,7 +942,62 @@ async fn finish(finishing: Finishing) -> Result<(), DownloadError> {
     // Counted by its row from now on, the limit still held.
     spent.kept(&row.downloaded_by, &row.id);
     give(&prober, &dir, &media, of_file).await;
+    drop(held);
+    if let Some((id, timings)) = sync {
+        #[cfg(any(test, feature = "test-support"))]
+        holds.syncing.wait().await;
+        sync_download(&prober, &timings, &id, &media, &file).await;
+    }
     Ok(())
+}
+
+/// Whether `media` is still the file `offer` was found by the hash of:
+/// a hash match, of the same path, stamped as it was when hashed.
+async fn still_hashed(offer: &Offer, media: &Path) -> bool {
+    match &offer.hashed {
+        Some((path, hashed)) if offer.hash_match && path == media => crate::files::stamp(media)
+            .await
+            .is_ok_and(|now| now == *hashed),
+        _ => false,
+    }
+}
+
+/// The descriptor of `media`; one that cannot be read is logged, and
+/// unavailable to the client.
+async fn describe(prober: &Prober, media: &Path) -> Result<Arc<MediaDescriptor>, DownloadError> {
+    prober.describe(media).await.map_err(|e| {
+        tracing::warn!(media = %media.display(), error = %e, "cannot describe a media file");
+        DownloadError::Unavailable("the media file could not be read".into())
+    })
+}
+
+/// Sync the download at `file`, in the background (PX-03): it was not
+/// made for this release. It is served as it came meanwhile.
+async fn sync_download(
+    prober: &Prober,
+    timings: &Arc<SubtitleTimings>,
+    id: &MediaId,
+    media: &Path,
+    file: &Path,
+) {
+    let synced = async {
+        let descriptor = describe(prober, media).await?;
+        let index = track_index(&descriptor, file)
+            .ok_or(DownloadError::NotFound("the downloaded track"))?;
+        timings
+            .sync(TrackRef {
+                id: id.clone(),
+                media: media.to_owned(),
+                descriptor,
+                index,
+            })
+            .await
+            .map_err(|e| DownloadError::Io(e.to_string()))
+    }
+    .await;
+    if let Err(e) = synced {
+        tracing::warn!(%id, error = %e, "cannot sync a downloaded subtitle");
+    }
 }
 
 /// Give the media file at `media` `rows`, its downloads as the write that
@@ -963,11 +1100,9 @@ impl std::fmt::Debug for SubtitleDownloads {
 }
 
 impl SubtitleDownloads {
-    /// Downloads kept in `dir`, set up as `settings` say.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
-    )]
+    /// Downloads kept in `dir`, set up as `settings` say. Blocking (it
+    /// makes `dir`, and reads the system's CA roots): its callers run it
+    /// off the async workers.
     pub fn new(
         store: Store,
         catalog: Arc<dyn Catalog>,
@@ -975,6 +1110,25 @@ impl SubtitleDownloads {
         timings: Arc<SubtitleTimings>,
         dir: PathBuf,
         settings: Settings,
+    ) -> std::io::Result<Self> {
+        Self::new_making(store, catalog, prober, timings, dir, settings, made)
+    }
+
+    /// [`SubtitleDownloads::new`], each site's client made by `make`. A
+    /// client that cannot be made (no CA roots) starts it with no site,
+    /// and says so, as a live change to such settings is refused.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+    )]
+    fn new_making(
+        store: Store,
+        catalog: Arc<dyn Catalog>,
+        prober: Arc<Prober>,
+        timings: Arc<SubtitleTimings>,
+        dir: PathBuf,
+        settings: Settings,
+        make: MakeSite,
     ) -> std::io::Result<Self> {
         crate::files::private_dir(&dir)?;
         let this = Self {
@@ -994,7 +1148,18 @@ impl SubtitleDownloads {
             #[cfg(any(test, feature = "test-support"))]
             holds: Arc::default(),
         };
-        this.configure(settings);
+        let sites = sites_for(&[], settings.sites, make).unwrap_or_else(|e| {
+            tracing::error!(
+                error = %e,
+                "subtitle downloads are off: no subtitle site can be asked"
+            );
+            Vec::new()
+        });
+        this.install(Prepared {
+            sites,
+            per_user: settings.daily_limit_per_user,
+            per_peer: settings.daily_limit_per_peer,
+        });
         Ok(this)
     }
 
@@ -1003,28 +1168,50 @@ impl SubtitleDownloads {
         &self.dir
     }
 
+    /// `settings` ready to use ([`SubtitleDownloads::install`]): a site
+    /// whose account is the same keeps its client; a new site's client
+    /// is made on the blocking pool (it reads the system's CA roots).
+    /// Refused when one cannot be made (no CA roots): the settings are
+    /// then not to be saved.
+    pub async fn prepare(&self, settings: Settings) -> Result<Prepared, String> {
+        let had = self.live.lock().sites.clone();
+        let Settings {
+            sites,
+            daily_limit_per_user,
+            daily_limit_per_peer,
+        } = settings;
+        let sites = tokio::task::spawn_blocking(move || sites_for(&had, sites, made))
+            .await
+            .map_err(|e| format!("cannot make the subtitle sites' clients: {e}"))??;
+        Ok(Prepared {
+            sites,
+            per_user: daily_limit_per_user,
+            per_peer: daily_limit_per_peer,
+        })
+    }
+
     /// Use `settings` from now on (a live setting): no site turns
     /// searching and downloading off. What was downloaded stays. A site
     /// whose account is the same keeps its client; a changed one signs in
-    /// again. The searches kept stay.
-    pub fn configure(&self, settings: Settings) {
-        let mut live = self.live.lock();
-        let sites = settings
-            .sites
-            .into_iter()
-            .map(|wanted| {
-                let kept = live
-                    .sites
-                    .iter()
-                    .find(|(_, had)| had.kind == wanted.kind)
-                    .map(|(site, _)| site.clone());
-                (kept.unwrap_or_else(|| Site::of(&wanted.kind)), wanted)
-            })
-            .collect();
-        *live = Live {
-            sites,
-            daily_limit_per_user: settings.daily_limit_per_user,
-            daily_limit_per_peer: settings.daily_limit_per_peer,
+    /// again. The searches kept stay. Settings whose client cannot be made
+    /// ([`SubtitleDownloads::prepare`]) leave those in use as they were,
+    /// and say so.
+    pub async fn configure(&self, settings: Settings) {
+        match self.prepare(settings).await {
+            Ok(prepared) => self.install(prepared),
+            Err(e) => tracing::error!(
+                error = %e,
+                "the subtitle sites' new settings are not used"
+            ),
+        }
+    }
+
+    /// Use `prepared`'s sites and limits from now on.
+    pub fn install(&self, prepared: Prepared) {
+        *self.live.lock() = Live {
+            sites: prepared.sites,
+            daily_limit_per_user: prepared.per_user,
+            daily_limit_per_peer: prepared.per_peer,
         };
     }
 
@@ -1244,6 +1431,21 @@ impl SubtitleDownloads {
         {
             return Err(failure);
         }
+        // A hash match is of the file as it was hashed: a search kept
+        // from before it was replaced does not offer one for the new file.
+        let mut stamps: HashMap<PathBuf, Option<(u64, u128)>> = HashMap::new();
+        for offer in &mut offers {
+            let Some((path, stamp)) = offer.hashed.as_ref().filter(|_| offer.hash_match) else {
+                continue;
+            };
+            if !stamps.contains_key(path) {
+                let now = crate::files::stamp(path).await.ok();
+                stamps.insert(path.clone(), now);
+            }
+            if stamps[path] != Some(*stamp) {
+                offer.hash_match = false;
+            }
+        }
         let rejected: HashSet<(String, String)> = self
             .store
             .subtitle_rejections(&id.to_string())
@@ -1316,7 +1518,13 @@ impl SubtitleDownloads {
         let languages = &key.2;
         let found: Vec<Offer> = match &site.client {
             Client::OpenSubtitles(site) => {
+                // Stamped before it is hashed: a file changed meanwhile is
+                // then not the one stamped, and no match.
+                let stamp = crate::files::stamp(&subject.media).await.ok();
                 let hash = self.hash(&subject.media).await;
+                let hashed = stamp
+                    .filter(|_| hash.is_some())
+                    .map(|stamp| (subject.media.clone(), stamp));
                 let (show_imdb, show_tmdb) = if subject.imdb.is_none() && subject.tmdb.is_none() {
                     show_ids(subject, self.catalog.as_ref()).await
                 } else {
@@ -1326,7 +1534,10 @@ impl SubtitleDownloads {
                 site.search(&query)
                     .await?
                     .iter()
-                    .map(Offer::of_opensubtitles)
+                    .map(|found| Offer {
+                        hashed: hashed.clone(),
+                        ..Offer::of_opensubtitles(found)
+                    })
                     .collect()
             }
             Client::SubDl(site) => {
@@ -1426,15 +1637,18 @@ impl SubtitleDownloads {
     /// they are not served is refused, as is any error that leaves that
     /// unknown.
     async fn check_removable(&self, id: &MediaId) -> Result<(), DownloadError> {
-        let scoped = crate::catalog::scope::hidden_now().is_some()
-            || crate::catalog::scope::serves_nothing();
-        if !scoped {
+        if crate::catalog::scope::seen_now() == crate::catalog::scope::Seen::Everything {
             return Ok(());
         }
         match self.catalog.item(id).await {
             Ok(_) => Ok(()),
             Err(CatalogError::NotFound(_)) => {
-                match crate::catalog::scope::whole(self.catalog.item(id)).await {
+                match crate::catalog::scope::whole(
+                    "whether the item left the catalog, or is only hidden from them",
+                    self.catalog.item(id),
+                )
+                .await
+                {
                     Err(CatalogError::NotFound(_)) => Ok(()),
                     // Theirs to see no longer: as not found to them.
                     Ok(_) => Err(CatalogError::NotFound(id.to_string()).into()),
@@ -1549,7 +1763,7 @@ impl SubtitleDownloads {
         // The downloader's limit, held from its check to its count; then
         // the site's, one download at a time.
         let held_limit = self.limits.lock(&who.key).await;
-        let _one = site.downloading.lock().await;
+        let one = site.downloading.clone().lock_owned().await;
         let principal = who.key.clone();
         let limit = who.limit(&live);
         let kept = self
@@ -1601,6 +1815,9 @@ impl SubtitleDownloads {
             });
         }
         let media = self.catalog.media_path(id).await?;
+        // Found by the hash of the file as it was searched: not a match
+        // for a file put in its place since.
+        let hash_match = still_hashed(&offer, &media).await;
         // The row's id, chosen before the site is asked: what the download
         // is counted as until its row is written. A held row's own, when it
         // is downloaded again: its file keeps its name. Its volume may only
@@ -1623,18 +1840,27 @@ impl SubtitleDownloads {
                     .is_some_and(|f| matches!(f, "srt" | "ass" | "ssa" | "vtt"));
                 // The grant spends the download: what the site says of the
                 // account is kept as it answers, before the file is
-                // fetched (Z8-05), and a request cancelled before it
-                // answers is counted as spent; so is one the site failed
-                // on or did not answer in time, or answered with what does
-                // not read, which it may have processed all the same.
-                let asking = Asking::new(site, &who.key, self.store.now());
-                let granted = client.grant(file_id, as_srt.then_some("srt")).await;
-                if !matches!(
-                    granted,
-                    Err(SiteError::Unreachable(_) | SiteError::Unreadable(_))
-                ) {
-                    asking.answered();
-                }
+                // fetched (Z8-05), and a request cancelled once its ask
+                // went out and before it is answered is counted as spent;
+                // so is one the site failed on or did not answer in time,
+                // or answered with what does not read, which it may have
+                // processed all the same. Counted from the moment the ask
+                // goes out: a wait for its turn, or a sign-in that fails
+                // or times out, asked the site for no download.
+                client
+                    .sign_in()
+                    .await
+                    .map_err(|e| DownloadError::of_site(source, e))?;
+                let mut asking = Asks {
+                    site,
+                    by: &who.key,
+                    store: &self.store,
+                    asking: None,
+                };
+                let granted = client
+                    .grant(file_id, as_srt.then_some("srt"), &mut asking)
+                    .await;
+                drop(asking);
                 let granted = match granted {
                     Ok(granted) => granted,
                     Err(e) => {
@@ -1688,6 +1914,9 @@ impl SubtitleDownloads {
         .await
         .map_err(|e| DownloadError::Io(format!("cannot read the downloaded file: {e}")))?
         .map_err(not_kept)?;
+        // Still the file the search hashed, now its download is kept: one
+        // replaced while it was fetched is not matched, and is synced.
+        let hash_match = hash_match && still_hashed(&offer, &media).await;
         let row = DownloadRow {
             id: download_id,
             media_id: id.to_string(),
@@ -1700,12 +1929,11 @@ impl SubtitleDownloads {
             hearing_impaired: offer.hearing_impaired,
             forced: offer.forced,
             origin: origin_text(offer.origin).into(),
-            hash_match: offer.hash_match,
+            hash_match,
             downloaded_by: principal.clone(),
             downloaded_name: who.name.clone(),
             downloaded_at: self.store.now(),
         };
-        let file = file_of(&self.dir, &row);
         let file_hold = self.files.lock(&row.media_path).await;
         // The file and the row on a task of their own: a request cancelled
         // from here on leaves them both, counted, or neither.
@@ -1718,8 +1946,10 @@ impl SubtitleDownloads {
             replacing: lost.as_ref().map(|r| r.id.clone()),
             bytes: kept.bytes,
             limit: held_limit,
+            one,
             file_hold,
             spent: self.spent.clone(),
+            sync: (!row.hash_match).then(|| (id.clone(), self.timings.clone())),
             #[cfg(any(test, feature = "test-support"))]
             holds: self.holds.clone(),
         };
@@ -1741,13 +1971,8 @@ impl SubtitleDownloads {
             "downloaded a subtitle"
         );
         let user_remaining = remaining(limit, used + 1);
-        let answer = self
-            .answer(&row, &who, account_remaining, user_remaining)
-            .await?;
-        if !row.hash_match {
-            self.sync(id, &media, &file).await;
-        }
-        Ok(answer)
+        self.answer(&row, &who, account_remaining, user_remaining)
+            .await
     }
 
     /// Whether `who` may download one more now, under a daily limit of
@@ -1898,29 +2123,6 @@ impl SubtitleDownloads {
         Ok(today)
     }
 
-    /// Sync the download at `file`, in the background (PX-03): it was not
-    /// made for this release. It is served as it came meanwhile.
-    async fn sync(&self, id: &MediaId, media: &Path, file: &Path) {
-        let synced = async {
-            let descriptor = self.describe(media).await?;
-            let index = track_index(&descriptor, file)
-                .ok_or(DownloadError::NotFound("the downloaded track"))?;
-            self.timings
-                .sync(TrackRef {
-                    id: id.clone(),
-                    media: media.to_owned(),
-                    descriptor,
-                    index,
-                })
-                .await
-                .map_err(|e| DownloadError::Io(e.to_string()))
-        }
-        .await;
-        if let Err(e) = synced {
-            tracing::warn!(%id, error = %e, "cannot sync a downloaded subtitle");
-        }
-    }
-
     /// The reply to a download of `row`: its track as `who` sees it.
     async fn answer(
         &self,
@@ -1930,7 +2132,7 @@ impl SubtitleDownloads {
         user_remaining: Option<u32>,
     ) -> Result<SubtitleDownloaded, DownloadError> {
         let media = PathBuf::from(&row.media_path);
-        let descriptor = self.describe(&media).await?;
+        let descriptor = describe(&self.prober, &media).await?;
         let file = file_of(&self.dir, row);
         let index = track_index(&descriptor, &file)
             .ok_or(DownloadError::NotFound("the downloaded track"))?;
@@ -2042,13 +2244,6 @@ impl SubtitleDownloads {
         }
         tracing::info!(%id, download = %row.id, by = %principal, "removed a downloaded subtitle");
         Ok(())
-    }
-
-    async fn describe(&self, media: &Path) -> Result<Arc<MediaDescriptor>, DownloadError> {
-        self.prober.describe(media).await.map_err(|e| {
-            tracing::warn!(media = %media.display(), error = %e, "cannot describe a media file");
-            DownloadError::Unavailable("the media file could not be read".into())
-        })
     }
 }
 

@@ -515,9 +515,19 @@ impl Pool {
         }
         // Before the worker starts: it sweeps again only once woken.
         inner.sweep_logged().await;
-        tokio::spawn(inner.clone().work());
-        tokio::spawn(inner.clone().cancel_unplayed_every(AHEAD_CHECK));
-        tokio::spawn(inner.clone().ask_for_requests(sources.catalog_changes));
+        // The pool's own work, for every viewer at once (P9-12).
+        tokio::spawn(crate::catalog::scope::whole(
+            "the copies pool makes copies for everyone",
+            inner.clone().work(),
+        ));
+        tokio::spawn(crate::catalog::scope::whole(
+            "the copies pool checks every copy made ahead",
+            inner.clone().cancel_unplayed_every(AHEAD_CHECK),
+        ));
+        tokio::spawn(crate::catalog::scope::whole(
+            "the copies pool follows every library's changes",
+            inner.clone().ask_for_requests(sources.catalog_changes),
+        ));
         Ok(Self { inner })
     }
 

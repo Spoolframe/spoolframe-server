@@ -70,6 +70,12 @@
   would serve as root and, with ACME, make its certificate cache as
   root in that user's directory, which the user could then not renew.
   Run it as the directory's owner, or through its systemd unit.
+- Changed, server and relay: a command run as root over a state
+  directory root owns refuses it when its group or others may write it,
+  as it already refused such a directory above it. Root acts there as
+  root, so a member of that group could have put files for it to read.
+  Make the directory root's alone (`chmod go-w`), or give it to the
+  user the server runs as.
 - Fixed, relay: when `relay run` stops (SIGTERM from systemd, or
   SIGINT), it closes the endpoint it asks the main server through
   rather than dropping it. A clean close no longer logs "ERROR
@@ -93,6 +99,42 @@
   async call's future is dropped, which aborts the app, is not in
   0.33.0, only in its unreleased changes; the SDK takes 0.33.1 when it
   ships. The SDK still builds with rustc 1.98.
+- Changed, protocol: `Request::DownloadSubtitle` is no longer
+  retry-safe (`policy::retry_safe`): it goes with an operation id, and
+  a retry is answered as the first was, so a retry after a lost answer
+  no longer counts a paired server's download twice. The SDK sends the
+  id itself. A server still takes the request without one, from an
+  older SDK.
+- Changed, server: `opensubtitles.api_url`, `subdl.api_url` and
+  `subdl.download_url` take `http://` only on localhost: the account's
+  password and the API key go to them. Another `http://` URL is refused
+  as the config is read.
+- Fixed, server: subtitle downloads.
+  - A download whose request was cancelled while it was kept let go of
+    the site's one-download-at-a-time hold: someone else asking for the
+    same result then could spend a second download on it. The keeping
+    holds it now, and the second asker gets the first's track.
+  - A download not found by the file's hash, its request cancelled while
+    it was kept, was never synced to the film, not even when asked for
+    again. Its keeping syncs it now.
+  - A sign-in to OpenSubtitles that failed or timed out was counted as a
+    download asked of the site, and five kept a paired server's users
+    from downloading for a day. The server signs in before it counts.
+  - A result found by the file's hash stayed a hash match for a day
+    after the film's file was replaced, so its download was not synced.
+    It is a match only for the file that was searched.
+  - A search waiting its turn still went to the site after the site
+    said to wait (HTTP 429), and a 429 on a subtitle file did not hold
+    the site's other calls back. Both wait now, and a shorter wait said
+    later does not end a longer one.
+  - Hashing a film for a search whose file had become a FIFO waited for
+    a writer forever. Only a regular file is hashed now.
+  - A changed OpenSubtitles or SubDL setting made its HTTPS client on an
+    async thread, which reads the system's CA certificates, and a system
+    with none stopped the server. The client is made on the blocking
+    pool, and with no CA certificates the server logs an error and keeps
+    the sites as they were.
+  - Subtitle archives are checked more strictly.
 - Changed, server: subtitle sync finds speech with earshot 2.0.0, a new
   voice model, in place of 1.2. It reads the same 16 ms frames of 16 kHz
   audio and calls a frame speech at the same score. On ten minutes of

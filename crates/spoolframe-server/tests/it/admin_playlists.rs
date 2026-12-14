@@ -396,88 +396,92 @@ async fn mount_plex_playlists(pms: &wiremock::MockServer) {
 
 #[tokio::test]
 async fn a_plex_import_dry_run_says_what_it_would_make_and_the_import_makes_it() {
-    use crate::plex_link::{link, mount_pin, reaching, root_and_alice};
-    use crate::plex_sync::{library, mount_resources, tower};
-    use spoolframe_admin_api::{AdminApiClient, PlexPlaylistMade};
+    spoolframe_server::catalog::scope::as_person(async move {
+        use crate::plex_link::{link, mount_pin, reaching, root_and_alice};
+        use crate::plex_sync::{library, mount_resources, tower};
+        use spoolframe_admin_api::{AdminApiClient, PlexPlaylistMade};
 
-    let pms = tower(&[(Some("alice-on-tower"), &[])]).await;
-    mount_plex_playlists(&pms).await;
-    let tv = wiremock::MockServer::start().await;
-    mount_pin(&tv, 77, "tok-alice", "alice").await;
-    mount_resources(&tv, &pms, &[("tok-alice", "alice-on-tower")]).await;
-    let file = format!(
-        "plex {{ url = \"{}\"; }} libraries [ {} ]",
-        pms.uri(),
-        library("Movies", "1", "both")
-    );
-    let dir = crate::admin::state_dir("web-playlists-plex-import").await;
-    let (addr, _store) =
-        crate::settings::serve_syncing_with(dir.as_ref(), &file, reaching(&tv), false, true).await;
-    let (root, alice) = root_and_alice(addr).await;
-    link(&alice).await;
+        let pms = tower(&[(Some("alice-on-tower"), &[])]).await;
+        mount_plex_playlists(&pms).await;
+        let tv = wiremock::MockServer::start().await;
+        mount_pin(&tv, 77, "tok-alice", "alice").await;
+        mount_resources(&tv, &pms, &[("tok-alice", "alice-on-tower")]).await;
+        let file = format!(
+            "plex {{ url = \"{}\"; }} libraries [ {} ]",
+            pms.uri(),
+            library("Movies", "1", "both")
+        );
+        let dir = crate::admin::state_dir("web-playlists-plex-import").await;
+        let (addr, _store) =
+            crate::settings::serve_syncing_with(dir.as_ref(), &file, reaching(&tv), false, true)
+                .await;
+        let (root, alice) = root_and_alice(addr).await;
+        link(&alice).await;
 
-    let dry = alice.playlist_plex_import(true).await.unwrap();
-    assert_eq!(
-        dry.made,
-        [PlexPlaylistMade {
-            name: "Heists".into(),
-            playlist_id: None,
-            entries: 2,
-        }]
-    );
-    let mut left_out: Vec<(&str, Option<&str>)> = dry
-        .unmapped
-        .iter()
-        .map(|u| (u.playlist.as_str(), u.title.as_deref()))
-        .collect();
-    left_out.sort();
-    assert_eq!(
-        left_out,
-        [("Heists", Some("A trailer")), ("Heists", Some("Film 91"))],
-        "{:?}",
-        dry.unmapped
-    );
-    assert!(
-        alice.playlists().await.unwrap().is_empty(),
-        "a dry run makes nothing"
-    );
+        let dry = alice.playlist_plex_import(true).await.unwrap();
+        assert_eq!(
+            dry.made,
+            [PlexPlaylistMade {
+                name: "Heists".into(),
+                playlist_id: None,
+                entries: 2,
+            }]
+        );
+        let mut left_out: Vec<(&str, Option<&str>)> = dry
+            .unmapped
+            .iter()
+            .map(|u| (u.playlist.as_str(), u.title.as_deref()))
+            .collect();
+        left_out.sort();
+        assert_eq!(
+            left_out,
+            [("Heists", Some("A trailer")), ("Heists", Some("Film 91"))],
+            "{:?}",
+            dry.unmapped
+        );
+        assert!(
+            alice.playlists().await.unwrap().is_empty(),
+            "a dry run makes nothing"
+        );
 
-    let done = alice.playlist_plex_import(false).await.unwrap();
-    let id = done.made[0]
-        .playlist_id
-        .clone()
-        .expect("the import made it");
-    let made = alice.playlists().await.unwrap();
-    assert_eq!(made.len(), 1);
-    assert_eq!(made[0].owner, PlaylistOwner::Mine);
-    assert_eq!(made[0].sharing, PlaylistSharing::Personal);
-    assert_eq!(items(&alice, &id).await, ["plex:movie:11", "plex:movie:12"]);
+        let done = alice.playlist_plex_import(false).await.unwrap();
+        let id = done.made[0]
+            .playlist_id
+            .clone()
+            .expect("the import made it");
+        let made = alice.playlists().await.unwrap();
+        assert_eq!(made.len(), 1);
+        assert_eq!(made[0].owner, PlaylistOwner::Mine);
+        assert_eq!(made[0].sharing, PlaylistSharing::Personal);
+        assert_eq!(items(&alice, &id).await, ["plex:movie:11", "plex:movie:12"]);
 
-    // An item's details list the playlists the viewer sees that hold it:
-    // root does not see alice's, and sees the server-wide one he makes.
-    let films = PlaylistKinds {
-        movies: true,
-        ..PlaylistKinds::default()
-    };
-    let everyone = root
-        .playlist_create(new("Films for all", films, PlaylistSharing::ServerWide))
+        // An item's details list the playlists the viewer sees that hold it:
+        // root does not see alice's, and sees the server-wide one he makes.
+        let films = PlaylistKinds {
+            movies: true,
+            ..PlaylistKinds::default()
+        };
+        let everyone = root
+            .playlist_create(new("Films for all", films, PlaylistSharing::ServerWide))
+            .await
+            .unwrap();
+        root.playlist_edit(
+            everyone.id.clone(),
+            everyone.revision,
+            vec![add("plex:movie:11")],
+        )
         .await
         .unwrap();
-    root.playlist_edit(
-        everyone.id.clone(),
-        everyone.revision,
-        vec![add("plex:movie:11")],
-    )
+        let item = root.catalog_item("plex:movie:11".into()).await.unwrap();
+        let holding: Vec<&str> = item.reply["playlists"]
+            .as_array()
+            .expect("the item's playlists")
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(holding, ["Films for all"]);
+    })
     .await
-    .unwrap();
-    let item = root.catalog_item("plex:movie:11".into()).await.unwrap();
-    let holding: Vec<&str> = item.reply["playlists"]
-        .as_array()
-        .expect("the item's playlists")
-        .iter()
-        .map(|p| p["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(holding, ["Films for all"]);
 }
 
 /// PX-43 in the web UI: `me.like` fills the caller's Liked, which with

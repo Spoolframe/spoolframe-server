@@ -531,63 +531,66 @@ const ADMIN_TOOLS: [&str; 7] = [
 /// it.
 #[tokio::test]
 async fn a_playlist_of_every_heist_episode_is_made_through_search_and_add_to_playlist() {
-    let (server, addr) = beside("mcp-heist").await;
-    let alice = user(&server, "alice", Role::Consumer).await;
-    let mcp = Mcp::connect(addr, "alice", &["library:read", "playlists:write"]).await;
-    let found = mcp
-        .call(
-            "search",
-            json!({ "query": spoolframe_server::test_support::HEIST }),
-        )
-        .await
-        .unwrap();
-    let episodes: Vec<String> = found["groups"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|g| ids(&g["items"]))
-        .filter(|id| id.starts_with("plex:episode:"))
-        .chain(found["top"]["id"].as_str().map(str::to_owned))
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    assert_eq!(episodes, ["plex:episode:12", "plex:episode:15"]);
+    spoolframe_server::catalog::scope::as_person(async move {
+        let (server, addr) = beside("mcp-heist").await;
+        let alice = user(&server, "alice", Role::Consumer).await;
+        let mcp = Mcp::connect(addr, "alice", &["library:read", "playlists:write"]).await;
+        let found = mcp
+            .call(
+                "search",
+                json!({ "query": spoolframe_server::test_support::HEIST }),
+            )
+            .await
+            .unwrap();
+        let episodes: Vec<String> = found["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|g| ids(&g["items"]))
+            .filter(|id| id.starts_with("plex:episode:"))
+            .chain(found["top"]["id"].as_str().map(str::to_owned))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        assert_eq!(episodes, ["plex:episode:12", "plex:episode:15"]);
 
-    let made = mcp
-        .call(
-            "create_playlist",
-            json!({ "name": "Heists", "kinds": ["episodes"] }),
+        let made = mcp
+            .call(
+                "create_playlist",
+                json!({ "name": "Heists", "kinds": ["episodes"] }),
+            )
+            .await
+            .unwrap();
+        let id = made["id"].as_str().unwrap();
+        mcp.call(
+            "add_to_playlist",
+            json!({ "playlist": id, "items": episodes }),
         )
         .await
         .unwrap();
-    let id = made["id"].as_str().unwrap();
-    mcp.call(
-        "add_to_playlist",
-        json!({ "playlist": id, "items": episodes }),
-    )
+        let page = mcp
+            .call("get_playlist", json!({ "playlist": id }))
+            .await
+            .unwrap();
+        let items: Vec<String> = page["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["item"]["id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(items, episodes);
+
+        // The same playlist her apps list.
+        let actor = spoolframe_server::principal::Actor {
+            principal: alice,
+            admin: false,
+            federated: false,
+        };
+        let (theirs, _) = server.playlists.list(&actor).await.unwrap();
+        assert_eq!(theirs.len(), 1);
+        assert_eq!(theirs[0].name, "Heists");
+    })
     .await
-    .unwrap();
-    let page = mcp
-        .call("get_playlist", json!({ "playlist": id }))
-        .await
-        .unwrap();
-    let items: Vec<String> = page["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| e["item"]["id"].as_str().unwrap().to_owned())
-        .collect();
-    assert_eq!(items, episodes);
-
-    // The same playlist her apps list.
-    let actor = spoolframe_server::principal::Actor {
-        principal: alice,
-        admin: false,
-        federated: false,
-    };
-    let (theirs, _) = server.playlists.list(&actor).await.unwrap();
-    assert_eq!(theirs.len(), 1);
-    assert_eq!(theirs[0].name, "Heists");
 }
 
 /// Without playlists:write the playlist tools are not listed, and a
@@ -620,48 +623,51 @@ async fn without_the_scope_the_playlist_tools_are_absent_and_refused() {
 /// and a direct call to one is refused.
 #[tokio::test]
 async fn with_playlists_read_the_playlists_are_read_and_not_changed() {
-    let (server, addr) = beside("mcp-read-only").await;
-    let alice = user(&server, "alice", Role::Consumer).await;
-    let actor = spoolframe_server::principal::Actor {
-        principal: alice,
-        admin: false,
-        federated: false,
-    };
-    let made = server
-        .playlists
-        .create(
-            &actor,
-            "Heists",
-            spoolframe_protocol::playlists::Kinds {
-                movies: false,
-                episodes: true,
-                tracks: false,
-            },
-            spoolframe_protocol::playlists::Visibility::Personal,
-        )
-        .await
-        .unwrap();
-    let mcp = Mcp::connect(addr, "alice", &["playlists:read"]).await;
-    let tools = mcp.tools().await;
-    for tool in ["list_playlists", "get_playlist"] {
-        assert!(tools.contains(&tool.to_string()), "{tool}: {tools:?}");
-    }
-    for tool in PLAYLIST_TOOLS
-        .iter()
-        .filter(|t| !["list_playlists", "get_playlist"].contains(t))
-    {
-        assert!(!tools.contains(&tool.to_string()), "{tool}");
-    }
-    let listed = mcp.call("list_playlists", json!({})).await.unwrap();
-    assert!(listed.to_string().contains("Heists"), "{listed}");
-    let refused = mcp
-        .call("create_playlist", json!({ "name": "Capers" }))
-        .await
-        .unwrap_err();
-    assert!(refused.contains("playlists:write"), "{refused}");
-    let (mine, _) = server.playlists.list(&actor).await.unwrap();
-    assert_eq!(mine.len(), 1);
-    assert_eq!(mine[0].id, made.id);
+    spoolframe_server::catalog::scope::as_person(async move {
+        let (server, addr) = beside("mcp-read-only").await;
+        let alice = user(&server, "alice", Role::Consumer).await;
+        let actor = spoolframe_server::principal::Actor {
+            principal: alice,
+            admin: false,
+            federated: false,
+        };
+        let made = server
+            .playlists
+            .create(
+                &actor,
+                "Heists",
+                spoolframe_protocol::playlists::Kinds {
+                    movies: false,
+                    episodes: true,
+                    tracks: false,
+                },
+                spoolframe_protocol::playlists::Visibility::Personal,
+            )
+            .await
+            .unwrap();
+        let mcp = Mcp::connect(addr, "alice", &["playlists:read"]).await;
+        let tools = mcp.tools().await;
+        for tool in ["list_playlists", "get_playlist"] {
+            assert!(tools.contains(&tool.to_string()), "{tool}: {tools:?}");
+        }
+        for tool in PLAYLIST_TOOLS
+            .iter()
+            .filter(|t| !["list_playlists", "get_playlist"].contains(t))
+        {
+            assert!(!tools.contains(&tool.to_string()), "{tool}");
+        }
+        let listed = mcp.call("list_playlists", json!({})).await.unwrap();
+        assert!(listed.to_string().contains("Heists"), "{listed}");
+        let refused = mcp
+            .call("create_playlist", json!({ "name": "Capers" }))
+            .await
+            .unwrap_err();
+        assert!(refused.contains("playlists:write"), "{refused}");
+        let (mine, _) = server.playlists.list(&actor).await.unwrap();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].id, made.id);
+    })
+    .await
 }
 
 /// PX-43: an agent likes an album for the user and takes a track out
@@ -1574,112 +1580,116 @@ async fn mcp_takes_claude_ai_s_origin() {
 /// rows where they are. The user's apps do that upkeep.
 #[tokio::test]
 async fn mcp_reads_change_no_playlist_or_watch_row() {
-    let (server, addr) = beside("mcp-reads-change-nothing").await;
-    server.catalog.serve_music();
-    let alice = user(&server, "alice", Role::Consumer).await;
-    let actor = spoolframe_server::principal::Actor {
-        principal: alice,
-        admin: false,
-        federated: false,
-    };
-    let made = server
-        .playlists
-        .create(
-            &actor,
-            "Heists",
-            spoolframe_protocol::playlists::Kinds {
-                movies: false,
-                episodes: true,
-                tracks: false,
-            },
-            spoolframe_protocol::playlists::Visibility::Personal,
-        )
-        .await
-        .unwrap();
-    let episode =
-        |key: &str| -> spoolframe_types::MediaId { format!("plex:episode:{key}").parse().unwrap() };
-    server
-        .playlists
-        .edit(
-            &actor,
-            &made.id,
-            made.revision,
-            vec![
-                spoolframe_protocol::playlists::PlaylistEdit::Add {
-                    id: episode("12"),
-                    before: None,
+    spoolframe_server::catalog::scope::as_person(async move {
+        let (server, addr) = beside("mcp-reads-change-nothing").await;
+        server.catalog.serve_music();
+        let alice = user(&server, "alice", Role::Consumer).await;
+        let actor = spoolframe_server::principal::Actor {
+            principal: alice,
+            admin: false,
+            federated: false,
+        };
+        let made = server
+            .playlists
+            .create(
+                &actor,
+                "Heists",
+                spoolframe_protocol::playlists::Kinds {
+                    movies: false,
+                    episodes: true,
+                    tracks: false,
                 },
-                spoolframe_protocol::playlists::PlaylistEdit::Add {
-                    id: episode("13"),
-                    before: None,
+                spoolframe_protocol::playlists::Visibility::Personal,
+            )
+            .await
+            .unwrap();
+        let episode = |key: &str| -> spoolframe_types::MediaId {
+            format!("plex:episode:{key}").parse().unwrap()
+        };
+        server
+            .playlists
+            .edit(
+                &actor,
+                &made.id,
+                made.revision,
+                vec![
+                    spoolframe_protocol::playlists::PlaylistEdit::Add {
+                        id: episode("12"),
+                        before: None,
+                    },
+                    spoolframe_protocol::playlists::PlaylistEdit::Add {
+                        id: episode("13"),
+                        before: None,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        server.catalog.rekey(&episode("12"), "912");
+        server.catalog.remove(&episode("13"));
+        // State kept under a key the movie had before.
+        server
+            .store
+            .save_watch(
+                alice,
+                WatchUpdate {
+                    external_ids: &["imdb://tt0078748".to_owned()],
+                    ..progress("plex:movie:7", None, 30)
                 },
-            ],
-        )
-        .await
-        .unwrap();
-    server.catalog.rekey(&episode("12"), "912");
-    server.catalog.remove(&episode("13"));
-    // State kept under a key the movie had before.
-    server
-        .store
-        .save_watch(
-            alice,
-            WatchUpdate {
-                external_ids: &["imdb://tt0078748".to_owned()],
-                ..progress("plex:movie:7", None, 30)
-            },
-        )
-        .await
-        .unwrap();
-    server
-        .catalog
-        .give_ids(&"plex:movie:1".parse().unwrap(), &["imdb://tt0078748"]);
-
-    let principal = alice.to_string();
-    let store = &server.store;
-    let snapshot = async || {
-        let revision = store.playlist(&made.id).await.unwrap().unwrap().revision;
-        let entries: Vec<String> = store
-            .playlist_entries(&made.id)
+            )
             .await
-            .unwrap()
-            .into_iter()
-            .map(|e| e.media_id)
-            .collect();
-        let playlists = store.playlists_seen_by(&principal).await.unwrap().len();
-        let watch: Vec<String> = store
-            .watch_states(alice, &["plex:movie:7".into(), "plex:movie:1".into()])
-            .await
-            .unwrap()
-            .into_keys()
-            .collect();
-        (revision, entries, playlists, watch)
-    };
-    let before = snapshot().await;
-    assert_eq!(before.2, 1, "Liked and All not made yet");
+            .unwrap();
+        server
+            .catalog
+            .give_ids(&"plex:movie:1".parse().unwrap(), &["imdb://tt0078748"]);
 
-    let mcp = Mcp::connect(addr, "alice", &["library:read", "playlists:write"]).await;
-    mcp.call("list_playlists", json!({})).await.unwrap();
-    let page = mcp
-        .call("get_playlist", json!({ "playlist": made.id }))
-        .await
-        .unwrap();
-    assert!(page.to_string().contains("plex:episode:912"), "{page}");
-    mcp.call("get_item", json!({ "id": "plex:movie:1" }))
-        .await
-        .unwrap();
-    mcp.call("list_share_candidates", json!({ "playlist": made.id }))
-        .await
-        .unwrap();
-    // A write tool's check before it acts reads the playlist too: here
-    // it is refused after it, without the admin scope.
-    let refused = mcp
-        .call(
-            "share_playlist",
-            json!({ "playlist": made.id, "visibility": "server_wide" }),
-        )
-        .await
-        .unwrap_err();
-    assert!(refused.contains("admin scope"), "{refused}");
-    assert_eq!(snapshot().await, before);
+        let principal = alice.to_string();
+        let store = &server.store;
+        let snapshot = async || {
+            let revision = store.playlist(&made.id).await.unwrap().unwrap().revision;
+            let entries: Vec<String> = store
+                .playlist_entries(&made.id)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|e| e.media_id)
+                .collect();
+            let playlists = store.playlists_seen_by(&principal).await.unwrap().len();
+            let watch: Vec<String> = store
+                .watch_states(alice, &["plex:movie:7".into(), "plex:movie:1".into()])
+                .await
+                .unwrap()
+                .into_keys()
+                .collect();
+            (revision, entries, playlists, watch)
+        };
+        let before = snapshot().await;
+        assert_eq!(before.2, 1, "Liked and All not made yet");
+
+        let mcp = Mcp::connect(addr, "alice", &["library:read", "playlists:write"]).await;
+        mcp.call("list_playlists", json!({})).await.unwrap();
+        let page = mcp
+            .call("get_playlist", json!({ "playlist": made.id }))
+            .await
+            .unwrap();
+        assert!(page.to_string().contains("plex:episode:912"), "{page}");
+        mcp.call("get_item", json!({ "id": "plex:movie:1" }))
+            .await
+            .unwrap();
+        mcp.call("list_share_candidates", json!({ "playlist": made.id }))
+            .await
+            .unwrap();
+        // A write tool's check before it acts reads the playlist too: here
+        // it is refused after it, without the admin scope.
+        let refused = mcp
+            .call(
+                "share_playlist",
+                json!({ "playlist": made.id, "visibility": "server_wide" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(refused.contains("admin scope"), "{refused}");
+        assert_eq!(snapshot().await, before);
+    })
+    .await
 }

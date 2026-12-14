@@ -498,3 +498,42 @@ async fn a_block_in_a_library_no_longer_shared_is_listed_without_its_title() {
     tv.close().await;
     server.stop().await;
 }
+
+/// A track override on a show in a library no longer shared with the
+/// person is listed on the web, so it can be reset, but by its id alone,
+/// as a block is: its title is the library's, which they no longer see.
+#[tokio::test]
+async fn an_override_in_a_library_no_longer_shared_is_listed_without_its_title() {
+    let (server, _pms, web) = server_and_web("overrides-web-unshared").await;
+    let alice = server.store.user_by_name("alice").await.unwrap().unwrap();
+    let override_ = spoolframe_policy::tracks::TrackOverride {
+        audio: None,
+        subtitle: Some(spoolframe_policy::tracks::SubtitleChoice::Off),
+    };
+    server
+        .store
+        .set_track_override(
+            Principal::LocalUser(alice.id),
+            &show().to_string(),
+            &override_,
+        )
+        .await
+        .unwrap();
+    let alices_web = on_the_web(web, "alice", "correct horse").await;
+    let shared = alices_web.track_overrides().await.unwrap();
+    assert_eq!(shared[0].title.as_deref(), Some("The Show"), "{shared:?}");
+    let bob = server.store.user_by_name("bob").await.unwrap().unwrap();
+    let only_bob = [Principal::LocalUser(bob.id).to_string()].into();
+    server
+        .sharing
+        .set(&SHOWS.parse().unwrap(), false, &only_bob, "root")
+        .await
+        .unwrap();
+
+    let listed = alices_web.track_overrides().await.unwrap();
+
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].id, show().to_string());
+    assert_eq!(listed[0].title, None);
+    server.stop().await;
+}
