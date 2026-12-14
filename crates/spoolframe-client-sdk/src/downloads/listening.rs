@@ -121,13 +121,24 @@ struct PartSink {
 }
 
 impl PartSink {
-    /// Remove the part.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: async code calls this without spawn_blocking"
-    )]
+    /// Remove the part, on the blocking pool: it may still be there once
+    /// this returns. Each part's name is its own ([`Keeper::part`]), so no
+    /// other play's goes with it; one a shutdown leaves is removed at the
+    /// manager's next start.
     fn abort(&self) {
-        let _ = std::fs::remove_file(&self.part);
+        let part = self.part.clone();
+        let remove = move || {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "inside spawn_blocking (PartSink::abort), or a thread with no runtime"
+            )]
+            let _ = std::fs::remove_file(part);
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(remove)),
+            // No runtime: this thread is no async one.
+            Err(_) => remove(),
+        }
     }
 }
 
@@ -687,11 +698,7 @@ impl Keeper {
         let size = {
             let mut writer = writer;
             writer.sync().await.map_err(super::disk)?;
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "BLOCKING-ON-ASYNC: async kept (downloads/listening.rs) calls it"
-            )]
-            let written = std::fs::metadata(&part).map_err(super::disk)?;
+            let written = tokio::fs::metadata(&part).await.map_err(super::disk)?;
             written.len()
         };
         let detail = session.item(&self.id).await?;
@@ -743,22 +750,23 @@ impl Keeper {
         m.artwork = manager::fetch_artwork(session, store, &m, &mut art).await;
         shared.kept_art.lock().extend(art);
         let media = store.media(&m).expect("a kept track has its container");
-        {
-            let _writing = shared.manifests.lock().await;
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "BLOCKING-ON-ASYNC: async kept (downloads/listening.rs) calls it"
-            )]
-            std::fs::create_dir_all(store.dir(&m)).map_err(super::disk)?;
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "BLOCKING-ON-ASYNC: async kept (downloads/listening.rs) calls it"
-            )]
-            std::fs::rename(&part, &media).map_err(super::disk)?;
-            store.write(&m).map_err(super::disk)?;
-        }
+        let m = {
+            let (store, to) = (store.clone(), media.clone());
+            shared
+                .writing(move || {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "inside spawn_blocking (Keeper::kept)"
+                    )]
+                    let moved = std::fs::create_dir_all(store.dir(&m))
+                        .and_then(|()| std::fs::rename(&part, &to));
+                    moved.and_then(|()| store.write(&m)).map(|()| m)
+                })
+                .await?
+                .map_err(super::disk)?
+        };
         tracing::debug!(key, size, "a track played whole is kept");
-        shared.emit(&m);
+        shared.emit(&m).await;
         music::evict(shared, Some(&key)).await?;
         Ok(Some(media))
     }

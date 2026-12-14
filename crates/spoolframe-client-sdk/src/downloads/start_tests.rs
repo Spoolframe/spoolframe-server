@@ -313,3 +313,51 @@ async fn a_download_let_go_of_while_its_start_waits_is_not_taken_back_unasked() 
     );
     client.close().await;
 }
+
+/// A new download whose start is cut off while it waits to be written
+/// (the app gave up on the call) is still written, told and handed to
+/// the manager: the manager, idle by then, would otherwise not move it
+/// until something else woke it.
+#[tokio::test]
+async fn a_start_cut_off_before_its_write_still_tells_and_wakes() {
+    let client = client("cut-off").await;
+    let session = alice(&client);
+    let mut m = film(&session);
+    m.phase = DownloadPhase::Paused;
+    let shared = client.inner.downloads.clone();
+    let mut events = shared.events.subscribe();
+    let writing = shared.manifests.lock().await;
+    let committing = tokio::spawn({
+        let (shared, m) = (shared.clone(), m.clone());
+        async move { shared.commit_new(m).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    committing.abort();
+    assert!(committing.await.unwrap_err().is_cancelled());
+    drop(writing);
+    let told = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(DownloadEvent::Changed(d)) = events.recv().await
+                && d.key == m.key
+            {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(told.is_ok(), "the download cut off was never told");
+    client.close().await;
+}
+
+/// A panic in work on the blocking pool is the caller's, not an error
+/// the manager takes for a disk it cannot read and stops on.
+#[tokio::test]
+async fn a_panic_on_disk_goes_on_in_its_caller() {
+    let caller = tokio::spawn(on_disk(|| -> () { panic!("the disk work broke") }));
+    let e = caller.await.unwrap_err();
+    assert!(e.is_panic());
+    assert_eq!(
+        *e.into_panic().downcast::<&str>().unwrap(),
+        "the disk work broke"
+    );
+}

@@ -4,7 +4,8 @@
 use spoolframe_protocol::downloads::{DownloadSource, DownloadTracks};
 use spoolframe_types::{Item, MediaId};
 
-use super::{Downloads, LocalDownload, Shared};
+use super::store::Store;
+use super::{Downloads, LocalDownload, on_disk};
 use crate::{SdkError, Session};
 
 /// Why [`Downloads::plan_children`] leaves an episode out.
@@ -88,7 +89,14 @@ impl Downloads {
                 )));
             }
         };
-        let here = here(self.shared(), &session.server(), &session.user().user_id);
+        let here = match &self.shared().store {
+            Some(store) => {
+                let (store, server) = (store.clone(), session.server());
+                let user_id = session.user().user_id.clone();
+                on_disk(move || here(&store, &server, &user_id)).await?
+            }
+            None => Vec::new(),
+        };
         for episode in episodes {
             let Item::Episode(e) = &episode else {
                 continue;
@@ -149,17 +157,11 @@ impl Downloads {
 }
 
 /// The items `user_id` has downloaded on `server` here, finished or not.
-fn here(shared: &Shared, server: &str, user_id: &str) -> Vec<MediaId> {
-    shared
-        .store
-        .as_ref()
-        .map(|store| {
-            store
-                .scan()
-                .into_iter()
-                .filter(|m| m.server == server && m.held_by(user_id))
-                .map(|m| m.item.id().clone())
-                .collect()
-        })
-        .unwrap_or_default()
+fn here(store: &Store, server: &str, user_id: &str) -> Vec<MediaId> {
+    store
+        .scan()
+        .into_iter()
+        .filter(|m| m.server == server && m.held_by(user_id))
+        .map(|m| m.item.id().clone())
+        .collect()
 }

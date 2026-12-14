@@ -7,7 +7,7 @@ use std::path::Path;
 #[cfg(unix)]
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: available (downloads/mod.rs) calls it"
+    reason = "called only by free_at: inside spawn_blocking (Shared::available_now), or Downloads::space on the app's thread"
 )]
 pub(crate) fn available(path: &Path) -> std::io::Result<u64> {
     use std::os::unix::ffi::OsStrExt;

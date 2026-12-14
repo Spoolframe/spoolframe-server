@@ -17,7 +17,10 @@ use spoolframe_types::{ArtworkId, Item, MediaId, serde_time};
 
 use super::store::{EntryKind, Hold, Manifest, Store, StoredArtwork, sha256_file};
 use super::writer::{BlockWriter, Unfinished};
-use super::{DownloadEvent, DownloadPhase, LocalWatch, Shared, SyncedWatch, disk, music, now};
+use super::{
+    DownloadEvent, DownloadPhase, LocalWatch, Shared, SyncedWatch, disk, find_blocking, music, now,
+    on_disk,
+};
 use crate::client::{Client, Inner, parse_id};
 use crate::{SdkError, Session};
 
@@ -45,20 +48,33 @@ pub(super) async fn run(client: Weak<Inner>, shared: Arc<Shared>) {
     // Before anything is prepared: an event sent meanwhile is not missed.
     let mut server_events = shared.server_events.subscribe();
     if let Some(store) = &shared.store {
-        let mut users = store.carried_users();
-        users.extend(music::users_to_sync(store));
+        let store = store.clone();
+        let started = on_disk(move || {
+            let mut users = store.carried_users();
+            users.extend(music::users_to_sync(&store));
+            // Tracks being kept as they played when the client stopped:
+            // none is whole, and a part is not gone on with.
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "inside spawn_blocking (manager::run)"
+            )]
+            let removed = std::fs::remove_dir_all(store.listening_parts());
+            (users, removed)
+        })
+        .await;
+        let (users, removed) = match started {
+            Ok(started) => started,
+            // Only a runtime shutting down: a panic goes on (on_disk).
+            Err(e) => {
+                tracing::warn!(error = %e, "the download manager did not start");
+                return;
+            }
+        };
         for (server, user) in users {
             if let Ok(server) = parse_id(&server) {
                 shared.sync_wanted.lock().insert((server, user));
             }
         }
-        // Tracks being kept as they played when the client stopped: none
-        // is whole, and a part is not gone on with.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "BLOCKING-ON-ASYNC: async run (downloads/manager.rs) calls it"
-        )]
-        let removed = std::fs::remove_dir_all(store.listening_parts());
         if let Err(e) = removed
             && e.kind() != std::io::ErrorKind::NotFound
         {
@@ -178,9 +194,24 @@ async fn drive(client: &Client, shared: &Arc<Shared>, key: &str) {
         let Some(store) = &shared.store else {
             return;
         };
-        let Some(m) = store.find(key).filter(Manifest::under_way) else {
-            store.recheck(key);
-            return;
+        let found = {
+            let (store, key) = (store.clone(), key.to_owned());
+            on_disk(move || {
+                let found = store.find(&key).filter(Manifest::under_way);
+                if found.is_none() {
+                    store.recheck(&key);
+                }
+                found
+            })
+            .await
+        };
+        let m = match found {
+            Ok(Some(m)) => m,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(key, error = %e, "a download not moved on: the runtime is shutting down");
+                return;
+            }
         };
         // Whether an error fails its audio add-ons as well: one with no
         // session at all (its server forgotten), or met moving them. One
@@ -240,7 +271,11 @@ async fn failed(shared: &Shared, key: &str, error: SdkError, addons_too: bool) {
     let note = match &error {
         e if !waits(e) => None,
         SdkError::SignInRequired => {
-            if let Some(m) = shared.store.as_ref().and_then(|s| s.find(key))
+            let found = match &shared.store {
+                Some(store) => find_blocking(store, key).await.ok().flatten(),
+                None => None,
+            };
+            if let Some(m) = found
                 && let Ok(server) = parse_id(&m.server)
             {
                 shared.sessions.lock().remove(&(server, m.user_id.clone()));
@@ -471,7 +506,14 @@ pub(super) async fn fetch_artwork(
             }
             let file = art_file_name(&art.id.to_string());
             let path = dir.join(&file);
-            if !kept_art.get(&art.id).is_some_and(|from| reuse(from, &path)) {
+            let reused = match kept_art.get(&art.id) {
+                Some(from) => {
+                    let (from, to) = (from.clone(), path.clone());
+                    on_disk(move || reuse(&from, &to)).await.unwrap_or(false)
+                }
+                None => false,
+            };
+            if !reused {
                 let bytes = match session.artwork(&art.id, ArtworkSize::Large).await {
                     Ok(bytes) => bytes,
                     Err(e) => {
@@ -479,12 +521,18 @@ pub(super) async fn fetch_artwork(
                         continue;
                     }
                 };
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "BLOCKING-ON-ASYNC: async fetch_artwork (downloads/manager.rs) calls it"
-                )]
-                let written =
-                    std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &bytes));
+                let (dir, to) = (dir.clone(), path.clone());
+                let written = on_disk(move || {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "inside spawn_blocking (fetch_artwork)"
+                    )]
+                    let written =
+                        std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&to, &bytes));
+                    written
+                })
+                .await
+                .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
                 if let Err(e) = written {
                     tracing::warn!(error = %e, "artwork not kept with a download");
                     continue;
@@ -511,7 +559,7 @@ pub(super) fn art_file_name(id: &str) -> String {
 /// False when `from` is gone (its entry removed): it is fetched again.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: fetch_artwork (downloads/manager.rs) calls it"
+    reason = "called only inside spawn_blocking (fetch_artwork)"
 )]
 fn reuse(from: &Path, to: &Path) -> bool {
     if from == to {
@@ -616,11 +664,22 @@ async fn transferring(
         return to_prepare(shared, &m.key, false).await;
     };
     // Kept before its manifest said so (a crash between the two).
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: async transferring (downloads/manager.rs) calls it"
-    )]
-    let kept_already = store.media(&m).filter(|media| media.exists());
+    let kept_already = match store.media(&m) {
+        Some(media) => {
+            let probe = media.clone();
+            let there = on_disk(move || {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "inside spawn_blocking (manager::transferring)"
+                )]
+                let there = probe.exists();
+                there
+            })
+            .await?;
+            there.then_some(media)
+        }
+        None => None,
+    };
     if let Some(media) = kept_already
         && sha256_file(&media).await.map_err(disk)? == sha256
     {
@@ -628,21 +687,33 @@ async fn transferring(
     }
     // A track kept from listening that is this very file: moved here,
     // with nothing fetched.
-    if m.kind == EntryKind::Track
-        && let Some(kept) = music::kept(store, &m.server, m.item.id())
+    let kept = match m.kind {
+        EntryKind::Track => {
+            let (store, server, id) = (store.clone(), m.server.clone(), m.item.id().clone());
+            on_disk(move || music::kept(&store, &server, &id)).await?
+        }
+        _ => None,
+    };
+    if let Some(kept) = kept
         && kept.size == Some(size)
         && let (Some(from), Some(to)) = (store.media(&kept), store.media(&m))
         && music::kept_is(&kept, &from, &sha256).await
     {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "BLOCKING-ON-ASYNC: async transferring (downloads/manager.rs) calls it"
-        )]
         let moved = {
-            let _writing = shared.manifests.lock().await;
-            std::fs::create_dir_all(store.dir(&m))
-                .and_then(|()| std::fs::rename(&from, &to))
-                .and_then(|()| store.remove(&kept))
+            let (store, dir, kept) = (store.clone(), store.dir(&m), kept.clone());
+            shared
+                .writing(move || {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "inside spawn_blocking (manager::transferring)"
+                    )]
+                    let moved = std::fs::create_dir_all(dir)
+                        .and_then(|()| std::fs::rename(&from, &to))
+                        .and_then(|()| store.remove(&kept));
+                    moved
+                })
+                .await
+                .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
         };
         match moved {
             Ok(()) => {
@@ -672,7 +743,7 @@ async fn transferring(
         .await
         .map_err(disk)?;
     let needed = (size - writer.contiguous()).saturating_add(HEADROOM);
-    if let Some(failed) = no_room(needed, shared.available(store)?) {
+    if let Some(failed) = no_room(needed, shared.available_now(store).await?) {
         return fail(shared, &m.key, failed).await;
     }
     let save = |offset: u64| {
@@ -744,7 +815,7 @@ async fn transferring(
             writer.sync().await.map_err(disk)?;
             save(writer.contiguous()).await?;
         } else {
-            shared.emit(&m);
+            shared.emit(&m).await;
         }
     }
     // Whole: the paired server's session for this download is ended, and
@@ -919,15 +990,16 @@ async fn finish(
     // stands for it now.
     if m.kind == EntryKind::Track
         && let Some(store) = &shared.store
-        && let Some(kept) = music::kept(store, &m.server, m.item.id())
-        && kept.cached_only()
     {
-        let removed = {
-            let _writing = shared.manifests.lock().await;
-            store.remove(&kept)
-        };
-        if removed.is_ok() {
-            let _ = shared.events.send(DownloadEvent::Removed { key: kept.key });
+        let (store, server, id) = (store.clone(), m.server.clone(), m.item.id().clone());
+        let removed = shared
+            .writing(move || {
+                let kept = music::kept(&store, &server, &id).filter(Manifest::cached_only)?;
+                Some(store.remove(&kept).map(|()| kept.key))
+            })
+            .await;
+        if let Ok(Some(Ok(key))) = removed {
+            let _ = shared.events.send(DownloadEvent::Removed { key });
         }
     }
     Ok(Step::Stop)
@@ -974,22 +1046,29 @@ pub(super) async fn sync(shared: &Shared, session: &Session) -> Result<Vec<Synce
     let store = shared.store()?;
     let server = session.server();
     let user_id = session.user().user_id.clone();
-    let mut sending = Vec::new();
-    for m in store.scan() {
-        if m.server == server
-            && let Some(watch) = m.watches.get(&user_id)
-            && watch.pending
-            && let Some(entry) = watch.entry(&m.item)
-        {
-            sending.push((Some(m.key.clone()), entry));
-        }
-    }
-    sending.extend(
-        store
-            .carried(&server, &user_id)
-            .into_iter()
-            .map(|entry| (None, entry)),
-    );
+    let sending = {
+        let (store, server, user_id) = (store.clone(), server.clone(), user_id.clone());
+        on_disk(move || {
+            let mut sending = Vec::new();
+            for m in store.scan() {
+                if m.server == server
+                    && let Some(watch) = m.watches.get(&user_id)
+                    && watch.pending
+                    && let Some(entry) = watch.entry(&m.item)
+                {
+                    sending.push((Some(m.key.clone()), entry));
+                }
+            }
+            sending.extend(
+                store
+                    .carried(&server, &user_id)
+                    .into_iter()
+                    .map(|entry| (None, entry)),
+            );
+            sending
+        })
+        .await?
+    };
     let mut synced = Vec::new();
     for batch in sending.chunks(MAX_ASKED) {
         let request = Request::SyncOfflineWatch {
@@ -1034,11 +1113,15 @@ pub(super) async fn sync(shared: &Shared, session: &Session) -> Result<Vec<Synce
                         .await;
                 }
                 None => {
-                    let _writing = shared.manifests.lock().await;
-                    let mut carried = store.carried(&server, &user_id);
-                    carried.retain(|c| !(c.id == entry.id && c.at == entry.at));
-                    store
-                        .set_carried(&server, &user_id, &carried)
+                    let (store, server, user_id) = (store.clone(), server.clone(), user_id.clone());
+                    let (id, at) = (entry.id.clone(), entry.at);
+                    shared
+                        .writing(move || {
+                            let mut carried = store.carried(&server, &user_id);
+                            carried.retain(|c| !(c.id == id && c.at == at));
+                            store.set_carried(&server, &user_id, &carried)
+                        })
+                        .await?
                         .map_err(disk)?;
                 }
             }

@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use super::addons::{self, AddonKind, AddonState, DownloadAddon};
 use super::music;
-use super::{DownloadPhase, DownloadState, Downloads, LocalDownload, Shared};
+use super::store::Store;
+use super::{DownloadPhase, DownloadState, Downloads, LocalDownload, Shared, on_disk};
 use crate::SdkError;
 
 /// How long after one background refresh the next is worth asking for
@@ -40,9 +41,11 @@ pub struct RefreshMissed {
 
 /// The servers and users with a watch, play or like here not sent yet.
 fn to_send(shared: &Shared) -> Vec<(String, String)> {
-    let Some(store) = &shared.store else {
-        return Vec::new();
-    };
+    shared.store.as_ref().map(to_send_in).unwrap_or_default()
+}
+
+/// [`to_send`], from `store`.
+fn to_send_in(store: &Store) -> Vec<(String, String)> {
     let mut users = store.carried_users();
     users.extend(music::plays_to_send(store));
     users.sort();
@@ -77,9 +80,14 @@ impl Downloads {
     /// password typed is missed.
     pub async fn refresh_all(&self) -> Result<RefreshReport, SdkError> {
         let shared = self.shared();
-        shared.store()?;
-        let mut users = to_send(shared);
-        users.extend(following(shared));
+        let store = shared.store()?.clone();
+        // Read on the blocking pool.
+        let mut users = on_disk(move || {
+            let mut users = to_send_in(&store);
+            users.extend(music::following(&store));
+            users
+        })
+        .await?;
         users.sort();
         users.dedup();
         let mut report = RefreshReport::default();

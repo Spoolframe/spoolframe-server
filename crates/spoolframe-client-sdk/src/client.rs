@@ -575,7 +575,7 @@ impl Client {
                 library_events: tokio::sync::broadcast::channel(16).0,
                 profile_events: tokio::sync::broadcast::channel(16).0,
                 watch_events: tokio::sync::broadcast::channel(64).0,
-                downloads: crate::downloads::Shared::new(downloads_dir),
+                downloads: crate::downloads::Shared::open(downloads_dir).await,
                 catalog: catalog_cache.map(|config| {
                     crate::catalog_cache::CatalogCache::new(
                         tokio::runtime::Handle::current(),

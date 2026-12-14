@@ -562,12 +562,7 @@ impl Downloads {
         (m.show, m.season) = manager::parents(session, &detail.item).await;
         manager::take(&mut m, info);
         m.artwork = manager::fetch_artwork(session, store, &m, &mut HashMap::new()).await;
-        {
-            let _writing = shared.manifests.lock().await;
-            store.write(&m).map_err(disk)?;
-        }
-        shared.emit(&m);
-        shared.wake.notify_one();
+        let m = shared.commit_new(m).await?;
         Ok(shared.view(&m))
     }
 
@@ -898,7 +893,7 @@ impl Downloads {
 
     async fn watched(&self, key: &str, change: WatchChange) -> Result<LocalDownload, SdkError> {
         let shared = self.shared();
-        let user_id = shared.acting(&self.find(key)?);
+        let user_id = shared.acting(&self.find_now(key).await?);
         let m = shared.record_watch(key, &user_id, change).await?;
         shared.want_sync(&m.server, &user_id);
         Ok(shared.view(&m))
@@ -999,7 +994,7 @@ async fn release_claimed(
     if removed {
         let _ = shared.events.send(DownloadEvent::Removed { key });
     } else {
-        shared.emit(&m);
+        shared.emit(&m).await;
         // Handed to another user ([`Store::release`]): the manager
         // prepares it again as them.
         shared.wake.notify_one();
@@ -1042,11 +1037,10 @@ async fn let_go_claimed(
     // written, meanwhile. One gone already was removed; one that cannot
     // be read is an error, as its file may still be there.
     let names = shared.names_on(&m.server);
-    let _writing = shared.manifests.lock().await;
     let (on_disk, read, hold) = (store.clone(), m.clone(), hold.clone());
-    let released = tokio::task::spawn_blocking(move || on_disk.release_now(&read, &hold, &names))
-        .await
-        .map_err(|e| SdkError::Downloads(e.to_string()))?
+    let released = shared
+        .writing(move || on_disk.release_now(&read, &hold, &names))
+        .await?
         .map_err(disk)?;
     Ok(released.unwrap_or((true, m)))
 }
@@ -1098,8 +1092,11 @@ pub(crate) struct Shared {
     sync_wanted: Mutex<HashSet<(EndpointId, String)>>,
     /// [`Downloads::set_free_space`].
     free_space: Mutex<Option<u64>>,
-    /// [`Downloads::settings`], once read.
-    settings: Mutex<Option<DownloadSettings>>,
+    /// [`Downloads::settings`], read as the directory opened.
+    settings: Mutex<DownloadSettings>,
+    /// Held across each [`Downloads::set_settings`]: one change at a
+    /// time, so the file and the settings in force end the same.
+    settings_change: tokio::sync::Mutex<()>,
     /// [`Downloads::set_network`].
     network: Mutex<NetworkKind>,
     /// Followed music downloads to ask about again while connected.
@@ -1126,13 +1123,42 @@ pub(crate) struct Shared {
     playlist_reader: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
+/// The downloads directory at `dir` opened: the older layout moved, the
+/// downloads under way and the settings read. Blocking: on the blocking
+/// pool ([`Shared::open`]), or a test's thread.
+fn open_store(dir: PathBuf) -> (Store, DownloadSettings) {
+    let store = Store::new(dir);
+    store.migrate();
+    let settings = store::read_json(&store.settings_path());
+    (store, settings)
+}
+
 impl Shared {
+    /// The downloads of a client opening, with `dir` their directory:
+    /// read on the blocking pool, as a large one takes a while.
+    pub(crate) async fn open(dir: Option<PathBuf>) -> Arc<Self> {
+        let opened = match dir {
+            Some(dir) => match tokio::task::spawn_blocking(move || open_store(dir)).await {
+                Ok(opened) => Some(opened),
+                Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                Err(e) => panic!("the downloads directory was not opened: {e}"),
+            },
+            None => None,
+        };
+        Self::with(opened)
+    }
+
+    /// [`Shared::open`], on this thread.
+    #[cfg(test)]
     pub(crate) fn new(dir: Option<PathBuf>) -> Arc<Self> {
-        let store = dir.map(|dir| {
-            let store = Store::new(dir);
-            store.migrate();
-            store
-        });
+        Self::with(dir.map(open_store))
+    }
+
+    fn with(opened: Option<(Store, DownloadSettings)>) -> Arc<Self> {
+        let (store, settings) = match opened {
+            Some((store, settings)) => (Some(store), settings),
+            None => (None, DownloadSettings::default()),
+        };
         let dbs = store.as_ref().map(|store| {
             let dbs = local_db::Dbs::start(store.clone());
             // Weak: the databases' thread holds the store, and so this.
@@ -1161,7 +1187,8 @@ impl Shared {
             received: Mutex::default(),
             sync_wanted: Mutex::default(),
             free_space: Mutex::default(),
-            settings: Mutex::default(),
+            settings: Mutex::new(settings),
+            settings_change: tokio::sync::Mutex::default(),
             network: Mutex::default(),
             follow_due: Mutex::default(),
             follow_wake: Notify::new(),
@@ -1341,18 +1368,50 @@ impl Shared {
             .ok_or_else(|| SdkError::NotFound(format!("download {key}")))?;
         let before = m.clone();
         change(&mut m)?;
-        let m = tokio::task::spawn_blocking(move || {
+        let m = on_disk(move || {
             let _writing = writing;
             // Indexed again only when something it is found by changed.
             store
                 .write_with(&m, store::searchable_changed(&before, &m))
                 .map(|()| m)
         })
-        .await
-        .map_err(|e| SdkError::Downloads(e.to_string()))?
+        .await?
         .map_err(disk)?;
-        self.emit(&m);
+        self.emit(&m).await;
         Ok(m)
+    }
+
+    /// New download `m` written, told, and the manager woken for it,
+    /// all in one task: a start the app gives up on once `m` may be
+    /// written still wakes the manager, which may have used the wake it
+    /// had before (a download left queued until something else woke it).
+    async fn commit_new(self: &Arc<Self>, m: Manifest) -> Result<Manifest, SdkError> {
+        let (shared, on_disk) = (self.clone(), self.store()?.clone());
+        to_the_end(async move {
+            let m = shared
+                .writing(move || on_disk.write(&m).map(|()| m))
+                .await?
+                .map_err(disk)?;
+            shared.emit(&m).await;
+            shared.wake.notify_one();
+            Ok(m)
+        })
+        .await
+    }
+
+    /// `work` on the blocking pool under the manifests' lock, which goes
+    /// with it: a caller that stops waiting does not let another writer
+    /// in before it is done.
+    async fn writing<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, SdkError> {
+        let writing = self.manifests.clone().lock_owned().await;
+        on_disk(move || {
+            let _writing = writing;
+            work()
+        })
+        .await
     }
 
     /// Let go of `hold` on download `key` alone, if something else still
@@ -1367,32 +1426,30 @@ impl Shared {
     async fn let_go_alone(&self, key: &str, hold: &Hold) -> Result<bool, SdkError> {
         let store = self.store()?.clone();
         let m = {
-            let _writing = self.manifests.lock().await;
             // Read, decided and written on the blocking pool, under the
-            // manifests' lock all the same: the write syncs to disk.
+            // manifests' lock, which goes with the work.
             let (key, hold) = (key.to_owned(), hold.clone());
-            let let_go = tokio::task::spawn_blocking(move || {
-                let Some(mut m) = store.find(&key) else {
-                    return Ok(None);
-                };
-                let before = m.clone();
-                m.holds.retain(|h| h != &hold);
-                if m.holds.is_empty() || store::next_fetcher(&m).is_some() {
-                    return Ok(None);
-                }
-                store.write_with(&m, store::searchable_changed(&before, &m))?;
-                Ok(Some(m))
-            });
-            let let_go = let_go
-                .await
-                .map_err(|e| SdkError::Downloads(e.to_string()))?
+            let let_go = self
+                .writing(move || {
+                    let Some(mut m) = store.find(&key) else {
+                        return Ok(None);
+                    };
+                    let before = m.clone();
+                    m.holds.retain(|h| h != &hold);
+                    if m.holds.is_empty() || store::next_fetcher(&m).is_some() {
+                        return Ok(None);
+                    }
+                    store.write_with(&m, store::searchable_changed(&before, &m))?;
+                    Ok(Some(m))
+                })
+                .await?
                 .map_err(disk)?;
             let Some(m) = let_go else {
                 return Ok(false);
             };
             m
         };
-        self.emit(&m);
+        self.emit(&m).await;
         Ok(true)
     }
 
@@ -1410,13 +1467,14 @@ impl Shared {
             .collect()
     }
 
-    /// Tell `m` changed, if the active profile may see it.
-    fn emit(&self, m: &Manifest) {
+    /// Tell `m` changed, if the active profile may see it; a track, to
+    /// each music download that holds it too.
+    async fn emit(&self, m: &Manifest) {
         if self.shown(m).is_ok() {
             let _ = self.events.send(DownloadEvent::Changed(self.view(m)));
         }
         if m.kind == EntryKind::Track {
-            self.emit_music(m);
+            self.emit_music(m).await;
         }
     }
 
@@ -1525,18 +1583,37 @@ impl Shared {
         }
     }
 
-    /// Free bytes in the downloads directory.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: transferring (downloads/manager.rs) calls it"
-    )]
+    /// Free bytes in the downloads directory, for [`Downloads::space`].
     fn available(&self, store: &Store) -> Result<u64, SdkError> {
+        // Copied out first: the lock is not held while the file system
+        // is asked, which a transfer's `available_now` waits on.
+        let set = *self.free_space.lock();
+        match set {
+            Some(available) => Ok(available),
+            None => free_at(store.root()),
+        }
+    }
+
+    /// [`Shared::available`], the file system asked on the blocking pool:
+    /// for a transfer about to start.
+    async fn available_now(&self, store: &Store) -> Result<u64, SdkError> {
         if let Some(available) = *self.free_space.lock() {
             return Ok(available);
         }
-        std::fs::create_dir_all(store.root()).map_err(disk)?;
-        space::available(store.root()).map_err(disk)
+        let root = store.root().to_path_buf();
+        on_disk(move || free_at(&root)).await?
     }
+}
+
+/// The file system's free bytes where the downloads directory `root` is,
+/// made if it is not there.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "on a blocking thread: inside spawn_blocking (Shared::available_now), or Downloads::space on the app's thread"
+)]
+fn free_at(root: &std::path::Path) -> Result<u64, SdkError> {
+    std::fs::create_dir_all(root).map_err(disk)?;
+    space::available(root).map_err(disk)
 }
 
 /// The note of a download under way while the device is on a mobile
@@ -1551,9 +1628,29 @@ fn disk(e: std::io::Error) -> SdkError {
 /// [`Store::find`] of `key`, read on the blocking pool.
 async fn find_blocking(store: &Store, key: &str) -> Result<Option<Manifest>, SdkError> {
     let (store, key) = (store.clone(), key.to_owned());
-    tokio::task::spawn_blocking(move || store.find(&key))
-        .await
-        .map_err(|e| SdkError::Downloads(e.to_string()))
+    on_disk(move || store.find(&key)).await
+}
+
+/// `work` on the blocking pool, awaited: the downloads directory's reads
+/// and writes wait on the disk, which no async thread may (MAINTAINER.md,
+/// Blocking I/O). A caller that stops waiting does not stop it. A panic
+/// in it goes on here, as if it had been this caller's; an error only
+/// when the runtime shuts down, which cancels it.
+async fn on_disk<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, SdkError> {
+    joined(tokio::task::spawn_blocking(move || Ok(work()))).await
+}
+
+/// `work` run to its end in a task of its own, in the caller's span, and
+/// awaited: an app that stops waiting does not cut it off between what
+/// it writes and what it tells, or wakes, for it. A panic in it goes on
+/// here.
+async fn to_the_end<T: Send + 'static>(
+    work: impl std::future::Future<Output = Result<T, SdkError>> + Send + 'static,
+) -> Result<T, SdkError> {
+    use tracing::Instrument as _;
+    joined(tokio::spawn(work.in_current_span())).await
 }
 
 /// What `task` returned, awaited: its panic goes on here, as if it had

@@ -19,7 +19,7 @@ static WRITES: AtomicU64 = AtomicU64::new(0);
 /// directory is made if it is not there.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: subtitle (downloads/addons.rs) calls it"
+    reason = "called only on a blocking thread: inside spawn_blocking (the downloads' on_disk and writing, Bridge's for FileStorage), or on the offline-db thread (playlist covers)"
 )]
 pub fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = parent(path);
@@ -103,7 +103,7 @@ fn parent(path: &Path) -> &Path {
 /// Make the renames, removals and new directories in `dir` durable.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: write (storage/files.rs) calls it"
+    reason = "called only on a blocking thread: by write and remove, and FileStorage::new on the app's own thread"
 )]
 pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
     fs::File::open(dir)?.sync_all()

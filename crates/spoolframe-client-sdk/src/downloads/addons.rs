@@ -29,7 +29,7 @@ use spoolframe_types::{Container, MediaId};
 use super::manager::{self, Step};
 use super::store::{EntryKind, Manifest, Store};
 use super::writer::{BlockWriter, Unfinished};
-use super::{DownloadPhase, Downloads, LocalDownload, Shared, disk};
+use super::{DownloadPhase, Downloads, LocalDownload, Shared, disk, find_blocking, on_disk};
 use crate::gate::{DownloadAddons, On};
 use crate::{SdkError, Session};
 
@@ -295,7 +295,7 @@ impl Downloads {
     ) -> Result<LocalDownload, SdkError> {
         let shared = self.shared();
         let store = shared.store()?;
-        let m = self.find(key)?;
+        let m = self.find_now(key).await?;
         let user = &session.session().user().user_id;
         if m.kind == EntryKind::Track {
             return Err(SdkError::InvalidInput(format!(
@@ -354,7 +354,7 @@ impl Downloads {
             settle_subtitle(shared, store, &m, place, fetched).await?;
         }
         drop(fetching);
-        Ok(shared.view(&store.find(key).unwrap_or(m)))
+        Ok(shared.view(&find_blocking(store, key).await?.unwrap_or(m)))
     }
 }
 
@@ -446,15 +446,19 @@ async fn settle_subtitle(
             Ok(())
         })
         .await;
-    if let Err(SdkError::NotFound(_)) = &updated
-        && store.find(&m.key).is_none()
-    {
-        // Deleted while it was fetched: what was written goes too.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "BLOCKING-ON-ASYNC: async settle_subtitle (downloads/addons.rs) calls it"
-        )]
-        let _ = std::fs::remove_dir_all(store.dir(m));
+    if let Err(SdkError::NotFound(_)) = &updated {
+        let (store, key, dir) = (store.clone(), m.key.clone(), store.dir(m));
+        let _ = on_disk(move || {
+            if store.find(&key).is_none() {
+                // Deleted while it was fetched: what was written goes too.
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "inside spawn_blocking (settle_subtitle)"
+                )]
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        })
+        .await;
     }
     updated.map(|_| ())
 }
@@ -470,11 +474,17 @@ async fn subtitle(
 ) -> Result<String, SdkError> {
     let text = session.read_track_subtitle(id, place).await?;
     let path = DownloadAddon::file(AddonKind::Subtitle, place, AddonFormat::WebVtt);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: async subtitle (downloads/addons.rs) calls it"
-    )]
-    crate::storage::files::write(&store.dir(m).join(&path), text.as_bytes()).map_err(disk)?;
+    let to = store.dir(m).join(&path);
+    on_disk(move || {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "inside spawn_blocking (addons::subtitle)"
+        )]
+        let written = crate::storage::files::write(&to, text.as_bytes());
+        written
+    })
+    .await?
+    .map_err(disk)?;
     Ok(path)
 }
 
@@ -666,17 +676,15 @@ async fn transferring(
     let to = store.dir(m).join(&path);
     // Its bytes until it is whole: `addons/audio-<place>.part`.
     let part = to.with_extension("part");
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: async transferring (downloads/addons.rs) calls it"
-    )]
-    std::fs::create_dir_all(to.parent().expect("under the download's directory")).map_err(disk)?;
+    tokio::fs::create_dir_all(to.parent().expect("under the download's directory"))
+        .await
+        .map_err(disk)?;
     let mut writer = BlockWriter::open(&part, size, addon.addon.received)
         .await
         .map_err(disk)?;
     let needed = (size - writer.contiguous()).saturating_add(manager::HEADROOM);
     if let Some(DownloadPhase::Failed { reason, cause }) =
-        manager::no_room(needed, shared.available(store)?)
+        manager::no_room(needed, shared.available_now(store).await?)
     {
         fail(shared, &m.key, place, reason, cause).await?;
         return Ok(Step::Continue);
@@ -739,7 +747,7 @@ async fn transferring(
             writer.sync().await.map_err(disk)?;
             save(writer.contiguous()).await?;
         } else {
-            shared.emit(m);
+            shared.emit(m).await;
         }
     }
     match writer.finish(&to, Some(&sha256)).await {

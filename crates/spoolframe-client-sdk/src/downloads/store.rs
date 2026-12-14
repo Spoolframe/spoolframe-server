@@ -523,7 +523,7 @@ impl Store {
     /// logged.
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: async code calls this without spawn_blocking"
+        reason = "called only inside spawn_blocking (Shared::open), or on a test's thread (Shared::new)"
     )]
     pub fn migrate(&self) {
         self.rescan();
@@ -576,17 +576,19 @@ impl Store {
     /// under way, which it does not.
     pub fn rescan(&self) {
         *self.items.lock() = None;
-        *self.active.lock() = None;
-        // Read again now, as the store opens (`migrate` rescans first):
-        // the running count ([`Store::running`]) is never read from the
-        // disk by its caller, an app's UI thread among them.
-        self.change_active(|_| ());
+        // Read again now, as the store opens (`migrate` rescans first),
+        // under one lock: the downloads under way are never read from the
+        // disk by another caller (the manager's task, the running count an
+        // app's UI thread reads), as they are never found unread.
+        let mut active = self.active.lock();
+        *active = None;
+        self.change_held(&mut active, |_| ());
     }
 
     /// The listing directories as they are now ([`Index::stamp`]).
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: async code calls this without spawn_blocking"
+        reason = "called only by of_item: on the offline-db thread (Local::reindex), or a sync call of the app's (Downloads::list_of)"
     )]
     fn stamp(&self) -> Stamp {
         let mut dirs = vec![self.root.clone()];
@@ -628,7 +630,7 @@ impl Store {
     /// Move one file of the older per-user layout from `old`.
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: migrate (downloads/store.rs) calls it"
+        reason = "called only by migrate, inside spawn_blocking (Shared::open)"
     )]
     fn migrate_one(&self, old: &Path) -> std::io::Result<()> {
         let Some(mut m) = read_manifest(&old.join(MANIFEST))? else {
@@ -735,9 +737,19 @@ impl Store {
     /// Look at or change the downloads under way, then send their count
     /// ([`Store::running`]) if it moved. They are read from the disk if
     /// not held, while the lock is held: a write meanwhile notes itself
-    /// after this, not before.
+    /// after this, not before. Held from the store's opening on
+    /// ([`Store::rescan`]), so the disk is read only there.
     fn change_active<T>(&self, change: impl FnOnce(&mut Active) -> T) -> T {
         let mut active = self.active.lock();
+        self.change_held(&mut active, change)
+    }
+
+    /// [`Store::change_active`], its lock held already.
+    fn change_held<T>(
+        &self,
+        active: &mut Option<Active>,
+        change: impl FnOnce(&mut Active) -> T,
+    ) -> T {
         let active = active.get_or_insert_with(|| {
             self.scan()
                 .into_iter()
@@ -784,7 +796,7 @@ impl Store {
     /// tracks are not among them.
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: async code calls this without spawn_blocking"
+        reason = "on the offline-db thread (Local::reindex), or a sync call of the app's (Downloads::list_of)"
     )]
     pub fn of_item(&self, id: &MediaId) -> Vec<Manifest> {
         let dirs: Vec<PathBuf> = {
@@ -1016,7 +1028,7 @@ impl Store {
     /// sent yet, is kept for the next sync.
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: async code calls this without spawn_blocking"
+        reason = "called only inside spawn_blocking (release_now; manager's transferring and finish, through writing)"
     )]
     pub fn remove(&self, m: &Manifest) -> std::io::Result<()> {
         for (user_id, watch) in &m.watches {
@@ -1052,7 +1064,7 @@ impl Store {
     /// The offline watch entries of deleted downloads not sent yet.
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: sync (downloads/manager.rs) calls it"
+        reason = "called only inside spawn_blocking (Store::remove's callers; manager::sync, through on_disk and writing)"
     )]
     pub fn carried(&self, server: &str, user_id: &str) -> Vec<OfflineWatch> {
         let path = self.user_dir(server, user_id).join(CARRIED);
@@ -1067,7 +1079,7 @@ impl Store {
 
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: sync (downloads/manager.rs) calls it"
+        reason = "called only inside spawn_blocking (Store::remove's callers; manager::sync, through writing)"
     )]
     pub fn set_carried(
         &self,
@@ -1089,7 +1101,7 @@ impl Store {
     /// downloads.
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: run (downloads/manager.rs) calls it"
+        reason = "inside spawn_blocking (manager::run, refresh_all), or a sync call of the app's (needs_refresh, refresh_hint)"
     )]
     pub fn carried_users(&self) -> Vec<(String, String)> {
         let mut users = Vec::new();
@@ -1147,7 +1159,7 @@ impl Store {
     /// own.
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: users_with_db (downloads/local_db.rs) calls it"
+        reason = "on a blocking thread: inside spawn_blocking (the downloads' on_disk and writing), on the offline-db thread, or a sync call of the app's (Downloads::list and the like)"
     )]
     pub fn users_with(&self, name: &str) -> Vec<(String, String)> {
         let mut users = Vec::new();
@@ -1172,7 +1184,7 @@ impl Store {
         // Every entry, files too: `read_dir` gives directories alone.
         #[expect(
             clippy::disallowed_methods,
-            reason = "BLOCKING-ON-ASYNC: used (downloads/store.rs) calls it"
+            reason = "called only by used, from Downloads::space, a sync call of the app's"
         )]
         fn walk(dir: &Path) -> u64 {
             let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1198,7 +1210,7 @@ pub(crate) const OFFLINE_PLAYS_FILE: &str = OFFLINE_PLAYS;
 /// read (said so in the log).
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: start_music (downloads/music.rs) calls it"
+    reason = "on a blocking thread: inside spawn_blocking (the downloads' on_disk and writing), on the offline-db thread, or a sync call of the app's (Downloads::list and the like)"
 )]
 pub(crate) fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
     match std::fs::read(path) {
@@ -1214,7 +1226,7 @@ pub(crate) fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -
 /// ([`files::write`]).
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: start_music (downloads/music.rs) calls it"
+    reason = "called only inside spawn_blocking (the downloads' on_disk and writing; Store::write's callers)"
 )]
 pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     files::write(
@@ -1226,7 +1238,7 @@ pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Resul
 /// [`write_json`] on one line, with no spaces.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: set_carried (downloads/store.rs) calls it"
+    reason = "called only by set_carried, inside spawn_blocking"
 )]
 fn write_json_compact<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     files::write(
@@ -1285,7 +1297,7 @@ fn user_dirs(server: &Path) -> Vec<PathBuf> {
 /// The directories in `dir`; none if it cannot be read.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: migrate (downloads/store.rs) calls it"
+    reason = "on a blocking thread: inside spawn_blocking (the downloads' on_disk and writing), on the offline-db thread, or a sync call of the app's (Downloads::list and the like)"
 )]
 fn read_dir(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1302,7 +1314,7 @@ fn read_dir(dir: &Path) -> Vec<PathBuf> {
 /// build does not read (a newer version, an unknown kind).
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: downloads (downloads/store.rs) calls it"
+    reason = "on a blocking thread: inside spawn_blocking (the downloads' on_disk and writing), on the offline-db thread, or a sync call of the app's (Downloads::list and the like)"
 )]
 fn read_manifest(path: &Path) -> std::io::Result<Option<Manifest>> {
     let bytes = match std::fs::read(path) {
@@ -1334,9 +1346,12 @@ fn read_manifest(path: &Path) -> std::io::Result<Option<Manifest>> {
 /// is gigabytes.
 pub(crate) async fn sha256_file(path: &Path) -> std::io::Result<String> {
     let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || sha256_of(&path))
-        .await
-        .map_err(std::io::Error::other)?
+    match tokio::task::spawn_blocking(move || sha256_of(&path)).await {
+        Ok(sum) => sum,
+        // A panic in it is this caller's, as on_disk's are.
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => Err(std::io::Error::other(e)),
+    }
 }
 
 /// `path`'s SHA-256, as 64 hex digits.
