@@ -231,6 +231,52 @@ pub(crate) struct Manifest {
     pub addons: Vec<super::addons::StoredAddon>,
 }
 
+/// Who fetches what is left of `m` once its fetching user no longer
+/// holds it and another user does: `None` while its fetcher holds it, or
+/// with no user's hold left. A finished one too: its audio add-ons are
+/// fetched as its fetcher, now or when added later.
+pub(super) fn next_fetcher(m: &Manifest) -> Option<String> {
+    if m.holds.is_empty() || m.held_by(&m.user_id) {
+        return None;
+    }
+    m.holds.iter().find_map(|h| h.user.clone())
+}
+
+/// `m` is fetched as `next`, named `name` here, from now on. The
+/// server's downloads are per user: the departed fetcher's ids go, the
+/// film's and its add-ons' not here yet. What was under way is prepared
+/// anew as `next`; one paused or failed stays so until it is resumed or
+/// retried, and one finished stays finished. With no name known for
+/// `next` here, none is shown rather than the departed fetcher's.
+fn hand_on(m: &mut Manifest, next: String, name: Option<String>) {
+    use super::{AddonKind, AddonState};
+    use spoolframe_protocol::downloads::DownloadState;
+    m.user_id = next;
+    m.username = name.unwrap_or_default();
+    m.id = None;
+    if m.phase.is_active() {
+        m.phase = DownloadPhase::Preparing {
+            server: DownloadState::Waiting,
+        };
+    }
+    for a in m.addons.iter_mut() {
+        if a.addon.state == AddonState::Ready {
+            continue;
+        }
+        a.id = None;
+        // Only an audio add-on is the manager's to prepare: a subtitle
+        // cut off while it came stays as it is, shown as failed, for
+        // `add_tracks` to try again.
+        if a.addon.kind == AddonKind::Audio
+            && matches!(a.addon.state, AddonState::Transferring { .. })
+        {
+            a.addon.state = AddonState::Preparing {
+                server: DownloadState::Waiting,
+            };
+        }
+    }
+}
+
 /// What the offline search index holds of an entry may differ between
 /// `before` and `after`: finished or not, who holds it, what it is of,
 /// and its file. A move of its place, its plays or an add-on's progress
@@ -887,10 +933,13 @@ impl Store {
     /// is now. `None` when it is gone already. A manifest there that
     /// cannot be read (broken, or a newer build's) is an error, not gone:
     /// its file and other holds may still be there.
+    /// `names` are the usernames of users known here, by id: the next
+    /// fetcher's, if it is handed on ([`Store::release_naming`]).
     pub fn release_now(
         &self,
         m: &Manifest,
         hold: &Hold,
+        names: &HashMap<String, String>,
     ) -> std::io::Result<Option<(bool, Manifest)>> {
         let path = self.dir(m).join(MANIFEST);
         let Some(mut now) = read_manifest(&path)? else {
@@ -902,28 +951,33 @@ impl Store {
             }
             return Ok(None);
         };
-        let gone = self.release(&mut now, hold)?;
+        let gone = self.release_naming(&mut now, hold, names)?;
         Ok(Some((gone, now)))
     }
 
     /// Let go of `hold` on `m`: with nothing left holding it, it is taken
     /// off the disk ([`Store::remove`]) and this is true; else the
     /// manifest is written with the holds left.
+    #[cfg(test)]
     pub fn release(&self, m: &mut Manifest, hold: &Hold) -> std::io::Result<bool> {
+        self.release_naming(m, hold, &HashMap::new())
+    }
+
+    /// [`Store::release`], the next fetcher, if it is handed on, named
+    /// from `names` (usernames by user id).
+    pub fn release_naming(
+        &self,
+        m: &mut Manifest,
+        hold: &Hold,
+        names: &HashMap<String, String>,
+    ) -> std::io::Result<bool> {
         m.holds.retain(|h| h != hold);
         // The user whose session fetches it let go, and others hold it
         // still: one of them fetches what is left, from the start of
         // their own preparation (the server's download is per user).
-        if !m.holds.is_empty()
-            && !m.held_by(&m.user_id)
-            && !matches!(m.phase, DownloadPhase::Done)
-            && let Some(next) = m.holds.iter().find_map(|h| h.user.clone())
-        {
-            m.user_id = next;
-            m.id = None;
-            m.phase = DownloadPhase::Preparing {
-                server: spoolframe_protocol::downloads::DownloadState::Waiting,
-            };
+        if let Some(next) = next_fetcher(m) {
+            let name = names.get(&next).cloned();
+            hand_on(m, next, name);
         }
         if m.holds.is_empty() {
             self.remove(m)?;
@@ -1666,7 +1720,8 @@ pub(crate) mod tests {
         assert!(matches!(m.phase, DownloadPhase::Preparing { .. }));
     }
 
-    /// A finished file stays as it is when its fetcher lets go.
+    /// A finished file stays as it is when its fetcher lets go, not
+    /// fetched again; the next holder fetches its add-ons from now on.
     #[test]
     fn a_finished_file_is_not_fetched_again_for_another_user() {
         let store = store("handoff-done");
@@ -1680,8 +1735,10 @@ pub(crate) mod tests {
                 .unwrap()
         );
         let m = store.find("ab12").unwrap();
-        assert_eq!(m.phase, DownloadPhase::Done);
-        assert_eq!(m.user_id, "local:0f3a");
+        assert_eq!(
+            (m.phase, m.user_id.as_str()),
+            (DownloadPhase::Done, "local:bob")
+        );
     }
 
     /// Who may see a file: whoever holds it, and every profile for one

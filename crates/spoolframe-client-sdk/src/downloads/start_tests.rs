@@ -230,9 +230,7 @@ async fn a_profile_locked_while_a_start_waits_gets_no_file() {
         }
     });
     // The start, run up to its first wait: past its check on entry.
-    for _ in 0..10 {
-        tokio::task::yield_now().await;
-    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
     downloads.set_profile(&session.server(), "local:bob");
     downloads.set_profile(&session.server(), ALICE);
     assert!(downloads.profile_locked());
@@ -272,6 +270,46 @@ async fn a_locked_profile_starting_music_gets_no_files() {
     assert!(
         matches!(started, Err(SdkError::ProfileLocked)),
         "{started:?}"
+    );
+    client.close().await;
+}
+
+/// Codex review of 0.21.3: alice starts her own film again, and while
+/// the server is asked she lets go of it and bob keeps it. It is not hers
+/// any more: taken on again only as anyone's is, with the server's word,
+/// which this server never gives.
+#[tokio::test]
+async fn a_download_let_go_of_while_its_start_waits_is_not_taken_back_unasked() {
+    let client = client("let-go").await;
+    let session = alice(&client);
+    let m = film(&session);
+    let shared = client.inner.downloads.clone();
+    let store = shared.store().unwrap();
+    store.write(&m).unwrap();
+    let downloads = client.downloads();
+    let writing = shared.manifests.lock().await;
+    let starting = tokio::spawn({
+        let (downloads, session, id) = (downloads.clone(), session.clone(), m.item.id().clone());
+        async move {
+            downloads
+                .start(&session, &id, DownloadSource::Original, DownloadTracks::All)
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut now = store.find(&m.key).unwrap();
+    now.holds = vec![Hold::download("local:bob")];
+    store.write(&now).unwrap();
+    drop(writing);
+    let started = tokio::time::timeout(Duration::from_secs(60), starting)
+        .await
+        .unwrap()
+        .unwrap();
+    let left = store.find(&m.key).unwrap();
+    assert!(
+        started.is_err() && !left.held_by(ALICE),
+        "{started:?}, holds {:?}",
+        left.holds
     );
     client.close().await;
 }

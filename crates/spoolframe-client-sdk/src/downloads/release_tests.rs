@@ -89,8 +89,14 @@ async fn a_delete_its_caller_stops_waiting_for_finishes_under_its_claim() {
         let mut deleting = std::pin::pin!(downloads.delete(&key));
         assert!((&mut deleting).now_or_never().is_none());
     }
-    // The delete's own task, run up to the manifests' lock.
-    tokio::task::yield_now().await;
+    // The delete's own task, run up to the manifests' lock (past its
+    // read of the manifest, on the blocking pool), where it finds nothing
+    // else holds the film; then up to the lock again, to write, under the
+    // claim it took between.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    drop(writing);
+    let writing = shared.manifests.lock().await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let claim = shared.claim(&key);
     let claimed_meanwhile = claim.try_lock().is_err();
     drop(writing);
@@ -180,4 +186,230 @@ async fn a_removal_cut_short_goes_after_the_downloads_open_not_while_they_do() {
     shared.close().await;
     assert_eq!((after_open, tomb.exists()), (true, false));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Alice started the film, Bob took it on too, and it is still on its
+/// way: Alice deleting hers hands what is left to Bob, prepared anew as
+/// his, not left to fetch with her session.
+#[tokio::test]
+async fn the_fetcher_letting_go_of_a_shared_unfinished_download_hands_it_on() {
+    let (client, key) = downloaded("hand-on").await;
+    let shared = client.inner.downloads.clone();
+    let store = shared.store().unwrap();
+    let mut m = store.find(&key).unwrap();
+    m.phase = DownloadPhase::Transferring;
+    m.id = Some("alice-s-download".into());
+    m.add_hold(&Hold::download(BOB));
+    store.write(&m).unwrap();
+    client.downloads().delete(&key).await.unwrap();
+    let left = store.find(&key).unwrap();
+    assert_eq!(
+        (
+            left.user_id.as_str(),
+            left.id.as_deref(),
+            left.held_by(ALICE),
+            left.held_by(BOB),
+            // Prepared anew; the manager may have moved it on since (this
+            // test's server is no server, so it fails there).
+            left.phase == DownloadPhase::Transferring,
+        ),
+        (BOB, None, false, true, false),
+        "{left:?}"
+    );
+    client.close().await;
+}
+
+const CAROL: &str = "local:carol";
+
+/// Codex review of 0.21.3: bob, its fetcher, and carol let go of a
+/// finished film at once, each having read the other's hold: the last to
+/// write sees no hold left and takes it off the disk, not left with none.
+#[tokio::test]
+async fn two_holders_letting_go_at_once_leave_no_file_held_by_none() {
+    let (client, key) = downloaded("together").await;
+    let shared = client.inner.downloads.clone();
+    let store = shared.store().unwrap();
+    let mut m = store.find(&key).unwrap();
+    m.holds = vec![Hold::download(BOB), Hold::download(CAROL)];
+    m.user_id = BOB.into();
+    store.write(&m).unwrap();
+    let downloads = client.downloads();
+    let writing = shared.manifests.lock().await;
+    let mut deletes = Vec::new();
+    for user in [BOB, CAROL] {
+        downloads.set_profile("server", user);
+        deletes.push(tokio::spawn({
+            let (downloads, key) = (downloads.clone(), key.clone());
+            async move { downloads.delete(&key).await }
+        }));
+        // Each delete run up to the manifests' lock, past what it read.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    drop(writing);
+    for delete in deletes {
+        delete.await.unwrap().unwrap();
+    }
+    let left = store.find(&key);
+    assert!(left.is_none(), "{left:?}");
+    client.close().await;
+}
+
+/// An audio add-on of `m` on its way, prepared on the server as
+/// `server_id`.
+fn audio_on_its_way(server_id: &str) -> addons::StoredAddon {
+    let mut a = addons::StoredAddon::from(DownloadAddon {
+        kind: AddonKind::Audio,
+        place: 1,
+        path: None,
+        format: AddonFormat::M4a,
+        language: None,
+        state: AddonState::Transferring { done_percent: None },
+        received: 0,
+        size: None,
+    });
+    a.id = Some(server_id.into());
+    a
+}
+
+/// Codex review of 0.21.3: the film is here, an audio add-on of it is
+/// still coming as alice's; alice lets go and bob still holds it. The
+/// add-on is bob's to fetch now, prepared anew as his, not left to her
+/// session.
+#[tokio::test]
+async fn the_fetcher_letting_go_of_a_finished_film_hands_its_add_ons_on() {
+    let (client, key) = downloaded("addons-on").await;
+    let shared = client.inner.downloads.clone();
+    let store = shared.store().unwrap();
+    let mut m = store.find(&key).unwrap();
+    m.addons.push(audio_on_its_way("alice-s-addon"));
+    m.add_hold(&Hold::download(BOB));
+    store.write(&m).unwrap();
+    client.downloads().delete(&key).await.unwrap();
+    let left = store.find(&key).unwrap();
+    assert_eq!(
+        (
+            left.user_id.as_str(),
+            left.phase == DownloadPhase::Done,
+            left.addons[0].id.as_deref(),
+            matches!(left.addons[0].addon.state, AddonState::Transferring { .. }),
+        ),
+        (BOB, true, None, false),
+        "{left:?}"
+    );
+    client.close().await;
+}
+
+/// Codex review of 0.21.3: a paused download handed on stays paused: no
+/// one asked for it to go on.
+#[tokio::test]
+async fn a_paused_download_handed_on_stays_paused() {
+    let (client, key) = downloaded("paused-on").await;
+    let shared = client.inner.downloads.clone();
+    let store = shared.store().unwrap();
+    let mut m = store.find(&key).unwrap();
+    m.phase = DownloadPhase::Paused;
+    m.id = Some("alice-s-download".into());
+    m.add_hold(&Hold::download(BOB));
+    store.write(&m).unwrap();
+    client.downloads().delete(&key).await.unwrap();
+    let left = store.find(&key).unwrap();
+    assert_eq!(
+        (
+            left.user_id.as_str(),
+            left.id.as_deref(),
+            left.phase.clone()
+        ),
+        (BOB, None, DownloadPhase::Paused),
+        "{left:?}"
+    );
+    client.close().await;
+}
+
+/// Codex review of 0.21.3: a delete that fails to write leaves the
+/// manager free to move the download again, not told to let go of it for
+/// good.
+#[tokio::test]
+async fn a_delete_that_fails_leaves_the_download_to_the_manager() {
+    let (client, key) = downloaded("failed-stop").await;
+    let shared = client.inner.downloads.clone();
+    let store = shared.store().unwrap();
+    let dir = store.dir(&store.find(&key).unwrap());
+    let writing = shared.manifests.lock().await;
+    let downloads = client.downloads();
+    let mut deleting = std::pin::pin!(downloads.delete(&key));
+    assert!((&mut deleting).now_or_never().is_none());
+    std::fs::write(
+        dir.join("manifest.json"),
+        b"{\"version\": 2, \"kind\": \"film\"",
+    )
+    .unwrap();
+    drop(writing);
+    assert!(deleting.await.is_err());
+    assert!(!shared.should_stop(&key));
+    client.close().await;
+}
+
+/// Codex review of 0.21.3: a subtitle add-on cut off while it came (an
+/// `add_tracks` dropped) is no add-on the manager prepares: handed on,
+/// it stays as it was, shown as failed, not waiting for good.
+#[tokio::test]
+async fn a_subtitle_cut_off_stays_so_when_handed_on() {
+    let (client, key) = downloaded("subtitle-on").await;
+    let shared = client.inner.downloads.clone();
+    let store = shared.store().unwrap();
+    let mut m = store.find(&key).unwrap();
+    let mut subtitle = audio_on_its_way("alice-s-subtitle");
+    subtitle.addon.kind = AddonKind::Subtitle;
+    subtitle.addon.format = AddonFormat::WebVtt;
+    m.addons.push(subtitle);
+    m.add_hold(&Hold::download(BOB));
+    store.write(&m).unwrap();
+    client.downloads().delete(&key).await.unwrap();
+    let left = store.find(&key).unwrap();
+    assert!(
+        matches!(left.addons[0].addon.state, AddonState::Transferring { .. }),
+        "{:?}",
+        left.addons[0]
+    );
+    client.close().await;
+}
+
+/// Codex review of 0.21.3: a finished film handed on to bob is shown as
+/// his, by the name his session here has, not as alice's.
+#[tokio::test]
+async fn a_finished_film_handed_on_is_named_for_its_next_holder() {
+    let (client, key) = downloaded("named-on").await;
+    let shared = client.inner.downloads.clone();
+    let store = shared.store().unwrap();
+    let old = store.find(&key).unwrap();
+    store.remove(&old).unwrap();
+    let bob = Session {
+        client: client.clone(),
+        server: iroh::SecretKey::generate().public(),
+        token: spoolframe_protocol::SessionId("bob-session".into()),
+        user: spoolframe_protocol::UserSummary {
+            user_id: BOB.into(),
+            display_name: "Bob".into(),
+            username: "bob".into(),
+            role: spoolframe_types::Role::Consumer,
+            locked: false,
+            pin: None,
+            portable: Vec::new(),
+        },
+        can_leave: true,
+        remembered: None,
+        password_change_required: Arc::default(),
+    };
+    let mut m = film();
+    m.server = bob.server();
+    m.add_hold(&Hold::download(BOB));
+    store.write(&m).unwrap();
+    shared.session_made(&bob);
+    client.downloads().delete(&m.key).await.unwrap();
+    let left = store.find(&m.key).unwrap();
+    assert_eq!(
+        (left.user_id.as_str(), left.username.as_str()),
+        (BOB, "bob")
+    );
+    client.close().await;
 }

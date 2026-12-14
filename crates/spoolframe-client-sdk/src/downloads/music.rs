@@ -1214,9 +1214,11 @@ pub(super) async fn evict(shared: &Shared, keeping: Option<&str>) -> Result<(), 
         // download may have taken the track on meanwhile. Read and
         // written on the blocking pool.
         let removed = {
+            // Taken on by a profile meanwhile, it is named for them.
+            let names = shared.names_on(&m.server);
             let _writing = shared.manifests.lock().await;
             let on_disk = store.clone();
-            tokio::task::spawn_blocking(move || on_disk.release_now(&m, &Hold::listening()))
+            tokio::task::spawn_blocking(move || on_disk.release_now(&m, &Hold::listening(), &names))
                 .await
                 .map_err(|e| SdkError::Downloads(e.to_string()))?
                 .map_err(disk)?

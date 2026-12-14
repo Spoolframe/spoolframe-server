@@ -247,13 +247,7 @@ async fn failed(shared: &Shared, key: &str, error: SdkError, addons_too: bool) {
     match note {
         Some(note) => {
             tracing::debug!(key, error = %error, "a download waits to try again");
-            {
-                let mut retry = shared.retry_at.lock();
-                let wait = retry
-                    .get(key)
-                    .map_or(FIRST_WAIT, |(_, wait)| (*wait * 2).min(LONGEST_WAIT));
-                retry.insert(key.to_owned(), (tokio::time::Instant::now() + wait, wait));
-            }
+            wait_to_retry(shared, key);
             let _ = shared
                 .update(key, |m| {
                     m.note = Some(note);
@@ -263,7 +257,7 @@ async fn failed(shared: &Shared, key: &str, error: SdkError, addons_too: bool) {
         }
         None => {
             tracing::info!(key, error = %error, "a download failed");
-            let _ = shared
+            let written = shared
                 .update(key, |m| {
                     if m.phase.is_active() {
                         m.phase = DownloadPhase::Failed {
@@ -287,8 +281,25 @@ async fn failed(shared: &Shared, key: &str, error: SdkError, addons_too: bool) {
                     Ok(())
                 })
                 .await;
+            // Not written (the disk full or read-only): it is still under
+            // way on disk, and taken again at once it would fail the same
+            // way, round and round, with the rest waiting behind it.
+            if let Err(e) = written {
+                tracing::warn!(key, error = %e, "a download's failure was not written; it waits to try again");
+                wait_to_retry(shared, key);
+            }
         }
     }
+}
+
+/// Download `key` waits before it is taken again: [`FIRST_WAIT`] the
+/// first time, twice as long each time after, up to [`LONGEST_WAIT`].
+fn wait_to_retry(shared: &Shared, key: &str) {
+    let mut retry = shared.retry_at.lock();
+    let wait = retry
+        .get(key)
+        .map_or(FIRST_WAIT, |(_, wait)| (*wait * 2).min(LONGEST_WAIT));
+    retry.insert(key.to_owned(), (tokio::time::Instant::now() + wait, wait));
 }
 
 /// Whether a download (or an add-on) that met `error` waits and tries
@@ -1147,6 +1158,39 @@ mod tests {
             ),
             (false, true, DownloadPhase::Done)
         );
+    }
+
+    /// A download fails, and its failure cannot be written either (the
+    /// disk full or read-only): the manager waits before taking it again,
+    /// rather than taking it at once, round and round, with the rest left
+    /// waiting behind it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failure_that_cannot_be_written_waits_to_try_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("sf-sdk-unwritten-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shared = Shared::new(Some(dir.clone()));
+        let store = shared.store().unwrap();
+        let m = crate::downloads::store::tests::manifest("cd34", 1);
+        assert!(m.phase.is_active());
+        store.write(&m).unwrap();
+        let entry = store.dir(&m);
+        let writable = std::fs::metadata(&entry).unwrap().permissions();
+        std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let written = store.write(&m).is_ok();
+        failed(
+            &shared,
+            "cd34",
+            SdkError::NotPinned("server-key".into()),
+            false,
+        )
+        .await;
+        let taken_again = matches!(next(&shared), Next::Drive(key) if key == "cd34");
+        std::fs::set_permissions(&entry, writable).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!written, "the entry's directory took a write");
+        assert!(!taken_again, "taken again at once");
     }
 
     /// A picture kept already is linked, not fetched; one whose entry is

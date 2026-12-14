@@ -478,7 +478,8 @@ impl Downloads {
         let user = session.user().clone();
         let key = store::key_of(&server, kind, id, &source, &tracks);
         shared.session_made(session);
-        if let Some(found) = store.find(&key) {
+        let found = find_blocking(store, &key).await?;
+        if let Some(found) = found {
             // What comes back names the file: not for a profile locked
             // here, as for every other way to read a download.
             if shared.locked_here(&server, &user.user_id) {
@@ -491,33 +492,49 @@ impl Downloads {
             // server, but one the server says is locked is: asked of the
             // server itself, as what the catalog cache kept may be from
             // before it locked the profile.
-            let watch = if found.holds.contains(&Hold::download(&user.user_id)) {
-                match session.item_fresh(id).await {
-                    Ok(detail) => Some(detail),
-                    Err(SdkError::ProfileLocked) => return Err(SdkError::ProfileLocked),
-                    Err(_) => None,
+            let hold = Hold::download(&user.user_id);
+            let mut own = found.holds.contains(&hold);
+            loop {
+                let watch = if own {
+                    match session.item_fresh(id).await {
+                        Ok(detail) => Some(detail),
+                        Err(SdkError::ProfileLocked) => return Err(SdkError::ProfileLocked),
+                        Err(_) => None,
+                    }
+                } else {
+                    session.download_options(id).await?;
+                    Some(session.item(id).await?)
                 }
-            } else {
-                session.download_options(id).await?;
-                Some(session.item(id).await?)
+                .map(|d| LocalWatch::of(&d.item));
+                let mut lost = false;
+                let updated = shared
+                    .update(&key, |m| {
+                        // Locked here (relocked, or another profile chosen)
+                        // while the server was asked: still no file, and no
+                        // hold taken for it.
+                        if shared.locked_here(&server, &user.user_id) {
+                            return Err(SdkError::ProfileLocked);
+                        }
+                        // Let go of meanwhile, and kept by another holder:
+                        // no longer theirs, so taken on only as another's
+                        // is, once the server says they may.
+                        if own && !m.holds.contains(&hold) {
+                            lost = true;
+                            return Err(SdkError::NotFound(format!("download {}", m.key)));
+                        }
+                        m.add_hold(&hold);
+                        if let Some(watch) = watch {
+                            m.watches.entry(user.user_id.clone()).or_insert(watch);
+                        }
+                        Ok(())
+                    })
+                    .await;
+                if lost {
+                    own = false;
+                    continue;
+                }
+                return Ok(shared.view(&updated?));
             }
-            .map(|d| LocalWatch::of(&d.item));
-            let m = shared
-                .update(&key, |m| {
-                    // Locked here (relocked, or another profile chosen)
-                    // while the server was asked: still no file, and no
-                    // hold taken for it.
-                    if shared.locked_here(&server, &user.user_id) {
-                        return Err(SdkError::ProfileLocked);
-                    }
-                    m.add_hold(&Hold::download(&user.user_id));
-                    if let Some(watch) = watch {
-                        m.watches.entry(user.user_id.clone()).or_insert(watch);
-                    }
-                    Ok(())
-                })
-                .await?;
-            return Ok(shared.view(&m));
         }
         let detail = session.item(id).await?;
         // A paired server's item has no file on this server: its
@@ -558,7 +575,7 @@ impl Downloads {
     /// until [`Downloads::resume`]. What arrived is kept. A finished
     /// download with add-ons under way pauses them alone.
     pub async fn pause(&self, key: &str) -> Result<LocalDownload, SdkError> {
-        self.find(key)?;
+        self.find_now(key).await?;
         let shared = self.shared();
         let m = shared
             .update(key, |m| {
@@ -583,7 +600,7 @@ impl Downloads {
     /// removed a day after its last read) is prepared anew, as on
     /// [`Downloads::retry`].
     pub async fn resume(&self, key: &str) -> Result<LocalDownload, SdkError> {
-        self.find(key)?;
+        self.find_now(key).await?;
         let shared = self.shared();
         let m = shared
             .update(key, |m| {
@@ -619,7 +636,7 @@ impl Downloads {
     /// (cut off, no room) goes on with the same server download. One
     /// under way waiting to try again tries now.
     pub async fn retry(&self, key: &str) -> Result<LocalDownload, SdkError> {
-        self.find(key)?;
+        self.find_now(key).await?;
         let shared = self.shared();
         let m = shared
             .update(key, |m| {
@@ -648,14 +665,7 @@ impl Downloads {
     /// the server is told, if it can be reached now. A finished one is
     /// [`Downloads::delete`]d.
     pub async fn cancel(&self, key: &str) -> Result<(), SdkError> {
-        let m = self.find(key)?;
-        if m.phase == DownloadPhase::Done {
-            return Err(SdkError::InvalidInput(format!(
-                "download {key} is finished: delete it"
-            )));
-        }
-        let hold = Hold::download(&self.shared().acting(&m));
-        self.release(m, &hold).await
+        self.find_and_release(key, true).await
     }
 
     /// Take download `key` off this device, in any phase. One not
@@ -666,9 +676,40 @@ impl Downloads {
     /// It is the active profile's download that goes
     /// ([`Downloads::set_profile`]).
     pub async fn delete(&self, key: &str) -> Result<(), SdkError> {
-        let m = self.find(key)?;
-        let hold = Hold::download(&self.shared().acting(&m));
-        self.release(m, &hold).await
+        self.find_and_release(key, false).await
+    }
+
+    /// Let go of the active profile's hold on download `key`
+    /// ([`Downloads::release`]); `cancelling`, only one not finished.
+    /// Found in the same task the release runs in, awaited: a caller that
+    /// stops waiting while the manifests are read (on the blocking pool)
+    /// does not stop it before it begins.
+    async fn find_and_release(&self, key: &str, cancelling: bool) -> Result<(), SdkError> {
+        // The profile active when it was asked for, not one chosen while
+        // the manifests are read.
+        let active = self.shared().locks.active();
+        let (downloads, key) = (self.clone(), key.to_owned());
+        let releasing = tokio::spawn(async move {
+            let m = downloads.find_now(&key).await?;
+            if cancelling && m.phase == DownloadPhase::Done {
+                return Err(SdkError::InvalidInput(format!(
+                    "download {key} is finished: delete it"
+                )));
+            }
+            let hold = Hold::download(&acting_as(active, &m));
+            downloads.release(m, &hold).await
+        });
+        joined(releasing).await
+    }
+
+    /// [`Downloads::find`], the manifests read on the blocking pool.
+    async fn find_now(&self, key: &str) -> Result<Manifest, SdkError> {
+        let shared = self.shared();
+        let m = find_blocking(shared.store()?, key)
+            .await?
+            .ok_or_else(|| SdkError::NotFound(format!("download {key}")))?;
+        shared.shown(&m)?;
+        Ok(m)
     }
 
     /// Download `key`, if the active profile may see it.
@@ -686,33 +727,21 @@ impl Downloads {
     /// off this device, and one not finished is cancelled on the server
     /// if it can be reached now.
     async fn release(&self, m: Manifest, hold: &Hold) -> Result<(), SdkError> {
-        let shared = self.shared();
-        let key = m.key.clone();
-        if !m.holds.iter().all(|h| h == hold) {
-            // Something else holds it: only the hold goes, whatever the
-            // manager is doing with it.
-            shared
-                .update(&key, |m| {
-                    m.holds.retain(|h| h != hold);
-                    Ok(())
-                })
-                .await?;
-            return Ok(());
-        }
-        shared.stop(&key);
         // A task of its own, awaited: a caller that stops waiting (an app
         // dropping the FFI call) does not let go of the claim or the
-        // manifests' lock while the file is being removed. The removal
+        // manifests' lock while the file is being removed. The release
         // finishes, in order, either way.
-        let (client, shared, hold) = (self.client.clone(), shared.clone(), hold.clone());
-        let releasing =
-            tokio::spawn(async move { release_claimed(&client, &shared, m, &hold).await });
-        match releasing.await {
-            Ok(released) => released,
-            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-            Err(e) => Err(SdkError::Downloads(e.to_string())),
-        }
+        let (client, shared, hold) = (self.client.clone(), self.shared().clone(), hold.clone());
+        let releasing = tokio::spawn(async move {
+            if shared.let_go_alone(&m.key, &hold).await? {
+                return Ok(());
+            }
+            shared.stop(&m.key);
+            release_claimed(&client, &shared, m, &hold).await
+        });
+        joined(releasing).await
     }
+
     /// Every film and episode downloaded on this device by the active
     /// profile ([`Downloads::set_profile`]; every profile's without one),
     /// oldest first, from disk alone: no server is asked. None for a
@@ -953,40 +982,82 @@ async fn release_claimed(
     m: Manifest,
     hold: &Hold,
 ) -> Result<(), SdkError> {
-    let store = shared.store()?;
     let key = m.key.clone();
     let claim = shared.claim(&key);
     let _claimed = claim.lock().await;
-    let m = store.find(&key).unwrap_or(m);
-    if m.phase != DownloadPhase::Done
-        && let Some(id) = &m.id
-    {
-        manager::cancel_if_reachable(client, shared, &m, id).await;
+    let released = let_go_claimed(client, shared, m, hold).await;
+    // Every way out lets go of the stop asked for, a failure too: the
+    // download is still here, for the manager to move again.
+    shared.forget_timers(&key);
+    let (removed, m) = match released {
+        Ok(released) => released,
+        Err(e) => {
+            shared.wake.notify_one();
+            return Err(e);
+        }
+    };
+    if removed {
+        let _ = shared.events.send(DownloadEvent::Removed { key });
+    } else {
+        shared.emit(&m);
+        // Handed to another user ([`Store::release`]): the manager
+        // prepares it again as them.
+        shared.wake.notify_one();
     }
-    // Its audio add-ons not here yet too: nothing else holds them.
-    for id in addons::unfinished_ids(&m) {
-        manager::cancel_if_reachable(client, shared, &m, &id).await;
+    Ok(())
+}
+
+/// [`release_claimed`] under the claim: the server told, and the hold
+/// let go of on disk. Whether it was taken off the disk, and what it is
+/// now.
+async fn let_go_claimed(
+    client: &Client,
+    shared: &Shared,
+    m: Manifest,
+    hold: &Hold,
+) -> Result<(bool, Manifest), SdkError> {
+    let store = shared.store()?;
+    let m = find_blocking(store, &m.key).await?.unwrap_or(m);
+    // The server's downloads are its fetching user's: they go once that
+    // user lets go, whether the file goes too or another user fetches
+    // the rest as their own ([`Store::release`]).
+    let fetcher_holds = m
+        .holds
+        .iter()
+        .any(|h| h != hold && h.user.as_deref() == Some(m.user_id.as_str()));
+    if !fetcher_holds {
+        if m.phase != DownloadPhase::Done
+            && let Some(id) = &m.id
+        {
+            manager::cancel_if_reachable(client, shared, &m, id).await;
+        }
+        // Its audio add-ons not here yet too: another user's are
+        // prepared anew once theirs is not found.
+        for id in addons::unfinished_ids(&m) {
+            manager::cancel_if_reachable(client, shared, &m, &id).await;
+        }
     }
     // What is on disk now, not what was read before the server was
     // asked: another profile may have taken it on, or a watch been
     // written, meanwhile. One gone already was removed; one that cannot
     // be read is an error, as its file may still be there.
-    let (removed, m) = {
-        let _writing = shared.manifests.lock().await;
-        let (on_disk, read, hold) = (store.clone(), m.clone(), hold.clone());
-        let released = tokio::task::spawn_blocking(move || on_disk.release_now(&read, &hold))
-            .await
-            .map_err(|e| SdkError::Downloads(e.to_string()))?
-            .map_err(disk)?;
-        released.unwrap_or((true, m))
-    };
-    shared.forget_timers(&key);
-    if removed {
-        let _ = shared.events.send(DownloadEvent::Removed { key });
-    } else {
-        shared.emit(&m);
+    let names = shared.names_on(&m.server);
+    let _writing = shared.manifests.lock().await;
+    let (on_disk, read, hold) = (store.clone(), m.clone(), hold.clone());
+    let released = tokio::task::spawn_blocking(move || on_disk.release_now(&read, &hold, &names))
+        .await
+        .map_err(|e| SdkError::Downloads(e.to_string()))?
+        .map_err(disk)?;
+    Ok(released.unwrap_or((true, m)))
+}
+
+/// The user acting on `m` with `active` the active profile
+/// ([`Shared::acting`]).
+fn acting_as(active: Option<(String, String)>, m: &Manifest) -> String {
+    match active {
+        Some((server, user_id)) if server == m.server => user_id,
+        _ => m.user_id.clone(),
     }
-    Ok(())
 }
 
 /// A server's `DownloadChanged`, for the manager.
@@ -1002,7 +1073,7 @@ pub(crate) struct Shared {
     /// The active profile and the profiles' locks.
     pub(crate) locks: Arc<lock::Locks>,
     /// Held across each read, change and write of a manifest.
-    manifests: tokio::sync::Mutex<()>,
+    manifests: Arc<tokio::sync::Mutex<()>>,
     /// Something for the manager to do.
     wake: Notify,
     events: broadcast::Sender<DownloadEvent>,
@@ -1077,7 +1148,7 @@ impl Shared {
         Arc::new(Self {
             store,
             locks: Arc::default(),
-            manifests: tokio::sync::Mutex::default(),
+            manifests: Arc::default(),
             wake: Notify::new(),
             events: broadcast::channel(64).0,
             server_events: broadcast::channel(64).0,
@@ -1259,22 +1330,84 @@ impl Shared {
         key: &str,
         change: impl FnOnce(&mut Manifest) -> Result<(), SdkError>,
     ) -> Result<Manifest, SdkError> {
-        let store = self.store()?;
-        let m = {
-            let _writing = self.manifests.lock().await;
-            let mut m = store
-                .find(key)
-                .ok_or_else(|| SdkError::NotFound(format!("download {key}")))?;
-            let before = m.clone();
-            change(&mut m)?;
+        let store = self.store()?.clone();
+        // Read and written on the blocking pool (the write syncs to
+        // disk); `change` runs here, between, all under the manifests'
+        // lock. The write takes the lock with it: a caller that stops
+        // waiting does not let another writer in before it is done.
+        let writing = self.manifests.clone().lock_owned().await;
+        let mut m = find_blocking(&store, key)
+            .await?
+            .ok_or_else(|| SdkError::NotFound(format!("download {key}")))?;
+        let before = m.clone();
+        change(&mut m)?;
+        let m = tokio::task::spawn_blocking(move || {
+            let _writing = writing;
             // Indexed again only when something it is found by changed.
             store
                 .write_with(&m, store::searchable_changed(&before, &m))
+                .map(|()| m)
+        })
+        .await
+        .map_err(|e| SdkError::Downloads(e.to_string()))?
+        .map_err(disk)?;
+        self.emit(&m);
+        Ok(m)
+    }
+
+    /// Let go of `hold` on download `key` alone, if something else still
+    /// holds it and the hold was not its fetcher's: whether it was.
+    /// Decided from the manifest as it is under the manifests' lock, where
+    /// the hold goes, so two holders letting go at once see each other's
+    /// hold gone and the last takes the file off the disk. Not when the
+    /// hold was its fetcher's: another user fetches the rest, or a
+    /// finished one's add-ons, so the manager lets go of it first, as for
+    /// a removal ([`release_claimed`]). Nor with none left, or no
+    /// manifest to read.
+    async fn let_go_alone(&self, key: &str, hold: &Hold) -> Result<bool, SdkError> {
+        let store = self.store()?.clone();
+        let m = {
+            let _writing = self.manifests.lock().await;
+            // Read, decided and written on the blocking pool, under the
+            // manifests' lock all the same: the write syncs to disk.
+            let (key, hold) = (key.to_owned(), hold.clone());
+            let let_go = tokio::task::spawn_blocking(move || {
+                let Some(mut m) = store.find(&key) else {
+                    return Ok(None);
+                };
+                let before = m.clone();
+                m.holds.retain(|h| h != &hold);
+                if m.holds.is_empty() || store::next_fetcher(&m).is_some() {
+                    return Ok(None);
+                }
+                store.write_with(&m, store::searchable_changed(&before, &m))?;
+                Ok(Some(m))
+            });
+            let let_go = let_go
+                .await
+                .map_err(|e| SdkError::Downloads(e.to_string()))?
                 .map_err(disk)?;
+            let Some(m) = let_go else {
+                return Ok(false);
+            };
             m
         };
         self.emit(&m);
-        Ok(m)
+        Ok(true)
+    }
+
+    /// The usernames of the users with a session here on `server`, by
+    /// id: who a download handed on is named for.
+    fn names_on(&self, server: &str) -> HashMap<String, String> {
+        let Ok(server) = crate::client::parse_id(server) else {
+            return HashMap::new();
+        };
+        self.sessions
+            .lock()
+            .iter()
+            .filter(|((on, _), _)| *on == server)
+            .map(|((_, user_id), parts)| (user_id.clone(), parts.user.username.clone()))
+            .collect()
     }
 
     /// Tell `m` changed, if the active profile may see it.
@@ -1290,10 +1423,7 @@ impl Shared {
     /// The user acting on `m`: the active profile, on its server; else
     /// the one whose session fetches it.
     fn acting(&self, m: &Manifest) -> String {
-        match self.locks.active() {
-            Some((server, user_id)) if server == m.server => user_id,
-            _ => m.user_id.clone(),
-        }
+        acting_as(self.locks.active(), m)
     }
 
     /// The active profile may see `m`: one of its own, or kept from
@@ -1412,6 +1542,14 @@ const WAITING_FOR_NETWORK: &str = "Waiting for Wi-Fi or a wired network";
 /// A file system error in the downloads directory.
 fn disk(e: std::io::Error) -> SdkError {
     SdkError::Downloads(e.to_string())
+}
+
+/// [`Store::find`] of `key`, read on the blocking pool.
+async fn find_blocking(store: &Store, key: &str) -> Result<Option<Manifest>, SdkError> {
+    let (store, key) = (store.clone(), key.to_owned());
+    tokio::task::spawn_blocking(move || store.find(&key))
+        .await
+        .map_err(|e| SdkError::Downloads(e.to_string()))
 }
 
 /// What `task` returned, awaited: its panic goes on here, as if it had
