@@ -29,12 +29,18 @@ const TILE_TIMEOUT: Duration = Duration::from_secs(120);
 const CANNOT_RUN: &str = "cannot run ";
 /// How a tile's error begins when its ffmpeg ran past [`TILE_TIMEOUT`].
 const TOOK_OVER: &str = "ffmpeg took over ";
+/// How a tile's error begins when ffmpeg's output could not be read: its
+/// pipe, or the tile in the work directory.
+const CANNOT_READ: &str = "cannot read the tile ";
 
 /// Whether a set failed for the moment (ffmpeg could not start, a tile
-/// timed out on a slow mount), not for its file: it is tried again at the
-/// next play rather than remembered as failed.
+/// timed out on a slow mount, the work directory could not be read), not
+/// for its file: it is tried again at the next play rather than
+/// remembered as failed.
 pub fn passing(reason: &str) -> bool {
-    reason.starts_with(CANNOT_RUN) || reason.starts_with(TOOK_OVER)
+    [CANNOT_RUN, TOOK_OVER, CANNOT_READ]
+        .iter()
+        .any(|prefix| reason.starts_with(prefix))
 }
 
 /// What ffmpeg says when its one frame never came.
@@ -243,12 +249,16 @@ async fn tile(
     let output = tokio::time::timeout(TILE_TIMEOUT, child.wait_with_output())
         .await
         .map_err(|_| format!("{TOOK_OVER}{TILE_TIMEOUT:?} for the tile at {at:?}"))?
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("{CANNOT_READ}at {at:?} from ffmpeg: {e}"))?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     // A seek past the last frame (the sound runs on a little after the
     // picture, so the file is longer than its video) is not a failure:
-    // there is just no picture there.
-    if stderr.contains(NOTHING_WRITTEN) {
+    // there is just no picture there. ffmpeg 9 says nothing was written
+    // and exits 234, as it does when a hardware decoder gave it no frame:
+    // so only in software. On hardware it is a failure, and the tile is
+    // made again in software, which tells the two apart.
+    let on_hardware = hardware && source.hardware.is_some();
+    if stderr.contains(NOTHING_WRITTEN) && (output.status.success() || !on_hardware) {
         return Ok(None);
     }
     if !output.status.success() {
@@ -262,7 +272,7 @@ async fn tile(
         Ok(bytes) if !bytes.is_empty() => Ok(Some(bytes)),
         Ok(_) => Ok(None),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(format!("{CANNOT_READ}at {at:?} back: {e}")),
     }
 }
 
@@ -335,6 +345,70 @@ mod tests {
         .await;
         assert!(made.is_err(), "made {} tiles", made.map_or(0, |t| t.len()));
         assert_eq!(maker.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    /// ffmpeg 9.0.2 on a seek past the last picture, or on a decoder that
+    /// gave it no frame: nothing written, and exit status 234.
+    const WROTE_NOTHING: &str = "#!/bin/sh\n\
+        echo 'Could not open encoder before EOF' >&2\n\
+        echo 'Nothing was written into output file, because at least one of its streams received no packets.' >&2\n\
+        exit 234\n";
+
+    /// ffmpeg run as `script`, on an input that is there, for one tile,
+    /// decoded on `hardware` or in software.
+    async fn tile_by(
+        test: &str,
+        script: &str,
+        hardware: Option<Hardware>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let tmp = spoolframe_test_dir::TestDir::new(&format!("spoolframe-tile-{test}")).await;
+        let ffmpeg = tmp.as_ref().join("ffmpeg");
+        crate::test_support::write_script(&ffmpeg, script);
+        let input = tmp.as_ref().join("a.mkv");
+        tokio::fs::write(&input, b"film").await.unwrap();
+        let source = Source {
+            input,
+            ..source(false, hardware)
+        };
+        let out = tmp.as_ref().join("0.jpg");
+        let ffmpeg = Tool::unconfined(ffmpeg);
+        tile(&ffmpeg, &source, hardware.is_some(), Duration::ZERO, &out).await
+    }
+
+    /// A hardware decoder that gave ffmpeg no frame failed: the tile is
+    /// made again in software, rather than taken as a time with no
+    /// picture, which would repeat the tile before it or end the set.
+    #[tokio::test]
+    async fn a_hardware_decode_that_wrote_nothing_is_a_failure() {
+        let made = tile_by("hardware", WROTE_NOTHING, Some(Hardware::Vaapi)).await;
+        assert!(made.is_err(), "{made:?}");
+    }
+
+    /// In software, the same is a seek past the last picture (the sound
+    /// runs on after it): no frame there.
+    #[tokio::test]
+    async fn a_software_decode_that_wrote_nothing_found_no_frame() {
+        let made = tile_by("software", WROTE_NOTHING, None).await;
+        assert_eq!(made, Ok(None));
+    }
+
+    /// A tile that cannot be read back from the work directory is the
+    /// moment's (the cache's disk), not the file's.
+    #[tokio::test]
+    async fn a_tile_that_cannot_be_read_back_is_a_passing_failure() {
+        // The output path made a directory: reading it fails.
+        let script = "#!/bin/sh\nfor a; do last=$a; done\nmkdir \"$last\"\n";
+        let made = tile_by("unreadable", script, None).await;
+        let reason = made.unwrap_err();
+        assert!(passing(&reason), "{reason}");
+    }
+
+    /// Any other failure is one, hardware or not.
+    #[tokio::test]
+    async fn ffmpeg_that_failed_otherwise_is_a_failure() {
+        let script = "#!/bin/sh\necho 'Invalid data found when processing input' >&2\nexit 1\n";
+        let made = tile_by("failed", script, None).await;
+        assert!(made.is_err(), "{made:?}");
     }
 
     #[test]

@@ -58,6 +58,7 @@ rpassword = { workspace = true }
 spoolframe-admin-api = { workspace = true, features = ["server", "client"] }
 tower = { workspace = true }
 libc = { workspace = true }
+rustix = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 spoolframe-catalog = { workspace = true }

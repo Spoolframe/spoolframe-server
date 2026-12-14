@@ -62,8 +62,10 @@ fn mode(path: &Path) -> u32 {
 }
 
 /// Started under the usual umask, the server keeps what it writes to its
-/// own user (PX-11 finding 35): its umask is 077, its caches 0700 (one an
-/// older server left open too), and its database 0600.
+/// own user (PX-11 finding 35): its umask is 077, its cache folder 0700
+/// (one an older server left open too), the caches' folders it makes
+/// and their `store` 0700, and its database 0600. A cache's folder there already keeps its
+/// mode: it may be the operator's, and the folder above it is closed.
 #[tokio::test]
 async fn the_server_keeps_its_state_and_caches_to_its_own_user() {
     use std::os::unix::fs::PermissionsExt;
@@ -86,10 +88,12 @@ async fn the_server_keeps_its_state_and_caches_to_its_own_user() {
     let (running, _log) = Running::start_command(command);
     let status = std::fs::read_to_string(format!("/proc/{}/status", running.0.id())).unwrap();
     assert!(status.contains("Umask:\t0077"), "{status}");
+    assert_eq!(mode(&old), 0o755);
     for dir in [
         "cache",
-        "cache/artwork",
+        "cache/artwork/store",
         "cache/previews",
+        "cache/previews/store",
         "cache/subtitles",
         "cache/transcode",
     ] {

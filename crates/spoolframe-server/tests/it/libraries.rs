@@ -1346,6 +1346,100 @@ async fn a_narrowed_source_is_hidden_from_the_moment_it_is_served() {
     assert!(hidden, "served to everyone before its sharing landed");
 }
 
+/// Review of 0.21.3 (P9-12): a preview sheet is served within its
+/// viewer's sources, as any image. Dave holds a sheet's key, as one told
+/// of it or who guessed it; once Kids is narrowed away from him, the
+/// sheet of its film is not found for him, and still is for alice.
+#[tokio::test]
+async fn a_preview_sheet_of_a_source_narrowed_away_is_not_found() {
+    let tower = pms("Tower", TOWER_SECTIONS, TOWER_FILMS).await;
+    let file = format!(
+        r#"
+        plex {{ url = "{}"; path_mapping [ {{ from = "/data"; to = "{{dir}}/tower"; }} ] }}
+        libraries [
+          {{ name = "Films"; kind = "movies"; plex {{ server = "plex"; section = "1"; }} }},
+          {{ name = "Kids"; kind = "movies"; plex {{ server = "plex"; section = "2"; }} }},
+        ]
+        "#,
+        tower.uri()
+    );
+    let served = Served::start_with(
+        "preview-narrowed",
+        &file,
+        ServerOptions {
+            real_media: true,
+            previews: crate::previews::on_play(),
+            ..ServerOptions::default()
+        },
+    )
+    .await;
+    crate::previews::tiny_film_at(
+        &served.server.dir.join("tower").join("Bambi.mkv"),
+        60,
+        "libx264",
+    )
+    .await;
+    served.server.add_user("dave", "correct horse", None).await;
+    let dave = served.server.client().await;
+    dave.hello_with(None, Some(mkv_capabilities())).await;
+    let dave_session = dave.login("dave", "correct horse").await;
+
+    // Alice is shown Bambi's previews: the sheet's key.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let previews = loop {
+        match served
+            .call(Request::GetPreviews {
+                id: media("plex:movie:21"),
+            })
+            .await
+        {
+            Response::Ok(Reply::Previews(previews)) => break previews,
+            Response::Err(Error::PreviewsNotReady { .. }) => {}
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "previews not made in time"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    let sheet = previews.sheets[0].clone();
+    assert_eq!(sheet.namespace(), spoolframe_types::Namespace::Preview);
+    let (before, _) = dave
+        .artwork(&dave_session, sheet.clone(), ArtworkSize::Original)
+        .await;
+    assert!(matches!(before, ArtworkResponse::Ok(_)), "{before:?}");
+
+    let alice = served
+        .server
+        .store
+        .user_by_name("alice")
+        .await
+        .unwrap()
+        .unwrap();
+    let people = [Principal::LocalUser(alice.id).to_string()].into();
+    served
+        .server
+        .sharing
+        .set(&"plex:2".parse().unwrap(), false, &people, "root")
+        .await
+        .unwrap();
+
+    let (refused, _) = dave
+        .artwork(&dave_session, sheet.clone(), ArtworkSize::Original)
+        .await;
+    assert!(
+        matches!(refused, ArtworkResponse::Err(Error::NotFound { .. })),
+        "{refused:?}"
+    );
+    let (hers, _) = served
+        .client
+        .artwork(&served.session, sheet, ArtworkSize::Original)
+        .await;
+    assert!(matches!(hers, ArtworkResponse::Ok(_)), "{hers:?}");
+    dave.close().await;
+}
+
 /// P9-12 in the web UI: a playlist shared with someone a source is
 /// hidden from shows them neither that source's items nor its posters,
 /// as their apps do.

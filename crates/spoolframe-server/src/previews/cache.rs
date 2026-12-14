@@ -93,7 +93,7 @@ const LARGEST: u64 = 16 << 20;
 
 /// The file that says how much has been put on disk since the disk tier
 /// was laid out: `<bytes> <sets>`.
-const FILLED: &str = "filled";
+pub(crate) const FILLED: &str = "filled";
 
 /// Bytes and sets put on disk since the disk tier was laid out. The disk
 /// tier never says how full it is, and a set is never put twice, so this
@@ -373,9 +373,11 @@ mod tests {
         put(&cache, "a", 3).await;
         cache.close().await;
         drop(cache);
-        // Sheet 2 is 1000 bytes of 2: find it in foyer's files.
+        // Sheet 2 is 1000 bytes of 2: find it in foyer's files, in the
+        // cache's `store`.
         let sheet = vec![2u8; 1000];
-        let damaged = std::fs::read_dir(&path).unwrap().flatten().any(|file| {
+        let store = path.join(crate::hybrid::STORE);
+        let damaged = std::fs::read_dir(&store).unwrap().flatten().any(|file| {
             let mut bytes = std::fs::read(file.path()).unwrap();
             let Some(at) = bytes.windows(1000).position(|w| w == sheet) else {
                 return false;
@@ -395,11 +397,14 @@ mod tests {
     #[tokio::test]
     async fn an_older_server_s_sets_are_removed() {
         let (_tmp, path) = dir("older").await;
-        std::fs::create_dir_all(path.join("a")).unwrap();
-        std::fs::write(path.join("a").join("previews.json"), b"{}").unwrap();
-        std::fs::create_dir_all(path.join("b.partial")).unwrap();
+        // Named by their keys, as the older server named them.
+        let set = path.join("0123456789abcdef0123456789abcdef");
+        let partial = path.join("fedcba9876543210fedcba9876543210.partial");
+        std::fs::create_dir_all(&set).unwrap();
+        std::fs::write(set.join("previews.json"), b"{}").unwrap();
+        std::fs::create_dir_all(&partial).unwrap();
         let cache = Cache::open(&path, tiers(1 << 20, 8 << 20)).await.unwrap();
-        assert!(!path.join("a").exists() && !path.join("b.partial").exists());
+        assert!(!set.exists() && !partial.exists());
         assert_eq!(cache.get("a").await, None);
         assert_eq!(cache.total(), 0);
     }

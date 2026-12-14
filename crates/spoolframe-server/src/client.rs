@@ -2489,8 +2489,11 @@ impl ClientProtocol {
                 crate::covers::local(&request.id),
                 Some(crate::covers::Local::Mosaic(parts)) if parts.iter().any(|p| p.remote().is_some())
             );
+        // A session a one-time password opened may only choose a new
+        // password: no image, preview sheets included, as no other
+        // content either.
         let (session, who) = self
-            .authenticate(connection, state, Some(request.session))
+            .authenticate_unrestricted(connection, state, Some(request.session))
             .await?;
         state.locks.lock().use_session(&session)?;
         // A paired server's image only for who is shown its items: not a
@@ -2516,11 +2519,16 @@ impl ClientProtocol {
                 what: request.id.to_string(),
             });
         }
-        if request.id.namespace() == Namespace::Preview {
-            return self.preview_sheet(&request.id, request.size).await;
-        }
-        // P9-12: a hidden source's image is not served to them.
+        // P9-12: a hidden source's image is not served to them, nor its
+        // film's preview sheets.
         let hidden = self.services.sharing.hidden_from(&who.actor());
+        if request.id.namespace() == Namespace::Preview {
+            return crate::catalog::scope::within(
+                hidden,
+                self.preview_sheet(&request.id, request.size),
+            )
+            .await;
+        }
         crate::catalog::scope::within(hidden, self.services.artwork.get(&request.id, request.size))
             .await
             .map_err(|e| match e {

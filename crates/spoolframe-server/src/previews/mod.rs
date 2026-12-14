@@ -119,6 +119,10 @@ const VERIFIED_FOR: std::time::Duration = std::time::Duration::from_secs(60);
 /// Sheets kept scaled for a client's size: a few sets' worth.
 const RESIZED_KEPT: usize = 32;
 
+/// A set found still served ([`Previews::sheet`]): when, under which
+/// catalog (its change number), and its file.
+type Verified = (std::time::Instant, u64, PathBuf);
+
 /// A sheet scaled for a size: its set's key, its number, the width, and
 /// the picture.
 type Resized = (String, u32, u32, Arc<Vec<u8>>);
@@ -254,11 +258,16 @@ pub struct Previews {
     /// its file still makes the key. Empty at start: a client asks for
     /// the previews again before it fetches their sheets.
     shown: Mutex<HashMap<String, MediaId>>,
-    /// Each set last found still served ([`Previews::sheet`]): when, under
-    /// which catalog (its change number), and its file. Plex is asked
-    /// again only after [`VERIFIED_FOR`] or a catalog change, not per sheet
-    /// fetched; the file is looked at each time (review 2026-10-11 M16).
-    verified: Mutex<HashMap<String, (std::time::Instant, u64, PathBuf)>>,
+    /// Each set last found still served ([`Previews::sheet`]), by its key
+    /// and the sources hidden from whoever asked ([`scope::key_now`]):
+    /// when, under which catalog (its change number), and its file. Plex
+    /// is asked again only after [`VERIFIED_FOR`] or a catalog change, not
+    /// per sheet fetched; the file is looked at each time (review
+    /// 2026-10-11 M16). Found served to one person, a set is not taken as
+    /// served to another, who may not see its library.
+    ///
+    /// [`scope::key_now`]: crate::catalog::scope::key_now
+    verified: Mutex<HashMap<(String, String), Verified>>,
     /// The catalog's changes, when it tells them: a change (a library no
     /// longer served) asks Plex again at once.
     changes: Mutex<Option<watch::Receiver<u64>>>,
@@ -325,10 +334,16 @@ impl Previews {
             disk: settings.cache_limit_bytes,
         };
         let cache = Cache::open(dir, tiers).await?;
+        // Tiles a stop left half made: removed, and nothing else in `work`
+        // (`hybrid::clear_work`), on the blocking pool, as a large tree
+        // may take a while.
         let work = dir.join(WORK);
-        if work.exists() {
-            std::fs::remove_dir_all(&work)?;
-        }
+        tokio::task::spawn_blocking(move || match crate::hybrid::clear_work(&work) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        })
+        .await
+        .map_err(std::io::Error::other)??;
         let previews = Arc::new(Self {
             cache,
             dir: dir.to_owned(),
@@ -523,16 +538,23 @@ impl Previews {
     /// that, a sheet's id was enough to fetch it for as long as the cache
     /// kept it, after its library stopped being served too.
     ///
+    /// The item is looked up in the catalog as the caller is served it
+    /// ([`crate::catalog::scope`]): a library hidden from them hides its
+    /// sheets too.
+    ///
     /// Found served, a set's item is not asked of Plex again for
-    /// `VERIFIED_FOR` or until the catalog changes: a scrub fetches its
-    /// sheets one after another. Its file is still looked at each time.
+    /// `VERIFIED_FOR` or until the catalog changes, for callers who see
+    /// the same sources: a scrub fetches its sheets one after another. Its
+    /// file is still looked at each time.
     pub async fn sheet(&self, key: &str, n: u32) -> Option<Vec<u8>> {
         let shown = self.shown.lock().get(key).cloned()?;
         let change = self.changes.lock().as_ref().map_or(0, |c| *c.borrow());
+        let scope = crate::catalog::scope::key_now();
+        let verified = (key.to_owned(), scope);
         let kept = self
             .verified
             .lock()
-            .get(key)
+            .get(&verified)
             .filter(|(at, under, _)| at.elapsed() < VERIFIED_FOR && *under == change)
             .map(|(_, _, path)| path.clone());
         let path = match &kept {
@@ -546,8 +568,13 @@ impl Previews {
             None => false,
         };
         if !still {
-            self.shown.lock().remove(key);
-            self.verified.lock().remove(key);
+            // Not served on the whole catalog is not served to anyone; not
+            // served to someone with sources hidden may be theirs alone,
+            // and leaves the set as others were shown it.
+            if verified.1.is_empty() {
+                self.shown.lock().remove(key);
+            }
+            self.verified.lock().remove(&verified);
             return None;
         }
         if kept.is_none()
@@ -555,7 +582,7 @@ impl Previews {
         {
             self.verified
                 .lock()
-                .insert(key.to_owned(), (std::time::Instant::now(), change, path));
+                .insert(verified, (std::time::Instant::now(), change, path));
         }
         self.cache.sheet(key, n).await
     }
@@ -694,15 +721,15 @@ impl Previews {
                 Ok(())
             }
             Err(_) if self.stopped.load(Ordering::SeqCst) => Ok(()),
-            Err(reason) => {
+            Err(failure) => {
                 self.failures.inc();
-                // A timeout or ffmpeg that would not start is the moment's,
-                // not the file's: the next play tries again (review
-                // 2026-10-11 L21).
-                if !make::passing(&reason) {
-                    self.failed.lock().insert(key, reason.clone());
+                // A timeout, a mount or ffmpeg away, the cache's own disk:
+                // the moment's, not the file's, and the next play tries
+                // again (review 2026-10-11 L21).
+                if !failure.passing {
+                    self.failed.lock().insert(key, failure.reason.clone());
                 }
-                Err(reason)
+                Err(failure.reason)
             }
         }
     }
@@ -713,7 +740,7 @@ impl Previews {
         path: &Path,
         key: &str,
         interval: Duration,
-    ) -> Result<SetMeta, String> {
+    ) -> Result<SetMeta, Failure> {
         // The catalog's own first: Plex has made them for most files, and
         // reading them decodes nothing and reads nothing of the file.
         let tiles = match self.sources.catalog.preview_frames(id).await {
@@ -735,7 +762,8 @@ impl Previews {
         };
         let packed = tokio::task::spawn_blocking(move || sheets::pack(&tiles))
             .await
-            .map_err(|e| e.to_string())??;
+            .map_err(Failure::file)?
+            .map_err(Failure::file)?;
         let meta = SetMeta {
             interval_ms: interval.as_millis() as u64,
             tile_width: packed.tile_width,
@@ -748,7 +776,7 @@ impl Previews {
         self.cache
             .store(key, meta, &packed.sheets)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(Failure::passing)?;
         Ok(meta)
     }
 
@@ -759,7 +787,7 @@ impl Previews {
         path: &Path,
         key: &str,
         interval: Duration,
-    ) -> Result<Vec<Arc<[u8]>>, String> {
+    ) -> Result<Vec<Arc<[u8]>>, Failure> {
         let tiles = self.decode(id, path, key, interval).await?;
         Ok(tiles.into_iter().map(Arc::from).collect())
     }
@@ -771,15 +799,20 @@ impl Previews {
         path: &Path,
         key: &str,
         interval: Duration,
-    ) -> Result<Vec<Vec<u8>>, String> {
+    ) -> Result<Vec<Vec<u8>>, Failure> {
         let descriptor = self
             .sources
             .prober
             .describe(path)
             .await
-            .map_err(|e| e.to_string())?;
-        let video = descriptor.video.as_ref().ok_or("the file has no video")?;
-        let duration = descriptor.duration.ok_or("the file's length is unknown")?;
+            .map_err(Failure::probe)?;
+        let video = descriptor
+            .video
+            .as_ref()
+            .ok_or_else(|| Failure::file("the file has no video"))?;
+        let duration = descriptor
+            .duration
+            .ok_or_else(|| Failure::file("the file's length is unknown"))?;
         let codec = codecs::video_codec(&video.codec);
         // The first GPU, in the order jobs try them, that decoded the
         // codec in a test (PGPU-05), confined to its card.
@@ -803,7 +836,7 @@ impl Previews {
         let work = self.dir.join(WORK).join(key);
         tokio::fs::create_dir_all(&work)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(Failure::passing)?;
         let made = make::tiles(
             self.maker.as_ref(),
             &source,
@@ -817,8 +850,57 @@ impl Previews {
             },
         )
         .await;
-        let _ = tokio::fs::remove_dir_all(&work).await;
-        made
+        // The tiles removed, anything else in `work/<key>` kept, as at
+        // start-up; on the blocking pool.
+        let _ = tokio::task::spawn_blocking(move || crate::hybrid::clear_tiles(&work)).await;
+        made.map_err(Failure::tile)
+    }
+}
+
+/// Why a set was not made, and whether that is its file's.
+#[derive(Debug)]
+struct Failure {
+    reason: String,
+    /// The moment's, not the file's (a timeout on a slow mount, ffprobe
+    /// or ffmpeg that would not start, the cache's own disk): tried again
+    /// at the next play, not remembered in [`Previews::failed`].
+    passing: bool,
+}
+
+impl Failure {
+    /// The file's: not tried again until it changes.
+    fn file(reason: impl ToString) -> Self {
+        Self {
+            reason: reason.to_string(),
+            passing: false,
+        }
+    }
+
+    /// The moment's.
+    fn passing(reason: impl ToString) -> Self {
+        Self {
+            reason: reason.to_string(),
+            passing: true,
+        }
+    }
+
+    /// A tile's, as [`make::passing`] tells it.
+    fn tile(reason: String) -> Self {
+        let passing = make::passing(&reason);
+        Self { reason, passing }
+    }
+
+    /// ffprobe's: the file's only when ffprobe ran on it and answered.
+    fn probe(e: spoolframe_media::ProbeError) -> Self {
+        use spoolframe_media::ProbeError;
+        let passing = matches!(
+            e,
+            ProbeError::Stat { .. } | ProbeError::Spawn { .. } | ProbeError::TimedOut { .. }
+        );
+        Self {
+            reason: e.to_string(),
+            passing,
+        }
     }
 }
 
@@ -831,7 +913,7 @@ impl Drop for Previews {
 }
 
 /// Where tiles are made, under the cache; emptied at start.
-const WORK: &str = "work";
+pub(crate) const WORK: &str = "work";
 
 /// Played and asked-for items, one after another, for as long as the
 /// previews exist.

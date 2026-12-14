@@ -16,7 +16,7 @@ use crate::support::{
 use spoolframe_server::encode::Units;
 use spoolframe_server::previews::{PreviewSettings, When};
 
-fn on_play() -> PreviewSettings {
+pub(crate) fn on_play() -> PreviewSettings {
     PreviewSettings {
         when: When::OnPlay,
         interval: Duration::from_secs(10),
@@ -55,25 +55,33 @@ fn making() -> ServerOptions {
 /// The movie as `secs` of a tiny picture whose grey says the time, as in
 /// the server's own previews tests: `16 + (s mod 20) × 10` for the
 /// 10-second span `s`, a keyframe every 4 s, in `codec`, without sound.
-fn tiny_film(server: &TestServer, secs: u32, codec: &str) {
-    tiny_film_at(&server.media, secs, codec);
+///
+/// ffmpeg runs on the blocking pool: the test's runtime, and the server
+/// in it, go on meanwhile.
+async fn tiny_film(server: &TestServer, secs: u32, codec: &str) {
+    tiny_film_at(&server.media, secs, codec).await;
 }
 
-fn tiny_film_at(file: &Path, secs: u32, codec: &str) {
-    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    let status = std::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
-        .arg(format!(
-            "color=c=black:s=64x36:r=1:d={secs},\
-             geq=lum='16+mod(floor(T/10),20)*10':cb=128:cr=128"
-        ))
-        .args([
-            "-c:v", codec, "-g", "4", "-pix_fmt", "yuv420p", "-f", "matroska",
-        ])
-        .arg(file)
-        .status()
-        .unwrap();
-    assert!(status.success());
+pub(crate) async fn tiny_film_at(file: &Path, secs: u32, codec: &str) {
+    let (file, codec) = (file.to_owned(), codec.to_owned());
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!(
+                "color=c=black:s=64x36:r=1:d={secs},\
+                 geq=lum='16+mod(floor(T/10),20)*10':cb=128:cr=128"
+            ))
+            .args([
+                "-c:v", &codec, "-g", "4", "-pix_fmt", "yuv420p", "-f", "matroska",
+            ])
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    })
+    .await
+    .unwrap();
 }
 
 async fn get_previews(client: &TestClient, session: &SessionId) -> Response {
@@ -103,7 +111,7 @@ async fn made(client: &TestClient, session: &SessionId) -> Previews {
 #[tokio::test]
 async fn a_player_gets_previews_and_finds_the_frame_for_a_time_on_its_sheet() {
     let (server, client, session) = ready("sheet", making()).await;
-    tiny_film(&server, 300, "libx264");
+    tiny_film(&server, 300, "libx264").await;
     // Asked for first: being made, not there yet.
     assert!(matches!(
         get_previews(&client, &session).await,
@@ -174,7 +182,7 @@ async fn a_player_gets_previews_and_finds_the_frame_for_a_time_on_its_sheet() {
 #[tokio::test]
 async fn a_sheet_is_not_served_once_its_film_is_not() {
     let (server, client, session) = ready("sheet-unserved", making()).await;
-    tiny_film(&server, 60, "libx264");
+    tiny_film(&server, 60, "libx264").await;
     let previews = made(&client, &session).await;
     let sheet = previews.sheets[0].clone();
     let (served, _) = client
@@ -185,6 +193,34 @@ async fn a_sheet_is_not_served_once_its_film_is_not() {
     let (refused, _) = client.artwork(&session, sheet, ArtworkSize::Original).await;
     assert!(
         matches!(refused, ArtworkResponse::Err(Error::NotFound { .. })),
+        "{refused:?}"
+    );
+    client.close().await;
+    server.stop().await;
+}
+
+/// Review of 0.21.3: a session a one-time password opened may only
+/// choose a new password. A preview sheet it knows of is refused to it,
+/// as every other image and content is.
+#[tokio::test]
+async fn a_sheet_is_refused_to_a_session_that_may_only_change_its_password() {
+    let (server, client, session) = ready("sheet-password-change", making()).await;
+    tiny_film(&server, 60, "libx264").await;
+    let sheet = made(&client, &session).await.sheets[0].clone();
+    let (served, _) = client
+        .artwork(&session, sheet.clone(), ArtworkSize::Original)
+        .await;
+    assert!(matches!(served, ArtworkResponse::Ok(_)), "{served:?}");
+    server
+        .store
+        .restrict_to_password_change(
+            &spoolframe_server::auth::SessionToken(session.0.clone()).hash(),
+        )
+        .await
+        .unwrap();
+    let (refused, _) = client.artwork(&session, sheet, ArtworkSize::Original).await;
+    assert!(
+        matches!(refused, ArtworkResponse::Err(Error::PasswordChangeRequired)),
         "{refused:?}"
     );
     client.close().await;
@@ -204,7 +240,7 @@ async fn a_server_that_makes_none_says_so() {
         },
     )
     .await;
-    tiny_film(&server, 30, "libx264");
+    tiny_film(&server, 30, "libx264").await;
     assert_eq!(
         get_previews(&client, &session).await,
         Response::Err(Error::NoPreviews)
@@ -247,7 +283,7 @@ async fn start(client: &TestClient, session: &SessionId) -> Response {
 #[tokio::test]
 async fn starting_a_playback_makes_its_previews() {
     let (server, client, session) = ready("on-play", making()).await;
-    tiny_film(&server, 60, "libx264");
+    tiny_film(&server, 60, "libx264").await;
     assert!(matches!(
         start(&client, &session).await,
         Response::Ok(Reply::PlaybackStarted { .. })
@@ -315,7 +351,7 @@ async fn previews_being_made_never_hold_up_a_playback() {
         .await;
     let session = client.login("alice", "correct horse").await;
     // MPEG-4 Part 2, which the client cannot play: converted.
-    tiny_film(&server, 7200, "mpeg4");
+    tiny_film(&server, 7200, "mpeg4").await;
 
     // The previews start, and get going.
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -376,7 +412,7 @@ async fn ahead_previews_are_made_for_a_film_nobody_has_played_or_asked_for() {
     let dir = fresh_dir("ahead").await;
     // The film is there before the server first looks: where the test
     // server's catalog has its movie.
-    tiny_film_at(&dir.join("media").join("movie.mkv"), 60, "libx264");
+    tiny_film_at(&dir.join("media").join("movie.mkv"), 60, "libx264").await;
     let server = TestServer::start_with(
         dir,
         ServerOptions {

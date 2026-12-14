@@ -22,6 +22,10 @@ struct Files {
     files: Mutex<HashMap<String, PathBuf>>,
     indexed: Mutex<HashMap<String, PreviewFrames>>,
     broken: Mutex<HashSet<String>>,
+    /// The library each film in it is in: a film in a library hidden
+    /// from the request ([`crate::catalog::scope`]) is not found, as the
+    /// live catalog's view finds it.
+    libraries: Mutex<HashMap<String, LibraryId>>,
     /// How many times a file's path was asked for.
     asked: std::sync::atomic::AtomicUsize,
 }
@@ -48,6 +52,12 @@ impl Catalog for Files {
     }
     async fn media_path(&self, id: &MediaId) -> Result<PathBuf, CatalogError> {
         self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let hidden = crate::catalog::scope::hidden_now().unwrap_or_default();
+        if let Some(library) = self.libraries.lock().get(id.key())
+            && hidden.contains(library)
+        {
+            return Err(CatalogError::NotFound(id.to_string()));
+        }
         self.files
             .lock()
             .get(id.key())
@@ -94,7 +104,7 @@ async fn setup(test: &str, settings: PreviewSettings) -> Setup {
 
 /// [`setup`], making previews with `ffmpeg`.
 async fn setup_with(test: &str, settings: PreviewSettings, ffmpeg: &str) -> Setup {
-    setup_making(test, settings, ffmpeg, None).await
+    setup_making(test, settings, ffmpeg, None, None).await
 }
 
 async fn setup_making(
@@ -102,24 +112,25 @@ async fn setup_making(
     settings: PreviewSettings,
     ffmpeg: &str,
     maker: Option<Arc<dyn make::MakeTile>>,
+    prober: Option<Prober>,
 ) -> Setup {
     let tmp = spoolframe_test_dir::TestDir::new(&format!("spoolframe-previews-{test}")).await;
     let files = Arc::new(Files::default());
     let encoding = Encoding::default();
-    let sources = PreviewSources {
-        catalog: files.clone(),
-        prober: Arc::new(Prober::new(
-            Tool::unconfined("ffprobe"),
-            Prober::DEFAULT_TIMEOUT,
-        )),
-        transcoding: Arc::new(Transcoding::new(
-            Tool::unconfined("ffmpeg"),
-            Vec::new(),
-            tmp.as_ref().join("encoder-test"),
-        )),
-        ffmpeg: Tool::unconfined(ffmpeg),
-        encoding: encoding.clone(),
-    };
+    let sources =
+        PreviewSources {
+            catalog: files.clone(),
+            prober: Arc::new(prober.unwrap_or_else(|| {
+                Prober::new(Tool::unconfined("ffprobe"), Prober::DEFAULT_TIMEOUT)
+            })),
+            transcoding: Arc::new(Transcoding::new(
+                Tool::unconfined("ffmpeg"),
+                Vec::new(),
+                tmp.as_ref().join("encoder-test"),
+            )),
+            ffmpeg: Tool::unconfined(ffmpeg),
+            encoding: encoding.clone(),
+        };
     let dir = tmp.as_ref().join("previews");
     let previews = match maker {
         Some(maker) => Previews::start_with(&dir, settings, sources, maker).await,
@@ -415,6 +426,48 @@ async fn a_stopping_server_gives_up_the_film_being_made() {
     assert_eq!(setup.previews.cache_total(), 0);
 }
 
+/// Review of 0.21.3: litter a desktop left in a set's `work/<key>`
+/// stays when its tiles are cleaned up after making it, as at start-up.
+#[tokio::test]
+async fn making_a_set_keeps_litter_in_its_work_directory() {
+    let setup = setup("work-litter", settings()).await;
+    let id = setup.film("litter", 30, 0);
+    let path = setup.files.files.lock()["litter"].clone();
+    let key = key(&path, settings().interval).await.unwrap();
+    let work = setup.tmp.as_ref().join("previews").join(WORK).join(&key);
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join(".DS_Store"), b"theirs").unwrap();
+    setup.previews.played(&id);
+    let (made, _) = setup.ready(&id).await;
+    assert_eq!(made, key);
+    assert!(work.join(".DS_Store").exists());
+    let left: Vec<_> = std::fs::read_dir(&work).unwrap().collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+}
+
+/// A sheet found served to someone who sees its film's library is not
+/// then served to someone that library is hidden from: the check is
+/// theirs, not the last caller's, and it does not make it unserved for
+/// the first.
+#[tokio::test]
+async fn a_sheet_is_served_only_to_whom_its_film_s_library_is_shared_with() {
+    use crate::catalog::scope::within;
+    let s = setup("sheet-hidden", settings()).await;
+    let id = s.film("kids", 30, 0);
+    let kids = LibraryId::new(Namespace::Plex, "7").unwrap();
+    s.files.libraries.lock().insert("kids".into(), kids.clone());
+    let (key, _) = s.ready(&id).await;
+    let shown = within(Default::default(), s.previews.sheet(&key, 0)).await;
+    assert!(shown.is_some());
+    let hidden = within([kids].into(), s.previews.sheet(&key, 0)).await;
+    assert!(
+        hidden.is_none(),
+        "served to someone its library is hidden from"
+    );
+    let again = within(Default::default(), s.previews.sheet(&key, 0)).await;
+    assert!(again.is_some(), "refused to someone else, then to its own");
+}
+
 #[tokio::test]
 async fn sound_that_runs_on_past_the_picture_adds_no_tiles() {
     let setup = setup("longer-sound", settings()).await;
@@ -645,7 +698,7 @@ async fn gated(test: &str, settings: PreviewSettings) -> GatedSetup {
         asked: tx,
         permits: permits.clone(),
     });
-    let setup = setup_making(test, settings, "ffmpeg", Some(maker)).await;
+    let setup = setup_making(test, settings, "ffmpeg", Some(maker), None).await;
     GatedSetup {
         setup,
         asked,
@@ -901,7 +954,7 @@ async fn a_set_that_timed_out_is_made_again_at_the_next_play() {
         }
     }
     let maker = Arc::new(TimesOutOnce(Default::default()));
-    let setup = setup_making("timed-out", settings(), "ffmpeg", Some(maker)).await;
+    let setup = setup_making("timed-out", settings(), "ffmpeg", Some(maker), None).await;
     let id = setup.film("a", 30, 0);
     setup.previews.played(&id);
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
@@ -930,4 +983,31 @@ fn tiles_that_show_one_frame_share_its_bytes() {
     let tiles = pick(&frames, Duration::from_secs(10)).unwrap();
     assert_eq!(tiles.len(), 7);
     assert!(tiles[1..6].iter().all(|t| Arc::ptr_eq(t, &tiles[0])));
+}
+
+/// A slow mount: ffprobe on a film that times out once is the moment's,
+/// not the film's, and the next play makes its previews. It was
+/// remembered as failed until the server restarted.
+#[tokio::test]
+async fn a_probe_that_timed_out_is_made_again_at_the_next_play() {
+    let scripts = spoolframe_test_dir::TestDir::new("spoolframe-previews-slow-probe").await;
+    let ffprobe = scripts.as_ref().join("ffprobe");
+    let once = scripts.as_ref().join("once");
+    crate::test_support::write_script(
+        &ffprobe,
+        &format!(
+            "#!/bin/sh\nif [ ! -e '{once}' ]; then touch '{once}'; exec sleep 30; fi\nexec ffprobe \"$@\"\n",
+            once = once.display()
+        ),
+    );
+    let prober = Prober::new(Tool::unconfined(ffprobe), Duration::from_millis(500));
+    let setup = setup_making("slow-probe", settings(), "ffmpeg", None, Some(prober)).await;
+    let id = setup.film("a", 30, 0);
+    setup.previews.played(&id);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while setup.previews.counts().failed == 0 {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    setup.ready(&id).await;
 }
