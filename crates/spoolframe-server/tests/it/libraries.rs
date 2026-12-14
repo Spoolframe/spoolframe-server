@@ -269,6 +269,7 @@ impl Served {
             &Secrets::new(&dir),
             &spoolframe_plex::Changes::new(),
         )
+        .await
         .unwrap();
         let live = Arc::new(LiveCatalog::new(plex.map(Arc::new)));
         let settings = RuntimeSettings::new(
@@ -382,8 +383,11 @@ impl Served {
     }
 
     /// Set `libraries` as an admin does.
-    fn set_libraries(&self, libraries: serde_json::Value) {
-        self.settings.set("libraries", &libraries, "root").unwrap();
+    async fn set_libraries(&self, libraries: serde_json::Value) {
+        self.settings
+            .set("libraries", &libraries, "root")
+            .await
+            .unwrap();
     }
 }
 
@@ -878,9 +882,11 @@ async fn removing_a_library_and_adding_it_back_keeps_its_watch_state() {
     );
 
     // Removed: gone for clients.
-    served.set_libraries(json!([
-        { "name": "Films", "kind": "movies", "plex": { "server": "plex", "section": "1" } },
-    ]));
+    served
+        .set_libraries(json!([
+            { "name": "Films", "kind": "movies", "plex": { "server": "plex", "section": "1" } },
+        ]))
+        .await;
     assert_eq!(served.libraries().await.len(), 1);
     assert!(matches!(
         served.item("plex:movie:cabin:11").await,
@@ -894,7 +900,7 @@ async fn removing_a_library_and_adding_it_back_keeps_its_watch_state() {
     assert_eq!(served.call(watched).await, Response::Ok(Reply::Done));
 
     // Added back: where it was.
-    served.set_libraries(films_and_cabin());
+    served.set_libraries(films_and_cabin()).await;
     assert_eq!(served.item("plex:movie:cabin:11").await.unwrap(), before);
     assert_eq!(
         ids(&served.home().await.continue_watching),
@@ -1772,13 +1778,16 @@ async fn the_first_plex_server_is_removed_only_when_alone_and_its_watch_state_is
         .plex_server_add(&cabin.uri(), None, "root")
         .await
         .unwrap();
-    let refused = settings.plex_server_remove("plex", "root").unwrap_err();
+    let refused = settings
+        .plex_server_remove("plex", "root")
+        .await
+        .unwrap_err();
     assert!(refused.to_string().contains("Cabin"), "{refused}");
     assert!(watched(&served, "plex:movie:11").await);
 
     // Alone, it goes, and the server is not set up again.
-    settings.plex_server_remove("cabin", "root").unwrap();
-    settings.plex_server_remove("plex", "root").unwrap();
+    settings.plex_server_remove("cabin", "root").await.unwrap();
+    settings.plex_server_remove("plex", "root").await.unwrap();
     assert!(matches!(
         served.call(Request::Libraries).await,
         Response::Err(Error::NotSetUp)
@@ -1822,6 +1831,7 @@ async fn the_first_plex_server_a_config_file_names_is_not_removed_at_run_time() 
     let refused = served
         .settings
         .plex_server_remove("plex", "root")
+        .await
         .unwrap_err();
     assert!(refused.to_string().contains("config file"), "{refused}");
     assert_eq!(served.libraries().await.len(), 4);

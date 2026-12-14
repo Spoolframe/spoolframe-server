@@ -393,7 +393,7 @@ impl RuntimeSettings {
     /// The token of the server configured at `url`, if one is: what a
     /// probe of that server uses when given none. Another server's is
     /// never handed out for a URL.
-    pub fn server_token_at(&self, url: &str) -> Option<String> {
+    pub async fn server_token_at(&self, url: &str) -> Option<String> {
         let layers = self.layers();
         let config = layers.config().ok()?;
         let server = config
@@ -401,7 +401,7 @@ impl RuntimeSettings {
             .all_servers()
             .into_iter()
             .find(|s| same_url(&s.url, url.trim()))?;
-        match layers.server_token(&server, self.secrets()) {
+        match layers.server_token(&server, self.secrets()).await {
             Ok(token) => token,
             Err(e) => {
                 // Read as no token, but not quietly.
@@ -460,7 +460,7 @@ impl RuntimeSettings {
 
     /// Save `list` as the libraries, worked out from `base`: refused if
     /// they changed meanwhile (review 2026-10-11 M25).
-    fn save_libraries(
+    async fn save_libraries(
         &self,
         base: &Layers,
         list: &[LibraryConfig],
@@ -471,7 +471,8 @@ impl RuntimeSettings {
             "libraries",
             by,
             vec![("libraries", Some(libraries_value(list)))],
-        )?;
+        )
+        .await?;
         Ok(())
     }
 
@@ -560,7 +561,7 @@ impl RuntimeSettings {
         let id = library_id(&added.plex);
         tracing::info!(by, library = id, name = added.name, "library added");
         list.push(added);
-        self.save_libraries(&base, &list, by)?;
+        self.save_libraries(&base, &list, by).await?;
         Ok(id)
     }
 
@@ -574,7 +575,7 @@ impl RuntimeSettings {
         let mut list = self.chosen(&config).await?;
         let at = Self::position(&list, id)?;
         list[at].name = name.to_owned();
-        self.save_libraries(&base, &list, by)
+        self.save_libraries(&base, &list, by).await
     }
 
     /// Choose every library served now, under Plex's names, while none
@@ -587,7 +588,7 @@ impl RuntimeSettings {
             return Ok(false);
         }
         let list = self.chosen(&config).await?;
-        self.save_libraries(&base, &list, by)?;
+        self.save_libraries(&base, &list, by).await?;
         Ok(true)
     }
 
@@ -603,7 +604,7 @@ impl RuntimeSettings {
         let at = Self::position(&list, id)?;
         let library = list.remove(at);
         list.insert(position.min(list.len()), library);
-        self.save_libraries(&base, &list, by)
+        self.save_libraries(&base, &list, by).await
     }
 
     /// Sync library `id`'s watch state with linked Plex accounts this way
@@ -618,7 +619,7 @@ impl RuntimeSettings {
         let mut list = self.chosen(&config).await?;
         let at = Self::position(&list, id)?;
         list[at].plex.sync = Some(sync.config_name().to_owned());
-        self.save_libraries(&base, &list, by)?;
+        self.save_libraries(&base, &list, by).await?;
         tracing::info!(
             by,
             library = id,
@@ -634,7 +635,7 @@ impl RuntimeSettings {
         let mut list = self.chosen(&config).await?;
         let at = Self::position(&list, id)?;
         let removed = list.remove(at);
-        self.save_libraries(&base, &list, by)?;
+        self.save_libraries(&base, &list, by).await?;
         tracing::info!(
             by,
             library = id,
@@ -672,7 +673,8 @@ impl RuntimeSettings {
         let Some(plex) = &config.plex else {
             // The first: as the wizard's Plex step makes it.
             if let Some(token) = &token {
-                self.set_server_token(FIRST_PLEX_SERVER, Some(token), by)?;
+                self.set_server_token(FIRST_PLEX_SERVER, Some(token), by)
+                    .await?;
             }
             self.change_keys(
                 "plex",
@@ -681,7 +683,8 @@ impl RuntimeSettings {
                     ("plex.url", Some(string(&url))),
                     ("plex.name", Some(string(&name))),
                 ],
-            )?;
+            )
+            .await?;
             tracing::info!(by, url, name, "the first Plex server added");
             return Ok(FIRST_PLEX_SERVER.to_owned());
         };
@@ -706,6 +709,7 @@ impl RuntimeSettings {
         if let Some(token) = &token {
             self.secrets()
                 .set(&plex_token_secret(&id), token)
+                .await
                 .map_err(ChangeError::Write)?;
         }
         let mut more = plex.servers.clone();
@@ -716,16 +720,18 @@ impl RuntimeSettings {
             token_file: None,
             path_mapping: Vec::new(),
         });
-        let changed = self.change_keys(
-            "plex.servers",
-            by,
-            vec![("plex.servers", Some(servers_value(&more)))],
-        );
+        let changed = self
+            .change_keys(
+                "plex.servers",
+                by,
+                vec![("plex.servers", Some(servers_value(&more)))],
+            )
+            .await;
         if let Err(e) = changed {
             // Its token is not left on disk under an id no server has
             // (review 2026-10-11 L39).
             if token.is_some()
-                && let Err(gone) = self.secrets().remove(&plex_token_secret(&id))
+                && let Err(gone) = self.secrets().remove(&plex_token_secret(&id)).await
             {
                 tracing::warn!(server = id, error = %gone, "cannot remove a refused server's token");
             }
@@ -754,7 +760,7 @@ impl RuntimeSettings {
     }
 
     /// Keep `token` as Plex server `id`'s.
-    pub fn plex_server_set_token(
+    pub async fn plex_server_set_token(
         &self,
         id: &str,
         token: &str,
@@ -769,12 +775,12 @@ impl RuntimeSettings {
             }
             .into());
         }
-        self.set_server_token(id, Some(token), by)?;
+        self.set_server_token(id, Some(token), by).await?;
         Ok(())
     }
 
     /// Set Plex server `id`'s path mappings.
-    pub fn plex_server_set_paths(
+    pub async fn plex_server_set_paths(
         &self,
         id: &str,
         mappings: Vec<PathMappingConfig>,
@@ -789,17 +795,17 @@ impl RuntimeSettings {
                 ("plex.servers", Some(servers_value(&servers)))
             }
         };
-        self.change_keys("path mappings", by, vec![key])?;
+        self.change_keys("path mappings", by, vec![key]).await?;
         Ok(())
     }
 
     /// Remove Plex server `id`, its libraries and its token. Their watch
     /// state is kept, under their items' ids.
-    pub fn plex_server_remove(&self, id: &str, by: &str) -> Result<(), LibraryError> {
+    pub async fn plex_server_remove(&self, id: &str, by: &str) -> Result<(), LibraryError> {
         let (layers, config) = self.config_now()?;
         let (mut servers, at) = Self::locate(&config, id)?;
         let Some(at) = at else {
-            return self.first_server_remove(&layers, &config, by);
+            return self.first_server_remove(&layers, &config, by).await;
         };
         let removed = servers.remove(at);
         // Its libraries first: each change is checked, and a library of a
@@ -814,8 +820,9 @@ impl RuntimeSettings {
             keys.push(("libraries", Some(libraries_value(&kept))));
         }
         keys.push(("plex.servers", Some(servers_value(&servers))));
-        self.change_keys_from(&layers, "plex.servers", by, keys)?;
-        if let Err(e) = self.secrets().remove(&plex_token_secret(id)) {
+        self.change_keys_from(&layers, "plex.servers", by, keys)
+            .await?;
+        if let Err(e) = self.secrets().remove(&plex_token_secret(id)).await {
             tracing::warn!(server = id, error = %e, "cannot forget the removed server's token");
         }
         tracing::info!(
@@ -837,7 +844,7 @@ impl RuntimeSettings {
     /// goes with every Plex setting, and the server is not set up again;
     /// its watch state stays where it was, as a removed library's does, and
     /// the same server added back finds it there.
-    fn first_server_remove(
+    async fn first_server_remove(
         &self,
         layers: &Layers,
         config: &ServerConfig,
@@ -880,8 +887,12 @@ impl RuntimeSettings {
         .into_iter()
         .map(|key| (key, None))
         .collect();
-        self.change_keys_from(layers, "plex", by, keys)?;
-        if let Err(e) = self.secrets().remove(&plex_token_secret(FIRST_PLEX_SERVER)) {
+        self.change_keys_from(layers, "plex", by, keys).await?;
+        if let Err(e) = self
+            .secrets()
+            .remove(&plex_token_secret(FIRST_PLEX_SERVER))
+            .await
+        {
             tracing::warn!(error = %e, "cannot forget the removed first server's token");
         }
         tracing::info!(
@@ -1083,6 +1094,13 @@ impl RuntimeSettings {
             })
             .collect();
 
+        // Each token's file read on the blocking pool, before the list.
+        let mut tokens_set = HashSet::new();
+        for source in composite.servers() {
+            if self.secrets().is_set(&plex_token_secret(&source.id)).await {
+                tokens_set.insert(source.id.clone());
+            }
+        }
         let servers = composite
             .servers()
             .iter()
@@ -1092,7 +1110,7 @@ impl RuntimeSettings {
                 mark(&mut status, &source.id, &served);
                 let first = source.id == FIRST_PLEX_SERVER;
                 let server = configured.get(&source.id);
-                let token_set = self.secrets().is_set(&plex_token_secret(&source.id))
+                let token_set = tokens_set.contains(&source.id)
                     || server.is_some_and(|s| s.token_file.is_some());
                 PlexServerEntry {
                     id: source.id.clone(),

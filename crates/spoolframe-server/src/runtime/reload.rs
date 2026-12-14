@@ -101,7 +101,7 @@ impl RuntimeSettings {
     /// settings change waits for it, and it for a settings change.
     pub async fn reload(&self, trigger: &str) -> Result<Reloaded, ConfigError> {
         let one = self.reloading.lock().await;
-        let reloaded = match self.reload_layers(trigger) {
+        let reloaded = match self.reload_layers(trigger).await {
             Ok((reloaded, layers, config)) => {
                 tracing::info!("{trigger}: config reloaded: {}", reloaded.summary());
                 shadowed_warnings(&layers);
@@ -128,12 +128,15 @@ impl RuntimeSettings {
 
     /// Read and check the layers, and, if they load, make them the
     /// server's and apply them; all under the settings lock.
-    fn reload_layers(&self, by: &str) -> Result<(Reloaded, Layers, ServerConfig), ConfigError> {
-        // The files read with the settings lock let go (M26); one reload
-        // or change at a time.
-        let _writing = self.writing.lock();
+    async fn reload_layers(
+        &self,
+        by: &str,
+    ) -> Result<(Reloaded, Layers, ServerConfig), ConfigError> {
+        // The files read with the settings lock let go (M26), on the
+        // blocking pool; one reload or change at a time.
+        let _writing = self.writing.lock().await;
         let layers = self.layers();
-        let fresh = layers.reread()?;
+        let fresh = layers.reread().await?;
         let config = fresh.config()?;
         let (before, after) = (layers.merged(), fresh.merged());
         let reloaded = Reloaded::between(&before, &after, &self.started);
@@ -143,18 +146,21 @@ impl RuntimeSettings {
         // A catalog the files cannot make refuses the reload, as it does
         // the start: the server goes on as it was (review 2026-10-11 M24).
         let plex = if plex_changed {
-            Plex::Made(plex_catalog(
-                &config,
-                &fresh,
-                &self.secrets,
-                self.live.catalog.plex_changes(),
-            )?)
+            Plex::Made(
+                plex_catalog(
+                    &config,
+                    &fresh,
+                    &self.secrets,
+                    self.live.catalog.plex_changes(),
+                )
+                .await?,
+            )
         } else {
             Plex::Same
         };
         *self.layers.lock() = fresh.clone();
         if !reloaded.applied.is_empty() {
-            self.apply(&fresh, plex, "config", by);
+            self.apply(&fresh, plex, "config", by).await;
         }
         Ok((reloaded, fresh, config))
     }
@@ -316,7 +322,7 @@ mod tests {
         let reloaded = settings.reload("test").await.unwrap();
         assert_eq!(reloaded.applied, ["name"]);
         assert_eq!(settings.live.name.as_ref().unwrap().get(), "Den");
-        let entry = settings.entry_for("name").unwrap();
+        let entry = settings.entry_for("name").await.unwrap();
         assert_eq!(entry.value, Some(serde_json::json!("Den")));
         assert!(!entry.restart_pending);
     }
@@ -329,7 +335,7 @@ mod tests {
         let reloaded = settings.reload("test").await.unwrap();
         assert_eq!(reloaded.after_restart, ["network.mdns"]);
         assert!(reloaded.applied.is_empty());
-        let entry = settings.entry_for("network.mdns").unwrap();
+        let entry = settings.entry_for("network.mdns").await.unwrap();
         assert!(entry.restart_pending);
         assert_eq!(entry.value, Some(serde_json::json!(true)));
         assert_eq!(entry.running, Some(serde_json::json!(false)));
@@ -353,7 +359,7 @@ mod tests {
             );
             assert_eq!(settings.live.name.as_ref().unwrap().get(), "Nimble");
             assert_eq!(
-                settings.entry_for("name").unwrap().value,
+                settings.entry_for("name").await.unwrap().value,
                 Some(serde_json::json!("Nimble"))
             );
         }
@@ -376,11 +382,12 @@ mod tests {
             started("spoolframe-reload-runtime-wins", r#"name = "Nimble";"#).await;
         settings
             .set("name", &serde_json::json!("Den"), "root")
+            .await
             .unwrap();
         std::fs::write(&file, r#"name = "Attic";"#).unwrap();
         assert_eq!(settings.reload("test").await.unwrap(), Reloaded::default());
         assert_eq!(settings.live.name.as_ref().unwrap().get(), "Den");
-        let entry = settings.entry_for("name").unwrap();
+        let entry = settings.entry_for("name").await.unwrap();
         assert_eq!(entry.value, Some(serde_json::json!("Den")));
         assert_eq!(entry.overrides, Some(serde_json::json!("Attic")));
         // Locked, the file wins.
@@ -406,6 +413,7 @@ mod tests {
                 } else {
                     settings
                         .set("name", &serde_json::json!(format!("N{i}")), "root")
+                        .await
                         .map(|_| ())
                         .unwrap();
                 }
@@ -416,13 +424,17 @@ mod tests {
         }
         // The runtime layer the changes wrote is what the server has.
         let saved = std::fs::read_to_string(settings.layers().runtime_path()).unwrap();
-        let name = settings.entry_for("name").unwrap().value.unwrap();
+        let name = settings.entry_for("name").await.unwrap().value.unwrap();
         assert!(
             saved.contains(&format!("name = {name};")),
             "{saved} / {name}"
         );
         assert_eq!(
-            settings.entry_for("transcode.max_jobs").unwrap().value,
+            settings
+                .entry_for("transcode.max_jobs")
+                .await
+                .unwrap()
+                .value,
             Some(serde_json::json!(3))
         );
     }

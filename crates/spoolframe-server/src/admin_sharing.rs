@@ -218,15 +218,18 @@ impl AdminApi {
     /// granted once it is served.
     pub(super) async fn add_shared(
         &self,
-        settings: &super::RuntimeSettings,
+        settings: &std::sync::Arc<super::RuntimeSettings>,
         server: &str,
         section: &str,
         name: Option<&str>,
         change: SourceSharingChange,
         by: &str,
     ) -> super::RpcResult<String> {
+        // Its caller runs it all to its end in a task of its own
+        // (`library_add`), the add with it.
+        let add = || settings.library_add(server, section, name, by);
         let Some(sharing) = self.sharing.as_deref() else {
-            return Ok(settings.library_add(server, section, name, by).await?);
+            return Ok(add().await?);
         };
         let source = crate::libraries::source_id(server, section);
         let id: LibraryId = source
@@ -252,7 +255,7 @@ impl AdminApi {
             .set(&id, change.everyone, &people, by)
             .await
             .map_err(internal)?;
-        if let Err(e) = settings.library_add(server, section, name, by).await {
+        if let Err(e) = add().await {
             if let Err(undo) = sharing.restore(&id, before.as_ref()).await {
                 tracing::warn!(error = %undo, source, "cannot put back the sharing of a source not added");
             }

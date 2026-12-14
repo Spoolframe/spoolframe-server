@@ -137,6 +137,7 @@ async fn serve_parts(
         &secrets,
         &spoolframe_plex::Changes::new(),
     )
+    .await
     .unwrap()
     .map(Arc::new);
     let catalog = Arc::new(LiveCatalog::new(plex));

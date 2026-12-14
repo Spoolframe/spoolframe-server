@@ -116,8 +116,10 @@ pub struct RuntimeSettings {
     layers: Mutex<Layers>,
     /// Held while a change is worked out and saved, or the files reread:
     /// one at a time, so `layers` is held only to read or swap it, never
-    /// across a file written and synced (review 2026-10-11 M26).
-    writing: Mutex<()>,
+    /// across a file written and synced (review 2026-10-11 M26). A Tokio
+    /// lock: held across the write, which runs on the blocking pool, so
+    /// what a change decides is what it writes.
+    writing: tokio::sync::Mutex<()>,
     secrets: Secrets,
     state_dir: PathBuf,
     /// Every layer merged as the server started: what the restart
@@ -167,7 +169,7 @@ fn served(plex: &PlexConfig, libraries: &[LibraryConfig]) -> Result<Vec<Served>,
 /// libraries (all of the first one's while `libraries` is left out). Its
 /// caches go out of date as `changes` says (RFC-007): the live catalog's
 /// own ([`crate::catalog::LiveCatalog::plex_changes`]).
-pub fn plex_catalog(
+pub async fn plex_catalog(
     config: &ServerConfig,
     layers: &Layers,
     secrets: &Secrets,
@@ -183,7 +185,7 @@ pub fn plex_catalog(
         .transpose()?;
     let mut sources = Vec::new();
     for server in plex.all_servers() {
-        let token = layers.server_token(&server, secrets)?;
+        let token = layers.server_token(&server, secrets).await?;
         let sections = match &libraries {
             None if server.id == FIRST_PLEX_SERVER => None,
             None => Some(Default::default()),
@@ -215,6 +217,20 @@ pub fn plex_catalog(
 }
 
 /// The admin API's name for the layer a setting's value comes from.
+/// `layers`' runtime layer written, on the blocking pool.
+async fn write_runtime(layers: &Layers) -> std::io::Result<()> {
+    let layers = layers.clone();
+    crate::files::run_blocking(move || {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "inside spawn_blocking (run_blocking)"
+        )]
+        let written = layers.write_runtime();
+        written
+    })
+    .await
+}
+
 fn setting_layer(layer: Layer) -> SettingLayer {
     match layer {
         Layer::Default => SettingLayer::Default,
@@ -244,7 +260,7 @@ impl RuntimeSettings {
         Self {
             started: layers.merged(),
             layers: Mutex::new(layers),
-            writing: Mutex::new(()),
+            writing: tokio::sync::Mutex::new(()),
             secrets: Secrets::new(state_dir),
             state_dir: state_dir.to_owned(),
             live,
@@ -277,13 +293,14 @@ impl RuntimeSettings {
     }
 
     /// Every setting, as `admin.settings` answers.
-    pub fn settings(&self) -> Settings {
+    pub async fn settings(&self) -> Settings {
         let layers = self.layers();
         let merged = layers.merged();
+        let token_set = self.token_set(&layers).await;
         Settings {
             entries: SETTINGS
                 .iter()
-                .map(|s| self.entry(&layers, &merged, s))
+                .map(|s| self.entry(&layers, &merged, s, token_set))
                 .collect(),
             config_file: layers.file_path().map(|p| p.display().to_string()),
             can_restart: true,
@@ -291,14 +308,26 @@ impl RuntimeSettings {
         }
     }
 
-    fn entry(&self, layers: &Layers, merged: &Table, setting: &Setting) -> SettingEntry {
+    /// Whether the runtime Plex token is set, and not locked out: read on
+    /// the blocking pool.
+    async fn token_set(&self, layers: &Layers) -> bool {
+        layers.plex_token_changeable().is_ok() && self.secrets.is_set(PLEX_TOKEN_SECRET).await
+    }
+
+    fn entry(
+        &self,
+        layers: &Layers,
+        merged: &Table,
+        setting: &Setting,
+        token_set: bool,
+    ) -> SettingEntry {
         let apply = match setting.apply {
             Apply::Live => SettingApply::Live,
             Apply::Restart => SettingApply::Restart,
         };
         if setting.secret {
             let locked = layers.plex_token_changeable().is_err();
-            let set = !locked && self.secrets.is_set(PLEX_TOKEN_SECRET);
+            let set = !locked && token_set;
             return SettingEntry {
                 key: setting.key.to_owned(),
                 value: None,
@@ -356,14 +385,15 @@ impl RuntimeSettings {
     }
 
     /// The setting `key` now.
-    pub fn entry_for(&self, key: &str) -> Option<SettingEntry> {
+    pub async fn entry_for(&self, key: &str) -> Option<SettingEntry> {
         let layers = self.layers();
         let merged = layers.merged();
-        settings::setting(key).map(|s| self.entry(&layers, &merged, s))
+        let token_set = self.token_set(&layers).await;
+        settings::setting(key).map(|s| self.entry(&layers, &merged, s, token_set))
     }
 
     /// Set `key` to `value`, as admin `by`.
-    pub fn set(
+    pub async fn set(
         &self,
         key: &str,
         value: &serde_json::Value,
@@ -375,7 +405,7 @@ impl RuntimeSettings {
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
                 .ok_or_else(|| ChangeError::Secret { key: key.into() })?;
-            return self.set_secret(key, Some(token), by);
+            return self.set_secret(key, Some(token), by).await;
         }
         let value = Value::from_json(value).map_err(|message| {
             SettingError::Invalid(ConfigError::Invalid {
@@ -389,34 +419,38 @@ impl RuntimeSettings {
         } else {
             value.to_ucl()
         };
-        self.change(key, by, |layers| Ok(layers.with_set(key, value)?))?;
+        self.change(key, by, |layers| Ok(layers.with_set(key, value)?))
+            .await?;
         tracing::info!(by, key, value = shown, "setting changed");
-        Ok(self.entry_for(key).expect("a known setting"))
+        Ok(self.entry_for(key).await.expect("a known setting"))
     }
 
     /// Take `key` out of the runtime settings (or forget a secret), as
     /// admin `by`.
-    pub fn unset(&self, key: &str, by: &str) -> Result<SettingEntry, ChangeError> {
+    pub async fn unset(&self, key: &str, by: &str) -> Result<SettingEntry, ChangeError> {
         if key == PLEX_TOKEN {
-            return self.set_secret(key, None, by);
+            return self.set_secret(key, None, by).await;
         }
-        self.change(key, by, |layers| Ok(layers.with_unset(key)?))?;
+        self.change(key, by, |layers| Ok(layers.with_unset(key)?))
+            .await?;
         tracing::info!(
             by,
             key,
             "setting unset: the config file's value or the default applies"
         );
-        Ok(self.entry_for(key).expect("a known setting"))
+        Ok(self.entry_for(key).await.expect("a known setting"))
     }
 
-    /// Make `change` to the layers, write the runtime layer, and apply it.
-    fn change(
+    /// Make `change` to the layers, write the runtime layer, and apply it:
+    /// decided and written under the writing lock, the write on the
+    /// blocking pool.
+    async fn change(
         &self,
         key: &str,
         by: &str,
         change: impl FnOnce(&Layers) -> Result<Layers, ChangeError>,
     ) -> Result<(), ChangeError> {
-        let _writing = self.writing.lock();
+        let _writing = self.writing.lock().await;
         let layers = self.layers();
         let changed = change(&layers)?;
         if insecure_over_https(&changed) && !insecure_over_https(&layers) {
@@ -446,36 +480,37 @@ impl RuntimeSettings {
                     &self.secrets,
                     self.live.catalog.plex_changes(),
                 )
+                .await
                 .map_err(SettingError::Invalid)?,
             )
         } else {
             Plex::Same
         };
-        changed.write_runtime().map_err(ChangeError::Write)?;
+        write_runtime(&changed).await.map_err(ChangeError::Write)?;
         *self.layers.lock() = changed.clone();
-        self.apply(&changed, plex, key, by);
+        self.apply(&changed, plex, key, by).await;
         Ok(())
     }
 
-    fn set_secret(
+    async fn set_secret(
         &self,
         key: &str,
         value: Option<&str>,
         by: &str,
     ) -> Result<SettingEntry, ChangeError> {
-        self.set_server_token(FIRST_PLEX_SERVER, value, by)?;
-        Ok(self.entry_for(key).expect("a known setting"))
+        self.set_server_token(FIRST_PLEX_SERVER, value, by).await?;
+        Ok(self.entry_for(key).await.expect("a known setting"))
     }
 
     /// Keep `value` as Plex server `server`'s token, or forget it, and
     /// make the catalog use it.
-    pub(crate) fn set_server_token(
+    pub(crate) async fn set_server_token(
         &self,
         server: &str,
         value: Option<&str>,
         by: &str,
     ) -> Result<(), ChangeError> {
-        let _writing = self.writing.lock();
+        let _writing = self.writing.lock().await;
         let layers = self.layers();
         layers.server_token_changeable(server)?;
         let secret = plex_token_secret(server);
@@ -483,26 +518,31 @@ impl RuntimeSettings {
             Some(token) => self
                 .secrets
                 .set(&secret, token)
+                .await
                 .map_err(ChangeError::Write)?,
             None => {
-                self.secrets.remove(&secret).map_err(ChangeError::Write)?;
+                self.secrets
+                    .remove(&secret)
+                    .await
+                    .map_err(ChangeError::Write)?;
             }
         }
         // Never the value: only that it changed, and who changed it.
         tracing::info!(by, server, set = value.is_some(), "secret setting changed");
-        self.apply(&layers, Plex::Remake, &secret, by);
+        self.apply(&layers, Plex::Remake, &secret, by).await;
         Ok(())
     }
 
     /// Set (or, with `None`, unset) several keys in one change, checked
     /// together: what one admin action changes at once (P3-11).
-    pub(crate) fn change_keys(
+    pub(crate) async fn change_keys(
         &self,
         what: &str,
         by: &str,
         keys: Vec<(&str, Option<Value>)>,
     ) -> Result<(), ChangeError> {
-        self.change(what, by, |layers| Ok(layers.with_changes(keys)?))?;
+        self.change(what, by, |layers| Ok(layers.with_changes(keys)?))
+            .await?;
         tracing::info!(by, what, "settings changed");
         Ok(())
     }
@@ -511,7 +551,7 @@ impl RuntimeSettings {
     /// `base` (read, then Plex asked, then the new list made): refused
     /// with [`ChangeError::Conflict`] if a key it sets is no longer what
     /// `base` had, rather than writing over another edit (M25).
-    pub(crate) fn change_keys_from(
+    pub(crate) async fn change_keys_from(
         &self,
         base: &Layers,
         what: &str,
@@ -530,7 +570,8 @@ impl RuntimeSettings {
                 });
             }
             Ok(layers.with_changes(keys)?)
-        })?;
+        })
+        .await?;
         tracing::info!(by, what, "settings changed");
         Ok(())
     }
@@ -544,7 +585,7 @@ impl RuntimeSettings {
     /// again (it is cheap), but the Plex catalog only when its settings
     /// or token changed: a new one starts without the old one's
     /// connections.
-    fn apply(&self, layers: &Layers, plex: Plex, key: &str, by: &str) {
+    async fn apply(&self, layers: &Layers, plex: Plex, key: &str, by: &str) {
         // Checked when the change was made; a failure here is a file
         // changed under the server, and only logged.
         let config = match layers.config() {
@@ -648,7 +689,9 @@ impl RuntimeSettings {
                 layers,
                 &self.secrets,
                 self.live.catalog.plex_changes(),
-            ) {
+            )
+            .await
+            {
                 Ok(made) => made,
                 Err(e) => {
                     tracing::error!(error = %e, "cannot make the Plex catalog");
@@ -663,12 +706,12 @@ impl RuntimeSettings {
 
     /// The Plex token the server has now: the one set at run time, else
     /// the config's token file's.
-    pub fn plex_token(&self) -> Option<String> {
+    pub async fn plex_token(&self) -> Option<String> {
         let layers = self.layers();
         let config = layers.config().ok()?;
         let token = match &config.plex {
-            Some(plex) => layers.plex_token(plex, &self.secrets),
-            None => self.secrets.get(PLEX_TOKEN_SECRET).map_err(|source| {
+            Some(plex) => layers.plex_token(plex, &self.secrets).await,
+            None => self.secrets.get(PLEX_TOKEN_SECRET).await.map_err(|source| {
                 crate::config::ConfigError::Token {
                     path: self.secrets.path(PLEX_TOKEN_SECRET),
                     source,
@@ -698,8 +741,8 @@ impl RuntimeSettings {
 
     /// This installation's id at plex.tv, which a PIN is bound to: made
     /// once, and kept beside the secrets.
-    pub fn plex_client_id(&self) -> std::io::Result<String> {
-        self.secrets.plex_client_id()
+    pub async fn plex_client_id(&self) -> std::io::Result<String> {
+        self.secrets.plex_client_id().await
     }
 
     /// The wizard's progress: the confirmed steps, and whether it is over.
@@ -710,7 +753,7 @@ impl RuntimeSettings {
     /// Step `step` confirmed, and with `finish` the wizard over, as admin
     /// `by`. Written to the runtime layer, so a wizard left half-way
     /// resumes after a restart.
-    pub fn setup_progress(
+    pub async fn setup_progress(
         &self,
         step: Option<&str>,
         finish: bool,
@@ -726,7 +769,7 @@ impl RuntimeSettings {
         // One change at a time, as [`RuntimeSettings::change`]: a setting
         // saved meanwhile is not written over with the layers from before
         // it, and `layers` is not held while the file is synced (M26).
-        let _writing = self.writing.lock();
+        let _writing = self.writing.lock().await;
         let layers = self.layers();
         let (mut done, finished) = layers.setup();
         if let Some(step) = step
@@ -735,30 +778,24 @@ impl RuntimeSettings {
             done.push(step.to_owned());
         }
         let changed = layers.with_setup(&done, finished || finish);
-        changed.write_runtime().map_err(ChangeError::Write)?;
+        write_runtime(&changed).await.map_err(ChangeError::Write)?;
         let now = changed.setup();
         *self.layers.lock() = changed;
         tracing::info!(by, step, finish, "setup wizard step confirmed");
         Ok(now)
     }
 
-    /// `write`, a change to the settings, made on the blocking pool: it
-    /// waits for the writing lock and writes and syncs the runtime layer,
-    /// and neither may park a runtime worker (an admin RPC's).
-    pub async fn off_thread<T, F>(self: &Arc<Self>, write: F) -> T
+    /// `change`, a change to the settings, run to its end in a task of its
+    /// own: a caller that goes away (an admin RPC whose client left) does
+    /// not cut it off between the runtime layer written and the live
+    /// settings brought to it. Every change from outside goes through it.
+    pub async fn off_task<T, F, Fut>(self: &Arc<Self>, change: F) -> T
     where
-        F: FnOnce(&Self) -> T + Send + 'static,
+        F: FnOnce(Arc<Self>) -> Fut,
+        Fut: std::future::Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
-        let settings = self.clone();
-        match tokio::task::spawn_blocking(move || write(&settings)).await {
-            Ok(done) => done,
-            Err(e) => match e.try_into_panic() {
-                Ok(panic) => std::panic::resume_unwind(panic),
-                // Only a runtime shutting down cancels a blocking task.
-                Err(e) => panic!("a settings write did not run: {e}"),
-            },
-        }
+        to_the_end(change(self.clone())).await
     }
 
     /// Ask for a restart: the server stops, then its supervisor starts it
@@ -779,16 +816,37 @@ impl RuntimeSettings {
     }
 }
 
+/// `work` run to its end in a task of its own, and awaited: a caller
+/// that goes away (an admin RPC whose client left) does not cut it off
+/// halfway. It runs in the caller's span, under the caller's subscriber,
+/// as [`crate::files::run_blocking`] does: what it logs is the caller's.
+/// A panic in it is resumed here.
+pub async fn to_the_end<T: Send + 'static>(
+    work: impl std::future::Future<Output = T> + Send + 'static,
+) -> T {
+    use tracing::Instrument as _;
+    use tracing::instrument::WithSubscriber as _;
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    crate::files::joined(tokio::spawn(
+        work.in_current_span().with_subscriber(dispatch),
+    ))
+    .await
+}
+
 #[cfg(test)]
 #[allow(
     clippy::disallowed_methods,
     reason = "test code: fixtures are made and checked with blocking calls"
 )]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::test_support::alone;
 
-    async fn settings(file: Option<&str>) -> (RuntimeSettings, spoolframe_test_dir::TestDir) {
+    /// Settings over a directory of their own, with `file` as the config
+    /// file if given.
+    pub(crate) async fn settings(
+        file: Option<&str>,
+    ) -> (RuntimeSettings, spoolframe_test_dir::TestDir) {
         let dir = spoolframe_test_dir::TestDir::new("spoolframe-runtime").await;
         let file_path = dir.as_ref().join("server.ucl");
         let layers = Layers::from_texts(
@@ -807,6 +865,50 @@ mod tests {
         )
     }
 
+    /// The settings' writing lock, held: a change or reload waits on it.
+    pub(crate) async fn writing_held(
+        settings: &RuntimeSettings,
+    ) -> tokio::sync::MutexGuard<'_, ()> {
+        settings.writing.lock().await
+    }
+
+    /// A change run off the caller's task logs in the caller's span, to the caller's
+    /// subscriber, from whichever worker runs it: a settings change's
+    /// audit line stays with the admin request that made it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_change_off_task_logs_in_the_caller_s_span() {
+        use tracing::Instrument as _;
+        use tracing::instrument::WithSubscriber as _;
+        let captured = crate::test_support::Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_ansi(false)
+            .finish();
+        let (settings, _dir) = settings(None).await;
+        let settings = Arc::new(settings);
+        // The span made under the test's subscriber, as a request's is.
+        async {
+            async {
+                settings
+                    .off_task(|_| async {
+                        tokio::task::yield_now().await;
+                        tracing::info!("the change is written");
+                    })
+                    .await;
+            }
+            .instrument(tracing::info_span!("admin_request", by = "root"))
+            .await;
+        }
+        .with_subscriber(subscriber)
+        .await;
+        let log = String::from_utf8(captured.0.lock().clone()).unwrap();
+        let line = log
+            .lines()
+            .find(|l| l.contains("the change is written"))
+            .unwrap_or_else(|| panic!("not logged to the caller's subscriber:\n{log}"));
+        assert!(line.contains("admin_request{by=\"root\"}"), "{line}");
+    }
+
     /// The catalog's replies' memory is a live setting: a lower limit
     /// reaches the catalog the server serves from at once.
     #[tokio::test]
@@ -815,6 +917,7 @@ mod tests {
         assert_eq!(settings.catalog().replies().limit(), 64 << 20);
         settings
             .set("catalog.memory_mb", &serde_json::json!(8), "root")
+            .await
             .unwrap();
         assert_eq!(settings.catalog().replies().limit(), 8 << 20);
     }
@@ -825,14 +928,16 @@ mod tests {
     #[tokio::test]
     async fn setup_progress_waits_for_a_change_being_written() {
         let (settings, _dir) = settings(None).await;
-        std::thread::scope(|scope| {
-            let writing = settings.writing.lock();
-            let step = scope.spawn(|| settings.setup_progress(Some("plex"), false, "root"));
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            assert!(!step.is_finished(), "it did not wait for the change");
-            drop(writing);
-            assert_eq!(step.join().unwrap().unwrap().0, ["plex"]);
+        let settings = Arc::new(settings);
+        let writing = settings.writing.lock().await;
+        let step = tokio::spawn({
+            let settings = settings.clone();
+            async move { settings.setup_progress(Some("plex"), false, "root").await }
         });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!step.is_finished(), "it did not wait for the change");
+        drop(writing);
+        assert_eq!(step.await.unwrap().unwrap().0, ["plex"]);
     }
 
     /// A change from an admin RPC waits for the writing lock, and then
@@ -843,21 +948,23 @@ mod tests {
         use std::time::Duration;
         let (settings, _dir) = settings(None).await;
         let settings = Arc::new(settings);
-        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel();
         let holder = {
             let settings = settings.clone();
-            std::thread::spawn(move || {
-                let _writing = settings.writing.lock();
+            tokio::spawn(async move {
+                let _writing = settings.writing.lock().await;
                 held_tx.send(()).unwrap();
-                std::thread::sleep(Duration::from_millis(600));
+                tokio::time::sleep(Duration::from_millis(600)).await;
             })
         };
-        held_rx.recv().unwrap();
+        held_rx.await.unwrap();
         let step = tokio::spawn({
             let settings = settings.clone();
             async move {
                 settings
-                    .off_thread(|s| s.setup_progress(Some("plex"), false, "root"))
+                    .off_task(
+                        |s| async move { s.setup_progress(Some("plex"), false, "root").await },
+                    )
                     .await
             }
         });
@@ -869,7 +976,7 @@ mod tests {
             "the timer waited {waited:?} for the change"
         );
         assert_eq!(step.await.unwrap().unwrap().0, ["plex"]);
-        holder.join().unwrap();
+        holder.await.unwrap();
     }
 
     /// The wizard's progress takes only the wizard's steps: anything else,
@@ -880,7 +987,10 @@ mod tests {
         let (settings, _dir) = settings(None).await;
         for step in ["${SF_ENV_SECRET}", "nonsense", ""] {
             assert!(
-                settings.setup_progress(Some(step), false, "root").is_err(),
+                settings
+                    .setup_progress(Some(step), false, "root")
+                    .await
+                    .is_err(),
                 "{step:?}"
             );
         }
@@ -888,6 +998,7 @@ mod tests {
         assert_eq!(
             settings
                 .setup_progress(Some("playback"), false, "root")
+                .await
                 .unwrap()
                 .0,
             ["playback"]
@@ -899,15 +1010,20 @@ mod tests {
         let (settings, _dir) = settings(None).await;
         let entry = settings
             .set("name", &serde_json::json!("Den"), "root")
+            .await
             .unwrap();
         assert_eq!(entry.value, Some(serde_json::json!("Den")));
         assert_eq!(entry.layer, Some(SettingLayer::Runtime));
         assert_eq!(settings.live.name.as_ref().unwrap().get(), "Den");
         settings
             .set("admin.insecure_cookies", &serde_json::json!(true), "root")
+            .await
             .unwrap();
         assert!(settings.live.cookies.insecure());
-        settings.unset("admin.insecure_cookies", "root").unwrap();
+        settings
+            .unset("admin.insecure_cookies", "root")
+            .await
+            .unwrap();
         assert!(!settings.live.cookies.insecure());
     }
 
@@ -919,10 +1035,11 @@ mod tests {
         assert!(!settings.live.mcp.on());
         let entry = settings
             .set("mcp.enabled", &serde_json::json!(true), "root")
+            .await
             .unwrap();
         assert!(!entry.restart_pending);
         assert!(settings.live.mcp.on());
-        settings.unset("mcp.enabled", "root").unwrap();
+        settings.unset("mcp.enabled", "root").await.unwrap();
         assert!(!settings.live.mcp.on());
     }
 
@@ -939,6 +1056,7 @@ mod tests {
                 &serde_json::json!([{ "name": "Agent", "pattern": "https://agent.example/cb" }]),
                 "root",
             )
+            .await
             .unwrap();
         assert!(!entry.restart_pending);
         assert!(!settings.live.mcp.redirect_allowed(claude));
@@ -948,11 +1066,13 @@ mod tests {
                 .mcp
                 .redirect_allowed("https://agent.example/cb")
         );
-        let refused = settings.set(
-            "mcp.allowed_redirects",
-            &serde_json::json!([{ "name": "Agent", "pattern": "http://agent.example/cb" }]),
-            "root",
-        );
+        let refused = settings
+            .set(
+                "mcp.allowed_redirects",
+                &serde_json::json!([{ "name": "Agent", "pattern": "http://agent.example/cb" }]),
+                "root",
+            )
+            .await;
         assert!(refused.is_err());
         assert!(
             settings
@@ -960,7 +1080,10 @@ mod tests {
                 .mcp
                 .redirect_allowed("https://agent.example/cb")
         );
-        settings.unset("mcp.allowed_redirects", "root").unwrap();
+        settings
+            .unset("mcp.allowed_redirects", "root")
+            .await
+            .unwrap();
         assert!(settings.live.mcp.redirect_allowed(claude));
     }
 
@@ -990,6 +1113,7 @@ mod tests {
         let settings = RuntimeSettings::new(layers, dir.as_ref(), live, RestartMode::InPlace);
         settings
             .set("watch.watched_percent", &serde_json::json!(80), "root")
+            .await
             .unwrap();
         assert_eq!(watch.rules().watched_fraction, 0.8);
         assert_eq!(watch.rules().throttle, std::time::Duration::from_millis(1));
@@ -1022,12 +1146,15 @@ mod tests {
         settings.live.previews = Some(previews.clone());
         settings
             .set("previews.when", &serde_json::json!("never"), "root")
+            .await
             .unwrap();
         settings
             .set("previews.interval_secs", &serde_json::json!(4), "root")
+            .await
             .unwrap();
         settings
             .set("previews.workers", &serde_json::json!(3), "root")
+            .await
             .unwrap();
         let now = previews.settings();
         assert_eq!(now.when, When::Never);
@@ -1053,6 +1180,7 @@ mod tests {
         settings.live.index_ahead = Some(ahead.clone());
         let entry = settings
             .set("experimental.index_ahead", &serde_json::json!(true), "root")
+            .await
             .unwrap();
         assert!(!entry.restart_pending);
         assert!(ahead.on());
@@ -1062,6 +1190,7 @@ mod tests {
                 &serde_json::json!(false),
                 "root",
             )
+            .await
             .unwrap();
         assert!(!ahead.on());
     }
@@ -1109,12 +1238,16 @@ mod tests {
             ("subtitles.read_ahead", false),
             ("media.warm_next_episode", false),
         ] {
-            let entry = settings.set(key, &serde_json::json!(on), "root").unwrap();
+            let entry = settings
+                .set(key, &serde_json::json!(on), "root")
+                .await
+                .unwrap();
             assert!(!entry.restart_pending, "{key}");
         }
         assert_eq!((ahead.on(), warm_up.on()), (false, false));
         settings
             .set("media.warm_next_episode", &serde_json::json!(true), "root")
+            .await
             .unwrap();
         assert_eq!((ahead.on(), warm_up.on()), (false, true));
     }
@@ -1163,6 +1296,7 @@ mod tests {
         settings.live.subtitles = Some(subtitles.clone());
         settings
             .set("subtitles.ocr", &serde_json::json!("always"), "root")
+            .await
             .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while subtitles.decoder_checked().is_none() {
@@ -1171,6 +1305,7 @@ mod tests {
         }
         settings
             .set("subtitles.read_ahead", &serde_json::json!(false), "root")
+            .await
             .unwrap();
         assert_eq!(subtitles.mode(), OcrMode::Never);
         assert!(!background.on());
@@ -1217,6 +1352,7 @@ mod tests {
         );
         let entry = settings
             .set("subtitles.ocr", &serde_json::json!("never"), "root")
+            .await
             .unwrap();
         assert!(!entry.restart_pending);
         assert_eq!(subtitles.mode(), OcrMode::Never);
@@ -1224,17 +1360,20 @@ mod tests {
         assert!(!background.on());
         settings
             .set("subtitles.ocr", &serde_json::json!("always"), "root")
+            .await
             .unwrap();
         assert_eq!(subtitles.mode(), OcrMode::Always);
         assert!(background.on());
         // `subtitles.cache_mb` too.
         settings
             .set("subtitles.cache_mb", &serde_json::json!(100), "root")
+            .await
             .unwrap();
         assert_eq!(subtitles.cache_bytes(), 100 << 20);
         assert!(
             settings
                 .set("subtitles.ocr", &serde_json::json!("sometimes"), "root")
+                .await
                 .is_err()
         );
         assert_eq!(subtitles.mode(), OcrMode::Always);
@@ -1253,6 +1392,7 @@ mod tests {
                 &serde_json::json!(missing.display().to_string()),
                 "root",
             )
+            .await
             .unwrap_err();
         assert!(refused.to_string().contains("token_file"), "{refused}");
         assert!(!dir.as_ref().join("runtime.ucl").exists());
@@ -1273,13 +1413,16 @@ mod tests {
                 "a",
                 vec![("name", Some(tree::Value::String("First".into())))],
             )
+            .await
             .unwrap();
-        let stale = settings.change_keys_from(
-            &base,
-            "name",
-            "b",
-            vec![("name", Some(tree::Value::String("Second".into())))],
-        );
+        let stale = settings
+            .change_keys_from(
+                &base,
+                "name",
+                "b",
+                vec![("name", Some(tree::Value::String("Second".into())))],
+            )
+            .await;
         assert!(
             matches!(stale, Err(ChangeError::Conflict { .. })),
             "{stale:?}"
@@ -1297,6 +1440,7 @@ mod tests {
                 "b",
                 vec![("name", Some(tree::Value::String("Second".into())))],
             )
+            .await
             .unwrap();
     }
 
@@ -1316,10 +1460,10 @@ mod tests {
             "issuer": "https://id.example.org",
             "client_id": "spoolframe",
         }]);
-        let entry = settings.set("auth.oidc", &provider, "root").unwrap();
+        let entry = settings.set("auth.oidc", &provider, "root").await.unwrap();
         assert_eq!(entry.apply, SettingApply::Live);
         assert_eq!(oidc.names(), ["Pocket ID"]);
-        settings.unset("auth.oidc", "root").unwrap();
+        settings.unset("auth.oidc", "root").await.unwrap();
         assert!(oidc.names().is_empty());
         // One the server would refuse is refused here, saying why.
         let refused = settings
@@ -1328,7 +1472,7 @@ mod tests {
                 &serde_json::json!([{ "name": "A", "issuer": "http://id.example.org", "client_id": "x" }]),
                 "root",
             )
-            .unwrap_err();
+            .await.unwrap_err();
         assert!(
             refused.to_string().contains("not an https URL"),
             "{refused}"
@@ -1342,6 +1486,7 @@ mod tests {
         settings.live.metrics = Some(metrics.clone());
         let entry = settings
             .set("admin.metrics", &serde_json::json!(true), "root")
+            .await
             .unwrap();
         assert_eq!(entry.apply, SettingApply::Live);
         assert!(metrics.access().enabled());
@@ -1351,10 +1496,11 @@ mod tests {
                 &serde_json::json!("10.0.0.0/8"),
                 "root",
             )
+            .await
             .unwrap();
         assert!(metrics.access().allows("10.9.8.7".parse().unwrap()));
         assert!(!metrics.access().allows("127.0.0.1".parse().unwrap()));
-        settings.unset("admin.metrics", "root").unwrap();
+        settings.unset("admin.metrics", "root").await.unwrap();
         assert!(!metrics.access().enabled());
     }
 
@@ -1380,6 +1526,7 @@ mod tests {
                 &serde_json::json!({ "authorization": "Bearer s3cr3t" }),
                 "root",
             )
+            .await
             .unwrap();
         let page = logged.page(&Default::default());
         assert!(
@@ -1393,9 +1540,9 @@ mod tests {
             "{page:?}"
         );
         // Nor returned, nor shown: only that it is set.
-        let entry = settings.entry_for("telemetry.otlp.headers").unwrap();
+        let entry = settings.entry_for("telemetry.otlp.headers").await.unwrap();
         assert!(entry.set && entry.secret && entry.value.is_none());
-        let all = serde_json::to_string(&settings.settings()).unwrap();
+        let all = serde_json::to_string(&settings.settings().await).unwrap();
         assert!(!all.contains("s3cr3t"), "{all}");
         let shown = settings.layers().show(settings.secrets());
         assert!(shown.contains("telemetry.otlp.headers = (set);"), "{shown}");
@@ -1428,6 +1575,7 @@ mod tests {
         // the Plex token, a secret.
         settings
             .set_server_token(FIRST_PLEX_SERVER, Some("token"), "root")
+            .await
             .unwrap();
         let page = logged.page(&Default::default());
         assert!(
@@ -1453,9 +1601,10 @@ mod tests {
         settings.live.logs = Some(logs.clone());
         settings
             .set("logs.buffer_lines", &serde_json::json!(50), "root")
+            .await
             .unwrap();
         assert_eq!(logs.capacity(), 50);
-        settings.unset("logs.buffer_lines", "root").unwrap();
+        settings.unset("logs.buffer_lines", "root").await.unwrap();
         assert_eq!(logs.capacity(), 5000);
     }
 
@@ -1464,6 +1613,7 @@ mod tests {
         let (settings, dir) = settings(None).await;
         let entry = settings
             .set("network.port", &serde_json::json!(7440), "root")
+            .await
             .unwrap();
         assert_eq!(entry.apply, SettingApply::Restart);
         assert!(entry.restart_pending);
@@ -1475,11 +1625,12 @@ mod tests {
         assert!(saved.contains("port = 7440;"), "{saved}");
         let entry = settings
             .set("network.mdns", &serde_json::json!(false), "root")
+            .await
             .unwrap();
         assert_eq!(entry.running, Some(serde_json::json!(true)));
         assert_eq!(entry.value, Some(serde_json::json!(false)));
         // Back to what the server started with: nothing waits.
-        let entry = settings.unset("network.port", "root").unwrap();
+        let entry = settings.unset("network.port", "root").await.unwrap();
         assert!(!entry.restart_pending);
         assert_eq!(entry.running, None);
     }
@@ -1491,6 +1642,7 @@ mod tests {
         let (settings, _dir) = settings(None).await;
         let entry = settings
             .set("experimental.federation", &serde_json::json!(true), "root")
+            .await
             .unwrap();
         assert_eq!(entry.apply, SettingApply::Restart);
         assert!(entry.restart_pending);
@@ -1509,6 +1661,7 @@ mod tests {
                 &serde_json::json!("[::]:7422"),
                 "root",
             )
+            .await
             .unwrap();
         assert!(entry.restart_pending);
         assert_eq!(entry.running, None);
@@ -1519,6 +1672,7 @@ mod tests {
                 &serde_json::json!("media:7422"),
                 "root",
             )
+            .await
             .unwrap_err();
         assert!(
             refused.to_string().contains("http_playback.listen"),
@@ -1549,10 +1703,11 @@ mod tests {
         assert!(settings.live.catalog.plex().is_none());
         settings
             .set("plex.url", &serde_json::json!("http://127.0.0.1:9"), "root")
+            .await
             .unwrap();
         let plex = settings.live.catalog.plex().expect("set up");
         assert_eq!(plex.base_url(), "http://127.0.0.1:9");
-        settings.unset("plex.url", "root").unwrap();
+        settings.unset("plex.url", "root").await.unwrap();
         assert!(settings.live.catalog.plex().is_none());
     }
 
@@ -1561,6 +1716,7 @@ mod tests {
         let (settings, dir) = settings(Some(r#"plex { url = "http://127.0.0.1:9"; }"#)).await;
         let entry = settings
             .set(PLEX_TOKEN, &serde_json::json!("s3cr3t-t0ken"), "root")
+            .await
             .unwrap();
         assert!(entry.secret && entry.set);
         assert_eq!(entry.value, None);
@@ -1568,30 +1724,34 @@ mod tests {
             settings
                 .secrets()
                 .get(PLEX_TOKEN_SECRET)
+                .await
                 .unwrap()
                 .as_deref(),
             Some("s3cr3t-t0ken")
         );
         // Not in the runtime layer, nor in what the API answers.
         assert!(!dir.as_ref().join("runtime.ucl").exists());
-        let all = serde_json::to_string(&settings.settings()).unwrap();
+        let all = serde_json::to_string(&settings.settings().await).unwrap();
         assert!(!all.contains("s3cr3t"), "{all}");
         assert!(matches!(
-            settings.set(PLEX_TOKEN, &serde_json::json!(""), "root"),
+            settings
+                .set(PLEX_TOKEN, &serde_json::json!(""), "root")
+                .await,
             Err(ChangeError::Secret { .. })
         ));
-        let entry = settings.unset(PLEX_TOKEN, "root").unwrap();
+        let entry = settings.unset(PLEX_TOKEN, "root").await.unwrap();
         assert!(!entry.set);
     }
 
     #[tokio::test]
     async fn a_locked_key_shows_its_lock_and_is_not_changed() {
         let (settings, _dir) = settings(Some(r#"locked = true; name = "Nimble";"#)).await;
-        let entry = settings.entry_for("name").unwrap();
+        let entry = settings.entry_for("name").await.unwrap();
         assert!(entry.locked);
         assert_eq!(entry.layer, Some(SettingLayer::File));
         let refused = settings
             .set("name", &serde_json::json!("Den"), "root")
+            .await
             .unwrap_err();
         assert!(
             matches!(refused, ChangeError::Setting(SettingError::Locked { .. })),
@@ -1605,6 +1765,7 @@ mod tests {
         let (settings, _dir) = settings(Some(r#"name = "Nimble";"#)).await;
         let entry = settings
             .set("name", &serde_json::json!("Den"), "root")
+            .await
             .unwrap();
         assert_eq!(entry.overrides, Some(serde_json::json!("Nimble")));
         assert!(!entry.locked);

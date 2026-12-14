@@ -749,12 +749,14 @@ pub async fn serve(
     if let Some(metrics) = &admin.metrics {
         metrics.observe_store(admin.auth.store().clone());
     }
-    let checks = Arc::new(
-        admin
-            .settings
-            .as_ref()
-            .map_or_else(PathChecks::default, |s| PathChecks::kept_in(s.state_dir())),
-    );
+    // The last check is read from the state directory on the blocking pool.
+    let checks = Arc::new(match admin.settings.as_ref() {
+        Some(settings) => {
+            let dir = settings.state_dir().to_owned();
+            crate::files::run_blocking(move || PathChecks::kept_in(&dir)).await
+        }
+        None => PathChecks::default(),
+    });
     let api = AdminApi {
         oauth: Arc::new(crate::oauth::OAuth::new(
             admin.auth.store().clone(),
@@ -1303,7 +1305,8 @@ impl AdminApi {
         self.metrics.as_deref()
     }
 
-    pub(crate) fn metrics_arc(&self) -> Option<Arc<crate::metrics::Metrics>> {
+    /// The registry, shared: for work moved to the blocking pool.
+    pub(crate) fn metrics_shared(&self) -> Option<Arc<crate::metrics::Metrics>> {
         self.metrics.clone()
     }
 
@@ -1459,8 +1462,8 @@ impl AdminApi {
 
     /// The identity key's public half, as the apps pin it; `None` before
     /// the server has one.
-    fn endpoint_id(&self) -> RpcResult<Option<String>> {
-        self.backups()?.endpoint_id().map_err(internal)
+    async fn endpoint_id(&self) -> RpcResult<Option<String>> {
+        self.backups()?.endpoint_id().await.map_err(internal)
     }
 
     /// How the server's secrets are kept on disk (RFC-013); `None` for a
@@ -1488,7 +1491,7 @@ impl AdminApi {
         let saved = match saved {
             Some(saved) => saved,
             None if !matters => false,
-            None => match self.endpoint_id()? {
+            None => match self.endpoint_id().await? {
                 Some(id) => self
                     .auth
                     .store()
@@ -1528,7 +1531,7 @@ impl AdminApi {
         };
         let downloaded = BackupDownloaded {
             store: self.auth.store().clone(),
-            endpoint_id: backups.endpoint_id(),
+            endpoint_id: backups.endpoint_id().await,
             user: user.user,
             file_name: taken.file_name.clone(),
         };
@@ -2031,7 +2034,10 @@ impl AdminApi {
         let accounts = self.accounts()?;
         Ok(match accounts.link(user).await.map_err(internal)? {
             Some(Link::Account(a)) => Some(a.token),
-            Some(Link::Owner) => self.settings.as_ref().and_then(|s| s.plex_token()),
+            Some(Link::Owner) => match &self.settings {
+                Some(settings) => settings.plex_token().await,
+                None => None,
+            },
             None => None,
         })
     }
@@ -3755,9 +3761,11 @@ impl AdminApiServer for AdminApi {
         // Off the async threads, as sign-in reads it: sealing it may ask
         // the TPM for the master key.
         settings
-            .off_thread(move |s| match value {
-                Some(value) => s.secrets().set(&name, &value),
-                None => s.secrets().remove(&name).map(drop),
+            .off_task(move |s| async move {
+                match value {
+                    Some(value) => s.secrets().set(&name, &value).await,
+                    None => s.secrets().remove(&name).await.map(drop),
+                }
             })
             .await
             .map_err(internal)?;
@@ -3941,7 +3949,7 @@ impl AdminApiServer for AdminApi {
     async fn backup_nudge(&self, ext: &Extensions) -> RpcResult<BackupNudge> {
         let user = self.admin(ext).await?;
         let store = self.auth.store();
-        let saved = match self.endpoint_id()? {
+        let saved = match self.endpoint_id().await? {
             Some(id) => Some(store.key_saved(&id).await.map_err(internal)?),
             None => None,
         };
@@ -3989,9 +3997,18 @@ impl AdminApiServer for AdminApi {
     async fn recovery_phrase(&self, ext: &Extensions) -> RpcResult<RecoveryPhrase> {
         let user = self.recent_admin(ext).await?;
         let backups = self.backups()?;
-        let key = crate::identity::load_existing(backups.state_dir(), backups.keys())
-            .map_err(internal)?
-            .ok_or_else(|| error(error_code::NOT_CONFIGURED, "the server has no key yet"))?;
+        let (state_dir, keys) = (backups.state_dir().to_owned(), backups.keys().clone());
+        let key = crate::files::run_blocking(move || {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "inside spawn_blocking (run_blocking)"
+            )]
+            let key = crate::identity::load_existing(&state_dir, &keys);
+            key
+        })
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| error(error_code::NOT_CONFIGURED, "the server has no key yet"))?;
         let words = crate::backup::phrase::words(&key);
         self.audit_web(user.user, "recovery_phrase.show", &key.public().to_string())
             .await;
@@ -4007,7 +4024,8 @@ impl AdminApiServer for AdminApi {
     async fn recovery_phrase_saved(&self, ext: &Extensions) -> RpcResult<()> {
         let user = self.recent_admin(ext).await?;
         let id = self
-            .endpoint_id()?
+            .endpoint_id()
+            .await?
             .ok_or_else(|| error(error_code::NOT_CONFIGURED, "the server has no key yet"))?;
         self.auth
             .store()
@@ -4145,7 +4163,10 @@ impl AdminApiServer for AdminApi {
         let kept = {
             let by = by.clone();
             settings
-                .off_thread(move |s| s.set(PLEX_TOKEN, &serde_json::Value::String(token), &by))
+                .off_task(move |s| async move {
+                    s.set(PLEX_TOKEN, &serde_json::Value::String(token), &by)
+                        .await
+                })
                 .await
         };
         kept?;
@@ -4159,13 +4180,14 @@ impl AdminApiServer for AdminApi {
 
     async fn settings(&self, ext: &Extensions) -> RpcResult<Settings> {
         let (settings, _) = self.settings_as_admin(ext).await?;
-        Ok(settings.settings())
+        Ok(settings.settings().await)
     }
 
     async fn admin_actions(&self, ext: &Extensions) -> RpcResult<Vec<AdminAction>> {
         let (settings, _) = self.settings_as_admin(ext).await?;
         let waiting = settings
             .settings()
+            .await
             .entries
             .iter()
             .filter(|e| e.restart_pending)
@@ -4206,7 +4228,7 @@ impl AdminApiServer for AdminApi {
             .settings_as_recent_admin(ext, sensitive_setting(&key))
             .await?;
         Ok(settings
-            .off_thread(move |s| s.set(&key, &value, &by))
+            .off_task(move |s| async move { s.set(&key, &value, &by).await })
             .await?)
     }
 
@@ -4214,7 +4236,9 @@ impl AdminApiServer for AdminApi {
         let (settings, by) = self
             .settings_as_recent_admin(ext, sensitive_setting(&key))
             .await?;
-        Ok(settings.off_thread(move |s| s.unset(&key, &by)).await?)
+        Ok(settings
+            .off_task(move |s| async move { s.unset(&key, &by).await })
+            .await?)
     }
 
     async fn restart(&self, ext: &Extensions) -> RpcResult<()> {
@@ -4227,8 +4251,11 @@ impl AdminApiServer for AdminApi {
 
     async fn config_reload(&self, ext: &Extensions) -> RpcResult<ConfigReload> {
         let (settings, by) = self.settings_as_recent_admin(ext, true).await?;
+        // A change from outside, as any other (off_task): a client that
+        // leaves does not cut the reload off between the files read and
+        // the live settings brought to them.
         let reloaded = settings
-            .reload(&format!("configReload by {by}"))
+            .off_task(move |s| async move { s.reload(&format!("configReload by {by}")).await })
             .await
             .map_err(|e| error(error_code::INVALID_INPUT, e.to_string()))?;
         Ok(ConfigReload {
@@ -4273,7 +4300,7 @@ impl AdminApiServer for AdminApi {
         let (settings, by) = self.settings_as_admin(ext).await?;
         Ok(setup_state(
             settings
-                .off_thread(move |s| s.setup_progress(Some(&step), false, &by))
+                .off_task(move |s| async move { s.setup_progress(Some(&step), false, &by).await })
                 .await?,
         ))
     }
@@ -4290,7 +4317,7 @@ impl AdminApiServer for AdminApi {
         }
         Ok(setup_state(
             settings
-                .off_thread(move |s| s.setup_progress(None, true, &by))
+                .off_task(move |s| async move { s.setup_progress(None, true, &by).await })
                 .await?,
         ))
     }
@@ -4519,7 +4546,7 @@ impl AdminApiServer for AdminApi {
             Some(token) => Some(token),
             None => match self.linked_token_for(ext, url.as_str()).await? {
                 Some(token) => Some(token),
-                None => settings.server_token_at(url.as_str()),
+                None => settings.server_token_at(url.as_str()).await,
             },
         };
         let catalog = PlexCatalog::new(url, token).map_err(internal)?;
@@ -4539,7 +4566,8 @@ impl AdminApiServer for AdminApi {
     async fn plex_pin_begin(&self, ext: &Extensions) -> RpcResult<PlexPin> {
         let (settings, _) = self.settings_as_admin(ext).await?;
         let pin = self
-            .plex_tv(settings)?
+            .plex_tv(settings)
+            .await?
             .begin(plex_forward(ext).as_deref())
             .await
             .map_err(|e| error(error_code::UNAVAILABLE, e.to_string()))?;
@@ -4568,7 +4596,7 @@ impl AdminApiServer for AdminApi {
                 "not a PIN this server began",
             ));
         }
-        let plex_tv = self.plex_tv(settings)?;
+        let plex_tv = self.plex_tv(settings).await?;
         let state = plex_tv
             .check(id)
             .await
@@ -4587,7 +4615,10 @@ impl AdminApiServer for AdminApi {
         if keep_token {
             let (token, by) = (token.clone(), by.clone());
             settings
-                .off_thread(move |s| s.set(PLEX_TOKEN, &serde_json::Value::String(token), &by))
+                .off_task(move |s| async move {
+                    s.set(PLEX_TOKEN, &serde_json::Value::String(token), &by)
+                        .await
+                })
                 .await?;
         }
         *self.signed_in.lock() = Some(SignedIn {
@@ -4685,8 +4716,16 @@ impl AdminApiServer for AdminApi {
                 pairs: self.live_pairs().await?,
             },
         };
-        self.add_shared(settings, &server, &section, name.as_deref(), change, &by)
-            .await
+        // Sharing written, the add, its undo and the pairs granted, all
+        // in a task of their own: a client that leaves while Plex is asked
+        // does not leave the source added without its pairs, or its
+        // sharing not put back after a failed add.
+        let (this, settings) = (self.clone(), settings.clone());
+        crate::runtime::to_the_end(async move {
+            this.add_shared(&settings, &server, &section, name.as_deref(), change, &by)
+                .await
+        })
+        .await
     }
 
     async fn source_sharing_set(
@@ -4699,11 +4738,22 @@ impl AdminApiServer for AdminApi {
         let by = self.account(user).await?.username;
         // Libraries not chosen yet are chosen first, so each is a source.
         if let Some(settings) = &self.settings
-            && settings.libraries_choose(&by).await?
+            && settings
+                .off_task({
+                    let by = by.clone();
+                    move |s| async move { s.libraries_choose(&by).await }
+                })
+                .await?
         {
             self.wait_for_source(&source).await;
         }
-        self.set_source_sharing(&source, change, &by).await
+        // The pairs and the sharing row written together, in a task of
+        // their own: a client that leaves does not part them.
+        let this = self.clone();
+        crate::runtime::to_the_end(
+            async move { this.set_source_sharing(&source, change, &by).await },
+        )
+        .await
     }
 
     async fn user_plex_sync_set_direction(
@@ -4756,13 +4806,16 @@ impl AdminApiServer for AdminApi {
 
     async fn library_rename(&self, ext: &Extensions, id: String, name: String) -> RpcResult<()> {
         let (settings, by) = self.settings_as_admin(ext).await?;
-        Ok(settings.library_rename(&id, &name, &by).await?)
+        Ok(settings
+            .off_task(move |s| async move { s.library_rename(&id, &name, &by).await })
+            .await?)
     }
 
     async fn library_move(&self, ext: &Extensions, id: String, position: u32) -> RpcResult<()> {
         let (settings, by) = self.settings_as_admin(ext).await?;
+        let position = usize::try_from(position).unwrap_or(usize::MAX);
         Ok(settings
-            .library_move(&id, usize::try_from(position).unwrap_or(usize::MAX), &by)
+            .off_task(move |s| async move { s.library_move(&id, position, &by).await })
             .await?)
     }
 
@@ -4773,12 +4826,16 @@ impl AdminApiServer for AdminApi {
         sync: SyncDirection,
     ) -> RpcResult<()> {
         let (settings, by) = self.settings_as_admin(ext).await?;
-        Ok(settings.library_set_sync(&id, sync, &by).await?)
+        Ok(settings
+            .off_task(move |s| async move { s.library_set_sync(&id, sync, &by).await })
+            .await?)
     }
 
     async fn library_remove(&self, ext: &Extensions, id: String) -> RpcResult<()> {
         let (settings, by) = self.settings_as_recent_admin(ext, true).await?;
-        Ok(settings.library_remove(&id, &by).await?)
+        Ok(settings
+            .off_task(move |s| async move { s.library_remove(&id, &by).await })
+            .await?)
     }
 
     async fn plex_server_add(
@@ -4798,7 +4855,10 @@ impl AdminApiServer for AdminApi {
             None => self.linked_token_for(ext, &url).await?,
         };
         let id = settings
-            .plex_server_add(&url, token.as_deref(), &by)
+            .off_task({
+                let (url, by) = (url.clone(), by.clone());
+                move |s| async move { s.plex_server_add(&url, token.as_deref(), &by).await }
+            })
             .await?;
         let overview = settings.libraries_overview(self.path_bases()).await?;
         overview
@@ -4816,7 +4876,7 @@ impl AdminApiServer for AdminApi {
     ) -> RpcResult<()> {
         let (settings, by) = self.settings_as_recent_admin(ext, true).await?;
         Ok(settings
-            .off_thread(move |s| s.plex_server_set_token(&id, &token, &by))
+            .off_task(move |s| async move { s.plex_server_set_token(&id, &token, &by).await })
             .await?)
     }
 
@@ -4857,7 +4917,7 @@ impl AdminApiServer for AdminApi {
         let set = {
             let (id, by) = (id.clone(), by.clone());
             settings
-                .off_thread(move |s| s.plex_server_set_token(&id, &token, &by))
+                .off_task(move |s| async move { s.plex_server_set_token(&id, &token, &by).await })
                 .await
         };
         set?;
@@ -4879,7 +4939,7 @@ impl AdminApiServer for AdminApi {
         let (settings, by) = self.settings_as_admin(ext).await?;
         let mappings = libraries::mappings(mappings);
         Ok(settings
-            .off_thread(move |s| s.plex_server_set_paths(&id, mappings, &by))
+            .off_task(move |s| async move { s.plex_server_set_paths(&id, mappings, &by).await })
             .await?)
     }
 
@@ -4889,7 +4949,7 @@ impl AdminApiServer for AdminApi {
         // anywhere new (finding 47).
         let (settings, by) = self.settings_as_recent_admin(ext, true).await?;
         Ok(settings
-            .off_thread(move |s| s.plex_server_remove(&id, &by))
+            .off_task(move |s| async move { s.plex_server_remove(&id, &by).await })
             .await?)
     }
 
@@ -4971,7 +5031,7 @@ impl AdminApiServer for AdminApi {
                 "this server keeps no metrics",
             ));
         };
-        let (history, now) = metrics.activity();
+        let (history, now) = metrics.activity().await;
         let federation = metrics.federation_on().then(|| now.federation.clone());
         let names: std::collections::HashMap<_, _> = self
             .auth
@@ -5670,7 +5730,8 @@ impl AdminApi {
                 "this server does not reach plex.tv",
             ));
         };
-        self.plex_tv(settings)?
+        self.plex_tv(settings)
+            .await?
             .servers(token)
             .await
             .map_err(|e| error(error_code::UNAVAILABLE, e.to_string()))
@@ -5700,8 +5761,8 @@ impl AdminApi {
         self.wizard.path_bases.clone()
     }
 
-    fn plex_tv(&self, settings: &RuntimeSettings) -> RpcResult<PlexTv> {
-        let client_id = settings.plex_client_id().map_err(internal)?;
+    async fn plex_tv(&self, settings: &RuntimeSettings) -> RpcResult<PlexTv> {
+        let client_id = settings.plex_client_id().await.map_err(internal)?;
         PlexTv::new(
             self.wizard.plex_tv.clone(),
             self.wizard.plex_app.clone(),
@@ -5733,12 +5794,13 @@ impl AdminApi {
                 ));
             };
             settings
-                .off_thread(|s| {
+                .off_task(|s| async move {
                     s.set(
                         "admin.insecure_cookies",
                         &serde_json::Value::Bool(true),
                         "the setup code",
                     )
+                    .await
                 })
                 .await?;
         }
@@ -6009,6 +6071,10 @@ mod lookup_document_tests {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made with blocking calls"
+)]
 mod tests {
     use super::*;
 
@@ -6125,6 +6191,53 @@ mod tests {
             signed_in: Arc::default(),
             public_url: origins.public_url().map(str::to_owned),
         }
+    }
+
+    /// A reload an admin asked for runs to its end when the admin's
+    /// request goes away while it waits its turn: the file read is the
+    /// one the server runs with, whoever stopped listening.
+    #[tokio::test]
+    async fn a_reload_finishes_after_the_client_that_asked_goes_away() {
+        use std::time::Duration;
+        let dir = crate::store::tests::state_dir("reload-left").await;
+        let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
+        let root = store.add_first_admin("root", "phc").await.unwrap();
+        let auth = Auth::new(store);
+        let token = auth
+            .open_api_session(root, crate::store::sessions::SignedInWith::Password)
+            .await
+            .unwrap();
+        let mut ext = Extensions::new();
+        ext.insert(Bearer(token.0.clone()));
+        ext.insert(Peer(Some("127.0.0.1".parse().unwrap())));
+        let (settings, settings_dir) = crate::runtime::tests::settings(Some("")).await;
+        let settings = Arc::new(settings);
+        let mut api = api(auth);
+        api.settings = Some(settings.clone());
+        tokio::fs::write(
+            settings_dir.as_ref().join("server.ucl"),
+            "catalog { memory_mb = 8; }",
+        )
+        .await
+        .unwrap();
+
+        // The reload waits behind a change being written; its client
+        // leaves meanwhile.
+        let writing = crate::runtime::tests::writing_held(&settings).await;
+        let asked = tokio::spawn(async move { api.config_reload(&ext).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        asked.abort();
+        assert!(asked.await.unwrap_err().is_cancelled());
+        drop(writing);
+
+        let reloaded = async {
+            while settings.catalog().replies().limit() != 8 << 20 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), reloaded)
+            .await
+            .expect("the reload stopped with its client");
     }
 
     /// Whether picture subtitles are offered as text follows
