@@ -403,6 +403,7 @@ impl TestBackend {
                 direct_plan()
             },
             wan: None,
+            seen_path: None,
         }
     }
     pub async fn start_playback(
@@ -594,6 +595,7 @@ impl PlaybackBackend for TestBackend {
             size: 0,
             epoch: 1,
             wan: None,
+            seen_path: None,
         })
     }
     fn shares(&self) -> Option<tokio::sync::broadcast::Receiver<crate::managed::PlaybackShare>> {

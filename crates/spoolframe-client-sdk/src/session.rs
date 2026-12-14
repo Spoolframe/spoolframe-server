@@ -14,8 +14,8 @@ use spoolframe_protocol::{
     ConfirmPassword, DeviceInfo, DeviceSignInRequest, Feature, FinishPasskeyRegistration,
     FinishPasskeySignIn, HomeScreen, ManifestKind, MediaRead, MediaReadResponse, PasskeyCreation,
     PasskeyInfo, PasskeyRequest, PinProof, PlaybackHandle, PlaybackPlan, PlexLink, PortableTie,
-    Previews, Quality, Reply, Request, SearchRequest, SearchResults, Selection, SessionId,
-    SessionInfo, TrackPreferencesInfo, UserSummary,
+    Previews, Quality, Reply, Request, SearchRequest, SearchResults, SeenPath, Selection,
+    SessionId, SessionInfo, TrackPreferencesInfo, UserSummary,
 };
 use spoolframe_types::{
     ArtworkId, AudioCodec, ClientCapabilities, Delivery, DisplayCapabilities, Item, ItemFilter,
@@ -273,6 +273,10 @@ pub struct Playback {
     /// route, the user's own on a proxied one. `None`: an older server,
     /// which does not say.
     pub wan: Option<bool>,
+    /// The path that verdict was made of, as the server sees it: the LAN,
+    /// a direct path or a relay, and the address or relay. For an
+    /// overlay beside [`Playback::wan`]. `None`: an older server.
+    pub seen_path: Option<SeenPath>,
 }
 
 /// A playback after [`Session::change_subtitle`].
@@ -285,6 +289,8 @@ pub struct PlaybackChange {
     pub epoch: u32,
     /// As [`Playback::wan`], as of this re-plan.
     pub wan: Option<bool>,
+    /// As [`Playback::seen_path`], as of this re-plan.
+    pub seen_path: Option<SeenPath>,
 }
 
 /// How to start a playback, beyond its tracks.
@@ -846,11 +852,13 @@ fn playback_changed(reply: Reply) -> Result<PlaybackChange, SdkError> {
             size,
             epoch,
             wan,
+            seen_path,
         } => Ok(PlaybackChange {
             plan,
             size,
             epoch,
             wan,
+            seen_path,
         }),
         other => Err(unexpected(other)),
     }
@@ -1716,6 +1724,7 @@ impl Session {
                 markers,
                 duration,
                 wan,
+                seen_path,
             } => Ok(Playback {
                 handle,
                 plan,
@@ -1725,6 +1734,7 @@ impl Session {
                 markers: markers.into_vec(),
                 duration,
                 wan,
+                seen_path,
             }),
             other => Err(unexpected(other)),
         }

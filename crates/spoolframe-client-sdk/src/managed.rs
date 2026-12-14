@@ -631,21 +631,38 @@ struct Shares {
     gone: watch::Receiver<()>,
 }
 
+/// What a playback's [`Shares`] heard next.
+enum Heard {
+    /// A share event, for any playback of the session.
+    Share(PlaybackShare),
+    /// Events were missed while behind: one of them may have been this
+    /// playback's.
+    Missed,
+}
+
 impl Shares {
+    /// The next share event, or that some were missed; `None` once the
+    /// playback or the client is gone.
+    async fn hear(&mut self) -> Option<Heard> {
+        let received = tokio::select! {
+            received = self.shares.recv() => received,
+            // Only ever an error: the playback was dropped.
+            _ = self.gone.changed() => return None,
+        };
+        match received {
+            Ok(share) => Some(Heard::Share(share)),
+            Err(broadcast::error::RecvError::Lagged(_)) => Some(Heard::Missed),
+            Err(broadcast::error::RecvError::Closed) => None,
+        }
+    }
+
     /// The next share event, for any playback of the session; `None` once
     /// the playback or the client is gone. Events missed while behind are
     /// skipped.
     async fn recv(&mut self) -> Option<PlaybackShare> {
         loop {
-            let received = tokio::select! {
-                received = self.shares.recv() => received,
-                // Only ever an error: the playback was dropped.
-                _ = self.gone.changed() => return None,
-            };
-            match received {
-                Ok(share) => return Some(share),
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => return None,
+            if let Heard::Share(share) = self.hear().await? {
+                return Some(share);
             }
         }
     }
@@ -937,7 +954,10 @@ impl ManagedPlayback {
         });
         // A share of the server's uplink that moved: a playback in
         // Auto plans itself again where the viewer is, as the viewer's own
-        // quality change would.
+        // quality change would. A share lifted (the play reached the LAN)
+        // plans a quality the viewer chose again too, as chosen: the
+        // server plans it with no WAN limit now. Events missed while
+        // behind may have held either, so Auto plans again on those.
         if let Some(shares) = inner.backend.shares() {
             let weak = WeakPlayback(Arc::downgrade(&inner));
             let mut shares = Shares {
@@ -945,19 +965,28 @@ impl ManagedPlayback {
                 gone: inner.gone.subscribe(),
             };
             inner.runtime.spawn(async move {
-                while let Some(share) = shares.recv().await {
+                while let Some(heard) = shares.hear().await {
                     let Some(this) = weak.upgrade() else { return };
-                    let mine = {
+                    let follow = {
                         let mut state = this.0.state.lock();
-                        let ours = state.playback.handle == share.handle && !state.closed;
-                        if ours {
-                            state.share = Some(share.clone());
+                        let quality = state.options.quality;
+                        let auto = quality == PlaybackQuality::Auto;
+                        match heard {
+                            _ if state.closed => None,
+                            Heard::Share(share) if state.playback.handle == share.handle => {
+                                let lifted = share.max_bitrate.is_none();
+                                state.share = Some(share);
+                                (auto || lifted).then(|| (state.playback.handle.clone(), quality))
+                            }
+                            Heard::Share(_) => None,
+                            Heard::Missed => auto.then(|| (state.playback.handle.clone(), quality)),
                         }
-                        ours && state.options.quality == PlaybackQuality::Auto
                     };
                     // Checked again under the control lock: a pick of the
                     // viewer's on the server now must not be undone.
-                    if mine && let Err(error) = this.follow_share(&share.handle).await {
+                    if let Some((handle, quality)) = follow
+                        && let Err(error) = this.follow_share(&handle, quality).await
+                    {
                         let _ = this.0.errors.send(error);
                     }
                 }
@@ -2043,6 +2072,7 @@ impl ManagedPlayback {
             size: changed.size,
             epoch: changed.epoch,
             wan: changed.wan,
+            seen_path: changed.seen_path,
             ..state.playback.clone()
         };
         state.set_playback(next, &self.0.generation);
@@ -2116,7 +2146,7 @@ impl ManagedPlayback {
             Err(error) => return Err(error),
         };
         if changed.plan == p.plan && changed.epoch == p.epoch {
-            return Ok(self.same_plan(changed.wan));
+            return Ok(self.same_plan(changed.wan, changed.seen_path));
         }
         let mut state = self.0.state.lock();
         // A new encode under the same handle.
@@ -2125,6 +2155,7 @@ impl ManagedPlayback {
             size: changed.size,
             epoch: changed.epoch,
             wan: changed.wan,
+            seen_path: changed.seen_path,
             ..state.playback.clone()
         };
         state.set_playback(next, &self.0.generation);
@@ -2172,23 +2203,26 @@ impl ManagedPlayback {
         let _control = self.0.control.lock().await;
         self.change_quality_locked(quality, position, seen).await
     }
-    /// A moved share of the uplink for `handle`: plan again in
-    /// Auto where the viewer is. Whether to was seen before the control
-    /// lock; a change that held it since (the viewer's own pick, or a
-    /// resume under another handle) wins, and this one is dropped.
-    async fn follow_share(&self, handle: &PlaybackHandle) -> Result<(), SdkError> {
+    /// A moved share of the uplink for `handle`: plan again for
+    /// `quality`, the playback's when the share was heard, where the
+    /// viewer is. Whether to was seen before the control lock; a change
+    /// that held it since (the viewer's own pick, or a resume under
+    /// another handle) wins, and this one is dropped.
+    async fn follow_share(
+        &self,
+        handle: &PlaybackHandle,
+        quality: PlaybackQuality,
+    ) -> Result<(), SdkError> {
         let _control = self.0.control.lock().await;
         let (position, seen) = {
             let state = self.0.state.lock();
-            if state.options.quality != PlaybackQuality::Auto
-                || &state.playback.handle != handle
-                || state.closed
+            if state.options.quality != quality || &state.playback.handle != handle || state.closed
             {
                 return Ok(());
             }
             (state.position.unwrap_or_default(), state.moved)
         };
-        self.change_quality_locked(PlaybackQuality::Auto, position, seen)
+        self.change_quality_locked(quality, position, seen)
             .await
             .map(drop)
     }
@@ -2229,7 +2263,7 @@ impl ManagedPlayback {
         state.replanned_at(position, seen);
         if changed.plan == p.plan && changed.epoch == p.epoch {
             drop(state);
-            return Ok(self.same_plan(changed.wan));
+            return Ok(self.same_plan(changed.wan, changed.seen_path));
         }
         // A new encode under the same handle.
         let next = Playback {
@@ -2237,6 +2271,7 @@ impl ManagedPlayback {
             size: changed.size,
             epoch: changed.epoch,
             wan: changed.wan,
+            seen_path: changed.seen_path,
             ..state.playback.clone()
         };
         state.set_playback(next, &self.0.generation);
@@ -2246,12 +2281,14 @@ impl ManagedPlayback {
         Ok(next)
     }
     /// A re-plan that came back the same: nothing moves, and the playback
-    /// takes the server's verdict of this answer ([`Playback::wan`]), told
-    /// to [`Self::changes`] when it is another.
-    fn same_plan(&self, wan: Option<bool>) -> Playback {
+    /// takes the server's verdict of this answer ([`Playback::wan`]) and
+    /// the path it saw ([`Playback::seen_path`]), told to
+    /// [`Self::changes`] when either is another.
+    fn same_plan(&self, wan: Option<bool>, seen_path: Option<crate::SeenPath>) -> Playback {
         let mut state = self.0.state.lock();
-        let told = state.playback.wan != wan;
+        let told = state.playback.wan != wan || state.playback.seen_path != seen_path;
         state.playback.wan = wan;
+        state.playback.seen_path = seen_path;
         let now = state.playback.clone();
         drop(state);
         if told {
@@ -2519,6 +2556,9 @@ mod tests {
         timings: Mutex<Option<broadcast::Sender<crate::SubtitleTimingEvent>>>,
         /// The server's verdict on each re-plan.
         wan: Mutex<Option<bool>>,
+        /// The encode each re-plan answers with: 0, the same plan, unless
+        /// a test asks for a new one.
+        replan_epoch: Mutex<u32>,
         /// HLS segment answers, in turn.
         segments: Mutex<VecDeque<Chunk>>,
         /// Each start, position report and stop, and whether it was made
@@ -2551,6 +2591,7 @@ mod tests {
             markers: vec![],
             duration: None,
             wan: None,
+            seen_path: None,
         }
     }
     #[test]
@@ -2716,8 +2757,9 @@ mod tests {
             Ok(PlaybackChange {
                 plan: playback(1).plan,
                 size: 100,
-                epoch: 0,
+                epoch: *self.replan_epoch.lock(),
                 wan: *self.wan.lock(),
+                seen_path: None,
             })
         }
         fn route(&self) -> Option<crate::RemoteMode> {
@@ -2869,10 +2911,95 @@ mod tests {
             b.events
                 .lock()
                 .iter()
-                .filter(|e| e.starts_with("quality:1:Auto"))
-                .count(),
-            1
+                .filter(|e| e.starts_with("quality:"))
+                .cloned()
+                .collect::<Vec<_>>(),
+            ["quality:1:Auto:42", "quality:1:Bitrate(4000000):42"],
+            "planned again only for Auto and the viewer's pick"
         );
+    }
+
+    /// A lift of the share (reaching the LAN) plans a quality the viewer
+    /// chose again too, for that same quality: the server plans it with
+    /// no WAN limit now.
+    #[tokio::test]
+    async fn a_lifted_share_plans_a_chosen_quality_again_as_chosen() {
+        let b = Arc::new(Backend::default());
+        let (shares, _) = broadcast::channel(4);
+        *b.shares.lock() = Some(shares.clone());
+        let p = open(b.clone()).await;
+        p.change_quality(PlaybackQuality::Original, Duration::from_secs(42))
+            .await
+            .unwrap();
+        *b.replan_epoch.lock() = 1;
+        shares.send(share("1", None)).unwrap();
+        until(|| p.snapshot().epoch == 1).await;
+        assert_eq!(
+            b.events
+                .lock()
+                .iter()
+                .filter(|e| e.starts_with("quality:"))
+                .cloned()
+                .collect::<Vec<_>>(),
+            ["quality:1:Original:42", "quality:1:Original:42"],
+        );
+        assert_eq!(p.quality(), PlaybackQuality::Original);
+    }
+
+    /// A playback that fell behind the server's share events may have
+    /// missed the lift of its share: in Auto it plans itself again where
+    /// the viewer is, as for a moved share.
+    #[tokio::test]
+    async fn share_events_missed_while_behind_plan_an_auto_playback_again() {
+        let b = Arc::new(Backend::default());
+        let (shares, _) = broadcast::channel(1);
+        *b.shares.lock() = Some(shares.clone());
+        let p = open(b.clone()).await;
+        p.report_position(Duration::from_secs(42)).unwrap();
+        // Two at once for a channel of one: the follower lags past both,
+        // its own lift among them.
+        shares.send(share("1", None)).unwrap();
+        shares.send(share("someone-else", Some(1_000_000))).unwrap();
+        until(|| {
+            b.events
+                .lock()
+                .iter()
+                .any(|e| e.starts_with("quality:1:Auto:42"))
+        })
+        .await;
+        assert_eq!(p.share(), None, "what it missed is not known");
+    }
+
+    /// A device whose connection reached the LAN after its play was
+    /// planned off it: the server lifts the play's share (`PlaybackShare`
+    /// with no limit), the playback plans itself again where the viewer
+    /// is, and the player moves to the new plan, which the server made as
+    /// a LAN one.
+    #[tokio::test]
+    async fn a_share_lifted_on_reaching_the_lan_plans_the_play_again_where_it_is() {
+        let b = Arc::new(Backend::default());
+        let (shares, _) = broadcast::channel(4);
+        *b.shares.lock() = Some(shares.clone());
+        let p = open(b.clone()).await;
+        p.report_position(Duration::from_secs(42)).unwrap();
+        let generation = p.generation();
+        *b.wan.lock() = Some(false);
+        *b.replan_epoch.lock() = 1;
+        shares.send(share("1", None)).unwrap();
+        until(|| p.snapshot().epoch == 1).await;
+        assert_eq!(
+            b.events
+                .lock()
+                .iter()
+                .filter(|e| e.starts_with("quality:"))
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec!["quality:1:Auto:42".to_owned()],
+            "planned again once, where the viewer was"
+        );
+        assert_eq!(p.share(), Some(share("1", None)));
+        assert_eq!(p.snapshot().wan, Some(false));
+        assert_ne!(p.generation(), generation, "the player moves to it");
     }
 
     /// The iOS build 42 review: the viewer picked Original and ended on
@@ -4011,6 +4138,7 @@ mod tests {
                         size: 0,
                         epoch,
                         wan: None,
+                        seen_path: None,
                     }),
                     // What the plan becomes is not what these tests look at.
                     None => Err(SdkError::Busy),

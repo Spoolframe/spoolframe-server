@@ -585,6 +585,27 @@ impl Connections {
         self.lock().remove(&id);
     }
 
+    /// Connection `id` said `Hello`: close every other client connection
+    /// of its device ([`Peer::replace`]), when both are a device's own,
+    /// signed in here ([`Peer::replaceable`]). A device runs one connection
+    /// at a time, and one that dials again has given the older up; that
+    /// one would linger until its idle timeout, and iroh would select no
+    /// path for the newer while it did (#4). How many were closed.
+    pub(crate) fn replace_older(&self, id: usize) -> usize {
+        let peers = self.lock();
+        let Some(newer) = peers.get(&id).filter(|p| p.replaceable()) else {
+            return 0;
+        };
+        let mut replaced = 0;
+        for (_, peer) in devices(&peers)
+            .filter(|(other, p)| **other != id && p.endpoint == newer.endpoint && p.replaceable())
+        {
+            peer.replace();
+            replaced += 1;
+        }
+        replaced
+    }
+
     /// Whether `endpoint` has a client connection open.
     pub(crate) fn has_endpoint(&self, endpoint: &EndpointId) -> bool {
         devices(&self.lock()).any(|(_, peer)| &peer.endpoint == endpoint)

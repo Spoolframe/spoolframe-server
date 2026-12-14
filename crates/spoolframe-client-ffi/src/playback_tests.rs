@@ -22,6 +22,8 @@ struct Backend {
     reencodes: bool,
     /// The server's verdict on a subtitle change.
     wan: Option<bool>,
+    /// The path the server saw on a subtitle change.
+    seen_path: Option<sdk::SeenPath>,
     /// The next read finds the playback ended on the server.
     expire: std::sync::atomic::AtomicBool,
     /// Playbacks started: each under a handle of its own.
@@ -145,6 +147,7 @@ impl PlaybackBackend for Backend {
             size: 2,
             epoch: u32::from(self.reencodes),
             wan: self.wan,
+            seen_path: self.seen_path.clone(),
         })
     }
     /// Planned again: the file in another container.
@@ -159,6 +162,7 @@ impl PlaybackBackend for Backend {
             size: 2,
             epoch: 0,
             wan: None,
+            seen_path: None,
         })
     }
     async fn progress(&self, _: &PlaybackHandle, position: Duration) -> Result<(), SdkError> {
@@ -222,6 +226,7 @@ fn snapshot() -> sdk::Playback {
         markers: vec![],
         duration: None,
         wan: None,
+        seen_path: None,
     }
 }
 
@@ -356,6 +361,47 @@ async fn a_re_plan_that_moves_nothing_still_updates_the_verdict() {
         .unwrap();
     assert!(moved.is_none());
     assert_eq!(playback.wan(), Some(true));
+}
+
+/// The overlay reads the path the server saw, its address as text, as of
+/// the last re-plan; none before a server says one.
+#[tokio::test]
+async fn the_server_s_path_is_shown_as_of_the_last_re_plan() {
+    let backend = Arc::new(Backend {
+        wan: Some(false),
+        seen_path: Some(sdk::SeenPath::new(
+            SeenPathKind::Lan,
+            Some("192.168.86.7:54983".parse().unwrap()),
+            None,
+        )),
+        ..Backend::default()
+    });
+    let playback = playing(backend, snapshot());
+    assert_eq!(playback.server_path(), None);
+    playback
+        .clone()
+        .change_subtitle(None, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(
+        playback.server_path(),
+        Some(ServerPath {
+            kind: SeenPathKind::Lan,
+            addr: Some("192.168.86.7:54983".into()),
+            relay: None,
+        })
+    );
+}
+
+#[test]
+fn a_relay_path_names_its_relay_and_no_address() {
+    let path = ServerPath::from(sdk::SeenPath::new(
+        SeenPathKind::Relay,
+        None,
+        Some("https://relay.example/".parse().unwrap()),
+    ));
+    assert_eq!(path.addr, None);
+    assert_eq!(path.relay.as_deref(), Some("https://relay.example/"));
 }
 
 #[tokio::test]

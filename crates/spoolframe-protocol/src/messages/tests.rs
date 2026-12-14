@@ -668,7 +668,12 @@ fn every_reply_round_trips() {
             },
             size: 0,
             epoch: 3,
-            wan: None,
+            wan: Some(false),
+            seen_path: Some(crate::SeenPath {
+                kind: crate::SeenPathKind::Lan,
+                addr: Some("192.168.86.7:54983".parse().unwrap()),
+                relay: None,
+            }),
         },
         Reply::Manifest {
             text: "#EXTM3U\n".into(),
@@ -695,7 +700,12 @@ fn every_reply_round_trips() {
             }),
             markers: markers().into(),
             duration: None,
-            wan: None,
+            wan: Some(true),
+            seen_path: Some(crate::SeenPath {
+                kind: crate::SeenPathKind::Relay,
+                addr: None,
+                relay: Some("https://relay.example/".parse().unwrap()),
+            }),
         },
         Reply::TrackPreferences(TrackPreferencesInfo {
             preferences: TrackPreferences::default(),
@@ -1901,6 +1911,7 @@ fn playback_started(markers: Vec<Marker>) -> Reply {
         markers: markers.into(),
         duration: None,
         wan: None,
+        seen_path: None,
     }
 }
 
@@ -2083,6 +2094,100 @@ fn the_wan_verdict_is_sent_only_when_there_is_one() {
     round_trip(Response::Ok(with(Some(true))));
     let bytes = codec::encode(&with(Some(true))).unwrap();
     assert!(codec::decode::<before_wan::Reply>(&bytes).is_ok());
+}
+
+/// An older server's replies have no seen path; one without a verdict
+/// sends no field, and an older client reads a reply that has one.
+#[test]
+fn the_seen_path_is_optional_both_ways() {
+    let plan = || PlaybackPlan::Unsupported { reasons: vec![] };
+    let changed = codec::encode(&before_wan::Reply::PlaybackChanged {
+        plan: plan(),
+        size: 1,
+        epoch: 0,
+    })
+    .unwrap();
+    let Reply::PlaybackChanged { seen_path, .. } = codec::decode(&changed).unwrap() else {
+        panic!("not a changed playback")
+    };
+    assert_eq!(seen_path, None);
+    let lan = crate::SeenPath {
+        kind: crate::SeenPathKind::Lan,
+        addr: Some("192.168.86.7:54983".parse().unwrap()),
+        relay: None,
+    };
+    let with = |seen: Option<crate::SeenPath>| {
+        let mut started = playback_started(markers());
+        if let Reply::PlaybackStarted { seen_path, .. } = &mut started {
+            *seen_path = seen;
+        }
+        started
+    };
+    let json = |seen| serde_json::to_value(with(seen)).unwrap();
+    assert!(json(None).get("seen_path").is_none());
+    assert_eq!(
+        json(Some(lan.clone()))["seen_path"],
+        serde_json::json!({"kind": "lan", "addr": "192.168.86.7:54983"})
+    );
+    let bytes = codec::encode(&with(Some(lan.clone()))).unwrap();
+    let Reply::PlaybackStarted { seen_path, .. } = codec::decode(&bytes).unwrap() else {
+        panic!("not a started playback")
+    };
+    assert_eq!(seen_path, Some(lan));
+    assert!(codec::decode::<before_wan::Reply>(&bytes).is_ok());
+}
+
+/// A kind of path a later server names reads as `Unknown`.
+#[test]
+fn a_path_kind_not_known_reads_as_unknown() {
+    let seen: crate::SeenPath =
+        serde_json::from_value(serde_json::json!({"kind": "satellite"})).unwrap();
+    assert_eq!(seen.kind, crate::SeenPathKind::Unknown);
+    assert_eq!((seen.addr, seen.relay), (None, None));
+}
+
+/// A started playback whose path is of a kind a later server names reads
+/// whole over CBOR, the kind as `Unknown`.
+#[test]
+fn a_started_playback_on_a_path_kind_not_known_reads_whole() {
+    let mut started = playback_started(markers());
+    let Reply::PlaybackStarted { seen_path, .. } = &mut started else {
+        panic!("not a started playback")
+    };
+    *seen_path = Some(crate::SeenPath::new(
+        crate::SeenPathKind::Lan,
+        Some("192.168.86.7:54983".parse().unwrap()),
+        None,
+    ));
+    let mut value: ciborium::Value =
+        ciborium::from_reader(codec::encode(&started).unwrap().as_slice()).unwrap();
+    let ciborium::Value::Map(fields) = &mut value else {
+        panic!("not a map")
+    };
+    let (_, ciborium::Value::Map(path)) = fields
+        .iter_mut()
+        .find(|(key, _)| key.as_text() == Some("seen_path"))
+        .unwrap()
+    else {
+        panic!("no seen path")
+    };
+    let (_, kind) = path
+        .iter_mut()
+        .find(|(key, _)| key.as_text() == Some("kind"))
+        .unwrap();
+    *kind = "satellite".into();
+    let mut bytes = Vec::new();
+    ciborium::into_writer(&value, &mut bytes).unwrap();
+    let read: Reply = codec::decode(&bytes).unwrap();
+    let Reply::PlaybackStarted { seen_path, .. } = &mut started else {
+        unreachable!()
+    };
+    *seen_path = Some(crate::SeenPath::new(
+        crate::SeenPathKind::Unknown,
+        Some("192.168.86.7:54983".parse().unwrap()),
+        None,
+    ));
+    assert_eq!(read, started);
 }
 
 #[test]

@@ -136,6 +136,7 @@ them. A few fields may still be left out, each for a reason of its own:
 | `root`, `genesis` on a device credential and a `root` tie proof; `signer`, `roots_added`, `roots_removed` on an identity state | absent | stored as JSON by servers and devices; left out when empty |
 | `expected_size` on a download, `cause` on a failed one | `null`, `other` | the SDK keeps them with a download |
 | `wan` on `PlaybackStarted`, `PlaybackChanged` | `null` | an older server has no such field; a newer one always sends it |
+| `seen_path` on `PlaybackStarted`, `PlaybackChanged`; `addr`, `relay` on it | `null` | as `wan`; an address or relay only where the path has one |
 | `bitmap_in_effect` on `TrackPreferencesInfo` | `null` | a server before 0.20 has no such field; a newer one always sends it |
 | `onward_share` on `StartPlayback`, `ChangeSubtitle`, `ChangeAudio`, `ChangeQuality` | `null` | sent only by a server playing on to its own device ([proxy mode](#proxy-mode)) |
 | `already_granted` on `LoggedIn` | `false` | sent only when true ([portable-account invites](#portable-account-invites)) |
@@ -229,9 +230,22 @@ replies it is sending (for at most 2 s) and closes its connections with
 `close::SIGNED_OUT` (3). Connections idle for 15 s are dropped; iroh
 sends a keep-alive every 5 s.
 
+A device runs one connection at a time. When a signed-in device's newer
+connection says `Hello`, the server closes its older ones with
+`close::REPLACED` (6) at once, rather than keeping them to their idle
+timeout: iroh selects one path per device, and selects none on the newer
+connection while an older lingers. Only a device's own connections, both
+signed in here, are replaced: not a stranger's, and not a paired
+server's play connections (several at once by design). A playback on
+the older connection goes on on the newer, as after a drop.
+
 The SDK, on `SIGNED_OUT`, ends every session it keeps for the server,
 answers a call in one with `SignInRequired`, and dials again only when a
-call needs it, as a stranger. It reports `BUSY` as `ServerFull`.
+call needs it, as a stranger. It reports `BUSY` as `ServerFull`. On
+`REPLACED` it does not dial again: an older connection's close leaves
+the current one as it is, and the current one's means the device's key
+connected from elsewhere since, which the link reports, stopped, as
+`ConnectionReplaced`.
 
 ### Events
 
@@ -2046,6 +2060,23 @@ ranges that both hold the address, the longer prefix decides, and
   events stream, a few seconds after the last start or end. A client in
   `auto` re-plans with `ChangeQuality` (the same `auto`, at its
   position), which the server plans under the new share.
+- A connection whose path moves onto the LAN, and stays there 2 s, lets
+  go of its playbacks' places, and each is told
+  `Event::PlaybackShare { handle, max_bitrate: null }`, budget or not:
+  it was planned off the LAN, and its client's re-plan is planned on it.
+  The lift is told within 10 s however busy the uplink is, and a client
+  that takes no events gets each playback's last share once it does. A
+  playback that starts after the move held is let go of alone; one that
+  starts while the move is still pending, with the rest when it holds.
+  A connection that moves back off the LAN counts those playbacks off it
+  again, and, with a budget, tells each its share.
+- A connection with several paths open and none selected (iroh selects
+  one per device; an older connection of the same device can hold it,
+  until the server closes it, `REPLACED`) is not known to be on the LAN,
+  even with a LAN path open: noq may send on any of them, the relay too.
+  It is planned off the LAN until iroh selects a path.
+- A request reads the path once: its admission, its per-stream cap, its
+  plan, its `wan` and its `seen_path` are all of that one reading.
 - `PlaybackStarted` and `PlaybackChanged` carry `wan`: `true` when the
   server counts the device off its LAN by the rules above, `false` when
   not. It is how the app shows a device the server counts off the LAN
@@ -2059,6 +2090,14 @@ ranges that both hold the address, the longer prefix decides, and
   paired server (proxy mode) it is that server's own, of the device's
   link to it, not the origin's. A device playing from the origin itself
   gets the origin's, of its link there.
+- Beside `wan`, `seen_path` names the path it was made of:
+  `{ kind, addr, relay }`, `kind` one of `lan`, `direct`, `relay`,
+  `unknown` (a kind a client doesn't know reads as `unknown`), `addr`
+  the device's address as the server sees it (`"192.168.1.7:54983"`, on
+  a LAN or direct path), `relay` the relay's URL. A LAN path found open
+  with none selected is `unknown`, with that path's address. For an
+  app's overlay; through a paired server it is that server's, as `wan`
+  is. `seen_path.kind` is `lan` exactly when `wan` is `false`.
 
 ### SDK
 
@@ -2072,10 +2111,14 @@ ranges that both hold the address, the longer prefix decides, and
   for the link (`limit`), at most once every 30 s. A ladder is left to
   the player.
 - On `Event::PlaybackShare` for its handle, a managed playback in `auto`
-  re-plans with `change_quality(Auto, position)`.
+  re-plans with `change_quality(Auto, position)`. On a lift
+  (`max_bitrate: null`) a quality the viewer chose is re-planned too,
+  with that quality. A managed playback whose share events lagged
+  re-plans in `auto` all the same, as one of them may have been a lift.
 - `SdkError::WanStreamsFull { max }`.
-- `Playback.wan`, kept from each `PlaybackStarted` and `PlaybackChanged`,
-  a re-plan to the same plan too. `ConnectionPath` stays what the device
+- `Playback.wan` and `Playback.seen_path`, kept from each
+  `PlaybackStarted` and `PlaybackChanged`, a re-plan to the same plan
+  too; `SpoolPlayback.server_path()` over UniFFI. `ConnectionPath` stays what the device
   sees: a private address is `Lan` there whatever the server counted.
 
 ## Picture subtitles

@@ -31,8 +31,8 @@ use std::time::Duration;
 use tracing::Instrument as _;
 
 use iroh::EndpointId;
-use iroh::endpoint::Connection;
 use iroh::endpoint::RecvStream;
+use iroh::endpoint::{Connection, ConnectionError};
 use spoolframe_protocol::codec::read_frame;
 use spoolframe_protocol::downloads::Followed;
 use spoolframe_protocol::streams::uni;
@@ -41,7 +41,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 
 use crate::client::{Client, Inner};
-use crate::connection::{ServerConnection, closed_by_server};
+use crate::connection::{ServerConnection, closed_by_server, replaced};
 use crate::error::SdkError;
 
 /// The first wait after a connection is lost: a blip is dialled again at
@@ -164,6 +164,8 @@ impl StateWatch {
     ///   ([`crate::Client::signed_out`]);
     /// - [`SdkError::ServerFull`]: the server holds no more devices that
     ///   are not signed in;
+    /// - [`SdkError::ConnectionReplaced`]: this device's identity
+    ///   connected to the server again from elsewhere;
     /// - [`SdkError::UnknownServer`]: the server is no longer known.
     ///
     /// None of these goes away by dialling again, so the SDK does not. The
@@ -480,6 +482,16 @@ impl Link {
         SdkError::UnknownServer(self.id.to_string())
     }
 
+    /// Whether a supervisor other than the task asking runs: the one of
+    /// the dial that made the current connection.
+    fn supervised_elsewhere(&self) -> bool {
+        let me = tokio::task::try_id();
+        self.supervisor
+            .lock()
+            .as_ref()
+            .is_some_and(|t| !t.is_finished() && Some(t.id()) != me)
+    }
+
     pub(crate) fn supervised(&self) -> bool {
         self.supervisor
             .lock()
@@ -573,9 +585,35 @@ async fn supervise(link: Arc<Link>, client: Weak<Inner>, mut conn: Arc<ServerCon
             return;
         }
         let reason = conn.conn.close_reason();
-        if reason.as_ref().and_then(closed_by_server) == Some(SdkError::SignInRequired) {
-            signed_out(&link, &client).await;
-            return;
+        let current = link.current.lock().clone().filter(|current| {
+            !Arc::ptr_eq(current, &conn) && current.conn.close_reason().is_none()
+        });
+        match after_close(reason.as_ref(), current) {
+            AfterClose::Redial => {}
+            AfterClose::SignedOut => {
+                signed_out(&link, &client).await;
+                return;
+            }
+            AfterClose::Watch(current) => {
+                // The supervisor of the dial that made it watches it
+                // already: two would hear its events twice, and each
+                // dial again once it is lost.
+                if link.supervised_elsewhere() {
+                    tracing::info!(server = %link.id, "the server closed an older connection");
+                    return;
+                }
+                tracing::info!(
+                    server = %link.id,
+                    "the server closed an older connection; watching the current one"
+                );
+                conn = current;
+                continue;
+            }
+            AfterClose::Stop(error) => {
+                tracing::info!(server = %link.id, error = %error, "not reconnecting");
+                link.stop(error);
+                return;
+            }
         }
         tracing::info!(server = %link.id, "connection lost; reconnecting");
         let dialled = redial(&link, || {
@@ -594,6 +632,38 @@ async fn supervise(link: Arc<Link>, client: Weak<Inner>, mut conn: Arc<ServerCon
         }
         tracing::info!(server = %link.id, attempt, "reconnected");
         link.set(Some(conn.clone()), ConnectionState::Connected);
+    }
+}
+
+/// What the supervisor does once the connection it watched has closed
+/// with `reason`, `current` being the link's connection now if it is
+/// another, open one.
+#[derive(Debug, PartialEq)]
+enum AfterClose<C> {
+    /// Lost: dial again.
+    Redial,
+    /// The server signed the device out ([`signed_out`]).
+    SignedOut,
+    /// The server closed an older connection: watch the current one.
+    Watch(C),
+    /// No dial: the connection the device made after this one, from
+    /// elsewhere with its key, is the current one there.
+    Stop(SdkError),
+}
+
+fn after_close<C>(reason: Option<&ConnectionError>, current: Option<C>) -> AfterClose<C> {
+    let Some(reason) = reason else {
+        return AfterClose::Redial;
+    };
+    if closed_by_server(reason) == Some(SdkError::SignInRequired) {
+        return AfterClose::SignedOut;
+    }
+    if !replaced(reason) {
+        return AfterClose::Redial;
+    }
+    match current {
+        Some(current) => AfterClose::Watch(current),
+        None => AfterClose::Stop(SdkError::ConnectionReplaced),
     }
 }
 
@@ -670,6 +740,8 @@ pub(crate) fn gives_up(error: &SdkError) -> bool {
             | SdkError::ServerIdChanged { .. }
             | SdkError::WrongServer { .. }
             | SdkError::SignInRequired
+            // The device's newer connection is the current one.
+            | SdkError::ConnectionReplaced
     )
 }
 
@@ -1143,6 +1215,7 @@ mod tests {
                 actual: "b".into(),
             },
             SdkError::ServerFull,
+            SdkError::ConnectionReplaced,
             SdkError::UnknownServer("a".into()),
         ] {
             let link = link();
@@ -1161,6 +1234,49 @@ mod tests {
         link.stop(SdkError::ServerFull);
         dials(&link, SdkError::Unreachable("down".into()), 2).await;
         assert_eq!(watch.stopped(), None);
+    }
+
+    fn closed_with(code: u32) -> ConnectionError {
+        ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
+            error_code: iroh::endpoint::VarInt::from_u32(code),
+            reason: Default::default(),
+        })
+    }
+
+    /// The device connected again from elsewhere with its key, after this
+    /// connection: dialling again would close that one in turn.
+    #[test]
+    fn a_replaced_current_connection_stops_the_link() {
+        let replaced = closed_with(spoolframe_protocol::close::REPLACED);
+        assert_eq!(
+            after_close::<()>(Some(&replaced), None),
+            AfterClose::Stop(SdkError::ConnectionReplaced)
+        );
+    }
+
+    /// The server closed an older connection: the newer, current one is
+    /// watched, and nothing is dialled.
+    #[test]
+    fn a_replaced_older_connection_watches_the_current_one() {
+        let replaced = closed_with(spoolframe_protocol::close::REPLACED);
+        assert_eq!(
+            after_close(Some(&replaced), Some("current")),
+            AfterClose::Watch("current")
+        );
+    }
+
+    #[test]
+    fn a_connection_lost_otherwise_is_dialled_again() {
+        assert_eq!(after_close::<()>(None, None), AfterClose::Redial);
+        assert_eq!(
+            after_close(Some(&ConnectionError::TimedOut), Some(())),
+            AfterClose::Redial
+        );
+        let signed_out = closed_with(spoolframe_protocol::close::SIGNED_OUT);
+        assert_eq!(
+            after_close::<()>(Some(&signed_out), None),
+            AfterClose::SignedOut
+        );
     }
 
     fn path(addr: &str) -> ConnectionPath {

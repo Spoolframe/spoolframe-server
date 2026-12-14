@@ -23,7 +23,7 @@ use crate::passkeys::{
     FinishPasskeyRegistration, FinishPasskeySignIn, PasskeyInfo, PasskeyRegistrationBegun,
     PasskeySignInBegun,
 };
-use crate::playback::{BitmapSubtitles, ChosenTracks, PlaybackPlan, Quality, Selection};
+use crate::playback::{BitmapSubtitles, ChosenTracks, PlaybackPlan, Quality, SeenPath, Selection};
 use crate::playlists::{
     Kinds, PinNote, PlaylistEdit, PlaylistPage, PlaylistRef, PlaylistSummary, Visibility,
 };
@@ -2250,6 +2250,11 @@ pub enum Reply {
         /// from an older server's reply.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wan: Option<bool>,
+        /// The path that verdict was made of, for an overlay: whether the
+        /// server sees the LAN, a direct path or a relay, and where.
+        /// Absent from an older server's reply.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seen_path: Option<SeenPath>,
     },
     /// A seek restarted the encode: reads name this epoch from offset 0.
     PlaybackSeeked {
@@ -2277,6 +2282,9 @@ pub enum Reply {
         /// As `PlaybackStarted`'s, as this re-plan was made.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wan: Option<bool>,
+        /// As `PlaybackStarted`'s, as this re-plan was made.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seen_path: Option<SeenPath>,
     },
     /// An HLS playlist, as text.
     Manifest {

@@ -190,6 +190,7 @@ mod tests {
             markers: Vec::new(),
             duration: None,
             wan: None,
+            seen_path: None,
         }
     }
 

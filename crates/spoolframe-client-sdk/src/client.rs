@@ -569,7 +569,7 @@ impl Client {
                 portable: Portable::new(storage.clone()),
                 pairing: Arc::default(),
                 refusals: Arc::default(),
-                shares: tokio::sync::broadcast::channel(16).0,
+                shares: tokio::sync::broadcast::channel(64).0,
                 playlist_events: tokio::sync::broadcast::channel(64).0,
                 subtitle_events: tokio::sync::broadcast::channel(64).0,
                 library_events: tokio::sync::broadcast::channel(16).0,

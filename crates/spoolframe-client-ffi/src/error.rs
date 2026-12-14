@@ -156,6 +156,14 @@ pub enum SpoolError {
     /// again later, by hand.
     #[error("the server is busy; try again later")]
     ServerFull,
+    /// This device's identity connected to the server again from
+    /// elsewhere, and that connection replaced this one. Not dialled
+    /// again by itself; the next call dials.
+    #[error(
+        "this device's identity connected to the server again from elsewhere; \
+         this connection was replaced"
+    )]
+    ConnectionReplaced,
     #[error("the conversion failed: {reason}")]
     PlaybackFailed { reason: String },
     #[error("the playback restarted (epoch {epoch})")]
@@ -492,6 +500,7 @@ impl From<SdkError> for SpoolError {
             SdkError::Busy => Self::Busy,
             SdkError::WanStreamsFull { max } => Self::WanStreamsFull { max },
             SdkError::ServerFull => Self::ServerFull,
+            SdkError::ConnectionReplaced => Self::ConnectionReplaced,
             SdkError::PlaybackFailed(reason) => Self::PlaybackFailed { reason },
             SdkError::PlaybackRestarted { epoch } => Self::PlaybackRestarted { epoch },
             SdkError::PlaybackResumed { at } => Self::PlaybackResumed { at },

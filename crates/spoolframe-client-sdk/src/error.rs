@@ -199,6 +199,16 @@ pub enum SdkError {
     /// this comes before a sign-in, or once every session here has ended.
     #[error("the server is busy; try again later")]
     ServerFull,
+    /// The server closed this connection because a newer one with this
+    /// device's identity said Hello there
+    /// ([`spoolframe_protocol::close::REPLACED`]): another app, or a copy
+    /// of this one, with the same device key. The SDK does not dial again
+    /// by itself, which would close that one in turn; the next call dials.
+    #[error(
+        "this device's identity connected to the server again from elsewhere; \
+         this connection was replaced"
+    )]
+    ConnectionReplaced,
     /// The conversion failed, with ffmpeg's reason.
     #[error("the conversion failed: {0}")]
     PlaybackFailed(String),

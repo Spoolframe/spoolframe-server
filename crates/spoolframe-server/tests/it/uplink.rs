@@ -215,6 +215,13 @@ async fn a_private_address_in_wan_prefixes_is_told_as_off_the_lan() {
         .await
         .unwrap();
     assert_eq!(playback.snapshot().wan, Some(true));
+    // What the verdict was made of: a direct path, by its address.
+    let seen = playback.snapshot().seen_path.expect("this server says");
+    assert_eq!(seen.kind, spoolframe_client_sdk::SeenPathKind::Direct);
+    assert!(
+        seen.addr.is_some_and(|addr| addr.ip().is_loopback()),
+        "{seen:?}"
+    );
     assert!(
         matches!(alice.connection_path(), ConnectionPath::Lan { .. }),
         "{:?}",
@@ -232,6 +239,10 @@ async fn a_private_address_in_wan_prefixes_is_told_as_off_the_lan() {
         .await
         .unwrap();
     assert_eq!(same.wan, Some(true));
+    assert_eq!(
+        same.seen_path.map(|seen| seen.kind),
+        Some(spoolframe_client_sdk::SeenPathKind::Direct)
+    );
     let subtitle = alice
         .change_subtitle(&handle, None, BitmapSubtitles::Auto, Duration::ZERO)
         .await
@@ -255,6 +266,10 @@ async fn a_plain_lan_play_is_told_as_on_the_lan() {
         .await
         .unwrap();
     assert_eq!(playback.snapshot().wan, Some(false));
+    assert_eq!(
+        playback.snapshot().seen_path.map(|seen| seen.kind),
+        Some(spoolframe_client_sdk::SeenPathKind::Lan)
+    );
     let same = alice
         .change_quality(
             &playback.snapshot().handle,
@@ -265,6 +280,10 @@ async fn a_plain_lan_play_is_told_as_on_the_lan() {
         .await
         .unwrap();
     assert_eq!(same.wan, Some(false));
+    assert_eq!(
+        same.seen_path.map(|seen| seen.kind),
+        Some(spoolframe_client_sdk::SeenPathKind::Lan)
+    );
     client.close().await;
     server.stop().await;
 }

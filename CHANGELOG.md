@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- Added, protocol (client-visible types): `Reply::PlaybackStarted` and
+  `Reply::PlaybackChanged` have `seen_path: Option<SeenPath>` beside
+  `wan`: the path the server saw the device's connection go by, which
+  its `wan` verdict was made of. `SeenPath { kind, addr, relay }`, with
+  `kind` a `SeenPathKind` (`Lan`, `Direct`, `Relay`, `Unknown`; a kind
+  a later server adds reads as `Unknown`), `addr` the device's address
+  as the server sees it on a LAN or direct path, and `relay` the
+  relay's URL. Optional both ways, with no feature: an older server
+  sends none, and an older client ignores it. `SeenPath` is
+  `#[non_exhaustive]`, made with `SeenPath::new(kind, addr, relay)`.
+- Added, protocol: `close::REPLACED` (6). The server closes a signed-in
+  device's older connections with it when the device's newer one says
+  `Hello`.
+- Added, SDK (client-visible types): `SdkError::ConnectionReplaced`, and
+  `SpoolError.ConnectionReplaced` over UniFFI (Kotlin and Swift): the
+  link stopped, with no redial, as the server replaced its connection by
+  a newer one of this device's key made elsewhere. An older connection
+  closed `REPLACED` while a newer one is current changes nothing.
+- Added, SDK: `Playback::seen_path` and `PlaybackChange::seen_path`,
+  kept on the managed playback's snapshot as of the start or the last
+  re-plan (a re-plan to the same plan updates it too, as `wan`), and
+  `SpoolPlayback.server_path()` over UniFFI: a `ServerPath { kind:
+  SeenPathKind, addr: String?, relay: String? }` record, `None` from an
+  older server. For a playback overlay beside `wan()`.
+
 - Added, protocol (client-visible types): feature
   `spoolframe:next-up-remove` (`Feature::NextUpRemove`, also a new case
   of the FFI's `Feature` enum in Kotlin and Swift), the requests
@@ -47,6 +72,19 @@
   and no longer has to end those futures itself. The docs of
   `PlaybackController` and `PlayerSession::end` say so.
 
+- Fixed, server: a device on the LAN could be planned as off it, and
+  stay so for the whole play. Just after an app reconnects, its old
+  connection still open, the new one can have several paths and none
+  in use yet; the server counted that as off the LAN and planned the
+  play under the WAN limits (an encode where a LAN play copies the
+  file). Now the server closes the device's older connection as the new
+  one says Hello, so the new one gets its path. And when a connection
+  moves onto the LAN and stays there 2 seconds, each of its plays
+  planned off the LAN is told it has no share, so the app plans it again
+  where the viewer is, now as a LAN play: also with no uplink budget or
+  per-stream cap set, where before nothing was told; with a quality the
+  viewer chose too, kept. That tell is no longer lost under load (a busy
+  uplink, a slow app). Since 0.17.0.
 - Fixed, server: run as root over a state directory another user owns,
   the server's advice for a GPU at `/dev/dri` is now the render node's
   group by number, `--group-add "$(stat -c %g /dev/dri/renderD128)"`,

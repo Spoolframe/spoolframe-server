@@ -65,16 +65,6 @@ impl PathKind {
             Self::Unknown => "unknown",
         }
     }
-
-    /// The kind of a path named as [`PathNow::name`] names it.
-    pub fn of(name: &str) -> Self {
-        match name.split(' ').next() {
-            Some("lan") => Self::Lan,
-            Some("direct") => Self::Direct,
-            Some("relay") => Self::Relay,
-            _ => Self::Unknown,
-        }
-    }
 }
 
 /// One interval of a connection: what it carried between two readings.
@@ -387,14 +377,6 @@ mod tests {
         assert!((totals.send_mbps() - 8.0).abs() < 1e-9);
         assert!((totals.loss_percent() - 1.0).abs() < 1e-9);
         assert_eq!(totals.last.as_ref().unwrap().1.kind, PathKind::Relay);
-    }
-
-    #[test]
-    fn a_path_is_known_by_its_name() {
-        assert_eq!(PathKind::of("lan 192.168.86.7:61063"), PathKind::Lan);
-        assert_eq!(PathKind::of("direct [2607:fb90::1]:1"), PathKind::Direct);
-        assert_eq!(PathKind::of("relay https://x./"), PathKind::Relay);
-        assert_eq!(PathKind::of("none"), PathKind::Unknown);
     }
 
     #[test]

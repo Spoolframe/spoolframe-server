@@ -628,6 +628,7 @@ impl Federation {
                     duration,
                     // Of this server's own link to SA: not the device's.
                     wan: _,
+                    seen_path: _,
                 }) => {
                     play.handle = handle;
                     play.revision = AtomicU64::new(revision);

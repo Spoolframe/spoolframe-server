@@ -202,8 +202,8 @@ pub use spoolframe_protocol::{
     DeviceSignInRequest, HomeScreen, MAX_READ, ManifestKind, PinProof, PinState, PlannedAudio,
     PlannedSubtitle, PlaybackHandle, PlaybackPlan, PlexLink, PlexSyncSummary, PortableTie,
     PreviewTile, Previews, Quality, Rung, SearchCounts, SearchGroup, SearchRequest, SearchResults,
-    Selection, SessionInfo, SubtitleAction, SubtitleDelivery, TopResult, TrackPreferencesInfo,
-    TrackReason, TrustedProfile, UserSummary,
+    SeenPath, SeenPathKind, Selection, SessionInfo, SubtitleAction, SubtitleDelivery, TopResult,
+    TrackPreferencesInfo, TrackReason, TrustedProfile, UserSummary,
 };
 // A plan as an info panel shows it ([`PlaybackPlan::summary`]).
 pub use spoolframe_protocol::{

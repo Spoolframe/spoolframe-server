@@ -76,8 +76,8 @@ pub use plan_summary::{
 };
 pub use playback::{
     AudioAction, BitmapSubtitles, ChosenTracks, ConvertedAudio, ConvertedSubtitle, ConvertedVideo,
-    PlannedAudio, PlannedSubtitle, PlaybackPlan, Quality, Rung, Selection, SubtitleAction,
-    SubtitleDelivery, TrackReason,
+    PlannedAudio, PlannedSubtitle, PlaybackPlan, Quality, Rung, SeenPath, SeenPathKind, Selection,
+    SubtitleAction, SubtitleDelivery, TrackReason,
 };
 pub use plex::{PlexLink, PlexSyncSummary};
 pub use portable::{
@@ -130,4 +130,8 @@ pub mod close {
     /// Federation: the two servers no longer pair; the one closing
     /// revoked its side.
     pub const UNPAIRED: u32 = 5;
+    /// The device opened a newer connection to this server, which said
+    /// Hello; this older one is closed. The device does not dial again on
+    /// it: its newer one is the current one.
+    pub const REPLACED: u32 = 6;
 }

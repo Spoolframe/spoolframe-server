@@ -1656,6 +1656,7 @@ mod tests {
             markers: Vec::new(),
             duration: None,
             wan: None,
+            seen_path: None,
         };
         let reader = MediaReader::for_test(
             session,
@@ -3269,6 +3270,7 @@ mod tests {
             markers: Vec::new(),
             duration: None,
             wan: None,
+            seen_path: None,
         };
         let length = Duration::from_secs_f64((64 * BLOCK) as f64 / FILM_RATE);
         let reader = Arc::new(MediaReader::for_test(

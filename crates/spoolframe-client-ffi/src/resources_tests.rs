@@ -103,6 +103,7 @@ impl PlaybackBackend for Hls {
             size: 0,
             epoch: 1,
             wan: None,
+            seen_path: None,
         })
     }
     async fn subtitle(
@@ -176,6 +177,7 @@ fn snapshot() -> sdk::Playback {
         markers: vec![],
         duration: None,
         wan: None,
+        seen_path: None,
     }
 }
 

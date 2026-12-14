@@ -278,12 +278,11 @@ impl Peer {
     }
 
     /// Whether its connection goes through a relay now (P6-03); `None`
-    /// before iroh has selected a path.
+    /// while the path is not known. The path is the one the planner goes
+    /// by ([`crate::client::going_by`]): selected, or the only one open.
     pub(crate) fn relayed(&self) -> Option<bool> {
-        self.connection
-            .paths()
-            .iter()
-            .find(|path| path.is_selected())
+        let paths = self.connection.paths();
+        crate::client::going_by(paths.iter(), |path| path.is_selected())
             .map(|path| matches!(path.remote_addr(), iroh::TransportAddr::Relay(_)))
     }
 
@@ -446,6 +445,26 @@ impl Peer {
                 b"too many connections in a paired server's sessions; try again later",
             );
         });
+    }
+
+    /// Its device opened a newer connection, which said `Hello`: closed
+    /// [`spoolframe_protocol::close::REPLACED`] at once, as a device that
+    /// dialled again has given this one up. iroh selects one path per
+    /// device, and leaves none selected on the newer connection while this
+    /// one lingers (#4).
+    pub(crate) fn replace(&self) {
+        self.connection.close(
+            VarInt::from_u32(spoolframe_protocol::close::REPLACED),
+            b"replaced by a newer connection from this device",
+        );
+    }
+
+    /// Whether it may replace, or be replaced by, another connection of its
+    /// device ([`Peer::replace`]): a device's own, signed in here. Not a
+    /// paired server's (its play connections from one key are several at
+    /// once, by design, C8-04), and not a stranger's.
+    pub(crate) fn replaceable(&self) -> bool {
+        self.kind == PeerKind::Device && self.known() && self.remote_pairs().is_empty()
     }
 
     /// Whether it is refused past the remote sessions' caps

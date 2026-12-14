@@ -796,6 +796,7 @@ mod tests {
                 markers: Vec::new(),
                 duration: None,
                 wan: None,
+                seen_path: None,
             })
         }
         async fn read(&self, h: &PlaybackHandle, _: u64, _: u64) -> Result<Vec<u8>, SdkError> {
@@ -846,6 +847,7 @@ mod tests {
                 size: p.size,
                 epoch: self.epoch.fetch_add(1, SeqCst) + 1,
                 wan: None,
+                seen_path: None,
             })
         }
         async fn progress(&self, _: &PlaybackHandle, _: Duration) -> Result<(), SdkError> {

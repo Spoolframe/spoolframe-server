@@ -42,7 +42,8 @@ type Pushing = (EventStream, Arc<Backlog>);
 /// The most events waiting for one connection's stream: a client that
 /// never reads its events stream holds every write behind flow control,
 /// and each waiting event is a task. Past it, events are dropped, but a
-/// `ContentChanged` is owed instead ([`Backlog::owe`]).
+/// `ContentChanged`, and each playback's last `PlaybackShare`, are owed
+/// instead ([`Backlog::owe`]).
 const MAX_WAITING: usize = 32;
 
 /// How many events wait for one stream, and the `ContentChanged` owed to
@@ -51,6 +52,10 @@ const MAX_WAITING: usize = 32;
 pub(crate) struct Backlog {
     waiting: std::sync::atomic::AtomicUsize,
     owed: Mutex<Option<Event>>,
+    /// The last `PlaybackShare` dropped for each playback: owed as it is,
+    /// so a play's share moved, or lifted as it reached the LAN, is never
+    /// lost behind a full backlog.
+    shares: Mutex<Vec<Event>>,
 }
 
 impl Backlog {
@@ -58,8 +63,17 @@ impl Backlog {
     /// naming everything of its libraries (`every_item`), merged with any
     /// owed already, and written once the stream takes events again: an
     /// app is never left unaware that something changed. False for any
-    /// other event, which is dropped.
+    /// other event but a `PlaybackShare`, the last of which for each
+    /// playback is owed, and is dropped.
     fn owe(&self, event: &Event) -> bool {
+        if let Event::PlaybackShare { handle, .. } = event {
+            let mut shares = self.shares.lock();
+            shares.retain(
+                |owed| !matches!(owed, Event::PlaybackShare { handle: of, .. } if of == handle),
+            );
+            shares.push(event.clone());
+            return true;
+        }
         let Event::ContentChanged { libraries, .. } = event else {
             return false;
         };
@@ -81,9 +95,12 @@ impl Backlog {
         true
     }
 
-    /// The `ContentChanged` owed, taken.
-    fn take_owed(&self) -> Option<Event> {
-        self.owed.lock().take()
+    /// What is owed, taken: the `ContentChanged`, then each playback's
+    /// share.
+    fn take_owed(&self) -> Vec<Event> {
+        let mut owed: Vec<Event> = self.owed.lock().take().into_iter().collect();
+        owed.append(&mut self.shares.lock());
+        owed
     }
 
     /// A place in the backlog, or none when [`MAX_WAITING`] already wait.
@@ -180,10 +197,11 @@ impl EventStreams {
                 tracing::debug!(error = %e, "cannot push an event");
             }
             drop(waiting);
-            if let Some(owed) = backlog.take_owed()
-                && let Err(e) = write_frame(&mut *stream, &owed).await
-            {
-                tracing::debug!(error = %e, "cannot push the changes owed");
+            for owed in backlog.take_owed() {
+                if let Err(e) = write_frame(&mut *stream, &owed).await {
+                    tracing::debug!(error = %e, "cannot push the changes owed");
+                    break;
+                }
             }
         });
     }
@@ -902,13 +920,32 @@ mod tests {
         assert!(!backlog.owe(&Event::ShuttingDown));
         assert_eq!(
             backlog.take_owed(),
-            Some(Event::ContentChanged {
+            vec![Event::ContentChanged {
                 libraries: vec!["plex:2".parse().unwrap(), "plex:3".parse().unwrap()],
                 items: Vec::new(),
                 every_item: true,
-            })
+            }]
         );
-        assert_eq!(backlog.take_owed(), None);
+        assert_eq!(backlog.take_owed(), Vec::new());
+    }
+
+    /// A play's share past [`MAX_WAITING`] is not lost: the last told for
+    /// each playback is owed, the lift onto the LAN (no share) among them.
+    #[test]
+    fn a_share_past_the_backlog_is_owed_the_last_for_each_playback() {
+        let backlog = Backlog::default();
+        let share = |handle: &str, max_bitrate| Event::PlaybackShare {
+            handle: spoolframe_protocol::PlaybackHandle(handle.into()),
+            max_bitrate,
+        };
+        assert!(backlog.owe(&share("a", Some(4_000_000))));
+        assert!(backlog.owe(&share("b", Some(2_000_000))));
+        assert!(backlog.owe(&share("a", None)));
+        assert_eq!(
+            backlog.take_owed(),
+            vec![share("b", Some(2_000_000)), share("a", None)]
+        );
+        assert_eq!(backlog.take_owed(), Vec::new());
     }
 
     fn principal(n: u128) -> Principal {

@@ -65,6 +65,7 @@ fn snapshot() -> Playback {
         plan: sdk::PlaybackPlan::Direct { container: types::Container::Mp4, video: None, audio: None, subtitle: None, source_codec: None },
         size: 2, chosen: None, epoch: 0, markers: vec![], duration: None,
         wan: None,
+        seen_path: None,
     }
 }
 

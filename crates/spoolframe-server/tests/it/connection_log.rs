@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use crate::support::{LogCapture, Logged, TestServer, alone};
+use crate::support::{LogCapture, Logged, TestClient, TestServer, alone};
 
 const PASSWORD: &str = "battery staple";
 
@@ -30,6 +30,17 @@ async fn disconnected(capture: &LogCapture) -> Logged {
     })
     .await
     .expect("the server never saw the connection close")
+}
+
+/// `phone`'s signed-in connection, closed, once the server has seen it
+/// close. Left open, the device's newer connection would close it
+/// `REPLACED` as it says Hello, and that close, of a signed-in
+/// connection, is INFO: the first "client disconnected" a test saw would
+/// be its, not the newer connection's.
+async fn hang_up(phone: &TestClient) {
+    let (capture, _guard) = LogCapture::start();
+    phone.conn.close(0u32.into(), b"done");
+    disconnected(&capture).await;
 }
 
 #[tokio::test]
@@ -66,6 +77,7 @@ async fn a_known_device_that_hangs_up_without_its_session_is_not_info() {
     let phone = server.client().await;
     phone.hello().await;
     phone.login("alice", PASSWORD).await;
+    hang_up(&phone).await;
     let (capture, _guard) = LogCapture::start();
     let again = phone.reconnect(&server).await;
     again.conn.close(0u32.into(), b"done");
@@ -122,6 +134,7 @@ async fn a_connection_that_uses_a_kept_session_is_info() {
     let phone = server.client().await;
     phone.hello().await;
     let session = phone.login("alice", PASSWORD).await;
+    hang_up(&phone).await;
     let (capture, _guard) = LogCapture::start();
     let again = phone.reconnect(&server).await;
     let me = again

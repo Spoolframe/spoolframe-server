@@ -1150,3 +1150,31 @@ async fn a_read_nobody_takes_is_reset() {
     client.close().await;
     server.stop().await;
 }
+
+/// A playback on a connection replaced by its device's newer one (#4) goes
+/// on there, as after a drop: the older is closed `REPLACED`, and the
+/// newer reads the playback it started.
+#[tokio::test]
+async fn a_playback_survives_its_connection_replaced_on_reconnect() {
+    let (server, client, session) = ready("replaced-keeps-playback").await;
+    server.write_media(1000);
+    let (handle, _) = started(&client, &session).await;
+    ok(client.read(&session, &handle, 0, 10).await.0);
+    let back = client
+        .reconnect_with(&server, Some(mkv_capabilities()))
+        .await;
+    let closed = tokio::time::timeout(Duration::from_secs(5), client.conn.closed())
+        .await
+        .expect("the older connection is closed");
+    assert!(
+        matches!(
+            &closed,
+            iroh::endpoint::ConnectionError::ApplicationClosed(c)
+                if c.error_code == spoolframe_protocol::close::REPLACED.into()
+        ),
+        "{closed:?}"
+    );
+    ok(back.read(&session, &handle, 0, 10).await.0);
+    back.close().await;
+    server.stop().await;
+}

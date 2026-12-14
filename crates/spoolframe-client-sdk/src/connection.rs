@@ -603,6 +603,18 @@ pub(crate) fn closed_by_server(error: &ConnectionError) -> Option<SdkError> {
     }
 }
 
+/// Whether the server closed this connection because the device opened a
+/// newer one there ([`close::REPLACED`]). Not one of [`closed_by_server`]'s
+/// reasons: a call cut off on the older connection was lost, and is tried
+/// again on the newer one.
+pub(crate) fn replaced(error: &ConnectionError) -> bool {
+    matches!(
+        error,
+        ConnectionError::ApplicationClosed(close)
+            if close.error_code.into_inner() == u64::from(close::REPLACED)
+    )
+}
+
 /// [`closed_by_server`], for a dial the server closed before it was set up.
 fn refused(error: &ConnectError) -> Option<SdkError> {
     match error {

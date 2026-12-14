@@ -74,13 +74,17 @@ impl Admission {
     }
 
     /// The playback `handle` opened on `connection`: its place is its own.
-    /// `on_lan` says the path may have turned out to be the LAN since the
-    /// place was reserved (#4): `log_paths` found no stream to let go then.
-    pub fn started(self, handle: &str, connection: usize, on_lan: bool) {
+    /// `lan_held` says the connection's path reached the LAN and held there
+    /// since the place was reserved (#4): the hold let go of the plays it
+    /// found, and this one, late, is let go of alone
+    /// ([`Uplink::lifted_onto_lan`]). A move onto the LAN still pending
+    /// lets go of it with the rest once it holds, and one called off keeps
+    /// it: a brief flap at the start releases nothing.
+    pub fn started(self, handle: &str, connection: usize, lan_held: bool) {
         self.uplink
             .started(handle, self.class, connection, self.share);
-        if on_lan {
-            self.uplink.moved_onto_lan(connection);
+        if lan_held {
+            self.uplink.lifted_onto_lan(handle);
         }
         // Dropped here: the place is let go after the stream holds one.
     }
@@ -256,8 +260,14 @@ pub struct Told {
 #[derive(Debug)]
 pub struct Uplink {
     settings: RwLock<UplinkSettings>,
-    subnets: Mutex<Option<(Instant, Vec<Network>)>>,
+    /// This host's subnets as last read ([`Uplink::refresh_subnets`]):
+    /// telling the LAN reads only this, never the system.
+    subnets: RwLock<Arc<Vec<Network>>>,
     streams: Mutex<HashMap<String, Stream>>,
+    /// WAN playbacks let go of as their connection reached the LAN
+    /// ([`Uplink::moved_onto_lan`]): still theirs, so a move back off it
+    /// counts them again ([`Uplink::moved_off_lan`]).
+    on_lan: Mutex<HashMap<String, Stream>>,
     /// WAN starts admitted and not yet started ([`Uplink::reserve`]): each
     /// one's class, by its ticket. They count against `max_streams` and in
     /// the shares, so two starts at once cannot both take the last place.
@@ -291,8 +301,9 @@ impl Uplink {
     pub fn new(settings: UplinkSettings) -> Self {
         Self {
             settings: RwLock::new(settings),
-            subnets: Mutex::new(None),
+            subnets: RwLock::new(Arc::default()),
             streams: Mutex::new(HashMap::new()),
+            on_lan: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             lifted: Mutex::new(Vec::new()),
             next_ticket: std::sync::atomic::AtomicU64::new(0),
@@ -317,22 +328,41 @@ impl Uplink {
 
     /// Whether `ip` is on the LAN, by this host's subnets as they are now
     /// and `network.lan_prefixes` / `network.wan_prefixes`.
+    /// Only a read of the subnets kept ([`Uplink::refresh_subnets`]): no
+    /// system call, so it is called on any thread, the async ones too.
     pub fn is_lan(&self, ip: IpAddr) -> bool {
-        let subnets = self.subnets();
+        let subnets = self.subnets.read().clone();
         let settings = self.settings.read();
         is_lan(ip, &subnets, &settings.lan_prefixes, &settings.wan_prefixes)
     }
 
-    fn subnets(&self) -> Vec<Network> {
-        let mut cached = self.subnets.lock();
-        match &*cached {
-            Some((at, subnets)) if at.elapsed() < SUBNETS_FOR => subnets.clone(),
-            _ => {
-                let subnets = host_subnets();
-                *cached = Some((Instant::now(), subnets.clone()));
-                subnets
-            }
+    /// Read this host's subnets again, on the blocking pool (the owner's
+    /// rule: no system call on an async thread), and keep them for
+    /// [`Uplink::is_lan`]. The lock is taken only to swap them in.
+    pub async fn refresh_subnets(&self) {
+        match tokio::task::spawn_blocking(host_subnets).await {
+            Ok(subnets) => *self.subnets.write() = Arc::new(subnets),
+            Err(e) => tracing::warn!(error = %e, "cannot read this host's subnets"),
         }
+    }
+
+    /// Keep this host's subnets for `uplink`, read now and every
+    /// [`SUBNETS_FOR`] after, until it is dropped.
+    pub(crate) async fn keep_subnets(uplink: std::sync::Weak<Uplink>) {
+        loop {
+            let Some(this) = uplink.upgrade() else {
+                return;
+            };
+            this.refresh_subnets().await;
+            drop(this);
+            tokio::time::sleep(SUBNETS_FOR).await;
+        }
+    }
+
+    /// Take `subnets` as this host's: for tests, which name their own.
+    #[cfg(test)]
+    pub(crate) fn set_subnets(&self, subnets: Vec<Network>) {
+        *self.subnets.write() = Arc::new(subnets);
     }
 
     /// The share a new WAN playback of `class` would have, counted with
@@ -419,6 +449,7 @@ impl Uplink {
 
     /// A playback ended; nothing when it was not a WAN one.
     pub fn ended(&self, handle: &str) {
+        self.on_lan.lock().remove(handle);
         if self.streams.lock().remove(handle).is_some() {
             self.changed.notify_one();
         }
@@ -445,39 +476,78 @@ impl Uplink {
     }
 
     /// Connection `connection`'s path is on the LAN now, after one that
-    /// was not (#4): its WAN playbacks let go of their places and shares.
-    /// A play started just after a reconnect is admitted as WAN while
-    /// iroh selects none of the connection's paths, until the old
-    /// connection times out; this undoes that once the path is known.
-    /// When a limit held them (a budget or a per-stream cap), each is
-    /// told it has none ([`Uplink::rebalance`]), so its device plans
-    /// again and the re-plan is a LAN one. The others' shares are worked
-    /// out again too.
+    /// was not (#4), and has held there: its WAN playbacks let go of their
+    /// places and shares. A play started just after a reconnect is
+    /// admitted as WAN while iroh selects none of the connection's paths;
+    /// this undoes that once the path is known. Each is told it has no
+    /// share ([`Uplink::rebalance`]), so its device plans again and the
+    /// re-plan is a LAN one: with no limit too, as a plan off the LAN is
+    /// not only one under a cap (a copy's peak must fit, a ladder under
+    /// it), and the Apple TV of 0.22 stayed on an encode for that. A
+    /// re-plan that comes out the same restarts nothing. The others'
+    /// shares are worked out again too.
     pub fn moved_onto_lan(&self, connection: usize) {
-        let settings = self.settings.read().clone();
-        let limited = settings.budget.is_some() || settings.per_stream.is_some();
-        let mut streams = self.streams.lock();
-        let moved: Vec<String> = streams
+        let moved: Vec<String> = self
+            .streams
+            .lock()
             .iter()
             .filter(|(_, s)| s.connection == connection)
             .map(|(handle, _)| handle.clone())
             .collect();
-        if moved.is_empty() {
+        for handle in moved {
+            self.lifted_onto_lan(&handle);
+        }
+    }
+
+    /// WAN playback `handle` alone is on the LAN now: [`Uplink::moved_onto_lan`]
+    /// for one play, as one admitted off the LAN starts after its
+    /// connection's move onto it held. Nothing for a play not counted off
+    /// the LAN.
+    pub fn lifted_onto_lan(&self, handle: &str) {
+        let Some(stream) = self.streams.lock().remove(handle) else {
+            return;
+        };
+        let connection = stream.connection;
+        self.on_lan.lock().insert(handle.to_owned(), stream);
+        let mut lifted = self.lifted.lock();
+        lifted.retain(|t| t.handle != handle);
+        lifted.push(Told {
+            handle: handle.to_owned(),
+            connection,
+            max_bitrate: None,
+        });
+        drop(lifted);
+        self.changed.notify_one();
+    }
+
+    /// Connection `connection`'s path left the LAN: the plays it let go of
+    /// there ([`Uplink::moved_onto_lan`]) count off the LAN again, past
+    /// `max_streams` if need be (they play already), and a lift not told
+    /// yet is not told. Each one's share is worked out with the rest, and
+    /// told when there is a budget: it holds none now.
+    pub fn moved_off_lan(&self, connection: usize) {
+        let back: Vec<(String, Stream)> = self
+            .on_lan
+            .lock()
+            .extract_if(|_, s| s.connection == connection)
+            .collect();
+        if back.is_empty() {
             return;
         }
-        for handle in &moved {
-            streams.remove(handle);
+        self.lifted
+            .lock()
+            .retain(|t| !back.iter().any(|(h, _)| *h == t.handle));
+        let mut streams = self.streams.lock();
+        for (handle, stream) in back {
+            streams.insert(
+                handle,
+                Stream {
+                    told: None,
+                    ..stream
+                },
+            );
         }
         drop(streams);
-        if limited {
-            self.lifted
-                .lock()
-                .extend(moved.into_iter().map(|handle| Told {
-                    handle,
-                    connection,
-                    max_bitrate: None,
-                }));
-        }
         self.changed.notify_one();
     }
 
@@ -520,6 +590,10 @@ impl Uplink {
 /// everyone twice.
 pub const SETTLE: Duration = Duration::from_secs(3);
 
+/// The longest the shares wait to be told after a change, however many
+/// more come in the meantime.
+pub const SETTLE_AT_MOST: Duration = Duration::from_secs(10);
+
 /// This host's interface subnets now: each address with its netmask's
 /// prefix. Loopback ones are left out (`is_lan` takes them anyway).
 pub fn host_subnets() -> Vec<Network> {
@@ -530,6 +604,20 @@ pub fn host_subnets() -> Vec<Network> {
             (!addr.ip.is_loopback() && prefix != 0).then(|| Network::new(addr.ip, prefix.into()))
         })
         .collect()
+}
+
+/// Wait, after a change, until `changed` has been quiet for [`SETTLE`],
+/// but no longer than [`SETTLE_AT_MOST`]: starts and ends elsewhere that
+/// keep coming do not hold a play's move onto the LAN back for good.
+async fn settled(changed: &tokio::sync::Notify) {
+    let latest = tokio::time::Instant::now() + SETTLE_AT_MOST;
+    loop {
+        tokio::select! {
+            () = changed.notified() => {}
+            () = tokio::time::sleep(SETTLE) => return,
+            () = tokio::time::sleep_until(latest) => return,
+        }
+    }
 }
 
 /// Tell each of `told` its new share on its connection's events stream,
@@ -546,12 +634,7 @@ pub(crate) async fn tell_shares(
             return;
         };
         changed.notified().await;
-        loop {
-            tokio::select! {
-                () = changed.notified() => {}
-                () = tokio::time::sleep(SETTLE) => break,
-            }
-        }
+        settled(&changed).await;
         let Some(this) = uplink.upgrade() else {
             return;
         };
@@ -760,10 +843,12 @@ mod tests {
         assert!(uplink.rebalance().is_empty(), "told once");
     }
 
-    /// With no budget and no per-stream cap, nothing held the play back:
-    /// its place is let go, and it is not planned again for nothing.
+    /// With no budget and no per-stream cap, the play was still planned
+    /// off the LAN (the Apple TV of 0.22, on an encode a LAN plan copies):
+    /// its place is let go, and it is told, once, so its device plans it
+    /// again for the LAN.
     #[test]
-    fn with_no_limit_a_move_onto_the_lan_only_frees_the_place() {
+    fn with_no_limit_a_move_onto_the_lan_plans_the_play_again() {
         let uplink = Uplink::new(UplinkSettings {
             max_streams: Some(1),
             ..UplinkSettings::default()
@@ -772,7 +857,129 @@ mod tests {
         assert!(uplink.admit(Class::Guest).is_err());
         uplink.moved_onto_lan(1);
         assert!(uplink.admit(Class::Guest).is_ok());
-        assert!(uplink.rebalance().is_empty());
+        assert_eq!(
+            uplink.rebalance(),
+            vec![Told {
+                handle: "home".into(),
+                connection: 1,
+                max_bitrate: None,
+            }]
+        );
+        uplink.moved_onto_lan(1);
+        assert!(uplink.rebalance().is_empty(), "told once");
+    }
+
+    /// A start admitted off the LAN that finishes during a brief LAN flap
+    /// (its connection's move onto the LAN not held yet) lets go of
+    /// nothing: the connection's other plays keep their places, and none
+    /// is told. The hold, if it holds, lets go of them all.
+    #[test]
+    fn a_start_during_a_lan_flap_lets_go_of_nothing() {
+        let uplink = Arc::new(Uplink::new(UplinkSettings {
+            budget: Some(8_000_000),
+            ..UplinkSettings::default()
+        }));
+        uplink.started("first", Class::Owner, 1, Some(8_000_000));
+        let admission = uplink.reserve(Class::Owner).unwrap();
+        admission.started("late", 1, false);
+        assert_eq!(uplink.wan_streams(), 2);
+        assert!(
+            uplink.rebalance().iter().all(|t| t.max_bitrate.is_some()),
+            "no lift"
+        );
+    }
+
+    /// A start that finishes after its connection's move onto the LAN
+    /// held is let go of alone: the others of the connection were let go
+    /// of by the hold, and a play of the same connection counted off the
+    /// LAN since (a move back off it) keeps its place.
+    #[test]
+    fn a_start_after_the_lan_held_lets_go_of_itself_alone() {
+        let uplink = Arc::new(Uplink::new(UplinkSettings::default()));
+        uplink.started("other", Class::Owner, 1, None);
+        let admission = uplink.reserve(Class::Owner).unwrap();
+        admission.started("late", 1, true);
+        assert_eq!(uplink.wan_streams(), 1);
+        assert_eq!(uplink.share_of("other"), None);
+        assert_eq!(
+            uplink.rebalance(),
+            vec![Told {
+                handle: "late".into(),
+                connection: 1,
+                max_bitrate: None,
+            }]
+        );
+    }
+
+    /// A connection that goes back off the LAN before its plays were told
+    /// they had no share: the lift is not told, and the plays count off the
+    /// LAN again, each told its share with a budget.
+    #[test]
+    fn a_move_back_off_the_lan_counts_the_plays_again_and_tells_no_lift() {
+        let uplink = Uplink::new(UplinkSettings {
+            budget: Some(8_000_000),
+            ..UplinkSettings::default()
+        });
+        uplink.started("home", Class::Owner, 1, Some(8_000_000));
+        uplink.moved_onto_lan(1);
+        assert_eq!(uplink.wan_streams(), 0);
+        uplink.moved_off_lan(1);
+        assert_eq!(uplink.wan_streams(), 1);
+        assert_eq!(uplink.share_of("home"), Some(8_000_000));
+        assert_eq!(
+            uplink.rebalance(),
+            vec![Told {
+                handle: "home".into(),
+                connection: 1,
+                max_bitrate: Some(8_000_000),
+            }]
+        );
+        // And a later genuine move onto the LAN finds it again.
+        uplink.moved_onto_lan(1);
+        assert_eq!(uplink.wan_streams(), 0);
+        assert_eq!(uplink.rebalance().len(), 1);
+    }
+
+    /// A play that ended is not counted again by a move off the LAN.
+    #[test]
+    fn an_ended_play_is_not_counted_again_off_the_lan() {
+        let uplink = Uplink::new(UplinkSettings::default());
+        uplink.started("home", Class::Owner, 1, None);
+        uplink.moved_onto_lan(1);
+        uplink.ended("home");
+        uplink.moved_off_lan(1);
+        assert_eq!(uplink.wan_streams(), 0);
+    }
+
+    /// Changes that keep coming, each within SETTLE of the last, hold the
+    /// shares back no longer than SETTLE_AT_MOST.
+    #[tokio::test(start_paused = true)]
+    async fn changes_that_keep_coming_hold_the_shares_back_at_most_a_while() {
+        let changed = Arc::new(tokio::sync::Notify::new());
+        let busy = {
+            let changed = changed.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(SETTLE / 2).await;
+                    changed.notify_one();
+                }
+            })
+        };
+        let at = tokio::time::Instant::now();
+        settled(&changed).await;
+        busy.abort();
+        assert_eq!(at.elapsed(), SETTLE_AT_MOST);
+    }
+
+    /// Telling the LAN reads the subnets kept, never the system: a host
+    /// subnet taken counts, and one not read yet does not.
+    #[test]
+    fn the_lan_is_told_by_the_subnets_kept() {
+        let uplink = Uplink::new(UplinkSettings::default());
+        let ip: IpAddr = "2a01:4f8:c0c::7".parse().unwrap();
+        assert!(!uplink.is_lan(ip));
+        uplink.set_subnets(vec!["2a01:4f8:c0c::/64".parse().unwrap()]);
+        assert!(uplink.is_lan(ip));
     }
 
     const MBIT: u64 = 1_000_000;

@@ -84,6 +84,7 @@ fn every_variant() -> Vec<SdkError> {
         SdkError::Busy,
         SdkError::WanStreamsFull { max: 2 },
         SdkError::ServerFull,
+        SdkError::ConnectionReplaced,
         SdkError::PlaybackFailed("ffmpeg".into()),
         SdkError::PlaybackRestarted { epoch: 3 },
         SdkError::PlaybackResumed {

@@ -462,3 +462,54 @@ async fn strangers_beginning_passkey_sign_ins_share_their_budget() {
     );
     server.stop().await;
 }
+
+/// A signed-in device that dials again (#4: the app's resume ping failed
+/// right after a wake) has its older connection closed `REPLACED` once the
+/// newer says Hello: iroh selects no path for the newer while the older
+/// lingers. The newer one goes on.
+#[tokio::test]
+async fn a_device_that_reconnects_has_its_older_connection_replaced() {
+    let server = TestServer::start("reconnect-replaces").await;
+    server.add_user("alice", "correct horse", None).await;
+    let device = server.client().await;
+    device.hello().await;
+    device.login("alice", "correct horse").await;
+    let back = device.reconnect(&server).await;
+    assert_eq!(closed_with(&device.conn).await, Some(close::REPLACED));
+    assert_eq!(
+        back.call(None, Request::Ping).await,
+        Response::Ok(Reply::Pong)
+    );
+    server.stop().await;
+}
+
+/// Only the same device's connections are replaced: another device's,
+/// signed in as the same user, stays open; so does a stranger's older
+/// connection when it dials again (not a device of this server, nothing
+/// to hand over, and a key anyone may use twice).
+#[tokio::test]
+async fn a_reconnect_replaces_no_other_device_s_connection_and_no_stranger_s() {
+    let server = TestServer::start("reconnect-replaces-only-its-own").await;
+    server.add_user("alice", "correct horse", None).await;
+    let device = server.client().await;
+    device.hello().await;
+    device.login("alice", "correct horse").await;
+    let other = server.client().await;
+    other.hello().await;
+    other.login("alice", "correct horse").await;
+    let stranger = server.client().await;
+    stranger.hello().await;
+
+    let _back = device.reconnect(&server).await;
+    let _again = stranger.reconnect(&server).await;
+    assert_eq!(closed_with(&device.conn).await, Some(close::REPLACED));
+    assert_eq!(
+        other.call(None, Request::Ping).await,
+        Response::Ok(Reply::Pong)
+    );
+    assert_eq!(
+        stranger.call(None, Request::Ping).await,
+        Response::Ok(Reply::Pong)
+    );
+    server.stop().await;
+}

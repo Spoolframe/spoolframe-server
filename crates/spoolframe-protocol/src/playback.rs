@@ -60,6 +60,80 @@ impl Default for Quality {
     }
 }
 
+/// The path a playback's connection goes by, as the server sees it
+/// (PX-46): what its `wan` verdict was made of, for an app's overlay.
+/// The device's own view (`connection_path`) can differ: the server sees
+/// the address the device reaches it from, after any NAT.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SeenPath {
+    pub kind: SeenPathKind,
+    /// The device's address on the path: a LAN or direct one. `None`
+    /// through a relay, which hides it, or when not known.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "addr_as_text"
+    )]
+    pub addr: Option<std::net::SocketAddr>,
+    /// The relay the path goes through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<url::Url>,
+}
+
+impl SeenPath {
+    /// A path of this kind, at this address, through this relay.
+    pub fn new(
+        kind: SeenPathKind,
+        addr: Option<std::net::SocketAddr>,
+        relay: Option<url::Url>,
+    ) -> Self {
+        Self { kind, addr, relay }
+    }
+}
+
+/// A [`SeenPath`]'s address as text ("192.168.1.7:54983") on every wire.
+/// serde's own form is a string only in a human-readable format; in CBOR
+/// it is a map, which a reply, an internally tagged enum buffered as
+/// human-readable, then fails to read back.
+mod addr_as_text {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::net::SocketAddr;
+
+    pub fn serialize<S: Serializer>(addr: &Option<SocketAddr>, s: S) -> Result<S::Ok, S::Error> {
+        match addr {
+            Some(addr) => s.collect_str(addr),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<SocketAddr>, D::Error> {
+        Option::<String>::deserialize(d)?
+            .map(|text| text.parse().map_err(serde::de::Error::custom))
+            .transpose()
+    }
+}
+
+/// What kind of path a [`SeenPath`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SeenPathKind {
+    /// On the server's LAN (`network.lan_prefixes` and
+    /// `network.wan_prefixes` count too): planned with no WAN limit.
+    Lan,
+    /// A direct path off the LAN: a hole punched, or an open port.
+    Direct,
+    /// Through a relay.
+    Relay,
+    /// Not known to the server (several paths open, none selected, none
+    /// of them on the LAN), or a kind this build does not know. Planned
+    /// as off the LAN.
+    #[serde(other)]
+    Unknown,
+}
+
 /// The tracks a client wants, as positions in the item's `MediaTracks`
 /// lists. Only these count: a track the user did not pick never blocks
 /// playback.

@@ -305,18 +305,21 @@ impl HttpPlayback {
     /// device: by `lan`, the server's address on the client's LAN path, if
     /// it reached the server by one, or one the port listens on of the same
     /// interface ([`host_for`]); else `http_playback.address`. Its live
-    /// token again if it has one for the same shape.
+    /// token again if it has one for the same shape. `interfaces` are
+    /// this host's ([`crate::announce::interfaces`]), read by the caller
+    /// on the blocking pool.
     pub(crate) fn url(
         &self,
         handle: &PlaybackHandle,
         playback: &Playback,
         lan: Option<IpAddr>,
+        interfaces: &[crate::announce::Interface],
     ) -> Result<String, HttpPlaybackRefusal> {
         let host = host_for(
             self.bound,
             lan,
             self.settings.address.as_deref(),
-            &crate::announce::interfaces(),
+            interfaces,
         )?;
         let shape = match &playback.conversion {
             None => Shape::Direct,

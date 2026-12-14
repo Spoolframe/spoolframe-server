@@ -21,7 +21,7 @@ use spoolframe_client_sdk::driver::SEEK_GATHER;
 use spoolframe_client_sdk::types::{Delivery, Marker, MediaId, SubtitleFormat};
 use spoolframe_client_sdk::{
     self as sdk, ChosenTracks, ConversionDelivery, HttpPlayback, PlaybackPlan, PlaybackQuality,
-    Selection,
+    SeenPathKind, Selection,
 };
 use spoolframe_hls_bridge::{Kind, MenuEntry, SdkSource, Stream};
 
@@ -58,6 +58,31 @@ pub struct PlaybackStart {
     /// The item's running time, when the server says it (an older one
     /// doesn't).
     pub duration: Option<Duration>,
+}
+
+/// The path a playback's connection goes by, as the server sees it
+/// (`SpoolPlayback.server_path()`): what its `wan()` verdict was made of.
+/// The SDK's `SeenPath`, its address and relay as text for the overlay.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ServerPath {
+    /// The LAN, a direct path off it, a relay, or not known (planned as
+    /// off the LAN).
+    pub kind: SeenPathKind,
+    /// The device's address as the server sees it ("192.168.1.7:54983"),
+    /// on a LAN or direct path; `None` through a relay.
+    pub addr: Option<String>,
+    /// The relay's URL, through a relay.
+    pub relay: Option<String>,
+}
+
+impl From<sdk::SeenPath> for ServerPath {
+    fn from(path: sdk::SeenPath) -> Self {
+        Self {
+            kind: path.kind,
+            addr: path.addr.map(|addr| addr.to_string()),
+            relay: path.relay.map(String::from),
+        }
+    }
 }
 
 /// A subtitle track as the system player's menu names it.
@@ -526,6 +551,15 @@ impl SpoolPlayback {
     pub fn wan(&self) -> Option<bool> {
         let plan = self.current.lock().expect("never poisoned").plan.clone();
         plan.managed.snapshot().wan
+    }
+
+    /// The path the server sees this device's connection go by, for the
+    /// overlay beside `wan()`: the LAN, a direct path or a relay, and
+    /// where, as of the start or the last re-plan. `None`: an older
+    /// server.
+    pub fn server_path(&self) -> Option<ServerPath> {
+        let plan = self.current.lock().expect("never poisoned").plan.clone();
+        plan.managed.snapshot().seen_path.map(ServerPath::from)
     }
 
     /// Up to `length` bytes from `offset` of a direct play's file or a

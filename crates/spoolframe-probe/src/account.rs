@@ -727,8 +727,23 @@ pub(crate) async fn session_reread(
 ) -> Result<Outcome, Problem> {
     let mut f = Findings::default();
     let signed = ready!(state.signed(probe, config).await);
+    // `playback-ownership` dials device A again from this key, and a
+    // device's newer connection closes its older one REPLACED: the
+    // sign-in's connection may be gone. The session is the key's, not the
+    // connection's, so a new one from the same key carries on.
+    let again;
+    let conn = match signed.conn.close_reason() {
+        None => &signed.conn,
+        Some(why) => {
+            f.note(format!(
+                "the sign-in's connection was closed ({why}): on a new connection from its key"
+            ));
+            again = probe.connect_hello_from(&signed.endpoint).await?.0;
+            &again
+        }
+    };
     let ping = probe
-        .request(&signed.conn, Some(&signed.session), Request::Ping)
+        .request(conn, Some(&signed.session), Request::Ping)
         .await?;
     f.expect(
         ping == Response::Ok(Reply::Pong),
@@ -736,7 +751,7 @@ pub(crate) async fn session_reread(
     );
     for n in 1..=2 {
         let who = probe
-            .request(&signed.conn, Some(&signed.session), Request::WhoAmI)
+            .request(conn, Some(&signed.session), Request::WhoAmI)
             .await?;
         f.expect(
             matches!(&who, Response::Ok(Reply::WhoAmI(WhoAmIReply { user: u, .. })) if u.username == signed.user.username),
@@ -744,7 +759,7 @@ pub(crate) async fn session_reread(
         );
     }
     let out = probe
-        .request(&signed.conn, Some(&signed.session), Request::Logout)
+        .request(conn, Some(&signed.session), Request::Logout)
         .await?;
     // From here the session is over whatever the rest finds: `finish`
     // does not sign it out again.
@@ -757,7 +772,7 @@ pub(crate) async fn session_reread(
         format!("QUIC: Logout in session-reread answered {}", describe(&out))
     });
     let want = VarInt::from_u32(close::SIGNED_OUT);
-    match timeout(SIGN_OUT_WAIT, signed.conn.closed()).await {
+    match timeout(SIGN_OUT_WAIT, conn.closed()).await {
         Ok(ConnectionError::ApplicationClosed(c)) => f.expect(
             c.error_code == want,
             format!(

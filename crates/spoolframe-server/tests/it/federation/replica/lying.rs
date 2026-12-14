@@ -211,6 +211,7 @@ impl Lying {
                 markers: spoolframe_types::Markers::default(),
                 duration: None,
                 wan: None,
+                seen_path: None,
             },
             Request::Ping => Reply::Pong,
             _ => Reply::Done,
