@@ -9,11 +9,11 @@ use std::time::Duration;
 
 use spoolframe_protocol::downloads::{
     DownloadFailure, DownloadInfo, DownloadSource, DownloadState, DownloadTracks, MAX_ASKED,
-    OfflineWatchOutcome,
+    OfflineWatch, OfflineWatchOutcome,
 };
 use spoolframe_protocol::resource::{ResourceMetadata, ResourceRequest, ResourceResponse};
 use spoolframe_protocol::{ArtworkSize, Reply, Request};
-use spoolframe_types::{ArtworkId, Item, MediaId, serde_time};
+use spoolframe_types::{ArtworkId, Item, MediaId};
 
 use super::store::{EntryKind, Hold, Manifest, Store, StoredArtwork, sha256_file};
 use super::writer::{BlockWriter, Unfinished};
@@ -52,13 +52,10 @@ pub(super) async fn run(client: Weak<Inner>, shared: Arc<Shared>) {
         let started = on_disk(move || {
             let mut users = store.carried_users();
             users.extend(music::users_to_sync(&store));
-            // Tracks being kept as they played when the client stopped:
-            // none is whole, and a part is not gone on with.
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "inside spawn_blocking (manager::run)"
-            )]
-            let removed = std::fs::remove_dir_all(store.listening_parts());
+            // Tracks being kept as they played when their client stopped:
+            // none is whole, and a part is not gone on with. Another
+            // client's on the same downloads, still open, keeps its own.
+            let removed = store.sweep_listening();
             (users, removed)
         })
         .await;
@@ -75,9 +72,7 @@ pub(super) async fn run(client: Weak<Inner>, shared: Arc<Shared>) {
                 shared.sync_wanted.lock().insert((server, user));
             }
         }
-        if let Err(e) = removed
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
+        if let Err(e) = removed {
             tracing::warn!(error = %e, "tracks part kept from listening not removed");
         }
     }
@@ -721,7 +716,7 @@ async fn transferring(
                     key = m.key,
                     "a kept track became a download, fetched from nothing"
                 );
-                let _ = shared.events.send(DownloadEvent::Removed {
+                shared.send_now(DownloadEvent::Removed {
                     key: kept.key.clone(),
                 });
                 shared
@@ -999,7 +994,7 @@ async fn finish(
             })
             .await;
         if let Ok(Some(Ok(key))) = removed {
-            let _ = shared.events.send(DownloadEvent::Removed { key });
+            shared.send_now(DownloadEvent::Removed { key });
         }
     }
     Ok(Step::Stop)
@@ -1040,6 +1035,15 @@ pub(super) async fn cancel_if_reachable(client: &Client, shared: &Shared, m: &Ma
     }
 }
 
+/// `watch`, of a download of `item`, is still what `sent` said of it:
+/// its answer clears it. Compared whole, not by its time alone, which is
+/// kept in whole seconds: a position and then a mark of unwatched in the
+/// same second, the second made while the first was on the way, is a
+/// change the server has not heard.
+fn is_sent(watch: &LocalWatch, item: &Item, sent: &OfflineWatch) -> bool {
+    watch.entry(item).as_ref() == Some(sent)
+}
+
 /// Send `session`'s user's offline watch on its server: every pending
 /// entry of their downloads there, and of ones deleted since.
 pub(super) async fn sync(shared: &Shared, session: &Session) -> Result<Vec<SyncedWatch>, SdkError> {
@@ -1048,26 +1052,31 @@ pub(super) async fn sync(shared: &Shared, session: &Session) -> Result<Vec<Synce
     let user_id = session.user().user_id.clone();
     let sending = {
         let (store, server, user_id) = (store.clone(), server.clone(), user_id.clone());
-        on_disk(move || {
-            let mut sending = Vec::new();
-            for m in store.scan() {
-                if m.server == server
-                    && let Some(watch) = m.watches.get(&user_id)
-                    && watch.pending
-                    && let Some(entry) = watch.entry(&m.item)
-                {
-                    sending.push((Some(m.key.clone()), entry));
+        // Under the manifests' lock: a queue that cannot be decoded is set
+        // aside by this read, which must not move aside one a removal
+        // meanwhile wrote valid in its place.
+        shared
+            .writing(move || {
+                let mut sending = Vec::new();
+                for m in store.scan() {
+                    if m.server == server
+                        && let Some(watch) = m.watches.get(&user_id)
+                        && watch.pending
+                        && let Some(entry) = watch.entry(&m.item)
+                    {
+                        sending.push((Some(m.key.clone()), entry));
+                    }
                 }
-            }
-            sending.extend(
-                store
-                    .carried(&server, &user_id)
-                    .into_iter()
-                    .map(|entry| (None, entry)),
-            );
-            sending
-        })
-        .await?
+                sending.extend(
+                    store
+                        .carried(&server, &user_id)?
+                        .into_iter()
+                        .map(|entry| (None, entry)),
+                );
+                Ok(sending)
+            })
+            .await?
+            .map_err(disk)?
     };
     let mut synced = Vec::new();
     for batch in sending.chunks(MAX_ASKED) {
@@ -1095,14 +1104,13 @@ pub(super) async fn sync(shared: &Shared, session: &Session) -> Result<Vec<Synce
                         }
                         _ => None,
                     };
-                    let at = entry.at;
                     let _ = shared
                         .update(key, |m| {
                             // Watched again while this was on the way: that
                             // is sent next time.
+                            let item = m.item.clone();
                             let watch = m.watch_mut(&user_id);
-                            // Kept and sent as whole seconds.
-                            if serde_time::unix_seconds::to_wire(watch.at) == at {
+                            if is_sent(watch, &item, entry) {
                                 watch.pending = false;
                                 if let Some(item) = &server_state {
                                     *watch = LocalWatch::of(item);
@@ -1114,11 +1122,14 @@ pub(super) async fn sync(shared: &Shared, session: &Session) -> Result<Vec<Synce
                 }
                 None => {
                     let (store, server, user_id) = (store.clone(), server.clone(), user_id.clone());
-                    let (id, at) = (entry.id.clone(), entry.at);
+                    let sent = entry.clone();
                     shared
                         .writing(move || {
-                            let mut carried = store.carried(&server, &user_id);
-                            carried.retain(|c| !(c.id == id && c.at == at));
+                            let mut carried = store.carried(&server, &user_id)?;
+                            // Replaced meanwhile by a newer one of the
+                            // same item (another copy removed): that one
+                            // stays, to be sent next time.
+                            carried.retain(|c| *c != sent);
                             store.set_carried(&server, &user_id, &carried)
                         })
                         .await?
@@ -1138,6 +1149,35 @@ pub(super) async fn sync(shared: &Shared, session: &Session) -> Result<Vec<Synce
 )]
 mod tests {
     use super::*;
+
+    /// A sync's answer clears the watch it sent, and not one changed in
+    /// the same second while it was on the way (marked unwatched after a
+    /// position): that one is sent next time.
+    #[test]
+    fn an_answer_clears_only_the_watch_it_was_for() {
+        let item = crate::test_fixtures::movie("plex:movie:1", "Arrival");
+        let at = spoolframe_types::serde_time::unix_seconds::from_wire(1_700_000_000);
+        let sent = LocalWatch {
+            position: Some(Duration::from_secs(600)),
+            watched: None,
+            at,
+            pending: true,
+        };
+        let entry = sent.entry(&item).unwrap();
+        let since = LocalWatch {
+            position: None,
+            watched: Some(false),
+            at: at + Duration::from_millis(400),
+            pending: true,
+        };
+        assert_eq!(
+            (
+                is_sent(&sent, &item, &entry),
+                is_sent(&since, &item, &entry)
+            ),
+            (true, false)
+        );
+    }
 
     /// Only a user's ask, and only a failure of the server's own, prepares
     /// a download anew: a device's failure is asked about again, and no

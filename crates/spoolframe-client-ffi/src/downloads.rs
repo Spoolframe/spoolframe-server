@@ -337,7 +337,7 @@ impl SpoolClient {
 
     pub fn watch_downloads(&self) -> Arc<DownloadWatch> {
         Arc::new(DownloadWatch(Arc::new(Mutex::new(
-            self.client.download_events(),
+            self.client.shown_download_events(),
         ))))
     }
 
@@ -553,9 +553,11 @@ impl SpoolSession {
     }
 }
 
-/// Download changes, as they happen.
+/// Download changes, as they happen: the shown profile's. One made
+/// for a profile before another was chosen, or while the one shown is
+/// locked here, is not given.
 #[derive(uniffi::Object)]
-pub struct DownloadWatch(Arc<Mutex<tokio::sync::broadcast::Receiver<sdk::DownloadEvent>>>);
+pub struct DownloadWatch(Arc<Mutex<sdk::ShownDownloadEvents>>);
 
 #[uniffi::export]
 impl DownloadWatch {

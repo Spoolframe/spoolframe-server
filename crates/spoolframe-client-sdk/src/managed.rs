@@ -49,6 +49,7 @@ mod choice;
 mod events;
 mod next;
 mod player_session;
+mod relink;
 mod revival;
 mod routed;
 pub(crate) mod seek_gate;
@@ -297,6 +298,15 @@ pub trait PlaybackBackend: Send + Sync + 'static {
         let _ = (handle, n);
         Err(no_hls())
     }
+    /// The connection state of the server it plays from: a managed
+    /// playback that plays when a new connection replaces a lost one asks
+    /// the server whether it still holds it, by a position report, and
+    /// is resumed if it does not ([`relink`]). Called again when the
+    /// watch ends, as the client replaced the server's link. `None`, the
+    /// default, with no link to follow.
+    fn connection(&self) -> Option<crate::StateWatch> {
+        None
+    }
 }
 
 fn no_hls() -> SdkError {
@@ -440,6 +450,9 @@ impl PlaybackBackend for Session {
     /// The user's own server's item: no route.
     fn route(&self) -> Option<crate::RemoteMode> {
         None
+    }
+    fn connection(&self) -> Option<crate::StateWatch> {
+        Some(self.client.link(self.server).watch())
     }
 }
 
@@ -855,7 +868,10 @@ fn segment_starts(playlist: &str) -> Vec<Duration> {
             .and_then(|s| s.trim().parse().ok())
             .filter(|s: &f64| s.is_finite() && *s >= 0.0)
             .unwrap_or(0.0);
-        at += Duration::from_millis((secs * 1000.0).round() as u64);
+        // Saturating: the server's durations add up to past what a
+        // `Duration` holds only in a playlist that is wrong, and a wrong
+        // playlist is not a panic here.
+        at = at.saturating_add(Duration::from_millis((secs * 1000.0).round() as u64));
     }
     starts
 }
@@ -1019,6 +1035,7 @@ impl ManagedPlayback {
         });
         cadence::follow(&inner);
         events::follow(&inner);
+        relink::follow(&inner);
         Self(inner)
     }
     pub fn snapshot(&self) -> Playback {
@@ -1051,6 +1068,12 @@ impl ManagedPlayback {
     }
     pub fn is_planned(&self, plan: &PlaybackPlan) -> bool {
         self.0.state.lock().playback.plan == *plan
+    }
+    /// Whether `finish` or `close` ended it. A `finish` whose position
+    /// could not be saved leaves it open, the position still to save: a
+    /// retry of `finish` saves it.
+    pub fn is_closed(&self) -> bool {
+        self.0.state.lock().closed
     }
     /// Whether the server converts it now.
     pub fn is_converted(&self) -> bool {
@@ -1164,6 +1187,14 @@ impl ManagedPlayback {
     }
     async fn flush_inner(&self) -> Result<(), SdkError> {
         let _control = self.0.control.lock().await;
+        // A `finish` or `close` under way, or a `finish` whose position
+        // could not be saved: what is pending is theirs to send (the
+        // retry of `finish`). A flush now (the reporter's, woken by a
+        // report before) would resume the playback they stopped, and
+        // leave it running.
+        if self.0.state.lock().finishing {
+            return Ok(());
+        }
         self.flush_resuming_locked().await
     }
     /// Sends the pending position. A playback the server ended is resumed
@@ -1198,6 +1229,7 @@ impl ManagedPlayback {
             state.report_now = false;
         }
         if let Err(error) = self.0.backend.progress(&handle, position).await {
+            self.latch(&handle, &error);
             let mut state = self.0.state.lock();
             if !state.closed && state.pending.is_none() {
                 state.pending = Some(position);
@@ -1210,6 +1242,23 @@ impl ManagedPlayback {
     }
     fn live(&self) -> Result<Playback, SdkError> {
         self.live_opened().map(|(playback, _)| playback)
+    }
+    /// `error` came of a call on `handle`: an admin's stop
+    /// ([`SdkError::PlaybackStopped`]) ends the playback for good, while
+    /// `handle` is still its own. Nothing starts it again afterwards,
+    /// neither a use that finds it ended nor a new connection ([`relink`]).
+    fn latch(&self, handle: &PlaybackHandle, error: &SdkError) {
+        if !matches!(error, SdkError::PlaybackStopped) {
+            return;
+        }
+        let mut state = self.0.state.lock();
+        if &state.playback.handle != handle || state.ended.is_some() {
+            return;
+        }
+        tracing::info!(handle = %handle.0, "an admin stopped the playback");
+        state.ended = Some(SdkError::PlaybackStopped);
+        drop(state);
+        self.0.settled.send_replace(true);
     }
     /// The live playback, and what a read of it now is opened under, taken
     /// together.
@@ -1251,7 +1300,15 @@ impl ManagedPlayback {
                 self.replace(&playback.handle, Restart::Resume { at })
                     .await?;
                 let (playback, opened) = self.live_opened()?;
-                op(playback).await.map(|answer| (answer, opened))
+                let answer = op(playback.clone()).await;
+                if let Err(error) = &answer {
+                    self.latch(&playback.handle, error);
+                }
+                answer.map(|answer| (answer, opened))
+            }
+            Err(error) => {
+                self.latch(&playback.handle, &error);
+                Err(error)
             }
             answer => answer.map(|answer| (answer, opened)),
         }
@@ -1438,6 +1495,10 @@ impl ManagedPlayback {
                     .await?;
                 Err(self.moved_on(source))
             }
+            Err(error) => {
+                self.latch(&p.handle, &error);
+                Err(error)
+            }
             Ok(chunk) => {
                 self.read_now();
                 if let Some(keeper) = self.0.keeper.get() {
@@ -1445,7 +1506,6 @@ impl ManagedPlayback {
                 }
                 Ok(chunk)
             }
-            answer => answer,
         }
     }
     /// What a reader of `source` is told now that the playback is not it.
@@ -1978,7 +2038,10 @@ impl ManagedPlayback {
                 self.0.changed.send_replace(next);
             }
             Err(SdkError::PlaybackExpired) => self.restart_locked(&before.handle, at).await?,
-            Err(error) => return Err(error),
+            Err(error) => {
+                self.latch(&before.handle, &error);
+                return Err(error);
+            }
         }
         self.0.state.lock().position = Some(position);
         Ok(self.snapshot())
@@ -2299,6 +2362,10 @@ impl ManagedPlayback {
 
     /// Report `final_position` and stop. A playback the server had ended
     /// is resumed to take the position (Continue watching), then stopped.
+    /// When the position cannot be saved (the error returned) but the
+    /// playback is not over for good, it stays open with the position
+    /// still to save: call `finish` again to save it, or `close` to give
+    /// it up.
     pub async fn finish(&self, final_position: Duration) -> Result<(), SdkError> {
         self.close_at(Some(final_position)).await
     }
@@ -2336,10 +2403,22 @@ impl ManagedPlayback {
         };
         if stop.is_ok() {
             let mut state = self.0.state.lock();
-            state.closed = true;
-            state.pending = None;
-            drop(state);
-            self.0.settled.send_replace(true);
+            // `finish`'s position was not saved (a timeout, the link
+            // down) and the playback is not over for good: it stays
+            // pending, and the playback open, so the caller's retry of
+            // `finish` saves it. The server's playback is stopped, so
+            // that retry finds it ended and resumes it to take the
+            // position, then stops it, as for one the server ended.
+            let retry = position.is_some()
+                && progress.is_err()
+                && state.ended.is_none()
+                && state.pending.is_some();
+            if !retry {
+                state.closed = true;
+                state.pending = None;
+                drop(state);
+                self.0.settled.send_replace(true);
+            }
         }
         progress.and(stop)
     }
@@ -2522,6 +2601,19 @@ impl SegmentStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A playlist whose segment lengths add up past what a `Duration`
+    /// holds (a broken or hostile server's) gives starts that stop
+    /// growing, and no panic.
+    #[test]
+    fn segment_lengths_too_long_to_add_up_do_not_panic() {
+        let playlist = "#EXTINF:1e300,\nseg.m4s\n".repeat(2000);
+        let starts = segment_starts(&playlist);
+        assert_eq!(
+            (starts.len(), starts.last().copied()),
+            (2000, Some(Duration::MAX))
+        );
+    }
     use spoolframe_types::{Container, MediaKind};
     #[derive(Default)]
     struct Backend {
@@ -2564,6 +2656,8 @@ mod tests {
         /// Each start, position report and stop, and whether it was made
         /// in an app's call ([`CallScope`]).
         in_call: Mutex<Vec<(&'static str, bool)>>,
+        /// The server's link, once a test gives one.
+        link: Mutex<Option<Arc<crate::link::Link>>>,
     }
     impl Backend {
         fn sent(&self, request: &'static str) {
@@ -2725,6 +2819,9 @@ mod tests {
         }
         async fn progress(&self, h: &PlaybackHandle, p: Duration) -> Result<(), SdkError> {
             self.sent("progress");
+            if self.stopped.load(SeqCst) {
+                return Err(SdkError::PlaybackStopped);
+            }
             if h.0 == "1" && self.expired.load(SeqCst) {
                 return Err(SdkError::PlaybackExpired);
             }
@@ -2794,6 +2891,9 @@ mod tests {
             Err(crate::SdkError::InvalidInput(
                 "no track choices here".into(),
             ))
+        }
+        fn connection(&self) -> Option<crate::StateWatch> {
+            self.link.lock().as_ref().map(|link| link.watch())
         }
     }
     /// A segment whose last bytes came while it was written is whole at
@@ -3539,6 +3639,171 @@ mod tests {
         assert_eq!(p.stopped(), Some(PlaybackStopped::Closed));
     }
 
+    /// A backend on a connected link, and the link.
+    fn on_a_link() -> (Arc<Backend>, Arc<crate::link::Link>) {
+        let link = crate::link::Link::new(iroh::SecretKey::from_bytes(&[7; 32]).public());
+        link.connected_anew();
+        let b = Arc::new(Backend::default());
+        *b.link.lock() = Some(link.clone());
+        (b, link)
+    }
+
+    /// The progress reports sent so far.
+    fn reports(b: &Backend) -> usize {
+        b.in_call
+            .lock()
+            .iter()
+            .filter(|(r, _)| *r == "progress")
+            .count()
+    }
+
+    /// The connection is lost and a new one comes, the server holding
+    /// the playback still (a blip, a Wi-Fi roam): the playback asks, by
+    /// reporting where the viewer is, and goes on as it was. Nothing is
+    /// started or stopped, and no restart is spent.
+    #[tokio::test]
+    async fn a_new_connection_leaves_a_playback_the_server_holds_as_it_is() {
+        let (b, link) = on_a_link();
+        let p = open(b.clone()).await;
+        p.set_state(playing(42)).unwrap();
+        link.show(crate::ConnectionState::Reconnecting { attempt: 1 });
+        link.connected_anew();
+        until(|| b.events.lock().contains(&"progress:1:42".into())).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(*b.events.lock(), ["progress:1:42"]);
+        assert_eq!(
+            (b.starts.load(SeqCst), p.0.state.lock().resumes.len()),
+            (1, 0)
+        );
+    }
+
+    /// The server restarted and ended the playback: the new connection's
+    /// report finds it ended, and it is resumed where the viewer was, once.
+    #[tokio::test]
+    async fn a_new_connection_resumes_a_playback_the_server_ended() {
+        let (b, link) = on_a_link();
+        let p = open(b.clone()).await;
+        p.set_state(playing(42)).unwrap();
+        b.expired.store(true, SeqCst);
+        link.show(crate::ConnectionState::ServerRestarting { attempt: 1 });
+        link.connected_anew();
+        until(|| b.events.lock().contains(&"progress:2:42".into())).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            (b.starts.load(SeqCst), p.snapshot().handle.0),
+            (2, "2".into())
+        );
+        // The server let the old one go itself.
+        assert!(!b.events.lock().contains(&"stop:1".into()));
+    }
+
+    /// An admin stopped the playback while the device was away: the new
+    /// connection's report says so, and it is over, not started again.
+    #[tokio::test]
+    async fn a_new_connection_leaves_a_playback_an_admin_stopped_over() {
+        let (b, link) = on_a_link();
+        let p = open(b.clone()).await;
+        p.set_state(playing(42)).unwrap();
+        b.stopped.store(true, SeqCst);
+        link.connected_anew();
+        until(|| p.stopped().is_some()).await;
+        assert_eq!(p.stopped(), Some(PlaybackStopped::ByAdmin));
+        assert_eq!(p.read(0, 1).await, Err(SdkError::PlaybackStopped));
+        assert_eq!(b.starts.load(SeqCst), 1);
+    }
+
+    /// A read the admin's stop refused ends the playback for good: a
+    /// later use, or a new connection, does not start it again.
+    #[tokio::test]
+    async fn a_read_an_admin_stopped_ends_the_playback() {
+        let (b, link) = on_a_link();
+        let p = open(b.clone()).await;
+        p.set_state(playing(42)).unwrap();
+        b.stopped.store(true, SeqCst);
+        assert_eq!(p.read(0, 1).await, Err(SdkError::PlaybackStopped));
+        assert_eq!(p.stopped(), Some(PlaybackStopped::ByAdmin));
+        b.stopped.store(false, SeqCst);
+        b.expired.store(true, SeqCst);
+        link.connected_anew();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(p.read(0, 1).await, Err(SdkError::PlaybackStopped));
+        assert_eq!((b.starts.load(SeqCst), reports(&b)), (1, 0));
+    }
+
+    /// A paused playback is left as it is: its next use resumes it if the
+    /// server ended it, as before.
+    #[tokio::test]
+    async fn a_new_connection_leaves_a_paused_playback_alone() {
+        let (b, link) = on_a_link();
+        let p = open(b.clone()).await;
+        p.set_state(PlayerState::Paused {
+            pos: Duration::from_secs(42),
+        })
+        .unwrap();
+        until(|| reports(&b) == 1).await;
+        link.show(crate::ConnectionState::Reconnecting { attempt: 1 });
+        link.connected_anew();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!((b.starts.load(SeqCst), reports(&b)), (1, 1));
+    }
+
+    /// Paused while the check waited for the control lock (a seek held
+    /// it): checked again under the lock, it is left alone.
+    #[tokio::test]
+    async fn a_playback_paused_while_the_check_waited_is_left_alone() {
+        let (b, link) = on_a_link();
+        let p = open(b.clone()).await;
+        p.set_state(playing(42)).unwrap();
+        b.hold_seek.store(true, SeqCst);
+        let q = p.clone();
+        let seek = tokio::spawn(async move { q.seek(Duration::from_secs(42)).await });
+        b.entered.notified().await;
+        link.connected_anew();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        p.set_state(PlayerState::Paused {
+            pos: Duration::from_secs(43),
+        })
+        .unwrap();
+        b.release.notify_one();
+        seek.await.unwrap().unwrap();
+        until(|| reports(&b) >= 1).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        // The pause's own report alone.
+        assert_eq!(reports(&b), 1, "{:?}", b.events.lock());
+    }
+
+    /// A closed playback asks nothing on a new connection.
+    #[tokio::test]
+    async fn a_closed_playback_asks_nothing() {
+        let (b, link) = on_a_link();
+        let p = open(b.clone()).await;
+        p.set_state(playing(42)).unwrap();
+        p.close().await.unwrap();
+        let before = reports(&b);
+        link.connected_anew();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!((reports(&b), b.starts.load(SeqCst)), (before, 1));
+    }
+
+    /// The client replaced the server's link (new addresses or relays):
+    /// the playback follows the new one, whose first connection is new.
+    #[tokio::test]
+    async fn a_replaced_link_is_followed() {
+        let (b, old) = on_a_link();
+        let p = open(b.clone()).await;
+        p.set_state(playing(42)).unwrap();
+        let new = crate::link::Link::new(iroh::SecretKey::from_bytes(&[7; 32]).public());
+        *b.link.lock() = Some(new.clone());
+        old.close();
+        drop(old);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        new.connected_anew();
+        until(|| reports(&b) == 1).await;
+        // And its next one.
+        new.connected_anew();
+        until(|| reports(&b) == 2).await;
+    }
+
     #[tokio::test]
     async fn a_lost_transport_starts_a_new_playback_where_the_viewer_was() {
         let b = Arc::new(Backend::default());
@@ -4013,6 +4278,8 @@ mod tests {
             plan: Mutex<Option<PlaybackPlan>>,
             /// Each track choice kept.
             overrides: Mutex<Vec<Selection>>,
+            /// The next progress report fails with this, once.
+            fail_progress: Mutex<Option<SdkError>>,
         }
         impl Server {
             fn expire(&self) {
@@ -4105,6 +4372,9 @@ mod tests {
             }
             async fn progress(&self, h: &PlaybackHandle, p: Duration) -> Result<(), SdkError> {
                 self.alive(h)?;
+                if let Some(e) = self.fail_progress.lock().take() {
+                    return Err(e);
+                }
                 self.reports.lock().push((h.0.clone(), p.as_secs()));
                 Ok(())
             }
@@ -4671,6 +4941,49 @@ mod tests {
             until(|| s.live.lock().is_empty()).await;
             assert_eq!(p.read(0, 1).await, Err(SdkError::PlaybackChanged));
             assert_eq!(s.started(), 2);
+        }
+
+        /// The final position's report failed (the link dropped) while
+        /// the stop went through: the caller's retry of `finish` still
+        /// saves it, on the playback resumed for it, and stops that.
+        #[tokio::test]
+        async fn a_final_position_that_failed_is_saved_by_a_retry() {
+            let s = Arc::new(Server::default());
+            let p = opened(&s).await;
+            *s.fail_progress.lock() = Some(SdkError::TimedOut("progress".into()));
+            let first = p.finish(Duration::from_secs(900)).await;
+            let again = p.finish(Duration::from_secs(900)).await;
+            assert_eq!(
+                (first, again, s.reports.lock().clone()),
+                (
+                    Err(SdkError::TimedOut("progress".into())),
+                    Ok(()),
+                    vec![("2".to_owned(), 900)]
+                )
+            );
+            assert!(s.live.lock().is_empty());
+        }
+
+        /// After a `finish` whose position failed to save, a flush (the
+        /// background reporter's, woken by a report before) sends nothing
+        /// and starts nothing: the playback stays stopped, its position
+        /// the retry's to save.
+        #[tokio::test]
+        async fn no_flush_after_a_failed_finish() {
+            let s = Arc::new(Server::default());
+            let p = opened(&s).await;
+            *s.fail_progress.lock() = Some(SdkError::TimedOut("progress".into()));
+            assert!(p.finish(Duration::from_secs(900)).await.is_err());
+            let started = s.started();
+            p.flush().await.unwrap();
+            assert_eq!(
+                (
+                    s.started(),
+                    s.reports.lock().len(),
+                    s.live.lock().is_empty()
+                ),
+                (started, 0, true)
+            );
         }
 
         #[tokio::test]

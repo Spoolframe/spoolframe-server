@@ -59,6 +59,70 @@
   `block_show`, `unblock_show` and `blocked_shows`, and
   `SpoolSession.next_up_remove()` (`NextUpRemoveApi`) over UniFFI. Each
   change drops the kept Home.
+- Added, SDK: `ConnectionState::ServerRestarting { attempt }`, also a
+  new case of `ConnectionState` in Kotlin and Swift. The server says
+  `ShuttingDown` when it stops or restarts; the SDK dialled it again
+  already, but said only `Reconnecting`. Now the state watch, and
+  `ServerEvent::Connection` in `watch_server`, say `ServerRestarting`
+  while it dials, so an app can show "Server is restarting…" in place
+  of a connection error. It is `Connected` when the server is back. A
+  server that stays away for about 8.5 minutes after its notice (when
+  the waits between dials reach five minutes) is `Reconnecting` from
+  then on, as any unreachable server, however often calls hurry the
+  dials; a dial that fails for good is `Disconnected`, as before. A
+  notice that arrives with the connection's close is still read as one.
+  No protocol change.
+- Added, SDK (FFI): `SpoolPlayback.set_state(state)` with the new
+  enum `PlayerState` (`Playing { pos }`, `Paused { pos }`) in Kotlin and
+  Swift, as the Rust SDK's `ManagedPlayback::set_state`. Called on play,
+  pause and seek, and from the player's ticks in place of
+  `report_position`, it reports a pause at once (no `flush` needed) and
+  reports a paused playback every 60 s, so the server does not end it.
+  `report_position` works as before.
+- Changed, SDK (Kotlin and Swift sources): two changes can stop an
+  app's build. An exhaustive Kotlin `when` or Swift `switch` over
+  `ConnectionState` needs a `ServerRestarting` (`.serverRestarting`)
+  branch. The generated `SpoolPlaybackInterface` (Kotlin) and
+  `SpoolPlaybackProtocol` (Swift) have the new `setState`, so a
+  hand-written class that implements them (a mock, a fake) needs one.
+- Changed, SDK: a `ManagedPlayback` follows its server's connection.
+  When a new connection replaces a lost one (after `Reconnecting` or
+  `ServerRestarting`), a playback the player says is playing
+  (`set_state(Playing)`) reports where the viewer is, at once. If the
+  server still holds the playback (a short drop, a Wi-Fi roam), nothing
+  changes: the handle stays, and an AirPlay or HTTP stream bound to it
+  plays on. If the server ended it (it restarted), it starts again where
+  the viewer was, under a new handle, as any use of it that finds it
+  ended does: the same restart budget, and only if it plays the same
+  way. A playback is never started again while the server holds it. A
+  paused playback, or one whose player never called `set_state`, is
+  left alone: its next use resumes it if the server ended it, as
+  before. A paired server's item (`open_any_playback`) does not follow:
+  its progress goes to the user's own server, so a report says nothing
+  of the paired server's playback; it starts again at its next use, as
+  before. A link the client replaces (`set_server_addresses`,
+  `set_relays`, `set_server_relay_urls`) is followed in its place.
+  `PlaybackBackend` has a new method with a default, `connection()`.
+- Changed, SDK: an admin's stop is final for a `ManagedPlayback`. A
+  read, report or seek refused with `PlaybackStopped` ends it
+  (`stopped()` is `ByAdmin`): nothing starts it again, neither a later
+  use, nor `restart`, nor a new connection. Before, `restart` could
+  start it again.
+- Changed, SDK: a server whose first dial failed on the network (the
+  app has no connection to it yet, so no reconnects either) is not
+  dialled again by every call. After such a dial, a call fails at once
+  with that dial's error until a wait is over: 250 ms, doubling to at
+  most 30 s, each ±20%. `Client::resume` and `Client::add_address`
+  end the wait, and so does anywhere new to dial the server: a LAN
+  record, an invite's addresses or relays, a paired server's. A dial
+  asked for while one is under way is not held back by its failure. A
+  dial that connects ends the waits. A dial that fails otherwise
+  (storage, the protocol, refused for good) holds no call back, as
+  before.
+- Changed, SDK (Rust): `ConnectionState` is `#[non_exhaustive]`. Rust
+  code that matches it needs a `_ =>` arm, once; a later version can
+  then add a state without breaking your build. Kotlin and Swift get
+  the new case only.
 
 - Added, admin API (additive): `ServerStatus.mediaSandbox`, how the
   media tools are confined as the server found it at start: the
@@ -164,6 +228,79 @@
   iroh::socket: Endpoint dropped without calling Endpoint::close". It
   waits 5 seconds at most: a close that takes longer is warned of and
   the endpoint dropped, and iroh may still log that error then.
+- Fixed, SDK (downloads): what is kept on the device is not lost in
+  rare cases. A sync's answer clears only the offline watch it sent: a
+  position and then a mark of unwatched in the same second, the second
+  made while the first was on its way, is sent at the next sync, where
+  before it was dropped; and each change of a download's watch is kept
+  a second after the one before at least, so the server, which keeps
+  only what is newer than it has, takes that second change too.
+  Removing two copies of one item (two qualities), each watched offline
+  and not sent, keeps the later watch
+  for the next sync, whichever copy goes last. A queue of unsent watch,
+  music or play changes that cannot be read for now stops the change
+  that would write over it, with an error, where before it was read as
+  empty and replaced; one that cannot be decoded is kept beside it as
+  `<name>.unreadable-<seconds>-<pid>-<n>`, a name of its own, and
+  started over. Two profiles starting the same download at once both
+  hold it, in one process or two on the same downloads (an app and its
+  extension); before, the second's write dropped the first's hold and
+  watch. The server download the second prepared is let go of. A start
+  where a manifest is that cannot be read, or is a newer build's, fails
+  rather than write over it. Moving 0.14.0's downloads leaves, at each
+  step, a state the next start moves on from: a crash loses no
+  profile's holds, and no download is left hidden under a key that is
+  not its directory's. A manifest whose kind or server is not its own
+  directory's is not read (logged): its writes would go to another
+  download's directory. One whose key alone differs takes its
+  directory's name as its key. A client opened on downloads another
+  client has open (an app's background process, an extension) no
+  longer deletes the tracks that client is keeping as they play: each
+  client keeps them in a directory of its own under `listening/`,
+  touched at each track it starts, and a client's start removes only
+  those untouched for a day, never its own process's. No file lock is
+  held for it.
+- Added, SDK: `Client::shown_download_events()` (`ShownDownloadEvents`),
+  the download events checked again as each is given: one made for a
+  profile before the app chose another (or cleared it), or while the
+  profile shown now is locked here, is dropped. The FFI's
+  `watch_downloads()` (`DownloadWatch`) gives these now: an event of
+  Alice's still waiting when the app switched to Bob is no longer given
+  to Bob's screen, with its file path. The profile, its generation and
+  its lock state are read together, so a switch during the check does
+  not judge Alice's event by Bob's lock. Once the client is gone and the
+  events are read, `recv` ends with `Closed` (the FFI's `next()` with
+  `None`). `download_events()` is as before.
+- Fixed, SDK: `WatchSynced` is sent only while no profile is shown, or
+  the synced user's is and is not locked here. Before, it told the shown
+  profile which items another profile watched offline.
+- Fixed, SDK: two clients opened at once in one process on one storage
+  with no device key make one key. Before, each made its own, the last
+  stored won at the next start, and what the other signed in with no
+  longer matched the device. An open the app gives up on while its new
+  key is being written does not have that write replace the key of an
+  open made after it: the key is read, made and stored in a task of its
+  own, which holds the lock to its end. Two processes opening at once
+  still race: the app's `Storage` has no create-if-absent.
+- Fixed, SDK (playback): a `finish` whose final position could not be
+  saved (a timeout, the link down) while the stop went through can be
+  retried: the playback stays open with the position to save, and
+  `finish` again resumes it on the server to take the position, then
+  stops it. Before, the playback was closed and the position lost. The
+  FFI's `SpoolPlayback.finish` keeps it for the retry too, also when the
+  app stops waiting for the first `finish`; `stop`, or dropping the
+  playback, gives it up. Meanwhile no flush (the background reporter's,
+  or `flush`) sends the position or starts the playback again. New:
+  `ManagedPlayback::is_closed`. `close` gives up a position it cannot
+  save, as before.
+- Fixed, SDK (playback): an HLS segment kept by the FFI from before a
+  replan is not served after it: the read says `Replanned` at once, as
+  a read from the server does. A playlist whose segment lengths add up
+  past what a `Duration` holds no longer panics the client. A
+  `MediaReader::read` of a huge range no longer reserves the whole range
+  before any byte comes (on a 32-bit TV, past 2 GiB, a capacity
+  overflow panic): it makes room as the bytes arrive, and a range no
+  memory can hold fails the read (`InvalidInput`), not the process.
 - Changed, SDK: UniFFI goes from 0.32.2 to 0.33.0. Apps regenerate
   their Kotlin and Swift bindings with the SDK's `uniffi-bindgen`: the
   library and bindings must be of the same UniFFI version, and bindings

@@ -444,16 +444,15 @@ impl Keeper {
         self.kind.get().copied().unwrap_or(Kind::Other)
     }
 
-    fn part(&self, store: &Store) -> PathBuf {
+    /// Its part, in `parts`: the store's own listening parts directory.
+    fn part(&self, parts: &std::path::Path) -> PathBuf {
         let key = kept_key(&self.session.server(), &self.id);
         // One playback's part: two playbacks of the same track do not
         // write over each other.
         let mut nonce = [0u8; 8];
         getrandom::fill(&mut nonce).expect("the OS gives random bytes");
         let nonce = u64::from_le_bytes(nonce);
-        store
-            .listening_parts()
-            .join(format!("{key}-{nonce:016x}.part"))
+        parts.join(format!("{key}-{nonce:016x}.part"))
     }
 
     /// A direct read of the file of `size` bytes brought `bytes` at
@@ -601,16 +600,16 @@ impl Keeper {
             self.give_up(state);
             return;
         };
-        let part = self.part(store);
         let direct = matches!(order, Order::Direct);
         let opened = async {
-            tokio::fs::create_dir_all(store.listening_parts()).await?;
+            let part = self.part(&store.listening_parts().await?);
             let writer = BlockWriter::open(&part, size, 0).await?;
             // Only a direct play's part is read while it is written.
-            Ok::<_, std::io::Error>(if direct { writer } else { writer.unflushed() })
+            let writer = if direct { writer } else { writer.unflushed() };
+            Ok::<_, std::io::Error>((part, writer))
         };
         match opened.await {
-            Ok(writer) => {
+            Ok((part, writer)) => {
                 *state = State::Writing {
                     sink: Box::new(PartSink {
                         writer,

@@ -286,6 +286,15 @@ impl Client {
     }
 }
 
+/// Where a server is to be found, of what changes without a new link
+/// ([`Client::dial_hints`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DialHints {
+    pub(crate) heard: Option<Vec<SocketAddr>>,
+    pub(crate) manual: Option<Vec<SocketAddr>>,
+    pub(crate) relays: Option<Vec<String>>,
+}
+
 pub(crate) struct Inner {
     pub(crate) endpoint: Endpoint,
     pub(crate) storage: Arc<dyn Storage>,
@@ -473,7 +482,7 @@ impl Client {
         );
         let relay_policy = Arc::new(RelayPolicy::new(relays));
         let reach = Arc::new(ReachLog::default());
-        let key = load_or_create_key(storage.as_ref()).await?;
+        let key = load_or_create_key(storage.clone()).await?;
         // Minimal: no pkarr or DNS lookup, so a LAN client never tries the
         // Internet. mDNS only listens: a laptop or a TV must not announce
         // itself to the network.
@@ -841,6 +850,11 @@ impl Client {
     pub fn add_address(&self, endpoint_id: &str, addrs: Vec<SocketAddr>) -> Result<(), SdkError> {
         let id = parse_id(endpoint_id)?;
         self.inner.manual.lock().insert(id, addrs);
+        // Somewhere new to try: the next call dials, though the last dial
+        // failed a moment ago.
+        if let Some(link) = self.inner.links.lock().get(&id) {
+            link.dial_now();
+        }
         Ok(())
     }
 
@@ -2692,7 +2706,9 @@ impl Client {
     /// so the next request goes on a working one instead of waiting out
     /// its time limit. A server being dialled again after a lost
     /// connection, waiting between dials, is dialled at once: the network
-    /// may be back. Servers with no connection otherwise are not dialled.
+    /// may be back. Servers with no connection otherwise are not dialled,
+    /// but the next call to one whose last dial failed dials at once, not
+    /// after the wait that failure began.
     /// Returns within about [`Timeouts::ping`]; it is cheap, and safe to
     /// call at any time.
     pub async fn resume(&self) {
@@ -2703,6 +2719,8 @@ impl Client {
             let Some(conn) = link.open() else {
                 if link.supervised() {
                     link.hurry();
+                } else {
+                    link.dial_now();
                 }
                 continue;
             };
@@ -2741,6 +2759,19 @@ impl Client {
             }
         }
         urls
+    }
+
+    /// Where server `id` is to be found now, of what a call can change
+    /// between two dials without replacing its link: the LAN's record, the
+    /// addresses given or an invite's, an invite's relays. A first dial
+    /// that failed holds no call back once it is otherwise
+    /// ([`crate::link::Link::connection`]).
+    pub(crate) fn dial_hints(&self, id: EndpointId) -> DialHints {
+        DialHints {
+            heard: self.inner.discovery.get(&id).map(|h| h.addrs),
+            manual: self.inner.manual.lock().get(&id).cloned(),
+            relays: self.inner.invite_relays.lock().get(&id).cloned(),
+        }
     }
 
     /// Dial `id`. Once it answers as itself, a saved server's name and
@@ -3375,23 +3406,50 @@ impl ServersWatch {
     }
 }
 
+/// Held across the device key's read and, when there is none, its
+/// making and storing: two clients opened at once in this process on one
+/// storage with no key yet make one, the second reading the first's.
+/// Unheld, each made its own and the last written won at the next start,
+/// so what the other signed in with no longer matched this device. The
+/// [`Storage`] an app gives has no create-if-absent, so two processes
+/// opening at once still race; one app process opens its first client
+/// alone.
+static MAKING_KEY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The device's key, made and stored only if storage says there is none.
-async fn load_or_create_key(storage: &dyn Storage) -> Result<SecretKey, SdkError> {
-    if let Some(bytes) = storage.secret(keys::ENDPOINT_KEY).await? {
-        let bytes: [u8; 32] = bytes.try_into().map_err(|b: Vec<u8>| {
-            StorageError(format!(
-                "the device key is {} bytes, not 32; refusing to replace it",
-                b.len()
-            ))
-        })?;
-        return Ok(SecretKey::from_bytes(&bytes));
+/// In a task of its own, which holds [`MAKING_KEY`] to its end: an open
+/// the app gives up on does not let go of the lock while its write is
+/// still on its way (an app's storage writes on a thread of its own, which
+/// a dropped call does not stop), so a second open never reads no key,
+/// makes another, and has it written over by the first's.
+async fn load_or_create_key(storage: Arc<dyn Storage>) -> Result<SecretKey, SdkError> {
+    use tracing::Instrument as _;
+    let making = tokio::spawn(
+        async move {
+            let _making = MAKING_KEY.lock().await;
+            if let Some(bytes) = storage.secret(keys::ENDPOINT_KEY).await? {
+                let bytes: [u8; 32] = bytes.try_into().map_err(|b: Vec<u8>| {
+                    StorageError(format!(
+                        "the device key is {} bytes, not 32; refusing to replace it",
+                        b.len()
+                    ))
+                })?;
+                return Ok(SecretKey::from_bytes(&bytes));
+            }
+            let key = SecretKey::generate();
+            storage
+                .set_secret(keys::ENDPOINT_KEY, Some(key.to_bytes().to_vec()))
+                .await?;
+            tracing::info!(id = %key.public(), "made this device's key");
+            Ok(key)
+        }
+        .in_current_span(),
+    );
+    match making.await {
+        Ok(made) => made,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => Err(StorageError(format!("the device key's task ended: {e}")).into()),
     }
-    let key = SecretKey::generate();
-    storage
-        .set_secret(keys::ENDPOINT_KEY, Some(key.to_bytes().to_vec()))
-        .await?;
-    tracing::info!(id = %key.public(), "made this device's key");
-    Ok(key)
 }
 
 /// `url` as it may be logged: with no user, password, query or fragment,
@@ -3510,6 +3568,90 @@ mod tests {
     use async_trait::async_trait;
 
     use super::*;
+
+    /// A storage whose reads of the device key wait a turn: two opens
+    /// at once both read before either writes, as an app's Keychain or
+    /// file storage can.
+    #[derive(Default)]
+    struct SlowKeyStorage(crate::storage::MemoryStorage);
+
+    #[async_trait]
+    impl Storage for SlowKeyStorage {
+        async fn secret(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
+            let read = self.0.secret(key).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            read
+        }
+        async fn set_secret(&self, key: &str, value: Option<Vec<u8>>) -> Result<(), StorageError> {
+            self.0.set_secret(key, value).await
+        }
+        async fn data(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
+            self.0.data(key).await
+        }
+        async fn set_data(&self, key: &str, value: Option<Vec<u8>>) -> Result<(), StorageError> {
+            self.0.set_data(key, value).await
+        }
+    }
+
+    /// Two clients opened at once on one storage with no device key yet
+    /// are one device: they make one key, which storage keeps.
+    #[tokio::test]
+    async fn two_first_opens_at_once_make_one_device_key() {
+        let storage: Arc<dyn Storage> = Arc::new(SlowKeyStorage::default());
+        let (a, b) = tokio::join!(
+            load_or_create_key(storage.clone()),
+            load_or_create_key(storage.clone())
+        );
+        let (a, b) = (a.unwrap().public(), b.unwrap().public());
+        let kept = load_or_create_key(storage).await.unwrap().public();
+        assert_eq!((a, b), (kept, kept));
+    }
+
+    /// A storage whose writes run on a task of their own, as an app's
+    /// storage behind the FFI writes on a thread of its own: a caller that
+    /// stops waiting does not stop the write.
+    #[derive(Default)]
+    struct DetachedWrites(Arc<crate::storage::MemoryStorage>);
+
+    #[async_trait]
+    impl Storage for DetachedWrites {
+        async fn secret(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
+            self.0.secret(key).await
+        }
+        async fn set_secret(&self, key: &str, value: Option<Vec<u8>>) -> Result<(), StorageError> {
+            let (storage, key) = (self.0.clone(), key.to_owned());
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                storage.set_secret(&key, value).await
+            })
+            .await
+            .expect("the write ends")
+        }
+        async fn data(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
+            self.0.data(key).await
+        }
+        async fn set_data(&self, key: &str, value: Option<Vec<u8>>) -> Result<(), StorageError> {
+            self.0.set_data(key, value).await
+        }
+    }
+
+    /// An open given up on while its new device key is being written does
+    /// not have that write replace the key a second open made and returned:
+    /// the second waits for the first's key, and uses it.
+    #[tokio::test]
+    async fn an_open_given_up_on_does_not_replace_a_later_open_s_key() {
+        let storage: Arc<dyn Storage> = Arc::new(DetachedWrites::default());
+        let first = tokio::time::timeout(
+            Duration::from_millis(50),
+            load_or_create_key(storage.clone()),
+        )
+        .await;
+        assert!(first.is_err(), "given up on while it writes");
+        let second = load_or_create_key(storage.clone()).await.unwrap().public();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let kept = load_or_create_key(storage).await.unwrap().public();
+        assert_eq!(second, kept);
+    }
 
     /// A relay's or a lookup's URL is logged with no credentials or
     /// token: only what tells one from another.

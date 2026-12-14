@@ -21,6 +21,7 @@ use tokio::time::Instant;
 
 /// What the app's player does now, and where it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum PlayerState {
     Playing { pos: Duration },
     Paused { pos: Duration },

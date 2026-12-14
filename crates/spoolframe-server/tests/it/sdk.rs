@@ -933,11 +933,97 @@ async fn after_a_server_restart_the_same_sessions_work() {
         .unwrap()
         .unwrap();
     assert_eq!(alice.libraries().await.unwrap(), [library()]);
+    // The server said it was shutting down before it went.
     assert!(
-        matches!(seen[0], ConnectionState::Reconnecting { attempt: 1 }),
+        matches!(seen[0], ConnectionState::ServerRestarting { attempt: 1 }),
         "{seen:?}"
     );
     assert_eq!(seen.last(), Some(&ConnectionState::Connected));
+    client.close().await;
+    server.stop().await;
+}
+
+/// The handle of `playback` once it is not `old`, within 30 s.
+async fn handle_after(
+    playback: &spoolframe_client_sdk::ManagedPlayback,
+    old: &PlaybackHandle,
+) -> PlaybackHandle {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let now = playback.snapshot().handle;
+            if &now != old {
+                return now;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("a new handle")
+}
+
+/// A playback playing as the server restarts goes on once it is back:
+/// the new connection's report finds the playback ended, and the SDK
+/// resumes it under a new handle, which reads.
+#[tokio::test]
+async fn a_playing_playback_goes_on_once_a_restarted_server_is_back() {
+    let (server, client, _) = ready("restart-playback").await;
+    let alice = alice(&server, &client).await;
+    server.write_media(1000);
+    let playback = alice
+        .open_playback(movie().id(), None, PlaybackOptions::default())
+        .await
+        .unwrap();
+    let first = playback.snapshot().handle;
+    playback
+        .set_state(spoolframe_client_sdk::PlayerState::Playing {
+            pos: Duration::from_secs(5),
+        })
+        .unwrap();
+
+    let server = server.restart().await;
+    let addrs = server.server.addr().ip_addrs().copied().collect();
+    client.add_address(&id(&server), addrs).unwrap();
+    handle_after(&playback, &first).await;
+    assert_eq!(playback.read(0, 1).await.map(|b| b.len()), Ok(1));
+    playback.close().await.unwrap();
+    client.close().await;
+    server.stop().await;
+}
+
+/// The connection goes and another comes while the server holds the
+/// playback (here the client's link is replaced, as new addresses do):
+/// the playback asks, and goes on under the same handle, which an
+/// AirPlay or HTTP stream may be bound to.
+#[tokio::test]
+async fn a_playback_the_server_still_holds_keeps_its_handle_on_a_new_connection() {
+    let (server, client, _) = ready("blip-playback").await;
+    let alice = alice(&server, &client).await;
+    server.write_media(1000);
+    let playback = alice
+        .open_playback(movie().id(), None, PlaybackOptions::default())
+        .await
+        .unwrap();
+    let first = playback.snapshot().handle;
+    playback
+        .set_state(spoolframe_client_sdk::PlayerState::Playing {
+            pos: Duration::from_secs(5),
+        })
+        .unwrap();
+    let mut state = client.state(&id(&server)).unwrap();
+
+    let addrs = server.server.addr().ip_addrs().copied().collect();
+    client
+        .set_server_addresses(&id(&server), addrs)
+        .await
+        .unwrap();
+    // A call dials the new link; the playback follows it.
+    alice.libraries().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(1), state.changed()).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(playback.snapshot().handle, first);
+    assert_eq!(playback.read(0, 1).await.map(|b| b.len()), Ok(1));
+    assert_eq!(playback.snapshot().handle, first);
+    playback.close().await.unwrap();
     client.close().await;
     server.stop().await;
 }
@@ -958,9 +1044,10 @@ async fn a_server_that_stays_away_is_unreachable_within_the_bound() {
         "{:?}",
         started.elapsed()
     );
+    // It said it was shutting down; a call waits no longer for that.
     assert!(matches!(
         client.state(&alice.server()).unwrap().current(),
-        ConnectionState::Reconnecting { .. }
+        ConnectionState::ServerRestarting { .. }
     ));
     client.close().await;
 }

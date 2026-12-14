@@ -97,6 +97,10 @@ pub(crate) struct Locks {
     /// server's is older than that profile's requirement alone, not
     /// another's.
     required_at: Mutex<BTreeMap<String, u64>>,
+    /// One more each time the active profile changes, or none is shown:
+    /// an event made for the profile before is not given to the one
+    /// after ([`super::ShownDownloadEvents`]).
+    profile: AtomicU64,
 }
 
 /// [`Locks::held_pin`].
@@ -236,6 +240,7 @@ impl Locks {
             user_id: user_id.to_owned(),
             unlocked: false,
         });
+        self.profile.fetch_add(1, Ordering::SeqCst);
         // Another profile now: the PIN held was that one's.
         *self.held_pin.lock() = None;
     }
@@ -258,8 +263,43 @@ impl Locks {
     }
 
     pub fn clear_active(&self) {
-        *self.active.lock() = None;
+        let mut active = self.active.lock();
+        *active = None;
+        // Under the active profile's lock, as in `set_active`: a reader of
+        // both ([`Locks::shown`]) never sees the one with the other's.
+        self.profile.fetch_add(1, Ordering::SeqCst);
+        drop(active);
         *self.held_pin.lock() = None;
+    }
+
+    /// The active profile's generation ([`Locks::profile_generation`]),
+    /// and the active profile with whether it is locked here, read
+    /// together: the profile is the one of that generation, and its lock
+    /// state is its own, never another's after a switch.
+    pub fn shown(&self) -> (u64, Option<(String, String, bool)>) {
+        let (generation, active) = {
+            let active = self.active.lock();
+            (
+                self.profile.load(Ordering::SeqCst),
+                active
+                    .as_ref()
+                    .map(|a| (a.server.clone(), a.user_id.clone(), a.unlocked)),
+            )
+        };
+        let active = active.map(|(server, user_id, unlocked)| {
+            let required = self
+                .profiles
+                .lock()
+                .get(&key(&server, &user_id))
+                .map_or(self.unreadable(), |l| l.pin_required);
+            (server, user_id, required && !unlocked)
+        });
+        (generation, active)
+    }
+
+    /// Counts the changes of the active profile ([`Locks::profile`]).
+    pub fn profile_generation(&self) -> u64 {
+        self.profile.load(Ordering::SeqCst)
     }
 
     /// The active profile, as `(server, user_id)`.

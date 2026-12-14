@@ -314,6 +314,10 @@ struct Current {
     /// `finish` or `stop` ended it: a move still under way closes the
     /// plan it made rather than moving there.
     ended: bool,
+    /// A `finish` that failed to save its position: ended for the
+    /// player, still open in the SDK for a retry of `finish` to save it,
+    /// and closed by `stop` or the drop.
+    unfinished: Option<sdk::ManagedPlayback>,
 }
 
 impl SpoolPlayback {
@@ -328,6 +332,7 @@ impl SpoolPlayback {
                 reader: None,
                 flushing: false,
                 ended: false,
+                unfinished: None,
             }),
             moving: tokio::sync::Mutex::new(()),
             seeks: AtomicU64::new(0),
@@ -519,7 +524,9 @@ impl SpoolPlayback {
         let mut current = self.current.lock().expect("never poisoned");
         current.reader = None;
         current.ended = true;
-        unregister(&current.plan.token).map(|p| p.managed.clone())
+        unregister(&current.plan.token)
+            .map(|p| p.managed.clone())
+            .or_else(|| current.unfinished.take())
     }
 }
 
@@ -783,6 +790,16 @@ impl SpoolPlayback {
         Ok(self.managed()?.report_position(position)?)
     }
 
+    /// What the player does now, and where: call it on every play, pause
+    /// and seek, and from its ticks in place of `report_position`. A
+    /// pause is reported at once, and a move back of more than 1 s; while
+    /// playing, the newest position every 10 s. A paused playback is
+    /// reported again every 60 s, so the server does not end it.
+    /// `PlaybackExpired` (or why it ended) once the playback is over.
+    pub fn set_state(&self, state: sdk::PlayerState) -> Result<(), SpoolError> {
+        Ok(self.managed()?.set_state(state)?)
+    }
+
     /// The player's seek to `target` begins: its own scrubber, or a seek
     /// the app asked of it (`seek` says this itself). Until it lands its positions are the old
     /// place's, so `report_position` saves `target` meanwhile. Call
@@ -818,11 +835,32 @@ impl SpoolPlayback {
 
     /// Report `position` and end the playback: the place is kept for
     /// Continue watching.
+    ///
+    /// A failure to save the position (the link down) leaves the
+    /// position to save: call `finish` again, as soon as you like, to
+    /// save it. `stop`, or dropping the playback, gives it up.
     pub async fn finish(&self, position: Duration) -> Result<(), SpoolError> {
         let Some(managed) = self.end() else {
             return Err(SpoolError::PlaybackExpired);
         };
-        Ok(run(async move { managed.finish(position).await }).await?)
+        // Kept for a retry before the wait, not after it: a caller that
+        // stops waiting leaves it here too. A `stop` meanwhile takes it
+        // from here and closes it after this finish (the SDK's playback
+        // does one at a time).
+        self.current.lock().expect("never poisoned").unfinished = Some(managed.clone());
+        let finishing = managed.clone();
+        let finished = run(async move { finishing.finish(position).await }).await;
+        if managed.is_closed() {
+            let mut current = self.current.lock().expect("never poisoned");
+            if current
+                .unfinished
+                .as_ref()
+                .is_some_and(sdk::ManagedPlayback::is_closed)
+            {
+                current.unfinished = None;
+            }
+        }
+        Ok(finished?)
     }
 
     /// End the playback without a position: no more reads, the bridge

@@ -128,8 +128,14 @@ fn kept(playback: &Registered, path: &str) -> Option<Arc<Fetched>> {
 }
 
 /// The kept `path` of `playback` on this thread, else read now, waiting
-/// for it.
+/// for it. None once the playback moved on behind the player (planned
+/// again, another encode): `Replanned`, which moves the player to the
+/// new plan at once, as a read from the server would, rather than old
+/// segments served until the first one not kept.
 fn kept_or_fetched(playback: &Arc<Registered>, path: String) -> Result<Arc<Fetched>, SpoolError> {
+    if playback.moved() {
+        return Err(SpoolError::Replanned);
+    }
     match kept(playback, &path) {
         Some(fetched) => Ok(fetched),
         None => block(fetch(playback.clone(), path)),

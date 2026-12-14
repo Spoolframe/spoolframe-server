@@ -40,6 +40,8 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// to arrive after a seek.
 pub const BLOCK: u64 = 8 * 1024 * 1024;
 const _: () = assert!(BLOCK <= MAX_READ);
+/// The most a read makes room for before its bytes arrive: two blocks.
+const FIRST_CAPACITY: usize = 2 * BLOCK as usize;
 /// How much playback the reader keeps fetched ahead of the playhead.
 pub const TARGET_AHEAD: Duration = Duration::from_secs(20);
 /// After an underrun, how much must be ready before playback goes on.
@@ -537,12 +539,30 @@ impl MediaReader {
             return Err(BackendError::Replanned.into());
         }
         let end = offset.saturating_add(length).min(self.shared.size);
-        let mut bytes = Vec::with_capacity(end.saturating_sub(offset) as usize);
+        // A range no buffer here can hold (past 4 GiB on a 32-bit
+        // device, an armv7 TV) is refused, as asked, before anything is
+        // fetched. Room is made for two blocks at first, not for the
+        // whole range: a player asking for gigabytes at once gets them as
+        // they come.
+        let wanted = usize::try_from(end.saturating_sub(offset)).map_err(|_| {
+            BackendError::InvalidInput(format!(
+                "a read of {} bytes at once is more than this device can hold",
+                end - offset
+            ))
+        })?;
+        let mut bytes = Vec::with_capacity(wanted.min(FIRST_CAPACITY));
         let mut at = offset;
         while at < end {
             let index = at / BLOCK;
             let start = (at - index * BLOCK) as usize;
             let stop = (end - index * BLOCK).min(BLOCK) as usize;
+            // Room made as the bytes come, and asked for: a range larger
+            // than memory fails the read, not the process.
+            bytes.try_reserve(stop - start).map_err(|_| {
+                BackendError::InvalidInput(format!(
+                    "no memory for a read of {wanted} bytes at once"
+                ))
+            })?;
             let waited = Instant::now();
             let read = self.block(index, start..stop, &mut bytes, buffering)?;
             let waited = waited.elapsed();
@@ -3381,6 +3401,20 @@ mod tests {
         gate.allow(u64::MAX);
         assert!(matches!(
             reading.join().unwrap(),
+            Err(ReadError::Backend(BackendError::Protocol(_)))
+        ));
+    }
+
+    /// A read of far more than arrives makes room as the bytes come, not
+    /// for the whole range first: asked for 64 TiB of a file that says it
+    /// is larger and sends 1 MiB, it ends with the short read, and the
+    /// process is not aborted by an allocation it cannot have.
+    #[test]
+    fn a_huge_read_makes_room_only_for_what_arrives() {
+        let client = FakeClient::pattern(1 << 50).ending_at(1 << 20);
+        let (reader, _) = film_reader(client, 2);
+        assert!(matches!(
+            reader.read(0, 1 << 46),
             Err(ReadError::Backend(BackendError::Protocol(_)))
         ));
     }

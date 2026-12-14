@@ -159,7 +159,8 @@ async fn a_watch_written_while_a_delete_is_under_way_is_kept_to_send() {
         .downloads
         .store()
         .unwrap()
-        .carried("server", ALICE);
+        .carried("server", ALICE)
+        .unwrap();
     assert_eq!(carried.len(), 1, "{carried:?}");
     client.close().await;
 }

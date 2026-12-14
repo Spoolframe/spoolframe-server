@@ -342,6 +342,24 @@ async fn a_resource_asked_after_a_replan_says_to_follow_it() {
     unregister(&playback.token);
 }
 
+/// A segment kept from before a replan is not served from the old
+/// plan's keep: the read says to follow the new plan.
+#[tokio::test]
+async fn a_kept_segment_after_a_replan_says_to_follow_it() {
+    let (playback, _) = opened();
+    open(&playback, "seg1.m4s".into()).unwrap();
+    let managed = registered(&playback.token).unwrap().managed.clone();
+    managed
+        .change_quality(sdk::PlaybackQuality::Auto, Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(matches!(
+        read_range(&playback, "seg1.m4s".into(), 0, 4),
+        Err(SpoolError::Replanned)
+    ));
+    unregister(&playback.token);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_playback_replanned_behind_the_player_says_so_once_then_reads_the_new_plan() {
     let backend = Arc::new(Hls::default());

@@ -328,8 +328,8 @@ async fn a_start_cut_off_before_its_write_still_tells_and_wakes() {
     let mut events = shared.events.subscribe();
     let writing = shared.manifests.lock().await;
     let committing = tokio::spawn({
-        let (shared, m) = (shared.clone(), m.clone());
-        async move { shared.commit_new(m).await }
+        let (shared, m, session) = (shared.clone(), m.clone(), session.clone());
+        async move { shared.commit_new(m, &session).await }
     });
     tokio::time::sleep(Duration::from_millis(200)).await;
     committing.abort();
@@ -360,4 +360,91 @@ async fn a_panic_on_disk_goes_on_in_its_caller() {
         *e.into_panic().downcast::<&str>().unwrap(),
         "the disk work broke"
     );
+}
+
+/// Bob and Alice start the same film at once: both found none, both
+/// prepared it, and Bob's was written first. Alice's write holds it for
+/// her too, and Bob's hold and watch stay.
+#[tokio::test]
+async fn two_profiles_starting_one_download_at_once_both_hold_it() {
+    let client = client("both-start").await;
+    let session = alice(&client);
+    let shared = client.inner.downloads.clone();
+    let store = shared.store().unwrap().clone();
+    let mut bob = film(&session);
+    bob.phase = DownloadPhase::Paused;
+    bob.user_id = "local:bob".into();
+    bob.holds = vec![Hold::download("local:bob")];
+    bob.watches = std::collections::BTreeMap::from([("local:bob".into(), LocalWatch::default())]);
+    store.write(&bob).unwrap();
+    let mut alice = film(&session);
+    alice.phase = DownloadPhase::Paused;
+    shared.commit_new(alice, &session).await.unwrap();
+    let left = store.find(&bob.key).unwrap();
+    let mut watching: Vec<&str> = left.watches.keys().map(String::as_str).collect();
+    watching.sort();
+    assert_eq!(
+        (left.held_by("local:bob"), left.held_by(ALICE), watching),
+        (true, true, vec![ALICE, "local:bob"])
+    );
+    client.close().await;
+}
+
+/// An event made for Alice's profile and still waiting when the app
+/// shows Bob's is not given to Bob's view: the next one is Bob's own.
+#[tokio::test]
+async fn an_event_made_for_the_profile_before_a_switch_is_not_shown() {
+    let client = client("switch-events").await;
+    let session = alice(&client);
+    let shared = client.inner.downloads.clone();
+    let m = film(&session);
+    shared.store().unwrap().write(&m).unwrap();
+    let downloads = client.downloads();
+    let mut shown = client.shown_download_events();
+    downloads.set_profile(&session.server(), ALICE);
+    shared.emit(&m).await;
+    downloads.set_profile(&session.server(), "local:bob");
+    shared.send_now(DownloadEvent::Removed { key: "bob".into() });
+    let next = tokio::time::timeout(Duration::from_secs(5), shown.recv()).await;
+    assert_eq!(
+        next.unwrap().unwrap(),
+        DownloadEvent::Removed { key: "bob".into() }
+    );
+    client.close().await;
+}
+
+/// The shown profile's events end once the client is gone and what was
+/// sent is read: the receiver does not keep the downloads that send
+/// alive, and a watcher waiting on it is not left waiting for ever.
+#[tokio::test]
+async fn shown_events_end_once_the_client_is_gone() {
+    let client = client("shown-ends").await;
+    let mut shown = client.shown_download_events();
+    client.close().await;
+    drop(client);
+    let next = tokio::time::timeout(Duration::from_secs(10), shown.recv()).await;
+    assert_eq!(
+        next.expect("the events end"),
+        Err(broadcast::error::RecvError::Closed)
+    );
+}
+
+/// What Alice's offline watch did on the server is not told while Bob's
+/// profile is shown: the items say what she watched.
+#[tokio::test]
+async fn another_profile_s_synced_watch_is_not_told() {
+    let client = client("synced-other").await;
+    let session = alice(&client);
+    let shared = client.inner.downloads.clone();
+    let mut events = client.download_events();
+    client
+        .downloads()
+        .set_profile(&session.server(), "local:bob");
+    shared.watch_synced(&session, vec!["plex:movie:1".parse().unwrap()]);
+    shared.send_now(DownloadEvent::Removed { key: "bob".into() });
+    assert_eq!(
+        events.recv().await.unwrap(),
+        DownloadEvent::Removed { key: "bob".into() }
+    );
+    client.close().await;
 }

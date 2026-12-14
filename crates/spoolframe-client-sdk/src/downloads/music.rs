@@ -53,7 +53,8 @@ use spoolframe_protocol::{Reply, Request};
 use spoolframe_types::{Item, MediaId, MediaKind, MediaTracks};
 
 use super::store::{
-    self, EntryKind, Hold, Manifest, Store, kept_key, key_of, read_json, write_json,
+    self, EntryKind, Hold, Manifest, Store, kept_key, key_of, read_json, read_json_to_change,
+    write_json,
 };
 use super::{
     DownloadEvent, DownloadPhase, Downloads, LocalArtwork, LocalDownload, LocalWatch, Shared, disk,
@@ -596,7 +597,7 @@ impl Downloads {
         let (stored, dropped) = shared
             .writing(move || {
                 let mut dropped = Vec::new();
-                let mut state: MusicState = read_json(&path);
+                let mut state: MusicState = read_json_to_change(&path)?;
                 let stored = match state.downloads.iter_mut().find(|d| d.key == key) {
                     Some(stored) => {
                         // Started again: what it no longer has is let go of.
@@ -698,7 +699,7 @@ impl Downloads {
             let key = key.to_owned();
             shared
                 .writing(move || {
-                    let mut state: MusicState = read_json(&path);
+                    let mut state: MusicState = read_json_to_change(&path)?;
                     state.downloads.retain(|d| d.key != key);
                     write_json(&path, &state)
                 })
@@ -1314,7 +1315,7 @@ pub(super) async fn evict(shared: &Shared, keeping: Option<&str>) -> Result<(), 
         };
         if removed {
             tracing::debug!(key, "a kept track left the cache for room");
-            let _ = shared.events.send(super::DownloadEvent::Removed { key });
+            shared.send_now(super::DownloadEvent::Removed { key });
         }
     }
     Ok(())
@@ -1344,6 +1345,7 @@ impl Shared {
         let Some(store) = &self.store else {
             return;
         };
+        let generation = self.locks.profile_generation();
         // Whether `user_id`'s downloads are for the profile shown now:
         // asked before the read, and again before each event, as the
         // profile may be switched or locked while the disk is read.
@@ -1396,7 +1398,7 @@ impl Shared {
                 continue;
             }
             let view = self.music_view_of(&m.server, &user_id, &stored, &tracks);
-            let _ = self.events.send(DownloadEvent::MusicChanged(view));
+            self.send(generation, DownloadEvent::MusicChanged(view));
         }
     }
 
@@ -1641,7 +1643,7 @@ impl Shared {
     ) -> Result<(), SdkError> {
         let path = store.offline_plays_path(server, user_id);
         self.writing(move || {
-            let mut pending: PendingPlays = read_json(&path);
+            let mut pending: PendingPlays = read_json_to_change(&path)?;
             change(&mut pending);
             write_json(&path, &pending)
         })
@@ -2216,7 +2218,7 @@ async fn refresh(
     let albums = parents.albums;
     shared
         .writing(move || {
-            let mut state: MusicState = read_json(&path);
+            let mut state: MusicState = read_json_to_change(&path)?;
             state.cursor = if unknown { None } else { cursor };
             keep_albums(&mut state, albums, &here);
             write_json(&path, &state)
@@ -2244,7 +2246,7 @@ async fn record_albums(
     let path = store.music_path(server, user_id);
     shared
         .writing(move || {
-            let mut state: MusicState = read_json(&path);
+            let mut state: MusicState = read_json_to_change(&path)?;
             keep_albums(&mut state, read, &here);
             write_json(&path, &state)
         })
@@ -2453,7 +2455,7 @@ async fn follow(
         let download = stored.key.clone();
         shared
             .writing(move || {
-                let mut state: MusicState = read_json(&path);
+                let mut state: MusicState = read_json_to_change(&path)?;
                 if let Some(d) = state.downloads.iter_mut().find(|d| d.key == download) {
                     d.tracks = tracks;
                 }
@@ -2522,7 +2524,7 @@ async fn release_dropped(
     if !released.is_empty() {
         shared
             .writing(move || {
-                let mut state: MusicState = read_json(&path);
+                let mut state: MusicState = read_json_to_change(&path)?;
                 state.releasing.retain(|r| !released.contains(r));
                 write_json(&path, &state)
             })

@@ -202,7 +202,15 @@ impl LocalWatch {
                 self.position = None;
             }
         }
-        self.at = serde_time::unix_seconds::now();
+        // Kept and sent as whole seconds, each change a second later than
+        // the one before at least: the server keeps a change only when it
+        // is newer than what it has, so a second change in the same second
+        // as the first (a position, then marked unwatched, the first sent
+        // meanwhile) would be refused as older than itself.
+        let after = serde_time::unix_seconds::from_wire(
+            serde_time::unix_seconds::to_wire(self.at).saturating_add(1),
+        );
+        self.at = serde_time::unix_seconds::now().max(after);
         self.pending = true;
     }
 
@@ -424,9 +432,52 @@ impl Client {
     }
 
     /// Each change of a download: its phase, its progress (after each
-    /// piece read), its watch, or its removal.
+    /// piece read), its watch, or its removal. Each is filtered for the
+    /// active profile when it is sent; one still waiting here when the
+    /// app switches profile is given as it is. For the shown profile's
+    /// only, use [`Client::shown_download_events`].
     pub fn download_events(&self) -> broadcast::Receiver<DownloadEvent> {
         self.inner.downloads.events.subscribe()
+    }
+
+    /// [`Client::download_events`], each checked again as it is given:
+    /// one made for a profile before the app chose another (or cleared
+    /// it), or while the profile shown now is locked here, is dropped.
+    /// What a UI that shows one profile at a time reads.
+    pub fn shown_download_events(&self) -> ShownDownloadEvents {
+        ShownDownloadEvents {
+            events: self.inner.downloads.shown_events.subscribe(),
+            locks: self.inner.downloads.locks.clone(),
+        }
+    }
+}
+
+/// [`Client::shown_download_events`]: the download events the profile
+/// shown may see now.
+pub struct ShownDownloadEvents {
+    events: broadcast::Receiver<(u64, DownloadEvent)>,
+    /// The locks alone, not the downloads that send: once the client is
+    /// gone and the queue read, `recv` ends (`Closed`).
+    locks: Arc<lock::Locks>,
+}
+
+impl std::fmt::Debug for ShownDownloadEvents {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShownDownloadEvents")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ShownDownloadEvents {
+    /// The next event the profile shown may see; as
+    /// [`broadcast::Receiver::recv`] otherwise (`Lagged`, `Closed`).
+    pub async fn recv(&mut self) -> Result<DownloadEvent, broadcast::error::RecvError> {
+        loop {
+            let (generation, event) = self.events.recv().await?;
+            if still_shown(&self.locks, generation, &event) {
+                return Ok(event);
+            }
+        }
     }
 }
 
@@ -562,7 +613,7 @@ impl Downloads {
         (m.show, m.season) = manager::parents(session, &detail.item).await;
         manager::take(&mut m, info);
         m.artwork = manager::fetch_artwork(session, store, &m, &mut HashMap::new()).await;
-        let m = shared.commit_new(m).await?;
+        let m = shared.commit_new(m, session).await?;
         Ok(shared.view(&m))
     }
 
@@ -992,7 +1043,7 @@ async fn release_claimed(
         }
     };
     if removed {
-        let _ = shared.events.send(DownloadEvent::Removed { key });
+        shared.send_now(DownloadEvent::Removed { key });
     } else {
         shared.emit(&m).await;
         // Handed to another user ([`Store::release`]): the manager
@@ -1071,6 +1122,10 @@ pub(crate) struct Shared {
     /// Something for the manager to do.
     wake: Notify,
     events: broadcast::Sender<DownloadEvent>,
+    /// The same events, each with the active profile's generation when
+    /// it was made ([`lock::Locks::profile_generation`]): what
+    /// [`ShownDownloadEvents`] filters.
+    shown_events: broadcast::Sender<(u64, DownloadEvent)>,
     server_events: broadcast::Sender<ServerChange>,
     /// Each user's session on each server, as last made or found.
     sessions: Mutex<HashMap<(EndpointId, String), SessionParts>>,
@@ -1177,6 +1232,7 @@ impl Shared {
             manifests: Arc::default(),
             wake: Notify::new(),
             events: broadcast::channel(64).0,
+            shown_events: broadcast::channel(64).0,
             server_events: broadcast::channel(64).0,
             sessions: Mutex::default(),
             stopping: Mutex::default(),
@@ -1317,14 +1373,33 @@ impl Shared {
 
     /// `session`'s server heard what its user did here to `items`: tell
     /// the app, so it shows them from the server again. Nothing for none.
+    /// Only while no profile is shown, or this user's is and is not
+    /// locked: the items say what they watched.
     fn watch_synced(&self, session: &Session, items: Vec<MediaId>) {
-        if !items.is_empty() {
-            let _ = self.events.send(DownloadEvent::WatchSynced {
-                server: session.server(),
-                user: session.user().user_id.clone(),
-                items,
-            });
+        let (generation, active) = self.locks.shown();
+        let (server, user) = (session.server(), session.user().user_id.clone());
+        if !items.is_empty() && shown_to(&active, &server, &user) {
+            self.send(
+                generation,
+                DownloadEvent::WatchSynced {
+                    server,
+                    user,
+                    items,
+                },
+            );
         }
+    }
+
+    /// `event`, made while the active profile's generation was
+    /// `generation`, to every watcher of the downloads.
+    pub(super) fn send(&self, generation: u64, event: DownloadEvent) {
+        let _ = self.shown_events.send((generation, event.clone()));
+        let _ = self.events.send(event);
+    }
+
+    /// [`Shared::send`], as of now.
+    pub(super) fn send_now(&self, event: DownloadEvent) {
+        self.send(self.locks.profile_generation(), event);
     }
 
     /// Server `server` told that its download `id` moved.
@@ -1385,15 +1460,30 @@ impl Shared {
     /// all in one task: a start the app gives up on once `m` may be
     /// written still wakes the manager, which may have used the wake it
     /// had before (a download left queued until something else woke it).
-    async fn commit_new(self: &Arc<Self>, m: Manifest) -> Result<Manifest, SdkError> {
-        let (shared, on_disk) = (self.clone(), self.store()?.clone());
+    /// Started meanwhile by another profile too (both found none, then
+    /// each prepared it), here or in another process on the same
+    /// downloads, the one written first stays, held by this user as well
+    /// and with their watch: it is not written over, and the other's hold
+    /// is not lost ([`Store::commit_new`]). The server download `session`
+    /// prepared for `m` is then no one's: the server is told to let it go.
+    async fn commit_new(
+        self: &Arc<Self>,
+        m: Manifest,
+        session: &Session,
+    ) -> Result<Manifest, SdkError> {
+        let (shared, on_disk, session) = (self.clone(), self.store()?.clone(), session.clone());
         to_the_end(async move {
-            let m = shared
-                .writing(move || on_disk.write(&m).map(|()| m))
+            let (m, unused) = shared
+                .writing(move || on_disk.commit_new(m))
                 .await?
                 .map_err(disk)?;
             shared.emit(&m).await;
             shared.wake.notify_one();
+            if let Some(id) = unused
+                && let Err(e) = manager::cancel(&session, &id).await
+            {
+                tracing::info!(id, error = %e, "the server was not told a download prepared twice is not wanted");
+            }
             Ok(m)
         })
         .await
@@ -1470,8 +1560,10 @@ impl Shared {
     /// Tell `m` changed, if the active profile may see it; a track, to
     /// each music download that holds it too.
     async fn emit(&self, m: &Manifest) {
+        // Taken before the check: a switch after it is newer.
+        let generation = self.locks.profile_generation();
         if self.shown(m).is_ok() {
-            let _ = self.events.send(DownloadEvent::Changed(self.view(m)));
+            self.send(generation, DownloadEvent::Changed(self.view(m)));
         }
         if m.kind == EntryKind::Track {
             self.emit_music(m).await;
@@ -1640,6 +1732,34 @@ async fn on_disk<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, SdkError> {
     joined(tokio::task::spawn_blocking(move || Ok(work()))).await
+}
+
+/// What is of `server`'s `user_id` may be shown with `active` shown
+/// ([`lock::Locks::shown`]): none, or theirs and not locked here.
+fn shown_to(active: &Option<(String, String, bool)>, server: &str, user_id: &str) -> bool {
+    match active {
+        None => true,
+        Some((s, u, locked)) => s == server && u == user_id && !locked,
+    }
+}
+
+/// `event`, made at `generation`, is still the active profile's to see:
+/// no other profile was chosen since, and the one shown is not locked
+/// now; all read in one snapshot of the locks, so a switch between does
+/// not judge one profile's event by another's lock. A removal names only
+/// a key.
+fn still_shown(locks: &lock::Locks, generation: u64, event: &DownloadEvent) -> bool {
+    let (now, active) = locks.shown();
+    if generation != now {
+        return false;
+    }
+    match event {
+        DownloadEvent::Removed { .. } => true,
+        DownloadEvent::Changed(_) | DownloadEvent::MusicChanged(_) => {
+            !active.as_ref().is_some_and(|(_, _, locked)| *locked)
+        }
+        DownloadEvent::WatchSynced { server, user, .. } => shown_to(&active, server, user),
+    }
 }
 
 /// `work` run to its end in a task of its own, in the caller's span, and

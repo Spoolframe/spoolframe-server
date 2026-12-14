@@ -86,6 +86,8 @@ struct State {
     /// `close::SIGNED_OUT` first, as the server signs a device out when
     /// its last session ends, before the answer goes out.
     sign_out_on_logout: AtomicBool,
+    /// The playbacks it holds, by handle; and how many it started.
+    playbacks: Mutex<(HashSet<String>, usize)>,
 }
 
 pub struct Stub {
@@ -345,6 +347,32 @@ impl Stub {
         for events in streams {
             let _ = write_frame(&mut *events.lock().await, &Event::LibrariesChanged).await;
         }
+    }
+
+    /// Say `ShuttingDown` to every connection that said Hello, as the
+    /// server does on SIGTERM: it takes no new connection from then on,
+    /// writes the notice, finishes the events stream, and waits up to
+    /// 500 ms for the client to stop it. The connections stay open until
+    /// [`Stub::stop`].
+    pub async fn say_shutting_down(&self) {
+        self.task.abort();
+        let streams: Vec<_> = self.state.events.lock().values().cloned().collect();
+        for events in streams {
+            let mut events = events.lock().await;
+            if write_frame(&mut *events, &Event::ShuttingDown)
+                .await
+                .is_ok()
+                && events.finish().is_ok()
+            {
+                let wait = std::time::Duration::from_millis(500);
+                let _ = tokio::time::timeout(wait, events.stopped()).await;
+            }
+        }
+    }
+
+    /// How many playbacks were started.
+    pub fn playbacks_started(&self) -> usize {
+        self.state.playbacks.lock().1
     }
 
     /// Say `url` is the server's web UI from now on.
@@ -774,6 +802,44 @@ fn answer(
             });
         }
         Request::SetPinRequired { .. } => Reply::Done,
+        // A direct play of 1000 bytes, held until stopped or forgotten.
+        Request::StartPlayback { .. } => {
+            let mut playbacks = state.playbacks.lock();
+            playbacks.1 += 1;
+            // Numbered across stubs: a restarted stub's first is new.
+            static HANDLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = HANDLES.fetch_add(1, Ordering::SeqCst);
+            let handle = format!("stub-playback-{n}");
+            playbacks.0.insert(handle.clone());
+            Reply::PlaybackStarted {
+                handle: spoolframe_protocol::PlaybackHandle(handle),
+                plan: spoolframe_protocol::PlaybackPlan::Direct {
+                    container: spoolframe_types::Container::Matroska,
+                    video: None,
+                    audio: None,
+                    subtitle: None,
+                    source_codec: None,
+                },
+                size: 1000,
+                chosen: None,
+                epoch: 0,
+                markers: Default::default(),
+                duration: None,
+                wan: None,
+                seen_path: None,
+            }
+        }
+        Request::PlaybackProgressSequence { .. } => Reply::PlaybackProgressSequence { sequence: 0 },
+        Request::UpdatePlaybackProgress { handle, .. } => {
+            if !state.playbacks.lock().0.contains(&handle.0) {
+                return Response::Err(Error::PlaybackExpired);
+            }
+            Reply::Done
+        }
+        Request::StopPlayback { handle } => {
+            state.playbacks.lock().0.remove(&handle.0);
+            Reply::Done
+        }
         _ => {
             return Response::Err(Error::Unsupported {
                 request: "not in the stub".into(),

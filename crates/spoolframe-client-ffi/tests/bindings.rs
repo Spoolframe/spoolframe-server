@@ -686,6 +686,8 @@ const APP_CALLS: &[&str] = &[
     "blockShow",
     "unblockShow",
     "blockedShows",
+    // The player's play and pause, reported at once on pause.
+    "setState",
 ];
 
 #[test]
@@ -847,5 +849,28 @@ fn swift_alone_renames_quality_and_plan() {
             kotlin.contains("data class Plan ("),
         ],
         [true; 4]
+    );
+}
+
+/// An app can tell "Server is restarting…" from a lost connection in
+/// both languages: `ConnectionState` has the case.
+#[test]
+fn the_server_restarting_state_is_in_both_languages() {
+    let read = |name: &str, language: TargetLanguage, ext: &str| {
+        let dir = out_dir(name);
+        generate_in(&dir, language);
+        sources(&dir, ext)
+            .iter()
+            .map(|p| std::fs::read_to_string(p).unwrap())
+            .collect::<String>()
+    };
+    let swift = read("swift-restarting", TargetLanguage::Swift, "swift");
+    let kotlin = read("kotlin-restarting", TargetLanguage::Kotlin, "kt");
+    assert_eq!(
+        [
+            swift.contains("case serverRestarting(attempt: UInt32"),
+            kotlin.contains("data class ServerRestarting("),
+        ],
+        [true; 2]
     );
 }

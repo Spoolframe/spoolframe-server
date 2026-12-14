@@ -448,6 +448,9 @@ pub(crate) struct Store {
     /// Told of each finished entry written and each entry removed: the
     /// offline search index follows them ([`super::local_db`]).
     observer: Arc<Observer>,
+    /// This store's own directory of tracks being kept as they play,
+    /// named at first use ([`Store::listening_parts`]).
+    listening: Arc<tokio::sync::OnceCell<PathBuf>>,
 }
 
 /// What is told of an entry written finished, or removed.
@@ -496,6 +499,7 @@ impl Store {
             running: Arc::new(tokio::sync::watch::Sender::new(0)),
             items: Arc::default(),
             observer: Arc::default(),
+            listening: Arc::default(),
         }
     }
 
@@ -645,30 +649,47 @@ impl Store {
             key_of(&m.server, m.kind, &id, &m.source, &m.chosen)
         };
         let to = self.dir(&m);
+        // Each step leaves a state the next start migrates on from: the
+        // manifest written at `old` names the new key before anything is
+        // moved (read there, its key is its directory's again: `fits`),
+        // so `to` only ever holds a manifest of its own key; and `to` is
+        // never deleted in place, only moved aside whole to a tombstone
+        // (swept at the next start) and replaced by one rename.
         match read_manifest(&to.join(MANIFEST))? {
             None => {
+                write_json(&old.join(MANIFEST), &m)?;
                 std::fs::create_dir_all(to.parent().expect("a file's directory has a parent"))?;
                 std::fs::rename(old, &to)?;
                 self.write(&m)
             }
-            Some(mut there) => {
+            Some(there) => {
                 // The same file twice: the one further along stays, held
-                // by both, and the other goes.
-                if further(&m, &there) {
-                    std::mem::swap(&mut m, &mut there);
-                    std::fs::remove_dir_all(&to)?;
+                // by both, and the other goes. The merge is written to
+                // the directory that stays before the other is deleted:
+                // cut short between, the next start merges the two again,
+                // and no profile's holds or watch are lost.
+                let keep_old = further(&m, &there);
+                let (mut kept, other) = if keep_old { (m, there) } else { (there, m) };
+                for hold in &other.holds {
+                    kept.add_hold(hold);
+                }
+                for (user_id, watch) in other.watches {
+                    kept.watches.entry(user_id).or_insert(watch);
+                }
+                kept.last_played_at = kept.last_played_at.max(other.last_played_at);
+                if keep_old {
+                    write_json(&old.join(MANIFEST), &kept)?;
+                    let aside = tombstone(&to);
+                    std::fs::rename(&to, &aside)?;
                     std::fs::rename(old, &to)?;
+                    if let Err(e) = std::fs::remove_dir_all(&aside) {
+                        tracing::warn!(path = %aside.display(), error = %e, "a merged download's other copy cannot be deleted; tried again at the next start");
+                    }
+                    self.write(&kept)
                 } else {
-                    std::fs::remove_dir_all(old)?;
+                    self.write(&kept)?;
+                    std::fs::remove_dir_all(old)
                 }
-                for hold in &m.holds {
-                    there.add_hold(hold);
-                }
-                for (user_id, watch) in m.watches {
-                    there.watches.entry(user_id).or_insert(watch);
-                }
-                there.last_played_at = there.last_played_at.max(m.last_played_at);
-                self.write(&there)
             }
         }
     }
@@ -710,17 +731,79 @@ impl Store {
         self.write_with(m, true)
     }
 
+    /// New download `m`, written where there is none yet. One there
+    /// already (another profile started it at once, here or in another
+    /// process on the same downloads) stays, held by `m`'s users as well
+    /// and with their watch: it is not written over, and no one's hold is
+    /// lost. One that cannot be read, or is a newer build's, is an error,
+    /// not written over. With it, the id of `m`'s server download when
+    /// that is not the one kept: no one fetches it.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "called only inside spawn_blocking (Shared::commit_new, through writing)"
+    )]
+    pub fn commit_new(&self, m: Manifest) -> std::io::Result<(Manifest, Option<String>)> {
+        let path = self.dir(&m).join(MANIFEST);
+        // Each try fails only on another writer's change meanwhile.
+        for _ in 0..16 {
+            let there = match std::fs::read(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+                Ok(bytes) => match decode_manifest(&path, &bytes)? {
+                    Some(there) => Some((bytes, there)),
+                    None => {
+                        return Err(std::io::Error::other(
+                            "a newer build's download is there; it is not written over",
+                        ));
+                    }
+                },
+            };
+            let Some((bytes, mut there)) = there else {
+                let json = serde_json::to_vec_pretty(&m).map_err(std::io::Error::other)?;
+                if files::write_new(&path, &json)? {
+                    self.wrote(&m, true);
+                    return Ok((m, None));
+                }
+                continue;
+            };
+            for hold in &m.holds {
+                there.add_hold(hold);
+            }
+            for (user_id, watch) in &m.watches {
+                there
+                    .watches
+                    .entry(user_id.clone())
+                    .or_insert_with(|| watch.clone());
+            }
+            let json = serde_json::to_vec_pretty(&there).map_err(std::io::Error::other)?;
+            if files::replace_if(&path, &bytes, &json)? {
+                self.wrote(&there, true);
+                let unused = m.id.clone().filter(|id| there.id.as_ref() != Some(id));
+                return Ok((there, unused));
+            }
+        }
+        Err(std::io::Error::other(
+            "the download kept changing under its start",
+        ))
+    }
+
     /// [`Store::write`], telling the observer of a finished entry only
     /// when `searchable`: something it is found by may have changed
     /// ([`searchable_changed`]).
     pub fn write_with(&self, m: &Manifest, searchable: bool) -> std::io::Result<()> {
         write_json(&self.dir(m).join(MANIFEST), m)?;
+        self.wrote(m, searchable);
+        Ok(())
+    }
+
+    /// What follows a write of `m`: the downloads under way, the index,
+    /// and the observer told.
+    fn wrote(&self, m: &Manifest, searchable: bool) {
         self.note(m, m.under_way());
         self.list(m, true);
         if searchable && m.phase == DownloadPhase::Done {
             self.told(m);
         }
-        Ok(())
     }
 
     /// The keys of the downloads under way, oldest first.
@@ -1035,9 +1118,10 @@ impl Store {
             if watch.pending
                 && let Some(entry) = watch.entry(&m.item)
             {
-                let mut carried = self.carried(&m.server, user_id);
-                carried.retain(|c| c.id != entry.id);
-                carried.push(entry);
+                // A queue that cannot be read stops the removal: written
+                // over, it would be lost.
+                let mut carried = self.carried(&m.server, user_id)?;
+                carry(&mut carried, entry);
                 self.set_carried(&m.server, user_id, &carried)?;
             }
         }
@@ -1061,20 +1145,12 @@ impl Store {
         Ok(())
     }
 
-    /// The offline watch entries of deleted downloads not sent yet.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "called only inside spawn_blocking (Store::remove's callers; manager::sync, through on_disk and writing)"
-    )]
-    pub fn carried(&self, server: &str, user_id: &str) -> Vec<OfflineWatch> {
-        let path = self.user_dir(server, user_id).join(CARRIED);
-        match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                tracing::warn!(path = %path.display(), error = %e, "offline watch entries cannot be read; dropped");
-                Vec::new()
-            }),
-            Err(_) => Vec::new(),
-        }
+    /// The offline watch entries of deleted downloads not sent yet: none
+    /// with no file. One that cannot be decoded is set aside
+    /// ([`read_json_to_change`]); one that cannot be read is an error, so
+    /// that a change is not made on an empty queue and written over it.
+    pub fn carried(&self, server: &str, user_id: &str) -> std::io::Result<Vec<OfflineWatch>> {
+        read_json_to_change(&self.user_dir(server, user_id).join(CARRIED))
     }
 
     #[expect(
@@ -1150,9 +1226,52 @@ impl Store {
         self.root.join(SETTINGS)
     }
 
-    /// Where tracks being kept as they play are written.
-    pub fn listening_parts(&self) -> PathBuf {
-        self.root.join(LISTENING_PARTS)
+    /// Where this store writes tracks being kept as they play: a
+    /// directory of its own under [`LISTENING_PARTS`], named at the first
+    /// call and kept by this process from every sweep's
+    /// ([`Store::sweep_listening`]). Each call (each track started) makes
+    /// it again if it is gone and touches it, so another client on the
+    /// same downloads (an app's background process, an extension)
+    /// sweeping at its start finds it fresh and leaves it be.
+    pub async fn listening_parts(&self) -> std::io::Result<PathBuf> {
+        let root = self.root.join(LISTENING_PARTS);
+        let dir = self
+            .listening
+            .get_or_init(|| async move { claim_parts(&root) })
+            .await
+            .clone();
+        let touched = dir.clone();
+        match tokio::task::spawn_blocking(move || touch_parts(&touched)).await {
+            Ok(touched) => touched?,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(e) => return Err(std::io::Error::other(e)),
+        }
+        Ok(dir)
+    }
+
+    /// Remove the parts of tracks that were being kept as they played
+    /// when their client stopped: none is whole, and a part is not gone
+    /// on with. A client's directory untouched for [`STALE_PARTS`] is a
+    /// client's gone; a younger one may be a client's still open (another
+    /// process's), and is left, as is every one this process named. Parts
+    /// an older SDK wrote straight into [`LISTENING_PARTS`] go too.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "called only inside spawn_blocking (manager::run)"
+    )]
+    pub fn sweep_listening(&self) -> std::io::Result<()> {
+        let root = self.root.join(LISTENING_PARTS);
+        let entries = match std::fs::read_dir(&root) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        for entry in entries.flatten() {
+            if let Err(e) = sweep_parts(&entry) {
+                tracing::warn!(path = %entry.path().display(), error = %e, "tracks part kept from listening not removed");
+            }
+        }
+        Ok(())
     }
 
     /// The servers and users with a file `name` (music, plays) of their
@@ -1219,6 +1338,135 @@ pub(crate) fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -
             T::default()
         }),
         Err(_) => T::default(),
+    }
+}
+
+/// The JSON at `path`, read to be changed and written back: the default
+/// when there is no file. One that cannot be decoded is moved aside, to
+/// `<name>.unreadable-<unix seconds>-<pid>-<n>` beside it, and read as the default:
+/// what is written next does not destroy it, and it is not in the way of
+/// every later change. Any other error reading it is returned: a change
+/// made on the default would write over what is there (a queue of
+/// offline changes not sent yet) when it is only unreadable for now.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only inside spawn_blocking (the downloads' writing; Store::remove's callers)"
+)]
+pub(crate) fn read_json_to_change<T: serde::de::DeserializeOwned + Default>(
+    path: &Path,
+) -> std::io::Result<T> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(e) => return Err(e),
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => Ok(value),
+        Err(e) => {
+            // Its own name to this process and this setting aside: two in
+            // one second (two processes, or a queue set aside again) do
+            // not write over each other.
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut aside = path.as_os_str().to_owned();
+            aside.push(format!(
+                ".unreadable-{}-{}-{n}",
+                super::now(),
+                std::process::id()
+            ));
+            let aside = PathBuf::from(aside);
+            std::fs::rename(path, &aside)?;
+            tracing::warn!(path = %path.display(), aside = %aside.display(), error = %e, "a downloads file cannot be decoded; set aside and started over");
+            Ok(T::default())
+        }
+    }
+}
+
+/// How long a client's directory of listening parts must have gone
+/// untouched to be swept: a client touches it at each track it starts
+/// ([`Store::listening_parts`]), and its parts' times move at each write,
+/// so this is a day of a client open with nothing played, or a track
+/// paused for a day. Such a part swept fails its next write, and the
+/// track is not kept: nothing else is lost.
+const STALE_PARTS: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// The directories of listening parts this process named
+/// ([`claim_parts`]): never swept by it, however long untouched.
+static CLAIMED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// One entry of the listening parts' directory, swept
+/// ([`Store::sweep_listening`]).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only by sweep_listening, inside spawn_blocking"
+)]
+fn sweep_parts(entry: &std::fs::DirEntry) -> std::io::Result<()> {
+    let path = entry.path();
+    if !entry.file_type()?.is_dir() {
+        return std::fs::remove_file(&path);
+    }
+    if CLAIMED.lock().contains(&path) {
+        return Ok(());
+    }
+    // The newest of the directory's time and its parts': a part being
+    // written moves its own time, not its directory's.
+    let mut newest = entry.metadata()?.modified()?;
+    for part in std::fs::read_dir(&path)?.flatten() {
+        if let Ok(modified) = part.metadata().and_then(|m| m.modified()) {
+            newest = newest.max(modified);
+        }
+    }
+    if newest.elapsed().is_ok_and(|age| age > STALE_PARTS) {
+        std::fs::remove_dir_all(&path)
+    } else {
+        Ok(())
+    }
+}
+
+/// A name for this client's own directory of listening parts, under
+/// `root`: the process's id and a random nonce, kept from this process's
+/// sweeps ([`CLAIMED`]). Made by [`touch_parts`].
+fn claim_parts(root: &Path) -> PathBuf {
+    let mut nonce = [0u8; 8];
+    // With no randomness the counter alone still tells this process's
+    // stores apart.
+    let _ = getrandom::fill(&mut nonce);
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = root.join(format!(
+        "{}-{:016x}-{n}",
+        std::process::id(),
+        u64::from_le_bytes(nonce)
+    ));
+    CLAIMED.lock().insert(dir.clone());
+    dir
+}
+
+/// Make `dir` if it is not there (swept by another client, after a day
+/// untouched), and move its time to now: a sweep finds it in use.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only inside spawn_blocking (Store::listening_parts)"
+)]
+fn touch_parts(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    // A name made and removed moves the directory's time on every
+    // platform, with no handle on the directory itself.
+    let mark = dir.join(".touched");
+    std::fs::File::create(&mark)?;
+    std::fs::remove_file(&mark)
+}
+
+/// `entry`, of a download being removed, joins the offline watch entries
+/// carried for the next sync: in place of one of the same item, unless
+/// that one is newer (another copy of the item, another quality, removed
+/// before with a later watch). Of the same second, the one removed last
+/// stays.
+fn carry(carried: &mut Vec<OfflineWatch>, entry: OfflineWatch) {
+    match carried.iter_mut().find(|c| c.id == entry.id) {
+        Some(kept) if kept.at > entry.at => {}
+        Some(kept) => *kept = entry,
+        None => carried.push(entry),
     }
 }
 
@@ -1322,12 +1570,17 @@ fn read_manifest(path: &Path) -> std::io::Result<Option<Manifest>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
+    decode_manifest(path, &bytes)
+}
+
+/// [`read_manifest`] of `bytes`, read from `path`.
+fn decode_manifest(path: &Path, bytes: &[u8]) -> std::io::Result<Option<Manifest>> {
     // Read whole at once; the header alone only when that fails, to tell
     // a newer build's entry from a broken one.
-    let (version, kind, read) = match serde_json::from_slice::<Manifest>(&bytes) {
+    let (version, kind, read) = match serde_json::from_slice::<Manifest>(bytes) {
         Ok(m) => (m.version, m.kind, Ok(m)),
         Err(e) => {
-            let header: Header = serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+            let header: Header = serde_json::from_slice(bytes).map_err(std::io::Error::other)?;
             (header.version, header.kind, Err(e))
         }
     };
@@ -1336,10 +1589,50 @@ fn read_manifest(path: &Path) -> std::io::Result<Option<Manifest>> {
         return Ok(None);
     }
     let mut m = read.map_err(std::io::Error::other)?;
+    if !fits(&mut m, path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "the manifest names another place than its own (key {:?}, kind {:?}, server {:?})",
+                m.key, m.kind, m.server
+            ),
+        ));
+    }
     if m.version < VERSION {
         m.upgrade();
     }
     Ok(Some(m))
+}
+
+/// `m`, read from `path`, is the manifest of the directory it is in: its
+/// kind is the one above it, and its server the one above that's parent
+/// (`<server>/%files/` now, `<server>/<user>/` in 0.14.0's layout); and
+/// the directory's name is a key (a hash, all hex). Every write goes to
+/// where the manifest itself says ([`Store::dir`]), so one copied,
+/// restored or damaged to name another kind or server would write over
+/// another download's manifest; it is not read. One whose key alone is
+/// not its directory's name takes that name as its key: a migration cut
+/// short wrote it so ([`Store::migrate_one`]), and its writes then go to
+/// its own directory and nowhere else.
+fn fits(m: &mut Manifest, path: &Path) -> bool {
+    fn name(dir: Option<&Path>) -> Option<&str> {
+        dir.and_then(Path::file_name).and_then(|n| n.to_str())
+    }
+    let key = path.parent();
+    let kind = key.and_then(Path::parent);
+    let server = kind.and_then(Path::parent).and_then(Path::parent);
+    let Some(key) = name(key).filter(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_hexdigit()))
+    else {
+        return false;
+    };
+    if name(kind) != Some(m.kind.dir()) || name(server) != Some(dir_name(&m.server).as_str()) {
+        return false;
+    }
+    if m.key != key {
+        tracing::info!(path = %path.display(), key = m.key, "a manifest under another key than its directory's takes the directory's");
+        key.clone_into(&mut m.key);
+    }
+    true
 }
 
 /// `path`'s SHA-256, as 64 hex digits, read on a blocking thread: a film
@@ -2080,10 +2373,10 @@ pub(crate) mod tests {
             std::fs::read(store.user_dir("server-key", "local:0f3a").join(CARRIED)).unwrap();
         assert_eq!(
             written,
-            serde_json::to_vec(&store.carried("server-key", "local:0f3a")).unwrap()
+            serde_json::to_vec(&store.carried("server-key", "local:0f3a").unwrap()).unwrap()
         );
         assert_eq!(
-            store.carried("server-key", "local:0f3a"),
+            store.carried("server-key", "local:0f3a").unwrap(),
             vec![OfflineWatch {
                 id: id(),
                 position_ms: Some(90_000),
@@ -2101,7 +2394,389 @@ pub(crate) mod tests {
         sent.watch_mut("local:0f3a").position = Some(std::time::Duration::from_millis(5));
         store.write(&sent).unwrap();
         store.remove(&sent).unwrap();
-        assert_eq!(store.carried("server-key", "local:0f3a").len(), 1);
+        assert_eq!(store.carried("server-key", "local:0f3a").unwrap().len(), 1);
+    }
+
+    fn pending_at(m: &mut Manifest, ms: u64, at: i64) {
+        *m.watch_mut("local:0f3a") = LocalWatch {
+            position: Some(std::time::Duration::from_millis(ms)),
+            watched: None,
+            at: spoolframe_types::serde_time::unix_seconds::from_wire(at),
+            pending: true,
+        };
+    }
+
+    /// Two copies of one film (two qualities), each watched here and not
+    /// sent: removing the one watched earlier last keeps the later watch
+    /// for the next sync.
+    #[test]
+    fn removing_an_older_copy_last_keeps_the_newer_unsent_watch() {
+        let store = store("carried-newer");
+        let (mut newer, mut older) = (manifest("ab12", 1), manifest("cd34", 2));
+        pending_at(&mut newer, 200_000, 1_700_000_200);
+        pending_at(&mut older, 100_000, 1_700_000_100);
+        for m in [&newer, &older] {
+            store.write(m).unwrap();
+            store.remove(m).unwrap();
+        }
+        let carried = store.carried("server-key", "local:0f3a").unwrap();
+        assert_eq!(
+            carried.iter().map(|c| c.position_ms).collect::<Vec<_>>(),
+            [Some(200_000)]
+        );
+    }
+
+    /// A queue of unsent watch entries that cannot be read now (here, a
+    /// link that loops: an error other than not being there) is not read
+    /// as empty and written over: the removal fails, and the queue and the
+    /// download are as they were.
+    #[test]
+    #[cfg(unix)]
+    fn an_unreadable_unsent_queue_stops_a_removal_rather_than_lose_it() {
+        let store = store("carried-unreadable");
+        let mut m = manifest("ab12", 1);
+        pending_at(&mut m, 90_000, 1_700_000_000);
+        store.write(&m).unwrap();
+        let user = store.user_dir("server-key", "local:0f3a");
+        std::fs::create_dir_all(&user).unwrap();
+        std::os::unix::fs::symlink(CARRIED, user.join(CARRIED)).unwrap();
+        let removed = store.remove(&m);
+        let queue = std::fs::symlink_metadata(user.join(CARRIED)).unwrap();
+        assert_eq!(
+            (
+                removed.is_err(),
+                queue.file_type().is_symlink(),
+                store.find("ab12").is_some()
+            ),
+            (true, true, true)
+        );
+    }
+
+    /// One that cannot be decoded is set aside, not written over, and the
+    /// queue starts again with the entry.
+    #[test]
+    fn an_undecodable_unsent_queue_is_set_aside() {
+        let store = store("carried-undecodable");
+        let mut m = manifest("ab12", 1);
+        pending_at(&mut m, 90_000, 1_700_000_000);
+        store.write(&m).unwrap();
+        let user = store.user_dir("server-key", "local:0f3a");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(user.join(CARRIED), b"{not json").unwrap();
+        store.remove(&m).unwrap();
+        let aside: Vec<Vec<u8>> = std::fs::read_dir(&user)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.to_string_lossy().contains(".unreadable-"))
+            .map(|p| std::fs::read(p).unwrap())
+            .collect();
+        assert_eq!(
+            (
+                aside,
+                store.carried("server-key", "local:0f3a").unwrap().len()
+            ),
+            (vec![b"{not json".to_vec()], 1)
+        );
+    }
+
+    /// Two queues set aside in one second are both kept, under names of
+    /// their own.
+    #[test]
+    fn two_set_asides_in_one_second_keep_both() {
+        let store = store("set-aside-twice");
+        let path = store.user_dir("server-key", "local:0f3a").join(CARRIED);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for bad in [&b"{one"[..], b"{two"] {
+            std::fs::write(&path, bad).unwrap();
+            let read: Vec<OfflineWatch> = read_json_to_change(&path).unwrap();
+            assert!(read.is_empty());
+        }
+        let mut aside: Vec<Vec<u8>> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.to_string_lossy().contains(".unreadable-"))
+            .map(|p| std::fs::read(p).unwrap())
+            .collect();
+        aside.sort();
+        assert_eq!(aside, [b"{one".to_vec(), b"{two".to_vec()]);
+    }
+
+    /// A manifest whose key, kind or server is not its directory's is not
+    /// read: every write goes where the manifest says, which would be
+    /// another download's directory, or a path outside the downloads.
+    #[test]
+    fn a_manifest_naming_another_place_is_not_read() {
+        let store = store("misplaced");
+        let m = manifest("ab12", 1);
+        store.write(&m).unwrap();
+        let path = store.dir(&m).join(MANIFEST);
+        let read = |field: &str, value: &str| {
+            let mut json = serde_json::to_value(&m).unwrap();
+            json[field] = value.into();
+            std::fs::write(&path, json.to_string()).unwrap();
+            store.find("ab12").map(|m| m.key)
+        };
+        assert_eq!(
+            [
+                read("kind", "episode"),
+                read("server", "another-server"),
+                read("key", "ab12"),
+            ],
+            [None, None, Some("ab12".to_owned())]
+        );
+    }
+
+    /// A new download where another's manifest is there and cannot be
+    /// read, or is a newer build's, is an error, and that manifest is not
+    /// written over: its holds and unsent watches are not lost.
+    #[test]
+    fn a_new_download_does_not_write_over_a_manifest_it_cannot_read() {
+        let store = store("commit-unreadable");
+        let m = manifest("ab12", 1);
+        let path = store.dir(&m).join(MANIFEST);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut newer = serde_json::to_value(&m).unwrap();
+        newer["version"] = (VERSION + 1).into();
+        let newer = newer.to_string();
+        let tried = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            let committed = store.commit_new(m.clone()).is_ok();
+            (committed, std::fs::read(&path).unwrap() == bytes)
+        };
+        assert_eq!(
+            [tried(b"{not json"), tried(newer.as_bytes())],
+            [(false, true), (false, true)]
+        );
+    }
+
+    /// A new download started by two profiles at once: the one written
+    /// first stays, held by both, and the server download the second
+    /// prepared is named, for the server to be told to let it go.
+    #[test]
+    fn a_second_start_of_one_download_names_its_unused_server_download() {
+        let store = store("commit-twice");
+        let mut first = manifest("ab12", 1);
+        first.id = Some("dl-1".into());
+        first.holds = vec![Hold::download("local:0f3a")];
+        store.commit_new(first).unwrap();
+        let mut second = manifest("ab12", 2);
+        second.id = Some("dl-2".into());
+        second.holds = vec![Hold::download("local:bob")];
+        let (kept, unused) = store.commit_new(second).unwrap();
+        assert_eq!(
+            (kept.id, kept.holds.len(), unused),
+            (Some("dl-1".to_owned()), 2, Some("dl-2".to_owned()))
+        );
+    }
+
+    /// A manifest whose key alone is not its directory's name (another
+    /// key, or a path) takes the directory's name as its key: its writes
+    /// go there and nowhere else.
+    #[test]
+    fn a_manifest_under_another_key_takes_its_directory_s() {
+        let store = store("adopted");
+        let m = manifest("ab12", 1);
+        store.write(&m).unwrap();
+        let path = store.dir(&m).join(MANIFEST);
+        let read = |key: &str| {
+            let mut json = serde_json::to_value(&m).unwrap();
+            json["key"] = key.into();
+            std::fs::write(&path, json.to_string()).unwrap();
+            store.find("ab12").map(|m| m.key)
+        };
+        assert_eq!(
+            [read("cd34"), read("/tmp/elsewhere")],
+            [Some("ab12".to_owned()), Some("ab12".to_owned())]
+        );
+    }
+
+    /// The key 0.14.0's film `m` has now, and its directory then.
+    fn migrated(store: &Store, m: &Manifest) -> (String, PathBuf) {
+        let key = key_of(
+            "server-key",
+            EntryKind::Film,
+            &id(),
+            &DownloadSource::Original,
+            &DownloadTracks::All,
+        );
+        let old = store
+            .user_dir("server-key", &m.user_id)
+            .join("film")
+            .join(&m.key);
+        (key, old)
+    }
+
+    /// A migration cut short after its rename, before 0.20.3 wrote the
+    /// new key: the old key in the new place. The download is found
+    /// under the new key, not hidden for ever.
+    #[test]
+    fn a_migration_cut_short_after_its_rename_is_found() {
+        let store = store("migrate-cut-renamed");
+        let mut m = manifest("bbbb", 1);
+        let (key, _) = migrated(&store, &m);
+        let to = store.files_dir("server-key").join("film").join(&key);
+        std::fs::create_dir_all(&to).unwrap();
+        m.holds = vec![Hold::download("local:0f3a")];
+        std::fs::write(to.join(MANIFEST), serde_json::to_vec(&m).unwrap()).unwrap();
+        store.migrate();
+        assert_eq!(
+            store.find(&key).map(|m| (m.key, m.holds)),
+            Some((key, m.holds))
+        );
+    }
+
+    /// A migration cut short with the new key written at the old place,
+    /// before the rename: the next start moves it on.
+    #[test]
+    fn a_migration_cut_short_before_its_rename_moves_on() {
+        let store = store("migrate-cut-written");
+        let mut m = manifest("bbbb", 1);
+        let (key, old) = migrated(&store, &m);
+        m.key.clone_from(&key);
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join(MANIFEST), serde_json::to_vec(&m).unwrap()).unwrap();
+        store.migrate();
+        assert_eq!(
+            (store.find(&key).map(|m| m.key), old.exists()),
+            (Some(key), false)
+        );
+    }
+
+    /// A merge cut short with the other copy moved aside and the merged
+    /// one not yet moved in: the next start moves it in, with both
+    /// profiles' holds, and the copy aside is swept.
+    #[test]
+    fn a_merge_cut_short_between_its_renames_keeps_both_holds() {
+        let store = store("migrate-cut-merge");
+        let mut m = manifest("bbbb", 1);
+        let (key, old) = migrated(&store, &m);
+        m.key.clone_from(&key);
+        m.holds = vec![Hold::download("local:0f3a"), Hold::download("local:bob")];
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join(MANIFEST), serde_json::to_vec(&m).unwrap()).unwrap();
+        let aside = tombstone(&store.files_dir("server-key").join("film").join(&key));
+        std::fs::create_dir_all(&aside).unwrap();
+        store.migrate();
+        store.sweep();
+        assert_eq!(
+            (store.find(&key).map(|m| m.holds), aside.exists()),
+            (Some(m.holds), false)
+        );
+    }
+
+    /// Two 0.14.0 entries of one file merge into the one further along;
+    /// when that write fails, the other is not deleted first: its holds
+    /// and watch are still there to merge at the next start.
+    #[test]
+    #[cfg(unix)]
+    fn a_merge_that_cannot_be_written_deletes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let store = store("migrate-unwritable");
+        // Bob's 0.14.0 entry, not finished.
+        let mut old = manifest("bbbb", 1);
+        old.user_id = "local:bob".into();
+        old.holds = vec![Hold::download("local:bob")];
+        let old_dir = store
+            .user_dir("server-key", "local:bob")
+            .join("film")
+            .join("bbbb");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::write(old_dir.join(MANIFEST), serde_json::to_vec(&old).unwrap()).unwrap();
+        // Alice's, at the new layout already, finished: further along.
+        let mut there = manifest(
+            &key_of(
+                "server-key",
+                EntryKind::Film,
+                &id(),
+                &DownloadSource::Original,
+                &DownloadTracks::All,
+            ),
+            1,
+        );
+        there.phase = DownloadPhase::Done;
+        store.write(&there).unwrap();
+        let to = store.dir(&there);
+        std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Where permissions do not stop a write (root), there is no
+        // failure to see.
+        let writable = std::fs::write(to.join("probe"), b"").is_ok();
+        store.migrate();
+        std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if writable {
+            return;
+        }
+        assert_eq!(
+            read_manifest(&old_dir.join(MANIFEST))
+                .unwrap()
+                .map(|m| m.holds),
+            Some(vec![Hold::download("local:bob")])
+        );
+    }
+
+    /// Set `path`'s time, and its entries', to `age` ago.
+    fn age(path: &Path, age: std::time::Duration) {
+        let then = std::time::SystemTime::now() - age;
+        for entry in std::fs::read_dir(path).unwrap() {
+            let file = std::fs::File::options()
+                .write(true)
+                .open(entry.unwrap().path())
+                .unwrap();
+            file.set_modified(then).unwrap();
+        }
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(then)
+            .unwrap();
+    }
+
+    /// Another client's directory of listening parts (another process's,
+    /// its lock of an older SDK there and free) written to an hour ago is
+    /// a client's still open, and a sweep leaves it; one untouched for
+    /// two days, and an older SDK's loose parts, go.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_sweep_leaves_a_live_client_s_parts_and_takes_a_stale_one_s() {
+        let mine = store("listening-sweep");
+        let root = mine.root().join(LISTENING_PARTS);
+        let live = root.join("1-live");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join(".lock"), b"").unwrap();
+        std::fs::write(live.join("track.part"), b"live").unwrap();
+        age(&live, std::time::Duration::from_secs(60 * 60));
+        let stale = root.join("2-stale");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("track.part"), b"gone").unwrap();
+        age(&stale, 2 * STALE_PARTS);
+        let loose = root.join("old.part");
+        std::fs::write(&loose, b"old").unwrap();
+        mine.sweep_listening().unwrap();
+        assert_eq!(
+            (
+                live.join("track.part").exists(),
+                stale.exists(),
+                loose.exists()
+            ),
+            (true, false, false)
+        );
+    }
+
+    /// This process's own directory is never swept by it, however long
+    /// untouched (a track paused for days); one another client swept is
+    /// made again at the next track.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_process_never_sweeps_its_own_listening_parts() {
+        let mine = store("listening-own");
+        let parts = mine.listening_parts().await.unwrap();
+        std::fs::write(parts.join("track.part"), b"paused").unwrap();
+        age(&parts, 2 * STALE_PARTS);
+        Store::new(mine.root().to_path_buf())
+            .sweep_listening()
+            .unwrap();
+        let kept = parts.join("track.part").exists();
+        std::fs::remove_dir_all(&parts).unwrap();
+        let again = mine.listening_parts().await.unwrap();
+        assert_eq!((kept, again == parts, again.is_dir()), (true, true, true));
     }
 
     /// What the downloads take is every file's bytes, however deep.

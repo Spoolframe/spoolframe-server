@@ -45,6 +45,10 @@ struct Backend {
     trace: Option<Box<dyn Fn() -> Option<sdk::TraceParent> + Send + Sync>>,
     /// What `trace` answered as each start and seek was sent.
     traced: Mutex<Vec<(&'static str, Option<String>)>>,
+    /// Progress reports wait on this: the link is slow.
+    progress_held: tokio::sync::Mutex<()>,
+    /// Progress reports fail: the link is down.
+    progress_fails: std::sync::atomic::AtomicBool,
 }
 
 impl Backend {
@@ -166,6 +170,13 @@ impl PlaybackBackend for Backend {
         })
     }
     async fn progress(&self, _: &PlaybackHandle, position: Duration) -> Result<(), SdkError> {
+        drop(self.progress_held.lock().await);
+        if self
+            .progress_fails
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(SdkError::TimedOut("progress".into()));
+        }
         self.progress.lock().unwrap().push(position);
         Ok(())
     }
@@ -430,6 +441,36 @@ async fn a_finished_playback_reports_where_it_ended_and_reads_no_more() {
     );
 }
 
+/// A `finish` the app stops waiting for, whose position then fails to
+/// save, leaves the playback to a retry of `finish`, which saves it: the
+/// retry is not told the playback expired.
+#[tokio::test]
+async fn a_finish_given_up_on_can_be_retried() {
+    let backend = Arc::new(Backend::default());
+    let playback = playing(backend.clone(), snapshot());
+    backend
+        .progress_fails
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let held = backend.progress_held.lock().await;
+    let first = tokio::time::timeout(
+        Duration::from_millis(100),
+        playback.finish(Duration::from_secs(42)),
+    )
+    .await;
+    assert!(first.is_err(), "given up on while it reports");
+    drop(held);
+    // The SDK's own finish goes on, and fails to save.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    backend
+        .progress_fails
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let again = playback.finish(Duration::from_secs(42)).await;
+    assert_eq!(
+        (again, backend.progress.lock().unwrap().last().copied()),
+        (Ok(()), Some(Duration::from_secs(42)))
+    );
+}
+
 #[tokio::test]
 async fn a_flush_sends_the_position_reported_last() {
     let backend = Arc::new(Backend::default());
@@ -443,6 +484,54 @@ async fn a_flush_sends_the_position_reported_last() {
     assert_eq!(
         backend.progress.lock().unwrap().last().copied(),
         Some(Duration::from_secs(3))
+    );
+}
+
+/// `progress` once it has `position`, waiting up to 5 s for the
+/// playback's own timer to send it. On a paused clock, which moves on
+/// only while every task waits: the wait is the timer's, not the
+/// machine's load.
+async fn reported(backend: &Backend, position: Duration) -> Vec<Duration> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let progress = backend.progress.lock().unwrap().clone();
+        if progress.contains(&position) || tokio::time::Instant::now() > deadline {
+            return progress;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A pause is reported at once, with no `flush`: the player said it
+/// paused, not only where it is.
+#[tokio::test(start_paused = true)]
+async fn a_pause_is_reported_at_once() {
+    let backend = Arc::new(Backend::default());
+    let playback = playing(backend.clone(), snapshot());
+    playback
+        .set_state(sdk::PlayerState::Playing {
+            pos: Duration::from_secs(40),
+        })
+        .unwrap();
+    playback
+        .set_state(sdk::PlayerState::Paused {
+            pos: Duration::from_secs(42),
+        })
+        .unwrap();
+    let progress = reported(&backend, Duration::from_secs(42)).await;
+    assert_eq!(progress.last(), Some(&Duration::from_secs(42)));
+}
+
+/// A finished playback's state is refused, as its positions are.
+#[tokio::test]
+async fn a_finished_playback_takes_no_state() {
+    let playback = playing(Arc::new(Backend::default()), snapshot());
+    playback.finish(Duration::from_secs(42)).await.unwrap();
+    assert_eq!(
+        playback.set_state(sdk::PlayerState::Paused {
+            pos: Duration::from_secs(43),
+        }),
+        Err(SpoolError::PlaybackExpired)
     );
 }
 

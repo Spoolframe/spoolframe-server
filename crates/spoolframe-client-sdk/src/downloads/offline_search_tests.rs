@@ -73,7 +73,7 @@ impl Device {
         };
         let mut m = Store::manifest(
             kind,
-            format!("{user}-{}", item.id()).replace(':', "-"),
+            super::super::store::key_hash(&[&format!("{user}-{}", item.id())]),
             "server".into(),
             user.into(),
             user.into(),
@@ -94,7 +94,7 @@ impl Device {
     fn track(&self, track: Item, album: Option<Item>, artist: Option<Item>) {
         let mut m = Store::manifest(
             EntryKind::Track,
-            format!("track-{}", track.id()).replace(':', "-"),
+            super::super::store::key_hash(&[&format!("track-{}", track.id())]),
             "server".into(),
             "user".into(),
             "user".into(),
@@ -128,7 +128,7 @@ impl Device {
     fn film_elsewhere(&self, user: &str, key: &str, title: &str) {
         let mut m = Store::manifest(
             EntryKind::Film,
-            format!("{user}-elsewhere-{key}"),
+            super::super::store::key_hash(&[&format!("{user}-elsewhere-{key}")]),
             "server".into(),
             user.into(),
             user.into(),

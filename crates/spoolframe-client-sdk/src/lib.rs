@@ -108,7 +108,7 @@ pub use downloads::{
 };
 pub use downloads::{
     DownloadEvent, DownloadPhase, DownloadSpace, Downloads, LocalArtwork, LocalDownload,
-    LocalWatch, RunCancel, RunEnd, SyncedWatch, WATCHED_NEAR_END,
+    LocalWatch, RunCancel, RunEnd, ShownDownloadEvents, SyncedWatch, WATCHED_NEAR_END,
 };
 // Music offline, and its wire types.
 pub use dns_discovery::{DomainLookup, TxtError, TxtLookup};

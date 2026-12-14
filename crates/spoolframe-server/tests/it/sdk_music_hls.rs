@@ -18,7 +18,7 @@ use spoolframe_test_dir::TestDir;
 use spoolframe_types::{AudioCodec, Container, Delivery};
 
 use crate::music_downloads::{track_file, track_id};
-use crate::sdk_music::{alice, eventually, marks, music_server, offline, options};
+use crate::sdk_music::{alice, eventually, listening_parts, marks, music_server, offline, options};
 use crate::support::{TestServer, pinned_sdk_client};
 
 /// The iPhone: FLAC only in an MP4, over HLS, as AVPlayer plays it.
@@ -209,11 +209,7 @@ async fn an_hls_play_that_skipped_a_segment_keeps_nothing() {
     let (bridge, addr) = bridge().await;
     let play = open(&session, &bridge, &addr, "32").await;
     let (init, segments) = playlists(&play).await;
-    let parts = || {
-        std::fs::read_dir(dir.join("listening"))
-            .map(|d| d.count())
-            .unwrap_or(0)
-    };
+    let parts = || listening_parts(&dir);
     get(&format!("{}/{init}", play.base)).await;
     get(&format!("{}/{}", play.base, segments[0])).await;
     // What it read so far is being kept, in a part.

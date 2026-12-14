@@ -76,6 +76,18 @@ async fn a_position_after_marking_watched_keeps_the_mark() {
     );
 }
 
+/// Two changes in one second are a second apart as kept and sent: the
+/// server, which keeps only what is newer than it has, takes the second
+/// after the first reached it, rather than refusing it as no newer.
+#[tokio::test]
+async fn a_second_change_in_the_same_second_is_later() {
+    let (shared, key) = downloaded("same-second", false);
+    let first = record(&shared, &key, WatchChange::Position(10 * MINUTE)).await;
+    let second = record(&shared, &key, WatchChange::Watched(false)).await;
+    let at = |w: &LocalWatch| spoolframe_types::serde_time::unix_seconds::to_wire(w.at);
+    assert!(at(&second) > at(&first));
+}
+
 #[tokio::test]
 async fn marking_watched_keeps_where_it_got_to() {
     let (shared, key) = downloaded("keeps-place", false);

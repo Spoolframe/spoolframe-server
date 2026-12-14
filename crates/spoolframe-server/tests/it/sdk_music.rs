@@ -115,6 +115,29 @@ pub(crate) async fn eventually(limit: Duration, mut check: impl FnMut() -> bool)
     }
 }
 
+/// How many tracks are being kept as they play, in the downloads at
+/// `dir`: the parts under `listening`. Each client writes its parts in a
+/// directory of its own there, kept while it is open, so the directory
+/// is not a part.
+pub(crate) fn listening_parts(dir: &Path) -> usize {
+    let Ok(clients) = std::fs::read_dir(dir.join("listening")) else {
+        return 0;
+    };
+    clients
+        .flatten()
+        .map(|entry| match entry.file_type() {
+            Ok(t) if t.is_dir() => std::fs::read_dir(entry.path()).map_or(0, |parts| {
+                parts
+                    .flatten()
+                    .filter(|p| p.path().extension().is_some_and(|e| e == "part"))
+                    .count()
+            }),
+            // One an older SDK wrote straight into `listening`.
+            _ => 1,
+        })
+        .sum()
+}
+
 /// The tracks of `music`, by key, with their marks.
 pub(crate) fn marks(music: &OfflineMusic) -> Vec<(String, OfflineMark)> {
     let mut marks: Vec<(String, OfflineMark)> = music
@@ -246,10 +269,7 @@ async fn a_track_played_to_the_end_is_kept_and_one_skipped_leaves_no_part() {
     // whole if its read ahead had finished: settled once no part is left
     // and the cache is what is listed.
     let settled = eventually(Duration::from_secs(10), || {
-        let parts = std::fs::read_dir(dir.join("listening"))
-            .map(|d| d.count())
-            .unwrap_or(0);
-        parts == 0
+        listening_parts(&dir) == 0
             && client.downloads().cache().used == listed(&offline(&client, &server, &user_id))
     })
     .await;

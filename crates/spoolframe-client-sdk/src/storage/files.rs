@@ -22,23 +22,91 @@ static WRITES: AtomicU64 = AtomicU64::new(0);
     reason = "called only on a blocking thread: inside spawn_blocking (the downloads' on_disk and writing, Bridge's for FileStorage), or on the offline-db thread (playlist covers)"
 )]
 pub fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let temporary = temporary(path, bytes)?;
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    sync_dir(parent(path))
+}
+
+/// [`write`], only if there is no file at `path`: `false`, and nothing
+/// written, if there is one. Atomic between processes (a link, which
+/// fails on a name taken); where the filesystem has no links, a file
+/// made in the instant between the look and the rename is written over.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only inside spawn_blocking (the downloads' writing)"
+)]
+pub fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
+    let temporary = temporary(path, bytes)?;
+    let linked = match fs::hard_link(&temporary, path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(_) => match fs::symlink_metadata(path) {
+            Ok(_) => Ok(false),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                fs::rename(&temporary, path).map(|()| true)
+            }
+            Err(e) => Err(e),
+        },
+    };
+    let _ = fs::remove_file(&temporary);
+    let linked = linked?;
+    if linked {
+        sync_dir(parent(path))?;
+    }
+    Ok(linked)
+}
+
+/// [`write`], only if `path` still holds `expected`: `false`, and nothing
+/// written, if another writer (another process on the same directory)
+/// changed it since it was read. Compared just before the rename: a write
+/// in the instant between is written over.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only inside spawn_blocking (the downloads' writing)"
+)]
+pub fn replace_if(path: &Path, expected: &[u8], bytes: &[u8]) -> std::io::Result<bool> {
+    let temporary = temporary(path, bytes)?;
+    let replaced = match fs::read(path) {
+        Ok(now) if now == expected => fs::rename(&temporary, path).map(|()| true),
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    };
+    if !matches!(replaced, Ok(true)) {
+        let _ = fs::remove_file(&temporary);
+    }
+    let replaced = replaced?;
+    if replaced {
+        sync_dir(parent(path))?;
+    }
+    Ok(replaced)
+}
+
+/// `bytes` written and synced to a temporary file of this process's
+/// beside `path`, its directory made if it is not there.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only by write, write_new and replace_if, on a blocking thread"
+)]
+fn temporary(path: &Path, bytes: &[u8]) -> std::io::Result<std::path::PathBuf> {
     let dir = parent(path);
     fs::create_dir_all(dir)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let n = WRITES.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let temporary = dir.join(format!(".{name}.{pid}.{n}.tmp"));
-    let written = fs::File::create(&temporary)
-        .and_then(|mut file| {
-            file.write_all(bytes)?;
-            file.sync_all()
-        })
-        .and_then(|()| fs::rename(&temporary, path));
+    let written = fs::File::create(&temporary).and_then(|mut file| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    });
     if let Err(error) = written {
         let _ = fs::remove_file(&temporary);
         return Err(error);
     }
-    sync_dir(dir)
+    Ok(temporary)
 }
 
 /// Remove `path`, made durable before it returns; one not there is fine.
@@ -125,6 +193,46 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         dir
+    }
+
+    /// A file written only where there is none is not written over one
+    /// another writer made first.
+    #[test]
+    fn write_new_keeps_a_file_there() {
+        let dir = scratch("write-new");
+        let path = dir.join("manifest.json");
+        let first = write_new(&path, b"first").unwrap();
+        let second = write_new(&path, b"second").unwrap();
+        assert_eq!(
+            (first, second, fs::read(&path).unwrap(), names(&dir)),
+            (
+                true,
+                false,
+                b"first".to_vec(),
+                vec!["manifest.json".to_owned()]
+            )
+        );
+    }
+
+    /// A file replaced only if it is as read is not replaced once another
+    /// writer changed it.
+    #[test]
+    fn replace_if_keeps_another_writer_s_change() {
+        let dir = scratch("replace-if");
+        let path = dir.join("manifest.json");
+        write(&path, b"read").unwrap();
+        write(&path, b"theirs").unwrap();
+        let replaced = replace_if(&path, b"read", b"mine").unwrap();
+        let again = replace_if(&path, b"theirs", b"mine").unwrap();
+        assert_eq!(
+            (replaced, again, fs::read(&path).unwrap(), names(&dir)),
+            (
+                false,
+                true,
+                b"mine".to_vec(),
+                vec!["manifest.json".to_owned()]
+            )
+        );
     }
 
     fn names(dir: &Path) -> Vec<String> {

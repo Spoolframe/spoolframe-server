@@ -123,7 +123,11 @@ update as one stream, for a banner: `Connection { state }` (a
 sessions there are ended), or `UpdateRequired { who }` (the app and the
 server speak different protocol revisions; the link stopped dialling).
 A sign-out comes before the state it left. `current()` is the state when
-the watch began. `state(endpoint_id)` and `signed_out(endpoint_id)` are
+the watch began. `ServerRestarting { attempt }` is a state of its own:
+the server said it was shutting down, and the SDK is dialling it again.
+Show "Server is restarting…" there, not a connection error; it becomes
+`Connected` when the server is back, or `Reconnecting` if it stays away
+for minutes. `state(endpoint_id)` and `signed_out(endpoint_id)` are
 the two halves alone.
 
 A foreign task's cancellation does not reach the Rust future. Calls that
@@ -149,6 +153,18 @@ for a subtitle that comes as a file (waited for up to 30 s while the
 server reads it as text); `finish(position)` or `stop` at the end, and
 dropping it closes it. `info()` is how it plays now: its plan, the
 tracks the server chose, its markers and its running time.
+
+`set_state(Playing { pos } | Paused { pos })` can take the place of
+`report_position` and `flush`: call it on play, pause and seek and from
+the ticks. A pause is reported at once, and a paused playback every
+60 s, so the server does not end it. A playback that `set_state` says
+is playing follows its server's connection: when a new connection
+replaces a lost one, it reports where the viewer is. If the server
+still holds it, nothing changes. If the server ended it (it restarted),
+it starts again where the viewer was, under a new handle
+(`PlaybackResumed` for the old reader). If an admin stopped it, it is
+over. A paired server's item does not do this; it starts again at its
+next use, as before.
 
 A seek is told around the player's own: `seek_started(target)` as it
 begins (the app's scrubber or a seek it asked of the player), and

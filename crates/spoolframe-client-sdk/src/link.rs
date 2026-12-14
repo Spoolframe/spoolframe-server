@@ -3,7 +3,9 @@
 //! A link holds a server's current connection and its state. Once
 //! connected, a supervisor task watches the connection; when it is lost,
 //! or the server says it is shutting down, it dials the pinned key again
-//! with backoff. Sessions live on the server and are bound to this
+//! with backoff. After a shutdown notice the state says the server is
+//! restarting ([`ConnectionState::ServerRestarting`]), not only that the
+//! connection was lost. Sessions live on the server and are bound to this
 //! device's key, not to a connection, so they keep working afterwards.
 //!
 //! A connection can also die without closing: the app was suspended and
@@ -26,6 +28,7 @@ use crate::link_meter::LinkMeter;
 use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tracing::Instrument as _;
@@ -40,7 +43,7 @@ use spoolframe_protocol::{Event, ServerInfo, SessionId};
 use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 
-use crate::client::{Client, Inner};
+use crate::client::{Client, DialHints, Inner};
 use crate::connection::{ServerConnection, closed_by_server, replaced};
 use crate::error::SdkError;
 
@@ -54,6 +57,16 @@ const MAX_RETRY: Duration = Duration::from_secs(5 * 60);
 /// How far each wait is moved at random, either way, as a share of it:
 /// devices that lost a server together do not all dial it in step.
 const JITTER: f64 = 0.2;
+/// The longest a call fails at once after a first dial failed
+/// ([`Link::held_back`]). Shorter than [`MAX_RETRY`]: nothing dials such a
+/// server in the background, so only a call finds it back.
+const FIRST_DIAL_HOLD_MAX: Duration = Duration::from_secs(30);
+/// How long after a server's shutdown notice its redials are shown as
+/// [`ConnectionState::ServerRestarting`]: about when the waits between
+/// them reach [`MAX_RETRY`] (250 ms doubled 11 times, some 8.5 minutes).
+/// Measured in time, not dials: a call that hurries a redial does not cut
+/// it short.
+const RESTARTING_FOR: Duration = Duration::from_secs(510);
 /// How long a call waits for a reconnect before it fails.
 pub(crate) const CALL_WAIT: Duration = Duration::from_secs(10);
 /// How much longer than its `Ping` a call waits for a [`Link::check`]:
@@ -61,8 +74,12 @@ pub(crate) const CALL_WAIT: Duration = Duration::from_secs(10);
 const CHECK_MARGIN: Duration = Duration::from_millis(500);
 
 /// Where a server's connection stands, for the app to show.
+///
+/// `#[non_exhaustive]`: a later SDK may say more, so a `match` on it in
+/// Rust needs a `_` arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[non_exhaustive]
 pub enum ConnectionState {
     /// Not connected, and not trying to be.
     Disconnected,
@@ -71,6 +88,18 @@ pub enum ConnectionState {
     Connected,
     /// The connection was lost; dialling again, `attempt` from 1.
     Reconnecting {
+        attempt: u32,
+    },
+    /// The server said it is shutting down, as it does when it stops or
+    /// restarts, and its connection went; dialling again, with `attempt`
+    /// from 1. Show "Server is restarting…" here, not an error. It is
+    /// `Connected` once the server is back, as after `Reconnecting`.
+    /// Should the server stay away for about 8.5 minutes (when the SDK
+    /// waits five minutes between dials, as for any server that stays
+    /// unreachable), it is `Reconnecting` from then on; should a dial fail
+    /// in a way dialling again cannot fix, `Disconnected`
+    /// ([`StateWatch::stopped`]).
+    ServerRestarting {
         attempt: u32,
     },
 }
@@ -133,6 +162,9 @@ pub(crate) struct Status {
     /// Set only with [`ConnectionState::Disconnected`].
     pub(crate) stopped: Option<SdkError>,
     pub(crate) sign_outs: u64,
+    /// How many connections were opened: one more than before is a new
+    /// one, in place of a connection lost ([`StateWatch::connected_after`]).
+    pub(crate) connects: u64,
 }
 
 /// Changes of one server's [`ConnectionState`].
@@ -172,9 +204,28 @@ impl StateWatch {
     /// next call dials once, and fails the same way until the cause is
     /// fixed. Every other failure (the server is unreachable, it did not
     /// answer in time) is dialled again with backoff, as
-    /// [`ConnectionState::Reconnecting`].
+    /// [`ConnectionState::Reconnecting`] or
+    /// [`ConnectionState::ServerRestarting`].
     pub fn stopped(&self) -> Option<SdkError> {
         self.0.borrow().stopped.clone()
+    }
+
+    /// How many connections the link has opened so far.
+    pub(crate) fn connects(&self) -> u64 {
+        self.0.borrow().connects
+    }
+
+    /// Returns once the link is connected on a connection opened after
+    /// the `seen`th, with how many it opened by then: the connection was
+    /// lost and another one opened, however quickly. `None` once the
+    /// client is gone.
+    pub(crate) async fn connected_after(&mut self, seen: u64) -> Option<u64> {
+        let status = self
+            .0
+            .wait_for(|s| s.state == ConnectionState::Connected && s.connects > seen)
+            .await
+            .ok()?;
+        Some(status.connects)
     }
 
     /// The whole status this watches, sign-outs too.
@@ -223,6 +274,13 @@ pub(crate) struct Link {
     supervisor: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Cuts the supervisor's wait between dials short ([`Link::hurry`]).
     hurry: tokio::sync::Notify,
+    /// The first dials that failed in a row with no supervisor yet, and
+    /// how long calls wait before the next ([`Link::held_back`]).
+    first_dials: Mutex<Option<Failed>>,
+    /// One more on each [`Link::dial_now`]: a first dial that failed
+    /// under an older count holds no call back, even one that was on the
+    /// way as the app asked.
+    wakes: AtomicU64,
     /// [`Link::close`]d: the client dropped it (the server was forgotten,
     /// or its relays changed). A dial on the way when it closed keeps
     /// nothing, and no supervisor starts or goes on. A watch, so the
@@ -255,6 +313,7 @@ impl Link {
                 state: ConnectionState::Disconnected,
                 stopped: None,
                 sign_outs: 0,
+                connects: 0,
             }),
             ended: Mutex::default(),
             current: Mutex::default(),
@@ -262,6 +321,8 @@ impl Link {
             dialing: tokio::sync::Mutex::default(),
             supervisor: Mutex::default(),
             hurry: tokio::sync::Notify::new(),
+            first_dials: Mutex::default(),
+            wakes: AtomicU64::new(0),
             closed: watch::Sender::new(false),
             meter: Arc::default(),
             checks: watch::Sender::new(0),
@@ -327,11 +388,26 @@ impl Link {
     }
 
     fn set(&self, conn: Option<Arc<ServerConnection>>, state: ConnectionState) {
+        let opened = conn.is_some();
         if let Some(conn) = &conn {
             *self.info.lock() = Some(conn.info.clone());
         }
         *self.current.lock() = conn;
-        self.show(state);
+        self.state.send_modify(|s| {
+            s.state = state;
+            s.stopped = None;
+            s.connects += u64::from(opened);
+        });
+    }
+
+    /// As a new connection opened, for a test with no server.
+    #[cfg(test)]
+    pub(crate) fn connected_anew(&self) {
+        self.state.send_modify(|s| {
+            s.state = ConnectionState::Connected;
+            s.stopped = None;
+            s.connects += 1;
+        });
     }
 
     /// Say `state`, with no reason to have stopped.
@@ -417,6 +493,16 @@ impl Link {
         if self.is_closed() {
             return Err(self.closed_error());
         }
+        // Taken before the dial: an address heard or given while it is on
+        // the way, or the app's `resume`, is not held back by its failure.
+        let asked = Asked {
+            wake: self.wakes.load(Ordering::Acquire),
+            hints: client.dial_hints(self.id),
+        };
+        if let Some(error) = self.held_back(&asked) {
+            path("held_back");
+            return Err(error);
+        }
         self.show(ConnectionState::Connecting);
         path("dialed");
         match client
@@ -435,6 +521,7 @@ impl Link {
                     conn.conn.close(0u32.into(), b"closed");
                     return Err(self.closed_error());
                 }
+                self.first_dials.lock().take();
                 self.set(Some(conn.clone()), ConnectionState::Connected);
                 // A link that replaced one (new addresses, relays) dials
                 // here, not in the supervisor: what the cache kept of the
@@ -448,14 +535,52 @@ impl Link {
                 Ok(conn)
             }
             Err(e) if gives_up(&e) => {
+                self.first_dials.lock().take();
                 self.stop(e.clone());
                 Err(e)
             }
+            Err(e) if e.is_transport() => {
+                self.first_dial_failed(e.clone(), asked);
+                self.show(ConnectionState::Disconnected);
+                Err(e)
+            }
+            // Not the network (storage, the protocol): the next call
+            // tries again at once, as before.
             Err(e) => {
+                self.first_dials.lock().take();
                 self.show(ConnectionState::Disconnected);
                 Err(e)
             }
         }
+    }
+
+    /// A first dial `asked` so failed with `error`, one of the network's:
+    /// the next waits as the supervisor's do ([`Backoff`]), from now, for
+    /// at most [`FIRST_DIAL_HOLD_MAX`].
+    fn first_dial_failed(&self, error: SdkError, asked: Asked) {
+        let mut failed = self.first_dials.lock();
+        let mut backoff = failed.take().map(|f| f.backoff).unwrap_or_default();
+        let until = tokio::time::Instant::now() + backoff.next_wait().min(FIRST_DIAL_HOLD_MAX);
+        *failed = Some(Failed {
+            backoff,
+            until,
+            error,
+            asked,
+        });
+    }
+
+    /// The error of the first dial that failed last, while the wait after
+    /// it lasts: a call then fails at once with it, rather than dial a
+    /// server that was just found down. `None` once the wait is over, the
+    /// app asked for the server since ([`Link::dial_now`]), or the server
+    /// is dialled differently now than then (`asked`: an address heard on
+    /// the LAN, given, or an invite's).
+    fn held_back(&self, asked: &Asked) -> Option<SdkError> {
+        self.first_dials
+            .lock()
+            .as_ref()
+            .filter(|f| &f.asked == asked && tokio::time::Instant::now() < f.until)
+            .map(|f| f.error.clone())
     }
 
     /// A call, or the app coming back, wants this server now: should the
@@ -463,7 +588,16 @@ impl Link {
     /// sleeping out a wait of up to [`MAX_RETRY`]. Should it be dialling,
     /// it dials again at once if that one fails.
     pub(crate) fn hurry(&self) {
+        self.dial_now();
         self.hurry.notify_one();
+    }
+
+    /// The app wants this server now: a call dials at once, though a
+    /// first dial failed a moment ago, or fails while this is asked
+    /// ([`Link::held_back`]). The waits after a failure still grow: a
+    /// server down stays down.
+    pub(crate) fn dial_now(&self) {
+        self.wakes.fetch_add(1, Ordering::AcqRel);
     }
 
     fn is_closed(&self) -> bool {
@@ -580,7 +714,7 @@ async fn supervise(link: Arc<Link>, client: Weak<Inner>, mut conn: Arc<ServerCon
         if link.is_closed() {
             return;
         }
-        until_lost(&link, &conn, &client).await;
+        let lost = until_lost(&link, &conn, &client).await;
         if link.is_closed() {
             return;
         }
@@ -615,8 +749,13 @@ async fn supervise(link: Arc<Link>, client: Weak<Inner>, mut conn: Arc<ServerCon
                 return;
             }
         }
-        tracing::info!(server = %link.id, "connection lost; reconnecting");
-        let dialled = redial(&link, || {
+        match lost {
+            Lost::Restarting => {
+                tracing::info!(server = %link.id, "the server is shutting down; reconnecting");
+            }
+            Lost::Closed => tracing::info!(server = %link.id, "connection lost; reconnecting"),
+        }
+        let dialled = redial(&link, lost, || {
             let client = client.upgrade();
             let id = link.id;
             async move { Some((Client { inner: client? }).dial(id).await) }
@@ -685,22 +824,42 @@ fn caught_up(client: &Weak<Inner>, id: EndpointId, conn: &ServerConnection) {
     }
 }
 
+/// How a watched connection ended, from [`until_lost`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lost {
+    /// It closed, or the link did.
+    Closed,
+    /// The server said it is shutting down: it is about to close it.
+    Restarting,
+}
+
 /// Dial with `dial` until it connects, waiting longer after each failure
 /// ([`Backoff`]): the connection and the attempt it took. `None` when the
 /// client is gone (`dial` gives `None`), or when the SDK gave up on an
 /// error dialling again would not fix: then the link is `Disconnected`,
 /// and says why ([`StateWatch::stopped`]).
-async fn redial<T, Fut>(link: &Link, mut dial: impl FnMut() -> Fut) -> Option<(T, u32)>
+///
+/// Each attempt is `Reconnecting`; after a server that said it is
+/// restarting, `ServerRestarting` for [`RESTARTING_FOR`] from the notice:
+/// from then on it is dialled as any server that stays unreachable, and
+/// shown as one.
+async fn redial<T, Fut>(link: &Link, lost: Lost, mut dial: impl FnMut() -> Fut) -> Option<(T, u32)>
 where
     Fut: Future<Output = Option<Result<T, SdkError>>>,
 {
     let mut backoff = Backoff::default();
     let mut attempt = 1;
+    let since = tokio::time::Instant::now();
     loop {
         if link.is_closed() {
             return None;
         }
-        link.set(None, ConnectionState::Reconnecting { attempt });
+        let state = if lost == Lost::Restarting && since.elapsed() < RESTARTING_FOR {
+            ConnectionState::ServerRestarting { attempt }
+        } else {
+            ConnectionState::Reconnecting { attempt }
+        };
+        link.set(None, state);
         match dial().await? {
             Ok(conn) => return Some((conn, attempt)),
             Err(e) if gives_up(&e) => {
@@ -743,6 +902,26 @@ pub(crate) fn gives_up(error: &SdkError) -> bool {
             // The device's newer connection is the current one.
             | SdkError::ConnectionReplaced
     )
+}
+
+/// The first dials that failed in a row, for [`Link::held_back`].
+#[derive(Debug)]
+struct Failed {
+    backoff: Backoff,
+    /// No call dials before this.
+    until: tokio::time::Instant,
+    /// What the last one failed with.
+    error: SdkError,
+    /// How the last one was asked for.
+    asked: Asked,
+}
+
+/// How a first dial was asked for: what the app had asked of the link
+/// ([`Link::dial_now`]) and where the server was to be found.
+#[derive(Debug, PartialEq, Eq)]
+struct Asked {
+    wake: u64,
+    hints: DialHints,
 }
 
 /// The waits between dials: [`FIRST_RETRY`], doubling up to [`MAX_RETRY`],
@@ -793,7 +972,8 @@ async fn signed_out(link: &Link, client: &Weak<Inner>) {
 }
 
 /// Returns when `conn` closes, the server says it is shutting down (then
-/// it is about to close, and dialling can start), or the link is closed.
+/// it is about to close, and dialling can start: [`Lost::Restarting`]),
+/// or the link is closed.
 /// Meanwhile the server's other events on it are applied. Its addresses,
 /// pushed once the device is signed in and when they change,
 /// replace those it told before.
@@ -807,17 +987,18 @@ async fn signed_out(link: &Link, client: &Weak<Inner>) {
 /// the events stream is open, not before: a change the server sent
 /// between the catch-up's re-reads and the stream's opening would be
 /// heard by nobody, and its entry left fresh though it changed.
-async fn until_lost(link: &Link, server: &ServerConnection, client: &Weak<Inner>) {
+async fn until_lost(link: &Link, server: &ServerConnection, client: &Weak<Inner>) -> Lost {
     let conn = &server.conn;
     let stop = async {
         tokio::select! {
             _ = conn.closed() => {}
             () = link.closing() => {}
         }
+        Lost::Closed
     };
     tokio::pin!(stop);
     let mut recv = tokio::select! {
-        () = &mut stop => return,
+        lost = &mut stop => return lost,
         recv = events(conn) => match recv {
             Some(recv) => recv,
             None => {
@@ -829,16 +1010,38 @@ async fn until_lost(link: &Link, server: &ServerConnection, client: &Weak<Inner>
     };
     caught_up(client, link.id, server);
     loop {
-        let event = tokio::select! {
-            () = &mut stop => return,
-            event = read_frame::<_, Event>(&mut recv) => event,
+        let closed = async {
+            conn.closed().await;
+        };
+        let Some(event) =
+            next_event(link.closing(), read_frame::<_, Event>(&mut recv), closed).await
+        else {
+            return Lost::Closed;
         };
         let Ok(event) = event else {
             return stop.await;
         };
         if apply(event, link.id, client).await.is_break() {
-            return;
+            return Lost::Restarting;
         }
+    }
+}
+
+/// The next event read (`event`), or `None` once the link is `closing` or
+/// the connection `closed`. In that order when more than one is ready: a
+/// client that closes stops at once, and a `ShuttingDown` notice already
+/// received is read though the connection closed right after it, so the
+/// server is shown restarting, not only lost.
+async fn next_event<E>(
+    closing: impl Future<Output = ()>,
+    event: impl Future<Output = E>,
+    closed: impl Future<Output = ()>,
+) -> Option<E> {
+    tokio::select! {
+        biased;
+        () = closing => None,
+        event = event => Some(event),
+        () = closed => None,
     }
 }
 
@@ -1086,7 +1289,7 @@ mod tests {
     /// `succeed_at`th, which connects.
     async fn dials(link: &Link, error: SdkError, succeed_at: usize) -> Vec<tokio::time::Instant> {
         let made = Mutex::new(Vec::new());
-        redial(link, || {
+        redial(link, Lost::Closed, || {
             let n = {
                 let mut made = made.lock();
                 made.push(tokio::time::Instant::now());
@@ -1140,7 +1343,7 @@ mod tests {
         let supervisor = tokio::spawn({
             let (link, up, made) = (link.clone(), up.clone(), made.clone());
             async move {
-                redial(&link, || {
+                redial(&link, Lost::Closed, || {
                     made.lock().push(tokio::time::Instant::now());
                     let up = up.load(Ordering::SeqCst);
                     async move {
@@ -1225,6 +1428,158 @@ mod tests {
             assert_eq!(watch.current(), ConnectionState::Disconnected, "{error:?}");
             assert_eq!(watch.stopped(), Some(error));
         }
+    }
+
+    /// When each of the dials after a connection `lost` so was made, from
+    /// the first, and the state it was made in; failing until the
+    /// `succeed_at`th. `hurried`: each failure hurries the next dial, as
+    /// a call does.
+    async fn shown(
+        lost: Lost,
+        succeed_at: usize,
+        hurried: bool,
+    ) -> Vec<(Duration, ConnectionState)> {
+        let link = link();
+        let shown = Mutex::new(Vec::new());
+        let began = tokio::time::Instant::now();
+        redial(&link, lost, || {
+            let n = {
+                let mut shown = shown.lock();
+                shown.push((began.elapsed(), link.watch().current()));
+                shown.len()
+            };
+            if hurried {
+                link.hurry();
+            }
+            async move {
+                Some(if n >= succeed_at {
+                    Ok(())
+                } else {
+                    Err(SdkError::Unreachable("down".into()))
+                })
+            }
+        })
+        .await;
+        shown.into_inner()
+    }
+
+    /// The server said it is restarting: so the app is told for some 8.5
+    /// minutes (when the waits between dials reach five minutes), and
+    /// told it is unreachable, as any other server, from then on.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_restarting_is_shown_so_for_eight_and_a_half_minutes() {
+        let shown = shown(Lost::Restarting, 15, false).await;
+        for (at, state) in &shown {
+            let restarting = matches!(state, ConnectionState::ServerRestarting { .. });
+            assert_eq!(restarting, *at < RESTARTING_FOR, "{at:?}: {state:?}");
+        }
+        assert!(matches!(
+            shown[0].1,
+            ConnectionState::ServerRestarting { attempt: 1 }
+        ));
+        assert!(matches!(
+            shown.last().unwrap().1,
+            ConnectionState::Reconnecting { attempt: 15 }
+        ));
+    }
+
+    /// Calls hurry the redials of a server restarting: dialled many times
+    /// in a few seconds, it is still shown restarting.
+    #[tokio::test(start_paused = true)]
+    async fn hurried_redials_of_a_server_restarting_still_show_it_restarting() {
+        let shown = shown(Lost::Restarting, 30, true).await;
+        assert!(
+            shown
+                .iter()
+                .all(|(_, s)| matches!(s, ConnectionState::ServerRestarting { .. })),
+            "{shown:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_lost_otherwise_is_never_shown_restarting() {
+        let shown = shown(Lost::Closed, 15, false).await;
+        assert!(
+            shown
+                .iter()
+                .all(|(_, s)| matches!(s, ConnectionState::Reconnecting { .. })),
+            "{shown:?}"
+        );
+    }
+
+    /// A shutdown notice read along with the connection's close is read:
+    /// the event comes before the close. The link's own close comes first.
+    #[tokio::test]
+    async fn an_event_received_before_the_close_is_read_first() {
+        let ready = || std::future::ready(());
+        assert_eq!(
+            next_event(std::future::pending(), std::future::ready(1), ready()).await,
+            Some(1)
+        );
+        assert_eq!(
+            next_event(ready(), std::future::ready(1), ready()).await,
+            None
+        );
+    }
+
+    fn asked(link: &Link, hints: DialHints) -> Asked {
+        Asked {
+            wake: link.wakes.load(Ordering::Acquire),
+            hints,
+        }
+    }
+
+    fn down() -> SdkError {
+        SdkError::Unreachable("down".into())
+    }
+
+    /// A first dial failed: calls are held back with its error for the
+    /// wait after it, then dial again.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_first_dial_holds_calls_back_for_its_wait() {
+        let link = link();
+        link.first_dial_failed(down(), asked(&link, DialHints::default()));
+        let now = asked(&link, DialHints::default());
+        assert_eq!(link.held_back(&now), Some(down()));
+        tokio::time::sleep(FIRST_RETRY * 2).await;
+        assert_eq!(link.held_back(&now), None);
+    }
+
+    /// The app asked for the server while the dial was on its way
+    /// (`resume`, `add_address`): its failure holds nothing back.
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_asked_for_while_one_fails_is_not_held_back() {
+        let link = link();
+        let before = asked(&link, DialHints::default());
+        link.dial_now();
+        link.first_dial_failed(down(), before);
+        assert_eq!(link.held_back(&asked(&link, DialHints::default())), None);
+    }
+
+    /// Somewhere new to dial (the LAN heard it, an invite named it):
+    /// the failure before holds nothing back.
+    #[tokio::test(start_paused = true)]
+    async fn new_hints_end_the_hold() {
+        let link = link();
+        link.first_dial_failed(down(), asked(&link, DialHints::default()));
+        let hints = DialHints {
+            manual: Some(vec!["192.0.2.1:4433".parse().unwrap()]),
+            ..DialHints::default()
+        };
+        assert_eq!(link.held_back(&asked(&link, hints)), None);
+    }
+
+    /// However many first dials failed, a call is held back at most
+    /// [`FIRST_DIAL_HOLD_MAX`]: nothing else dials the server.
+    #[tokio::test(start_paused = true)]
+    async fn the_hold_is_at_most_thirty_seconds() {
+        let link = link();
+        for _ in 0..20 {
+            link.first_dial_failed(down(), asked(&link, DialHints::default()));
+        }
+        let now = asked(&link, DialHints::default());
+        tokio::time::sleep(FIRST_DIAL_HOLD_MAX).await;
+        assert_eq!(link.held_back(&now), None);
     }
 
     #[tokio::test(start_paused = true)]
