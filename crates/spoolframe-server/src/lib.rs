@@ -40,6 +40,7 @@ pub mod libraries;
 pub mod link_stats;
 pub mod logs;
 pub mod mcp;
+pub mod media_sandbox;
 pub mod metrics;
 pub mod network;
 pub mod next_up;

@@ -82,6 +82,11 @@
             spoolframeModule = ./nix/nixos-module.nix;
             relayModule = ./nix/relay-module.nix;
           };
+          # contrib/systemd/spoolframe.service against the module's unit.
+          reference-unit = import ./nix/reference-unit.nix {
+            inherit pkgs;
+            spoolframeModule = ./nix/nixos-module.nix;
+          };
           # P8-01 to P8-04 end to end: two servers pair, and a phone plays
           # the one's film from the other, directly and through its own.
           federation-e2e = import ./nix/federation-e2e.nix {

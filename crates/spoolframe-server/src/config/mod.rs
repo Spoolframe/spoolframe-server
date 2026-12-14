@@ -2195,7 +2195,11 @@ pub struct AdminConfig {
     #[ucl(default)]
     pub insecure_cookies: Option<bool>,
     /// Answer `GET /metrics` with Prometheus text (P3-14). Off if left
-    /// out: the listener says nothing about it.
+    /// out: the listener says nothing about it. It asks for no session:
+    /// whoever may connect from `metrics_from` reads every family,
+    /// among them how the media tools are confined
+    /// (`spoolframe_media_sandbox`, its Landlock ABI), and so does an OTLP
+    /// collector with `telemetry.otlp.metrics`.
     #[ucl(default)]
     pub metrics: Option<bool>,
     /// The addresses and CIDR ranges `GET /metrics` answers, a list;

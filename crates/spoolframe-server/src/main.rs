@@ -13,7 +13,7 @@ use spoolframe_media::decode;
 use spoolframe_media::gpus;
 use spoolframe_media::harden;
 use spoolframe_media::ocr::Ocr;
-use spoolframe_media::sandbox::{self, Sandbox, Tool};
+use spoolframe_media::sandbox::{self, NotShown, Sandbox, Tool};
 use spoolframe_plex::{Failures, LibraryPaths, Scope};
 use spoolframe_server::admin::{self, Admin, CookiePolicy, SetupCode, StatusSource};
 use spoolframe_server::app_passkeys::AppPasskeys;
@@ -32,6 +32,7 @@ use spoolframe_server::files::run_blocking;
 use spoolframe_server::identity;
 use spoolframe_server::index_ahead::IndexAhead;
 use spoolframe_server::logs::{self, LogRing, RingLayer};
+use spoolframe_server::media_sandbox::{Check, SandboxState};
 use spoolframe_server::metrics::Metrics;
 use spoolframe_server::metrics::process::ALLOCATED;
 use spoolframe_server::network::{Server, ServerName, Services};
@@ -1168,6 +1169,13 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
     let done = match cli.command {
         None => {
             let lock = state_lock.expect("taken for the server");
+            let started = Started {
+                state_lock: lock,
+                logs: ring,
+                swap,
+                tracer,
+                hardened,
+            };
             // Start-up and shutdown are the server's own work (P9-12).
             // No request inherits this: the client endpoint, the admin
             // listener and every loop are tasks `run` spawns, and a
@@ -1176,7 +1184,7 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
             // for the signal to stop, and stops them.
             return spoolframe_server::catalog::scope::whole(
                 "start-up and shutdown are the server's own",
-                run(&config, &layers, state_dir, lock, ring, swap, tracer),
+                run(&config, &layers, state_dir, started),
             )
             .await;
         }
@@ -1573,24 +1581,47 @@ async fn media_sandbox(config: &ServerConfig, state_dir: &Path) -> Result<Sandbo
 
 /// Shows the media tools confined here, in this service's own sandbox
 /// (PX-11 finding 34): a confined ffprobe must be refused the state
-/// directory and loopback. `required` does not start without that shown;
-/// `auto` says so at the error level.
+/// directory and loopback. Run under `auto` and `required` alike;
+/// `required` does not start without that shown, `auto` says so at the
+/// error level, and the admin's level does not count Landlock until it
+/// is. Not run without Landlock: there is no confinement of files to show.
 async fn check_media_sandbox(
     config: &ServerConfig,
     ffprobe: &Tool,
     state_dir: &Path,
-) -> Result<()> {
+) -> Result<Check> {
     if !ffprobe.sandbox().confines() {
-        return Ok(());
+        return Ok(Check::NotRun);
     }
-    confinement(
-        config,
-        ffprobe.check_confined(state_dir).await,
-        "the media tools cannot be shown to be confined",
-        "MEDIA TOOLS MAY NOT BE CONFINED: a confined ffprobe was not refused the state \
-         directory and loopback, as it should be. Set media.sandbox = \"required\" to \
-         refuse to start then",
-    )
+    let shown = ffprobe.check_confined(state_dir).await;
+    let check = Check::of_self_test(&shown);
+    let logged = match &shown {
+        // One line at INFO, so the log shows them shown confined, next to
+        // the line saying what confines them.
+        Ok(shown) => {
+            tracing::info!("{shown}");
+            return Ok(check);
+        }
+        Err(NotShown::GotThrough(_)) => {
+            "MEDIA TOOLS MAY NOT BE CONFINED: a confined ffprobe was not refused the state \
+             directory and loopback, as it should be. Set media.sandbox = \"required\" to \
+             refuse to start then"
+        }
+        Err(NotShown::CouldNotVerify(_)) => {
+            "MEDIA TOOLS NOT SHOWN CONFINED: a confined ffprobe did not start or did not end, \
+             so the self-test could not verify its confinement; the media tools may fail to \
+             start. Set media.sandbox = \"required\" to refuse to start then"
+        }
+    };
+    if let Err(reason) = &shown {
+        not_shown(
+            config,
+            &reason.to_string(),
+            "the media tools cannot be shown to be confined",
+            logged,
+        )?;
+    }
+    Ok(check)
 }
 
 /// Shows the subtitle decoder (this binary, run again) works here, and,
@@ -1602,40 +1633,30 @@ async fn check_decoder(
     decoder: &Tool,
     scratch: &Path,
     state_dir: &Path,
-) -> Result<()> {
-    confinement(
-        config,
-        decode::check(decoder, scratch, state_dir).await,
-        "the subtitle decoder cannot be shown to run confined",
-        "SUBTITLE DECODER MAY NOT WORK OR NOT BE CONFINED: picture subtitles may fail to \
-         read as text",
-    )
+) -> Result<Check> {
+    let shown = decode::check(decoder, scratch, state_dir).await;
+    match &shown {
+        Ok(shown) => tracing::debug!("{shown}"),
+        Err(reason) => not_shown(
+            config,
+            reason,
+            "the subtitle decoder cannot be shown to run confined",
+            "SUBTITLE DECODER MAY NOT WORK OR NOT BE CONFINED: picture subtitles may fail to \
+             read as text",
+        )?,
+    }
+    Ok(Check::of(&shown))
 }
 
-/// What a confinement check showed (PX-11 findings 34, 45): a pass at
-/// DEBUG only; a failure, `what` cannot be shown, stops the start under
-/// `media.sandbox = "required"`, and is otherwise `logged` as an error.
-fn confinement(
-    config: &ServerConfig,
-    shown: std::result::Result<String, String>,
-    what: &str,
-    logged: &str,
-) -> Result<()> {
-    match shown {
-        // A pass is what is expected: only a failure is worth a line at
-        // INFO or above.
-        Ok(shown) => {
-            tracing::debug!("{shown}");
-            Ok(())
-        }
-        Err(reason) if config.media.sandbox()? == sandbox::Mode::Required => {
-            bail!("media.sandbox is \"required\", but {what}: {reason}")
-        }
-        Err(reason) => {
-            tracing::error!(reason, "{logged}");
-            Ok(())
-        }
+/// A confinement check that did not pass (PX-11 findings 34, 45): `what`
+/// cannot be shown. That stops the start under `media.sandbox =
+/// "required"`, and is otherwise `logged` as an error.
+fn not_shown(config: &ServerConfig, reason: &str, what: &str, logged: &str) -> Result<()> {
+    if config.media.sandbox()? == sandbox::Mode::Required {
+        bail!("media.sandbox is \"required\", but {what}: {reason}");
     }
+    tracing::error!(reason, "{logged}");
+    Ok(())
 }
 
 async fn probe(catalog: &dyn Catalog, id: &MediaId, ffprobe: Tool) -> Result<()> {
@@ -1646,17 +1667,31 @@ async fn probe(catalog: &dyn Catalog, id: &MediaId, ffprobe: Tool) -> Result<()>
     Ok(())
 }
 
+/// What `serve` makes for [`run`] before the runtime layer is read.
+struct Started {
+    state_lock: spoolframe_server::backup::restore::StateLock,
+    logs: Arc<LogRing>,
+    swap: Swap,
+    tracer: telemetry::Tracer,
+    /// What `main` did to the server's own process, for the admin to see.
+    hardened: harden::Filter,
+}
+
 /// Run the server until SIGINT or SIGTERM, or until an admin asks for a
 /// restart: then `Some`, and how it is to start again.
 async fn run(
     config: &ServerConfig,
     layers: &Layers,
     state_dir: &Path,
-    state_lock: spoolframe_server::backup::restore::StateLock,
-    logs: Arc<LogRing>,
-    swap: Swap,
-    tracer: telemetry::Tracer,
+    started: Started,
 ) -> Result<Option<RestartMode>> {
+    let Started {
+        state_lock,
+        logs,
+        swap,
+        tracer,
+        hardened,
+    } = started;
     // One server to a state directory (RFC-012): taken by `serve` before
     // the runtime layer was read, and held until the process ends.
     let _state_lock = state_lock;
@@ -1780,7 +1815,9 @@ async fn run(
     let sandbox = media_sandbox(config, state_dir).await?;
     let ffmpeg = Tool::new(config.media.ffmpeg(), sandbox.clone());
     let ffprobe = Tool::new(config.media.ffprobe(), sandbox.clone());
-    check_media_sandbox(config, &ffprobe, state_dir).await?;
+    let self_test = check_media_sandbox(config, &ffprobe, state_dir).await?;
+    let sandbox_state =
+        SandboxState::new(sandbox.confinement().clone(), hardened).with_self_test(self_test);
     // Bitmap subtitles are decoded by this binary run again, confined as
     // the tools are (finding 45). /proc/self/exe now: the program running,
     // whatever PATH or a later upgrade says; read on the blocking pool.
@@ -1867,19 +1904,23 @@ async fn run(
     // Synced subtitles (PX-03) are converted from there.
     .with_own_dir(sync_settings.dir.clone());
     let decoder_scratch = ocr_settings.cache_dir.join("decoder-check");
-    let subtitles = Arc::new(
-        if ocr_settings.mode != spoolframe_server::subtitles::OcrMode::Never {
-            check_decoder(config, &decoder, &decoder_scratch, state_dir).await?;
-            subtitles
-        } else {
-            // Run when the mode is first switched away from `never`.
-            subtitles.with_decoder_check(
-                decoder_scratch,
-                state_dir.to_owned(),
-                config.media.sandbox()? == sandbox::Mode::Required,
-            )
-        },
-    );
+    let check_now = ocr_settings.mode != spoolframe_server::subtitles::OcrMode::Never;
+    let decoder_check = if check_now {
+        check_decoder(config, &decoder, &decoder_scratch, state_dir).await?
+    } else {
+        Check::NotRun
+    };
+    let sandbox_state = Arc::new(sandbox_state.with_decoder_check(decoder_check));
+    let subtitles = Arc::new(if check_now {
+        subtitles
+    } else {
+        // Run when the mode is first switched away from `never`.
+        subtitles.with_decoder_check(
+            decoder_scratch,
+            state_dir.to_owned(),
+            config.media.sandbox()? == sandbox::Mode::Required,
+        )
+    });
     let previews_dir = state_dir.join("cache").join("previews");
     if let Some(given) = config.previews.cache_mb_raised() {
         tracing::warn!(
@@ -1920,7 +1961,8 @@ async fn run(
                 config.experimental.federation(),
                 config.experimental.smart_crop(),
             ))
-            .with_subtitles(subtitles.clone()),
+            .with_subtitles(subtitles.clone())
+            .with_media_sandbox(sandbox_state.clone()),
     );
     // Playlists' uploaded covers (PX-53), decoded by the same confined
     // ffmpeg, served through the artwork cache.
@@ -2256,6 +2298,7 @@ async fn run(
         .access()
         .set(config.admin.metrics(), config.admin.metrics_from()?);
     metrics.observe_catalog(live.clone());
+    metrics.observe_media_sandbox(sandbox_state.clone());
     metrics.spawn_sampler();
     // MCP and its OAuth sign-in (PX-42): a live setting.
     let mcp = McpSwitch::new(config.mcp.enabled());

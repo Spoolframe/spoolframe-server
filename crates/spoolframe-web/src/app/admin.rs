@@ -9,7 +9,7 @@ use spoolframe_admin_api::{
 };
 
 use super::profile::{ConfirmItsYou, DevicesLegend, TrustDialog, asks_to_confirm};
-use super::{Alert, Field, Route, icons, initial, now, role_name, rpc};
+use super::{Alert, Field, Notice, Route, icons, initial, now, role_name, rpc};
 use crate::logic::{
     AddUserError, ApiError, PathState, UserStatus, add_user_error, ago, avatar_class, client_kind,
     count, key_start, last_admin, password_remove_error, path_state, plex_line, server_version,
@@ -1715,6 +1715,27 @@ fn Pair(label: String, #[props(default)] class: String, children: Element) -> El
     }
 }
 
+/// The media sandbox: its level and setting, then each layer and check.
+#[component]
+fn MediaSandboxState(sandbox: spoolframe_admin_api::MediaSandbox) -> Element {
+    let rows = [
+        ("Landlock", sandbox.landlock.describe()),
+        ("seccomp", sandbox.seccomp.describe()),
+        ("Self-test", sandbox.describe_self_test()),
+        ("Subtitle decoder check", sandbox.describe_decoder_check()),
+        ("Server's own filter", sandbox.server_filter.describe()),
+    ];
+    rsx! {
+        span { "{sandbox.level.label()}" }
+        span { class: "text-xs text-ctp-subtext0", " · media.sandbox = \"{sandbox.setting.as_str()}\"" }
+        div { class: "mt-1 flex flex-col gap-0.5 text-xs text-ctp-subtext0",
+            for (label, said) in rows {
+                span { key: "{label}", "{label}: {said}" }
+            }
+        }
+    }
+}
+
 /// Addresses one per line, an IPv6 one wrapping only between its groups.
 #[component]
 fn Addresses(addresses: Vec<String>) -> Element {
@@ -1787,6 +1808,17 @@ fn ThisServer() -> Element {
             if generating() {
                 DnsRecordDialog { on_close: move |()| generating.set(false) }
             }
+            // What the media sandbox lacks, each with its cause and fix,
+            // above the cards: `auto` without a layer, `off`, a check that
+            // failed.
+            if let Some(sandbox) = &s.media_sandbox {
+                for warning in sandbox.warnings() {
+                    Notice { key: "{warning.what}",
+                        b { "{warning.what}" }
+                        " {warning.cause} {warning.fix}"
+                    }
+                }
+            }
             div { class: "server-grid",
                 ServerCard {
                     Pair { label: "Name", b { "{s.name}" } }
@@ -1829,6 +1861,13 @@ fn ThisServer() -> Element {
                                     div { class: "mt-1 text-xs text-ctp-subtext0 max-md:hidden", "{line}" }
                                 }
                             }
+                        }
+                    }
+                    // How ffmpeg and the other media tools are confined,
+                    // as the server found it at start.
+                    if let Some(sandbox) = s.media_sandbox.clone() {
+                        Pair { label: "Media sandbox", class: "pair-stack",
+                            MediaSandboxState { sandbox }
                         }
                     }
                     // The apps' passkeys for this server (PX-14): what a

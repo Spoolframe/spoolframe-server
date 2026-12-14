@@ -1076,6 +1076,9 @@ pub async fn status(listen: SocketAddr) -> Result<()> {
             println!("  {note}");
         }
     }
+    if let Some(sandbox) = &status.media_sandbox {
+        print_media_sandbox(sandbox);
+    }
     let Some(plex) = plex else {
         println!("Plex: not set up");
         return Ok(());
@@ -1746,6 +1749,41 @@ fn gpu_filters(t: &spoolframe_admin_api::TranscodingStatus) -> String {
     )
 }
 
+fn print_media_sandbox(sandbox: &spoolframe_admin_api::MediaSandbox) {
+    for line in media_sandbox_lines(sandbox) {
+        println!("{line}");
+    }
+}
+
+/// `status`'s lines on the media sandbox: the level and the setting, then
+/// each layer and check, then each warning with its cause and fix.
+fn media_sandbox_lines(sandbox: &spoolframe_admin_api::MediaSandbox) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "media sandbox: {} (media.sandbox = \"{}\")",
+            sandbox.level.label(),
+            sandbox.setting.as_str()
+        ),
+        format!("  Landlock: {}", sandbox.landlock.describe()),
+        format!("  seccomp: {}", sandbox.seccomp.describe()),
+        format!("  self-test: {}", sandbox.describe_self_test()),
+        format!(
+            "  subtitle decoder check: {}",
+            sandbox.describe_decoder_check()
+        ),
+        format!(
+            "  server's own filter: {}",
+            sandbox.server_filter.describe()
+        ),
+    ];
+    for warning in sandbox.warnings() {
+        lines.push(format!("  warning: {}", warning.what));
+        lines.push(format!("    cause: {}", warning.cause));
+        lines.push(format!("    fix: {}", warning.fix));
+    }
+    lines
+}
+
 /// The tone maps each GPU runs (PGPU-04): `vaapi: VA-API, libplacebo
 /// (own); nvidia: libplacebo (shared)`, or `none`.
 fn gpu_tone_maps(t: &spoolframe_admin_api::TranscodingStatus) -> String {
@@ -1777,6 +1815,40 @@ fn gpu_tone_maps(t: &spoolframe_admin_api::TranscodingStatus) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_says_how_the_media_tools_are_confined() {
+        use spoolframe_admin_api::{
+            LandlockStatus, MediaSandbox, SandboxCheck, SandboxLevel, SandboxSetting,
+            SeccompStatus, ServerFilter,
+        };
+        let lines = media_sandbox_lines(&MediaSandbox {
+            setting: SandboxSetting::Auto,
+            level: SandboxLevel::SeccompOnly,
+            landlock: LandlockStatus::NotEnabled,
+            seccomp: SeccompStatus::On,
+            self_test: SandboxCheck::NotRun,
+            decoder_check: SandboxCheck::RanUnconfined,
+            server_filter: ServerFilter::Loaded,
+        });
+        assert_eq!(
+            lines,
+            [
+                "media sandbox: seccomp only (media.sandbox = \"auto\")",
+                "  Landlock: absent: not enabled at boot (lsm=)",
+                "  seccomp: on",
+                "  self-test: not run: no Landlock to test",
+                "  subtitle decoder check: runs (not confined: no Landlock to test with)",
+                "  server's own filter: loaded",
+                "  warning: The media tools run without Landlock: they could read the server's \
+                 state directory.",
+                "    cause: Landlock is in the kernel, but not enabled at boot.",
+                "    fix: Add landlock to the kernel's lsm= boot parameter (lsm=…,landlock), then \
+                 restart the machine. Or set media.sandbox = \"required\" so the server does not \
+                 start without it.",
+            ]
+        );
+    }
 
     /// PX-03: a subtitle's line says its sync and who offset it.
     #[test]

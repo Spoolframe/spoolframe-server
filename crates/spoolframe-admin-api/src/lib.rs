@@ -1034,6 +1034,435 @@ pub enum SecretSealing {
     NoSystemd,
 }
 
+/// How ffmpeg, ffprobe, tesseract and the subtitle decoder are confined
+/// here (`media.sandbox`), as found when the server started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaSandbox {
+    /// `media.sandbox` as the server started with it.
+    pub setting: SandboxSetting,
+    /// What confines the tools, from both layers below. Landlock counts
+    /// only once the self-test passed.
+    pub level: SandboxLevel,
+    pub landlock: LandlockStatus,
+    pub seccomp: SeccompStatus,
+    /// A confined ffprobe refused the state directory and loopback.
+    pub self_test: SandboxCheck,
+    /// The subtitle decoder runs, and confined may not write the state
+    /// directory; run when `subtitles.ocr` is first not `never`.
+    pub decoder_check: SandboxCheck,
+    /// The seccomp deny-list on the server's own process.
+    pub server_filter: ServerFilter,
+}
+
+/// Something missing from the media sandbox, for the admin to fix: what
+/// is missing, the likely cause, and the fix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxWarning {
+    pub what: String,
+    pub cause: String,
+    pub fix: String,
+}
+
+/// The end of each fix where `required` would refuse to start instead.
+const OR_REQUIRED: &str = "Or set media.sandbox = \"required\" so the server does not start \
+                           without it.";
+
+/// `reason` as a sentence: with a full stop, unless it has one.
+fn sentence(reason: &str) -> String {
+    let reason = reason.trim_end();
+    if reason.ends_with(['.', '!', '?']) {
+        reason.to_owned()
+    } else {
+        format!("{reason}.")
+    }
+}
+
+impl MediaSandbox {
+    /// What the admin should fix, most important first: `off`, a missing
+    /// layer, a failed check. None when the tools are fully confined and
+    /// every check run passed. A state this client does not know (a
+    /// newer server's) gives none: the level and the lines say it.
+    pub fn warnings(&self) -> Vec<SandboxWarning> {
+        let warn = |what: &str, cause: String, fix: String| SandboxWarning {
+            what: what.to_owned(),
+            cause,
+            fix,
+        };
+        // Under `required` the server already refuses to start without it.
+        let or_required = |fix: &str| {
+            if self.setting == SandboxSetting::Required {
+                fix.to_owned()
+            } else {
+                format!("{fix} {OR_REQUIRED}")
+            }
+        };
+        let mut warnings = Vec::new();
+        if self.setting == SandboxSetting::Off {
+            warnings.push(warn(
+                "The media tools are not confined: media.sandbox is \"off\".",
+                "ffmpeg, ffprobe and tesseract read library files with the server's own \
+                 access to its files and the network."
+                    .to_owned(),
+                "Set media.sandbox = \"auto\", or \"required\" so the server does not start \
+                 unconfined."
+                    .to_owned(),
+            ));
+        }
+        let landlock = match &self.landlock {
+            LandlockStatus::On { .. } | LandlockStatus::NotAsked | LandlockStatus::Unknown => None,
+            LandlockStatus::NotInKernel => Some((
+                "This kernel has no Landlock.".to_owned(),
+                "Use Linux 6.2 or later, built with Landlock.",
+            )),
+            LandlockStatus::NotEnabled => Some((
+                "Landlock is in the kernel, but not enabled at boot.".to_owned(),
+                "Add landlock to the kernel's lsm= boot parameter (lsm=…,landlock), then \
+                 restart the machine.",
+            )),
+            LandlockStatus::Refused { reason } => Some((
+                format!(
+                    "A seccomp filter around the server refuses the Landlock calls ({reason}): \
+                     systemd's SystemCallFilter, or a container runtime's seccomp profile."
+                ),
+                "Allow landlock_create_ruleset, landlock_add_rule and landlock_restrict_self: \
+                 in the service's SystemCallFilter, as contrib/systemd/spoolframe.service \
+                 does, or in the seccomp profile given to Docker or Podman with --security-opt \
+                 seccomp=….",
+            )),
+            LandlockStatus::TooOld { abi } => Some((
+                format!("This kernel's Landlock is ABI {abi}; confining needs ABI 3."),
+                "Use Linux 6.2 or later.",
+            )),
+            LandlockStatus::Failed { reason } => Some((
+                sentence(reason),
+                "See the server's log at start for the reason.",
+            )),
+        };
+        if let Some((cause, fix)) = landlock {
+            warnings.push(warn(
+                "The media tools run without Landlock: they could read the server's state \
+                 directory.",
+                cause,
+                or_required(fix),
+            ));
+        }
+        if let SeccompStatus::Unavailable { reason } = &self.seccomp {
+            warnings.push(warn(
+                "The media tools run without a seccomp filter: they could start processes and \
+                 open sockets.",
+                format!("There is no filter for this machine: {}", sentence(reason)),
+                or_required("Run the server on x86-64, arm64 or riscv64."),
+            ));
+        }
+        match &self.self_test {
+            SandboxCheck::Failed { reason } => warnings.push(warn(
+                "The self-test failed: a confined ffprobe was not refused the state directory \
+                 or loopback. Landlock is not counted as confining the media tools.",
+                sentence(reason),
+                or_required("Find what lets it through: the reason says what it reached."),
+            )),
+            SandboxCheck::Unverified { reason } => warnings.push(warn(
+                "The self-test could not verify that the media tools are confined: the confined \
+                 ffprobe did not start, or did not end. Landlock is not counted as confining the \
+                 media tools, and they may fail to start.",
+                sentence(reason),
+                or_required(
+                    "Fix what the reason says: a tool whose confinement cannot be applied does \
+                     not start. Then restart the server.",
+                ),
+            )),
+            SandboxCheck::Passed
+            | SandboxCheck::RanUnconfined
+            | SandboxCheck::NotRun
+            | SandboxCheck::Unknown => {}
+        }
+        match &self.decoder_check {
+            SandboxCheck::Failed { reason } | SandboxCheck::Unverified { reason } => {
+                warnings.push(warn(
+                    "The subtitle decoder check failed: picture subtitles may not be read as \
+                     text, or the decoder may not be confined.",
+                    sentence(reason),
+                    or_required("Fix what the reason says, then restart the server."),
+                ));
+            }
+            SandboxCheck::Passed
+            | SandboxCheck::RanUnconfined
+            | SandboxCheck::NotRun
+            | SandboxCheck::Unknown => {}
+        }
+        // The server's own filter warns of nothing on its own: it is a
+        // second line around the server's process, not what confines the
+        // media tools, and where it is missing for want of a filter for
+        // this machine the tools' seccomp warning above already says so.
+        warnings
+    }
+
+    /// The self-test, for a person, one line: not run says why.
+    pub fn describe_self_test(&self) -> String {
+        match (&self.self_test, &self.landlock) {
+            (SandboxCheck::NotRun, _) if self.setting == SandboxSetting::Off => {
+                "not run: media.sandbox is \"off\"".to_owned()
+            }
+            (SandboxCheck::NotRun, LandlockStatus::On { .. }) => "not run".to_owned(),
+            (SandboxCheck::NotRun, _) => "not run: no Landlock to test".to_owned(),
+            (check, _) => check.describe(),
+        }
+    }
+
+    /// The subtitle decoder's check, for a person, one line: not run says
+    /// why.
+    pub fn describe_decoder_check(&self) -> String {
+        match &self.decoder_check {
+            SandboxCheck::NotRun => "not run yet: it runs when subtitles.ocr is first not \
+                                     \"never\", and shows here once it ends"
+                .to_owned(),
+            check => check.describe(),
+        }
+    }
+}
+
+/// `media.sandbox`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum SandboxSetting {
+    Required,
+    Auto,
+    Off,
+    /// A setting this client does not know (a newer server's).
+    #[serde(other)]
+    Unknown,
+}
+
+impl SandboxSetting {
+    /// As the setting is written.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Required => "required",
+            Self::Auto => "auto",
+            Self::Off => "off",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// What confines the media tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum SandboxLevel {
+    /// Landlock and seccomp.
+    Full,
+    /// seccomp alone: no Landlock here, or its self-test did not pass.
+    SeccompOnly,
+    /// Landlock alone: no seccomp filter for this machine.
+    LandlockOnly,
+    /// Nothing: `off`, or neither layer is there.
+    Off,
+    /// A level this client does not know (a newer server's).
+    #[serde(other)]
+    Unknown,
+}
+
+impl SandboxLevel {
+    /// Every level a server reports.
+    pub const ALL: [Self; 4] = [Self::Full, Self::SeccompOnly, Self::LandlockOnly, Self::Off];
+
+    /// The level from whether each layer is on.
+    pub fn of(landlock: bool, seccomp: bool) -> Self {
+        match (landlock, seccomp) {
+            (true, true) => Self::Full,
+            (false, true) => Self::SeccompOnly,
+            (true, false) => Self::LandlockOnly,
+            (false, false) => Self::Off,
+        }
+    }
+
+    /// Its name in the `spoolframe_media_sandbox` metric's `level` label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::SeccompOnly => "seccomp_only",
+            Self::LandlockOnly => "landlock_only",
+            Self::Off => "off",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// For a person: what confines the tools.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Full => "Landlock and seccomp",
+            Self::SeccompOnly => "seccomp only",
+            Self::LandlockOnly => "Landlock only",
+            Self::Off => "not confined",
+            Self::Unknown => "unknown to this client",
+        }
+    }
+}
+
+/// Landlock for the media tools: on, with its ABI, or why not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+#[non_exhaustive]
+pub enum LandlockStatus {
+    On {
+        abi: u32,
+    },
+    /// `media.sandbox = "off"`: not asked for.
+    NotAsked,
+    /// The kernel has no Landlock.
+    NotInKernel,
+    /// Built in, not enabled at boot: `lsm=` lacks it.
+    NotEnabled,
+    /// A seccomp filter around the server refuses the Landlock calls:
+    /// systemd's `SystemCallFilter`, or a container runtime's profile.
+    Refused {
+        reason: String,
+    },
+    /// Older than ABI 3 (Linux 6.2).
+    TooOld {
+        abi: u32,
+    },
+    Failed {
+        reason: String,
+    },
+    /// A state this client does not know (a newer server's).
+    #[serde(other)]
+    Unknown,
+}
+
+/// The media tools' seccomp filter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+#[non_exhaustive]
+pub enum SeccompStatus {
+    On,
+    /// `media.sandbox = "off"`: not asked for.
+    NotAsked,
+    /// No filter for this machine.
+    Unavailable {
+        reason: String,
+    },
+    /// A state this client does not know (a newer server's).
+    #[serde(other)]
+    Unknown,
+}
+
+impl LandlockStatus {
+    /// For a person, one line.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::On { abi } => format!("on, ABI {abi}"),
+            Self::NotAsked => "not used (media.sandbox is \"off\")".to_owned(),
+            Self::NotInKernel => "absent: this kernel has no Landlock".to_owned(),
+            Self::NotEnabled => "absent: not enabled at boot (lsm=)".to_owned(),
+            Self::Refused { reason } => format!("absent: refused by a seccomp filter ({reason})"),
+            Self::TooOld { abi } => format!("absent: ABI {abi}, older than 3 (Linux 6.2)"),
+            Self::Failed { reason } => format!("absent: {reason}"),
+            Self::Unknown => "unknown to this client".to_owned(),
+        }
+    }
+}
+
+impl SeccompStatus {
+    /// For a person, one line.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::On => "on".to_owned(),
+            Self::NotAsked => "not used (media.sandbox is \"off\")".to_owned(),
+            Self::Unavailable { reason } => format!("absent: {reason}"),
+            Self::Unknown => "unknown to this client".to_owned(),
+        }
+    }
+}
+
+/// A check run at start (or later, for the decoder's).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "outcome",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+#[non_exhaustive]
+pub enum SandboxCheck {
+    Passed,
+    /// The subtitle decoder runs, but without Landlock: there was no
+    /// confinement to show.
+    RanUnconfined,
+    /// What got through, or what went wrong.
+    Failed {
+        reason: String,
+    },
+    /// The check could not run to its end (the tool did not start, or did
+    /// not end): nothing was shown either way.
+    Unverified {
+        reason: String,
+    },
+    /// Not run: nothing confined to check, or not needed yet.
+    /// [`MediaSandbox::describe_self_test`] and
+    /// [`MediaSandbox::describe_decoder_check`] say which.
+    NotRun,
+    /// An outcome this client does not know (a newer server's).
+    #[serde(other)]
+    Unknown,
+}
+
+impl SandboxCheck {
+    /// For a person, one line.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Passed => "passed".to_owned(),
+            Self::RanUnconfined => "runs (not confined: no Landlock to test with)".to_owned(),
+            Self::Failed { reason } => format!("failed: {reason}"),
+            Self::Unverified { reason } => format!("could not verify: {reason}"),
+            Self::NotRun => "not run".to_owned(),
+            Self::Unknown => "unknown to this client".to_owned(),
+        }
+    }
+}
+
+/// The server process's own seccomp deny-list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+#[non_exhaustive]
+pub enum ServerFilter {
+    Loaded,
+    /// Kept from before a restart in place.
+    Kept,
+    Unavailable {
+        reason: String,
+    },
+    /// A state this client does not know (a newer server's).
+    #[serde(other)]
+    Unknown,
+}
+
+impl ServerFilter {
+    /// For a person, one line.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Loaded => "loaded".to_owned(),
+            Self::Kept => "loaded (kept across a restart)".to_owned(),
+            Self::Unavailable { reason } => format!("absent: {reason}"),
+            Self::Unknown => "unknown to this client".to_owned(),
+        }
+    }
+}
+
 /// The admins' "Back up your server's key" banner (RFC-012).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1128,6 +1557,10 @@ pub struct ServerStatus {
     /// that keeps no state.
     #[serde(deserialize_with = "spoolframe_types::required::option")]
     pub secret_sealing: Option<SecretSealing>,
+    /// How the media tools are confined; `None` from a server older than
+    /// this field, or one that runs no media tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_sandbox: Option<MediaSandbox>,
 }
 
 /// The DNS discovery record for a domain ([`AdminApiClient::dns_record`]):
@@ -5871,52 +6304,57 @@ mod required_field_tests {
         );
     }
 
+    fn server_status() -> ServerStatus {
+        ServerStatus {
+            name: "Spoolframe".into(),
+            version: "0.5.0".into(),
+            revision: None,
+            endpoint_id: None,
+            fingerprint: None,
+            pkarr: None,
+            dns_record: None,
+            server_id: "abc".into(),
+            transcoding: TranscodingStatus {
+                video_encoders: Vec::new(),
+                audio_encoders: Vec::new(),
+                hardware_decoders: Vec::new(),
+                gpu_filters: false,
+                gpu_tonemap: false,
+                gpu_overlay: false,
+                gpu_tone_maps: Vec::new(),
+                budget: None,
+                gpus: Vec::new(),
+                other_gpus: Vec::new(),
+                gpu_notes: Vec::new(),
+                routes: Vec::new(),
+                picks: Vec::new(),
+            },
+            mdns: false,
+            addresses: Vec::new(),
+            told_addresses: Vec::new(),
+            wan: false,
+            public_addresses: Vec::new(),
+            public_notes: Vec::new(),
+            wan_mapping: MappingStatus::NotUsed,
+            wan_lookup: LookupStatus::NotUsed,
+            ocr_languages: Vec::new(),
+            web_urls: Vec::new(),
+            preview_workers_default: DefaultWorkers {
+                count: 1,
+                counted: CoreCount::LogicalCpus,
+            },
+            protocol_version: 1,
+            features: Vec::new(),
+            experimental_features: Vec::new(),
+            secret_sealing: Some(SecretSealing::WaitingForKeySaved),
+            media_sandbox: None,
+        }
+    }
+
     #[test]
     fn server_and_plex_status() {
         assert_each_required(
-            &ServerStatus {
-                name: "Spoolframe".into(),
-                version: "0.5.0".into(),
-                revision: None,
-                endpoint_id: None,
-                fingerprint: None,
-                pkarr: None,
-                dns_record: None,
-                server_id: "abc".into(),
-                transcoding: TranscodingStatus {
-                    video_encoders: Vec::new(),
-                    audio_encoders: Vec::new(),
-                    hardware_decoders: Vec::new(),
-                    gpu_filters: false,
-                    gpu_tonemap: false,
-                    gpu_overlay: false,
-                    gpu_tone_maps: Vec::new(),
-                    budget: None,
-                    gpus: Vec::new(),
-                    other_gpus: Vec::new(),
-                    gpu_notes: Vec::new(),
-                    routes: Vec::new(),
-                    picks: Vec::new(),
-                },
-                mdns: false,
-                addresses: Vec::new(),
-                told_addresses: Vec::new(),
-                wan: false,
-                public_addresses: Vec::new(),
-                public_notes: Vec::new(),
-                wan_mapping: MappingStatus::NotUsed,
-                wan_lookup: LookupStatus::NotUsed,
-                ocr_languages: Vec::new(),
-                web_urls: Vec::new(),
-                preview_workers_default: DefaultWorkers {
-                    count: 1,
-                    counted: CoreCount::LogicalCpus,
-                },
-                protocol_version: 1,
-                features: Vec::new(),
-                experimental_features: Vec::new(),
-                secret_sealing: Some(SecretSealing::WaitingForKeySaved),
-            },
+            &server_status(),
             &[
                 "endpointId",
                 "fingerprint",
@@ -5939,6 +6377,233 @@ mod required_field_tests {
                 unsupported: Vec::new(),
             },
             &["error", "serverName", "libraries", "unsupported"],
+        );
+    }
+
+    /// An older server sends no `mediaSandbox`: its status still reads.
+    #[test]
+    fn a_status_without_the_media_sandbox_reads() {
+        let mut json = serde_json::to_value(server_status()).unwrap();
+        assert!(json.get("mediaSandbox").is_none());
+        json.as_object_mut().unwrap().remove("mediaSandbox");
+        let status: ServerStatus = serde_json::from_value(json).unwrap();
+        assert_eq!(status.media_sandbox, None);
+    }
+
+    fn sandbox(setting: SandboxSetting, landlock: LandlockStatus) -> MediaSandbox {
+        MediaSandbox {
+            setting,
+            level: SandboxLevel::Full,
+            landlock,
+            seccomp: SeccompStatus::On,
+            self_test: SandboxCheck::Passed,
+            decoder_check: SandboxCheck::Passed,
+            server_filter: ServerFilter::Loaded,
+        }
+    }
+
+    #[test]
+    fn a_fully_confined_sandbox_has_no_warning() {
+        let full = sandbox(SandboxSetting::Auto, LandlockStatus::On { abi: 6 });
+        assert_eq!(full.warnings(), []);
+    }
+
+    #[test]
+    fn auto_without_landlock_warns_with_the_cause_and_the_fix() {
+        let warnings = sandbox(SandboxSetting::Auto, LandlockStatus::NotEnabled).warnings();
+        assert_eq!(warnings.len(), 1);
+        let warning = &warnings[0];
+        assert!(warning.what.contains("without Landlock"), "{warning:?}");
+        assert!(warning.cause.contains("not enabled at boot"), "{warning:?}");
+        assert!(warning.fix.contains("lsm="), "{warning:?}");
+        assert!(warning.fix.contains("\"required\""), "{warning:?}");
+    }
+
+    #[test]
+    fn landlock_refused_by_a_filter_says_which_calls_to_allow() {
+        let warnings = sandbox(
+            SandboxSetting::Auto,
+            LandlockStatus::Refused {
+                reason: "Operation not permitted".into(),
+            },
+        )
+        .warnings();
+        assert!(
+            warnings[0].fix.contains("landlock_restrict_self"),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[0]
+                .fix
+                .contains("contrib/systemd/spoolframe.service"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn off_warns() {
+        let mut off = sandbox(SandboxSetting::Off, LandlockStatus::NotAsked);
+        off.seccomp = SeccompStatus::NotAsked;
+        off.self_test = SandboxCheck::NotRun;
+        let warnings = off.warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].what.contains("\"off\""), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_failed_check_warns_and_under_required_does_not_offer_required() {
+        let mut failed = sandbox(SandboxSetting::Required, LandlockStatus::On { abi: 6 });
+        failed.decoder_check = SandboxCheck::Failed {
+            reason: "it wrote the state directory".into(),
+        };
+        let warnings = failed.warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].cause.contains("wrote the state directory"));
+        assert!(!warnings[0].fix.contains("\"required\""), "{warnings:?}");
+    }
+
+    #[test]
+    fn the_media_sandbox_on_the_wire() {
+        let sandbox = MediaSandbox {
+            setting: SandboxSetting::Auto,
+            level: SandboxLevel::SeccompOnly,
+            landlock: LandlockStatus::NotEnabled,
+            seccomp: SeccompStatus::On,
+            self_test: SandboxCheck::NotRun,
+            decoder_check: SandboxCheck::Failed {
+                reason: "no".into(),
+            },
+            server_filter: ServerFilter::Loaded,
+        };
+        let json = serde_json::to_value(&sandbox).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "setting": "auto",
+                "level": "seccompOnly",
+                "landlock": { "state": "notEnabled" },
+                "seccomp": { "state": "on" },
+                "selfTest": { "outcome": "notRun" },
+                "decoderCheck": { "outcome": "failed", "reason": "no" },
+                "serverFilter": { "state": "loaded" },
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<MediaSandbox>(json).unwrap(),
+            sandbox
+        );
+    }
+
+    #[test]
+    fn landlock_refused_names_a_container_runtime_s_profile_too() {
+        let warnings = sandbox(
+            SandboxSetting::Auto,
+            LandlockStatus::Refused {
+                reason: "Operation not permitted".into(),
+            },
+        )
+        .warnings();
+        assert!(
+            warnings[0].cause.contains("container runtime"),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[0].fix.contains("--security-opt seccomp="),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn a_reason_with_its_own_full_stop_gets_no_second() {
+        let mut failed = sandbox(SandboxSetting::Auto, LandlockStatus::On { abi: 6 });
+        failed.decoder_check = SandboxCheck::Failed {
+            reason: "it wrote the state directory.".into(),
+        };
+        assert_eq!(failed.warnings()[0].cause, "it wrote the state directory.");
+    }
+
+    /// A newer server's states read as `Unknown`, not as an error that
+    /// loses the whole status, and give no warning of their own.
+    #[test]
+    fn states_a_newer_server_adds_read_as_unknown() {
+        let sandbox: MediaSandbox = serde_json::from_value(serde_json::json!({
+            "setting": "strict",
+            "level": "landlockAndMore",
+            "landlock": { "state": "onLater", "abi": 9 },
+            "seccomp": { "state": "partial" },
+            "selfTest": { "outcome": "skipped" },
+            "decoderCheck": { "outcome": "skipped" },
+            "serverFilter": { "state": "inherited" },
+        }))
+        .unwrap();
+        assert_eq!(
+            sandbox,
+            MediaSandbox {
+                setting: SandboxSetting::Unknown,
+                level: SandboxLevel::Unknown,
+                landlock: LandlockStatus::Unknown,
+                seccomp: SeccompStatus::Unknown,
+                self_test: SandboxCheck::Unknown,
+                decoder_check: SandboxCheck::Unknown,
+                server_filter: ServerFilter::Unknown,
+            }
+        );
+        assert_eq!(sandbox.warnings(), []);
+        assert_eq!(sandbox.level.label(), "unknown to this client");
+    }
+
+    #[test]
+    fn a_decoder_that_ran_unconfined_does_not_say_passed() {
+        let mut unconfined = sandbox(SandboxSetting::Auto, LandlockStatus::NotEnabled);
+        unconfined.decoder_check = SandboxCheck::RanUnconfined;
+        assert_eq!(
+            unconfined.describe_decoder_check(),
+            "runs (not confined: no Landlock to test with)"
+        );
+    }
+
+    #[test]
+    fn a_self_test_that_could_not_verify_says_so_not_that_something_got_through() {
+        let mut unverified = sandbox(SandboxSetting::Auto, LandlockStatus::On { abi: 6 });
+        unverified.self_test = SandboxCheck::Unverified {
+            reason: "cannot run ffprobe: Operation not permitted (os error 1)".into(),
+        };
+        let warnings = unverified.warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].what.contains("could not verify"),
+            "{warnings:?}"
+        );
+        assert!(
+            !warnings[0].what.contains("was not refused"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn a_self_test_not_run_says_why() {
+        let mut no_landlock = sandbox(SandboxSetting::Auto, LandlockStatus::NotInKernel);
+        no_landlock.self_test = SandboxCheck::NotRun;
+        assert_eq!(
+            no_landlock.describe_self_test(),
+            "not run: no Landlock to test"
+        );
+        let mut off = sandbox(SandboxSetting::Off, LandlockStatus::NotAsked);
+        off.self_test = SandboxCheck::NotRun;
+        assert_eq!(
+            off.describe_self_test(),
+            "not run: media.sandbox is \"off\""
+        );
+    }
+
+    #[test]
+    fn a_decoder_check_not_run_says_when_it_runs() {
+        let mut later = sandbox(SandboxSetting::Auto, LandlockStatus::On { abi: 6 });
+        later.decoder_check = SandboxCheck::NotRun;
+        assert!(
+            later.describe_decoder_check().contains("subtitles.ocr"),
+            "{}",
+            later.describe_decoder_check()
         );
     }
 

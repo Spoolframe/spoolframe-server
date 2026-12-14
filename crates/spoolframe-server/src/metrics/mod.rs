@@ -315,6 +315,8 @@ pub struct Metrics {
     hole_punches: [Counter; 2],
     /// Each library's items by kind, as Plex last counted them.
     library_items: RwLock<Vec<LibraryItems>>,
+    /// How the media tools are confined, as found at start.
+    media_sandbox: RwLock<Option<Arc<crate::media_sandbox::SandboxState>>>,
 }
 
 /// How often the libraries' items are counted: each count asks Plex.
@@ -379,6 +381,7 @@ impl Default for Metrics {
             link_bytes: Default::default(),
             hole_punches: Default::default(),
             library_items: RwLock::default(),
+            media_sandbox: RwLock::default(),
         }
     }
 }
@@ -452,6 +455,52 @@ impl Metrics {
             }
         });
         self.sources().catalog = Some(catalog);
+    }
+
+    /// How the media tools are confined, as found at start.
+    pub fn observe_media_sandbox(&self, state: Arc<crate::media_sandbox::SandboxState>) {
+        *self.media_sandbox.write() = Some(state);
+    }
+
+    /// The media sandbox's families: none of their samples before the
+    /// server found it.
+    fn media_sandbox(&self, families: &mut Vec<Family>) {
+        let state = self.media_sandbox.read().clone();
+        families.push(Family {
+            name: "spoolframe_media_sandbox",
+            help: "1 for the level that confines the media tools (ffmpeg, ffprobe, tesseract, the \
+                   subtitle decoder), 0 for the others: full (Landlock and seccomp), seccomp_only, \
+                   landlock_only or off; Landlock counts once the self-test at start passed. \
+                   setting is media.sandbox: required, auto or off. Read without a session by \
+                   whoever admin.metrics_from allows, and sent to an OTLP collector.",
+            kind: Kind::Gauge,
+            samples: state.as_ref().map_or_else(Vec::new, |state| {
+                let now = state.level();
+                let setting = state.setting().as_str();
+                spoolframe_admin_api::SandboxLevel::ALL
+                    .iter()
+                    .map(|&level| {
+                        Sample::labelled(
+                            &[("level", level.as_str()), ("setting", setting)],
+                            f64::from(u8::from(level == now)),
+                        )
+                    })
+                    .collect()
+            }),
+        });
+        families.push(Family {
+            name: "spoolframe_media_sandbox_landlock_abi",
+            help: "The Landlock ABI the media tools are shown confined with; 0 when they are not \
+                   confined by Landlock, or its self-test did not pass. Read without a session by \
+                   whoever admin.metrics_from allows, and sent to an OTLP collector.",
+            kind: Kind::Gauge,
+            samples: state.as_ref().map_or_else(Vec::new, |state| {
+                vec![Sample::labelled(
+                    &[],
+                    f64::from(state.landlock_abi().unwrap_or(0)),
+                )]
+            }),
+        });
     }
 
     /// Where histogram values go as they are observed: the OTLP export.
@@ -876,6 +925,7 @@ impl Metrics {
         self.process(&mut families);
         self.caches(&mut families);
         self.federation(&mut families);
+        self.media_sandbox(&mut families);
         self.observed(&mut families);
         families
     }

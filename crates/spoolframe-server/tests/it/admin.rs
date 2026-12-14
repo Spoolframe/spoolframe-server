@@ -334,6 +334,73 @@ async fn an_admin_sees_the_server_s_status_and_a_user_does_not() {
     assert_eq!(code(err), error_code::FORBIDDEN);
 }
 
+/// What confines the media tools, as the server found it at start, is
+/// on the admin's status: here, `auto` on a kernel whose Landlock is not
+/// enabled at boot.
+#[tokio::test]
+async fn an_admin_sees_how_the_media_tools_are_confined() {
+    use spoolframe_admin_api::{
+        LandlockStatus, MediaSandbox, SandboxCheck, SandboxLevel, SandboxSetting, SeccompStatus,
+        ServerFilter,
+    };
+    use spoolframe_media::harden;
+    use spoolframe_media::sandbox::{Confinement, LandlockAbsent, Mode};
+    use spoolframe_server::media_sandbox::{Check, SandboxState};
+
+    let dir = state_dir("media-sandbox").await;
+    let auth = Auth::new(Store::open(dir.as_ref()).await.unwrap());
+    let state = SandboxState::new(
+        Confinement {
+            mode: Mode::Auto,
+            landlock: Some(Err(LandlockAbsent::NotEnabled)),
+            seccomp: Some(Ok(())),
+        },
+        harden::Filter::Loaded,
+    )
+    .with_decoder_check(Check::Passed);
+    let status = admin::StatusSource::new(
+        spoolframe_server::network::ServerName::new("Den"),
+        server_id(),
+        crate::support::transcoding(),
+    )
+    .with_media_sandbox(std::sync::Arc::new(state));
+    let (addr, handle) = admin::serve(
+        "127.0.0.1:0".parse().unwrap(),
+        Admin {
+            status: std::sync::Arc::new(status),
+            ..admin(auth, Some(SetupCode::new(CODE)))
+        },
+        Origins::default(),
+        TrustedProxies::default(),
+    )
+    .await
+    .unwrap();
+    std::mem::forget(handle);
+    let setup = anonymous(addr)
+        .await
+        .setup(setup(CODE, "root", "correct horse"))
+        .await
+        .unwrap();
+    let status = with_token(addr, &setup.token)
+        .await
+        .server_status()
+        .await
+        .unwrap();
+    assert_eq!(
+        status.media_sandbox,
+        Some(MediaSandbox {
+            setting: SandboxSetting::Auto,
+            level: SandboxLevel::SeccompOnly,
+            landlock: LandlockStatus::NotEnabled,
+            seccomp: SeccompStatus::On,
+            self_test: SandboxCheck::NotRun,
+            // Without Landlock the decoder's check only shows it runs.
+            decoder_check: SandboxCheck::RanUnconfined,
+            server_filter: ServerFilter::Loaded,
+        })
+    );
+}
+
 #[tokio::test]
 async fn plex_watch_sync_says_when_it_is_not_configured() {
     let (_, admin, _dir) = admin_client("no-plex-sync").await;

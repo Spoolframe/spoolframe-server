@@ -1,0 +1,137 @@
+# A hardened systemd unit for the Spoolframe server on a host without the
+# NixOS module (nix/nixos-module.nix), which makes the same unit. Keep the
+# two in step: `nix flake check` (reference-unit) compares them.
+#
+# Install:
+#   useradd --system --user-group --home-dir /var/lib/spoolframe --shell /usr/sbin/nologin spoolframe
+#   install -m 0755 spoolframe-server /usr/local/bin/
+#   install -D -o root -g spoolframe -m 0640 server.ucl /etc/spoolframe/server.ucl
+#   install -m 0644 spoolframe.service spoolframe-seal.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable spoolframe-seal && systemctl enable --now spoolframe
+#
+# server.ucl may hold secrets (an OIDC client secret, an OTLP header):
+# readable by root and the server's group only.
+#
+# The media tools (ffmpeg, ffprobe, tesseract) are confined by the server
+# itself with Landlock and seccomp (media.sandbox). This unit allows the
+# Landlock calls they need; set media.sandbox = "required" in server.ucl so
+# the server does not start without them. The admin's Server page shows
+# what confines them.
+#
+# secrets.sealing: spoolframe-seal.service seals the master key to this
+# machine before each start, and LoadCredentialEncrypted below gives it to
+# the server, as the NixOS module does. Without that unit the key is never
+# sealed: under "auto" the Server page then says it is sealed at the next
+# start, at every start. Set secrets.sealing = "off" in server.ucl if you
+# do not install it: the key stays a plain file, mode 0600, in the state
+# directory.
+
+[Unit]
+Description=Spoolframe media server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# Run the server with its config and state directory.
+ExecStart=/usr/local/bin/spoolframe-server --config /etc/spoolframe/server.ucl --state-dir /var/lib/spoolframe
+# `systemctl reload spoolframe` makes the server read its config again.
+ExecReload=/bin/kill -HUP $MAINPID
+# The system user made above; not root.
+User=spoolframe
+Group=spoolframe
+# The web UI's "Restart now" exits with 75 for systemd to start it again.
+Environment=SPOOLFRAME_SUPERVISED=systemd
+# Start again after a crash or an admin's restart.
+Restart=on-failure
+# Wait 2 s before a restart.
+RestartSec=2
+
+# /var/lib/spoolframe: the key, the database and the settings; only its owner may enter.
+StateDirectory=spoolframe
+# The state directory is the user's alone.
+StateDirectoryMode=0700
+# The master key, sealed by spoolframe-seal.service, opened by systemd into
+# memory for the server. Not there yet (a first start, or sealing "off"):
+# the server starts with its key plain.
+LoadCredentialEncrypted=spoolframe-master-key
+# /var/cache/spoolframe: encode output and subtitles read as text.
+CacheDirectory=spoolframe
+# The cache directory is the user's alone.
+CacheDirectoryMode=0700
+
+# The whole file system read-only, but the state and cache directories.
+ProtectSystem=strict
+# No /home; set read-only if the media is under /home.
+ProtectHome=true
+# A /tmp of its own.
+PrivateTmp=true
+# Files it makes are its own (the server sets the same umask).
+UMask=0077
+# No devices but the basic ones (/dev/null, /dev/urandom, ...).
+PrivateDevices=true
+# Only the devices DeviceAllow names, and the basic ones.
+DevicePolicy=closed
+# A GPU for hardware encoding: set PrivateDevices=false and PrivateUsers=false,
+# add the user to the render group (VA-API, QSV), then allow its nodes:
+#DeviceAllow=/dev/dri/renderD128 rw
+#DeviceAllow=char-drm rw
+#DeviceAllow=char-nvidia rw
+#DeviceAllow=char-nvidia-frontend rw
+#DeviceAllow=char-nvidia-uvm rw
+#DeviceAllow=char-nvidia-caps rw
+# A user namespace of its own; hides the render group's devices, so false with a GPU.
+PrivateUsers=true
+# No setuid or file-capability program gains privileges.
+NoNewPrivileges=true
+# /proc/sys and /sys read-only.
+ProtectKernelTunables=true
+# No kernel modules loaded.
+ProtectKernelModules=true
+# No kernel log read.
+ProtectKernelLogs=true
+# The cgroup tree read-only.
+ProtectControlGroups=true
+# The clock cannot be set.
+ProtectClock=true
+# The host name cannot be changed.
+ProtectHostname=true
+# Other processes are hidden in /proc; its own children stay visible.
+ProtectProc=invisible
+# Only the processes' part of /proc.
+ProcSubset=pid
+# No new namespaces.
+RestrictNamespaces=true
+# No real-time scheduling.
+RestrictRealtime=true
+# No setuid or setgid files made.
+RestrictSUIDSGID=true
+# Its System V IPC and POSIX message queues are removed when it stops.
+RemoveIPC=true
+# The execution domain cannot be changed.
+LockPersonality=true
+# IP, Unix sockets, and netlink to watch the host's interfaces.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+# No capabilities at all.
+CapabilityBoundingSet=
+# Only the host's native system call ABI.
+SystemCallArchitectures=native
+# A service's usual calls, without privileged ones and resource changes.
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+# But the two calls that run previews at the lowest CPU and I/O priority.
+SystemCallFilter=setpriority ioprio_set
+# And Landlock's three calls, with which the media tools confine themselves.
+SystemCallFilter=landlock_create_ruleset landlock_add_rule landlock_restrict_self
+# A refused call fails with EPERM instead of killing the server.
+SystemCallErrorNumber=EPERM
+# MemoryDenyWriteExecute is left out: GPU drivers compile shaders at run time.
+
+# Past this the service is slowed and its memory reclaimed.
+MemoryHigh=6G
+# Past this the kernel kills in the service.
+MemoryMax=8G
+# Threads and processes, ffmpeg's and tesseract's included.
+TasksMax=4096
+
+[Install]
+WantedBy=multi-user.target

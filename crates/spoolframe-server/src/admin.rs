@@ -250,6 +250,8 @@ pub struct StatusSource {
     experimental: Vec<&'static str>,
     /// What `/.well-known/spoolframe` answers.
     lookup_document: LookupDocument,
+    /// How the media tools are confined, as found at start.
+    media_sandbox: Option<Arc<crate::media_sandbox::SandboxState>>,
 }
 
 /// What `/.well-known/spoolframe` answers (`network.publish_lookup`,
@@ -314,7 +316,14 @@ impl StatusSource {
             web_urls: OnceLock::new(),
             experimental: Vec::new(),
             lookup_document: LookupDocument::default(),
+            media_sandbox: None,
         }
+    }
+
+    /// How the media tools are confined, as found at start.
+    pub fn with_media_sandbox(mut self, state: Arc<crate::media_sandbox::SandboxState>) -> Self {
+        self.media_sandbox = Some(state);
+        self
     }
 
     /// What `/.well-known/spoolframe` answers.
@@ -544,6 +553,15 @@ impl StatusSource {
             experimental_features: names(&protocol.experimental),
             // Said by `server_status`, which reads whether the key is saved.
             secret_sealing: None,
+            // The decoder's check, when the start skipped it, as it ended
+            // since.
+            media_sandbox: self.media_sandbox.as_ref().map(|state| {
+                state.report(
+                    self.subtitles
+                        .as_ref()
+                        .and_then(|subtitles| subtitles.decoder_checked()),
+                )
+            }),
         }
     }
 }

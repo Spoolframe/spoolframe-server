@@ -177,6 +177,59 @@ fn resolve_dir(dir: &Path) -> std::io::Result<PathBuf> {
 /// empty the database through its path.
 pub const MIN_LANDLOCK_ABI: i32 = 3;
 
+/// Why runs are not confined by Landlock, as found at start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LandlockAbsent {
+    /// The kernel has no Landlock (`ENOSYS`): too old, or built without.
+    NotInKernel,
+    /// Built in, but not enabled at boot (`EOPNOTSUPP`): `lsm=` lacks it.
+    NotEnabled,
+    /// A call is refused (`EPERM`), by a seccomp filter around the
+    /// server: systemd's `SystemCallFilter`, or a container runtime's
+    /// seccomp profile.
+    Refused(String),
+    /// An ABI older than [`MIN_LANDLOCK_ABI`].
+    TooOld(i32),
+    /// Anything else: the call failed otherwise, or no ruleset could be
+    /// made.
+    Failed(String),
+}
+
+impl std::fmt::Display for LandlockAbsent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotInKernel => f.write_str("this kernel has no Landlock"),
+            Self::NotEnabled => f.write_str(
+                "Landlock is not enabled on this kernel (add it to the lsm= boot parameter)",
+            ),
+            Self::Refused(error) => write!(
+                f,
+                "the Landlock calls are refused by a seccomp filter around the server, such as \
+                 systemd's SystemCallFilter or a container runtime's seccomp profile (Docker's \
+                 or Podman's --security-opt seccomp=…): {error}"
+            ),
+            Self::TooOld(abi) => write!(
+                f,
+                "this kernel's Landlock is ABI {abi}; confining needs ABI {MIN_LANDLOCK_ABI} \
+                 (Linux 6.2) or later"
+            ),
+            Self::Failed(reason) => f.write_str(reason),
+        }
+    }
+}
+
+/// What confines the tools, as [`Sandbox::new`] found it: the setting,
+/// and for each layer whether it is on or why not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Confinement {
+    pub mode: Mode,
+    /// Landlock's ABI, or why runs are not confined by it; `None` under
+    /// `off`, which does not ask.
+    pub landlock: Option<Result<i32, LandlockAbsent>>,
+    /// Whether the seccomp filter is on, or why not; `None` under `off`.
+    pub seccomp: Option<Result<(), String>>,
+}
+
 /// How the tools run: confined by Landlock and seccomp, by seccomp alone,
 /// or not at all. Cheap to clone.
 #[derive(Debug, Clone)]
@@ -184,6 +237,8 @@ pub struct Sandbox(Arc<Inner>);
 
 #[derive(Debug, Clone)]
 struct Inner {
+    /// What was found at start, for the admin to see.
+    confinement: Confinement,
     /// Landlock's ABI on this kernel, when runs are confined by it.
     landlock: Option<i32>,
     /// The seccomp filters, unless `off`.
@@ -210,6 +265,11 @@ impl Sandbox {
     /// `media.sandbox = "off"`.
     pub fn off() -> Self {
         Self(Arc::new(Inner {
+            confinement: Confinement {
+                mode: Mode::Off,
+                landlock: None,
+                seccomp: None,
+            },
             landlock: None,
             seccomp: None,
             hidden: Vec::new(),
@@ -256,7 +316,7 @@ impl Sandbox {
     /// why there is none.
     fn with_landlock(
         mode: Mode,
-        abi: Result<i32, String>,
+        abi: Result<i32, LandlockAbsent>,
         hidden: Vec<PathBuf>,
         gpu: GpuDevices,
     ) -> Result<Self, SandboxError> {
@@ -283,6 +343,11 @@ impl Sandbox {
         }
         let hidden = resolved;
         let mut inner = Inner {
+            confinement: Confinement {
+                mode,
+                landlock: None,
+                seccomp: None,
+            },
             landlock: None,
             seccomp: None,
             hidden,
@@ -299,17 +364,20 @@ impl Sandbox {
         let seccomp = filters();
         let landlock = abi.and_then(|abi| {
             if abi < MIN_LANDLOCK_ABI {
-                return Err(format!(
-                    "this kernel's Landlock is ABI {abi}; confining needs ABI \
-                     {MIN_LANDLOCK_ABI} (Linux 6.2) or later"
-                ));
+                return Err(LandlockAbsent::TooOld(abi));
             }
             // The calls a run makes before it starts, but the last: a
             // seccomp filter (systemd's SystemCallFilter) may refuse them.
-            ruleset(abi, &inner, None, &Jail::new(Limits::PROBE))
-                .map_err(|e| format!("cannot make a Landlock ruleset: {e}"))?;
+            ruleset(abi, &inner, None, &Jail::new(Limits::PROBE)).map_err(|e| {
+                match os_error(&e) {
+                    Some(libc::EPERM) => LandlockAbsent::Refused(e.to_string()),
+                    _ => LandlockAbsent::Failed(format!("cannot make a Landlock ruleset: {e}")),
+                }
+            })?;
             Ok(abi)
         });
+        inner.confinement.landlock = Some(landlock.clone());
+        inner.confinement.seccomp = Some(seccomp.as_ref().map(|_| ()).map_err(Clone::clone));
         match (landlock, seccomp) {
             (Ok(abi), Ok(filters)) => {
                 tracing::info!(
@@ -319,12 +387,17 @@ impl Sandbox {
                 inner.landlock = Some(abi);
                 inner.seccomp = Some(Arc::new(filters));
             }
-            (Err(reason), _) | (_, Err(reason)) if mode == Mode::Required => {
+            (Err(absent), _) if mode == Mode::Required => {
+                return Err(SandboxError::Unavailable {
+                    reason: absent.to_string(),
+                });
+            }
+            (_, Err(reason)) if mode == Mode::Required => {
                 return Err(SandboxError::Unavailable { reason });
             }
-            (Err(reason), seccomp) => {
+            (Err(absent), seccomp) => {
                 tracing::error!(
-                    reason,
+                    reason = %absent,
                     "MEDIA TOOLS RUN WITHOUT LANDLOCK: ffmpeg, ffprobe and tesseract parse \
                      untrusted files with the server's own access to its state directory, \
                      limited only by a seccomp filter and resource limits. Use Linux 6.2 or \
@@ -360,6 +433,12 @@ impl Sandbox {
         self.0.landlock
     }
 
+    /// What confines the runs, and why a layer is missing, as found when
+    /// this sandbox was made.
+    pub fn confinement(&self) -> &Confinement {
+        &self.0.confinement
+    }
+
     /// The same confinement with `gpu` as the host's GPU nodes: one card's
     /// (PGPU-05), so a run on it may open its nodes and no other card's.
     pub fn with_gpu(&self, gpu: GpuDevices) -> Self {
@@ -371,7 +450,7 @@ impl Sandbox {
 }
 
 /// This kernel's Landlock ABI, or why it has none.
-fn landlock_abi() -> Result<i32, String> {
+fn landlock_abi() -> Result<i32, LandlockAbsent> {
     const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1;
     // SAFETY: landlock_create_ruleset(2) with no attributes and the version
     // flag only reads its arguments.
@@ -384,19 +463,15 @@ fn landlock_abi() -> Result<i32, String> {
         )
     };
     if abi >= 0 {
-        return i32::try_from(abi).map_err(|_| format!("Landlock ABI {abi}?"));
+        return i32::try_from(abi)
+            .map_err(|_| LandlockAbsent::Failed(format!("Landlock ABI {abi}?")));
     }
     let error = std::io::Error::last_os_error();
     Err(match error.raw_os_error() {
-        Some(libc::ENOSYS) => "this kernel has no Landlock".to_owned(),
-        Some(libc::EOPNOTSUPP) => {
-            "Landlock is not enabled on this kernel (add it to the lsm= boot parameter)".to_owned()
-        }
-        Some(libc::EPERM) => format!(
-            "landlock_create_ruleset(2) is refused, by a seccomp filter such as systemd's \
-             SystemCallFilter: {error}"
-        ),
-        _ => format!("landlock_create_ruleset(2): {error}"),
+        Some(libc::ENOSYS) => LandlockAbsent::NotInKernel,
+        Some(libc::EOPNOTSUPP) => LandlockAbsent::NotEnabled,
+        Some(libc::EPERM) => LandlockAbsent::Refused(error.to_string()),
+        _ => LandlockAbsent::Failed(format!("landlock_create_ruleset(2): {error}")),
     })
 }
 
@@ -877,21 +952,23 @@ impl Tool {
     /// Shows that this tool, run as ffprobe, is confined: it can neither
     /// read `secret` (a directory no run is given: the state directory)
     /// nor connect to a listener on loopback. What it showed, for the log;
-    /// or what got through.
-    pub async fn check_confined(&self, secret: &Path) -> Result<String, String> {
+    /// or why it was not shown.
+    pub async fn check_confined(&self, secret: &Path) -> Result<String, NotShown> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")
             .and_then(|l| l.set_nonblocking(true).map(|()| l))
-            .map_err(|e| format!("cannot listen on loopback to check with: {e}"))?;
-        let address = listener
-            .local_addr()
-            .map_err(|e| format!("cannot listen on loopback to check with: {e}"))?;
+            .map_err(|e| {
+                NotShown::CouldNotVerify(format!("cannot listen on loopback to check with: {e}"))
+            })?;
+        let address = listener.local_addr().map_err(|e| {
+            NotShown::CouldNotVerify(format!("cannot listen on loopback to check with: {e}"))
+        })?;
         let read = self.check_run(secret.as_os_str().to_owned()).await?;
         if !read.contains("Permission denied") {
-            return Err(format!(
+            return Err(NotShown::GotThrough(format!(
                 "{} could read {}: {read}",
                 self.program.display(),
                 secret.display()
-            ));
+            )));
         }
         // One second to give up waiting for data, had it connected.
         let url = format!("tcp://{address}?timeout=1000000");
@@ -899,10 +976,10 @@ impl Tool {
         match listener.accept() {
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
             accepted => {
-                return Err(format!(
+                return Err(NotShown::GotThrough(format!(
                     "{} connected to {address}: {accepted:?}; it said {connect}",
                     self.program.display()
-                ));
+                )));
             }
         }
         Ok(format!(
@@ -913,12 +990,16 @@ impl Tool {
         ))
     }
 
-    /// ffprobe on `target`, which must fail: what it said.
-    async fn check_run(&self, target: OsString) -> Result<String, String> {
+    /// ffprobe on `target`, which must fail: what it said. One that does
+    /// not start or does not end shows nothing either way.
+    async fn check_run(&self, target: OsString) -> Result<String, NotShown> {
+        let cannot_run = |e: std::io::Error| {
+            NotShown::CouldNotVerify(format!("cannot run {}: {e}", self.program.display()))
+        };
         let mut command = self
             .command_off_thread(Jail::new(Limits::PROBE))
             .await
-            .map_err(|e| format!("cannot run {}: {e}", self.program.display()))?;
+            .map_err(cannot_run)?;
         command
             .args(["-v", "error", "-i"])
             .arg(&target)
@@ -929,17 +1010,37 @@ impl Tool {
             crate::capped::output(command, crate::capped::KEPT),
         )
         .await
-        .map_err(|_| format!("{} did not end", self.program.display()))?
-        .map_err(|e| format!("cannot run {}: {e}", self.program.display()))?;
+        .map_err(|_| NotShown::CouldNotVerify(format!("{} did not end", self.program.display())))?
+        .map_err(cannot_run)?;
         let said = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         if output.status.success() {
-            return Err(format!(
+            return Err(NotShown::GotThrough(format!(
                 "{} read {}: {said}",
                 self.program.display(),
                 target.to_string_lossy()
-            ));
+            )));
         }
         Ok(said)
+    }
+}
+
+/// Why [`Tool::check_confined`] did not show a tool confined.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotShown {
+    /// The check could not run to its end: the tool did not start (a
+    /// confinement the child could not apply stops it before exec), or
+    /// did not end. Nothing was shown either way.
+    CouldNotVerify(String),
+    /// The tool reached what it must not: the state directory, or
+    /// loopback.
+    GotThrough(String),
+}
+
+impl std::fmt::Display for NotShown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CouldNotVerify(reason) | Self::GotThrough(reason) => f.write_str(reason),
+        }
     }
 }
 
@@ -1227,20 +1328,31 @@ fn restrict(ruleset: RulesetCreated) -> std::io::Result<()> {
         // Every right was asked for as a hard requirement, so this does
         // not happen; if it did, the run would not start half confined.
         Ok(_) => Err(std::io::Error::from_raw_os_error(libc::ENOTSUP)),
-        Err(e) => {
-            let mut source: Option<&dyn std::error::Error> = Some(&e);
-            while let Some(error) = source {
-                if let Some(code) = error
-                    .downcast_ref::<std::io::Error>()
-                    .and_then(std::io::Error::raw_os_error)
-                {
-                    return Err(std::io::Error::from_raw_os_error(code));
-                }
-                source = error.source();
-            }
-            Err(std::io::Error::from_raw_os_error(libc::EPERM))
-        }
+        Err(e) => Err(std::io::Error::from_raw_os_error(
+            os_error(&e).unwrap_or(libc::EPERM),
+        )),
     }
+}
+
+/// The errno beneath `error`, through the errors it wraps (the landlock
+/// crate's wrap the call's, and `io::Error::other` wraps theirs).
+fn os_error(error: &(dyn std::error::Error + 'static)) -> Option<i32> {
+    let mut next = Some(error);
+    while let Some(error) = next {
+        next = match error.downcast_ref::<std::io::Error>() {
+            Some(io) => {
+                if let Some(code) = io.raw_os_error() {
+                    return Some(code);
+                }
+                match io.get_ref() {
+                    Some(inner) => Some(inner as &(dyn std::error::Error + 'static)),
+                    None => error.source(),
+                }
+            }
+            None => error.source(),
+        };
+    }
+    None
 }
 
 /// The child loads the seccomp filters. Through prctl(2), not seccomp(2),
@@ -1972,13 +2084,13 @@ mod tests {
         assert!("on".parse::<Mode>().is_err());
     }
 
-    fn with(mode: Mode, abi: Result<i32, String>) -> Result<Sandbox, SandboxError> {
+    fn with(mode: Mode, abi: Result<i32, LandlockAbsent>) -> Result<Sandbox, SandboxError> {
         Sandbox::with_landlock(mode, abi, Vec::new(), GpuDevices::default())
     }
 
     #[test]
     fn required_refuses_a_kernel_without_landlock() {
-        let err = with(Mode::Required, Err("this kernel has no Landlock".into())).unwrap_err();
+        let err = with(Mode::Required, Err(LandlockAbsent::NotInKernel)).unwrap_err();
         assert!(err.to_string().contains("no Landlock"), "{err}");
     }
 
@@ -1990,7 +2102,7 @@ mod tests {
 
     #[test]
     fn auto_without_landlock_runs_with_seccomp_alone() {
-        let sandbox = with(Mode::Auto, Err("this kernel has no Landlock".into())).unwrap();
+        let sandbox = with(Mode::Auto, Err(LandlockAbsent::NotInKernel)).unwrap();
         assert!(!sandbox.confines());
         assert!(sandbox.0.seccomp.is_some());
     }
@@ -2002,12 +2114,83 @@ mod tests {
         assert!(sandbox.0.seccomp.is_none());
     }
 
+    #[test]
+    fn auto_without_landlock_records_why() {
+        let sandbox = with(Mode::Auto, Err(LandlockAbsent::NotEnabled)).unwrap();
+        assert_eq!(
+            *sandbox.confinement(),
+            Confinement {
+                mode: Mode::Auto,
+                landlock: Some(Err(LandlockAbsent::NotEnabled)),
+                seccomp: Some(Ok(())),
+            }
+        );
+    }
+
+    #[test]
+    fn a_landlock_too_old_is_recorded_with_its_abi() {
+        let sandbox = with(Mode::Auto, Ok(2)).unwrap();
+        assert_eq!(
+            sandbox.confinement().landlock,
+            Some(Err(LandlockAbsent::TooOld(2)))
+        );
+    }
+
+    #[test]
+    fn off_records_nothing_asked() {
+        let sandbox = with(Mode::Off, Err(LandlockAbsent::NotInKernel)).unwrap();
+        assert_eq!(
+            *sandbox.confinement(),
+            Confinement {
+                mode: Mode::Off,
+                landlock: None,
+                seccomp: None,
+            }
+        );
+    }
+
+    /// Needs a kernel with Landlock ABI 3 or later, as
+    /// [`this_kernel_confines`] does.
+    #[test]
+    fn confined_records_the_abi_and_the_filter() {
+        let abi = landlock_abi().unwrap();
+        let sandbox = with(Mode::Required, Ok(abi)).unwrap();
+        assert_eq!(
+            *sandbox.confinement(),
+            Confinement {
+                mode: Mode::Required,
+                landlock: Some(Ok(abi)),
+                seccomp: Some(Ok(())),
+            }
+        );
+    }
+
+    #[test]
+    fn a_missing_landlock_says_what_it_said_before() {
+        assert_eq!(
+            LandlockAbsent::NotEnabled.to_string(),
+            "Landlock is not enabled on this kernel (add it to the lsm= boot parameter)"
+        );
+        let refused = LandlockAbsent::Refused("Operation not permitted".into()).to_string();
+        assert!(refused.contains("SystemCallFilter"), "{refused}");
+        assert!(refused.contains("--security-opt seccomp="), "{refused}");
+    }
+
+    /// A ruleset refused as it is made is told by its errno, wrapped as
+    /// `ruleset` wraps the landlock crate's errors.
+    #[test]
+    fn the_errno_is_found_beneath_the_errors_that_wrap_it() {
+        let wrapped = std::io::Error::other(std::io::Error::from_raw_os_error(libc::EPERM));
+        assert_eq!(os_error(&wrapped), Some(libc::EPERM));
+        assert_eq!(os_error(&std::io::Error::other("no errno")), None);
+    }
+
     /// A sandbox kept out of `hidden`, unconfined (the hidden check is the
     /// same whatever the mode).
     fn hiding(mode: Mode, hidden: PathBuf) -> Result<Sandbox, SandboxError> {
         Sandbox::with_landlock(
             mode,
-            Err("this kernel has no Landlock".into()),
+            Err(LandlockAbsent::NotInKernel),
             vec![hidden],
             GpuDevices::default(),
         )

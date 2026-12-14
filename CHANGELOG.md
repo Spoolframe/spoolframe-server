@@ -60,6 +60,45 @@
   `SpoolSession.next_up_remove()` (`NextUpRemoveApi`) over UniFFI. Each
   change drops the kept Home.
 
+- Added, admin API (additive): `ServerStatus.mediaSandbox`, how the
+  media tools are confined as the server found it at start: the
+  `media.sandbox` setting, the level (full, seccomp only, Landlock only,
+  off), Landlock (its ABI, or why it is absent), seccomp, the self-test,
+  the subtitle decoder's check and the server's own seccomp filter. An
+  older server leaves it out; each enum reads a newer server's states as
+  `Unknown`. A check is passed, failed, could not verify (its tool did
+  not start or did not end), not run, or, for the decoder without
+  Landlock, ran unconfined.
+- Added, server: the media sandbox on the admin's Server page ("Media
+  sandbox"), in `spoolframe-server status`, and on `/metrics` as
+  `spoolframe_media_sandbox{level="full|seccomp_only|landlock_only|off",setting="required|auto|off"}`
+  and `spoolframe_media_sandbox_landlock_abi`. Landlock counts in the
+  level, and its ABI, only once the self-test at start passed, under
+  `auto` as under `required`. `/metrics` asks for no session: whoever
+  `admin.metrics_from` allows reads them, and an OTLP collector gets
+  them with `telemetry.otlp.metrics`.
+- Added, web UI and `status`: a warning when the media tools run
+  without Landlock or without seccomp under `media.sandbox = "auto"`,
+  when it is `"off"`, or when the self-test or the subtitle decoder's
+  check failed or could not verify: what is missing, the likely cause
+  (no Landlock in the kernel, `lsm=` without it, refused by a seccomp
+  filter: systemd's `SystemCallFilter` or a container runtime's profile)
+  and the fix (a newer kernel, `lsm=`, allowing the Landlock calls, or
+  `"required"`). `MediaSandbox::warnings` in the admin API crate makes
+  them. A check not run says why.
+- Changed, server: the media tools' self-test logs its pass at INFO, one
+  line, where it was at DEBUG.
+- Added: `contrib/systemd/spoolframe.service`, a hardened unit for
+  hosts without the NixOS module, with the module's hardening (no GPU;
+  the GPU lines are there, commented out), each option explained, and
+  how to install it, and `contrib/systemd/spoolframe-seal.service`,
+  which seals the master key before each start as the module's
+  `spoolframe-seal` does. The README points to them and says what
+  `secrets.sealing` needs without the seal unit. The flake check
+  `reference-unit` fails when a file's `[Service]` lines of a compared
+  key are not exactly the module's, or it sets a key the module does
+  not, and runs `systemd-analyze verify` on both files.
+
 - Changed, SDK: dropping a `PlaybackController` drops its futures on
   the app's `LocalSpawn` at once, on the thread that drops it: the one
   that follows the playback's changes, and a restart under way, whose

@@ -1,0 +1,61 @@
+# Seals the Spoolframe server's master key to this machine (RFC-013,
+# secrets.sealing), before each start of spoolframe.service, as the NixOS
+# module's spoolframe-seal unit does. Keep the two in step: `nix flake
+# check` (reference-unit) compares them.
+#
+# Sealing needs root (the TPM, or the host key), and a service cannot
+# start while it waits for its credential, so it is a unit of its own. It
+# seals the key with systemd-creds into /etc/credstore.encrypted, and
+# spoolframe.service's LoadCredentialEncrypted= gives it to the server. A
+# first start has no key yet: the server makes it plain, and the next
+# start seals it once the key is saved (a backup downloaded, or the
+# recovery phrase confirmed saved). Install it with spoolframe.service:
+# see that file.
+#
+# /etc/credstore.encrypted and, sealing to the host key (no TPM, or
+# secrets.sealing = "host"), /var/lib/systemd/credential.secret must
+# persist across boots.
+
+[Unit]
+Description=Seal the Spoolframe server's master key to this machine
+Before=spoolframe.service
+# Nothing to seal before the server made its state directory.
+ConditionPathIsDirectory=/var/lib/spoolframe
+RequiresMountsFor=/var/lib/spoolframe
+# Tried a few times, a few seconds apart, before the server's start fails
+# with it: a TPM whose device comes up a moment late, at boot, opens on a
+# later try.
+StartLimitBurst=5
+StartLimitIntervalSec=120
+
+[Service]
+# `secrets seal`, with the server's own config and state directory.
+ExecStart=/usr/local/bin/spoolframe-server --config /etc/spoolframe/server.ucl --state-dir /var/lib/spoolframe secrets seal
+# Runs once before each start of the server.
+Type=oneshot
+# Tried again after a failure.
+Restart=on-failure
+# Wait 3 s between tries.
+RestartSec=3s
+# A TPM that does not answer fails the start, instead of holding the server.
+TimeoutStartSec=2min
+# Files it makes are root's alone.
+UMask=0077
+# No network.
+PrivateNetwork=true
+# A /tmp of its own.
+PrivateTmp=true
+# No /home.
+ProtectHome=true
+# No setuid or file-capability program gains privileges.
+NoNewPrivileges=true
+# /proc/sys and /sys read-only.
+ProtectKernelTunables=true
+# No kernel modules loaded.
+ProtectKernelModules=true
+# The cgroup tree read-only.
+ProtectControlGroups=true
+
+[Install]
+# The server does not start without it.
+RequiredBy=spoolframe.service

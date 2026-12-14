@@ -253,7 +253,8 @@ async fn the_listening_line_names_the_wire_revision() {
 /// PX-11 finding 34: on a kernel with Landlock the media tools run
 /// confined without being asked, and the server checks it at start: a
 /// confined ffprobe is refused its state directory and a listener on
-/// loopback. The check's pass is logged at DEBUG: it is the usual case.
+/// loopback. The self-test's pass is one line at INFO, beside the line
+/// saying what confines them; the subtitle decoder's pass is DEBUG.
 #[tokio::test]
 async fn the_media_tools_run_confined_by_default() {
     let (_tmp, config) = config_with_state("sandbox-auto", &closed_port_url()).await;
@@ -262,14 +263,14 @@ async fn the_media_tools_run_confined_by_default() {
         log.contains("media tools run confined: Landlock ABI"),
         "{log}"
     );
-    assert!(!log.contains("the media tools are confined"), "{log}");
+    assert!(log.contains("the media tools are confined"), "{log}");
+    assert!(log.contains("refused reading"), "{log}");
+    assert!(!log.contains("the subtitle decoder is confined"), "{log}");
     running.stop_cleanly();
     let (running, log) = Running::start_with(
         &config,
         &[("SPOOLFRAME_LOG", "info,spoolframe_server=debug")],
     );
-    assert!(log.contains("the media tools are confined"), "{log}");
-    assert!(log.contains("refused reading"), "{log}");
     // And the subtitle decoder, this binary run again (finding 45).
     assert!(log.contains("the subtitle decoder is confined"), "{log}");
     running.stop_cleanly();
@@ -331,13 +332,15 @@ async fn a_required_sandbox_that_cannot_be_shown_to_confine_does_not_start() {
     assert!(stderr.contains("/nonexistent/ffprobe"), "{stderr}");
 }
 
-/// "auto" starts all the same, and says so at the error level.
+/// "auto" starts all the same, and says so at the error level: that the
+/// check could not verify, as ffprobe did not run, not that it got
+/// through.
 #[tokio::test]
 async fn an_auto_sandbox_that_cannot_be_shown_to_confine_starts_and_says_so() {
     let (_tmp, config) = config_with_state("sandbox-fallback", &closed_port_url()).await;
     with_media(&config, r#"ffprobe = "/nonexistent/ffprobe";"#);
     let (running, log) = Running::start(&config);
-    assert!(log.contains("MEDIA TOOLS MAY NOT BE CONFINED"), "{log}");
+    assert!(log.contains("MEDIA TOOLS NOT SHOWN CONFINED"), "{log}");
     assert!(log.contains("ERROR"), "{log}");
     running.stop_cleanly();
 }

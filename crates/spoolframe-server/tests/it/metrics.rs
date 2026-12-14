@@ -132,6 +132,72 @@ async fn behind_a_trusted_proxy_the_forwarded_address_is_the_caller() {
     );
 }
 
+/// The media sandbox's level and setting, and its Landlock ABI, as found
+/// at start, are on `/metrics`: seccomp alone here, Landlock refused.
+#[tokio::test]
+async fn the_media_sandbox_is_exported() {
+    use spoolframe_media::harden;
+    use spoolframe_media::sandbox::{Confinement, LandlockAbsent, Mode};
+    use spoolframe_server::media_sandbox::{Check, SandboxState};
+
+    let metrics = on("127.0.0.0/8, ::1");
+    let (addr, _dir) = serve("metrics-sandbox", Some(metrics.clone()), false).await;
+    // Before the server found it: the families, no samples.
+    let text = get(addr, None).await.text().await.unwrap();
+    assert!(
+        text.contains("# TYPE spoolframe_media_sandbox gauge\n"),
+        "{text}"
+    );
+    assert!(!text.contains("spoolframe_media_sandbox{"), "{text}");
+
+    metrics.observe_media_sandbox(Arc::new(SandboxState::new(
+        Confinement {
+            mode: Mode::Auto,
+            landlock: Some(Err(LandlockAbsent::Refused("EPERM".into()))),
+            seccomp: Some(Ok(())),
+        },
+        harden::Filter::Loaded,
+    )));
+    let text = get(addr, None).await.text().await.unwrap();
+    for line in [
+        "spoolframe_media_sandbox{level=\"full\",setting=\"auto\"} 0\n",
+        "spoolframe_media_sandbox{level=\"seccomp_only\",setting=\"auto\"} 1\n",
+        "spoolframe_media_sandbox{level=\"landlock_only\",setting=\"auto\"} 0\n",
+        "spoolframe_media_sandbox{level=\"off\",setting=\"auto\"} 0\n",
+        "spoolframe_media_sandbox_landlock_abi 0\n",
+    ] {
+        assert!(text.contains(line), "no {line:?} in {text}");
+    }
+
+    let confined = || {
+        SandboxState::new(
+            Confinement {
+                mode: Mode::Required,
+                landlock: Some(Ok(6)),
+                seccomp: Some(Ok(())),
+            },
+            harden::Filter::Loaded,
+        )
+    };
+    metrics.observe_media_sandbox(Arc::new(confined().with_self_test(Check::Passed)));
+    let full = [("level", "full"), ("setting", "required")];
+    assert_eq!(value(&metrics, "spoolframe_media_sandbox", &full), 1.0);
+    assert_eq!(
+        value(&metrics, "spoolframe_media_sandbox_landlock_abi", &[]),
+        6.0
+    );
+
+    // Landlock found, but its self-test could not run: not full.
+    metrics.observe_media_sandbox(Arc::new(
+        confined().with_self_test(Check::Unverified("cannot run ffprobe".into())),
+    ));
+    assert_eq!(value(&metrics, "spoolframe_media_sandbox", &full), 0.0);
+    assert_eq!(
+        value(&metrics, "spoolframe_media_sandbox_landlock_abi", &[]),
+        0.0
+    );
+}
+
 /// The number in family `name` with exactly `labels`.
 fn value(metrics: &Metrics, name: &str, labels: &[(&str, &str)]) -> f64 {
     let families = metrics.families();

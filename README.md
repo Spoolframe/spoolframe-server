@@ -63,6 +63,30 @@ map runs on NVIDIA's Vulkan driver. The images already set
 **No GPU:** the CPU encodes everything. A 4K HDR film to 1080p at real time
 takes about 6 cores per stream.
 
+## Run it with systemd
+
+On NixOS, the module in `nix/nixos-module.nix` makes a hardened unit. On
+another Linux host, start from
+[`contrib/systemd/spoolframe.service`](contrib/systemd/spoolframe.service):
+the same hardening, with how to install it at the top. It allows the
+Landlock calls the media tools confine themselves with; set
+`media.sandbox = "required"` so the server does not start without them.
+
+`secrets.sealing` (by default `"auto"`) seals the master key to the
+machine's TPM, or its host key, with `systemd-creds`. That needs root, so
+a second unit,
+[`contrib/systemd/spoolframe-seal.service`](contrib/systemd/spoolframe-seal.service),
+does it before each start, as the module's does. Install both. Without
+the seal unit nothing seals the key: under `"auto"` the Server page says
+the key is sealed at the next start, at every start. If you do not
+install it, set `secrets.sealing = "off"`: the key stays a plain file,
+mode 0600, in the state directory.
+
+`/metrics` (`admin.metrics`, off by default) asks for no session: any
+process at an address in `admin.metrics_from` (loopback by default) reads
+every family, among them how the media tools are confined. An OTLP
+collector gets the same with `telemetry.otlp.metrics`.
+
 ## Configuration
 
 The server reads one UCL file. To print every key with its default:

@@ -10,7 +10,9 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use spoolframe_media::Prober;
-use spoolframe_media::sandbox::{GpuDevices, GpuUse, Jail, Limits, Memory, Mode, Sandbox, Tool};
+use spoolframe_media::sandbox::{
+    GpuDevices, GpuUse, Jail, Limits, Memory, Mode, NotShown, Sandbox, Tool,
+};
 
 /// The sandbox the suites' real tools run in, with nothing hidden.
 fn shared() -> Sandbox {
@@ -552,11 +554,29 @@ async fn the_start_check_tells_a_confined_ffprobe_from_one_that_is_not() {
         .await
         .unwrap();
     assert!(shown.contains("refused reading"), "{shown}");
+    assert!(matches!(
+        Tool::unconfined("ffprobe").check_confined(&state).await,
+        Err(NotShown::GotThrough(_))
+    ));
+}
+
+/// A confined tool whose child fails before it runs the program (as one
+/// whose confinement cannot be applied does: the child stops before exec)
+/// shows nothing either way: not that it got through.
+#[tokio::test]
+async fn a_start_check_whose_tool_does_not_start_could_not_verify() {
+    let (_tmp, root) = scratch("check-not-started").await;
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    // A file the child cannot exec.
+    let program = root.join("ffprobe");
+    std::fs::write(&program, "not a program").unwrap();
+    let checked = Tool::new(&program, hiding(&state))
+        .check_confined(&state)
+        .await;
     assert!(
-        Tool::unconfined("ffprobe")
-            .check_confined(&state)
-            .await
-            .is_err()
+        matches!(checked, Err(NotShown::CouldNotVerify(_))),
+        "{checked:?}"
     );
 }
 

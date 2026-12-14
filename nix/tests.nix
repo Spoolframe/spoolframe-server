@@ -25,8 +25,8 @@ pkgs.testers.runNixOSTest {
   nodes.server = {
     imports = [spoolframeModule];
     environment.systemPackages = [pkgs.curl];
-    # A confinement check that passes logs at DEBUG only (main.rs,
-    # `confinement`); the script reads what it showed from the journal.
+    # A confinement check that passes logs below INFO (main.rs,
+    # `check_decoder`); the script reads what it showed from the journal.
     systemd.services.spoolframe.environment.SPOOLFRAME_LOG = "info,spoolframe_server=debug";
     # Root-only, as a real secret is: the service reads it as a credential.
     environment.etc."spoolframe-oidc-secret" = {
@@ -78,8 +78,8 @@ pkgs.testers.runNixOSTest {
   nodes.fresh = {
     imports = [spoolframeModule];
     environment.systemPackages = [pkgs.curl];
-    # A confinement check that passes logs at DEBUG only (main.rs,
-    # `confinement`); the script reads what it showed from the journal.
+    # A confinement check that passes logs below INFO (main.rs,
+    # `check_decoder`); the script reads what it showed from the journal.
     systemd.services.spoolframe.environment.SPOOLFRAME_LOG = "info,spoolframe_server=debug";
     services.spoolframe = {
       enable = true;
@@ -186,7 +186,7 @@ pkgs.testers.runNixOSTest {
     shown = [line for line in journal().splitlines() if "the media tools are confined" in line]
     assert shown, journal()
     assert "was refused reading /var/lib/spoolframe and connecting to 127.0.0.1:" in shown[-1], shown[-1]
-    for loud in ["MEDIA TOOLS RUN WITHOUT LANDLOCK", "MEDIA TOOLS RUN UNCONFINED", "MEDIA TOOLS MAY NOT BE CONFINED"]:
+    for loud in ["MEDIA TOOLS RUN WITHOUT LANDLOCK", "MEDIA TOOLS RUN UNCONFINED", "MEDIA TOOLS MAY NOT BE CONFINED", "MEDIA TOOLS NOT SHOWN CONFINED"]:
         assert loud not in journal(), loud
     # Finding 45: picture subtitles are decoded by the server's own binary
     # run again, confined as the tools are. At start, from inside the
