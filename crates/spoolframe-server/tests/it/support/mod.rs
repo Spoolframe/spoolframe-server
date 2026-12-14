@@ -2710,13 +2710,22 @@ impl Running {
         let stderr = child.stderr.take().unwrap();
         let mut log = String::new();
         let mut lines = std::io::BufReader::new(stderr).lines();
+        let mut listening = false;
         for line in lines.by_ref() {
             let line = line.unwrap();
             log.push_str(&line);
             log.push('\n');
             if line.contains("listening") && line.contains("endpoint_id") {
+                listening = true;
                 break;
             }
+        }
+        // Its stderr closed first: it stopped before it was up. Said
+        // here, or a test goes on against no server and fails for
+        // another reason, or passes.
+        if !listening {
+            let status = child.wait().unwrap();
+            panic!("the server stopped before it was listening ({status}):\n{log}");
         }
         // Keep reading so the server never blocks on a full pipe.
         let kept = std::sync::Arc::new(parking_lot::Mutex::new(log.clone()));
