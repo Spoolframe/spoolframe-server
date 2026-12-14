@@ -44,12 +44,24 @@ a new one:
   `open_with_flags_and_vfs`;
 - our own helpers that block by design, such as
   `spoolframe_media::sidecar_stamp`, `KeyframeStore`'s reads and writes,
-  `opensubtitles::movie_hash` and the `sync_dir`s: their callers say where
-  they run them.
+  `opensubtitles::movie_hash`, the `sync_dir`s, the server's `files`,
+  `identity`, `sealing` and `backup` functions, and the constructors that
+  prepare their directories at start: their callers say where they run
+  them.
 
-On an async task, use `tokio::fs` or `tokio::process` for ordinary files
-and processes, and `tokio::time::sleep`; or move the work into
-`tokio::task::spawn_blocking`. `tokio::fs` runs the same blocking calls on
+The rule: on an async task, use `tokio::fs` or `tokio::process` for
+ordinary files and processes, and `tokio::time::sleep`; or move the work
+into `tokio::task::spawn_blocking` (in the server, `files::run_blocking`,
+which also resumes a panic), the data it needs moved in. Never
+`tokio::task::block_in_place`, not even for a rare path: it still holds
+the worker's thread, and a task it hands off can wait on it. A lock that
+must be held across one of those awaits is a `tokio::sync::Mutex` or
+`RwLock`, so that what is decided under it is written under it; a
+`parking_lot` or `std` lock is never held across an await. A sync lock
+taken only inside the blocking work, or that never spans an await, stays
+as it is. Work that must run whole on a blocking thread (a conversion's
+step, `secrets seal`) runs whole in `spawn_blocking`; there it may wait on
+the runtime with `Handle::block_on`, which a worker may not. `tokio::fs` runs the same blocking calls on
 the blocking pool, so a call that can wait forever still waits there, even
 through the runtime's shutdown. A file meant to be a FIFO is read with
 `tokio::net::unix::pipe` or a non-blocking `AsyncFd` instead. A task in
@@ -82,7 +94,9 @@ fn files_of(state_dir: &Path, db: &Path) -> Result<BTreeMap<String, Source>, Bac
 
 Blocking threads are: inside a `spawn_blocking` closure, a thread of its
 own (`std::thread`), `main` before the runtime starts or after it stops,
-and the CLI's code that runs with no runtime. Use `expect`, not `allow`:
+and the CLI's code that runs with no runtime. The thread `main`'s
+`block_on` drives is not one: `serve` and `run` are async, and run their
+blocking steps through `files::run_blocking` like any other task. Use `expect`, not `allow`:
 an escape whose calls are moved or removed then fails, and is removed with
 them. Tests (`tests/`, `#[cfg(test)]` modules) and `spoolframe-test-dir`
 allow the calls at module or crate level.
