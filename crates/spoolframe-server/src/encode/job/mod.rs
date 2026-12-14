@@ -32,10 +32,10 @@ pub use self::budget::{BudgetUse, CardLimit, Load, Slot, Units};
 use self::budget::{Place, YieldEntry};
 pub use self::encode_job::{CaughtUp, EncodeJob};
 pub(crate) use self::process::Quarantine;
-use self::process::{DecodeFailures, QUARANTINE, in_place, launch_here};
+use self::process::{DecodeFailures, QUARANTINE, launch_here};
 pub(crate) use self::process::{
     drain_stderr, exit_blames_gpu, jail, keep, launch, link, out_time_us, relink, remove_file,
-    signal, stopped,
+    remove_file_blocking, signal, stopped,
 };
 #[cfg(test)]
 pub(super) use self::supervisor::listed_segments;
@@ -314,7 +314,7 @@ impl Jobs {
     /// a directory other things are kept in.
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: run (main.rs) calls it"
+        reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
     )]
     pub fn new(limits: JobLimits, ffmpeg: Tool) -> std::io::Result<Self> {
         let dir = limits.scratch_dir.join(JOBS_DIR);
@@ -586,7 +586,7 @@ impl Jobs {
     )]
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: async code calls this without spawn_blocking"
+        reason = "called only on blocking threads: inside spawn_blocking, by run::spawn under a conversion's start, seek or segment and init reads; and in tests"
     )]
     pub fn start(
         &self,
@@ -627,13 +627,15 @@ impl Jobs {
         let cannot_run =
             |e: std::io::Error| JobError::Spawn(format!("{}: {e}", ffmpeg.program().display()));
         let jail = jail(limits.scratch_limit_bytes, &dir, &reads, &inputs);
-        // The directory made and ffmpeg spawned in place: both block,
-        // the directory on the scratch volume as much as the spawn. The
-        // fallback's run is `jail` with its own GPU: no Vulkan.
-        let launched = Launched::new(in_place(|| {
-            std::fs::create_dir_all(&dir).map_err(|e| JobError::Prepare(e.to_string()))?;
-            launch_here(&ffmpeg, &jail.clone().gpu(gpu).vulkan(vulkan), &args).map_err(cannot_run)
-        })?);
+        // The directory made and ffmpeg spawned here, on the blocking
+        // pool: both block, the directory on the scratch volume as much as
+        // the spawn. The fallback's run is `jail` with its own GPU: no
+        // Vulkan.
+        std::fs::create_dir_all(&dir).map_err(|e| JobError::Prepare(e.to_string()))?;
+        let launched = Launched::new(
+            launch_here(&ffmpeg, &jail.clone().gpu(gpu).vulkan(vulkan), &args)
+                .map_err(cannot_run)?,
+        );
         // The run's process group, which ffmpeg leads.
         let pid = launched.pid();
         let (progress_tx, progress) = watch::channel(Progress::default());

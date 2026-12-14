@@ -1905,7 +1905,13 @@ async fn an_ended_encode_stops_and_what_it_wrote_is_the_whole() {
     progress.wait_for(|p| p.bytes == 10).await.unwrap();
     let pid = job.pid();
     job.end();
-    let now = job.progress().borrow().clone();
+    // Said once its directory is listed, on the blocking pool.
+    let now = job
+        .progress()
+        .wait_for(|p| p.done.is_some())
+        .await
+        .unwrap()
+        .clone();
     assert_eq!(now.done, Some(Ok(())));
     assert_eq!(now.bytes, 10);
     eventually(|| !alive(pid)).await;
@@ -2330,11 +2336,50 @@ async fn the_job_that_fills_the_scratch_space_fails_and_no_other() {
     // The job that writes into the full space is the one that fails.
     let (greedy, removed) = start("b", "greedy");
     assert_eq!(done(&greedy).await.unwrap_err(), FULL);
-    // What it wrote is gone.
-    assert!(!removed.exists());
+    // What it wrote goes, once its failure is said.
+    eventually(|| !removed.exists()).await;
     assert_eq!(quiet.progress().borrow().done, None);
     assert!(alive(quiet.pid()));
     assert!(kept.exists());
+}
+
+/// A job ended for a full space says so before its files go: ended by
+/// its playback while they are removed (a reader that gave up), it is
+/// still a failure, not a run that finished.
+#[tokio::test]
+async fn a_job_ended_while_its_full_space_is_cleared_stays_failed() {
+    // Many files to remove, so the removal takes a while; then it writes
+    // on and on into a space already full.
+    let (jobs, _dir) = jobs_within(
+        "full-ended",
+        "d=$(dirname \"$1\"); mkdir -p \"$d/many\"\n\
+         i=0; while [ $i -lt 4000 ]; do : > \"$d/many/$i\"; i=$((i+1)); done\n\
+         while :; do head -c 1000 /dev/zero >> \"$1\"; sleep 0.01; done",
+        20_000,
+    )
+    .await;
+    let other = jobs.dir().join("c/0");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("out.mkv"), vec![0; 30_000]).unwrap();
+    let dir = jobs.dir().join("b").join("0");
+    let file = dir.join("out.mkv");
+    let args = vec![file.display().to_string()];
+    let written = Written::Progressive { file };
+    let job = jobs
+        .start(dir.clone(), args, written, Load::Remux, 0, 0, 0, None)
+        .unwrap();
+    // Its place in the budget goes as it is ended for the full space:
+    // its playback ends it then, as its files are being removed.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while jobs.budget().remuxes > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the job is ended for the full space");
+    job.end();
+    assert_eq!(done(&job).await.unwrap_err(), FULL);
+    eventually(|| !dir.exists()).await;
 }
 
 /// The segment muxer writes a run's `init.mp4` as it starts, where the

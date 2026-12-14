@@ -108,16 +108,28 @@ impl EncodeJob {
         let sender = self.sender.upgrade();
         self.stop();
         if let Some(sender) = sender {
-            let (bytes, last_segment) = measure(&self.written, &self.dir);
-            sender.send_if_modified(|p| {
-                if p.done.is_some() {
-                    return false;
+            // What it wrote is a listing of its directory, and `end` is
+            // called with no await: the end is said from the blocking
+            // pool, once that listing is made, where there is a runtime.
+            let (written, dir) = (self.written.clone(), self.dir.clone());
+            let finish = move || {
+                let (bytes, last_segment) = measure(&written, &dir);
+                sender.send_if_modified(|p| {
+                    if p.done.is_some() {
+                        return false;
+                    }
+                    p.bytes = p.bytes.max(bytes);
+                    p.last_segment = p.last_segment.max(last_segment);
+                    p.done = Some(Ok(()));
+                    true
+                });
+            };
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => {
+                    runtime.spawn_blocking(finish);
                 }
-                p.bytes = p.bytes.max(bytes);
-                p.last_segment = p.last_segment.max(last_segment);
-                p.done = Some(Ok(()));
-                true
-            });
+                Err(_) => finish(),
+            }
         }
         self.shared.set_paused(false);
     }

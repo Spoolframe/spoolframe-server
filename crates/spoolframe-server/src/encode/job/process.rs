@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{BufReader, Lines};
 use tokio::process::ChildStderr;
-use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::watch;
 
 use spoolframe_media::sandbox::{Command, Jail, Limits, Tool, spawn_off_thread};
@@ -87,31 +86,15 @@ pub(crate) async fn launch(
     .await
 }
 
-/// [`launch`] for sync code, spawned on the thread it is called on: a
-/// job's first run starts from [`super::Jobs::start`], which a conversion
-/// calls without an await (a seek, a switch of rung), and which runs it
-/// with the rest of its file work under [`in_place`].
+/// [`launch`] for sync code, spawned on the thread it is called on:
+/// [`super::Jobs::start`]'s, which runs on the blocking pool, inside a
+/// conversion's step (its start, a seek, a segment or init asked for).
 pub(super) fn launch_here(
     ffmpeg: &Tool,
     jail: &Jail,
     args: &[String],
 ) -> std::io::Result<tokio::process::Child> {
     ffmpeg_command(ffmpeg, jail, args)?.spawn()
-}
-
-/// `work`, which blocks, run from sync code on the runtime. On a
-/// multi-threaded runtime's worker it runs under
-/// [`tokio::task::block_in_place`], which first hands the worker's other
-/// tasks to another thread, so they do not wait on it; anywhere else (a
-/// single-threaded runtime, a test's, or a thread of the blocking pool)
-/// it runs where it is, as before.
-pub(super) fn in_place<T>(work: impl FnOnce() -> T) -> T {
-    match Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(work)
-        }
-        _ => work(),
-    }
 }
 
 /// ffmpeg with `args`, in `jail`, made here, to spawn.
@@ -206,28 +189,35 @@ pub(crate) async fn stopped(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|stop| *stop).await;
 }
 
-/// `link` made to lead to `target` (made absolute).
-#[expect(
-    clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: relink (encode/job/process.rs) calls it"
-)]
-pub(crate) fn link(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(std::path::absolute(target)?, link)
+/// `link` made to lead to `target` (made absolute), on the blocking pool.
+pub(crate) async fn link(target: &Path, link: &Path) -> std::io::Result<()> {
+    tokio::fs::symlink(std::path::absolute(target)?, link).await
 }
 
 /// `link` made to lead to `target`, whatever it led to before.
-pub(crate) fn relink(target: &Path, at: &Path) -> std::io::Result<()> {
-    remove_file(at);
-    link(target, at)
+pub(crate) async fn relink(target: &Path, at: &Path) -> std::io::Result<()> {
+    remove_file(at).await;
+    link(target, at).await
 }
 
-/// `path` removed; one already gone is fine.
+/// `path` removed, on the blocking pool; one already gone is fine.
+pub(crate) async fn remove_file(path: &Path) {
+    removed(tokio::fs::remove_file(path).await, path);
+}
+
+/// [`remove_file`] for code already on a blocking thread.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: relink (encode/job/process.rs) calls it"
+    reason = "blocking by design: its callers are on the blocking pool (remove_strays, optimized.rs, in spawn_blocking)"
 )]
-pub(crate) fn remove_file(path: &Path) {
-    if let Err(e) = std::fs::remove_file(path)
+pub(crate) fn remove_file_blocking(path: &Path) {
+    removed(std::fs::remove_file(path), path);
+}
+
+/// What removing `path` came to, said if it failed for any reason but
+/// that it was gone.
+fn removed(result: std::io::Result<()>, path: &Path) {
+    if let Err(e) = result
         && e.kind() != std::io::ErrorKind::NotFound
     {
         tracing::warn!(path = %path.display(), error = %e, "cannot remove a file");
@@ -249,40 +239,4 @@ pub(crate) fn exit_blames_gpu(status: &std::io::Result<std::process::ExitStatus>
     status
         .as_ref()
         .is_ok_and(|status| !status.success() && status.signal().is_none())
-}
-
-#[cfg(test)]
-#[allow(
-    clippy::disallowed_methods,
-    reason = "test code: fixtures are made and checked with blocking calls"
-)]
-mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
-
-    use super::in_place;
-
-    /// Blocking work started from sync code on a runtime's only worker
-    /// holds up no other task there: a short timer fires while the work
-    /// still runs. Told by order, not by the clock, so a loaded machine
-    /// does not fail it.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn work_in_place_does_not_hold_up_the_worker() {
-        let finished = Arc::new(AtomicBool::new(false));
-        let work = tokio::spawn({
-            let finished = finished.clone();
-            async move {
-                in_place(|| std::thread::sleep(Duration::from_secs(5)));
-                finished.store(true, Ordering::SeqCst);
-            }
-        });
-        let timer = tokio::spawn(tokio::time::sleep(Duration::from_millis(50)));
-        timer.await.unwrap();
-        assert!(
-            !finished.load(Ordering::SeqCst),
-            "the timer waited for the work"
-        );
-        work.await.unwrap();
-    }
 }

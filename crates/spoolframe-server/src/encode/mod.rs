@@ -109,11 +109,7 @@ impl Probe {
         let began = Instant::now();
         let file = dir.join(PROBE_FILE);
         let read = self.read(dir, &file).await;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "BLOCKING-ON-ASYNC: async run (encode/mod.rs) calls it"
-        )]
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = tokio::fs::remove_dir_all(dir).await;
         let took_ms = began.elapsed().as_millis() as u64;
         match read {
             Ok(string) => {
@@ -128,11 +124,9 @@ impl Probe {
     }
 
     async fn read(&self, dir: &Path, file: &Path) -> Result<CodecString, String> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "BLOCKING-ON-ASYNC: async read (encode/mod.rs) calls it"
-        )]
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        tokio::fs::create_dir_all(dir)
+            .await
+            .map_err(|e| e.to_string())?;
         let mut args = self.args.clone();
         *args.last_mut().ok_or("no arguments")? = file.display().to_string();
         let ffmpeg = FfmpegCommand {
@@ -140,11 +134,7 @@ impl Probe {
             timeout: PROBE_TIMEOUT,
         };
         ffmpeg.succeeds(&args, dir, self.gpu.into()).await?;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "BLOCKING-ON-ASYNC: async read (encode/mod.rs) calls it"
-        )]
-        let bytes = std::fs::read(file).map_err(|e| e.to_string())?;
+        let bytes = tokio::fs::read(file).await.map_err(|e| e.to_string())?;
         spoolframe_media::codec_string_of_mp4(&bytes).ok_or_else(|| "no record in it".to_owned())
     }
 }
@@ -360,11 +350,59 @@ pub struct ConversionSource<'a> {
 
 impl Conversion {
     /// Start converting `source` at `start`, as epoch `source.first_epoch`.
+    /// Its links, directory and first run are made on the blocking pool:
+    /// each blocks on the disk, and the run's spawn on the fork and exec.
+    pub async fn start(
+        jobs: Arc<Jobs>,
+        source: ConversionSource<'_>,
+        start: Option<Duration>,
+    ) -> Result<Arc<Self>, JobError> {
+        let ConversionSource {
+            handle,
+            path,
+            video_from,
+            audio_from,
+            descriptor,
+            plan,
+            gpus,
+            keyframes,
+            audio_first_ms,
+            first_epoch,
+            slot,
+            start_rung,
+            trace,
+        } = source;
+        let (handle, path, plan) = (handle.to_owned(), path.to_owned(), plan.clone());
+        let (video_from, audio_from) = (
+            video_from.map(Path::to_path_buf),
+            audio_from.map(Path::to_path_buf),
+        );
+        crate::files::run_blocking(move || {
+            let source = ConversionSource {
+                handle: &handle,
+                path: &path,
+                video_from: video_from.as_deref(),
+                audio_from: audio_from.as_deref(),
+                descriptor,
+                plan: &plan,
+                gpus,
+                keyframes,
+                audio_first_ms,
+                first_epoch,
+                slot,
+                start_rung,
+                trace,
+            };
+            Self::start_here(jobs, source, start)
+        })
+        .await
+    }
+
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: prepare (client.rs) calls it"
+        reason = "called only inside spawn_blocking (run_blocking, from Conversion::start)"
     )]
-    pub fn start(
+    fn start_here(
         jobs: Arc<Jobs>,
         source: ConversionSource<'_>,
         start: Option<Duration>,
@@ -900,7 +938,20 @@ impl Conversion {
     /// the job that left that rung serves `n` if it wrote it, and
     /// otherwise the encode moves to that rung at `n`, the running job
     /// kept as the one left, so its segments stay readable.
-    pub fn job_for_segment(&self, n: u32, rung: u32) -> Result<Arc<EncodeJob>, JobError> {
+    ///
+    /// Run on the blocking pool: a run it starts makes its links and
+    /// directory, and a switch keeps the rung's init. The lock on the
+    /// running job is taken there, never across an await.
+    pub async fn job_for_segment(
+        self: &Arc<Self>,
+        n: u32,
+        rung: u32,
+    ) -> Result<Arc<EncodeJob>, JobError> {
+        let this = self.clone();
+        crate::files::run_blocking(move || this.job_for_segment_here(n, rung)).await
+    }
+
+    fn job_for_segment_here(&self, n: u32, rung: u32) -> Result<Arc<EncodeJob>, JobError> {
         let segments = self.hls_rung(rung)?;
         let current = self.current.lock();
         if rung != current.rung {
@@ -921,7 +972,7 @@ impl Conversion {
                 Asked::Segment(n),
                 segments,
                 |job| job,
-                || self.job_for_segment(n, rung),
+                || self.job_for_segment_here(n, rung),
             );
         }
         let job = &current.job;
@@ -985,7 +1036,7 @@ impl Conversion {
             Asked::Segment(n),
             segments,
             |job| job,
-            || self.job_for_segment(n, rung),
+            || self.job_for_segment_here(n, rung),
         )
     }
 
@@ -1050,7 +1101,7 @@ impl Conversion {
     /// that would crash the run.
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: follow_move (encode/mod.rs) calls it"
+        reason = "called only inside spawn_blocking: follow_move, from next_run, under job_for_segment, init_for or restart"
     )]
     fn forget_kept_inits(&self) {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
@@ -1115,32 +1166,51 @@ impl Conversion {
     /// as it was, the player's next segment came before it and a second
     /// run started there, two ffmpeg starts before the player had a
     /// picture (an iPhone gave up on the init after 6 s).
+    ///
+    /// Run on the blocking pool: it asks whether an init is kept, keeps
+    /// one, and may start a run.
+    pub async fn init_for(self: &Arc<Self>, rung: u32) -> Result<Init, JobError> {
+        let this = self.clone();
+        crate::files::run_blocking(move || this.init_for_here(rung)).await
+    }
+
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: segment_range (client.rs) calls it"
+        reason = "called only inside spawn_blocking (run_blocking, from init_for)"
     )]
-    pub fn init_for(&self, rung: u32) -> Result<Init, JobError> {
+    fn init_for_here(&self, rung: u32) -> Result<Init, JobError> {
         let segments = self.hls_rung(rung)?;
+        // The disk is asked, and an init kept, with `current` let go: it
+        // is a sync lock that `seek`, `rung`, `job` and `end` take on the
+        // async workers, which a slow scratch disk would otherwise park.
+        // Nothing needs checking again after: a rung's init is the same
+        // from any of its runs, a run's job is held while it is copied,
+        // and one kept meanwhile by another call is left as it is.
         let kept = self.kept_init(rung);
-        let current = self.current.lock();
         if kept.exists() {
-            if rung != current.rung {
-                self.log_switch(current.rung, rung, Asked::Init, Served::Kept);
+            let from = self.current.lock().rung;
+            if rung != from {
+                self.log_switch(from, rung, Asked::Init, Served::Kept);
             }
             return Ok(Init::Kept(kept));
         }
+        let current = self.current.lock();
         if rung == current.rung {
-            self.keep_init(rung, &current.job);
-            return Ok(Init::Job(current.job.clone()));
+            let job = current.job.clone();
+            drop(current);
+            self.keep_init(rung, &job);
+            return Ok(Init::Job(job));
         }
         // The one left, once it wrote a segment: its init was finished then.
         if let Some((left, job)) = &current.left
             && *left == rung
             && job.written().is_some()
         {
-            self.keep_init(rung, job);
-            self.log_switch(current.rung, rung, Asked::Init, Served::LeftRun);
-            return Ok(Init::Job(job.clone()));
+            let (job, from) = (job.clone(), current.rung);
+            drop(current);
+            self.keep_init(rung, &job);
+            self.log_switch(from, rung, Asked::Init, Served::LeftRun);
+            return Ok(Init::Job(job));
         }
         if self.ended() {
             return Err(JobError::Prepare(ENDED.into()));
@@ -1159,7 +1229,7 @@ impl Conversion {
             Asked::Init,
             segments,
             Init::Job,
-            || self.init_for(rung),
+            || self.init_for_here(rung),
         )
     }
 
@@ -1174,7 +1244,7 @@ impl Conversion {
     /// place: a reader never opens half of one.
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: init_for (encode/mod.rs) calls it"
+        reason = "called only inside spawn_blocking: init_for, and switch under job_for_segment or init_for"
     )]
     fn keep_init(&self, rung: u32, job: &EncodeJob) {
         let kept = self.kept_init(rung);
@@ -1227,11 +1297,10 @@ impl Conversion {
         }
         let left = std::mem::replace(&mut current.job, next);
         left.replaced(reason, start.map_or(0, |s| s.as_millis() as u64));
-        // A rung's init is kept when the player leaves it; a run restarted
-        // on its own rung keeps its init as it was.
-        if rung != was {
-            self.keep_init(was, &left);
-        }
+        // A rung's init is kept when the player leaves it, once the lock
+        // is let go (`init_for_here`); a run restarted on its own rung
+        // keeps its init as it was.
+        let keep = (rung != was).then(|| left.clone());
         self.log_switch(
             current.rung,
             rung,
@@ -1240,7 +1309,12 @@ impl Conversion {
         );
         current.left = Some((current.rung, left));
         current.rung = rung;
-        Ok(done(current.job.clone()))
+        let job = current.job.clone();
+        drop(current);
+        if let Some(left) = keep {
+            self.keep_init(was, &left);
+        }
+        Ok(done(job))
     }
 
     /// One line for a player moving to rung `to` from `from` (PX-21), or
@@ -1363,19 +1437,30 @@ impl Conversion {
 
     /// Seek using the same timeline and keyframe alignment as a new
     /// playback. HLS segment numbers always refer to the full film.
-    pub fn seek(&self, position: Duration) -> Result<u32, JobError> {
+    pub async fn seek(self: &Arc<Self>, position: Duration) -> Result<u32, JobError> {
         let rung = self.rung();
         let video = rung_video(self.video, &self.ladder, rung);
         let duration = self.descriptor.duration;
         let (start, number) =
             playback_seek(self.segments.as_ref(), Some(position), video, duration);
-        self.restart(start.unwrap_or(Duration::ZERO), number)
+        self.restart(start.unwrap_or(Duration::ZERO), number).await
     }
 
     /// Start the next epoch at `start` and stop the job (progressive; HLS
     /// restarts at a segment, [`Conversion::job_for_segment`]). Returns the
     /// new epoch.
-    pub fn restart(&self, start: Duration, start_number: u32) -> Result<u32, JobError> {
+    /// Run on the blocking pool: the run it starts makes its links and
+    /// directory.
+    pub async fn restart(
+        self: &Arc<Self>,
+        start: Duration,
+        start_number: u32,
+    ) -> Result<u32, JobError> {
+        let this = self.clone();
+        crate::files::run_blocking(move || this.restart_here(start, start_number)).await
+    }
+
+    fn restart_here(&self, start: Duration, start_number: u32) -> Result<u32, JobError> {
         let current = self.current.lock();
         if self.ended() {
             return Err(JobError::Prepare(ENDED.into()));
@@ -1401,7 +1486,7 @@ impl Conversion {
 impl Drop for Conversion {
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: dropped on async tasks"
+        reason = "the removal runs on the blocking pool (spawn_blocking) where there is a runtime, here only with none, off any async thread"
     )]
     fn drop(&mut self) {
         let current = self.current.lock();
@@ -1618,6 +1703,7 @@ pub(crate) mod tests {
             },
             Some(Duration::from_secs(600)),
         )
+        .await
         .unwrap();
         (conversion, tmp)
     }
@@ -1820,7 +1906,7 @@ pub(crate) mod tests {
         let far = conversion.job().first_segment + 500;
         let read = || {
             let conversion = conversion.clone();
-            tokio::task::spawn_blocking(move || conversion.job_for_segment(far, 3))
+            tokio::spawn(async move { conversion.job_for_segment(far, 3).await })
         };
         let (a, b) = tokio::join!(read(), read());
         let (a, b) = (a.unwrap().unwrap(), b.unwrap().unwrap());
@@ -1865,8 +1951,8 @@ pub(crate) mod tests {
         assert_eq!(job.written(), Some(first));
         // What it wrote is served; the next segment, inside what a run
         // would be kept for, is refused.
-        assert!(conversion.job_for_segment(first, 3).is_ok());
-        let past = conversion.job_for_segment(first + 1, 3).unwrap_err();
+        assert!(conversion.job_for_segment(first, 3).await.is_ok());
+        let past = conversion.job_for_segment(first + 1, 3).await.unwrap_err();
         assert!(
             matches!(past, JobError::Prepare(ref why) if why == ENDED_SHORT),
             "{past:?}"
@@ -1929,16 +2015,16 @@ pub(crate) mod tests {
         assert_eq!(written(&first).await, start + 5);
         let segments = conversion.segments().unwrap().clone();
         for n in start..start + 3 {
-            let job = conversion.job_for_segment(n, 3).unwrap();
+            let job = conversion.job_for_segment(n, 3).await.unwrap();
             assert!(Arc::ptr_eq(&job, &first));
             job.reader_at(n, segments.end(n).unwrap());
         }
-        let Init::Job(init) = conversion.init_for(1).unwrap() else {
+        let Init::Job(init) = conversion.init_for(1).await.unwrap() else {
             panic!("rung 1 had no run yet");
         };
         assert_eq!(init.first_segment, start + 3);
         written(&init).await;
-        let next = conversion.job_for_segment(start + 3, 1).unwrap();
+        let next = conversion.job_for_segment(start + 3, 1).await.unwrap();
         assert!(
             Arc::ptr_eq(&next, &init),
             "the next segment started run {} after the init's {}",
@@ -1957,12 +2043,12 @@ pub(crate) mod tests {
         let start = first.first_segment;
         written(&first).await;
         let far = start + SEGMENTS_AHEAD + 20;
-        let moved = conversion.job_for_segment(far, 3).unwrap();
+        let moved = conversion.job_for_segment(far, 3).await.unwrap();
         assert!(
             !Arc::ptr_eq(&moved, &first),
             "a seek far ahead starts a run"
         );
-        let back = conversion.job_for_segment(start, 3).unwrap();
+        let back = conversion.job_for_segment(start, 3).await.unwrap();
         assert!(
             Arc::ptr_eq(&back, &first),
             "a buffered segment started run {} after {}",
@@ -1979,16 +2065,16 @@ pub(crate) mod tests {
         let (conversion, _tmp) = resumed_ladder("spoolframe-conversion-kept-init").await;
         let lowest = conversion.job();
         written(&lowest).await;
-        let Init::Job(up) = conversion.init_for(1).unwrap() else {
+        let Init::Job(up) = conversion.init_for(1).await.unwrap() else {
             panic!("rung 1 had no run yet");
         };
         written(&up).await;
         // Up again: the rung left is 1 now, and the lowest one's run goes.
-        let Init::Job(top) = conversion.init_for(0).unwrap() else {
+        let Init::Job(top) = conversion.init_for(0).await.unwrap() else {
             panic!("rung 0 had no run yet");
         };
         let epoch = top.epoch;
-        let Init::Kept(file) = conversion.init_for(3).unwrap() else {
+        let Init::Kept(file) = conversion.init_for(3).await.unwrap() else {
             panic!("the lowest rung's init was not kept");
         };
         let init = std::fs::read_to_string(&file).unwrap();
@@ -2189,6 +2275,7 @@ pub(crate) mod tests {
             },
             None,
         )
+        .await
         .unwrap();
         let first = conversion.job();
         written(&first).await;
@@ -2199,12 +2286,12 @@ pub(crate) mod tests {
         let past = segments.starts_ms().partition_point(|&ms| ms < last) as u32 + 1;
         // Worked out once, when the run started, not on every read.
         assert_eq!(first.aligned_until, Some(past));
-        let before = conversion.job_for_segment(past - 1, 1).unwrap();
+        let before = conversion.job_for_segment(past - 1, 1).await.unwrap();
         assert!(
             Arc::ptr_eq(&before, &first),
             "a segment it forced is its own"
         );
-        let after = conversion.job_for_segment(past, 1).unwrap();
+        let after = conversion.job_for_segment(past, 1).await.unwrap();
         assert!(
             !Arc::ptr_eq(&after, &first),
             "segment {past} came from the run whose cuts stopped at {last} ms"
@@ -2277,7 +2364,7 @@ pub(crate) mod tests {
             },
             None,
         );
-        assert!(started.is_err());
+        assert!(started.await.is_err());
         assert!(!jobs.dir().join("h1").exists(), "the job directory is left");
     }
 
@@ -2353,7 +2440,7 @@ pub(crate) mod tests {
         }
 
         /// Start a playback `handle` of it, delivered as `delivery`.
-        fn start(&self, handle: &str, delivery: Delivery) -> Arc<Conversion> {
+        async fn start(&self, handle: &str, delivery: Delivery) -> Arc<Conversion> {
             use spoolframe_media::encoders::{Hardware, HardwareDecoder, VideoEncoder};
             use spoolframe_types::VideoCodec;
 
@@ -2407,6 +2494,7 @@ pub(crate) mod tests {
                 },
                 None,
             )
+            .await
             .unwrap()
         }
     }
@@ -2430,15 +2518,15 @@ pub(crate) mod tests {
              exec sleep 30",
         )
         .await;
-        let conversion = film.start("h1", Delivery::Hls);
+        let conversion = film.start("h1", Delivery::Hls).await;
         let first = conversion.job();
         assert!(first.command().contains(&"-hwaccel".to_owned()));
         let mut progress = first.progress();
         progress.wait_for(|p| p.done.is_some()).await.unwrap();
         assert!(film.jobs.hardware_decode_failed(&film.film));
         // Segment 1 was written: it is the failed run's still.
-        assert_eq!(conversion.job_for_segment(1, 0).unwrap().epoch, 0);
-        let next = conversion.job_for_segment(2, 0).unwrap();
+        assert_eq!(conversion.job_for_segment(1, 0).await.unwrap().epoch, 0);
+        let next = conversion.job_for_segment(2, 0).await.unwrap();
         assert_eq!(next.epoch, 1);
         assert!(
             !next.command().contains(&"-hwaccel".to_owned()),
@@ -2480,7 +2568,7 @@ pub(crate) mod tests {
             segment: None,
             variant: 0,
         };
-        let conversion = film.start("h1", Delivery::Progressive);
+        let conversion = film.start("h1", Delivery::Progressive).await;
         let first = conversion.job();
         assert!(first.command().contains(&"-hwaccel".to_owned()));
         first
@@ -2497,7 +2585,7 @@ pub(crate) mod tests {
 
         // The client's start again, at its position: in software.
         drop(conversion);
-        let again = film.start("h2", Delivery::Progressive);
+        let again = film.start("h2", Delivery::Progressive).await;
         let job = again.job();
         assert!(
             !job.command().contains(&"-hwaccel".to_owned()),
@@ -2635,7 +2723,11 @@ pub(crate) mod tests {
 
         /// The playback `handle`'s conversion, replacing the one that
         /// holds `slot` if any.
-        fn start(&self, handle: &str, slot: Option<Slot>) -> Result<Arc<Conversion>, JobError> {
+        async fn start(
+            &self,
+            handle: &str,
+            slot: Option<Slot>,
+        ) -> Result<Arc<Conversion>, JobError> {
             Conversion::start(
                 self.jobs.clone(),
                 ConversionSource {
@@ -2655,6 +2747,7 @@ pub(crate) mod tests {
                 },
                 None,
             )
+            .await
         }
     }
 
@@ -2691,12 +2784,12 @@ pub(crate) mod tests {
             &crashing_when("*h264_vaapi*"),
         )
         .await;
-        let conversion = cards.start("h1", None).unwrap();
+        let conversion = cards.start("h1", None).await.unwrap();
         let first = conversion.job();
         first_segment(&first).await;
         assert_eq!(first.moved_to().as_deref(), Some("nvenc:0000:02:00.0"));
         assert!(first.command().contains(&"h264_nvenc".to_owned()));
-        conversion.seek(Duration::from_secs(30)).unwrap();
+        conversion.seek(Duration::from_secs(30)).await.unwrap();
         let after = conversion.job();
         assert_ne!(after.epoch, first.epoch);
         let command = after.command();
@@ -2715,24 +2808,24 @@ pub(crate) mod tests {
             &crashing_when("*h264_vaapi*/h2/*"),
         )
         .await;
-        let one = cards.start("h1", None).unwrap();
+        let one = cards.start("h1", None).await.unwrap();
         first_segment(&one.job()).await;
         assert!(one.job().command().contains(&"h264_vaapi".to_owned()));
-        let two = cards.start("h2", None).unwrap();
+        let two = cards.start("h2", None).await.unwrap();
         first_segment(&two.job()).await;
         assert_eq!(two.job().moved_to().as_deref(), Some("nvenc:0000:02:00.0"));
         let radeon = cards.gpus.gpus[0].limit();
         assert!(cards.jobs.card_in_quarantine(&radeon));
         // As `keep_init` keeps the Radeon run's, once the player read it.
         std::fs::write(one.kept_init(0), b"radeon init").unwrap();
-        one.seek(Duration::from_secs(30)).unwrap();
+        one.seek(Duration::from_secs(30)).await.unwrap();
         let command = one.job().command();
         assert!(command.contains(&"h264_nvenc".to_owned()), "{command:?}");
         assert!(!command.contains(&"h264_vaapi".to_owned()), "{command:?}");
         // The Radeon's init no longer fronts the NVIDIA card's segments.
         assert!(!one.kept_init(0).exists());
         // From then on: a second seek stays there.
-        one.seek(Duration::from_secs(10)).unwrap();
+        one.seek(Duration::from_secs(10)).await.unwrap();
         assert!(one.job().command().contains(&"h264_nvenc".to_owned()));
     }
 
@@ -2752,7 +2845,7 @@ pub(crate) mod tests {
             .hold(Load::GpuOnly, Some(radeon.clone()))
             .unwrap();
         cards.jobs.quarantine_card(&radeon.key);
-        let conversion = cards.start("h1", Some(replaced)).unwrap();
+        let conversion = cards.start("h1", Some(replaced)).await.unwrap();
         let command = conversion.job().command();
         assert!(command.contains(&"h264_nvenc".to_owned()), "{command:?}");
     }
@@ -2869,6 +2962,7 @@ pub(crate) mod tests {
             },
             None,
         )
+        .await
         .unwrap();
         let job = conversion.job();
         let decoder = |job: &EncodeJob| job.made().map(|m: Made| m.decoder);
@@ -2998,6 +3092,7 @@ pub(crate) mod tests {
             },
             None,
         )
+        .await
         .unwrap();
         let job = conversion.job();
         assert_eq!(job.slot().map(|slot| slot.load()), Some(Load::GpuOnly));
@@ -3136,6 +3231,7 @@ pub(crate) mod tests {
             },
             None,
         )
+        .await
         .unwrap();
         let job = conversion.job();
         assert_eq!(job.slot().map(|slot| slot.load()), Some(Load::GpuOnly));

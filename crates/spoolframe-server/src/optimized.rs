@@ -58,7 +58,7 @@ use spoolframe_media::{MediaDescriptor, Prober};
 use crate::config::OptimizedSettings;
 use crate::encode::job::{
     JobError, Jobs, Yielding, drain_stderr, exit_blames_gpu, jail, keep, launch, out_time_us,
-    relink, remove_file, signal, stopped,
+    relink, remove_file, remove_file_blocking, signal, stopped,
 };
 use crate::encode::track_run::{self, Attempt, TrackInput, TrackRun};
 use crate::store::optimized::{CopyRow, CopyState, CopyTarget, NewCopy, Recipe, TrackRow};
@@ -434,6 +434,7 @@ impl Pool {
                 let in_use = ready.iter().any(|id| {
                     std::fs::symlink_metadata(track_file(&dir, id)).is_ok_and(|m| m.is_file())
                 });
+                #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
                 let emptied = crate::files::fresh_making_dir(
                     &dir,
                     &making,
@@ -742,7 +743,7 @@ fn remove_strays(dir: &Path, named: &HashSet<String>) -> usize {
         let name = entry.file_name().to_string_lossy().into_owned();
         let file = entry.file_type().is_ok_and(|t| t.is_file());
         if file && made_name(&name) && !named.contains(&name) {
-            remove_file(&entry.path());
+            remove_file_blocking(&entry.path());
             removed += 1;
         }
     }
@@ -1075,20 +1076,36 @@ impl Inner {
         }
         let link = self.making.join(format!("{id}.input"));
         let part = part_file(&self.dir, id);
-        if let Err(e) = relink(&media, &link) {
+        if let Err(e) = relink(&media, &link).await {
             return self
                 .fail(id, &format!("cannot link the media file: {e}"))
                 .await;
         }
         let detected = self.transcoding.detected();
-        let input = TrackInput {
-            file: &media,
-            input: &link,
-            descriptor: &descriptor,
-            recipe: row.recipe,
-            part: &part,
+        // Its Vulkan reads the GPU's ids from sysfs (`Vulkan::on`): on the
+        // blocking pool.
+        let prepared = {
+            let (jobs, media, link, descriptor, part, recipe) = (
+                self.jobs.clone(),
+                media.clone(),
+                link.clone(),
+                descriptor.clone(),
+                part.clone(),
+                row.recipe,
+            );
+            crate::files::run_blocking(move || {
+                let input = TrackInput {
+                    file: &media,
+                    input: &link,
+                    descriptor: &descriptor,
+                    recipe,
+                    part: &part,
+                };
+                track_run::prepare(&jobs, &detected, &input)
+            })
+            .await
         };
-        let run = match track_run::prepare(&self.jobs, &detected, &input) {
+        let run = match prepared {
             Ok(run) => run,
             Err(JobError::Busy) => return Ok(Tried::Busy),
             Err(e) => return self.fail(id, &e.to_string()).await,
@@ -1097,24 +1114,30 @@ impl Inner {
             return Ok(Tried::Busy);
         };
         let deleted = Arc::new(Notify::new());
-        {
+        // Asked before the lock is taken: it may stat the media file.
+        let reserved = reserve(&row.recipe, &descriptor, &media).await;
+        // Deleted while it was prepared: no longer queued. Its link is
+        // removed once the lock is let go.
+        let queued = {
             let mut state = self.state.lock();
-            // Deleted while it was prepared: no longer queued.
-            if state.queue.head().map(|(head, _)| head) != Some(id) {
-                drop(state);
-                remove_file(&link);
-                return Ok(Tried::Went);
+            let queued = state.queue.head().map(|(head, _)| head) == Some(id);
+            if queued {
+                state.queue.pop_head();
+                state.running = Some(Running {
+                    id: id.to_owned(),
+                    pid: 0,
+                    duration_ms: descriptor.duration.map(|d| d.as_millis() as u64),
+                    encoded_ms: 0,
+                    began: Instant::now(),
+                    reserved,
+                    deleted: deleted.clone(),
+                });
             }
-            state.queue.pop_head();
-            state.running = Some(Running {
-                id: id.to_owned(),
-                pid: 0,
-                duration_ms: descriptor.duration.map(|d| d.as_millis() as u64),
-                encoded_ms: 0,
-                began: Instant::now(),
-                reserved: reserve(&row.recipe, &descriptor, &media),
-                deleted: deleted.clone(),
-            });
+            queued
+        };
+        if !queued {
+            remove_file(&link).await;
+            return Ok(Tried::Went);
         }
         *described = None;
         let made = self
@@ -1130,7 +1153,7 @@ impl Inner {
             )
             .await;
         self.state.lock().running = None;
-        remove_file(&link);
+        remove_file(&link).await;
         made.map(|()| Tried::Went)
     }
 
@@ -1154,11 +1177,9 @@ impl Inner {
         self.store.optimized_track_making(id).await?;
         // Room for it, before it is written.
         self.sweep_logged().await;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "BLOCKING-ON-ASYNC: async make (optimized.rs) calls it"
-        )]
-        let input = std::fs::read_link(link).unwrap_or_else(|_| media.to_path_buf());
+        let input = tokio::fs::read_link(link)
+            .await
+            .unwrap_or_else(|_| media.to_path_buf());
         let mut attempt = run.first;
         let mut software = run.software;
         tracing::info!(track = id, recipe = row.recipe.key(), media = %media.display(), load = run.load.as_str(), "making a track");
@@ -1176,7 +1197,7 @@ impl Inner {
                     if self.jobs.remember_decode_failure(media) {
                         tracing::warn!(media = %media.display(), "decoding on the GPU failed: the file decodes in software from now on");
                     }
-                    remove_file(part);
+                    remove_file(part).await;
                     attempt = next;
                 }
                 ended => break ended,
@@ -1189,11 +1210,10 @@ impl Inner {
                 status: Ok(status), ..
             } if status.success() => {
                 let file = track_file(&self.dir, id);
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "BLOCKING-ON-ASYNC: async make (optimized.rs) calls it"
-                )]
-                let kept = std::fs::rename(part, &file).and_then(|()| std::fs::metadata(&file));
+                let kept = match tokio::fs::rename(part, &file).await {
+                    Ok(()) => tokio::fs::metadata(&file).await,
+                    Err(e) => Err(e),
+                };
                 match kept {
                     Ok(meta) => {
                         self.store.optimized_track_ready(id, meta.len()).await?;
@@ -1202,7 +1222,7 @@ impl Inner {
                         tracing::info!(track = id, bytes = meta.len(), "a track is made");
                     }
                     Err(e) => {
-                        remove_file(part);
+                        remove_file(part).await;
                         self.store
                             .optimized_track_failed(id, &format!("cannot keep the track: {e}"))
                             .await?;
@@ -1210,7 +1230,7 @@ impl Inner {
                 }
             }
             Ended::Exited { status, last } => {
-                remove_file(part);
+                remove_file(part).await;
                 let why = match (last.back(), status) {
                     (Some(line), _) => line.clone(),
                     (None, Ok(status)) => format!("ffmpeg ended: {status}"),
@@ -1220,7 +1240,7 @@ impl Inner {
                 self.store.optimized_track_failed(id, &why).await?;
             }
             Ended::Spawn(why) => {
-                remove_file(part);
+                remove_file(part).await;
                 tracing::warn!(track = id, error = why, "cannot run ffmpeg for a track");
                 self.store
                     .optimized_track_failed(id, "ffmpeg could not be run")
@@ -1230,7 +1250,7 @@ impl Inner {
                 // At the head of its lane again: the next of its kind to
                 // start once there is room.
                 self.state.lock().queue.push_front(id.clone(), lane);
-                remove_file(part);
+                remove_file(part).await;
                 self.store.optimized_track_requeued(id).await?;
                 tracing::info!(
                     track = id,
@@ -1238,10 +1258,10 @@ impl Inner {
                 );
             }
             Ended::Deleted => {
-                remove_file(part);
+                remove_file(part).await;
                 self.store.delete_optimized_track(id).await?;
             }
-            Ended::Stopped => remove_file(part),
+            Ended::Stopped => remove_file(part).await,
         }
         Ok(())
     }
@@ -1397,7 +1417,7 @@ impl Inner {
     /// Remove claimed track `id`'s file and row, and the copies made with
     /// it: their ids.
     async fn discard(&self, id: &str) -> Result<Vec<String>, StoreError> {
-        remove_file(&track_file(&self.dir, id));
+        remove_file(&track_file(&self.dir, id)).await;
         let gone = self.store.delete_optimized_track(id).await;
         self.state.lock().removing.remove(id);
         gone
@@ -1407,11 +1427,7 @@ impl Inner {
 /// What track `recipe` of `media` is expected to grow to: its bitrate
 /// over the film's length, a tenth more for the container; the file's
 /// own size for a video at the encoder's own bitrate.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: try_make (optimized.rs) calls it"
-)]
-fn reserve(recipe: &Recipe, descriptor: &MediaDescriptor, media: &Path) -> u64 {
+async fn reserve(recipe: &Recipe, descriptor: &MediaDescriptor, media: &Path) -> u64 {
     let rate = match recipe {
         Recipe::Video(video) => video.max_bitrate,
         // Lossless (PX-51) has no rate: about the file's own size.
@@ -1422,7 +1438,7 @@ fn reserve(recipe: &Recipe, descriptor: &MediaDescriptor, media: &Path) -> u64 {
             let bits = u128::from(rate) * 11 / 10 * length.as_millis() / 1000;
             u64::try_from(bits / 8).unwrap_or(u64::MAX)
         }
-        _ => std::fs::metadata(media).map_or(0, |m| m.len()),
+        _ => tokio::fs::metadata(media).await.map_or(0, |m| m.len()),
     }
 }
 

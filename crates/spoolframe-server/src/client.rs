@@ -5566,6 +5566,7 @@ impl ClientProtocol {
                 };
                 let epoch = conversion
                     .seek(Duration::from_millis(position_ms))
+                    .await
                     .map_err(conversion_error)?;
                 tracing::debug!(epoch, position_ms, "conversion restarted at a seek");
                 crate::playback::time_restart(
@@ -7764,6 +7765,7 @@ impl ClientProtocol {
                     },
                     start,
                 )
+                .await
                 .map_err(|e| {
                     if !matches!(e, JobError::Busy) {
                         tracing::warn!(%id, error = %e, "cannot start a conversion");
@@ -10151,7 +10153,7 @@ const READ_WAIT: Duration = spoolframe_protocol::policy::wait::READ;
 /// A range of a converted playback's progressive output (P2-04): the bytes
 /// written so far, waiting a while for more when the read is past them.
 pub(crate) async fn converted_range(
-    conversion: &Conversion,
+    conversion: &Arc<Conversion>,
     read: &MediaRead,
     keep_alive: &(dyn Fn() + Sync),
 ) -> Result<(tokio::fs::File, MediaReadReply), Error> {
@@ -10313,7 +10315,7 @@ async fn kept_init(
 /// are addressed by number, not by epoch: a read far from what is written
 /// restarts the encode there and waits for it.
 async fn segment_range(
-    conversion: &Conversion,
+    conversion: &Arc<Conversion>,
     n: u32,
     read: &MediaRead,
     keep_alive: &(dyn Fn() + Sync),
@@ -10338,6 +10340,7 @@ async fn segment_range(
     let job = if n == 0 {
         match conversion
             .init_for(read.variant)
+            .await
             .map_err(conversion_error)?
         {
             Init::Job(job) => job,
@@ -10346,6 +10349,7 @@ async fn segment_range(
     } else {
         conversion
             .job_for_segment(n, read.variant)
+            .await
             .map_err(conversion_error)?
     };
     // A segment is final once ffmpeg has finished it or the encode has

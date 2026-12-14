@@ -313,6 +313,10 @@ impl Yielding {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made with blocking calls"
+)]
 mod tests {
     use super::*;
 

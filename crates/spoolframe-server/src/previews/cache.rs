@@ -106,12 +106,10 @@ struct Filled {
 }
 
 impl Filled {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: open (previews/cache.rs) calls it"
-    )]
-    fn read(dir: &Path) -> Self {
-        let text = std::fs::read_to_string(dir.join(FILLED)).unwrap_or_default();
+    async fn read(dir: &Path) -> Self {
+        let text = tokio::fs::read_to_string(dir.join(FILLED))
+            .await
+            .unwrap_or_default();
         let mut parts = text.split_whitespace().map(str::parse::<u64>);
         match (parts.next(), parts.next()) {
             (Some(Ok(bytes)), Some(Ok(sets))) => Self { bytes, sets },
@@ -156,7 +154,7 @@ impl Cache {
         )
         .await?;
         // After `open`, which empties a `dir` laid out otherwise.
-        let filled = Filled::read(dir);
+        let filled = Filled::read(dir).await;
         Ok(Self {
             cache,
             dir: dir.to_owned(),
@@ -442,19 +440,19 @@ mod tests {
         assert_eq!((stats.hits, stats.misses), (2, 1));
     }
 
-    #[test]
-    fn a_count_cut_short_counts_from_nothing() {
-        let tmp = spoolframe_test_dir::TestDir::new_blocking("spoolframe-previews-filled");
+    #[tokio::test]
+    async fn a_count_cut_short_counts_from_nothing() {
+        let tmp = spoolframe_test_dir::TestDir::new("spoolframe-previews-filled").await;
         let dir = tmp.as_ref();
         std::fs::write(dir.join(FILLED), "4096 2\n").unwrap();
         assert_eq!(
-            Filled::read(dir),
+            Filled::read(dir).await,
             Filled {
                 bytes: 4096,
                 sets: 2
             }
         );
         std::fs::write(dir.join(FILLED), "40").unwrap();
-        assert_eq!(Filled::read(dir), Filled::default());
+        assert_eq!(Filled::read(dir).await, Filled::default());
     }
 }

@@ -71,28 +71,20 @@ fn prepare(e: std::io::Error) -> RunError {
 /// `run`'s directory made, with its media file linked in: the link, and
 /// what the jail lets ffmpeg open as inputs, the real files the links
 /// lead to.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: write (downloads/write.rs) calls it"
-)]
-fn begin(run: &Run<'_>) -> Result<(PathBuf, Vec<PathBuf>), RunError> {
-    std::fs::create_dir_all(run.dir).map_err(prepare)?;
+async fn begin(run: &Run<'_>) -> Result<(PathBuf, Vec<PathBuf>), RunError> {
+    tokio::fs::create_dir_all(run.dir).await.map_err(prepare)?;
     let input = run.dir.join("input");
-    link(run.media, &input).map_err(prepare)?;
+    link(run.media, &input).await.map_err(prepare)?;
     Ok((input, vec![run.media.to_path_buf()]))
 }
 
 /// `path` brought into the run as `at`: copied when it is the server's
 /// own (`own`), else linked, the file noted in `reads`.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: write (downloads/write.rs) calls it"
-)]
-fn bring(path: &Path, at: &Path, own: bool, reads: &mut Vec<PathBuf>) -> std::io::Result<()> {
+async fn bring(path: &Path, at: &Path, own: bool, reads: &mut Vec<PathBuf>) -> std::io::Result<()> {
     if own {
-        std::fs::copy(path, at)?;
+        tokio::fs::copy(path, at).await?;
     } else {
-        link(path, at)?;
+        link(path, at).await?;
         reads.push(path.to_path_buf());
     }
     Ok(())
@@ -107,16 +99,20 @@ pub(super) async fn write(
     progress: impl Fn(Option<f64>),
     stop: &mut watch::Receiver<bool>,
 ) -> Result<(), RunError> {
-    let (input, mut reads) = begin(run)?;
+    let (input, mut reads) = begin(run).await?;
     let mut files = CopyFiles::default();
     if let Some(video) = &run.stored.video {
         let at = run.dir.join("video.mkv");
-        bring(video, &at, false, &mut reads).map_err(prepare)?;
+        bring(video, &at, false, &mut reads)
+            .await
+            .map_err(prepare)?;
         files.video = Some(at);
     }
     for (stream, audio) in &run.stored.audio {
         let at = run.dir.join(format!("audio-{stream}.mkv"));
-        bring(audio, &at, false, &mut reads).map_err(prepare)?;
+        bring(audio, &at, false, &mut reads)
+            .await
+            .map_err(prepare)?;
         files.audio.insert(*stream, at);
     }
     let mut inputs = MuxInputs::new(&input, &files);
@@ -126,11 +122,15 @@ pub(super) async fn write(
             .extension()
             .map_or_else(String::new, |e| format!(".{}", e.to_string_lossy()));
         let at = run.dir.join(format!("subtitle-{}{ext}", sub.position));
-        bring(&sub.path, &at, sub.own, &mut reads).map_err(prepare)?;
+        bring(&sub.path, &at, sub.own, &mut reads)
+            .await
+            .map_err(prepare)?;
         if sub.vobsub {
             // ffmpeg finds the pictures by the `.idx`'s name.
             let pictures = sub.path.with_extension("sub");
-            bring(&pictures, &at.with_extension("sub"), sub.own, &mut reads).map_err(prepare)?;
+            bring(&pictures, &at.with_extension("sub"), sub.own, &mut reads)
+                .await
+                .map_err(prepare)?;
         }
         inputs = inputs.with_subtitle(sub.position, at);
     }
@@ -140,7 +140,7 @@ pub(super) async fn write(
 
 /// The map spec of audio `stream`: the copy's stored track, brought as a
 /// second input to `args`, when it has one, else the file's own.
-fn audio_input(
+async fn audio_input(
     run: &Run<'_>,
     stream: u32,
     args: &mut Vec<String>,
@@ -150,7 +150,7 @@ fn audio_input(
         return Ok(format!("0:{stream}"));
     };
     let at = run.dir.join(format!("audio-{stream}.mkv"));
-    bring(stored, &at, false, reads).map_err(prepare)?;
+    bring(stored, &at, false, reads).await.map_err(prepare)?;
     args.extend([String::from("-i"), at.display().to_string()]);
     Ok("1:a:0".to_owned())
 }
@@ -165,12 +165,12 @@ pub(super) async fn write_music(
     progress: impl Fn(Option<f64>),
     stop: &mut watch::Receiver<bool>,
 ) -> Result<(), RunError> {
-    let (input, mut reads) = begin(run)?;
+    let (input, mut reads) = begin(run).await?;
     let mut args: Vec<String> = QUIET_ARGS.map(String::from).to_vec();
     args.extend(PROGRESS_ARGS.map(String::from));
     args.extend([String::from("-i"), input.display().to_string()]);
     let stream = run.descriptor.audio.first().map_or(0, |a| a.index);
-    let audio = audio_input(run, stream, &mut args, &mut reads)?;
+    let audio = audio_input(run, stream, &mut args, &mut reads).await?;
     args.extend([String::from("-map"), audio]);
     if format.takes_cover() {
         // The cover is a picture stream of the file's, when it has one.
@@ -211,11 +211,11 @@ pub(super) async fn write_addon(
             "the film has no audio track {place}"
         )));
     };
-    let (input, mut reads) = begin(run)?;
+    let (input, mut reads) = begin(run).await?;
     let mut args: Vec<String> = QUIET_ARGS.map(String::from).to_vec();
     args.extend(PROGRESS_ARGS.map(String::from));
     args.extend([String::from("-i"), input.display().to_string()]);
-    let audio = audio_input(run, track.index, &mut args, &mut reads)?;
+    let audio = audio_input(run, track.index, &mut args, &mut reads).await?;
     args.extend([String::from("-copyts"), String::from("-map"), audio]);
     args.extend(tags(0, &track.language, &track.title));
     args.extend(["-disposition:0", "default", "-c", "copy"].map(String::from));

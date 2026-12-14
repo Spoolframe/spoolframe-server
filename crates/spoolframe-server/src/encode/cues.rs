@@ -25,6 +25,10 @@ const CLEAR_AT_MOST: u64 = 64;
 
 /// Where to read the film from for the cue on screen at `spec`'s start, if
 /// one is. A lookup that fails only leaves the cue off, as it was.
+///
+/// Called only on the blocking pool, by `run::spawn` inside a
+/// conversion's step: its ffmpeg is made and waited for here, through the
+/// runtime's handle, which a thread of the pool may block on.
 pub(super) fn cue_from(
     spec: &EncodeSpec<'_>,
     ffmpeg: &Tool,
@@ -44,26 +48,24 @@ pub(super) fn cue_from(
     for input in read {
         jail = jail.input(input.clone());
     }
-    // Runs start from sync code. A single-threaded runtime, a test's,
-    // cannot wait here: as if no cue were found.
+    // A single-threaded runtime, a test's, is not driven while this
+    // thread waits: as if no cue were found.
     let handle = Handle::try_current()
         .ok()
         .filter(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread)?;
-    // The command is made in the blocking section too: making it reads
-    // the file system.
-    let output = tokio::task::block_in_place(|| {
-        let mut command = ffmpeg
-            .command(&jail)
-            .inspect_err(|e| tracing::debug!(error = %e, "cannot look for the cue at a seek"))
-            .ok()?;
-        command
-            .args(lookup_args(spec.inputs.film, index, from, start - from))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        Some(handle.block_on(tokio::time::timeout(TAKES_AT_MOST, command.output())))
-    })?;
+    // Making the command reads the file system: it blocks, as the wait
+    // does, both on this thread of the blocking pool.
+    let mut command = ffmpeg
+        .command(&jail)
+        .inspect_err(|e| tracing::debug!(error = %e, "cannot look for the cue at a seek"))
+        .ok()?;
+    command
+        .args(lookup_args(spec.inputs.film, index, from, start - from))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let output = handle.block_on(tokio::time::timeout(TAKES_AT_MOST, command.output()));
     match output {
         Ok(Ok(output)) => live_cue(&String::from_utf8_lossy(&output.stdout), start),
         Ok(Err(e)) => {

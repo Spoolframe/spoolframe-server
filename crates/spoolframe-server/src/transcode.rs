@@ -266,7 +266,10 @@ impl Transcoding {
     async fn detect_now(&self) {
         #[cfg(test)]
         self.began.notify_waiters();
-        let (cards, missing) = gpus::select(&self.entries, &self.host);
+        // Each device and render node is canonicalized to match them: on
+        // the blocking pool.
+        let (cards, missing) =
+            gpus::select_off_thread(self.entries.clone(), self.host.clone()).await;
         let notes = missing
             .iter()
             .map(|missed| log_missing(&self.entries, missed))

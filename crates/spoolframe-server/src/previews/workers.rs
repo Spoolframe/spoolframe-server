@@ -79,7 +79,7 @@ pub fn choose(physical: Option<usize>, available: usize) -> DefaultWorkers {
 /// say.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: default_workers (previews/workers.rs) calls it"
+    reason = "read once at startup, on main's block_on thread, into default_workers' OnceLock (Previews::start asks first)"
 )]
 pub fn physical_cores(cpus: &Path) -> Option<usize> {
     let mut cores = HashSet::new();

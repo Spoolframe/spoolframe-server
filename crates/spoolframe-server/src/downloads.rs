@@ -630,11 +630,7 @@ impl Downloads {
             let file = Path::new(file);
             // Outside the area, the file is the media file itself.
             let as_is = !file.starts_with(&dir);
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "BLOCKING-ON-ASYNC: async start (downloads.rs) calls it"
-            )]
-            let (cause, why) = if !file.exists() {
+            let (cause, why) = if !exists(file).await {
                 let cause = if as_is {
                     FailureCause::SourceMissing
                 } else {
@@ -1171,30 +1167,23 @@ impl Downloads {
     /// same content), being made, or made from now as `job` says.
     async fn begin(&self, row: &DownloadRow, job: Job) -> Result<DownloadState, DownloadError> {
         let inner = &self.inner;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "BLOCKING-ON-ASYNC: async begin (downloads.rs) calls it"
-        )]
         if let StoredState::Ready { file, .. } = &row.state
-            && Path::new(file).exists()
+            && exists(Path::new(file)).await
         {
             return Ok(DownloadState::of(&row.state));
         }
         if let Some(making) = inner.state.lock().making.get_mut(&row.content_key) {
             return Ok(making.join());
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "BLOCKING-ON-ASYNC: async begin (downloads.rs) calls it"
-        )]
-        let shared = inner
-            .store
-            .downloads_of_content(&row.content_key)
-            .await?
-            .into_iter()
-            .find(
-                |r| matches!(&r.state, StoredState::Ready { file, .. } if Path::new(file).exists()),
-            );
+        let mut shared = None;
+        for r in inner.store.downloads_of_content(&row.content_key).await? {
+            if let StoredState::Ready { file, .. } = &r.state
+                && exists(Path::new(file)).await
+            {
+                shared = Some(r);
+                break;
+            }
+        }
         if let Some(ready) = shared {
             inner
                 .store
@@ -1507,11 +1496,7 @@ impl Inner {
                 made = self.made(&job, &mut cancelled) => made,
                 () = stopped(&mut stop) => Err(Ended::Stopped),
             };
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "BLOCKING-ON-ASYNC: async make (downloads.rs) calls it"
-            )]
-            let _ = std::fs::remove_dir_all(self.making.join(&job.key));
+            let _ = tokio::fs::remove_dir_all(self.making.join(&job.key)).await;
             if !matches!(ended, Err(Ended::Stopped)) || *stop.borrow() {
                 break ended;
             }
@@ -1634,11 +1619,7 @@ impl Inner {
             self.set(&job.key, DownloadState::Writing { progress: None })
                 .await?;
             let sha256 = self.hash_as_is(&job.media, &job.stamp).await?;
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "BLOCKING-ON-ASYNC: async made (downloads.rs) calls it"
-            )]
-            let size = std::fs::metadata(&job.media).map_or(0, |m| m.len());
+            let size = tokio::fs::metadata(&job.media).await.map_or(0, |m| m.len());
             return Ok(StoredState::Ready {
                 file: job.media.display().to_string(),
                 size_bytes: size,
@@ -1661,11 +1642,7 @@ impl Inner {
                 vobsub: false,
             });
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "BLOCKING-ON-ASYNC: async made (downloads.rs) calls it"
-        )]
-        let media_size = std::fs::metadata(&job.media).map_or(0, |m| m.len());
+        let media_size = tokio::fs::metadata(&job.media).await.map_or(0, |m| m.len());
         let expected = media_size + stored_size;
         if expected > self.max_size {
             return Err(Ended::other(format!(
@@ -1717,11 +1694,8 @@ impl Inner {
             .map_err(|e| Ended::other(format!("the file cannot be read back: {e}")))?;
         let ext = job.writes.extension();
         let file = self.dir.join(format!("{}.{ext}", job.key));
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "BLOCKING-ON-ASYNC: async made (downloads.rs) calls it"
-        )]
-        std::fs::rename(&part, &file)
+        tokio::fs::rename(&part, &file)
+            .await
             .map_err(|e| Ended::other(format!("cannot keep the file: {e}")))?;
         tracing::info!(key = job.key, bytes = size, "a download's file is ready");
         Ok(StoredState::Ready {
@@ -2028,19 +2002,20 @@ impl Inner {
         let busy = |key: &str| self.state.lock().busy(key);
         let mut removed = false;
         // A file no download names: cancelled, or a key no longer asked.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "BLOCKING-ON-ASYNC: async sweep (downloads.rs) calls it"
-        )]
-        let listed = std::fs::read_dir(&self.dir);
-        if let Ok(entries) = listed {
-            for entry in entries.flatten() {
+        if let Ok(mut entries) = tokio::fs::read_dir(&self.dir).await {
+            loop {
+                // An entry that cannot be read is passed over, and the
+                // look goes on to the next, as the listing does.
+                let entry = match entries.next_entry().await {
+                    Ok(Some(entry)) => entry,
+                    Ok(None) => break,
+                    Err(e) => {
+                        tracing::debug!(error = %e, dir = %self.dir.display(), "a download file cannot be listed");
+                        continue;
+                    }
+                };
                 let path = entry.path();
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "BLOCKING-ON-ASYNC: async sweep (downloads.rs) calls it"
-                )]
-                if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                if !entry.file_type().await.is_ok_and(|t| t.is_file()) {
                     continue;
                 }
                 let Some(key) = path
@@ -2057,7 +2032,7 @@ impl Inner {
                 });
                 if !named && !busy(key) {
                     tracing::info!(file = %path.display(), "a download file no download wants is removed");
-                    remove_file(&path);
+                    remove_file(&path).await;
                     removed = true;
                 }
             }
@@ -2079,7 +2054,7 @@ impl Inner {
                 continue;
             }
             tracing::info!(file = %file.display(), "a download file is removed a day after its last read");
-            remove_file(file);
+            remove_file(file).await;
             removed = true;
             let gone = StoredState::failed(
                 FailureCause::Other,
@@ -2217,6 +2192,12 @@ fn send(
     }
 }
 
+/// Whether `path` is there, asked on the blocking pool: no on any error,
+/// as [`Path::exists`] says.
+async fn exists(path: &Path) -> bool {
+    tokio::fs::try_exists(path).await.unwrap_or(false)
+}
+
 /// Whether the media file at `path` is as its `stamp` says: a file sent
 /// as it is is the one its size and SHA-256 are of only then.
 async fn unchanged(path: &Path, stamp: &str) -> bool {
@@ -2246,7 +2227,12 @@ async fn claim(store: &Store, dir: &Path, making: &Path) -> Result<bool, Downloa
     };
     tokio::task::spawn_blocking({
         let (dir, making) = (dir.to_path_buf(), making.to_path_buf());
-        move || crate::files::fresh_making_dir(&dir, &making, "downloads.dir", in_use, content_key)
+        move || {
+            #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
+            let claimed =
+                crate::files::fresh_making_dir(&dir, &making, "downloads.dir", in_use, content_key);
+            claimed
+        }
     })
     .await
     .map_err(|e| DownloadsStartError::Dir {

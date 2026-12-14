@@ -457,13 +457,13 @@ impl Supervisor {
             let found = self.found_a_frame().await;
             if found == Some(false) {
                 self.stream_ends();
-                self.conclude(Ended::NoFrames);
+                self.conclude(Ended::NoFrames).await;
                 return;
             }
             if self.no_frame_said() > 0 {
                 ended = self.no_frame(ended, &mut counted_ms, found.is_none()).await;
                 if matches!(ended, Ended::NoFrames) {
-                    self.conclude(ended);
+                    self.conclude(ended).await;
                     return;
                 }
             }
@@ -524,7 +524,7 @@ impl Supervisor {
                 held.take();
             }
         }
-        self.conclude(ended);
+        self.conclude(ended).await;
     }
 
     /// How many times ffmpeg said a run from a seek found no frame: an
@@ -861,11 +861,7 @@ impl Supervisor {
 
     /// How the job ended, said once ffmpeg will not run again; its span
     /// ends with it.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: run (encode/job/supervisor.rs) calls it"
-    )]
-    fn conclude(&self, ended: Ended) {
+    async fn conclude(&self, ended: Ended) {
         let outcome = match &ended {
             Ended::Exited(Ok(status)) => {
                 use std::os::unix::process::ExitStatusExt;
@@ -927,14 +923,21 @@ impl Supervisor {
             }
             Ended::ScratchFull => {
                 self.slot.lock().take();
-                // Of no use now, and in the way of the other jobs for as
-                // long as the playback lives.
-                if let Err(e) = std::fs::remove_dir_all(&self.dir) {
-                    tracing::warn!(dir = %self.dir.display(), error = %e, "cannot remove an encode's files");
-                }
+                // Said before anything is awaited: a playback that ends
+                // the job meanwhile aborts this task, and `EncodeJob::end`
+                // then says the run finished, unless its end is said.
                 self.finish(Err(Failure::server(
                     "the server's scratch space for conversions is full",
                 )));
+                // Of no use now, and in the way of the other jobs for as
+                // long as the playback lives. Removed in a task of its
+                // own, which that abort does not cut short.
+                let dir = self.dir.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = tokio::fs::remove_dir_all(&dir).await {
+                        tracing::warn!(dir = %dir.display(), error = %e, "cannot remove an encode's files");
+                    }
+                });
             }
         }
     }
@@ -1337,7 +1340,7 @@ pub(super) fn measure(written: &Written, dir: &Path) -> (u64, Option<u32>) {
 /// lists as finished, with its duration (ms).
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: measure (encode/job/supervisor.rs) calls it"
+    reason = "called only on blocking threads: in spawn_blocking (Supervisor::measure, measure_and_count, EncodeJob::end), or by EncodeJob::end where there is no runtime"
 )]
 fn measure_listed(written: &Written, dir: &Path) -> (u64, Vec<(u32, u64)>) {
     match written {

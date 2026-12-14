@@ -100,7 +100,7 @@ pub fn planning_encoders(
 /// Where the job's link `link` leads, or why that cannot be read.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: run_inputs (encode/run.rs) calls it"
+    reason = "called only inside spawn_blocking: run_inputs, from spawn, under Conversion::start, job_for_segment, init_for or restart"
 )]
 pub(crate) fn link_target(link: &Path) -> Result<PathBuf, JobError> {
     std::fs::read_link(link)
@@ -254,7 +254,7 @@ pub(super) fn spawn(
 /// them, other subtitle files have none.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: spawn (encode/run.rs) calls it"
+    reason = "called only inside spawn_blocking: spawn, under Conversion::start, job_for_segment, init_for or restart"
 )]
 pub(crate) fn run_inputs(links: Inputs<'_>) -> Result<Vec<PathBuf>, JobError> {
     let vobsub_pictures = links.sidecar.map(|s| s.with_extension("sub"));
