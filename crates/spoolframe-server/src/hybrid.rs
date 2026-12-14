@@ -194,6 +194,10 @@ fn prepare(dir: &Path, layout: &str) -> std::io::Result<Prepared> {
     };
     // Private if the server makes it. One there already keeps its mode:
     // it may be the operator's, a link to a folder of their own.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "called only inside spawn_blocking (open)"
+    )]
     crate::files::make_private_dir(dir)?;
     // The cache's place itself may be a link, put there on purpose: it
     // is followed. Nothing in it is.

@@ -153,7 +153,7 @@ fn at(path: &Path) -> impl FnOnce(io::Error) -> RestoreError + '_ {
 /// restore; [`LockError::Running`] if another one holds it.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: serve (main.rs) calls it"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub fn lock_state(state_dir: &Path) -> Result<StateLock, LockError> {
     let path = state_dir.join(LOCK_FILE);
@@ -172,7 +172,9 @@ pub fn lock_state(state_dir: &Path) -> Result<StateLock, LockError> {
         .map_err(failed)?;
     let lock = match file.try_lock() {
         Ok(()) => StateLock(file),
-        Err(fs::TryLockError::WouldBlock) => return Err(LockError::Running(state_dir.to_owned())),
+        Err(fs::TryLockError::WouldBlock) => {
+            return Err(LockError::Running(state_dir.to_owned()));
+        }
         Err(fs::TryLockError::Error(e)) => return Err(failed(e)),
     };
     // Before anyone reads the directory: a restore cut off part way left
@@ -205,7 +207,7 @@ fn plain_component(name: &str) -> bool {
 /// ([`remove_stale_staging`]).
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: lock_state (backup/restore.rs) calls it"
+    reason = "blocking by design: called only from this module's blocking functions"
 )]
 fn recover(state_dir: &Path) -> Result<(), (PathBuf, io::Error)> {
     let journal_path = state_dir.join(JOURNAL_FILE);
@@ -324,7 +326,7 @@ pub struct Restored {
 /// fails.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: restore (backup/cli.rs) calls it"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub fn restore(
     backup: File,
@@ -359,7 +361,7 @@ pub fn restore(
 /// never a restore that is running.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: restore (backup/restore.rs) calls it"
+    reason = "blocking by design: called only from this module's blocking functions"
 )]
 fn remove_stale_staging(state_dir: &Path) -> Result<(), RestoreError> {
     for entry in fs::read_dir(state_dir).map_err(at(state_dir))? {
@@ -387,7 +389,7 @@ fn remove_stale_staging(state_dir: &Path) -> Result<(), RestoreError> {
 /// `dir`'s entries, but those named in `skip`, in name order.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: restore_into (backup/restore.rs) calls it"
+    reason = "blocking by design: called only from this module's blocking functions"
 )]
 fn entries(dir: &Path, skip: &[&str]) -> io::Result<Vec<std::ffi::OsString>> {
     let mut names = Vec::new();
@@ -403,7 +405,7 @@ fn entries(dir: &Path, skip: &[&str]) -> io::Result<Vec<std::ffi::OsString>> {
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: restore (backup/restore.rs) calls it"
+    reason = "blocking by design: called only from this module's blocking functions"
 )]
 fn restore_into(
     backup: File,

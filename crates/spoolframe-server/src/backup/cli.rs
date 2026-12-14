@@ -37,7 +37,7 @@ pub enum PasswordFrom {
 /// One line of standard input, without its line end.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: identity_restore (backup/cli.rs) calls it"
+    reason = "called only on a blocking thread: inside spawn_blocking (identity_restore), or by password and new_password, which block by design"
 )]
 fn stdin_line() -> Result<Zeroizing<String>> {
     let mut line = Zeroizing::new(String::new());
@@ -53,7 +53,7 @@ fn stdin_line() -> Result<Zeroizing<String>> {
 /// generated, so it is shown.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: setup (admin_cli.rs) calls it"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub fn new_password(from: PasswordFrom) -> Result<(Zeroizing<String>, bool)> {
     let password = match from {
@@ -83,7 +83,7 @@ pub fn new_password(from: PasswordFrom) -> Result<(Zeroizing<String>, bool)> {
 /// An existing backup's password, from `from`.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: serve (main.rs) calls it"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub fn password(from: PasswordFrom) -> Result<Zeroizing<String>> {
     match from {
@@ -96,6 +96,10 @@ pub fn password(from: PasswordFrom) -> Result<Zeroizing<String>> {
 
 /// Acting as `state_dir`'s owner, run as root, until dropped
 /// ([`AsOwner`]).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+)]
 pub fn as_owner(state_dir: &Path) -> Result<AsOwner> {
     AsOwner::enter(state_dir)
         .with_context(|| format!("cannot act as the owner of {}", state_dir.display()))
@@ -103,6 +107,10 @@ pub fn as_owner(state_dir: &Path) -> Result<AsOwner> {
 
 /// The file `backup <file>` writes, under another name until
 /// [`finish`]: made as whoever runs this, where they asked for it.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+)]
 pub fn partial(file: &Path) -> Result<(archive::Partial, File)> {
     archive::Partial::new(file).with_context(|| format!("cannot write {}", file.display()))
 }
@@ -144,6 +152,10 @@ async fn create_with(
 
 /// `backup <file>` done: the [`partial`] file `made` was written to, in
 /// place as `file`; and the password, if `shown`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+)]
 pub fn finish(
     partial: archive::Partial,
     file: &Path,
@@ -205,7 +217,7 @@ async fn record_saved(state_dir: &Path, endpoint_id: &str, file: &Path) -> Resul
 /// left there if the backup does not open.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: serve (main.rs) calls it"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub fn open(file: &Path, directory: &Path, from: PasswordFrom) -> Result<()> {
     let password = password(from)?;
@@ -239,7 +251,7 @@ pub fn open(file: &Path, directory: &Path, from: PasswordFrom) -> Result<()> {
 /// file the server's user cannot read.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: serve (main.rs) calls it"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub fn open_backup(file: &Path) -> Result<File> {
     File::open(file).with_context(|| format!("cannot restore {}", file.display()))
@@ -249,6 +261,10 @@ pub fn open_backup(file: &Path) -> Result<File> {
 /// the state directory, with the server stopped; what was there moved
 /// aside with `replace`. `credential` is where the sealed master key is
 /// kept, which may be what opens the copy moved aside.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+)]
 pub fn restore(
     backup: File,
     file: &Path,
@@ -291,7 +307,7 @@ pub fn restore(
 /// nothing there is wrapped.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: restore (backup/cli.rs) calls it"
+    reason = "blocking by design: called only from this module's blocking functions"
 )]
 fn kept_copy_key(aside: &Path, credential: &Path) -> Option<String> {
     let plain = aside.join(crate::sealing::MASTER_KEY_FILE);
@@ -304,8 +320,8 @@ fn kept_copy_key(aside: &Path, credential: &Path) -> Option<String> {
     crate::sealing::any_wrapped(aside).ok().flatten()?;
     Some(format!(
         "Its secrets are wrapped under the sealed master key {0}, which only this machine \
-         opens: the next `spoolframe-server secrets seal` keeps it beside the new one, as \
-         {0}.<time>.old. Keep that file as long as you keep {1}.",
+     opens: the next `spoolframe-server secrets seal` keeps it beside the new one, as \
+     {0}.<time>.old. Keep that file as long as you keep {1}.",
         credential.display(),
         aside.display()
     ))
@@ -314,6 +330,10 @@ fn kept_copy_key(aside: &Path, credential: &Path) -> Option<String> {
 /// `identity phrase`: the server's recovery phrase, with its server id
 /// and fingerprint. Read from the key file, opened with the master key
 /// from `keys`; nothing is made or logged.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+)]
 pub fn identity_phrase(state_dir: &Path, keys: &crate::sealing::Keyring) -> Result<()> {
     let key = crate::identity::load_existing(state_dir, keys)?
         .with_context(|| format!("there is no server key in {}", state_dir.display()))?;
@@ -343,39 +363,67 @@ pub async fn identity_restore(
     replace: bool,
     sealed: &crate::sealing::Delivery,
 ) -> Result<()> {
-    crate::files::make_private_dir(state_dir)
-        .with_context(|| format!("cannot make {}", state_dir.display()))?;
     // Held until the identity is written: no server starts meanwhile.
-    let _lock = super::restore::lock_state(state_dir)?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: async identity_restore (backup/cli.rs) calls it"
-    )]
+    let lock = {
+        let state_dir = state_dir.to_owned();
+        crate::files::run_blocking(move || -> Result<_> {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "inside spawn_blocking (run_blocking)"
+            )]
+            let made = crate::files::make_private_dir(&state_dir);
+            made.with_context(|| format!("cannot make {}", state_dir.display()))?;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "inside spawn_blocking (run_blocking)"
+            )]
+            let lock = super::restore::lock_state(&state_dir);
+            Ok(lock?)
+        })
+        .await?
+    };
     let phrase = if stdin {
-        stdin_line()?
+        crate::files::run_blocking(stdin_line).await?
     } else {
-        Zeroizing::new(
-            rpassword::prompt_password("Recovery phrase (24 words): ")
-                .context("cannot read the phrase")?,
-        )
+        tokio::task::spawn_blocking(|| {
+            #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
+            let typed = rpassword::prompt_password("Recovery phrase (24 words): ");
+            typed.map(Zeroizing::new)
+        })
+        .await?
+        .context("cannot read the phrase")?
     };
     let key = super::phrase::key(&phrase)?;
     drop(phrase);
     let server_id = if stdin {
-        stdin_line()?.to_string()
+        crate::files::run_blocking(stdin_line).await?.to_string()
     } else {
         eprint!("Server id (printed beside the words): ");
-        let mut line = String::new();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "BLOCKING-ON-ASYNC: async identity_restore (backup/cli.rs) calls it"
-        )]
-        std::io::stdin().lock().read_line(&mut line)?;
-        line
+        tokio::task::spawn_blocking(|| {
+            let mut line = String::new();
+            #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
+            let read = std::io::stdin().lock().read_line(&mut line);
+            read.map(|_| line)
+        })
+        .await??
     };
     let server_id = spoolframe_protocol::ServerId::parse(server_id.trim())
         .context("that is not a server id")?;
-    write_identity(state_dir, &key, Some(&server_id), replace, sealed)?;
+    // The lock goes with the write: dropped while it runs, this future
+    // does not let a server start, or another restore in, before the key
+    // and the id are whole. It comes back for the phrase's mark.
+    let _lock = {
+        let (state_dir, key, server_id, sealed) = (
+            state_dir.to_owned(),
+            key.clone(),
+            server_id.clone(),
+            sealed.clone(),
+        );
+        crate::files::run_blocking(move || {
+            write_identity(&state_dir, &key, Some(&server_id), replace, &sealed).map(|()| lock)
+        })
+        .await?
+    };
     mark_phrase_saved(state_dir, &key).await?;
     println!(
         "Restored the server key {} with fingerprint {}, and server id {server_id}.",
@@ -395,6 +443,10 @@ pub async fn identity_restore(
 /// master key that is not here are kept aside too, and a new master key
 /// made. The new key is not saved yet, so the backup banner asks for it.
 /// Without `replace`, refused, and nothing changes.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+)]
 pub fn identity_new(
     state_dir: &Path,
     replace: bool,
@@ -456,7 +508,7 @@ async fn mark_phrase_saved(state_dir: &Path, key: &iroh::SecretKey) -> Result<()
 /// be kept aside from the only key that opens them.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: identity_restore (backup/cli.rs) calls it"
+    reason = "called only on a blocking thread: inside spawn_blocking (identity_restore), or by identity_new, which blocks by design"
 )]
 fn write_identity(
     state_dir: &Path,
@@ -479,11 +531,13 @@ fn write_identity(
         && let Some(wrapped) = wrapped_here.first()
     {
         match sealed {
-            Delivery::Absent | Delivery::Opened(_) => unreachable!("no master key, and not absent"),
+            Delivery::Absent | Delivery::Opened(_) => {
+                unreachable!("no master key, and not absent")
+            }
             Delivery::DoesNotOpen { path, why } => bail!(
                 "{} is wrapped, and the sealed master key {} does not open here ({why}). \
-                 Nothing was changed: what it may open is not set aside. If the TPM was cleared \
-                 or the host key lost for good, move {} out of {} (keep it) and run this again",
+             Nothing was changed: what it may open is not set aside. If the TPM was cleared \
+             or the host key lost for good, move {} out of {} (keep it) and run this again",
                 wrapped.display(),
                 path.display(),
                 path.display(),
@@ -491,7 +545,7 @@ fn write_identity(
             ),
             Delivery::NotRoot { path } => bail!(
                 "{} is wrapped, and only root opens the sealed master key {}: run this as root \
-                 (sudo). Nothing was changed",
+             (sudo). Nothing was changed",
                 wrapped.display(),
                 path.display()
             ),
@@ -532,7 +586,7 @@ fn write_identity(
             (true, _) => {}
             (false, false) => bail!(
                 "{} holds another server's identity, or one sealed away from this command; \
-                 give --replace to keep it aside and write this one",
+             give --replace to keep it aside and write this one",
                 path.display()
             ),
             (false, true) => aside.push(path),
@@ -548,8 +602,8 @@ fn write_identity(
     if !unsealable.is_empty() && !replace {
         bail!(
             "the secrets in {} are wrapped under a master key that is not here (no master.key, \
-             and no sealed one): give --replace to keep them aside (the Plex sign-in and other \
-             secrets are then set again)",
+         and no sealed one): give --replace to keep them aside (the Plex sign-in and other \
+         secrets are then set again)",
             state_dir.display()
         );
     }
@@ -808,6 +862,7 @@ mod tests {
         crate::identity::load_or_create(dir, &Default::default()).unwrap();
         crate::config::secrets::Secrets::new(dir)
             .set("plex-token", "abc")
+            .await
             .unwrap();
         std::fs::remove_file(dir.join(crate::sealing::MASTER_KEY_FILE)).unwrap();
         let key = iroh::SecretKey::from_bytes(&[6u8; 32]);
@@ -837,6 +892,7 @@ mod tests {
         crate::identity::load_or_create(dir, &Default::default()).unwrap();
         crate::config::secrets::Secrets::new(dir)
             .set("plex-token", "abc")
+            .await
             .unwrap();
         std::fs::remove_file(dir.join(crate::sealing::MASTER_KEY_FILE)).unwrap();
         let files = [crate::identity::KEY_FILE, "secrets/plex-token"]

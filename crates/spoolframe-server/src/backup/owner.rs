@@ -12,7 +12,7 @@ use std::path::Path;
 /// the user a command acts as there.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: other_owner (backup/owner.rs) calls it"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub(crate) fn owner_of(state_dir: &Path) -> io::Result<(u32, u32)> {
     let mut at = state_dir;
@@ -37,6 +37,10 @@ pub fn acts_as(state_dir: &Path) -> io::Result<Option<u32>> {
 
 /// The ids of `state_dir`'s owner when root would act as them: run as
 /// root, over a directory another user owns.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design: called only from this module's blocking functions"
+)]
 fn other_owner(state_dir: &Path) -> io::Result<Option<(u32, u32)>> {
     if !crate::files::is_root() {
         return Ok(None);
@@ -52,6 +56,10 @@ fn other_owner(state_dir: &Path) -> io::Result<Option<(u32, u32)>> {
 /// fail part way into its start, on whatever file it made first. Checked
 /// first, before anything touches the state directory. The message says
 /// both ways out.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+)]
 pub fn refuse_root_server(state_dir: &Path) -> Result<(), String> {
     if !crate::files::is_root() {
         return Ok(());
@@ -95,7 +103,7 @@ pub(crate) fn root_server_refusal(
 /// the directory it acts on. The part not made yet is made under that.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: serve (main.rs) calls it"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub fn pinned(state_dir: &Path) -> io::Result<std::path::PathBuf> {
     let mut there = state_dir;
@@ -132,8 +140,8 @@ pub fn pinned(state_dir: &Path) -> io::Result<std::path::PathBuf> {
         if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
             return Err(io::Error::other(format!(
                 "{} is above the state directory {} and may be changed by someone but root: \
-                 root will not act there, where a link could lead it anywhere. Run this as the \
-                 state directory's owner instead",
+             root will not act there, where a link could lead it anywhere. Run this as the \
+             state directory's owner instead",
                 dir.display(),
                 pinned.display()
             )));
@@ -177,7 +185,7 @@ impl OpenedDir {
     /// and `owner`'s: what root opens is what it acts in as that user.
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: relay (main.rs) calls it"
+        reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
     )]
     pub fn for_owner(dir: &Path, owner: u32) -> io::Result<Self> {
         use std::os::unix::fs::OpenOptionsExt as _;

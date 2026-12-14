@@ -6,12 +6,39 @@
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::Path;
 
+/// `work`, which blocks on the disk, a child or the terminal, run on the
+/// blocking pool and waited for: how async code runs the server's own
+/// blocking helpers (MAINTAINER.md, Blocking I/O). A panic in it is
+/// resumed here. It is cancelled only by a runtime shutting down, which
+/// drops the caller too. It runs in the caller's span, under the caller's
+/// subscriber: what it logs, and the spans it makes (a conversion's run),
+/// are the caller's, as if it had run on the caller's task.
+pub async fn run_blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let span = tracing::Span::current();
+    let work = move || tracing::dispatcher::with_default(&dispatch, || span.in_scope(work));
+    joined(tokio::task::spawn_blocking(work)).await
+}
+
+/// What `task` returned, awaited: a panic in it is resumed here, as if it
+/// had been the caller's. Only a runtime shutting down cancels a task,
+/// and that drops the caller too.
+pub async fn joined<T>(task: tokio::task::JoinHandle<T>) -> T {
+    match task.await {
+        Ok(done) => done,
+        Err(e) => match e.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(e) => panic!("a task was cancelled: {e}"),
+        },
+    }
+}
+
 /// `dir`, made if missing, as only the server's user may enter it
 /// (PX-11 finding 35): a cache holds what users watch. One an older
 /// server made open to everyone is closed.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: run (main.rs) calls it"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub fn private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::DirBuilder::new()
@@ -27,7 +54,7 @@ pub fn private_dir(dir: &Path) -> std::io::Result<()> {
 /// may be a path someone else can swap, and is not one to chmod.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: serve (main.rs) calls it"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub fn make_private_dir(dir: &Path) -> std::io::Result<bool> {
     let created = !dir.exists();
@@ -44,6 +71,10 @@ pub fn make_private_dir(dir: &Path) -> std::io::Result<bool> {
 /// `path` made new, mode 0600, open to read and write: an error if
 /// anything is there, a link above all. Run as root, refused in a
 /// directory root does not own ([`refuse_root_in_theirs`]).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+)]
 pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
     refuse_root_in_theirs(path)?;
     create_private_where_asked(path)
@@ -54,7 +85,7 @@ pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
 /// this, in a directory of anyone's.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: create_private (files.rs) calls it"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub fn create_private_where_asked(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt as _;
@@ -165,6 +196,10 @@ pub fn fresh_making_dir(
 /// (the nearest one above it that exists): a command that forgot to act
 /// as the state directory's owner (RFC-012) fails here, at once, rather
 /// than leave a file of root's that stops the server's next start.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design: called only from this module's blocking functions"
+)]
 fn refuse_root_in_theirs(path: &Path) -> std::io::Result<()> {
     if !is_root() {
         return Ok(());
@@ -219,11 +254,19 @@ impl Exposed {
 /// refused unless what was opened is a regular file. With `want_mode`,
 /// refused ([`Exposed`]) when others have any mode bit on it. Checked on
 /// the open file, so nothing can be swapped in between.
+pub fn open_private(path: &Path, want_mode: Option<u32>) -> std::io::Result<Option<std::fs::File>> {
+    open_private_here(path, want_mode)
+}
+
+/// [`open_private`], where it is called.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: read_private (files.rs) calls it"
+    reason = "called only by open_private and read_private, which block by design"
 )]
-pub fn open_private(path: &Path, want_mode: Option<u32>) -> std::io::Result<Option<std::fs::File>> {
+fn open_private_here(
+    path: &Path,
+    want_mode: Option<u32>,
+) -> std::io::Result<Option<std::fs::File>> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let file = match std::fs::OpenOptions::new()
         .read(true)
@@ -260,7 +303,7 @@ pub fn read_private(
     want_mode: Option<u32>,
 ) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
     use std::io::Read as _;
-    let Some(mut file) = open_private(path, want_mode)? else {
+    let Some(mut file) = open_private_here(path, want_mode)? else {
         return Ok(None);
     };
     let mut bytes = zeroize::Zeroizing::new(Vec::new());
@@ -272,7 +315,7 @@ pub fn read_private(
 /// nothing is there.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: files_of (backup/archive.rs) calls it"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub fn regular_file(path: &Path) -> std::io::Result<bool> {
     match std::fs::symlink_metadata(path) {
@@ -282,10 +325,11 @@ pub fn regular_file(path: &Path) -> std::io::Result<bool> {
     }
 }
 
-/// `dir`'s new, renamed and removed names on disk.
+/// `dir`'s new, renamed and removed names on disk. Blocking by design
+/// (`clippy.toml` bans it): each caller says where it runs it.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: replace_private (files.rs) calls it"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
@@ -305,7 +349,7 @@ pub fn sibling(path: &Path, name: impl FnOnce(&str) -> String) -> std::path::Pat
 /// synced after.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: write_credential (sealing/seal.rs) calls it"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub fn replace_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     replace_private_unsynced(path, bytes)?;
@@ -319,7 +363,7 @@ pub fn replace_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// once for many files: the file itself is on disk before the rename.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: replace_private (files.rs) calls it"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub fn replace_private_unsynced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
@@ -340,7 +384,7 @@ pub fn replace_private_unsynced(path: &Path, bytes: &[u8]) -> std::io::Result<()
 /// write it; one made open to everyone is closed.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: open (store/mod.rs) calls it"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub fn private_file(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt as _;

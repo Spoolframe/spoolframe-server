@@ -73,6 +73,10 @@ pub const RELAY_KEY_FILE: &str = "relay.key";
 /// The key in `state_dir`, made (with mode `0600`) if there is none yet,
 /// and only in a state directory no server ran in ([`refuse_lost`]); the
 /// master key that wraps it from `keys`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+)]
 pub fn load_or_create(state_dir: &Path, keys: &Keyring) -> Result<SecretKey, IdentityError> {
     refuse_lost(state_dir)?;
     load_or_create_at(state_dir, KEY_FILE, keys)
@@ -87,7 +91,7 @@ pub fn load_or_create(state_dir: &Path, keys: &Keyring) -> Result<SecretKey, Ide
 /// a key. Run before anything is made at start, the master key included.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: run (main.rs) calls it"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub fn refuse_lost(state_dir: &Path) -> Result<(), IdentityError> {
     let lost = |why: String| IdentityError::Lost {
@@ -162,6 +166,10 @@ fn users_in(state_dir: &Path) -> Result<i64, String> {
 
 /// The key in `state_dir`'s `file`, made (with mode `0600`) if there is
 /// none yet: [`load_or_create`]'s, for another key.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+)]
 pub fn load_or_create_at(
     state_dir: &Path,
     file: &str,
@@ -178,6 +186,10 @@ pub fn load_or_create_at(
 /// The key file at `path` as it is on disk, `None` if there is none.
 /// Like ssh: a key others can read may already be someone else's, and
 /// serving with it would hide that.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design: called only from this module's blocking functions"
+)]
 fn read_key_file(path: &Path) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, IdentityError> {
     crate::files::read_private(path, Some(0o600)).map_err(|source| match crate::files::Exposed::of(
         &source,
@@ -196,6 +208,10 @@ fn read_key_file(path: &Path) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, Ide
 /// The key in `state_dir`, if there is one: never made. What a backup
 /// and the recovery phrase read (RFC-012), which must not make a server
 /// an identity it never had.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+)]
 pub fn load_existing(state_dir: &Path, keys: &Keyring) -> Result<Option<SecretKey>, IdentityError> {
     let path = state_dir.join(KEY_FILE);
     read_key_file(&path)?
@@ -235,7 +251,7 @@ pub(crate) fn secret_key(path: &Path, bytes: &[u8]) -> Result<SecretKey, Identit
 /// wherever the passkeys sync), but it is written as privately as the key.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: serve (main.rs) calls it"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub fn load_or_create_server_id(state_dir: &Path) -> Result<ServerId, IdentityError> {
     sweep_partials(state_dir);
@@ -249,6 +265,10 @@ pub fn load_or_create_server_id(state_dir: &Path) -> Result<ServerId, IdentityEr
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design: called only from this module's blocking functions"
+)]
 fn create_server_id(state_dir: &Path, path: &Path) -> Result<ServerId, IdentityError> {
     let failed = |source| IdentityError::Create {
         path: path.to_owned(),
@@ -269,6 +289,10 @@ fn create_server_id(state_dir: &Path, path: &Path) -> Result<ServerId, IdentityE
 /// (from `keys`, made if there is none yet): a new file, mode 0600, never
 /// over anything there. How the server and `identity restore` write a
 /// key.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+)]
 pub fn write_key(
     state_dir: &Path,
     file: &str,
@@ -297,7 +321,7 @@ pub fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// there to be taken for a key at the next start.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: write_new (identity.rs) calls it"
+    reason = "called only by write_new, which blocks by design"
 )]
 fn write_new_with(
     path: &Path,
@@ -340,7 +364,7 @@ impl Placing {
 /// check that `to` is free, which a file made in between can beat.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: write_new_with (identity.rs) calls it"
+    reason = "called only by write_new_with, which blocks by design"
 )]
 fn place_new(from: &Path, to: &Path, placing: Placing) -> std::io::Result<()> {
     if placing.rename_noreplace {
@@ -411,7 +435,7 @@ fn partial_beside(path: &Path) -> PathBuf {
 /// before it takes its name. Run at start, when none is being written.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: load_or_create_server_id (identity.rs) calls it"
+    reason = "called only by load_or_create_at and load_or_create_server_id, which block by design"
 )]
 fn sweep_partials(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -436,7 +460,7 @@ fn sweep_partials(dir: &Path) {
 /// [`replace_keeping`] to link into place.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: replace_keeping (identity.rs) calls it"
+    reason = "called only by replace_keeping, which blocks by design"
 )]
 fn write_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut file = crate::files::create_private(path)?;
@@ -452,7 +476,7 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// new one. Where the old one was kept.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: write_identity (backup/cli.rs) calls it"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub fn replace_keeping(path: &Path, bytes: &[u8], kept: PathBuf) -> std::io::Result<PathBuf> {
     let partial = partial_beside(path);
@@ -475,7 +499,7 @@ pub fn replace_keeping(path: &Path, bytes: &[u8], kept: PathBuf) -> std::io::Res
 /// it no one has; never over a file there, as a rename would be.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: replace_keeping (identity.rs) calls it"
+    reason = "called only by replace_keeping, which blocks by design"
 )]
 fn link_beside(path: &Path, mut kept: PathBuf) -> std::io::Result<PathBuf> {
     loop {
@@ -495,7 +519,7 @@ fn link_beside(path: &Path, mut kept: PathBuf) -> std::io::Result<PathBuf> {
 /// parsed or made: what a backup's manifest and `identity phrase` show.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: identity_phrase (backup/cli.rs) calls it"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub fn read_server_id_text(state_dir: &Path) -> Option<String> {
     fs::read_to_string(state_dir.join(SERVER_ID_FILE))
@@ -509,6 +533,10 @@ pub fn fingerprint(key: &SecretKey) -> String {
     spoolframe_protocol::fingerprint::fingerprint(key.public().as_bytes())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design: called only from this module's blocking functions"
+)]
 fn create(
     state_dir: &Path,
     path: &Path,

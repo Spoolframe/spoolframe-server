@@ -448,7 +448,7 @@ impl Delivery {
 /// nothing of how it was sealed was sealed by other means.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: give_from (sealing/mod.rs) calls it"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub(crate) fn read_credential(
     credential: &Path,
@@ -477,6 +477,10 @@ pub(crate) fn read_credential(
 /// server is given by systemd. One that does not open is said, and is
 /// fatal only to a command that would otherwise set aside what it opens:
 /// a plain key may be there.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+)]
 pub fn give_from(credential: &Path, sealer: &dyn sealer::Sealer) -> Delivery {
     let failed = |why: String| {
         tracing::warn!(path = %credential.display(), "cannot open the sealed master key: {why}");
@@ -499,7 +503,7 @@ pub fn give_from(credential: &Path, sealer: &dyn sealer::Sealer) -> Delivery {
 /// known not to be there.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: serve (main.rs) calls it"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub fn look_for(credential: &Path) -> Delivery {
     match fs::symlink_metadata(credential) {
@@ -528,6 +532,10 @@ impl Default for Keyring {
 
 impl Keyring {
     /// The master key of `state_dir`, if there is one.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+    )]
     pub fn find(&self, state_dir: &Path) -> Result<Option<MasterKey>, SealingError> {
         match self {
             Self::Known(key) => Ok(Some(MasterKey::clone(key))),
@@ -536,6 +544,10 @@ impl Keyring {
     }
 
     /// The master key of `state_dir`, or why there is none.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+    )]
     pub fn key(&self, state_dir: &Path) -> Result<MasterKey, SealingError> {
         match self {
             Self::Known(key) => Ok(MasterKey::clone(key)),
@@ -545,6 +557,10 @@ impl Keyring {
 
     /// The master key of `state_dir`, made if there is none and nothing
     /// is wrapped yet ([`key_or_create`]).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+    )]
     pub fn key_or_create(&self, state_dir: &Path) -> Result<MasterKey, SealingError> {
         match self {
             Self::Known(key) => Ok(MasterKey::clone(key)),
@@ -555,6 +571,10 @@ impl Keyring {
     /// What the secret file `path` (wrapped as `label`) holds, `bytes`
     /// read from it: as it is if not wrapped, else opened with the master
     /// key, looked for only then.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+    )]
     pub fn open(
         &self,
         state_dir: &Path,
@@ -571,6 +591,10 @@ impl Keyring {
 
 /// `path` read whole ([`crate::files::read_private`]), `None` if it is not
 /// there; with `want_mode`, refused when others may read it.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design: called only from this module's blocking functions"
+)]
 fn read_private(
     path: &Path,
     want_mode: Option<u32>,
@@ -589,7 +613,7 @@ fn read_private(
 /// nothing there is fine.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: check_permissions (sealing/mod.rs) calls it"
+    reason = "blocking by design: called only from this module's blocking functions"
 )]
 fn refuse_exposed(path: &Path, want: u32) -> Result<(), SealingError> {
     match fs::symlink_metadata(path) {
@@ -623,6 +647,10 @@ pub fn plain(state_dir: &Path) -> Result<Option<MasterKey>, SealingError> {
 
 /// The master key of `state_dir`, if there is one: the plain one there,
 /// else the sealed one `delivery` opened.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+)]
 pub fn find(state_dir: &Path, delivery: &Delivery) -> Result<Option<MasterKey>, SealingError> {
     match plain(state_dir)? {
         Some(key) => Ok(Some(key)),
@@ -631,6 +659,10 @@ pub fn find(state_dir: &Path, delivery: &Delivery) -> Result<Option<MasterKey>, 
 }
 
 /// The master key of `state_dir`: [`find`]'s, or why there is none.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+)]
 pub fn key(state_dir: &Path, delivery: &Delivery) -> Result<MasterKey, SealingError> {
     find(state_dir, delivery)?.ok_or_else(|| no_key(state_dir, delivery))
 }
@@ -661,6 +693,10 @@ fn no_key(state_dir: &Path, delivery: &Delivery) -> SealingError {
 /// The master key of `state_dir`, made (plain, mode 0600) if there is
 /// none and nothing there is wrapped yet. Wrapped files and no key is
 /// [`SealingError::CannotUnseal`]: a new key would open none of them.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+)]
 pub fn key_or_create(state_dir: &Path, delivery: &Delivery) -> Result<MasterKey, SealingError> {
     if let Some(key) = find(state_dir, delivery)? {
         return Ok(key);
@@ -676,6 +712,10 @@ pub fn key_or_create(state_dir: &Path, delivery: &Delivery) -> Result<MasterKey,
 
 /// A new master key for `state_dir`, which has none, written plain: never
 /// when something there is wrapped already, which it would not open.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design: called only from this module's blocking functions"
+)]
 fn new_key(state_dir: &Path) -> Result<MasterKey, SealingError> {
     if let Some(wrapped) = any_wrapped(state_dir)? {
         return Err(SealingError::CannotUnseal {
@@ -696,7 +736,7 @@ fn new_key(state_dir: &Path) -> Result<MasterKey, SealingError> {
 /// linked into place, so whoever finds it there reads all of it.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: new_key (sealing/mod.rs) calls it"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub fn write_plain(state_dir: &Path, key: &MasterKey) -> Result<(), SealingError> {
     crate::files::make_private_dir(state_dir).map_err(at(state_dir))?;
@@ -719,7 +759,7 @@ pub fn write_plain(state_dir: &Path, key: &MasterKey) -> Result<(), SealingError
 /// `.<name>…`.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: wrapped_files (sealing/mod.rs) calls it"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub fn secret_files(state_dir: &Path) -> Result<Vec<(PathBuf, &'static str)>, SealingError> {
     let mut files = Vec::new();
@@ -768,8 +808,13 @@ pub fn label_of(path: &str) -> Option<&'static str> {
 
 /// Whether the secret file `path` is wrapped: no more of it is read than
 /// [`is_wrapped`] needs.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design: called only from this module's blocking functions"
+)]
 fn wrapped(path: &Path) -> Result<bool, SealingError> {
     use std::io::Read as _;
+    // The read blocks as the open does.
     let file = crate::files::open_private(path, None)
         .map_err(at(path))?
         .ok_or_else(|| at(path)(io::Error::from(ErrorKind::NotFound)))?;
@@ -781,6 +826,10 @@ fn wrapped(path: &Path) -> Result<bool, SealingError> {
 }
 
 /// The wrapped files in `state_dir`, as [`secret_files`] lists them.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+)]
 pub fn wrapped_files(state_dir: &Path) -> Result<Vec<PathBuf>, SealingError> {
     let mut found = Vec::new();
     for (path, _) in secret_files(state_dir)? {
@@ -793,6 +842,10 @@ pub fn wrapped_files(state_dir: &Path) -> Result<Vec<PathBuf>, SealingError> {
 
 /// The first wrapped file in `state_dir`, if any is: [`wrapped_files`]'
 /// first, without reading the rest.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+)]
 pub fn any_wrapped(state_dir: &Path) -> Result<Option<PathBuf>, SealingError> {
     for (path, _) in secret_files(state_dir)? {
         if wrapped(&path)? {
@@ -805,6 +858,10 @@ pub fn any_wrapped(state_dir: &Path) -> Result<Option<PathBuf>, SealingError> {
 /// Whether `key` is `state_dir`'s master key: it opens the mark
 /// [`mark_own`] left, or the first wrapped secret there. A key that opens
 /// nothing there is some other state directory's.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+)]
 pub fn opens_here(state_dir: &Path, key: &MasterKey) -> Result<bool, SealingError> {
     let check = state_dir.join(MASTER_CHECK_FILE);
     if let Some(bytes) = read_private(&check, None)?
@@ -824,6 +881,10 @@ pub fn opens_here(state_dir: &Path, key: &MasterKey) -> Result<bool, SealingErro
 /// Mark `state_dir` as `key`'s ([`MASTER_CHECK_FILE`]), unless it is
 /// already: on disk before the key is sealed, so a key sealed before
 /// anything is wrapped under it is still known as this directory's.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+)]
 pub fn mark_own(state_dir: &Path, key: &MasterKey) -> Result<(), SealingError> {
     let check = state_dir.join(MASTER_CHECK_FILE);
     if let Some(bytes) = read_private(&check, None)?
@@ -845,7 +906,7 @@ pub(super) fn read_secret(path: &Path) -> Result<Zeroizing<Vec<u8>>, SealingErro
 /// secrets is never what goes. One that is not is kept, and said.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: prepare_given (sealing/mod.rs) calls it"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub fn retire_plain(state_dir: &Path, replacement: &MasterKey) -> Result<(), SealingError> {
     let path = state_dir.join(MASTER_KEY_FILE);
@@ -868,7 +929,7 @@ pub fn retire_plain(state_dir: &Path, replacement: &MasterKey) -> Result<(), Sea
 /// which.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: wrap_under_new_key (sealing/mod.rs) calls it"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub fn wrap_plain(state_dir: &Path, key: &MasterKey) -> Result<Vec<PathBuf>, SealingError> {
     let mut wrapped = Vec::new();
@@ -899,6 +960,10 @@ pub fn wrap_plain(state_dir: &Path, key: &MasterKey) -> Result<Vec<PathBuf>, Sea
 /// new master key kept beside them as its plain `master.key`: a backup
 /// never holds the old one, which opens nothing on another machine.
 /// Where sealing is on, the next start seals the new one ([`seal`]).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+)]
 pub fn wrap_under_new_key(dir: &Path) -> Result<MasterKey, SealingError> {
     let key = MasterKey::generate();
     write_plain(dir, &key)?;
@@ -908,6 +973,10 @@ pub fn wrap_under_new_key(dir: &Path) -> Result<MasterKey, SealingError> {
 
 /// Refuse a secret others may read: the two keys, the plain master key
 /// and each token file (mode 0600), and the secrets directory (0700).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+)]
 pub fn check_permissions(state_dir: &Path) -> Result<(), SealingError> {
     refuse_exposed(&state_dir.join(SECRETS_DIR), 0o700)?;
     refuse_exposed(&state_dir.join(MASTER_KEY_FILE), 0o600)?;
@@ -929,6 +998,10 @@ pub fn prepare(state_dir: &Path, delivery: &Delivery) -> Result<MasterKey, Seali
 
 /// [`prepare`], given `delivered`: the sealed master key systemd gave
 /// this process, if it did.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design: called only from this module's blocking functions"
+)]
 fn prepare_given(
     state_dir: &Path,
     delivered: Option<MasterKey>,
@@ -1000,7 +1073,7 @@ pub fn status(
 /// seals the master key.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: with_sealing (backup/ready.rs) calls it"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub fn systemd_booted() -> bool {
     Path::new("/run/systemd/system").is_dir()
@@ -1191,6 +1264,7 @@ mod tests {
             crate::identity::load_or_create_at(&dir, RELAY_KEY_FILE, &Keyring::default()).unwrap();
             crate::config::secrets::Secrets::new(&dir)
                 .set("plex-token", "abc")
+                .await
                 .unwrap();
             prepare(&dir, &Delivery::Absent).unwrap();
             fs::set_permissions(dir.join(what), fs::Permissions::from_mode(mode)).unwrap();

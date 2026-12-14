@@ -121,7 +121,7 @@ type Credential = Option<Result<MasterKey, String>>;
 /// clear at its start.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: serve (main.rs) calls it"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub fn nothing_to_do(mode: Sealing, credential: &Path) -> io::Result<bool> {
     if mode != Sealing::Off {
@@ -143,11 +143,34 @@ pub fn nothing_to_do(mode: Sealing, credential: &Path) -> io::Result<bool> {
 /// sealed key that is not the one in use is kept aside beside it
 /// (`<credential>.<time>.old`), never removed or written over, and each
 /// new copy is on disk before an old one goes.
+///
+/// Its work, from root's store and the state directory, is all blocking:
+/// it runs on the blocking pool, waiting there for the database too.
 pub async fn seal(
     state_dir: &Path,
     credential: &Path,
     mode: Sealing,
+    sealer: std::sync::Arc<dyn Sealer + Send + Sync>,
+) -> Result<Outcome, SealingError> {
+    let (state_dir, credential) = (state_dir.to_owned(), credential.to_owned());
+    let runtime = tokio::runtime::Handle::current();
+    crate::files::run_blocking(move || {
+        seal_blocking(&state_dir, &credential, mode, &*sealer, &runtime)
+    })
+    .await
+}
+
+/// [`seal`], on the blocking pool: `runtime` runs its one query.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only inside spawn_blocking (run_blocking, from seal)"
+)]
+fn seal_blocking(
+    state_dir: &Path,
+    credential: &Path,
+    mode: Sealing,
     sealer: &dyn Sealer,
+    runtime: &tokio::runtime::Handle,
 ) -> Result<Outcome, SealingError> {
     if credential.starts_with(state_dir) {
         return Err(SealingError::Seal(format!(
@@ -156,11 +179,7 @@ pub async fn seal(
             state_dir.display()
         )));
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: async seal (sealing/seal.rs) calls it"
-    )]
-    if !state_dir.is_dir() {
+    if !fs::metadata(state_dir).is_ok_and(|meta| meta.is_dir()) {
         return Ok(Outcome::NothingYet);
     }
     // Root: the sealed key, from root's store, through a pipe.
@@ -222,7 +241,9 @@ pub async fn seal(
         super::mark_own(state_dir, &current)?;
         // Whether the key is saved decides `auto` alone.
         let saved = match mode {
-            Sealing::Auto => Some(key_saved(state_dir, identity).await),
+            // Waited for here, on the blocking pool (seal runs this whole
+            // in run_blocking): a worker may not block_on.
+            Sealing::Auto => Some(runtime.block_on(key_saved(state_dir, identity))),
             Sealing::Host | Sealing::Off => None,
         };
         (plain, current, saved, lock)
@@ -400,6 +421,10 @@ fn in_memory(
 
 /// The master key kept plain: written if it is not there yet, and with
 /// `unseal` a sealed one taken out of use once it is.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design: called only from this module's blocking functions"
+)]
 fn keep_plain(
     state_dir: &Path,
     credential: &Path,
@@ -426,6 +451,10 @@ fn keep_plain(
 /// server says so as it starts. Refused when `current` does not open it:
 /// a plain key that does not, beside a sealed one that does, is said so;
 /// anything else is said as the identity would say it.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design: called only from this module's blocking functions"
+)]
 fn opens_identity(
     state_dir: &Path,
     credential: &Path,
@@ -493,6 +522,10 @@ fn seal_checked(
 /// `bytes`, `current` sealed, in place as `credential`, mode 0600, in a
 /// directory made 0700 if missing: root's store, as root. The `sealed`
 /// key there, if it is not `current`, is kept aside first; says where.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "blocking by design: called only from this module's blocking functions"
+)]
 fn write_credential(
     credential: &Path,
     sealed: &Credential,
@@ -514,7 +547,7 @@ fn write_credential(
 /// one was there, and where it was kept.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: keep_plain (sealing/seal.rs) calls it"
+    reason = "blocking by design: called only from this module's blocking functions"
 )]
 fn retire_credential(
     credential: &Path,
@@ -552,7 +585,7 @@ fn displace_credential(
 /// written over or removed. Never over another file.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: displace_credential (sealing/seal.rs) calls it"
+    reason = "blocking by design: called only from this module's blocking functions"
 )]
 fn keep_aside(credential: &Path) -> Result<PathBuf, SealingError> {
     let now = crate::store::now();
@@ -610,6 +643,8 @@ mod tests {
 
     use super::super::MASTER_KEY_FILE;
     use super::super::sealer::FakeSealer;
+    use std::sync::Arc;
+
     use super::*;
     use crate::store::Store;
     use crate::store::key_saved::SavedBy;
@@ -635,6 +670,7 @@ mod tests {
         crate::identity::load_or_create(&state, &Default::default()).unwrap();
         crate::config::secrets::Secrets::new(&state)
             .set("plex-token", "abc")
+            .await
             .unwrap();
         Machine {
             _tmp: tmp,
@@ -654,8 +690,12 @@ mod tests {
             store.close().await;
         }
 
-        async fn seal(&self, mode: Sealing, sealer: &FakeSealer) -> Result<Outcome, SealingError> {
-            seal(&self.state, &self.credential, mode, sealer).await
+        async fn seal(
+            &self,
+            mode: Sealing,
+            sealer: &Arc<FakeSealer>,
+        ) -> Result<Outcome, SealingError> {
+            seal(&self.state, &self.credential, mode, sealer.clone()).await
         }
 
         /// What a restore leaves: every secret wrapped under `to`, the
@@ -722,7 +762,7 @@ mod tests {
     #[tokio::test]
     async fn auto_is_off_until_the_key_is_saved_then_sealed_at_the_next_start() {
         let m = machine("auto").await;
-        let sealer = FakeSealer::with_tpm2();
+        let sealer = Arc::new(FakeSealer::with_tpm2());
         let token = fs::read(m.state.join("secrets/plex-token")).unwrap();
         assert_eq!(
             m.seal(Sealing::Auto, &sealer).await.unwrap(),
@@ -765,7 +805,7 @@ mod tests {
     async fn auto_without_a_tpm_seals_to_the_host_key() {
         let m = machine("auto-host").await;
         m.save_key().await;
-        let sealer = FakeSealer::default();
+        let sealer = Arc::new(FakeSealer::default());
         assert_eq!(
             m.seal(Sealing::Auto, &sealer).await.unwrap(),
             Outcome::Sealed {
@@ -782,7 +822,7 @@ mod tests {
     async fn each_value_changes_to_another() {
         let m = machine("change").await;
         m.save_key().await;
-        let sealer = FakeSealer::with_tpm2();
+        let sealer = Arc::new(FakeSealer::with_tpm2());
         let token = fs::read(m.state.join("secrets/plex-token")).unwrap();
         for (mode, want) in [
             (
@@ -856,7 +896,7 @@ mod tests {
     async fn a_key_that_cannot_be_unsealed_is_said_and_never_replaced() {
         let m = machine("cleared").await;
         m.save_key().await;
-        let sealer = FakeSealer::with_tpm2();
+        let sealer = Arc::new(FakeSealer::with_tpm2());
         m.seal(Sealing::Auto, &sealer).await.unwrap();
         let identity = fs::read(m.state.join(KEY_FILE)).unwrap();
         let sealed = fs::read(&m.credential).unwrap();
@@ -885,14 +925,14 @@ mod tests {
     async fn a_restored_plain_key_is_sealed_in_place_of_the_old_one() {
         let m = machine("restored").await;
         m.save_key().await;
-        let sealer = FakeSealer::with_tpm2();
+        let sealer = Arc::new(FakeSealer::with_tpm2());
         m.seal(Sealing::Host, &sealer).await.unwrap();
         let old_sealed = fs::read(&m.credential).unwrap();
         let old = m.start(&sealer).unwrap();
         sealer.clear();
         let fresh = MasterKey::generate();
         m.restore_under(&old, &fresh);
-        let sealer = FakeSealer::with_tpm2();
+        let sealer = Arc::new(FakeSealer::with_tpm2());
         let done = m.seal(Sealing::Host, &sealer).await.unwrap();
         let kept = done.kept().expect("the old sealed key is kept").to_owned();
         assert_eq!(
@@ -917,7 +957,7 @@ mod tests {
     async fn off_keeps_aside_a_sealed_key_that_is_not_the_plain_one() {
         let m = machine("off-restored").await;
         m.save_key().await;
-        let sealer = FakeSealer::default();
+        let sealer = Arc::new(FakeSealer::default());
         m.seal(Sealing::Host, &sealer).await.unwrap();
         let old = m.start(&sealer).unwrap();
         let fresh = MasterKey::generate();
@@ -943,7 +983,7 @@ mod tests {
     async fn a_plain_key_that_does_not_open_the_identity_is_never_sealed_over_one_that_does() {
         let m = machine("stale-plain").await;
         m.save_key().await;
-        let sealer = FakeSealer::with_tpm2();
+        let sealer = Arc::new(FakeSealer::with_tpm2());
         m.seal(Sealing::Auto, &sealer).await.unwrap();
         let sealed = fs::read(&m.credential).unwrap();
         super::super::write_plain(&m.state, &MasterKey::generate()).unwrap();
@@ -973,7 +1013,7 @@ mod tests {
     async fn auto_never_unseals_a_sealed_key_over_the_saved_mark() {
         let m = machine("auto-unsaved").await;
         m.save_key().await;
-        let sealer = FakeSealer::with_tpm2();
+        let sealer = Arc::new(FakeSealer::with_tpm2());
         m.seal(Sealing::Auto, &sealer).await.unwrap();
         let sealed = fs::read(&m.credential).unwrap();
         let already = Outcome::Sealed {
@@ -1016,7 +1056,7 @@ mod tests {
             let _ = fs::remove_file(m.state.join(format!("{}{wal}", crate::store::DB_FILE)));
         }
         assert_eq!(
-            m.seal(Sealing::Auto, &FakeSealer::with_tpm2())
+            m.seal(Sealing::Auto, &Arc::new(FakeSealer::with_tpm2()))
                 .await
                 .unwrap(),
             Outcome::Plain {
@@ -1047,10 +1087,10 @@ mod tests {
     async fn auto_keeps_the_key_plain_when_the_store_is_in_memory() {
         let m = machine("in-memory-auto").await;
         m.save_key().await;
-        let sealer = FakeSealer {
+        let sealer = Arc::new(FakeSealer {
             in_memory: vec![m.credential.parent().unwrap().to_owned()],
             ..FakeSealer::with_tpm2()
-        };
+        });
         assert_eq!(
             m.seal(Sealing::Auto, &sealer).await.unwrap(),
             Outcome::Plain {
@@ -1069,13 +1109,13 @@ mod tests {
     async fn auto_puts_a_key_sealed_in_memory_back_plain() {
         let m = machine("in-memory-sealed").await;
         m.save_key().await;
-        let sealer = FakeSealer::with_tpm2();
+        let sealer = Arc::new(FakeSealer::with_tpm2());
         m.seal(Sealing::Auto, &sealer).await.unwrap();
         assert!(!m.has_plain());
-        let sealer = FakeSealer {
+        let sealer = Arc::new(FakeSealer {
             in_memory: vec![m.credential.parent().unwrap().to_owned()],
             ..FakeSealer::with_tpm2()
-        };
+        });
         assert!(matches!(
             m.seal(Sealing::Auto, &sealer).await.unwrap(),
             Outcome::Plain { .. }
@@ -1093,10 +1133,10 @@ mod tests {
     async fn host_stops_when_the_host_secret_is_in_memory() {
         let m = machine("in-memory-host").await;
         m.save_key().await;
-        let sealer = FakeSealer {
+        let sealer = Arc::new(FakeSealer {
             in_memory: vec![PathBuf::from("/var/lib/systemd")],
             ..FakeSealer::default()
-        };
+        });
         let err = m.seal(Sealing::Host, &sealer).await.unwrap_err();
         assert!(err.to_string().contains("/var/lib/systemd"), "{err}");
         assert!(m.has_plain());
@@ -1124,7 +1164,7 @@ mod tests {
         let store = m.credential.parent().unwrap();
         fs::create_dir(store).unwrap();
         fs::set_permissions(store, fs::Permissions::from_mode(0o500)).unwrap();
-        let sealer = FakeSealer::with_tpm2();
+        let sealer = Arc::new(FakeSealer::with_tpm2());
         assert_eq!(
             m.seal(Sealing::Auto, &sealer).await.unwrap(),
             Outcome::Plain {
@@ -1146,13 +1186,15 @@ mod tests {
     async fn a_sealed_key_of_another_state_directory_is_never_adopted() {
         let a = machine("foreign-a").await;
         a.save_key().await;
-        let sealer = FakeSealer::default();
+        let sealer = Arc::new(FakeSealer::default());
         a.seal(Sealing::Host, &sealer).await.unwrap();
         let sealed = fs::read(&a.credential).unwrap();
         let b = a._tmp.as_ref().join("other-state");
         fs::create_dir(&b).unwrap();
         for mode in [Sealing::Off, Sealing::Auto, Sealing::Host] {
-            let err = seal(&b, &a.credential, mode, &sealer).await.unwrap_err();
+            let err = seal(&b, &a.credential, mode, sealer.clone())
+                .await
+                .unwrap_err();
             assert!(
                 matches!(err, SealingError::ForeignCredential { .. }),
                 "{mode:?}: {err:?}"
@@ -1176,7 +1218,7 @@ mod tests {
         fs::write(&legacy, b"in the clear").unwrap();
         fs::set_permissions(&legacy, fs::Permissions::from_mode(0o640)).unwrap();
         let err = m
-            .seal(Sealing::Off, &FakeSealer::default())
+            .seal(Sealing::Off, &Arc::new(FakeSealer::default()))
             .await
             .unwrap_err();
         assert!(matches!(err, SealingError::Exposed { .. }), "{err:?}");
@@ -1189,7 +1231,11 @@ mod tests {
     async fn a_running_server_is_never_sealed_under() {
         let m = machine("running").await;
         let _lock = crate::backup::restore::lock_state(&m.state).unwrap();
-        assert!(m.seal(Sealing::Off, &FakeSealer::default()).await.is_err());
+        assert!(
+            m.seal(Sealing::Off, &Arc::new(FakeSealer::default()))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1197,9 +1243,14 @@ mod tests {
         let m = machine("inside").await;
         let inside = m.state.join("sealed.cred");
         assert!(
-            seal(&m.state, &inside, Sealing::Host, &FakeSealer::default())
-                .await
-                .is_err()
+            seal(
+                &m.state,
+                &inside,
+                Sealing::Host,
+                Arc::new(FakeSealer::default())
+            )
+            .await
+            .is_err()
         );
         assert!(!inside.exists());
     }
@@ -1212,9 +1263,9 @@ mod tests {
         let state = tmp.as_ref().join("state");
         fs::create_dir(&state).unwrap();
         let credential = tmp.as_ref().join("cred");
-        let sealer = FakeSealer::default();
+        let sealer = Arc::new(FakeSealer::default());
         assert_eq!(
-            seal(&state, &credential, Sealing::Host, &sealer)
+            seal(&state, &credential, Sealing::Host, sealer.clone())
                 .await
                 .unwrap(),
             Outcome::Sealed {
@@ -1228,7 +1279,7 @@ mod tests {
         // Started again before the server wrapped anything under it, the
         // key is still known as this directory's.
         assert_eq!(
-            seal(&state, &credential, Sealing::Host, &sealer)
+            seal(&state, &credential, Sealing::Host, sealer.clone())
                 .await
                 .unwrap(),
             Outcome::Sealed {
@@ -1242,7 +1293,7 @@ mod tests {
                 &tmp.as_ref().join("none"),
                 &credential,
                 Sealing::Host,
-                &sealer
+                sealer.clone()
             )
             .await
             .unwrap(),

@@ -63,7 +63,7 @@ struct Ready {
 /// work directories a running backup holds ([`archive::WorkDir::held`]).
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: new (backup/ready.rs) calls it"
+    reason = "blocking by design: called only from this module's blocking functions"
 )]
 fn clear_abandoned(cache: &Path, dir: &Path) -> std::io::Result<()> {
     for d in [cache, dir] {
@@ -212,6 +212,10 @@ impl Backups {
     /// The server's master key, found at start, and `secrets.sealing` is
     /// `setting` (RFC-013).
     #[must_use]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+    )]
     pub fn with_sealing(
         mut self,
         master: Arc<crate::sealing::MasterKey>,
@@ -249,12 +253,23 @@ impl Backups {
     }
 
     /// The identity key's public half, as the apps pin it; `None` before
-    /// the server has one. Read once there is one, then kept.
-    pub fn endpoint_id(&self) -> Result<Option<String>, crate::identity::IdentityError> {
+    /// the server has one. Read once there is one, on the blocking pool,
+    /// then kept.
+    pub async fn endpoint_id(&self) -> Result<Option<String>, crate::identity::IdentityError> {
         if let Some(id) = self.endpoint_id.get() {
             return Ok(Some(id.clone()));
         }
-        let Some(key) = crate::identity::load_existing(&self.state_dir, &self.keys)? else {
+        let (state_dir, keys) = (self.state_dir.clone(), self.keys.clone());
+        let loaded = crate::files::run_blocking(move || {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "inside spawn_blocking (run_blocking)"
+            )]
+            let key = crate::identity::load_existing(&state_dir, &keys);
+            key
+        })
+        .await;
+        let Some(key) = loaded? else {
             return Ok(None);
         };
         Ok(Some(
@@ -275,9 +290,7 @@ impl Backups {
         server: &str,
         password: Zeroizing<String>,
     ) -> Result<Made, BackupError> {
-        self.begin(user_id, server, password, None)?
-            .await
-            .expect("making a backup does not panic")
+        crate::files::joined(self.begin(user_id, server, password, None).await?).await
     }
 
     /// [`Self::make`] for an admin's call, under the password `given`, or
@@ -304,10 +317,11 @@ impl Backups {
             None => (archive::generate_password(), true),
         };
         let shown = generated.then(|| password.clone());
-        let made = self
-            .begin(user_id, server, password, Some(generated))?
-            .await
-            .expect("making a backup does not panic")?;
+        let made = crate::files::joined(
+            self.begin(user_id, server, password, Some(generated))
+                .await?,
+        )
+        .await?;
         Ok(ForCall {
             made,
             generated: shown,
@@ -339,11 +353,7 @@ impl Backups {
     /// Begin making a backup, in a task of its own; with `remembered`
     /// (whether its password was generated), it is the latest for a
     /// call again to join ([`Self::make_or_join`]).
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: make (backup/ready.rs) calls it"
-    )]
-    fn begin(
+    async fn begin(
         &self,
         user_id: &str,
         server: &str,
@@ -355,10 +365,11 @@ impl Backups {
             .clone()
             .try_lock_owned()
             .map_err(|_| BackupError::Busy)?;
-        // The key's public half is known by now, but on a first start.
+        // The key's public half, read from the key file on the blocking
+        // pool the first time and kept: what each backup after names.
         let secrets = archive::Secrets {
             keys: self.keys.clone(),
-            endpoint_id: self.endpoint_id()?,
+            endpoint_id: self.endpoint_id().await?,
         };
         let token = crate::random_hex(32);
         if let Some(generated) = remembered {
@@ -398,7 +409,7 @@ impl Backups {
                 let gone = waiting.lock().remove(&expire);
                 forget_latest(&expiring, &expire);
                 if let Some(gone) = gone {
-                    let _ = std::fs::remove_file(gone.path);
+                    let _ = tokio::fs::remove_file(gone.path).await;
                 }
             })
             .abort_handle();

@@ -42,7 +42,7 @@ pub const HOST_SECRET: &str = "/var/lib/systemd/credential.secret";
 /// [`Sealer::in_memory`] by statfs(2): tmpfs or ramfs.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: in_memory (sealing/sealer.rs) calls it"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub fn in_memory_fs(dir: &Path) -> io::Result<bool> {
     use std::os::unix::ffi::OsStrExt as _;
@@ -83,7 +83,7 @@ impl SystemdCreds {
     /// `systemd-creds` with `args`, given `input`; what it wrote.
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: seal (sealing/sealer.rs) calls it"
+        reason = "blocking by design: called only from this module's blocking functions"
     )]
     fn run(args: &[&str], input: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
         let mut child = Command::new("systemd-creds")
@@ -121,7 +121,7 @@ fn name_arg() -> String {
 impl Sealer for SystemdCreds {
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: seal (sealing/seal.rs) calls it"
+        reason = "blocking by design: called only from this module's blocking functions"
     )]
     fn has_tpm2(&self) -> bool {
         // `has-tpm2` exits 0 only with every part there: firmware,
@@ -151,6 +151,10 @@ impl Sealer for SystemdCreds {
         Self::run(&["decrypt", name.as_str(), "-", "-"], sealed)
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "blocking by design: called only from this module's blocking functions"
+    )]
     fn in_memory(&self, dir: &Path) -> io::Result<bool> {
         in_memory_fs(dir)
     }
@@ -226,6 +230,10 @@ impl Sealer for FakeSealer {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures are made with blocking calls"
+)]
 mod tests {
     /// /dev/shm is a tmpfs wherever the tests run; a file's directory
     /// not made yet is judged by the one above it.

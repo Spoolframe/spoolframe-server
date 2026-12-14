@@ -166,7 +166,7 @@ pub(crate) struct WorkDir(PathBuf, Option<File>);
 /// swap is not one to chmod.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: create_into (backup/archive.rs) calls it"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub(crate) fn new_private_dir(dir: &Path) -> io::Result<()> {
     fs::DirBuilder::new().mode(0o700).create(dir)
@@ -175,6 +175,10 @@ pub(crate) fn new_private_dir(dir: &Path) -> io::Result<()> {
 impl WorkDir {
     /// A new directory `<prefix><random>` in `parent`, a name no one can
     /// guess, made as [`new_private_dir`] makes one.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+    )]
     pub(crate) fn new_in(parent: &Path, prefix: &str) -> Result<Self, BackupError> {
         let path = parent.join(format!("{prefix}{}", crate::random_hex(8)));
         new_private_dir(&path).map_err(at(&path))?;
@@ -183,6 +187,10 @@ impl WorkDir {
 
     /// [`Self::new_in`], its [`WORK_LOCK`] made and held: work a server
     /// starting meanwhile leaves alone.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+    )]
     pub(crate) fn new_locked_in(parent: &Path, prefix: &str) -> Result<Self, BackupError> {
         let mut work = Self::new_in(parent, prefix)?;
         let lock = work.0.join(WORK_LOCK);
@@ -196,7 +204,7 @@ impl WorkDir {
     /// running backup's, which nobody else removes.
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: clear_abandoned (backup/ready.rs) calls it"
+        reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
     )]
     pub(crate) fn held(dir: &Path) -> bool {
         let Ok(file) = File::open(dir.join(WORK_LOCK)) else {
@@ -218,12 +226,57 @@ impl WorkDir {
 }
 
 impl Drop for WorkDir {
+    // A copy of the database is no quick removal: async code that holds
+    // one drops it on the blocking pool ([`drop_off_the_workers`]).
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: dropped on async tasks"
+        reason = "dropped on the blocking pool: OffTheWorkers, drop_off_the_workers, or restore's staging"
     )]
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// `value`, whose `Drop` removes files ([`WorkDir`], [`Partial`]),
+/// dropped on the blocking pool and waited for.
+pub async fn drop_off_the_workers<T: Send + 'static>(value: T) {
+    crate::files::run_blocking(move || drop(value)).await;
+}
+
+/// A value whose `Drop` removes files ([`WorkDir`], [`Partial`]), held by
+/// async code: dropped with it, as a future cut off mid-await is, it goes
+/// to the blocking pool to be dropped there, not on the async worker.
+/// A [`WorkDir`]'s lock goes with it, held until its directory is gone.
+/// Taken back with [`Self::into_inner`] for every path that ends well or
+/// drops it itself ([`drop_off_the_workers`]).
+struct OffTheWorkers<T: Send + 'static>(Option<T>);
+
+impl<T: Send + 'static> OffTheWorkers<T> {
+    fn new(value: T) -> Self {
+        Self(Some(value))
+    }
+
+    fn get(&self) -> &T {
+        self.0.as_ref().expect("held until taken")
+    }
+
+    fn into_inner(mut self) -> T {
+        self.0.take().expect("held until taken")
+    }
+}
+
+impl<T: Send + 'static> Drop for OffTheWorkers<T> {
+    fn drop(&mut self) {
+        let Some(value) = self.0.take() else {
+            return;
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn_blocking(move || drop(value));
+            }
+            // No runtime to hand it to (its end): dropped here.
+            Err(_) => drop(value),
+        }
     }
 }
 
@@ -247,9 +300,37 @@ pub async fn create(
     password: Zeroizing<String>,
     params: KdfParams,
 ) -> Result<Made, BackupError> {
-    let (partial, file) = Partial::new(out)?;
-    let made = create_into(state_dir, secrets, file, out, password, params).await?;
-    partial.finish()?;
+    let (partial, file) = {
+        let out = out.to_owned();
+        crate::files::run_blocking(move || {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "inside spawn_blocking (run_blocking)"
+            )]
+            let made = Partial::new(&out);
+            made
+        })
+        .await?
+    };
+    // Cut off while the backup is made, its removal is the blocking pool's.
+    let partial = OffTheWorkers::new(partial);
+    let made = match create_into(state_dir, secrets, file, out, password, params).await {
+        Ok(made) => made,
+        Err(e) => {
+            drop_off_the_workers(partial.into_inner()).await;
+            return Err(e);
+        }
+    };
+    let partial = partial.into_inner();
+    crate::files::run_blocking(move || {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "inside spawn_blocking (run_blocking)"
+        )]
+        let finished = partial.finish();
+        finished
+    })
+    .await?;
     Ok(made)
 }
 
@@ -266,7 +347,7 @@ impl Partial {
     /// and open to write. An error if `out` exists.
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: create (backup/archive.rs) calls it"
+        reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
     )]
     pub fn new(out: &Path) -> Result<(Self, File), BackupError> {
         if out.exists() {
@@ -290,7 +371,7 @@ impl Partial {
     /// appeared meanwhile.
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: create (backup/archive.rs) calls it"
+        reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
     )]
     pub fn finish(self) -> Result<(), BackupError> {
         fs::hard_link(&self.path, &self.out).map_err(|e| match e.kind() {
@@ -307,9 +388,11 @@ impl Partial {
 }
 
 impl Drop for Partial {
+    // Async code that holds one drops it on the blocking pool when a
+    // backup fails ([`drop_off_the_workers`]).
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: dropped on async tasks"
+        reason = "dropped on the blocking pool: OffTheWorkers or drop_off_the_workers (create, main.rs's backup)"
     )]
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
@@ -335,75 +418,110 @@ pub async fn create_into(
         Some(id) => id,
         // A key that cannot be opened says why: a sealed master key this
         // process was not given is not "no key".
-        None => crate::identity::load_existing(state_dir, &keys)?
-            .ok_or_else(|| BackupError::NoKey(state_dir.to_owned()))?
+        None => {
+            let (state_dir, keys) = (state_dir.to_owned(), keys.clone());
+            crate::files::run_blocking(move || {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "inside spawn_blocking (run_blocking)"
+                )]
+                let key = crate::identity::load_existing(&state_dir, &keys);
+                key?.ok_or_else(|| BackupError::NoKey(state_dir.clone()))
+            })
+            .await?
             .public()
-            .to_string(),
+            .to_string()
+        }
     };
     // The key first: it takes a second or so and 256 MiB, and nothing of
     // the server's is out in the clear yet while it does.
-    let seal_key = tokio::task::spawn_blocking(move || {
+    let seal_key = crate::files::run_blocking(move || {
         let key = SealKey::derive(password.as_bytes(), params);
         drop(password);
         key
     })
-    .await
-    .expect("the backup's key does not panic")?;
+    .await?;
     let cache = state_dir.join("cache");
     let backups = cache.join(BACKUPS_DIR);
-    for dir in [&cache, &backups] {
-        match new_private_dir(dir) {
-            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(at(dir)(e)),
-            _ => {}
+    let work = crate::files::run_blocking(move || {
+        for dir in [&cache, &backups] {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "inside spawn_blocking (run_blocking)"
+            )]
+            let made = new_private_dir(dir);
+            match made {
+                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(at(dir)(e)),
+                _ => {}
+            }
         }
-    }
-    let work = WorkDir::new_locked_in(&backups, WORK_PREFIX)?;
-    let db = work.path().join(DB_FILE);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "inside spawn_blocking (run_blocking)"
+        )]
+        let work = WorkDir::new_locked_in(&backups, WORK_PREFIX);
+        work
+    })
+    .await?;
+    // Cut off while the database is copied or the files listed, the
+    // directory (a copy of the password hashes) is removed on the
+    // blocking pool, its lock held until it is gone.
+    let work = OffTheWorkers::new(work);
+    let db = work.get().path().join(DB_FILE);
     // The database and the files it names are read at two moments: a
     // cover the copy names may be gone from the directory by the time it
     // is listed (a playlist's cover replaced meanwhile). Each cover the
     // copy names must be in the list, or the copy is made again.
     let mut tries = 0;
-    let (migration, files) = loop {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "BLOCKING-ON-ASYNC: async create_into (backup/archive.rs) calls it"
-        )]
-        match fs::remove_file(&db) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(at(&db)(e)),
-            _ => {}
+    let listed = async {
+        loop {
+            match tokio::fs::remove_file(&db).await {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(at(&db)(e)),
+                _ => {}
+            }
+            let migration = snapshot_database(state_dir, &db).await?;
+            let covers = covers_named(work.get().path()).await?;
+            let files = {
+                let (state_dir, db) = (state_dir.to_owned(), db.clone());
+                crate::files::run_blocking(move || files_of(&state_dir, &db)).await?
+            };
+            if covers.iter().all(|cover| files.contains_key(cover)) {
+                break Ok((migration, files));
+            }
+            tries += 1;
+            if tries == SNAPSHOT_TRIES {
+                return Err(BackupError::Changing);
+            }
         }
-        let migration = snapshot_database(state_dir, &db).await?;
-        let covers = covers_named(work.path()).await?;
-        let files = {
-            let (state_dir, db) = (state_dir.to_owned(), db.clone());
-            tokio::task::spawn_blocking(move || files_of(&state_dir, &db))
-                .await
-                .expect("listing a backup's files does not panic")?
-        };
-        if covers.iter().all(|cover| files.contains_key(cover)) {
-            break (migration, files);
-        }
-        tries += 1;
-        if tries == SNAPSHOT_TRIES {
-            return Err(BackupError::Changing);
+    }
+    .await;
+    let (migration, files) = match listed {
+        Ok(listed) => listed,
+        Err(e) => {
+            drop_off_the_workers(work.into_inner()).await;
+            return Err(e);
         }
     };
+    let work = work.into_inner();
     let state_dir = state_dir.to_owned();
     let path = path.to_owned();
     let made_endpoint = endpoint_id.clone();
-    tokio::task::spawn_blocking(move || {
+    crate::files::run_blocking(move || {
+        #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
+        let server_id = crate::identity::read_server_id_text(&state_dir);
         let manifest = Manifest {
             format: MANIFEST_FORMAT,
             server_version: env!("CARGO_PKG_VERSION").to_owned(),
             migration,
             endpoint_id: made_endpoint,
-            server_id: crate::identity::read_server_id_text(&state_dir),
+            server_id,
             made_at: crate::store::now(),
             files: Vec::new(),
         };
         // Once, for every secret.
+        #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
         let master = keys.find(&state_dir)?;
+        #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
         let open = |from: &Path, label: &str, bytes| match &master {
             Some(master) => master.open(from, label, bytes),
             // Nothing wrapped, or why it does not open.
@@ -414,7 +532,6 @@ pub async fn create_into(
         Ok(Made { size, endpoint_id })
     })
     .await
-    .expect("the backup's writer does not panic")
 }
 
 /// Where in the caches web backups wait and every backup does its work:
@@ -459,18 +576,26 @@ async fn covers_named(dir: &Path) -> Result<Vec<String>, BackupError> {
 /// its last migration.
 pub(crate) async fn snapshot_database(state_dir: &Path, dest: &Path) -> Result<i64, BackupError> {
     let path = state_dir.join(DB_FILE);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: async snapshot_database (backup/archive.rs) calls it"
-    )]
-    if !path.exists() {
+    // As `Path::exists` said: a path that cannot be looked at is missing.
+    if tokio::fs::metadata(&path).await.is_err() {
         return Err(BackupError::Io {
             path,
             source: io::Error::from(io::ErrorKind::NotFound),
         });
     }
     let mut conn = crate::store::connect_existing(state_dir).await?;
-    crate::files::private_file(dest).map_err(at(dest))?;
+    {
+        let dest = dest.to_owned();
+        crate::files::run_blocking(move || {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "inside spawn_blocking (run_blocking)"
+            )]
+            let made = crate::files::private_file(&dest);
+            made.map_err(at(&dest))
+        })
+        .await?;
+    }
     sqlx::query("VACUUM INTO ?1")
         .bind(dest.to_string_lossy().into_owned())
         .execute(&mut conn)
@@ -711,7 +836,7 @@ fn write_archive(
 /// Nothing is synced: a restore syncs what it keeps.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: async code calls this without spawn_blocking"
+    reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub fn open(file: &Path, password: &[u8], into: &Path) -> Result<Manifest, BackupError> {
     open_file(File::open(file).map_err(at(file))?, file, password, into)
@@ -722,7 +847,7 @@ pub fn open(file: &Path, password: &[u8], into: &Path) -> Result<Manifest, Backu
 /// directory's owner.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: open (backup/archive.rs) calls it"
+    reason = "blocking by design: called only from this module's blocking functions"
 )]
 pub fn open_file(
     outer_file: File,
@@ -936,6 +1061,7 @@ mod tests {
         crate::identity::load_or_create_at(dir, RELAY_KEY_FILE, &keys).unwrap();
         crate::config::secrets::Secrets::new(dir)
             .set("plex-token", "abc")
+            .await
             .unwrap();
         let files = files_of(dir, &dir.join("copy.db")).unwrap();
         let listed = crate::sealing::secret_files(dir).unwrap();
