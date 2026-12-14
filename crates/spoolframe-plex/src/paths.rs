@@ -218,7 +218,7 @@ pub fn suggest(plex: &Path, bases: &[PathBuf]) -> Option<PathMapping> {
 /// (`/mnt/nas`, `/media/usb`), in that order.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: async code calls this without spawn_blocking"
+    reason = "called only inside spawn_blocking (path_checks, spoolframe-server libraries.rs)"
 )]
 pub fn usual_bases() -> Vec<PathBuf> {
     let tops = [

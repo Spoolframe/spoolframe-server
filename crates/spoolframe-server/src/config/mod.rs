@@ -3096,7 +3096,7 @@ pub(crate) fn path_map(
 /// A token file's token, without surrounding whitespace.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: async code calls this without spawn_blocking"
+    reason = "called only by PlexServerConfig::token, which blocks by design (clippy.toml lists it)"
 )]
 fn read_token(path: &Path) -> Result<String, ConfigError> {
     secrets::warn_if_open(path);

@@ -2861,7 +2861,7 @@ pub fn read_secret(path: &Path) -> String {
         .expect("a file in a state directory's secrets/");
     let name = path.file_name().unwrap().to_string_lossy();
     spoolframe_server::config::secrets::Secrets::new(state)
-        .get(&name)
+        .get_blocking(&name)
         .unwrap()
         .unwrap_or_default()
 }

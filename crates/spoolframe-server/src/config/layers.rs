@@ -369,7 +369,7 @@ fn layer(
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: read_provided (config/layers.rs) calls it"
+    reason = "called only on blocking threads: inside spawn_blocking (reread), or by read_provided and provided_sealing, which block by design"
 )]
 fn read_file(path: &Path) -> Result<String, ConfigError> {
     std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
@@ -381,6 +381,10 @@ fn read_file(path: &Path) -> Result<String, ConfigError> {
 /// The runtime layer at `path`, `None` if there is none yet. Read as
 /// every private file is ([`crate::files::read_private`]), so a FIFO put
 /// in its place does not hang a command for ever.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only on blocking threads: inside spawn_blocking (reread), or by read_runtime, which blocks by design"
+)]
 fn read_runtime_at(path: &Path) -> Result<Option<String>, ConfigError> {
     let read = crate::files::read_private(path, None).and_then(|bytes| {
         bytes
@@ -413,6 +417,10 @@ impl Layers {
     /// its own that has none of the server's environment, so a setting
     /// that names `${SF_ENV_…}` the server alone is given stops nothing.
     /// No file, or no such key, is the default.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+    )]
     pub fn provided_sealing(locations: &Locations) -> Result<crate::sealing::Sealing, ConfigError> {
         let Some((path, text)) = Self::read_provided(locations)? else {
             return super::SecretsConfig::default().sealing();
@@ -452,6 +460,10 @@ impl Layers {
     /// Read the layers at `locations`, as whoever runs this: never
     /// changes ids. A missing runtime layer is an empty one: the server
     /// has not changed anything yet.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+    )]
     pub fn load(locations: &Locations) -> Result<Self, ConfigError> {
         Self::from_parts(
             Self::read_provided(locations)?,
@@ -478,12 +490,21 @@ impl Layers {
     /// The same layers read again from their files (PX-33): the provided
     /// file where it was, and the runtime layer. In a running server, as
     /// itself: its ids never change.
-    pub fn reread(&self) -> Result<Self, ConfigError> {
-        let file = self
-            .file_path()
-            .map(|path| read_file(path).map(|text| (path.to_owned(), text)))
-            .transpose()?;
-        let runtime = read_runtime_at(&self.runtime_path)?;
+    pub async fn reread(&self) -> Result<Self, ConfigError> {
+        let (file, runtime) = {
+            let (file, runtime_path) = (
+                self.file_path().map(Path::to_owned),
+                self.runtime_path.clone(),
+            );
+            crate::files::run_blocking(move || -> Result<_, ConfigError> {
+                let file = file
+                    .map(|path| read_file(&path).map(|text| (path, text)))
+                    .transpose()?;
+                let runtime = read_runtime_at(&runtime_path)?;
+                Ok((file, runtime))
+            })
+            .await?
+        };
         Self::from_texts(
             file.as_ref().map(|(p, t)| (p.as_path(), t.as_str())),
             runtime.as_deref(),
@@ -804,7 +825,7 @@ impl Layers {
 
     /// The Plex token: the one set at run time (a secret) unless a locked
     /// file names a token file, else `plex.token_file`'s.
-    pub fn plex_token(
+    pub async fn plex_token(
         &self,
         plex: &PlexConfig,
         secrets: &Secrets,
@@ -814,21 +835,43 @@ impl Layers {
             .into_iter()
             .next()
             .expect("the first server is always there");
-        self.server_token(&first, secrets)
+        self.server_token(&first, secrets).await
     }
 
     /// A Plex server's token, as [`Self::plex_token`] is the first one's.
-    pub fn server_token(
+    /// The secret, then the token file, are read on the blocking pool.
+    pub async fn server_token(
         &self,
         server: &PlexServerConfig,
         secrets: &Secrets,
     ) -> Result<Option<String>, ConfigError> {
-        if self.server_token_changeable(&server.id).is_ok() {
+        let changeable = self.server_token_changeable(&server.id).is_ok();
+        let (server, secrets) = (server.clone(), secrets.clone());
+        crate::files::run_blocking(move || {
+            Self::server_token_blocking(changeable, &server, &secrets)
+        })
+        .await
+    }
+
+    /// [`Layers::server_token`] on this thread, `changeable` whether the
+    /// runtime secret may stand in for the file's.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "called only inside spawn_blocking (server_token)"
+    )]
+    fn server_token_blocking(
+        changeable: bool,
+        server: &PlexServerConfig,
+        secrets: &Secrets,
+    ) -> Result<Option<String>, ConfigError> {
+        if changeable {
             let name = plex_token_secret(&server.id);
-            let secret = secrets.get(&name).map_err(|source| ConfigError::Token {
-                path: secrets.path(&name),
-                source,
-            })?;
+            let secret = secrets
+                .get_blocking(&name)
+                .map_err(|source| ConfigError::Token {
+                    path: secrets.path(&name),
+                    source,
+                })?;
             if secret.is_some() {
                 return Ok(secret);
             }
@@ -840,7 +883,7 @@ impl Layers {
     /// one whole, so a crash leaves one or the other.
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: change (runtime.rs) calls it"
+        reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
     )]
     pub fn write_runtime(&self) -> std::io::Result<()> {
         let dir = self.runtime_path.parent().unwrap_or(Path::new("."));
@@ -873,6 +916,10 @@ impl Layers {
 
     /// `config show`: every setting, its value and where it comes from.
     /// Secrets only as set or not set.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+    )]
     pub fn show(&self, secrets: &Secrets) -> String {
         let merged = self.merged();
         let mut out = String::from("# Built-in defaults");
@@ -884,7 +931,7 @@ impl Layers {
         for setting in SETTINGS {
             let origin = self.origin(setting.key);
             let (value, origin) = if setting.secret {
-                let set = secrets.is_set(PLEX_TOKEN_SECRET);
+                let set = secrets.is_set_blocking(PLEX_TOKEN_SECRET);
                 let value = if set { "(set)" } else { "(not set)" };
                 let origin = match (set, self.plex_token_changeable()) {
                     (true, Ok(())) => format!(
@@ -2054,7 +2101,10 @@ mod tests {
     async fn show_names_each_value_s_layer_and_never_a_secret() {
         let dir = spoolframe_test_dir::TestDir::new("spoolframe-show").await;
         let secrets = Secrets::new(dir.as_ref());
-        secrets.set(PLEX_TOKEN_SECRET, "s3cr3t-t0ken").unwrap();
+        secrets
+            .set(PLEX_TOKEN_SECRET, "s3cr3t-t0ken")
+            .await
+            .unwrap();
         let layers = layers(
             Some(r#"name = "Nimble"; plex { url = "http://nas:32400"; }"#),
             Some(r#"name = "Den";"#),
@@ -2097,15 +2147,15 @@ mod tests {
                 file_token.display()
             )
         };
-        let token = |locked: bool| {
+        let token = async |locked: bool| {
             let layers = layers(Some(&text(locked)), None).unwrap();
             let plex = layers.config().unwrap().plex.unwrap();
-            layers.plex_token(&plex, &secrets).unwrap()
+            layers.plex_token(&plex, &secrets).await.unwrap()
         };
-        assert_eq!(token(false).as_deref(), Some("from-file"));
-        secrets.set(PLEX_TOKEN_SECRET, "from-ui").unwrap();
-        assert_eq!(token(false).as_deref(), Some("from-ui"));
-        assert_eq!(token(true).as_deref(), Some("from-file"));
+        assert_eq!(token(false).await.as_deref(), Some("from-file"));
+        secrets.set(PLEX_TOKEN_SECRET, "from-ui").await.unwrap();
+        assert_eq!(token(false).await.as_deref(), Some("from-ui"));
+        assert_eq!(token(true).await.as_deref(), Some("from-file"));
     }
 
     /// What the server's start refuses, a change is refused too: saved, it

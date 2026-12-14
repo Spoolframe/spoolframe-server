@@ -282,6 +282,9 @@ pub struct Metrics {
     store: RwLock<Option<Store>>,
     /// The last hour, sampled.
     history: history::History,
+    /// Every family as last sampled, on the blocking pool: what the OTLP
+    /// export's callbacks, which are sync on an async task, read.
+    sampled: RwLock<Arc<Vec<Family>>>,
     /// Range reads answered with bytes, and the bytes.
     pub media_reads: Counter,
     pub media_read_bytes: Counter,
@@ -360,6 +363,7 @@ impl Default for Metrics {
             web_connections: Arc::default(),
             sessions: RwLock::default(),
             store: RwLock::default(),
+            sampled: RwLock::default(),
             history: history::History::default(),
             media_reads: Counter::default(),
             media_read_bytes: Counter::default(),
@@ -495,15 +499,56 @@ impl Metrics {
 
     /// Refresh, and keep a reading in the history (P3-14): what the
     /// sampler does every [`history::SAMPLE_EVERY`].
-    pub async fn sample(&self) {
+    pub async fn sample(self: &Arc<Self>) {
         self.refresh().await;
+        // The families on the blocking pool: the process's own and the
+        // caches' are read from the disk (`process`, `caches::disk_bytes`).
+        let families = self.sample_families().await;
         self.history
-            .record(history::Reading::of(&self.families(), history::unix_ms()));
+            .record(history::Reading::of(&families, history::unix_ms()));
     }
 
-    /// The history's points, oldest first, and the point for now.
-    pub fn activity(&self) -> (Vec<spoolframe_admin_api::ActivityPoint>, history::Reading) {
-        let now = history::Reading::of(&self.families(), history::unix_ms());
+    /// Every family as the sampler last read it ([`Metrics::sample`]):
+    /// empty before its first sample.
+    pub fn sampled_families(&self) -> Arc<Vec<Family>> {
+        self.sampled.read().clone()
+    }
+
+    /// Every family read now, on the blocking pool, and kept as the last
+    /// sample's.
+    pub async fn sample_families(self: &Arc<Self>) -> Arc<Vec<Family>> {
+        let metrics = self.clone();
+        let families = Arc::new(
+            crate::files::run_blocking(move || {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "inside spawn_blocking (run_blocking)"
+                )]
+                let families = metrics.families();
+                families
+            })
+            .await,
+        );
+        *self.sampled.write() = families.clone();
+        families
+    }
+
+    /// The history's points, oldest first, and the point for now: its
+    /// families read on the blocking pool.
+    pub async fn activity(
+        self: &Arc<Self>,
+    ) -> (Vec<spoolframe_admin_api::ActivityPoint>, history::Reading) {
+        let metrics = self.clone();
+        let families = crate::files::run_blocking(move || {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "inside spawn_blocking (run_blocking)"
+            )]
+            let families = metrics.families();
+            families
+        })
+        .await;
+        let now = history::Reading::of(&families, history::unix_ms());
         (self.history.points(), now)
     }
 
@@ -813,7 +858,8 @@ impl Metrics {
         });
     }
 
-    /// Every family, as it is now.
+    /// Every family, as it is now. Blocking by design: the process's and
+    /// the caches' are read from `/proc` and the disk.
     pub fn families(&self) -> Vec<Family> {
         let mut families = Vec::new();
         self.connections(&mut families);
@@ -1657,6 +1703,10 @@ fn media_kind(kind: spoolframe_types::MediaKind) -> &'static str {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: the families are read where the test runs"
+)]
 mod tests {
     use super::*;
     use crate::test_support::alone;

@@ -229,8 +229,8 @@ impl PlexAccounts {
             .collect())
     }
 
-    fn plex_tv(&self) -> Result<PlexTv, LinkError> {
-        let client_id = self.secrets.plex_client_id()?;
+    async fn plex_tv(&self) -> Result<PlexTv, LinkError> {
+        let client_id = self.secrets.plex_client_id().await?;
         Ok(PlexTv::new(
             self.site.api.clone(),
             self.site.app.clone(),
@@ -244,7 +244,7 @@ impl PlexAccounts {
     /// neither plex.tv nor the PINs kept here are asked for without end
     /// (PX-09 finding 15); the user keeps only that many PINs.
     pub async fn begin(&self, user: LocalUserId, forward: Option<&str>) -> Result<Pin, LinkError> {
-        let plex_tv = self.plex_tv()?;
+        let plex_tv = self.plex_tv().await?;
         {
             // The store's clock, so a test can move past the window.
             let now = self.store.clock().now();
@@ -288,7 +288,7 @@ impl PlexAccounts {
         if !mine {
             return Err(LinkError::NotYourPin);
         }
-        let plex_tv = self.plex_tv()?;
+        let plex_tv = self.plex_tv().await?;
         let token = match plex_tv.check(id).await? {
             PinState::Waiting => return Ok(Linking::Waiting),
             PinState::Expired => {
@@ -331,7 +331,12 @@ impl PlexAccounts {
         // after an upgrade, never as one made here.
         let generation = self.store.plex_sync_relinking(user).await?;
         let secrets = self.secrets.clone();
-        blocking(move || secrets.set(&secret_name(user), &text)).await?;
+        blocking(move || {
+            #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
+            let set = secrets.set_blocking(&secret_name(user), &text);
+            set
+        })
+        .await?;
         // Made here: the sync knows all the account lists from its first
         // run, and sends it the history Plex lacks.
         let linked = self.store.plex_sync_linked(user, generation).await;
@@ -348,8 +353,7 @@ impl PlexAccounts {
         // place says nothing of what it listed meanwhile; its first run
         // takes it as unknown.
         self.store.plex_sync_relinking(user).await?;
-        let secrets = self.secrets.clone();
-        let removed = blocking(move || secrets.remove(&secret_name(user))).await?;
+        let removed = self.secrets.remove(&secret_name(user)).await?;
         if !removed && self.owner == Some(user) {
             return Err(LinkError::ByConfig);
         }
@@ -366,7 +370,7 @@ impl PlexAccounts {
 
     /// The Plex servers `token`'s account reaches.
     pub async fn servers(&self, token: &str) -> Result<Vec<PlexResource>, LinkError> {
-        Ok(self.plex_tv()?.servers(token).await?)
+        Ok(self.plex_tv().await?.servers(token).await?)
     }
 }
 
@@ -382,8 +386,12 @@ async fn blocking<T: Send + 'static>(
 /// `user`'s link made in My profile in `secrets`, if any. One that
 /// cannot be read, is kept as nothing or holds no token is an error
 /// (`InvalidData`), not none.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only inside spawn_blocking (blocking, from account), or by read_link, which runs there too"
+)]
 fn read_account(secrets: &Secrets, user: LocalUserId) -> std::io::Result<Option<AccountLink>> {
-    let Some(text) = secrets.get_kept(&secret_name(user))? else {
+    let Some(text) = secrets.get_kept_blocking(&secret_name(user))? else {
         return Ok(None);
     };
     // Never the text, nor serde's message quoting it: it holds the token.
@@ -407,6 +415,7 @@ fn read_account(secrets: &Secrets, user: LocalUserId) -> std::io::Result<Option<
 /// How `user`'s state reaches Plex, if it does: their own account in
 /// `secrets`, or the config's `owner` link. The owner link stands only
 /// where there is no link file at all.
+/// Read on the blocking pool (`link`, `links`).
 fn read_link(
     secrets: &Secrets,
     owner: Option<LocalUserId>,
@@ -637,6 +646,7 @@ pub(crate) mod tests {
         accounts
             .secrets
             .set(&secret_name(alice), "{ not a link")
+            .await
             .unwrap();
         let link = accounts.link(alice).await;
         assert!(
@@ -679,7 +689,11 @@ pub(crate) mod tests {
             .unwrap();
         let accounts = accounts_at(&dir, store, Some(alice));
         for kept in ["", "  \n", r#"{"token":" ","linkedAt":1}"#] {
-            accounts.secrets.set(&secret_name(alice), kept).unwrap();
+            accounts
+                .secrets
+                .set(&secret_name(alice), kept)
+                .await
+                .unwrap();
             let link = accounts.link(alice).await;
             assert!(
                 matches!(&link, Err(e) if e.kind() == std::io::ErrorKind::InvalidData),
@@ -731,7 +745,11 @@ pub(crate) mod tests {
                 .unwrap();
             let accounts = std::sync::Arc::new(accounts_at(&dir, store, None));
             let kept = r#"{"token":"tok-alice","linkedAt":1}"#;
-            accounts.secrets.set(&secret_name(alice), kept).unwrap();
+            accounts
+                .secrets
+                .set(&secret_name(alice), kept)
+                .await
+                .unwrap();
 
             let (release, held) = std::sync::mpsc::channel::<()>();
             let (taken, pool_taken) = tokio::sync::oneshot::channel();

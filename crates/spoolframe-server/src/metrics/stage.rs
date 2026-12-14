@@ -83,6 +83,10 @@ impl Metrics {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: the families are read where the test runs"
+)]
 mod tests {
     use super::*;
 

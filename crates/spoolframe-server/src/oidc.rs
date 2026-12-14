@@ -305,7 +305,7 @@ impl SecretSource {
                 }
             },
             SecretSource::Value(value) => value.clone(),
-            SecretSource::Stored { secrets, name } => match secrets.get(name) {
+            SecretSource::Stored { secrets, name } => match secrets.get_blocking(name) {
                 Ok(secret) => secret?,
                 Err(e) => {
                     tracing::warn!(
@@ -1625,7 +1625,7 @@ mod tests {
             client_secret: None,
             scopes: None,
         };
-        secrets.set(&p.secret_name(), "s3cret").unwrap();
+        secrets.set(&p.secret_name(), "s3cret").await.unwrap();
         assert_eq!(
             SecretSource::of(&p, Some(&secrets))
                 .read()

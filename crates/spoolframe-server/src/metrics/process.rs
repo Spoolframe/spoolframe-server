@@ -4,7 +4,7 @@
 /// The process's resident memory, in bytes.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: process (metrics/mod.rs) calls it"
+    reason = "called only by Metrics::families, which blocks by design (clippy.toml lists it)"
 )]
 pub fn resident_bytes() -> Option<u64> {
     let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
@@ -29,7 +29,7 @@ pub struct ResidentParts {
 /// The resident memory's parts, from `/proc/self/status`.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: process (metrics/mod.rs) calls it"
+    reason = "called only by Metrics::families, which blocks by design (clippy.toml lists it)"
 )]
 pub fn resident_parts() -> Option<ResidentParts> {
     parse_status(&std::fs::read_to_string("/proc/self/status").ok()?)
@@ -126,7 +126,7 @@ impl Allocated {
 /// How many files (sockets, pipes, …) the process has open.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: process (metrics/mod.rs) calls it"
+    reason = "called only by Metrics::families, which blocks by design (clippy.toml lists it)"
 )]
 pub fn open_files() -> Option<u64> {
     let entries = std::fs::read_dir("/proc/self/fd").ok()?;

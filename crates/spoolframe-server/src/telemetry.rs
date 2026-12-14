@@ -15,11 +15,10 @@
 //! says which trace and span it was logged in instead.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::MeterProvider as _;
-use parking_lot::Mutex;
 use spoolframe_telemetry::{Exporter, Hooks, SdkMeterProvider};
 use tracing::Subscriber;
 use tracing_subscriber::Layer;
@@ -203,24 +202,18 @@ impl Telemetry {
     }
 }
 
-/// The registry's families, read once per collection rather than once per
-/// instrument.
+/// The registry's families for the export's callbacks: as the sampler
+/// last read them on the blocking pool ([`Metrics::sampled_families`],
+/// every `SAMPLE_EVERY`). The callbacks are sync, and the periodic reader
+/// runs them on an async task, so they never read `/proc` or the disk
+/// themselves.
 struct Families {
     metrics: Arc<Metrics>,
-    read: Mutex<Option<(Instant, Arc<Vec<Family>>)>>,
 }
 
 impl Families {
     fn now(&self) -> Arc<Vec<Family>> {
-        let mut read = self.read.lock();
-        match &*read {
-            Some((at, families)) if at.elapsed() < Duration::from_secs(1) => families.clone(),
-            _ => {
-                let families = Arc::new(self.metrics.families());
-                *read = Some((Instant::now(), families.clone()));
-                families
-            }
-        }
+        self.metrics.sampled_families()
     }
 
     fn samples(&self, name: &str) -> Vec<(f64, Vec<KeyValue>)> {
@@ -253,14 +246,33 @@ fn otel_name(name: &'static str) -> &'static str {
 }
 
 /// Every family of the registry as an instrument of `provider`'s, read
-/// at each collection.
+/// at each collection. The families to make instruments of are the last
+/// sampled; before the first sample, they are read on the blocking pool
+/// first, and the instruments made once they are.
 fn observe(provider: &SdkMeterProvider, metrics: &Arc<Metrics>) {
+    let sampled = metrics.sampled_families();
+    if !sampled.is_empty() {
+        return instruments(provider, metrics, &sampled);
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        tracing::warn!("no runtime to read the metrics on: the OTLP export has no instruments");
+        return;
+    };
+    let (provider, metrics) = (provider.clone(), metrics.clone());
+    runtime.spawn(async move {
+        let all = metrics.sample_families().await;
+        instruments(&provider, &metrics, &all);
+    });
+}
+
+/// An instrument of `provider`'s for each of `all`, read at each
+/// collection.
+fn instruments(provider: &SdkMeterProvider, metrics: &Arc<Metrics>, all: &[Family]) {
     let meter = provider.meter(SERVICE_NAME);
     let families = Arc::new(Families {
         metrics: metrics.clone(),
-        read: Mutex::default(),
     });
-    for family in metrics.families() {
+    for family in all {
         let name = family.name;
         let help = family.help;
         let read = families.clone();

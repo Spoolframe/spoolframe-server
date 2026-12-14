@@ -192,6 +192,7 @@ async fn a_backup_holds_the_secrets_unwrapped_and_no_master_key() {
     lived_in(&state).await;
     Secrets::new(&state)
         .set("subdl-key", "wrapped-token")
+        .await
         .unwrap();
     sealing::prepare(&state, &sealing::Delivery::Absent).unwrap();
     let key = identity::load_or_create(&state, &Default::default()).unwrap();
@@ -763,7 +764,11 @@ async fn a_restored_backup_starts_as_the_same_server() {
         );
     }
     assert_eq!(
-        Secrets::new(state).get("plex-token").unwrap().as_deref(),
+        Secrets::new(state)
+            .get("plex-token")
+            .await
+            .unwrap()
+            .as_deref(),
         Some("plex-secret-token")
     );
     // The own relay's key, as private as the server's.

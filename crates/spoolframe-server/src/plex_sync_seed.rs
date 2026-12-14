@@ -157,6 +157,7 @@ mod tests {
             .unwrap();
         crate::config::secrets::Secrets::new(dir.as_ref())
             .set(&crate::plex_accounts::secret_name(alice), "{ not a link")
+            .await
             .unwrap();
         let accounts = crate::plex_accounts::tests::accounts_at(&dir, store.clone(), None);
         let config = config(

@@ -394,7 +394,7 @@ fn router(
     origins: Origins,
     proxies: TrustedProxies,
 ) -> Router {
-    let metrics = api.metrics_arc();
+    let metrics = api.metrics_shared();
     let refusals = api.clone();
     let rpc = tower::service_fn(move |req: Request| {
         // The service is built per HTTP request. A WebSocket upgrade is one
@@ -1636,7 +1636,18 @@ async fn metrics_page(State(api): State<AdminApi>, req: Request) -> Response<Bod
     }
     (
         [(header::CONTENT_TYPE, crate::metrics::CONTENT_TYPE)],
-        crate::metrics::render(&metrics.families()),
+        crate::metrics::render(&{
+            let metrics = api.metrics_shared().expect("its metrics, found above");
+            crate::files::run_blocking(move || {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "inside spawn_blocking (run_blocking)"
+                )]
+                let families = metrics.families();
+                families
+            })
+            .await
+        }),
     )
         .into_response()
 }

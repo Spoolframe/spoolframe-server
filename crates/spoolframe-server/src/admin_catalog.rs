@@ -92,7 +92,7 @@ impl PathChecks {
     /// logged and left for the next check to replace.
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: serve (admin.rs) calls it"
+        reason = "called only inside spawn_blocking (serve, admin.rs), and in tests"
     )]
     pub fn kept_in(state_dir: &Path) -> Self {
         let file = state_dir.join(LAST_RUN_FILE);

@@ -45,15 +45,51 @@ impl Secrets {
     }
 
     /// Secret `name`, without surrounding whitespace; `None` when it is not
-    /// set.
-    pub fn get(&self, name: &str) -> std::io::Result<Option<String>> {
-        Ok(self.get_kept(name)?.filter(|t| !t.is_empty()))
+    /// set. Read and opened on the blocking pool.
+    pub async fn get(&self, name: &str) -> std::io::Result<Option<String>> {
+        let (this, name) = (self.clone(), name.to_owned());
+        crate::files::run_blocking(move || {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "inside spawn_blocking (run_blocking)"
+            )]
+            let got = this.get_blocking(&name);
+            got
+        })
+        .await
+    }
+
+    /// [`Secrets::get`] on this thread.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+    )]
+    pub fn get_blocking(&self, name: &str) -> std::io::Result<Option<String>> {
+        Ok(self.get_kept_blocking(name)?.filter(|t| !t.is_empty()))
     }
 
     /// Secret `name` as its file keeps it, without surrounding whitespace:
     /// `Some("")` for one kept as nothing, which [`Secrets::get`] says is
-    /// not set. `None` only when there is no file.
-    pub fn get_kept(&self, name: &str) -> std::io::Result<Option<String>> {
+    /// not set. `None` only when there is no file. On the blocking pool.
+    pub async fn get_kept(&self, name: &str) -> std::io::Result<Option<String>> {
+        let (this, name) = (self.clone(), name.to_owned());
+        crate::files::run_blocking(move || {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "inside spawn_blocking (run_blocking)"
+            )]
+            let got = this.get_kept_blocking(&name);
+            got
+        })
+        .await
+    }
+
+    /// [`Secrets::get_kept`] on this thread.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+    )]
+    pub fn get_kept_blocking(&self, name: &str) -> std::io::Result<Option<String>> {
         let path = self.path(name);
         warn_if_open(&path);
         let Some(bytes) = self.read(name)? else {
@@ -69,28 +105,66 @@ impl Secrets {
     }
 
     /// Secret `name`'s file as it is on disk; `None` when it is not set.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "called only by get_kept_blocking and is_set_blocking, which block by design"
+    )]
     fn read(&self, name: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
         crate::files::read_private(&self.path(name), None)
     }
 
     /// Whether secret `name` is set: a wrapped one is, without opening
     /// it, so `config show` says so where the master key is sealed away
-    /// from the shell.
-    pub fn is_set(&self, name: &str) -> bool {
+    /// from the shell. On the blocking pool.
+    pub async fn is_set(&self, name: &str) -> bool {
+        let (this, name) = (self.clone(), name.to_owned());
+        crate::files::run_blocking(move || {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "inside spawn_blocking (run_blocking)"
+            )]
+            let set = this.is_set_blocking(&name);
+            set
+        })
+        .await
+    }
+
+    /// [`Secrets::is_set`] on this thread.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+    )]
+    pub fn is_set_blocking(&self, name: &str) -> bool {
         match self.read(name) {
             Ok(Some(bytes)) if crate::sealing::is_wrapped(&bytes) => true,
-            Ok(Some(_)) => self.get(name).ok().flatten().is_some(),
+            Ok(Some(_)) => self.get_blocking(name).ok().flatten().is_some(),
             _ => false,
         }
     }
 
     /// Keep `value` as secret `name`: written to a new file (0600) that
-    /// then replaces the old one, so a crash leaves one or the other.
+    /// then replaces the old one, so a crash leaves one or the other. On
+    /// the blocking pool.
+    pub async fn set(&self, name: &str, value: &str) -> std::io::Result<()> {
+        let (this, name) = (self.clone(), name.to_owned());
+        let value = zeroize::Zeroizing::new(value.to_owned());
+        crate::files::run_blocking(move || {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "inside spawn_blocking (run_blocking)"
+            )]
+            let set = this.set_blocking(&name, &value);
+            set
+        })
+        .await
+    }
+
+    /// [`Secrets::set`] on this thread.
     #[expect(
         clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: async code calls this without spawn_blocking"
+        reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
     )]
-    pub fn set(&self, name: &str, value: &str) -> std::io::Result<()> {
+    pub fn set_blocking(&self, name: &str, value: &str) -> std::io::Result<()> {
         let master = self
             .keys
             .key_or_create(&self.state_dir)
@@ -121,26 +195,42 @@ impl Secrets {
 
     /// This installation's id at plex.tv, which a PIN is bound to: made
     /// once, and kept beside the secrets. Shared by the wizard's Sign in
-    /// with Plex (P3-10) and each user's link (P3-12).
-    pub fn plex_client_id(&self) -> std::io::Result<String> {
+    /// with Plex (P3-10) and each user's link (P3-12). On the blocking
+    /// pool.
+    pub async fn plex_client_id(&self) -> std::io::Result<String> {
+        let this = self.clone();
+        crate::files::run_blocking(move || {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "inside spawn_blocking (run_blocking)"
+            )]
+            let id = this.plex_client_id_blocking();
+            id
+        })
+        .await
+    }
+
+    /// [`Secrets::plex_client_id`] on this thread.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
+    )]
+    pub fn plex_client_id_blocking(&self) -> std::io::Result<String> {
         const NAME: &str = "plex-client-id";
-        if let Some(id) = self.get(NAME)? {
+        if let Some(id) = self.get_blocking(NAME)? {
             return Ok(id);
         }
         let mut bytes = [0u8; 16];
         getrandom::fill(&mut bytes).expect("the OS gives random bytes");
         let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        self.set(NAME, &id)?;
+        self.set_blocking(NAME, &id)?;
         Ok(id)
     }
 
-    /// Forget secret `name`; whether it was set.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "BLOCKING-ON-ASYNC: async code calls this without spawn_blocking"
-    )]
-    pub fn remove(&self, name: &str) -> std::io::Result<bool> {
-        match std::fs::remove_file(self.path(name)) {
+    /// Forget secret `name`; whether it was set. On the blocking pool.
+    pub async fn remove(&self, name: &str) -> std::io::Result<bool> {
+        let path = self.path(name);
+        match tokio::fs::remove_file(&path).await {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
@@ -153,7 +243,7 @@ impl Secrets {
 /// not there.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: warn_if_open (config/secrets.rs) calls it"
+    reason = "called only by warn_if_open, from Secrets::get_kept_blocking and the token files' read (config/mod.rs), both blocking by design"
 )]
 pub(crate) fn open_to_others(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -194,10 +284,10 @@ mod tests {
     async fn a_secret_is_kept_for_the_server_s_user_only() {
         let dir = spoolframe_test_dir::TestDir::new("spoolframe-secrets").await;
         let secrets = Secrets::new(dir.as_ref());
-        assert_eq!(secrets.get("plex-token").unwrap(), None);
-        secrets.set("plex-token", "abc123").unwrap();
+        assert_eq!(secrets.get("plex-token").await.unwrap(), None);
+        secrets.set("plex-token", "abc123").await.unwrap();
         assert_eq!(
-            secrets.get("plex-token").unwrap().as_deref(),
+            secrets.get("plex-token").await.unwrap().as_deref(),
             Some("abc123")
         );
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
@@ -207,8 +297,8 @@ mod tests {
         let on_disk = std::fs::read(secrets.path("plex-token")).unwrap();
         assert!(crate::sealing::is_wrapped(&on_disk));
         assert!(!on_disk.windows(6).any(|w| w == b"abc123"));
-        assert!(secrets.remove("plex-token").unwrap());
-        assert!(!secrets.is_set("plex-token"));
+        assert!(secrets.remove("plex-token").await.unwrap());
+        assert!(!secrets.is_set("plex-token").await);
     }
 
     /// A token an older server wrote in the clear is read as it is.
@@ -218,8 +308,11 @@ mod tests {
         let secrets = Secrets::new(dir.as_ref());
         std::fs::create_dir(dir.as_ref().join("secrets")).unwrap();
         std::fs::write(secrets.path("plex-token"), "plain\n").unwrap();
-        assert_eq!(secrets.get("plex-token").unwrap().as_deref(), Some("plain"));
-        assert!(secrets.is_set("plex-token"));
+        assert_eq!(
+            secrets.get("plex-token").await.unwrap().as_deref(),
+            Some("plain")
+        );
+        assert!(secrets.is_set("plex-token").await);
     }
 
     /// A token file made with the default 0644 is noticed.
@@ -245,11 +338,13 @@ mod tests {
                 let secrets = &secrets;
                 scope.spawn(move || {
                     for i in 0..50 {
-                        secrets.set("plex-token", &format!("{t}-{i}")).unwrap();
+                        secrets
+                            .set_blocking("plex-token", &format!("{t}-{i}"))
+                            .unwrap();
                     }
                 });
             }
         });
-        assert!(secrets.is_set("plex-token"));
+        assert!(secrets.is_set("plex-token").await);
     }
 }

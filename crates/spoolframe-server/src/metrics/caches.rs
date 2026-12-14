@@ -61,7 +61,7 @@ impl<K: 'static, V: 'static> foyer::EventListener for Evictions<K, V> {
 /// filled as they are written.
 #[expect(
     clippy::disallowed_methods,
-    reason = "BLOCKING-ON-ASYNC: stats (previews/cache.rs) calls it"
+    reason = "called only by the caches' stats (artwork.rs, previews/cache.rs) from Metrics::families, which blocks by design (clippy.toml lists it), and in tests"
 )]
 pub fn disk_bytes(dir: &Path) -> u64 {
     use std::os::unix::fs::MetadataExt as _;

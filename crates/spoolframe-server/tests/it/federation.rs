@@ -1919,6 +1919,7 @@ mod admin {
             &spoolframe_server::config::secrets::Secrets::new(&dir),
             &spoolframe_plex::Changes::new(),
         )
+        .await
         .unwrap();
         std::mem::forget(dir);
         (
