@@ -76,8 +76,11 @@ struct State {
     stopped: bool,
     /// A fetch is running.
     fetching: bool,
-    /// Where the last read ended.
+    /// Where the last read ended, or where a read waits.
     playhead: u64,
+    /// Where the last read that got bytes ended: a read waiting far
+    /// ahead may be given up, and the demuxer go back to here.
+    read_end: u64,
     throughput: Option<f64>,
 }
 
@@ -197,7 +200,9 @@ impl ByteSource for ProgressiveReader {
                     return Err(BackendError::ReadBehind { offset, kept_from }.into());
                 };
                 state.playhead = offset + bytes.len() as u64;
-                state.trim();
+                state.read_end = state.playhead;
+                let keep_from = state.playhead.saturating_sub(KEEP_BEHIND);
+                state.trim(keep_from);
                 shared.top_up(&shared.clone(), &mut state);
                 drop(state);
                 finish(reported, buffering);
@@ -275,9 +280,8 @@ impl State {
         Some(bytes)
     }
 
-    /// Lets go of chunks well behind the playhead.
-    fn trim(&mut self) {
-        let keep_from = self.playhead.saturating_sub(KEEP_BEHIND);
+    /// Lets go of chunks that end at or before `keep_from`.
+    fn trim(&mut self, keep_from: u64) {
         while let Some((start, chunk)) = self.chunks.front() {
             if start + chunk.len() as u64 > keep_from {
                 break;
@@ -333,6 +337,23 @@ impl Shared {
                         }
                         state.chunks.push_back((offset, chunk.bytes));
                         state.end = offset + got;
+                        // A read waiting far ahead has moved the playhead
+                        // there, so the fetch runs on to it. What is
+                        // behind the last read that got bytes is kept,
+                        // for the demuxer to go back to if that read is
+                        // given up (Opus review of 0.21.3). Only to stay
+                        // within the cap is more let go, and never what
+                        // is ahead of KEEP_BEHIND before the playhead: a
+                        // read in order (playhead at the last read's end)
+                        // keeps every byte it has still to read, even
+                        // with the buffer full (Codex review of 0.21.3).
+                        let behind = state.playhead.min(state.read_end);
+                        let over_cap = state
+                            .end
+                            .saturating_sub(self.cap)
+                            .min(state.playhead.saturating_sub(KEEP_BEHIND));
+                        let keep_from = behind.saturating_sub(KEEP_BEHIND).max(over_cap);
+                        state.trim(keep_from);
                     }
                     // An empty read that is not the end: the server waited
                     // and the encode had nothing new yet. Ask again.
@@ -624,6 +645,93 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(reader.status().ready_bytes, 2 * CHUNK);
+    }
+
+    /// A read far ahead moves the playhead there while it waits, and the
+    /// fetch runs on to it: what it skips is let go as it comes, never
+    /// more held than the cap. The encode here ends before the read's
+    /// offset, so no read succeeds to trim it either.
+    #[test]
+    fn a_read_far_ahead_holds_no_more_than_the_cap() {
+        let (_dir, path, _) = media_file("progressive-far", 10 * CHUNK as usize);
+        let (session, handle, _) = converted(path, 10 * CHUNK);
+        let reader = ProgressiveReader::cap_for_test(
+            session,
+            handle,
+            0,
+            thread_spawn(),
+            2 * CHUNK,
+            RESUME_BYTES,
+        );
+        let read = reader.read_reporting(10 * CHUNK + 1, 10, &mut |_| {});
+        assert_eq!(read, Ok(Vec::new()));
+        let held: u64 = (reader.shared.lock().chunks.iter())
+            .map(|(_, chunk)| chunk.len() as u64)
+            .sum();
+        assert!(held <= 2 * CHUNK, "held {held} bytes");
+    }
+
+    /// Opus review of 0.21.3: a read past the end of the encode, given up
+    /// (the end of the stream), leaves what is behind it: the demuxer going
+    /// back to where it read last finds its bytes, not
+    /// [`BackendError::ReadBehind`]. Within the cap, nothing it skipped is
+    /// let go.
+    #[test]
+    fn a_read_given_up_far_ahead_leaves_what_was_read_before_it() {
+        let (_dir, path, bytes) = media_file("progressive-back", 10 * CHUNK as usize);
+        let (session, handle, _) = converted(path, 10 * CHUNK);
+        let reader = ProgressiveReader::cap_for_test(
+            session,
+            handle,
+            0,
+            thread_spawn(),
+            12 * CHUNK,
+            RESUME_BYTES,
+        );
+        read_all_to(&reader, CHUNK);
+        let far = reader.read_reporting(12 * CHUNK, 10, &mut |_| {});
+        assert_eq!(far, Ok(Vec::new()));
+        let back = reader.read_reporting(CHUNK - 10, 10, &mut |_| {});
+        assert_eq!(
+            back,
+            Ok(bytes[(CHUNK - 10) as usize..CHUNK as usize].to_vec())
+        );
+    }
+
+    /// Codex review of 0.21.3: with the buffer full, a small read in
+    /// order makes room for one more fetch; what that fetch lets go of
+    /// is never the next bytes to read.
+    #[test]
+    fn small_reads_in_order_with_a_full_buffer_keep_the_next_bytes() {
+        let (_dir, path, bytes) = media_file("progressive-full", 6 * CHUNK as usize);
+        let (session, handle, _) = converted(path, 6 * CHUNK);
+        let reader = ProgressiveReader::cap_for_test(
+            session,
+            handle,
+            0,
+            thread_spawn(),
+            2 * CHUNK,
+            RESUME_BYTES,
+        );
+        let settled = |reader: &ProgressiveReader| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while reader.shared.lock().fetching && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        settled(&reader);
+        let mut at = 0;
+        for _ in 0..3 {
+            let read = reader.read_reporting(at, 4096, &mut |_| {});
+            let want = &bytes[at as usize..at as usize + 4096];
+            assert!(
+                read.as_deref() == Ok(want),
+                "at {at}: {:?}",
+                read.map(|b| b.len())
+            );
+            at += 4096;
+            settled(&reader);
+        }
     }
 
     #[test]

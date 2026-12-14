@@ -142,10 +142,18 @@ impl LibraryPager {
                 state.revision,
             )
         };
+        // A read given up (the future dropped: a view left mid-scroll, or
+        // UniFFI cancelling the call) must not leave `reading` set, or
+        // every later page reads nothing until a reset.
+        let given_up = ReadGivenUp {
+            state: &self.state,
+            revision,
+        };
         let read = self
             .source
             .items_page(&self.library, offset, self.page, sort, filter)
             .await;
+        given_up.read_ended();
         let mut state = self.state.lock();
         if state.revision != revision {
             return Ok(0);
@@ -168,6 +176,31 @@ impl LibraryPager {
         state.total = None;
         state.revision += 1;
         state.reading = false;
+    }
+}
+
+/// Clears `reading` when a [`LibraryPager::next_page`] is dropped
+/// mid-read, unless a reset has since started another order (whose own
+/// read may be in flight).
+struct ReadGivenUp<'a> {
+    state: &'a Mutex<PagerState>,
+    revision: u64,
+}
+
+impl ReadGivenUp<'_> {
+    /// The read came back: its caller settles `reading` itself, under the
+    /// same lock as the page it adds.
+    fn read_ended(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for ReadGivenUp<'_> {
+    fn drop(&mut self) {
+        let mut state = self.state.lock();
+        if state.revision == self.revision {
+            state.reading = false;
+        }
     }
 }
 
@@ -608,6 +641,28 @@ mod tests {
         release.send(()).await.unwrap();
         assert_eq!(reading.await.unwrap().unwrap(), 2);
         assert_eq!(source.asked.lock().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_page_read_given_up_lets_the_next_one_read() {
+        let (source, release) = held();
+        let pager = Arc::new(LibraryPager::with_page(
+            source.clone(),
+            library_id(),
+            None,
+            None,
+            2,
+        ));
+        let reading = tokio::spawn({
+            let pager = pager.clone();
+            async move { pager.next_page().await }
+        });
+        tokio::task::yield_now().await;
+        reading.abort();
+        assert!(reading.await.unwrap_err().is_cancelled());
+        release.send(()).await.unwrap();
+        assert_eq!(pager.next_page().await.unwrap(), 2);
+        assert_eq!(source.asked.lock().len(), 2);
     }
 
     fn season(n: u32) -> Item {

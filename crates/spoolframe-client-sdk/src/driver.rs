@@ -42,6 +42,7 @@ use spoolframe_protocol::PlaybackPlan;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::time::Duration;
+use tokio::sync::watch;
 
 /// How long seeks gather into one restart of a converted stream.
 pub const SEEK_GATHER: Duration = Duration::from_millis(250);
@@ -184,6 +185,10 @@ impl PlaybackController {
         resume: Option<Duration>,
         autoplay: bool,
     ) -> Self {
+        // Listening before the snapshot: a re-plan after it, while the app
+        // loads, is a change this receiver has yet to see. One listened to
+        // after would count it seen, and the player keep the old reader.
+        let changes = playback.changes();
         let (p, loaded) = playback.snapshot_with_generation();
         let resume = resume.filter(|_| !converted(&p.plan));
         let this = Rc::new(Controller {
@@ -207,7 +212,7 @@ impl PlaybackController {
         } else {
             this.driver.play();
         }
-        follow_changes(&this);
+        follow_changes(&this, changes);
         Self(this)
     }
 
@@ -453,12 +458,19 @@ impl Controller {
             return;
         };
         self.stage.set(Stage::Restarting { to, sent: true });
-        self.driver.stop_and_wait().await;
-        let answer = self.playback.seek(to).await;
         // A newer restart replaces this one.
-        if self.restarts.get() != restart
-            || self.stage.get() != (Stage::Restarting { to, sent: true })
-        {
+        let overtaken = || {
+            self.restarts.get() != restart
+                || self.stage.get() != (Stage::Restarting { to, sent: true })
+        };
+        self.driver.stop_and_wait().await;
+        // A newer restart begun while the player stopped may have had its
+        // encode already: this seek would replace it on the server.
+        if overtaken() {
+            return;
+        }
+        let answer = self.playback.seek(to).await;
+        if overtaken() {
             return;
         }
         match answer {
@@ -494,8 +506,7 @@ impl Controller {
 
 /// A re-plan, or a playback started again behind the app, gets a new
 /// reader where the viewer is; a restart under way makes its own.
-fn follow_changes(this: &Rc<Controller>) {
-    let mut changes = this.playback.changes();
+fn follow_changes(this: &Rc<Controller>, mut changes: watch::Receiver<Playback>) {
     let weak: Weak<Controller> = Rc::downgrade(this);
     (this.spawn)(Box::pin(async move {
         while changes.changed().await.is_ok() {
@@ -680,8 +691,10 @@ mod tests {
         }
     }
 
+    /// What the player was told, and how long each stop takes, in turn
+    /// (none: at once).
     #[derive(Default)]
-    struct Player(RefCell<Vec<String>>);
+    struct Player(RefCell<Vec<String>>, RefCell<Vec<Duration>>);
 
     impl PlaybackDriver for Player {
         fn load(&self, p: Playback, resume: Option<Duration>) {
@@ -701,7 +714,13 @@ mod tests {
         }
         fn stop_and_wait(&self) -> LocalBoxFuture<'static, ()> {
             self.0.borrow_mut().push("stop".into());
-            Box::pin(async {})
+            let mut takes = self.1.borrow_mut();
+            let takes = (!takes.is_empty()).then(|| takes.remove(0));
+            Box::pin(async move {
+                if let Some(takes) = takes {
+                    tokio::time::sleep(takes).await;
+                }
+            })
         }
         fn failed(&self, error: SdkError) {
             self.0.borrow_mut().push(format!("failed:{error}"));
@@ -781,6 +800,87 @@ mod tests {
         assert_eq!(took(&player), ["stop", "load:1:1:None", "play"]);
     }
 
+    /// A player that, while it takes its first reader, sees the playback
+    /// re-planned: the app's `load` runs while the runtime goes on.
+    struct ReplannedWhileLoading {
+        player: Rc<Player>,
+        replan: RefCell<Option<Box<dyn FnOnce()>>>,
+    }
+
+    impl PlaybackDriver for ReplannedWhileLoading {
+        fn load(&self, p: Playback, resume: Option<Duration>) {
+            self.player.load(p, resume);
+            if let Some(replan) = self.replan.take() {
+                replan();
+            }
+        }
+        fn play(&self) {
+            self.player.play();
+        }
+        fn pause(&self) {
+            self.player.pause();
+        }
+        fn seek(&self, to: Duration) {
+            self.player.seek(to);
+        }
+        fn stop_and_wait(&self) -> LocalBoxFuture<'static, ()> {
+            self.player.stop_and_wait()
+        }
+        fn failed(&self, error: SdkError) {
+            self.player.failed(error);
+        }
+    }
+
+    /// A re-plan while the controller hands the player its first reader
+    /// gets the player a new one: the controller follows the playback
+    /// from the generation it loaded, not from when it began to listen.
+    #[test]
+    fn a_re_plan_while_the_first_reader_loads_is_followed() {
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let server = Arc::new(Server::default());
+        server.converted.store(true, SeqCst);
+        let playback = runtime.block_on(start(&server));
+        let main_loop = PlainLoop::default();
+        let player = Rc::new(Player::default());
+        let replan: Box<dyn FnOnce()> = Box::new({
+            let (runtime, playback) = (runtime.clone(), playback.clone());
+            move || {
+                runtime
+                    .block_on(playback.change_subtitle(
+                        Some(2),
+                        BitmapSubtitles::Auto,
+                        Duration::ZERO,
+                    ))
+                    .unwrap();
+            }
+        });
+        let driver = Rc::new(ReplannedWhileLoading {
+            player: player.clone(),
+            replan: RefCell::new(Some(replan)),
+        });
+        let _c = PlaybackController::new(playback, driver, main_loop.spawn(), None, true);
+        let loads = || {
+            player
+                .0
+                .borrow()
+                .iter()
+                .filter(|e| e.starts_with("load"))
+                .count()
+        };
+        let until = std::time::Instant::now() + Duration::from_millis(300);
+        main_loop.run_until(|| loads() == 2 || std::time::Instant::now() > until);
+        assert_eq!(
+            took(&player),
+            ["load:1:0:None", "play", "load:1:1:None", "play"]
+        );
+    }
+
     /// Scrubbing a converted stream: three seeks inside 250 ms are one
     /// restart, at the last, and a paused player stays paused.
     #[tokio::test(start_paused = true)]
@@ -839,6 +939,36 @@ mod tests {
                     .filter(|e| e.starts_with("load"))
                     .collect();
                 assert_eq!(loads.last().map(String::as_str), Some("load:1:2:None"));
+            })
+            .await;
+    }
+
+    /// A restart whose player is slow to stop, overtaken meanwhile by a
+    /// newer one, sends no seek: it would replace the newer encode on the
+    /// server, under the reader the player plays.
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_overtaken_while_the_player_stops_sends_no_seek() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let server = Arc::new(Server::default());
+                server.converted.store(true, SeqCst);
+                let player = Rc::new(Player::default());
+                player.1.borrow_mut().push(Duration::from_secs(1));
+                let c = PlaybackController::new(
+                    start(&server).await,
+                    player.clone(),
+                    local(),
+                    None,
+                    true,
+                );
+                took(&player);
+                // Sent at 250 ms; the player stops at 1250 ms.
+                c.seek_coalesced(Duration::from_secs(100));
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                // Sent at 550 ms, and done.
+                c.seek_coalesced(Duration::from_secs(200));
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                assert_eq!(*server.seeks.lock(), [200]);
             })
             .await;
     }
