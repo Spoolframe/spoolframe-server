@@ -4,7 +4,7 @@
 
 use spoolframe_media::sandbox::Tool;
 use spoolframe_types::{
-    MediaKind, Namespace, SubtitleSourceState, SubtitleSourceStatus, SubtitleSync,
+    LibraryId, MediaKind, Namespace, SubtitleSourceState, SubtitleSourceStatus, SubtitleSync,
 };
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -809,7 +809,10 @@ async fn a_restart_restores_the_tracks() {
         .download(&film(), "opensubtitles:101", &alice())
         .await
         .unwrap();
-    let stray = f.downloads.dir().join("cut-short.partial");
+    let stray = f
+        .downloads
+        .dir()
+        .join(format!("{}.partial", uuid::Uuid::new_v4().simple()));
     std::fs::write(&stray, b"half").unwrap();
 
     let prober = Arc::new(Prober::new(
@@ -2230,4 +2233,511 @@ async fn two_downloads_kept_at_once_are_both_the_file_s_tracks() {
     b.unwrap();
     assert_eq!(f.store.all_subtitle_downloads().await.unwrap().len(), 2);
     assert_eq!(f.subtitles().await.len(), own + 2, "both are tracks");
+}
+
+/// The film downloaded by Alice as `opensubtitles:103`, then moved to a
+/// library hidden from her: the fixture and the download's id.
+async fn hidden_after_download(test: &str) -> (Fixture, String, LibraryId) {
+    let f = fixture(test, 0).await;
+    f.answers_search().await;
+    f.serves(103, RUSSIAN.as_bytes().to_vec(), 19).await;
+    f.downloads
+        .search(&film(), None, &alice().actor)
+        .await
+        .unwrap();
+    let got = f
+        .downloads
+        .download(&film(), "opensubtitles:103", &alice())
+        .await
+        .unwrap();
+    let library = crate::test_support::music_library().id;
+    f.catalog.move_to(&film(), library.clone());
+    (f, got.subtitle.download.unwrap().id, library)
+}
+
+/// A search kept from before the item's library was hidden from its
+/// person is not served to them: its release names are the item's.
+#[tokio::test]
+async fn a_kept_search_of_a_hidden_item_is_not_served() {
+    let (f, _, hidden) = hidden_after_download("hidden-search").await;
+    let searched = crate::catalog::scope::within(
+        [hidden].into(),
+        f.downloads.search(&film(), None, &alice().actor),
+    )
+    .await;
+    assert!(
+        matches!(
+            searched,
+            Err(DownloadError::Catalog(CatalogError::NotServed(_)))
+        ),
+        "{searched:?}"
+    );
+}
+
+/// A download kept already is not handed to a person the item's library
+/// is hidden from.
+#[tokio::test]
+async fn a_kept_download_of_a_hidden_item_is_not_served() {
+    let (f, _, hidden) = hidden_after_download("hidden-download").await;
+    let got = crate::catalog::scope::within(
+        [hidden].into(),
+        f.downloads.download(&film(), "opensubtitles:103", &bob()),
+    )
+    .await;
+    assert!(
+        matches!(got, Err(DownloadError::Catalog(CatalogError::NotServed(_)))),
+        "{got:?}"
+    );
+}
+
+/// Its downloader no longer sees the item: the download, everyone's
+/// track, is not theirs to remove.
+#[tokio::test]
+async fn a_download_of_a_hidden_item_is_not_removed_by_its_downloader() {
+    let (f, download, hidden) = hidden_after_download("hidden-remove").await;
+    let _ = crate::catalog::scope::within(
+        [hidden].into(),
+        f.downloads.remove(&film(), &download, &alice().actor),
+    )
+    .await;
+    assert_eq!(f.store.all_subtitle_downloads().await.unwrap().len(), 1);
+}
+
+/// A restart removes only what the server writes in its downloads
+/// directory: a file of the operator's there stays.
+#[tokio::test]
+async fn a_restart_leaves_files_it_did_not_write() {
+    let f = fixture("restore-foreign", 0).await;
+    let theirs = f.downloads.dir().join("notes.txt");
+    std::fs::write(&theirs, b"the operator's").unwrap();
+    f.downloads.restore().await.unwrap();
+    assert!(theirs.exists());
+}
+
+/// Alice's download of `opensubtitles:101`, its file then lost, as a
+/// backup restored without the downloads leaves it; and the server
+/// started again on that, its downloads restored.
+async fn restarted_without_the_file(test: &str) -> (Fixture, SubtitleDownloads, Arc<Prober>) {
+    let f = fixture(test, 0).await;
+    f.answers_search().await;
+    f.serves(101, RUSSIAN.as_bytes().to_vec(), 5).await;
+    f.downloads
+        .search(&film(), None, &alice().actor)
+        .await
+        .unwrap();
+    f.downloads
+        .download(&film(), "opensubtitles:101", &alice())
+        .await
+        .unwrap();
+    for entry in std::fs::read_dir(f.downloads.dir()).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    let prober = Arc::new(Prober::new(
+        Tool::unconfined(fake_ffprobe(f._tmp.path(), "mkv-forced-subs.json")),
+        Duration::from_secs(10),
+    ));
+    let restarted = SubtitleDownloads::new(
+        f.store.clone(),
+        f.catalog.clone(),
+        prober.clone(),
+        f.timings.clone(),
+        f.downloads.dir().to_owned(),
+        settings(&f.site, 0),
+    )
+    .unwrap();
+    restarted.restore().await.unwrap();
+    (f, restarted, prober)
+}
+
+/// A download whose file is gone is not a track after a restart: playing
+/// it could not open it.
+#[tokio::test]
+async fn a_download_whose_file_is_gone_is_not_restored_as_a_track() {
+    let (f, _restarted, prober) = restarted_without_the_file("restore-lost").await;
+    let own = f.subtitles().await.len() - 1;
+    assert_eq!(
+        prober.describe(&f.media).await.unwrap().subtitles.len(),
+        own
+    );
+}
+
+/// A download whose file is gone is downloaded again when asked for, not
+/// answered with the lost one.
+#[tokio::test]
+async fn a_download_whose_file_is_gone_is_downloaded_again() {
+    let (f, restarted, _) = restarted_without_the_file("restore-again").await;
+    restarted
+        .search(&film(), None, &alice().actor)
+        .await
+        .unwrap();
+    let _ = restarted
+        .download(&film(), "opensubtitles:101", &alice())
+        .await;
+    assert_eq!(f.site_calls("/api/v1/download").await, 2);
+}
+
+/// Review of 0.21.3: the downloads' volume not mounted at a start, its
+/// mount point an empty directory: every file is missing. Their records
+/// are kept, not given as tracks, so nothing is lost when the volume is
+/// back.
+#[tokio::test]
+async fn a_start_with_every_file_missing_forgets_nothing() {
+    let f = fixture("restore-unmounted", 0).await;
+    f.answers_search().await;
+    f.serves(101, RUSSIAN.as_bytes().to_vec(), 5).await;
+    f.serves(103, RUSSIAN.as_bytes().to_vec(), 19).await;
+    let own = f.subtitles().await.len();
+    f.downloads
+        .search(&film(), None, &alice().actor)
+        .await
+        .unwrap();
+    for result in ["opensubtitles:101", "opensubtitles:103"] {
+        f.downloads
+            .download(&film(), result, &alice())
+            .await
+            .unwrap();
+    }
+    let mounted = f.downloads.dir().with_extension("mounted");
+    std::fs::rename(f.downloads.dir(), &mounted).unwrap();
+    let prober = Arc::new(Prober::new(
+        Tool::unconfined(fake_ffprobe(f._tmp.path(), "mkv-forced-subs.json")),
+        Duration::from_secs(10),
+    ));
+    let restarted = SubtitleDownloads::new(
+        f.store.clone(),
+        f.catalog.clone(),
+        prober.clone(),
+        f.timings.clone(),
+        f.downloads.dir().to_owned(),
+        settings(&f.site, 0),
+    )
+    .unwrap();
+    assert_eq!(restarted.restore().await.unwrap(), 0);
+    assert_eq!(f.store.all_subtitle_downloads().await.unwrap().len(), 2);
+    assert_eq!(
+        prober.describe(&f.media).await.unwrap().subtitles.len(),
+        own
+    );
+    // The volume back: both are tracks again, their files kept.
+    std::fs::remove_dir(f.downloads.dir()).unwrap();
+    std::fs::rename(&mounted, f.downloads.dir()).unwrap();
+    assert_eq!(restarted.restore().await.unwrap(), 2);
+    assert_eq!(
+        prober.describe(&f.media).await.unwrap().subtitles.len(),
+        own + 2
+    );
+}
+
+/// Review of 0.21.3: a start removes only files named as the server
+/// names a download, a UUIDv4: a file an operator named by its MD5 (32
+/// hex digits too) stays.
+#[tokio::test]
+async fn a_restart_leaves_a_checksum_named_subtitle() {
+    let f = fixture("restore-checksum", 0).await;
+    let theirs = f
+        .downloads
+        .dir()
+        .join("d41d8cd98f00b204e9800998ecf8427e.srt");
+    std::fs::write(&theirs, b"the operator's").unwrap();
+    let stray = f
+        .downloads
+        .dir()
+        .join(format!("{}.srt", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&stray, b"cut short").unwrap();
+    f.downloads.restore().await.unwrap();
+    assert!(theirs.exists());
+    assert!(!stray.exists());
+}
+
+/// Review of 0.21.3: an item gone from the catalog no longer keeps an
+/// admin from removing its download (the admin API runs in no person's
+/// scope).
+#[tokio::test]
+async fn an_admin_removes_a_download_of_an_item_gone_from_the_catalog() {
+    let (f, download, _) = hidden_after_download("gone-admin-remove").await;
+    f.catalog.remove(&film());
+    f.downloads
+        .remove(&film(), &download, &root().actor)
+        .await
+        .unwrap();
+    assert!(f.store.all_subtitle_downloads().await.unwrap().is_empty());
+}
+
+/// Review of 0.21.3: its downloader, with some source hidden from them,
+/// removes a download of an item the whole catalog no longer has: hidden
+/// from nobody.
+#[tokio::test]
+async fn a_downloader_removes_a_download_of_an_item_gone_from_the_catalog() {
+    let (f, download, _) = hidden_after_download("gone-own-remove").await;
+    f.catalog.remove(&film());
+    let other: LibraryId = "plex:99".parse().unwrap();
+    crate::catalog::scope::within(
+        [other].into(),
+        f.downloads.remove(&film(), &download, &alice().actor),
+    )
+    .await
+    .unwrap();
+    assert!(f.store.all_subtitle_downloads().await.unwrap().is_empty());
+}
+
+/// A backup restored without its downloads: every row's file is missing,
+/// so the start holds the rows ([`a_start_with_every_file_missing_forgets_nothing`]).
+/// Asked for again, a held download is downloaded again, its row replaced
+/// by the new one, not answered with the file that is gone.
+#[tokio::test]
+async fn a_held_download_whose_file_is_missing_is_downloaded_again() {
+    let f = fixture("restore-held-again", 0).await;
+    f.answers_search().await;
+    f.serves(101, RUSSIAN.as_bytes().to_vec(), 5).await;
+    f.serves(103, RUSSIAN.as_bytes().to_vec(), 19).await;
+    f.downloads
+        .search(&film(), None, &alice().actor)
+        .await
+        .unwrap();
+    for result in ["opensubtitles:101", "opensubtitles:103"] {
+        f.downloads
+            .download(&film(), result, &alice())
+            .await
+            .unwrap();
+    }
+    for entry in std::fs::read_dir(f.downloads.dir()).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    let restarted = SubtitleDownloads::new(
+        f.store.clone(),
+        f.catalog.clone(),
+        f.prober.clone(),
+        f.timings.clone(),
+        f.downloads.dir().to_owned(),
+        settings(&f.site, 0),
+    )
+    .unwrap();
+    assert_eq!(restarted.restore().await.unwrap(), 0);
+    assert_eq!(f.store.all_subtitle_downloads().await.unwrap().len(), 2);
+    restarted
+        .search(&film(), None, &alice().actor)
+        .await
+        .unwrap();
+    restarted
+        .download(&film(), "opensubtitles:101", &alice())
+        .await
+        .unwrap();
+    assert_eq!(f.site_calls("/api/v1/download").await, 3);
+    let rows = f.store.all_subtitle_downloads().await.unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let again = rows.iter().find(|r| r.file_id == "101").unwrap();
+    assert!(file_of(restarted.dir(), again).exists());
+}
+
+/// Review of 0.21.3: one download, its volume not mounted at a start.
+/// Its row is held, not forgotten, so the start after the volume is
+/// back neither sweeps its file nor loses its track.
+#[tokio::test]
+async fn a_single_download_survives_a_start_without_its_volume() {
+    let f = fixture("restore-unmounted-one", 0).await;
+    f.answers_search().await;
+    f.serves(101, RUSSIAN.as_bytes().to_vec(), 5).await;
+    let own = f.subtitles().await.len();
+    f.downloads
+        .search(&film(), None, &alice().actor)
+        .await
+        .unwrap();
+    f.downloads
+        .download(&film(), "opensubtitles:101", &alice())
+        .await
+        .unwrap();
+    let mounted = f.downloads.dir().with_extension("mounted");
+    std::fs::rename(f.downloads.dir(), &mounted).unwrap();
+    let prober = Arc::new(Prober::new(
+        Tool::unconfined(fake_ffprobe(f._tmp.path(), "mkv-forced-subs.json")),
+        Duration::from_secs(10),
+    ));
+    let restarted = SubtitleDownloads::new(
+        f.store.clone(),
+        f.catalog.clone(),
+        prober.clone(),
+        f.timings.clone(),
+        f.downloads.dir().to_owned(),
+        settings(&f.site, 0),
+    )
+    .unwrap();
+    assert_eq!(restarted.restore().await.unwrap(), 0);
+    assert_eq!(f.store.all_subtitle_downloads().await.unwrap().len(), 1);
+    std::fs::remove_dir(f.downloads.dir()).unwrap();
+    std::fs::rename(&mounted, f.downloads.dir()).unwrap();
+    assert_eq!(restarted.restore().await.unwrap(), 1);
+    assert_eq!(std::fs::read_dir(f.downloads.dir()).unwrap().count(), 1);
+    assert_eq!(
+        prober.describe(&f.media).await.unwrap().subtitles.len(),
+        own + 1
+    );
+}
+
+/// Two downloads of the film, both files gone (a backup restored
+/// without them), the server started again on that: both rows held.
+async fn two_held(test: &str) -> (Fixture, SubtitleDownloads, Arc<Prober>, usize) {
+    let f = fixture(test, 0).await;
+    f.answers_search().await;
+    f.serves(101, RUSSIAN.as_bytes().to_vec(), 5).await;
+    f.serves(103, RUSSIAN.as_bytes().to_vec(), 19).await;
+    let own = f.subtitles().await.len();
+    f.downloads
+        .search(&film(), None, &alice().actor)
+        .await
+        .unwrap();
+    for result in ["opensubtitles:101", "opensubtitles:103"] {
+        f.downloads
+            .download(&film(), result, &alice())
+            .await
+            .unwrap();
+    }
+    for entry in std::fs::read_dir(f.downloads.dir()).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    let prober = Arc::new(Prober::new(
+        Tool::unconfined(fake_ffprobe(f._tmp.path(), "mkv-forced-subs.json")),
+        Duration::from_secs(10),
+    ));
+    let restarted = SubtitleDownloads::new(
+        f.store.clone(),
+        f.catalog.clone(),
+        prober.clone(),
+        f.timings.clone(),
+        f.downloads.dir().to_owned(),
+        settings(&f.site, 0),
+    )
+    .unwrap();
+    assert_eq!(restarted.restore().await.unwrap(), 0);
+    (f, restarted, prober, own)
+}
+
+/// Review of 0.21.3: a held download, its file gone, is not offered as
+/// downloaded, so the web UI's Download button downloads it again.
+#[tokio::test]
+async fn a_held_download_is_not_offered_as_downloaded() {
+    let (_f, restarted, _, _) = two_held("held-not-downloaded").await;
+    let found = restarted
+        .search(&film(), None, &alice().actor)
+        .await
+        .unwrap();
+    let held: Vec<_> = found
+        .results
+        .iter()
+        .filter(|r| ["opensubtitles:101", "opensubtitles:103"].contains(&r.id.as_str()))
+        .collect();
+    assert_eq!(held.len(), 2);
+    assert!(held.iter().all(|r| !r.downloaded), "{held:?}");
+}
+
+/// Review of 0.21.3: downloading one held download again gives the film
+/// that one track, not its held sibling whose file is still gone.
+#[tokio::test]
+async fn replacing_a_held_download_gives_no_track_of_its_held_sibling() {
+    let (f, restarted, prober, own) = two_held("held-sibling").await;
+    restarted
+        .search(&film(), None, &alice().actor)
+        .await
+        .unwrap();
+    restarted
+        .download(&film(), "opensubtitles:101", &alice())
+        .await
+        .unwrap();
+    assert_eq!(
+        prober.describe(&f.media).await.unwrap().subtitles.len(),
+        own + 1
+    );
+}
+
+/// Two downloads of the film, their volume then not mounted (moved to
+/// the path returned) and the server started again on that: both rows
+/// held, the downloads directory an empty one `new` made.
+async fn two_unmounted(test: &str) -> (Fixture, Arc<Prober>, usize, PathBuf) {
+    let f = fixture(test, 0).await;
+    f.answers_search().await;
+    f.serves(101, RUSSIAN.as_bytes().to_vec(), 5).await;
+    f.serves(103, RUSSIAN.as_bytes().to_vec(), 19).await;
+    let own = f.subtitles().await.len();
+    f.downloads
+        .search(&film(), None, &alice().actor)
+        .await
+        .unwrap();
+    for result in ["opensubtitles:101", "opensubtitles:103"] {
+        f.downloads
+            .download(&film(), result, &alice())
+            .await
+            .unwrap();
+    }
+    let mounted = f.downloads.dir().with_extension("mounted");
+    std::fs::rename(f.downloads.dir(), &mounted).unwrap();
+    let prober = Arc::new(Prober::new(
+        Tool::unconfined(fake_ffprobe(f._tmp.path(), "mkv-forced-subs.json")),
+        Duration::from_secs(10),
+    ));
+    (f, prober, own, mounted)
+}
+
+fn started(f: &Fixture, prober: &Arc<Prober>) -> SubtitleDownloads {
+    SubtitleDownloads::new(
+        f.store.clone(),
+        f.catalog.clone(),
+        prober.clone(),
+        f.timings.clone(),
+        f.downloads.dir().to_owned(),
+        settings(&f.site, 0),
+    )
+    .unwrap()
+}
+
+/// Review of 0.21.3: a held download downloaded again while its volume
+/// is not mounted. The original is not lost once the volume is back:
+/// the new file keeps the original's name, which the row still names.
+#[tokio::test]
+async fn downloading_a_held_one_again_while_unmounted_loses_nothing() {
+    let (f, prober, _, mounted) = two_unmounted("held-again-unmounted").await;
+    let restarted = started(&f, &prober);
+    assert_eq!(restarted.restore().await.unwrap(), 0);
+    restarted
+        .search(&film(), None, &alice().actor)
+        .await
+        .unwrap();
+    restarted
+        .download(&film(), "opensubtitles:101", &alice())
+        .await
+        .unwrap();
+    // The volume mounted over the directory the new file went into.
+    std::fs::rename(
+        f.downloads.dir(),
+        f.downloads.dir().with_extension("shadowed"),
+    )
+    .unwrap();
+    std::fs::rename(&mounted, f.downloads.dir()).unwrap();
+    let again = started(&f, &prober);
+    assert_eq!(again.restore().await.unwrap(), 2);
+    assert_eq!(std::fs::read_dir(f.downloads.dir()).unwrap().count(), 2);
+}
+
+/// Review of 0.21.3: the volume mounted while the server runs. A held
+/// download whose file is back is a track again before a search shows
+/// it as downloaded.
+#[tokio::test]
+async fn a_held_download_whose_file_is_back_is_a_track_again() {
+    let (f, prober, own, mounted) = two_unmounted("held-back").await;
+    let restarted = started(&f, &prober);
+    assert_eq!(restarted.restore().await.unwrap(), 0);
+    std::fs::remove_dir(f.downloads.dir()).unwrap();
+    std::fs::rename(&mounted, f.downloads.dir()).unwrap();
+    let found = restarted
+        .search(&film(), None, &alice().actor)
+        .await
+        .unwrap();
+    assert!(
+        found
+            .results
+            .iter()
+            .any(|r| r.id == "opensubtitles:101" && r.downloaded)
+    );
+    assert_eq!(
+        prober.describe(&f.media).await.unwrap().subtitles.len(),
+        own + 2
+    );
 }

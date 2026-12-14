@@ -341,3 +341,42 @@ fn the_built_in_key_decodes_to_a_key() {
     // Not the scrambled bytes read as text.
     assert_ne!(key.as_bytes(), SCRAMBLED_KEY);
 }
+
+/// An answer of one entry with many files and long names.
+fn crowded_answer() -> Vec<u8> {
+    let files: Vec<_> = (0..2_000)
+        .map(|n| serde_json::json!({ "file_id": n, "file_name": "f".repeat(1_000) }))
+        .collect();
+    serde_json::to_vec(&serde_json::json!({ "data": [{ "attributes": {
+        "language": "e".repeat(1_000),
+        "release": "r".repeat(10_000),
+        "files": files,
+    } }] }))
+    .unwrap()
+}
+
+/// However many files an answer lists, a search yields a bounded number
+/// of results.
+#[test]
+fn a_search_yields_a_bounded_number_of_results() {
+    let found = read_search(&crowded_answer()).unwrap();
+    assert!(found.len() <= MAX_FOUND, "{}", found.len());
+}
+
+/// However long the site's names are, each result keeps a bounded part
+/// of them.
+#[test]
+fn a_search_result_s_names_are_bounded() {
+    let found = read_search(&crowded_answer()).unwrap();
+    let longest = found
+        .iter()
+        .map(|f| {
+            f.release
+                .len()
+                .max(f.language.len())
+                .max(f.file_name.as_deref().map_or(0, str::len))
+        })
+        .max()
+        .unwrap();
+    assert!(longest <= MAX_NAME, "{longest}");
+}

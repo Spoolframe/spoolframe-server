@@ -29,6 +29,14 @@ pub const MIN_INTERVAL: Duration = Duration::from_millis(250);
 /// 100 KB.
 const MAX_JSON: usize = 4 << 20;
 
+/// The most results one search answer yields: a page is some 50 entries
+/// of a file or a few each.
+const MAX_FOUND: usize = 500;
+
+/// The most of a release's, a language's or a file's name kept, in bytes;
+/// a kept download's release is cut there too.
+const MAX_NAME: usize = 300;
+
 /// How long a sign-in's token is used: the site's last a day.
 const TOKEN_LIFE: Duration = Duration::from_secs(23 * 60 * 60);
 
@@ -460,21 +468,24 @@ fn moved_api(api: &url::Url, host: &str) -> Option<url::Url> {
         .then_some(moved)
 }
 
-/// The search answer's files, one result each.
+/// The search answer's files, one result each: at most [`MAX_FOUND`], each
+/// name at most [`MAX_NAME`] long.
 fn read_search(body: &[u8]) -> Result<Vec<Found>, SiteError> {
     let answer: SearchAnswer =
         serde_json::from_slice(body).map_err(|e| SiteError::Unreadable(e.to_string()))?;
     let mut found = Vec::new();
     for entry in answer.data {
         let a = entry.attributes;
-        let Some(language) = a.language.filter(|l| !l.is_empty()) else {
+        let Some(language) = a.language.filter(|l| !l.is_empty()).map(bounded) else {
             continue;
         };
-        for file in &a.files {
+        let release = bounded(a.release.unwrap_or_default());
+        let room = MAX_FOUND - found.len();
+        for file in a.files.into_iter().take(room) {
             found.push(Found {
                 file_id: file.file_id,
-                file_name: file.file_name.clone(),
-                release: a.release.clone().unwrap_or_default(),
+                file_name: file.file_name.map(bounded),
+                release: release.clone(),
                 language: language.clone(),
                 fps: a.fps.filter(|f| f.is_finite() && *f > 0.0),
                 downloads: a.download_count.unwrap_or(0),
@@ -490,8 +501,20 @@ fn read_search(body: &[u8]) -> Result<Vec<Found>, SiteError> {
                 hash_match: a.moviehash_match.unwrap_or(false),
             });
         }
+        if found.len() == MAX_FOUND {
+            break;
+        }
     }
     Ok(found)
+}
+
+/// `text` cut to at most [`MAX_NAME`] bytes, at a character's end.
+fn bounded(mut text: String) -> String {
+    if text.len() > MAX_NAME {
+        let end = text.floor_char_boundary(MAX_NAME);
+        text.truncate(end);
+    }
+    text
 }
 
 /// `2022-04-08T13:03:16.000Z` (the site's UTC times) as Unix seconds.

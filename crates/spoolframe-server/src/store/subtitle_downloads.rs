@@ -164,7 +164,24 @@ impl Store {
         &self,
         download: &DownloadRow,
     ) -> Result<Vec<DownloadRow>, StoreError> {
+        self.replace_subtitle_download(download, None).await
+    }
+
+    /// [`Store::put_subtitle_download`], download `replacing` removed in
+    /// the same transaction: a row whose file was lost, downloaded again
+    /// (under the same id). The old row stays until the new one is kept.
+    pub async fn replace_subtitle_download(
+        &self,
+        download: &DownloadRow,
+        replacing: Option<&str>,
+    ) -> Result<Vec<DownloadRow>, StoreError> {
         let mut tx = self.pool.begin().await?;
+        if let Some(old) = replacing {
+            sqlx::query("DELETE FROM subtitle_downloads WHERE id = ?1")
+                .bind(old)
+                .execute(&mut *tx)
+                .await?;
+        }
         sqlx::query(concat!(
             "INSERT INTO subtitle_downloads (",
             columns!(),

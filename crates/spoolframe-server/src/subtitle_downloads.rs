@@ -656,6 +656,10 @@ pub struct SubtitleDownloads {
     /// in the order they were made, so the last one's list is what it
     /// has.
     files: crate::keyed_locks::KeyedLocks,
+    /// Downloads a start held, their file gone ([`Self::hold_lost`]): not
+    /// given as tracks until their file is seen again
+    /// ([`Self::give_back`]).
+    held: Mutex<HashSet<String>>,
     /// The downloads a site spent that are not kept as rows yet, by
     /// downloader: counted against its day as the rows are.
     spent: Arc<Spent>,
@@ -754,6 +758,8 @@ struct Finishing {
     dir: PathBuf,
     media: PathBuf,
     row: DownloadRow,
+    /// The row this one replaces: the same result, its file lost.
+    replacing: Option<String>,
     bytes: Vec<u8>,
     limit: crate::keyed_locks::Guard,
     /// The media file's downloads' hold ([`SubtitleDownloads::files`]),
@@ -778,6 +784,7 @@ async fn finish(finishing: Finishing) -> Result<(), DownloadError> {
         dir,
         media,
         row,
+        replacing,
         bytes,
         limit,
         file_hold,
@@ -796,7 +803,9 @@ async fn finish(finishing: Finishing) -> Result<(), DownloadError> {
         write_into_place(&file, &bytes).await?;
         #[cfg(any(test, feature = "test-support"))]
         holds.recording.wait().await;
-        of_file = store.put_subtitle_download(&row).await?;
+        of_file = store
+            .replace_subtitle_download(&row, replacing.as_deref())
+            .await?;
         #[cfg(any(test, feature = "test-support"))]
         holds.recorded.wait().await;
         Ok::<(), DownloadError>(())
@@ -850,21 +859,63 @@ async fn finish(finishing: Finishing) -> Result<(), DownloadError> {
     }
     // Counted by its row from now on, the limit still held.
     spent.kept(&row.downloaded_by, &row.id);
-    give(&prober, &dir, &media, &of_file);
+    give(&prober, &dir, &media, of_file).await;
     Ok(())
 }
 
 /// Give the media file at `media` `rows`, its downloads as the write that
 /// left them read them, under the file's hold: the last write's are what
-/// it has.
-fn give(prober: &Prober, dir: &Path, media: &Path, rows: &[DownloadRow]) {
-    let streams = rows.iter().map(|r| stream(dir, r)).collect();
+/// it has. A held row, its file gone, is left out, as a start leaves it
+/// out ([`SubtitleDownloads::restore`]): a track that cannot be opened.
+async fn give(prober: &Prober, dir: &Path, media: &Path, rows: Vec<DownloadRow>) {
+    let (present, _held) = with_files(dir, rows).await;
+    let streams = present.iter().map(|r| stream(dir, r)).collect();
     prober.set_added_subtitles(media, streams);
+}
+
+/// `rows` split into those whose file is there, or cannot be told about,
+/// and those whose file is plainly gone.
+async fn with_files(dir: &Path, rows: Vec<DownloadRow>) -> (Vec<DownloadRow>, Vec<DownloadRow>) {
+    let mut present = Vec::with_capacity(rows.len());
+    let mut gone = Vec::new();
+    for row in rows {
+        if matches!(tokio::fs::try_exists(file_of(dir, &row)).await, Ok(false)) {
+            gone.push(row);
+        } else {
+            present.push(row);
+        }
+    }
+    (present, gone)
 }
 
 fn file_of(dir: &Path, row: &DownloadRow) -> PathBuf {
     // The extension is one of three the server wrote; the id its own.
     dir.join(format!("{}.{}", row.id, row.format))
+}
+
+/// Whether `path` is named as the server names a download's file
+/// ([`file_of`]) or one being written ([`write_into_place`]): a download
+/// id, 32 hex digits, and a subtitle's extension or `partial`.
+fn is_download_file(path: &Path) -> bool {
+    let (Some(stem), Some(extension)) = (
+        path.file_stem().and_then(|s| s.to_str()),
+        path.extension().and_then(|e| e.to_str()),
+    ) else {
+        return false;
+    };
+    download_id(stem) && matches!(extension, "srt" | "ass" | "vtt" | "partial")
+}
+
+/// Whether `stem` is an id the server gives a download: a UUIDv4 as 32
+/// lowercase hex digits (`Uuid::new_v4().simple()`), its version digit
+/// `4` and its variant digit `8` to `b`. A name of 32 hex digits
+/// otherwise (a checksum an operator named a file by) is not one.
+fn download_id(stem: &str) -> bool {
+    let bytes = stem.as_bytes();
+    bytes.len() == 32
+        && bytes.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && bytes[12] == b'4'
+        && matches!(bytes[16], b'8' | b'9' | b'a' | b'b')
 }
 
 /// `row`'s track, as the media file lists it: titled by its site.
@@ -893,6 +944,14 @@ fn stream(dir: &Path, row: &DownloadRow) -> SubtitleStream {
         default: false,
         role,
     }
+}
+
+/// What [`SubtitleDownloads::hold_lost`] found.
+struct Restored {
+    /// Rows whose file is there, or cannot be told about.
+    present: Vec<DownloadRow>,
+    /// Rows whose file is gone, kept: their volume may not be mounted.
+    held: Vec<DownloadRow>,
 }
 
 impl std::fmt::Debug for SubtitleDownloads {
@@ -927,6 +986,7 @@ impl SubtitleDownloads {
             files: Default::default(),
             spent: Arc::default(),
             pair_searches: Mutex::new(HashMap::new()),
+            held: Mutex::default(),
             #[cfg(any(test, feature = "test-support"))]
             holds: Arc::default(),
         };
@@ -987,31 +1047,67 @@ impl SubtitleDownloads {
         Ok(live)
     }
 
-    /// Give each media file its downloads, as the server starts; files in
-    /// the directory no download names (a download cut short by a stop)
-    /// are removed.
+    /// Give each media file its downloads, as the server starts; files the
+    /// server wrote in the directory that no download names (a download
+    /// cut short by a stop) are removed. Anything else there is left: the
+    /// directory may be one the operator put elsewhere, among their own
+    /// files.
     pub async fn restore(&self) -> Result<usize, DownloadError> {
-        let rows = self.store.all_subtitle_downloads().await?;
+        let Restored { present, held } = self
+            .hold_lost(self.store.all_subtitle_downloads().await?)
+            .await;
+        *self.held.lock() = held.iter().map(|r| r.id.clone()).collect();
         let mut by_file: HashMap<&str, Vec<&DownloadRow>> = HashMap::new();
-        for row in &rows {
+        for row in &present {
             by_file.entry(&row.media_path).or_default().push(row);
         }
         for (media, rows) in &by_file {
             let streams = rows.iter().map(|r| stream(&self.dir, r)).collect();
             self.prober.set_added_subtitles(Path::new(media), streams);
         }
-        let named: HashSet<PathBuf> = rows.iter().map(|r| file_of(&self.dir, r)).collect();
+        // A held row's file is still the record's: kept for when its
+        // volume is back.
+        let named: HashSet<PathBuf> = present
+            .iter()
+            .chain(&held)
+            .map(|r| file_of(&self.dir, r))
+            .collect();
         let mut entries = tokio::fs::read_dir(&self.dir)
             .await
             .map_err(|e| DownloadError::Io(e.to_string()))?;
         while let Ok(Some(entry)) = entries.next_entry().await {
             let path = entry.path();
-            if !named.contains(&path) {
+            // Not followed: a link is never the server's.
+            let is_file = entry.file_type().await.is_ok_and(|t| t.is_file());
+            if is_file && is_download_file(&path) && !named.contains(&path) {
                 tracing::info!(file = %path.display(), "removing a subtitle download no record names");
                 let _ = tokio::fs::remove_file(&path).await;
             }
         }
-        Ok(rows.len())
+        Ok(present.len())
+    }
+
+    /// `rows` split by whether their file is there. None is forgotten: a
+    /// file missing at a start may be on a volume not mounted yet, its
+    /// mount point an empty directory `new` made `downloaded` in, and a
+    /// row forgotten then would have its file swept as no record's once
+    /// the volume is back. A held row is not given as a track (its file
+    /// cannot be opened), is not offered as downloaded, and is replaced
+    /// when its result is downloaded again (`download_by`); an admin may
+    /// remove it. One whose file cannot be told about is present.
+    async fn hold_lost(&self, rows: Vec<DownloadRow>) -> Restored {
+        let (present, held) = with_files(&self.dir, rows).await;
+        if !held.is_empty() {
+            tracing::warn!(
+                dir = %self.dir.display(),
+                held = held.len(),
+                present = present.len(),
+                "some downloaded subtitles' files are not in the directory: their records are \
+                 kept, as its volume may not be mounted. Each is downloaded again when asked for; \
+                 an admin can remove them"
+            );
+        }
+        Restored { present, held }
     }
 
     /// Search every site that is on for item `id`'s subtitles in
@@ -1058,6 +1154,7 @@ impl SubtitleDownloads {
         pair: Option<(&str, u32)>,
     ) -> Result<SubtitleSearch, DownloadError> {
         let asked = language.map(language_code).transpose()?;
+        self.check_visible(id).await?;
         if let Some((key, budget)) = pair {
             let asks_a_site = live.sites.iter().any(|(_, settings)| {
                 let languages = match &asked {
@@ -1149,13 +1246,17 @@ impl SubtitleDownloads {
             .await?
             .into_iter()
             .collect();
-        let downloaded: HashSet<(String, String)> = self
-            .store
-            .subtitle_downloads(&id.to_string())
-            .await?
-            .into_iter()
-            .map(|r| (r.source, r.file_id))
-            .collect();
+        // A held row, its file gone, is not downloaded: offered again, so
+        // downloading it replaces the row (`download_by`).
+        let (kept, _held) = with_files(
+            &self.dir,
+            self.store.subtitle_downloads(&id.to_string()).await?,
+        )
+        .await;
+        // Shown as downloaded only once it is a track again.
+        self.give_back(&kept).await?;
+        let downloaded: HashSet<(String, String)> =
+            kept.into_iter().map(|r| (r.source, r.file_id)).collect();
         let mut results: Vec<SubtitleResult> = offers
             .iter()
             .map(|offer| {
@@ -1279,6 +1380,67 @@ impl SubtitleDownloads {
             .find_map(|(_, k)| k.found.iter().find(|f| f.site_id == site_id).cloned())
     }
 
+    /// Whether item `id` is served to the request this runs in: refused,
+    /// as the item itself is, to a person whose library holding it is
+    /// hidden from them (P9-12). A search kept, a download kept and a
+    /// removal read nothing of the item otherwise. The catalog keeps the
+    /// item's reply, so a search that asks a site reads it once.
+    async fn check_visible(&self, id: &MediaId) -> Result<(), DownloadError> {
+        self.catalog.item(id).await?;
+        Ok(())
+    }
+
+    /// Give a media file its tracks again when a held download of `rows`,
+    /// their files there, has its file back (a volume mounted while the
+    /// server runs): its row was left out of the tracks at the start.
+    async fn give_back(&self, rows: &[DownloadRow]) -> Result<(), DownloadError> {
+        let back: Vec<&DownloadRow> = {
+            let held = self.held.lock();
+            rows.iter().filter(|r| held.contains(&r.id)).collect()
+        };
+        let media: HashSet<&str> = back.iter().map(|r| r.media_path.as_str()).collect();
+        for media in media {
+            let _hold = self.files.lock(media).await;
+            let of_file = self.store.subtitle_downloads_of_file(media).await?;
+            give(&self.prober, &self.dir, Path::new(media), of_file).await;
+        }
+        let mut held = self.held.lock();
+        for row in back {
+            held.remove(&row.id);
+        }
+        Ok(())
+    }
+
+    /// Whether a download of item `id` may be removed in the request this
+    /// runs in, as far as the item's sources go. Only a person with
+    /// sources hidden from them is asked about (P9-12): an admin's
+    /// removal, or one of a person who sees everything, needs nothing of
+    /// the catalog, so an item gone from it, or Plex not answering, never
+    /// keeps a download that is not wanted. An item the whole catalog no
+    /// longer has is hidden from nobody: its downloader or an admin may
+    /// remove what was downloaded for it. One the whole catalog has but
+    /// they are not served is refused, as is any error that leaves that
+    /// unknown.
+    async fn check_removable(&self, id: &MediaId) -> Result<(), DownloadError> {
+        let scoped = crate::catalog::scope::hidden_now().is_some()
+            || crate::catalog::scope::serves_nothing();
+        if !scoped {
+            return Ok(());
+        }
+        match self.catalog.item(id).await {
+            Ok(_) => Ok(()),
+            Err(CatalogError::NotFound(_)) => {
+                match crate::catalog::scope::whole(self.catalog.item(id)).await {
+                    Err(CatalogError::NotFound(_)) => Ok(()),
+                    // Theirs to see no longer: as not found to them.
+                    Ok(_) => Err(CatalogError::NotFound(id.to_string()).into()),
+                    Err(e) => Err(e.into()),
+                }
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Item `id` as the sites are asked about it: its ids and its media
     /// file; an episode's show's ids are read later, by a site that needs
     /// them.
@@ -1374,17 +1536,34 @@ impl SubtitleDownloads {
         else {
             return Err(not_offered());
         };
+        self.check_visible(id).await?;
         // The downloader's limit, held from its check to its count; then
         // the site's, one download at a time.
         let held_limit = self.limits.lock(&who.key).await;
         let _one = site.downloading.lock().await;
         let principal = who.key.clone();
         let limit = who.limit(&live);
-        if let Some(row) = self
+        let kept = self
             .store
             .subtitle_download_of(&id.to_string(), source.id(), site_id)
-            .await?
-        {
+            .await?;
+        // Kept, but its file gone (a backup restored without the files,
+        // whose rows a start held): downloaded again below, as a new one,
+        // its row replacing this one once kept. Not if the file cannot be
+        // told about: that answers with the row, as before.
+        let (kept, lost) = match kept {
+            Some(row)
+                if matches!(
+                    tokio::fs::try_exists(file_of(&self.dir, &row)).await,
+                    Ok(false)
+                ) =>
+            {
+                (None, Some(row))
+            }
+            kept => (kept, None),
+        };
+        if let Some(row) = kept {
+            self.give_back(std::slice::from_ref(&row)).await?;
             // Kept already: the site is not asked, and a user here is not
             // counted. A pair's is, under its limit: its server counts it
             // under its user, as it cannot tell it from a new one, and the
@@ -1414,8 +1593,16 @@ impl SubtitleDownloads {
         }
         let media = self.catalog.media_path(id).await?;
         // The row's id, chosen before the site is asked: what the download
-        // is counted as until its row is written.
-        let download_id = uuid::Uuid::new_v4().simple().to_string();
+        // is counted as until its row is written. A held row's own, when it
+        // is downloaded again: its file keeps its name. Its volume may only
+        // be not mounted; the new file is then written beneath the mount
+        // point, and once the volume is back the original is there under
+        // the same name, which the row still names, so nothing is lost or
+        // swept. Its timing stays too: the file is the same result's.
+        let download_id = lost.as_ref().map_or_else(
+            || uuid::Uuid::new_v4().simple().to_string(),
+            |r| r.id.clone(),
+        );
         let (got, account_remaining) = match &site.client {
             Client::OpenSubtitles(client) => {
                 let file_id = offer.fetch.parse().map_err(|_| not_offered())?;
@@ -1519,6 +1706,7 @@ impl SubtitleDownloads {
             dir: self.dir.clone(),
             media: media.clone(),
             row: row.clone(),
+            replacing: lost.as_ref().map(|r| r.id.clone()),
             bytes: kept.bytes,
             limit: held_limit,
             file_hold,
@@ -1529,6 +1717,9 @@ impl SubtitleDownloads {
         tokio::spawn(finish(finishing))
             .await
             .map_err(|e| DownloadError::Io(format!("the subtitle was not kept: {e}")))??;
+        if let Some(lost) = &lost {
+            self.held.lock().remove(&lost.id);
+        }
         tracing::info!(
             %id,
             %source,
@@ -1797,6 +1988,7 @@ impl SubtitleDownloads {
         principal: &str,
         admin: bool,
     ) -> Result<(), DownloadError> {
+        self.check_removable(id).await?;
         let rows = self.store.subtitle_downloads(&id.to_string()).await?;
         let Some(row) = rows.into_iter().find(|r| r.id == download) else {
             return Ok(());
@@ -1821,7 +2013,7 @@ impl SubtitleDownloads {
         tokio::spawn(async move {
             let _hold = hold;
             if let Some((_, left)) = store.remove_subtitle_download(&removing, &by).await? {
-                give(&prober, &dir, &media, &left);
+                give(&prober, &dir, &media, left).await;
             }
             Ok::<(), StoreError>(())
         })
