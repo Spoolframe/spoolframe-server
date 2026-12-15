@@ -600,7 +600,7 @@ fn libplacebo_decode(spec: &EncodeSpec<'_>, family: Hardware, device: VulkanDevi
 /// from the next segment asked for (`Conversion::job_for_segment`). A
 /// progressive file cannot be restarted under its reader: a second run's
 /// Matroska header would be in the middle of the bytes it has. Its
-/// playback is ended as expired instead (`client::converted_range`), and
+/// playback is ended as expired instead (`reads::converted_range`), and
 /// the SDK starts it again where the viewer is, decoding in software. A
 /// resolution or bit-depth change alone stays on the GPU (1080p 10-bit to
 /// 720p, and to 8-bit: every frame written).

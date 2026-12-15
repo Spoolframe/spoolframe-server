@@ -34,7 +34,6 @@ use webauthn_rs_proto::{
 
 use spoolframe_protocol::ServerId;
 
-use crate::admin_http::Origins;
 use crate::auth::{Auth, SessionToken};
 use crate::store::passkeys::{PasskeyError, PasskeyRecord, passkey_name};
 use crate::store::users::{LocalUserId, UserRecord};
@@ -605,6 +604,30 @@ pub(crate) fn stored_on_the_authenticator(options: &mut CreationChallengeRespons
 pub(crate) fn credential(record: &PasskeyRecord) -> Result<Passkey, CeremonyError> {
     serde_json::from_str(&record.credential)
         .map_err(|e| CeremonyError::Internal(format!("a stored credential: {e}")))
+}
+
+/// Where a browser is allowed to come from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Origins {
+    /// Only from the page's own origin: `Origin` names the host the
+    /// request was sent to. What a loopback listener reached directly or
+    /// over an SSH tunnel needs, whatever port the tunnel uses.
+    #[default]
+    SameHost,
+    /// Only from `admin.public_url` (`https://media.example.org`), behind a
+    /// TLS proxy, which may rewrite `Host`.
+    Exactly(String),
+}
+
+impl Origins {
+    /// The web UI's public origin, if it has one: where a link to one of
+    /// its pages can point from another device.
+    pub fn public_url(&self) -> Option<&str> {
+        match self {
+            Origins::SameHost => None,
+            Origins::Exactly(origin) => Some(origin),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -529,7 +529,7 @@ impl Watch {
     ) -> Result<Option<spoolframe_catalog::ItemWithChildren>, WatchError> {
         match self.catalog.item(id).await {
             Ok(found) => Ok(Some(found)),
-            Err(e) if crate::client::unserved(&e) => Ok(None),
+            Err(e) if crate::catalog::unserved(&e) => Ok(None),
             Err(e) => Err(e.into()),
         }
     }

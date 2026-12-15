@@ -197,7 +197,7 @@ impl Playlists {
             match found {
                 Ok((Item::Episode(e), _)) => seasons.push((episode, e.season_id.to_string())),
                 Ok(_) => {}
-                Err(e) if crate::client::unserved(&e) => {}
+                Err(e) if crate::catalog::unserved(&e) => {}
                 Err(e) => return Err(PlaylistsError::from(e)),
             }
         }

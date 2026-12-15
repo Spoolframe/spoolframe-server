@@ -95,9 +95,17 @@ impl ProxyError {
     pub(crate) fn kind(&self) -> String {
         match self {
             ProxyError::Assert(e) => e.kind().to_owned(),
-            ProxyError::Origin(e) => crate::telemetry::error_kind(e),
+            ProxyError::Origin(e) => error_kind(e),
         }
     }
+}
+
+/// `error`'s `type` on the wire.
+pub fn error_kind(error: &spoolframe_protocol::Error) -> String {
+    serde_json::to_value(error)
+        .ok()
+        .and_then(|v| v.get("type")?.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".into())
 }
 
 impl From<DialError> for ProxyError {

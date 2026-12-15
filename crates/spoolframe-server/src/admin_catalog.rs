@@ -334,15 +334,7 @@ fn catalog_kind(kind: MediaKind) -> CatalogKind {
     }
 }
 
-/// The kinds a library holds, top level first: what it counts, and what
-/// its kind select offers.
-pub fn kinds(library: LibraryKind) -> &'static [MediaKind] {
-    match library {
-        LibraryKind::Movies => &[MediaKind::Movie],
-        LibraryKind::Shows => &[MediaKind::Show, MediaKind::Season, MediaKind::Episode],
-        LibraryKind::Music => &[MediaKind::Album, MediaKind::Track, MediaKind::Artist],
-    }
-}
+use crate::catalog::kinds;
 
 /// The rows a library lists at its top: movies, shows, albums. Shows
 /// open into seasons and episodes, albums into tracks.

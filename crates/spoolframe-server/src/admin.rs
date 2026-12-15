@@ -100,7 +100,6 @@ mod playlists;
 mod sharing;
 
 pub use catalog::PathChecks;
-pub(crate) use catalog::kinds as library_kinds;
 pub(crate) use playlists::playlists_error;
 
 /// The address the caller is at: its connection's, or behind a trusted

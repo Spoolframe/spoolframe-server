@@ -28,7 +28,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::{DynamicImage, GenericImage as _, Rgb, RgbImage};
+use image::{DynamicImage, GenericImage as _, ImageFormat, ImageReader, Limits, Rgb, RgbImage};
 use spoolframe_media::picture::{self, DecodeLimits, PictureError};
 use spoolframe_media::sandbox::Tool;
 use spoolframe_types::{ArtworkId, Namespace};
@@ -419,12 +419,65 @@ pub fn local(id: &ArtworkId) -> Option<Local> {
         .map(Local::Tile)
 }
 
+/// A picture refused before it is decoded, or one that did not decode
+/// within [`MAX_SIDE`] and [`MAX_ALLOC`]: the artwork cache's
+/// `ArtworkError::Image` says the same words.
+#[derive(Debug, thiserror::Error)]
+#[error("cannot resize the image: {0}")]
+pub struct RasterError(pub String);
+
+/// The widest and tallest artwork decoded (finding 54): the Linux client's
+/// limit (C-14). A poster or backdrop is at most 4K wide.
+pub const MAX_SIDE: u32 = 8192;
+
+/// The most one artwork decode may allocate: an 8192 × 8192 RGBA image.
+/// The image crate's own default is 512 MiB.
+pub const MAX_ALLOC: u64 = 256 << 20;
+
+/// `bytes`, which come from the catalog (a PMS), as a reader: only JPEG,
+/// PNG or WebP, and held to [`MAX_SIDE`] and [`MAX_ALLOC`]. A header past
+/// them is refused before anything is decoded.
+pub fn reader(bytes: &[u8]) -> Result<ImageReader<Cursor<&[u8]>>, RasterError> {
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| RasterError(e.to_string()))?;
+    match reader.format() {
+        Some(ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP) => {}
+        other => {
+            return Err(RasterError(format!("{other:?} is not JPEG, PNG or WebP")));
+        }
+    }
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(MAX_ALLOC);
+    reader.limits(limits);
+    Ok(reader)
+}
+
+/// `bytes`, from the catalog or the cache, decoded within the same limits
+/// as a resize: a mosaic's tiles (PX-53).
+pub fn decode(bytes: &[u8]) -> Result<image::DynamicImage, RasterError> {
+    reader(bytes)?.decode().map_err(image_error)
+}
+
+/// `e` from the image crate; a limit's names the limits.
+pub fn image_error(e: image::ImageError) -> RasterError {
+    match e {
+        image::ImageError::Limits(e) => RasterError(format!(
+            "past {MAX_SIDE} × {MAX_SIDE} pixels or {} MiB: {e}",
+            MAX_ALLOC >> 20
+        )),
+        e => RasterError(e.to_string()),
+    }
+}
+
 /// The mosaic of `tiles`, four pictures in order (left to right, top to
 /// bottom), each cropped to its centre square: a JPEG.
 pub fn compose(tiles: &[Vec<u8>]) -> Result<Vec<u8>, String> {
     let mut canvas = RgbImage::new(MOSAIC_TILE * 2, MOSAIC_TILE * 2);
     for (n, bytes) in tiles.iter().take(4).enumerate() {
-        let picture = crate::artwork::decode(bytes).map_err(|e| e.to_string())?;
+        let picture = decode(bytes).map_err(|e| e.to_string())?;
         let square =
             centre_square(picture).resize_exact(MOSAIC_TILE, MOSAIC_TILE, FilterType::Lanczos3);
         let (x, y) = ((n as u32 % 2) * MOSAIC_TILE, (n as u32 / 2) * MOSAIC_TILE);

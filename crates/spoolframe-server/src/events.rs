@@ -28,8 +28,7 @@ use crate::principal::Principal;
 use crate::store::users::LocalUserId;
 use spoolframe_types::MediaId;
 
-/// One connection's events stream, and the turn to write on it.
-pub(crate) type EventStream = Arc<tokio::sync::Mutex<SendStream>>;
+use crate::admission::EventStream;
 
 /// The events stream of each connection that said `Hello`, by the
 /// connection's stable id.

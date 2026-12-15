@@ -28,8 +28,8 @@ pub use spoolframe_telemetry::{
     Config, ExportStatus, LOCAL_ONLY, OtelLayer, Protocol, Sampling, Signal, Swap, Timings, Tracer,
 };
 
+use crate::announce::ServerName;
 use crate::metrics::{Family, Kind, Metrics, Value};
-use crate::network::ServerName;
 
 /// What a span's `outcome` says of `result`: `ok`, or the error's kind as
 /// the wire names it (`playback_expired`, `busy`), never its words, which
@@ -41,13 +41,7 @@ pub fn outcome<T>(result: &Result<T, spoolframe_protocol::Error>) -> String {
     }
 }
 
-/// `error`'s `type` on the wire.
-pub fn error_kind(error: &spoolframe_protocol::Error) -> String {
-    serde_json::to_value(error)
-        .ok()
-        .and_then(|v| v.get("type")?.as_str().map(str::to_owned))
-        .unwrap_or_else(|| "unknown".into())
-}
+pub use crate::federation::error_kind;
 
 /// The layer that makes the server's spans OpenTelemetry spans, for
 /// `tracer`: only the server's own ([`spoolframe_telemetry::spoolframe_targets`]).

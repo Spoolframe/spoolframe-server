@@ -47,6 +47,7 @@ pub use grants::ShareError;
 pub use limits::Limits;
 pub use proxy::{
     ORIGIN_STALL, ProxyError, ProxyStart, ProxyStarted, RelayedRead, RemotePlay, Stalling,
+    error_kind,
 };
 pub use redeem::PlayTokenError;
 pub use replica::{DEFAULT_SYNC_EVERY, ReplicaError, SyncLimits};
@@ -79,11 +80,12 @@ use spoolframe_protocol::{
 };
 use spoolframe_types::Platform;
 
+use crate::announce::ServerName;
 use crate::announce::Told;
 use crate::auth::Auth;
 use crate::invites::RedeemError;
 use crate::keyed_locks::KeyedLocks;
-use crate::network::{Connections, ServerName};
+use crate::network::Connections;
 use crate::store::StoreError;
 use crate::store::federation::{
     ExpectedKey, HeldKey, KeyHold, NewPeer, PairRedeemed, PeerError, PeerRecord,

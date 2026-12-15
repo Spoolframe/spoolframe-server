@@ -28,7 +28,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::admin_http::Network;
+use crate::announce::Network;
 
 /// `network.uplink`, `network.lan_prefixes` and `network.wan_prefixes`,
 /// checked.

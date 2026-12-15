@@ -26,7 +26,8 @@ use spoolframe_catalog::{
 };
 use spoolframe_plex::{Changes, KeptItems, PlexCatalog, Tag};
 use spoolframe_types::{
-    ArtworkId, Item, ItemFilterValues, Library, LibraryId, MediaId, MediaKind, Namespace, PersonId,
+    ArtworkId, Item, ItemFilterValues, Library, LibraryId, LibraryKind, MediaId, MediaKind,
+    Namespace, PersonId,
 };
 
 pub use composite::{Composite, PlexSource, Served, Synced};
@@ -827,6 +828,29 @@ fn list(reply: &Reply) -> Option<&Vec<Item>> {
     }
 }
 
+/// Whether `e` says the item is not served now: in a library removed or
+/// never added, on a Plex server no longer configured, or gone. Not a
+/// failure to reach Plex, which says nothing of whether it is served.
+pub fn unserved(e: &CatalogError) -> bool {
+    matches!(
+        e,
+        CatalogError::NotFound(_)
+            | CatalogError::ForeignId(_)
+            | CatalogError::NotServed(_)
+            | CatalogError::NotSetUp
+    )
+}
+
+/// The kinds a library holds, top level first: what it counts, and what
+/// its kind select offers.
+pub fn kinds(library: LibraryKind) -> &'static [MediaKind] {
+    match library {
+        LibraryKind::Movies => &[MediaKind::Movie],
+        LibraryKind::Shows => &[MediaKind::Show, MediaKind::Season, MediaKind::Episode],
+        LibraryKind::Music => &[MediaKind::Album, MediaKind::Track, MediaKind::Artist],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1074,7 +1098,7 @@ mod tests {
             library: Library {
                 id: format!("plex:{section}").parse().unwrap(),
                 title: section.into(),
-                kind: spoolframe_types::LibraryKind::Movies,
+                kind: LibraryKind::Movies,
                 server: None,
                 sources: Vec::new(),
             },
@@ -1121,8 +1145,8 @@ mod tests {
                 named: true,
             }],
             Some(vec![
-                served("2", spoolframe_types::LibraryKind::Movies),
-                served("3", spoolframe_types::LibraryKind::Shows),
+                served("2", LibraryKind::Movies),
+                served("3", LibraryKind::Shows),
             ]),
         ))));
         let server = crate::config::FIRST_PLEX_SERVER;

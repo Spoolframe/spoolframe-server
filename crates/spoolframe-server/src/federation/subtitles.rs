@@ -24,10 +24,10 @@ use spoolframe_types::{MediaId, SubtitleDownloaded, SubtitlePreferences, Subtitl
 use super::answer::Ask;
 use super::proxy::origin_error;
 use super::{AssertError, Federation};
-use crate::client::download_error;
 use crate::principal::{Principal, Who};
 use crate::store::users::LocalUserId;
 use crate::subtitle_downloads::{PairAsker, SubtitleDownloads};
+use crate::wire_errors::download_error;
 
 /// How long a pair that asks too fast is told to wait.
 const TOO_FAST_MS: u64 = 10_000;

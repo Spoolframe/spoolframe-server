@@ -84,10 +84,12 @@
       "optimized",
       "planner",
       "playback",
+      "reads",
       "subtitle_ahead",
       "subtitles",
       "transcode",
-      "warm_up"
+      "warm_up",
+      "wire_errors"
     ],
     "bulk": [
       "artwork",
@@ -141,18 +143,6 @@
   "allowed": {
     "production": [
       {
-        "edge": "admission -> client",
-        "uses": "fn going_by"
-      },
-      {
-        "edge": "admission -> events",
-        "uses": "Type EventStream"
-      },
-      {
-        "edge": "announce -> admin_http",
-        "uses": "Type Network"
-      },
-      {
         "edge": "store -> config",
         "uses": "sub secrets"
       },
@@ -169,10 +159,6 @@
         "uses": "fn slug, Type OidcConfig, fn on_loopback, sub secrets"
       },
       {
-        "edge": "passkeys -> admin_http",
-        "uses": "Type Origins"
-      },
-      {
         "edge": "plex_accounts -> config",
         "uses": "Type ServerConfig, sub secrets"
       },
@@ -185,24 +171,8 @@
         "uses": "Type ConnectionFeatures, Type EventStreams, Type ItemsByConnection, fn affected_connections"
       },
       {
-        "edge": "covers -> artwork",
-        "uses": "fn decode"
-      },
-      {
-        "edge": "playlists -> client",
-        "uses": "fn unserved"
-      },
-      {
-        "edge": "watch -> client",
-        "uses": "fn unserved"
-      },
-      {
         "edge": "watch -> playback",
         "uses": "Type Played, Type Observer, Type Opened"
-      },
-      {
-        "edge": "ahead -> previews",
-        "uses": "sub ahead"
       },
       {
         "edge": "optimized -> config",
@@ -217,20 +187,8 @@
         "uses": "Type DownloadSettings"
       },
       {
-        "edge": "federation -> client",
-        "uses": "fn download_error"
-      },
-      {
         "edge": "federation -> network",
-        "uses": "Type Connections, Type ServerName"
-      },
-      {
-        "edge": "federation -> telemetry",
-        "uses": "fn error_kind"
-      },
-      {
-        "edge": "metrics -> admin",
-        "uses": "Type AddressRanges, fn library_kinds"
+        "uses": "Type Connections"
       },
       {
         "edge": "metrics -> network",
@@ -239,14 +197,6 @@
       {
         "edge": "playback_debug -> config",
         "uses": "CONST DEFAULT_VIDEO_CODECS"
-      },
-      {
-        "edge": "telemetry -> network",
-        "uses": "Type ServerName"
-      },
-      {
-        "edge": "uplink -> admin_http",
-        "uses": "Type Network"
       },
       {
         "edge": "uplink -> events",
@@ -263,10 +213,6 @@
       {
         "edge": "events -> network",
         "uses": "Type Connections"
-      },
-      {
-        "edge": "http_playback -> client",
-        "uses": "Type RangeOf, fn converted_range, fn direct_range, fn subtitle_segment_of, fn use_playback_checked"
       },
       {
         "edge": "http_playback -> network",
@@ -289,10 +235,6 @@
       {
         "edge": "plex_sync -> config",
         "uses": "sub secrets"
-      },
-      {
-        "edge": "encode -> client",
-        "uses": "fn converted_range"
       },
       {
         "edge": "encode -> config",

@@ -287,8 +287,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::announce::ServerName;
     use crate::auth::Auth;
-    use crate::network::ServerName;
     use crate::store::federation::NewPeer;
     use crate::store::tests::test_store;
     use crate::test_support::{FakeCatalog, artist, episode, movie};

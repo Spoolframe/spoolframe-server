@@ -599,7 +599,7 @@ impl Playlists {
     ) -> Result<Option<ItemWithChildren>, PlaylistsError> {
         match self.catalog.item(id).await {
             Ok(found) => Ok(self.may_see(actor, &found.item).then_some(found)),
-            Err(e) if crate::client::unserved(&e) => Ok(None),
+            Err(e) if crate::catalog::unserved(&e) => Ok(None),
             Err(e) => Err(e.into()),
         }
     }
@@ -1981,7 +1981,7 @@ impl Playlists {
         };
         let mut item = match self.catalog.item(&id).await {
             Ok(found) => found.item,
-            Err(e) if crate::client::unserved(&e) => return Ok(true),
+            Err(e) if crate::catalog::unserved(&e) => return Ok(true),
             Err(e) => return Err(e.into()),
         };
         self.watch.fill(actor.principal, &mut [&mut item]).await?;
@@ -2409,7 +2409,7 @@ impl Playlists {
                         .map(|c| c.id().to_string()),
                 ),
                 // Gone from the library: its tracks go by their album.
-                Err(e) if crate::client::unserved(&e) => {}
+                Err(e) if crate::catalog::unserved(&e) => {}
                 Err(e) => return Err(e.into()),
             }
         }
@@ -2630,7 +2630,7 @@ impl Playlists {
         {
             let item = match found {
                 Ok(found) => found.item,
-                Err(e) if crate::client::unserved(&e) => continue,
+                Err(e) if crate::catalog::unserved(&e) => continue,
                 Err(e) => {
                     tracing::debug!(error = %e, playlist = %row.id, "a mosaic's cover could not be looked up");
                     complete = false;

@@ -37,14 +37,14 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::client::{
-    RangeOf, converted_range, direct_range, subtitle_segment_of, use_playback_checked,
-};
 use crate::clock::Clock;
 use crate::encode::Conversion;
 use crate::federation::{ORIGIN_STALL, RelayedRead, RemotePlay, Stalling};
 use crate::network::Services;
 use crate::playback::{Playback, Sidecar, Using};
+use crate::reads::{
+    RangeOf, converted_range, direct_range, subtitle_segment_of, use_playback_checked,
+};
 
 /// How long a token lives with no request (PX-49): as long as an idle
 /// playback does ([`crate::playback::IDLE`]), so a TV paused for a while
@@ -479,7 +479,7 @@ impl ServerSource {
     async fn using<T>(&self, read: impl FnOnce(&Playback) -> (u64, T)) -> Result<T, BridgeError> {
         let inner = &self.0;
         let (revision, read) = use_playback_checked(
-            &inner.services,
+            inner.services.checks(),
             &inner.handle,
             &inner.session,
             &inner.endpoint,

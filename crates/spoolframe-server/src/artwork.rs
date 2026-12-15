@@ -14,14 +14,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::Instrument as _;
 
+use image::ImageFormat;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::{ImageFormat, ImageReader, Limits};
 use spoolframe_catalog::{Catalog, CatalogError, Image};
 use spoolframe_protocol::ArtworkSize;
 use spoolframe_types::{ArtworkId, Namespace};
 
-use crate::covers::Local;
+use crate::covers::{Local, RasterError, image_error, reader};
 use crate::hybrid::{self, Tiers};
 use crate::meter::Counter;
 
@@ -57,6 +57,12 @@ pub enum ArtworkError {
     Image(String),
     #[error("artwork cache: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl From<RasterError> for ArtworkError {
+    fn from(e: RasterError) -> Self {
+        ArtworkError::Image(e.0)
+    }
 }
 
 /// An image as the cache keeps it.
@@ -627,37 +633,6 @@ impl ArtworkCache {
     }
 }
 
-/// The widest and tallest artwork decoded (finding 54): the Linux client's
-/// limit (C-14). A poster or backdrop is at most 4K wide.
-const MAX_SIDE: u32 = 8192;
-
-/// The most one artwork decode may allocate: an 8192 × 8192 RGBA image.
-/// The image crate's own default is 512 MiB.
-const MAX_ALLOC: u64 = 256 << 20;
-
-/// `bytes`, which come from the catalog (a PMS), as a reader: only JPEG,
-/// PNG or WebP, and held to [`MAX_SIDE`] and [`MAX_ALLOC`]. A header past
-/// them is refused before anything is decoded.
-fn reader(bytes: &[u8]) -> Result<ImageReader<Cursor<&[u8]>>, ArtworkError> {
-    let mut reader = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| ArtworkError::Image(e.to_string()))?;
-    match reader.format() {
-        Some(ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP) => {}
-        other => {
-            return Err(ArtworkError::Image(format!(
-                "{other:?} is not JPEG, PNG or WebP"
-            )));
-        }
-    }
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_SIDE);
-    limits.max_image_height = Some(MAX_SIDE);
-    limits.max_alloc = Some(MAX_ALLOC);
-    reader.limits(limits);
-    Ok(reader)
-}
-
 /// Whether `bytes` are an image this server serves and resizes: a JPEG,
 /// PNG or WebP by its first bytes (a paired server's, P8-02).
 pub(crate) fn is_raster(bytes: &[u8]) -> bool {
@@ -665,20 +640,9 @@ pub(crate) fn is_raster(bytes: &[u8]) -> bool {
 }
 
 /// `bytes`, from the catalog or the cache, decoded within the same limits
-/// as a resize: a mosaic's tiles (PX-53).
+/// as a resize ([`crate::covers::decode`]).
 pub(crate) fn decode(bytes: &[u8]) -> Result<image::DynamicImage, ArtworkError> {
-    reader(bytes)?.decode().map_err(image_error)
-}
-
-/// `e` from the image crate; a limit's names the limits.
-fn image_error(e: image::ImageError) -> ArtworkError {
-    match e {
-        image::ImageError::Limits(e) => ArtworkError::Image(format!(
-            "past {MAX_SIDE} × {MAX_SIDE} pixels or {} MiB: {e}",
-            MAX_ALLOC >> 20
-        )),
-        e => ArtworkError::Image(e.to_string()),
-    }
+    Ok(crate::covers::decode(bytes)?)
 }
 
 /// `original` scaled down to `width` (never up). Transparent images stay

@@ -15,6 +15,9 @@ use iroh::EndpointId;
 use iroh::endpoint::{Connection, QuicTransportConfig, VarInt};
 use tokio::sync::watch;
 
+/// One connection's events stream, and the turn to write on it.
+pub type EventStream = Arc<tokio::sync::Mutex<iroh::endpoint::SendStream>>;
+
 /// Bidirectional streams a stranger may have open at once: enough for
 /// `Hello`, a sign-in and its long poll side by side, and no more.
 pub const STRANGER_BI_STREAMS: u32 = 4;
@@ -186,7 +189,7 @@ pub(crate) struct Peer {
     streams: watch::Sender<usize>,
     /// Its events stream, once open: finished, and acknowledged, before a
     /// sign-out closes it.
-    events: std::sync::OnceLock<crate::events::EventStream>,
+    events: std::sync::OnceLock<EventStream>,
     /// A device's, or a server's on `spoolframe/federation/1`.
     kind: PeerKind,
     /// Let in by paired servers' sessions alone (C8-04), those pairs'
@@ -279,10 +282,10 @@ impl Peer {
 
     /// Whether its connection goes through a relay now (P6-03); `None`
     /// while the path is not known. The path is the one the planner goes
-    /// by ([`crate::client::going_by`]): selected, or the only one open.
+    /// by ([`going_by`]): selected, or the only one open.
     pub(crate) fn relayed(&self) -> Option<bool> {
         let paths = self.connection.paths();
-        crate::client::going_by(paths.iter(), |path| path.is_selected())
+        going_by(paths.iter(), |path| path.is_selected())
             .map(|path| matches!(path.remote_addr(), iroh::TransportAddr::Relay(_)))
     }
 
@@ -382,7 +385,7 @@ impl Peer {
     }
 
     /// Its events stream is `events`.
-    pub(crate) fn events_opened(&self, events: crate::events::EventStream) {
+    pub(crate) fn events_opened(&self, events: EventStream) {
         let _ = self.events.set(events);
     }
 
@@ -472,4 +475,27 @@ impl Peer {
     pub(crate) fn refused(&self) -> bool {
         self.refused.load(Ordering::Acquire)
     }
+}
+
+/// The path a connection's packets go by, of its open `paths`: the one
+/// iroh selected, else the only one open, which has nowhere else to send
+/// them. iroh selects a path per device, not per connection: a connection
+/// none of whose paths is the device's selected one, as after an app
+/// reconnects from a new port while its old connection lingers, shows none
+/// selected, with no event, until the old one goes, minutes later at
+/// times. With several open and none selected it is not known which is in
+/// use, a relay is often one of them, and the answer is `None`
+/// (`client::path_of` looks at the open ones then). The only path of a device
+/// off the LAN is judged off the LAN.
+pub fn going_by<P>(paths: impl IntoIterator<Item = P>, selected: impl Fn(&P) -> bool) -> Option<P> {
+    let mut paths = paths.into_iter();
+    let first = paths.next()?;
+    if selected(&first) {
+        return Some(first);
+    }
+    let mut others = paths.peekable();
+    if others.peek().is_none() {
+        return Some(first);
+    }
+    others.find(selected)
 }

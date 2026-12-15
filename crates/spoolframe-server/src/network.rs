@@ -180,37 +180,7 @@ pub(crate) fn relay_urls(relays: &[Relay]) -> Vec<RelayUrl> {
     urls
 }
 
-/// What the server is called (`name`, P3-10): a live setting, so `Hello`,
-/// the mDNS announcement and the admin status read it as it is now.
-#[derive(Debug, Clone)]
-pub struct ServerName(Arc<tokio::sync::watch::Sender<String>>);
-
-impl ServerName {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self(Arc::new(tokio::sync::watch::Sender::new(name.into())))
-    }
-
-    pub fn get(&self) -> String {
-        self.0.borrow().clone()
-    }
-
-    /// Call the server `name` from now on. Its watchers are woken only if
-    /// that is a new name: any setting's change sets it again.
-    pub fn set(&self, name: impl Into<String>) {
-        let name = name.into();
-        self.0.send_if_modified(|now| {
-            if *now == name {
-                return false;
-            }
-            *now = name;
-            true
-        });
-    }
-
-    pub(crate) fn changes(&self) -> tokio::sync::watch::Receiver<String> {
-        self.0.subscribe()
-    }
-}
+pub use crate::announce::ServerName;
 
 /// How to build the endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -949,6 +919,19 @@ pub struct Services {
     /// Who may see each source (P9-12): every request is served the
     /// catalog without the sources hidden from its person.
     pub sharing: Arc<crate::sharing::Sharing>,
+}
+
+impl Services {
+    /// What a range read checks its playback against
+    /// ([`crate::reads::use_playback_checked`]).
+    pub(crate) fn checks(&self) -> crate::reads::PlaybackChecks<'_> {
+        crate::reads::PlaybackChecks {
+            playbacks: &self.playbacks,
+            auth: &self.auth,
+            catalog: &self.catalog,
+            sharing: &self.sharing,
+        }
+    }
 }
 
 impl std::fmt::Debug for Services {

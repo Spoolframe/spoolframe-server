@@ -2580,7 +2580,7 @@ pub(crate) mod tests {
             first.progress().borrow().bytes > 0,
             "no output before it failed"
         );
-        let answer = crate::client::converted_range(&conversion, &read("h1"), &|| {}).await;
+        let answer = crate::reads::converted_range(&conversion, &read("h1"), &|| {}).await;
         assert_eq!(answer.err(), Some(Error::PlaybackExpired));
 
         // The client's start again, at its position: in software.
@@ -2593,7 +2593,7 @@ pub(crate) mod tests {
             job.command()
         );
         job.progress().wait_for(|p| p.done.is_some()).await.unwrap();
-        let answer = crate::client::converted_range(&again, &read("h2"), &|| {}).await;
+        let answer = crate::reads::converted_range(&again, &read("h2"), &|| {}).await;
         assert!(
             matches!(answer, Err(Error::PlaybackFailed { .. })),
             "{:?}",

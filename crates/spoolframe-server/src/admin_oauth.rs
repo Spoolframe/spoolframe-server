@@ -31,8 +31,8 @@ use serde_json::json;
 use spoolframe_admin_api::error_code;
 
 use super::{
-    AUTH_BODY_LIMIT, Origins, TrustedProxies, as_caller, failure, own_host, parse, refused,
-    request_timeout, security_headers,
+    AUTH_BODY_LIMIT, AllowOrigin as _, Origins, TrustedProxies, as_caller, failure, own_host,
+    parse, refused, request_timeout, security_headers,
 };
 use crate::admin::{AdminApi, Peer};
 use crate::oauth::{AuthorizeError, AuthorizeRequest, RegisterError, Scope, TokenError};

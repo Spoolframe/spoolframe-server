@@ -27,7 +27,10 @@ use spoolframe_types::{MediaId, MediaKind};
 use tokio::sync::{Notify, OnceCell, watch};
 
 use crate::encode::Encoding;
-use crate::previews::ahead::{LibraryEpisodes, candidates};
+
+mod listing;
+
+pub use listing::{FIRST, LibraryEpisodes, candidates};
 
 /// How often the newest items are queued.
 pub const NEWEST_EVERY: Duration = Duration::from_secs(10 * 60);

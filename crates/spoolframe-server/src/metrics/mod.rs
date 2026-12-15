@@ -24,7 +24,7 @@ pub use crate::meter::{Counter, Family, HistogramValue, Kind, Sample, Value};
 use crate::meter::{Histograms, caches};
 pub use prometheus::{CONTENT_TYPE, render};
 
-use crate::admin::AddressRanges;
+use crate::announce::AddressRanges;
 use crate::artwork::ArtworkCache;
 use crate::catalog::LiveCatalog;
 use crate::encode::job::{Jobs, Load};
@@ -537,7 +537,7 @@ impl Metrics {
         let mut now = Vec::new();
         for library in libraries {
             let id = library.id.to_string();
-            for &kind in crate::admin::library_kinds(library.kind) {
+            for &kind in crate::catalog::kinds(library.kind) {
                 match composite.count(&library.id, kind).await {
                     Ok(count) => now.push(LibraryItems {
                         library: id.clone(),

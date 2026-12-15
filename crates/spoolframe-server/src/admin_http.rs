@@ -121,29 +121,15 @@ impl CookiePolicy {
     }
 }
 
-/// Where a browser is allowed to come from.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum Origins {
-    /// Only from the page's own origin: `Origin` names the host the
-    /// request was sent to. What a loopback listener reached directly or
-    /// over an SSH tunnel needs, whatever port the tunnel uses.
-    #[default]
-    SameHost,
-    /// Only from `admin.public_url` (`https://media.example.org`), behind a
-    /// TLS proxy, which may rewrite `Host`.
-    Exactly(String),
+pub use crate::passkeys::Origins;
+
+/// The admin listener's check of a browser's `Origin` against [`Origins`],
+/// which the passkeys' relying party reads too.
+trait AllowOrigin {
+    fn allow(&self, headers: &HeaderMap) -> bool;
 }
 
-impl Origins {
-    /// The web UI's public origin, if it has one: where a link to one of
-    /// its pages can point from another device.
-    pub fn public_url(&self) -> Option<&str> {
-        match self {
-            Origins::SameHost => None,
-            Origins::Exactly(origin) => Some(origin),
-        }
-    }
-
+impl AllowOrigin for Origins {
     /// Whether a request with these headers may act. Without `Origin` it
     /// is not a browser acting for another site (browsers send it on every
     /// POST and WebSocket upgrade): the CLI, curl. More than one, or one
@@ -193,69 +179,7 @@ fn own_host(host: &str) -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrustedProxies(Vec<Network>);
 
-/// An address range: `addr/prefix`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Network {
-    addr: IpAddr,
-    prefix: u32,
-}
-
-impl Network {
-    /// `addr/prefix`; `prefix` is clamped to the address's length.
-    pub fn new(addr: IpAddr, prefix: u32) -> Self {
-        let addr = addr.to_canonical();
-        let bits = if addr.is_ipv4() { 32 } else { 128 };
-        Self {
-            addr,
-            prefix: prefix.min(bits),
-        }
-    }
-
-    /// The prefix length: how specific the range is.
-    pub fn prefix(&self) -> u32 {
-        self.prefix
-    }
-
-    pub fn contains(&self, ip: IpAddr) -> bool {
-        match (self.addr, ip.to_canonical()) {
-            (IpAddr::V4(net), IpAddr::V4(ip)) => {
-                let mask = u32::MAX.checked_shl(32 - self.prefix).unwrap_or(0);
-                (u32::from(net) ^ u32::from(ip)) & mask == 0
-            }
-            (IpAddr::V6(net), IpAddr::V6(ip)) => {
-                let mask = u128::MAX.checked_shl(128 - self.prefix).unwrap_or(0);
-                (u128::from(net) ^ u128::from(ip)) & mask == 0
-            }
-            _ => false,
-        }
-    }
-}
-
-impl std::str::FromStr for Network {
-    type Err = String;
-
-    /// `10.0.0.5`, `172.17.0.0/16`, `fd00::/8`.
-    fn from_str(text: &str) -> Result<Self, String> {
-        let (addr, prefix) = match text.split_once('/') {
-            Some((addr, prefix)) => (addr, Some(prefix)),
-            None => (text, None),
-        };
-        let addr: IpAddr = addr
-            .parse()
-            .map_err(|_| format!("{text:?} is not an address or a CIDR range"))?;
-        let addr = addr.to_canonical();
-        let bits = if addr.is_ipv4() { 32 } else { 128 };
-        let prefix = match prefix {
-            None => bits,
-            Some(prefix) => prefix
-                .parse()
-                .ok()
-                .filter(|p| *p <= bits)
-                .ok_or_else(|| format!("{text:?}: the prefix is not a number up to {bits}"))?,
-        };
-        Ok(Self { addr, prefix })
-    }
-}
+use crate::announce::Network;
 
 impl TrustedProxies {
     /// Addresses and CIDR ranges, one each; none is no proxy.
@@ -264,34 +188,8 @@ impl TrustedProxies {
     }
 }
 
-/// Each of `entries` as an address or a CIDR range.
-fn networks<S: AsRef<str>>(entries: &[S]) -> Result<Vec<Network>, String> {
-    entries.iter().map(|e| e.as_ref().trim().parse()).collect()
-}
-
-/// Addresses and CIDR ranges a scraper may read `GET /metrics` from
-/// (`admin.metrics_from`, P3-14).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AddressRanges(Vec<Network>);
-
-impl AddressRanges {
-    /// What `admin.metrics_from` is when left out.
-    pub const LOOPBACK: &'static [&'static str] = &["127.0.0.0/8", "::1"];
-
-    /// Addresses and CIDR ranges, one each; none lets nobody in.
-    pub fn new<S: AsRef<str>>(entries: &[S]) -> Result<Self, String> {
-        networks(entries).map(Self)
-    }
-
-    /// This machine's loopback addresses, IPv4 and IPv6.
-    pub fn loopback() -> Self {
-        Self::new(Self::LOOPBACK).expect("fixed ranges")
-    }
-
-    pub fn contains(&self, ip: IpAddr) -> bool {
-        self.0.iter().any(|network| network.contains(ip))
-    }
-}
+pub use crate::announce::AddressRanges;
+use crate::announce::networks;
 
 /// The header a trusted proxy names its caller in. `Forwarded` (RFC 7239)
 /// is not read.
