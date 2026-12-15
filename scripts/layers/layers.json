@@ -115,6 +115,7 @@
     ],
     "alpn-client1": [
       "client",
+      "content_teller",
       "events",
       "protocol_info"
     ],
@@ -146,16 +147,8 @@
   "allowed": {
     "production": [
       {
-        "edge": "auth -> events",
-        "uses": "Type ProfileTellers, Type ProfileTeller, Type ProfileTicket"
-      },
-      {
         "edge": "invites -> federation",
         "uses": "Type Federation"
-      },
-      {
-        "edge": "content_changes -> events",
-        "uses": "Type ConnectionFeatures, Type EventStreams, Type ItemsByConnection, fn affected_connections"
       },
       {
         "edge": "watch -> playback",
@@ -164,10 +157,6 @@
       {
         "edge": "playback -> federation",
         "uses": "Type RemotePlay"
-      },
-      {
-        "edge": "uplink -> events",
-        "uses": "Type EventStreams"
       }
     ],
     "tests": [

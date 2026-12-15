@@ -141,7 +141,7 @@ pub(crate) struct ClientProtocol {
     subtitle_listeners: crate::events::SubtitleListeners,
     /// The items each connection with `spoolframe:catalog-changes` asked
     /// for, which it is told of as they change in Plex (RFC-007).
-    item_listeners: crate::content_changes::ItemListeners,
+    item_listeners: crate::content_teller::ItemListeners,
     /// The connections told of their users' downloads (PX-38) and likes
     /// (PX-51).
     download_listeners: crate::events::DownloadListeners,
@@ -848,7 +848,7 @@ impl ClientProtocol {
         // however it ends; the HTTP playback port's included.
         let plays = Arc::new(crate::watch::Plays::new(services.watch.clone()));
         services.playbacks.observe(plays.clone());
-        tokio::spawn(crate::uplink::tell_shares(
+        tokio::spawn(crate::events::tell_shares(
             Arc::downgrade(&services.uplink),
             addresses.streams.clone(),
         ));
@@ -914,10 +914,10 @@ impl ClientProtocol {
             addresses.streams.clone(),
         ));
         // RFC-007: what changed in Plex, to connections with the feature.
-        let item_listeners = crate::content_changes::ItemListeners::default();
+        let item_listeners = crate::content_teller::ItemListeners::default();
         if let Some(live) = &services.live {
             tokio::spawn(
-                crate::content_changes::Teller {
+                crate::content_teller::Teller {
                     live: Arc::downgrade(live),
                     users: users.clone(),
                     features: features.clone(),
@@ -929,7 +929,7 @@ impl ClientProtocol {
                 .tell(),
             );
         }
-        tokio::spawn(crate::content_changes::forget_on_sharing(
+        tokio::spawn(crate::content_teller::forget_on_sharing(
             services.sharing.changes(),
             users.clone(),
             item_listeners.clone(),

@@ -21,6 +21,8 @@ use spoolframe_protocol::codec::write_frame;
 use spoolframe_protocol::{Event, Feature, Features};
 
 use crate::announce::Told;
+pub(crate) use crate::auth::ProfileNews;
+use crate::auth::{ProfileListener, ProfileTicket};
 use crate::connection_users::ConnectionUsers;
 use crate::connections::Connections;
 use crate::playlists::PlaylistNews;
@@ -29,6 +31,11 @@ use crate::store::users::LocalUserId;
 use spoolframe_types::MediaId;
 
 use crate::admission::EventStream;
+
+/// The target of the lines `uplink` logged before RFC-016 moved
+/// their code here, so a `SPOOLFRAME_LOG` filter or the admin Logs page
+/// that names that module still matches them.
+const UPLINK_TARGET: &str = "spoolframe_server::uplink";
 
 /// The events stream of each connection that said `Hello`, by the
 /// connection's stable id.
@@ -674,58 +681,40 @@ pub(crate) async fn tell_liked_news(
     }
 }
 
-/// A change to a local user's profile their devices are told of
-/// (`ProfileRemoved`, `PinChanged`). Never told to connection `except`,
-/// which made it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ProfileNews {
-    /// `user` was disabled, deleted or left; with `device`, only that
-    /// device was forgotten for them.
-    Removed {
-        user: LocalUserId,
-        device: Option<String>,
-        except: Option<usize>,
-    },
-    /// `user`'s PIN was set, changed or removed: `required`, whether they
-    /// have one now; with `device`, only whether that device asks for it
-    /// changed.
-    PinChanged {
-        user: LocalUserId,
-        required: bool,
-        device: Option<String>,
-        except: Option<usize>,
-    },
+/// Tell each playback whose share of the uplink changed its new share
+/// on its connection's events stream, until `uplink` is dropped.
+pub(crate) async fn tell_shares(
+    uplink: std::sync::Weak<crate::uplink::Uplink>,
+    streams: EventStreams,
+) {
+    while let Some(told) = crate::uplink::next_shares(&uplink).await {
+        for t in told {
+            tracing::info!(
+                target: UPLINK_TARGET,
+                connection = t.connection,
+                max_bitrate = t.max_bitrate,
+                "a WAN playback's share of the uplink changed; telling its device"
+            );
+            streams.send(
+                t.connection,
+                spoolframe_protocol::Event::PlaybackShare {
+                    handle: spoolframe_protocol::PlaybackHandle(t.handle),
+                    max_bitrate: t.max_bitrate,
+                },
+            );
+        }
+    }
 }
 
-impl ProfileNews {
-    fn user(&self) -> LocalUserId {
-        match self {
-            Self::Removed { user, .. } | Self::PinChanged { user, .. } => *user,
-        }
-    }
-
-    fn except(&self) -> Option<usize> {
-        match self {
-            Self::Removed { except, .. } | Self::PinChanged { except, .. } => *except,
-        }
-    }
-
-    /// The one device it is told to, when it is of that device alone.
-    fn device(&self) -> Option<&str> {
-        match self {
-            Self::Removed { device, .. } | Self::PinChanged { device, .. } => device.as_deref(),
-        }
-    }
-
-    fn event(&self) -> Event {
-        let user = Principal::LocalUser(self.user()).to_string();
-        match self {
-            Self::Removed { .. } => Event::ProfileRemoved { user },
-            Self::PinChanged { required, .. } => Event::PinChanged {
-                user,
-                required: *required,
-            },
-        }
+/// The event `news` is.
+fn profile_event(news: &ProfileNews) -> Event {
+    let user = Principal::LocalUser(news.user()).to_string();
+    match news {
+        ProfileNews::Removed { .. } => Event::ProfileRemoved { user },
+        ProfileNews::PinChanged { required, .. } => Event::PinChanged {
+            user,
+            required: *required,
+        },
     }
 }
 
@@ -740,7 +729,7 @@ pub(crate) struct ProfileTeller {
     pub streams: EventStreams,
 }
 
-/// One connection a [`ProfileTicket`] tells, held open until it is.
+/// One connection a [`ProfileReached`] tells, held open until it is.
 struct Reached {
     id: usize,
     endpoint: Option<iroh::EndpointId>,
@@ -752,14 +741,13 @@ struct Reached {
 /// before the change: one that ends their sessions forgets who those
 /// connections act as, and signs a device out, closing its connection.
 /// Each is held open until told, or the ticket is dropped.
-#[must_use = "a ticket tells nobody until it is told"]
-pub(crate) struct ProfileTicket(Vec<Reached>);
+struct ProfileReached(Vec<Reached>);
 
-impl ProfileTicket {
+impl ProfileTicket for ProfileReached {
     /// Tell `news` to the connections found, but the one that made it;
     /// of one device, only that device's.
-    pub(crate) fn tell(self, news: ProfileNews) {
-        let event = news.event();
+    fn tell(self: Box<Self>, news: &ProfileNews) {
+        let event = profile_event(news);
         // Of one device, its endpoint; text that names none matches no
         // connection.
         let only = news
@@ -780,34 +768,24 @@ impl ProfileTicket {
     }
 }
 
-/// The tellers [`crate::auth::Auth::profile_ticket`] asks.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct ProfileTellers(Arc<Mutex<Vec<ProfileTeller>>>);
-
-impl ProfileTellers {
-    pub(crate) fn add(&self, teller: ProfileTeller) {
-        self.0.lock().push(teller);
-    }
-
+impl ProfileListener for ProfileTeller {
     /// The connections acting as `user` now that named
     /// `spoolframe:october-2026`, each held open.
-    pub(crate) fn ticket(&self, user: LocalUserId) -> ProfileTicket {
+    fn ticket(&self, user: LocalUserId) -> Box<dyn ProfileTicket> {
         let principal = Principal::LocalUser(user);
         let mut reached = Vec::new();
-        for teller in self.0.lock().iter() {
-            for id in teller.users.of(&principal) {
-                if !teller.features.has(id, Feature::October2026) {
-                    continue;
-                }
-                reached.push(Reached {
-                    id,
-                    endpoint: teller.connections.endpoint(id),
-                    streams: teller.streams.clone(),
-                    _open: teller.connections.keep_open(id),
-                });
+        for id in self.users.of(&principal) {
+            if !self.features.has(id, Feature::October2026) {
+                continue;
             }
+            reached.push(Reached {
+                id,
+                endpoint: self.connections.endpoint(id),
+                streams: self.streams.clone(),
+                _open: self.connections.keep_open(id),
+            });
         }
-        ProfileTicket(reached)
+        Box::new(ProfileReached(reached))
     }
 }
 
@@ -815,6 +793,27 @@ impl ProfileTellers {
 mod tests {
     use super::*;
     use spoolframe_protocol::SessionId;
+
+    /// The task that tells shares ends once its uplink is dropped, and
+    /// does not keep it alive (review 2026-10-11 L45).
+    #[tokio::test]
+    async fn telling_shares_ends_with_the_uplink() {
+        use crate::uplink::Uplink;
+        use std::time::Duration;
+        let uplink = Arc::new(Uplink::default());
+        let task = tokio::spawn(tell_shares(
+            Arc::downgrade(&uplink),
+            EventStreams::default(),
+        ));
+        tokio::task::yield_now().await;
+        let weak = Arc::downgrade(&uplink);
+        drop(uplink);
+        assert!(weak.upgrade().is_none(), "the task held the uplink");
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the task ended")
+            .unwrap();
+    }
 
     /// PX-38: a download's moves go to its user's listening connections
     /// alone, and to none once they close.

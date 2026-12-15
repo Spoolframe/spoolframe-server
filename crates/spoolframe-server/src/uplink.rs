@@ -279,13 +279,13 @@ pub struct Uplink {
     /// Download reads off the LAN being sent ([`DownloadSlot`]).
     download_reads: std::sync::atomic::AtomicUsize,
     /// Woken at each start and end, for the shares to be worked out again
-    /// once things settle. Shared, so [`tell_shares`] waits on it without
+    /// once things settle. Shared, so [`next_shares`] waits on it without
     /// holding the uplink.
     changed: Arc<tokio::sync::Notify>,
 }
 
 impl Drop for Uplink {
-    /// Wake `tell_shares`, which then finds the uplink gone and ends.
+    /// Wake `next_shares`, which then finds the uplink gone and ends.
     fn drop(&mut self) {
         self.changed.notify_waiters();
     }
@@ -620,41 +620,20 @@ async fn settled(changed: &tokio::sync::Notify) {
     }
 }
 
-/// Tell each of `told` its new share on its connection's events stream,
-/// until `uplink` is dropped.
-pub(crate) async fn tell_shares(
-    uplink: std::sync::Weak<Uplink>,
-    streams: crate::events::EventStreams,
-) {
-    loop {
-        // The wait holds the notify, not the uplink: holding it across an
-        // indefinite wait kept it alive, and this task with it, after its
-        // server was gone (review 2026-10-11 L45).
-        let Some(changed) = uplink.upgrade().map(|u| u.changed.clone()) else {
-            return;
-        };
-        changed.notified().await;
-        settled(&changed).await;
-        let Some(this) = uplink.upgrade() else {
-            return;
-        };
-        let told = this.rebalance();
-        drop(this);
-        for t in told {
-            tracing::info!(
-                connection = t.connection,
-                max_bitrate = t.max_bitrate,
-                "a WAN playback's share of the uplink changed; telling its device"
-            );
-            streams.send(
-                t.connection,
-                spoolframe_protocol::Event::PlaybackShare {
-                    handle: spoolframe_protocol::PlaybackHandle(t.handle),
-                    max_bitrate: t.max_bitrate,
-                },
-            );
-        }
-    }
+/// Wait for the shares to change, and settle ([`settled`]), and what each
+/// playback is to be told of its share then ([`Uplink::rebalance`]); none
+/// once `uplink` is dropped.
+pub(crate) async fn next_shares(uplink: &std::sync::Weak<Uplink>) -> Option<Vec<Told>> {
+    // The wait holds the notify, not the uplink: holding it across an
+    // indefinite wait kept it alive, and the task waiting with it, after
+    // its server was gone (review 2026-10-11 L45).
+    let changed = uplink.upgrade().map(|u| u.changed.clone())?;
+    changed.notified().await;
+    settled(&changed).await;
+    let this = uplink.upgrade()?;
+    let told = this.rebalance();
+    drop(this);
+    Some(told)
 }
 
 /// The shared [`Uplink`] the services hold.
@@ -760,25 +739,6 @@ pub fn summarize(rates: &[f64]) -> (f64, u64) {
 
 #[cfg(test)]
 mod tests {
-
-    /// The task that tells shares ends once its uplink is dropped, and
-    /// does not keep it alive (review 2026-10-11 L45).
-    #[tokio::test]
-    async fn telling_shares_ends_with_the_uplink() {
-        let uplink = Arc::new(Uplink::default());
-        let task = tokio::spawn(tell_shares(
-            Arc::downgrade(&uplink),
-            crate::events::EventStreams::default(),
-        ));
-        tokio::task::yield_now().await;
-        let weak = Arc::downgrade(&uplink);
-        drop(uplink);
-        assert!(weak.upgrade().is_none(), "the task held the uplink");
-        tokio::time::timeout(Duration::from_secs(5), task)
-            .await
-            .expect("the task ended")
-            .unwrap();
-    }
     use super::*;
 
     /// Download reads (P8-07) have a cap of their own, and neither take a

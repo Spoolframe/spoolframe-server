@@ -660,6 +660,87 @@ pub enum Approval {
     Expired,
 }
 
+/// A change to a local user's profile their devices are told of
+/// (`ProfileRemoved`, `PinChanged`). Never told to connection `except`,
+/// which made it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProfileNews {
+    /// `user` was disabled, deleted or left; with `device`, only that
+    /// device was forgotten for them.
+    Removed {
+        user: LocalUserId,
+        device: Option<String>,
+        except: Option<usize>,
+    },
+    /// `user`'s PIN was set, changed or removed: `required`, whether they
+    /// have one now; with `device`, only whether that device asks for it
+    /// changed.
+    PinChanged {
+        user: LocalUserId,
+        required: bool,
+        device: Option<String>,
+        except: Option<usize>,
+    },
+}
+
+impl ProfileNews {
+    pub(crate) fn user(&self) -> LocalUserId {
+        match self {
+            Self::Removed { user, .. } | Self::PinChanged { user, .. } => *user,
+        }
+    }
+
+    pub(crate) fn except(&self) -> Option<usize> {
+        match self {
+            Self::Removed { except, .. } | Self::PinChanged { except, .. } => *except,
+        }
+    }
+
+    /// The one device it is told to, when it is of that device alone.
+    pub(crate) fn device(&self) -> Option<&str> {
+        match self {
+            Self::Removed { device, .. } | Self::PinChanged { device, .. } => device.as_deref(),
+        }
+    }
+}
+
+/// What tells connections of their users' profiles: the client
+/// protocol's. Auth pushes nothing itself; it asks each listener, before
+/// a change, who is to be told of it.
+pub(crate) trait ProfileListener: Send + Sync + fmt::Debug {
+    /// Who a change to `user`'s profile, about to be made, is to be told
+    /// to, each held open until told or the ticket is dropped.
+    fn ticket(&self, user: LocalUserId) -> Box<dyn ProfileTicket>;
+}
+
+/// The connections one [`ProfileListener`] found for a change, held open
+/// until it is told.
+pub(crate) trait ProfileTicket: Send {
+    /// Tell `news` to the connections found.
+    fn tell(self: Box<Self>, news: &ProfileNews);
+}
+
+/// The listeners [`Auth::profile_ticket`] asks.
+#[derive(Debug, Clone, Default)]
+struct ProfileListeners(Arc<Mutex<Vec<Box<dyn ProfileListener>>>>);
+
+/// Who a change to a user's profile is to be told to, found before the
+/// change: one that ends their sessions forgets who those connections
+/// act as, and signs a device out, closing its connection. Each is held
+/// open until told, or the ticket is dropped.
+#[must_use = "a ticket tells nobody until it is told"]
+pub(crate) struct ProfileTickets(Vec<Box<dyn ProfileTicket>>);
+
+impl ProfileTickets {
+    /// Tell `news` to the connections found, but the one that made it;
+    /// of one device, only that device's.
+    pub(crate) fn tell(self, news: ProfileNews) {
+        for ticket in self.0 {
+            ticket.tell(&news);
+        }
+    }
+}
+
 /// Logins and sessions.
 #[derive(Debug, Clone)]
 pub struct Auth {
@@ -684,7 +765,7 @@ pub struct Auth {
     remote: Arc<crate::remote_sessions::RemoteSessions>,
     /// Who is told of a change to a user's profile: the client protocol,
     /// which tells their connections.
-    profiles: crate::events::ProfileTellers,
+    profiles: ProfileListeners,
 }
 
 impl Auth {
@@ -710,22 +791,23 @@ impl Auth {
                 clock.clone(),
                 crate::remote_sessions::IDLE,
             )),
-            profiles: crate::events::ProfileTellers::default(),
+            profiles: ProfileListeners::default(),
             clock,
         }
     }
 
-    /// Tell connections of their users' profiles through `teller`, from
-    /// now on.
-    pub(crate) fn on_profile(&self, teller: crate::events::ProfileTeller) {
-        self.profiles.add(teller);
+    /// Tell connections of their users' profiles through `listener`,
+    /// from now on.
+    pub(crate) fn on_profile(&self, listener: impl ProfileListener + 'static) {
+        self.profiles.0.lock().push(Box::new(listener));
     }
 
     /// Who a change to `user`'s profile, about to be made, is to be told
     /// to: found before it, while their sessions are known and their
     /// devices signed in. Tell it once the change is made.
-    pub(crate) fn profile_ticket(&self, user: LocalUserId) -> crate::events::ProfileTicket {
-        self.profiles.ticket(user)
+    pub(crate) fn profile_ticket(&self, user: LocalUserId) -> ProfileTickets {
+        let listeners = self.profiles.0.lock();
+        ProfileTickets(listeners.iter().map(|l| l.ticket(user)).collect())
     }
 
     /// The sessions paired servers' play tokens opened (P8-04).

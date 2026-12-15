@@ -21,6 +21,7 @@ pub mod connected;
 mod connection_users;
 pub mod connections;
 pub mod content_changes;
+mod content_teller;
 pub mod covers;
 pub mod device_sign_in;
 pub mod downloads;
