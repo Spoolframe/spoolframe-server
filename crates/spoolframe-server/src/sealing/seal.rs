@@ -595,7 +595,7 @@ fn keep_aside(credential: &Path) -> Result<PathBuf, SealingError> {
             return Err(at(&kept)(e));
         }
         kept = crate::files::sibling(credential, |name| {
-            format!("{name}.{now}-{}.old", crate::random_hex(4))
+            format!("{name}.{now}-{}.old", crate::files::random_hex(4))
         });
         fs::hard_link(credential, &kept).map_err(at(&kept))?;
     }

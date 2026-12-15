@@ -442,7 +442,7 @@ fn restore_into(
     };
     let staging_name = name(staging.path());
     let aside = if occupied {
-        let aside = state_dir.join(format!("{ASIDE_PREFIX}{}", crate::random_hex(8)));
+        let aside = state_dir.join(format!("{ASIDE_PREFIX}{}", crate::files::random_hex(8)));
         archive::new_private_dir(&aside).map_err(at(&aside))?;
         Some(aside)
     } else {

@@ -741,7 +741,10 @@ fn new_key(state_dir: &Path) -> Result<MasterKey, SealingError> {
 pub fn write_plain(state_dir: &Path, key: &MasterKey) -> Result<(), SealingError> {
     crate::files::make_private_dir(state_dir).map_err(at(state_dir))?;
     let path = state_dir.join(MASTER_KEY_FILE);
-    let partial = state_dir.join(format!(".{MASTER_KEY_FILE}.{}.new", crate::random_hex(8)));
+    let partial = state_dir.join(format!(
+        ".{MASTER_KEY_FILE}.{}.new",
+        crate::files::random_hex(8)
+    ));
     let linked = crate::identity::write_new(&partial, &key.payload(None))
         .and_then(|()| fs::hard_link(&partial, &path));
     let _ = fs::remove_file(&partial);

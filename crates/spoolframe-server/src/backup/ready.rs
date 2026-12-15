@@ -371,7 +371,7 @@ impl Backups {
             keys: self.keys.clone(),
             endpoint_id: self.endpoint_id().await?,
         };
-        let token = crate::random_hex(32);
+        let token = crate::files::random_hex(32);
         if let Some(generated) = remembered {
             *self.latest.lock() = Some(Latest {
                 token: token.clone(),

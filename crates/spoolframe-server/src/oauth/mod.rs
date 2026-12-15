@@ -229,7 +229,7 @@ pub fn return_host(redirect_uri: &str) -> String {
 
 /// A random secret: 32 bytes, hex.
 fn secret() -> String {
-    crate::random_hex(32)
+    crate::files::random_hex(32)
 }
 
 /// What the store keys a code or a token by.

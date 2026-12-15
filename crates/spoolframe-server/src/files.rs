@@ -344,6 +344,15 @@ pub fn sibling(path: &Path, name: impl FnOnce(&str) -> String) -> std::path::Pat
     path.with_file_name(name(&own))
 }
 
+/// `bytes` random bytes from the OS, as hex: a name or a secret no one
+/// can guess. In `files`, not at the crate root: lib.rs declares only
+/// modules, so every path to an item is a module edge (layers.py).
+pub(crate) fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    getrandom::fill(&mut buf).expect("the OS gives random bytes");
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// `bytes` in place as `path`, mode 0600: written beside it and renamed
 /// over it, so a crash leaves the old file or the new one; the directory
 /// synced after.
@@ -367,7 +376,7 @@ pub fn replace_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 )]
 pub fn replace_private_unsynced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
-    let partial = sibling(path, |name| format!(".{name}.{}.new", crate::random_hex(8)));
+    let partial = sibling(path, |name| format!(".{name}.{}.new", random_hex(8)));
     let written = (|| {
         let mut file = create_private(&partial)?;
         file.write_all(bytes)?;

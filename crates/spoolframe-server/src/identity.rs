@@ -427,7 +427,9 @@ fn rename_noreplace(_: &Path, _: &Path) -> std::io::Result<()> {
 /// The partial file a new `path` is written to before it takes its
 /// name: `.<name>.<hex>.new` beside it, as [`sweep_partials`] finds it.
 fn partial_beside(path: &Path) -> PathBuf {
-    crate::files::sibling(path, |name| format!(".{name}.{}.new", crate::random_hex(8)))
+    crate::files::sibling(path, |name| {
+        format!(".{name}.{}.new", crate::files::random_hex(8))
+    })
 }
 
 /// Remove the files a cut left in `dir`: the hidden `.<name>.<hex>.new`
@@ -507,7 +509,7 @@ fn link_beside(path: &Path, mut kept: PathBuf) -> std::io::Result<PathBuf> {
             Ok(()) => return Ok(kept),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 let mut name = kept.into_os_string();
-                name.push(format!("-{}", crate::random_hex(4)));
+                name.push(format!("-{}", crate::files::random_hex(4)));
                 kept = name.into();
             }
             Err(e) => return Err(e),

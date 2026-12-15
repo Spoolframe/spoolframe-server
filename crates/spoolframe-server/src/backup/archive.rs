@@ -180,7 +180,7 @@ impl WorkDir {
         reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
     )]
     pub(crate) fn new_in(parent: &Path, prefix: &str) -> Result<Self, BackupError> {
-        let path = parent.join(format!("{prefix}{}", crate::random_hex(8)));
+        let path = parent.join(format!("{prefix}{}", crate::files::random_hex(8)));
         new_private_dir(&path).map_err(at(&path))?;
         Ok(Self(path, None))
     }
@@ -356,7 +356,7 @@ impl Partial {
         let name = out
             .file_name()
             .map_or_else(|| "backup".to_owned(), |n| n.to_string_lossy().into_owned());
-        let path = out.with_file_name(format!(".{name}.{}.partial", crate::random_hex(8)));
+        let path = out.with_file_name(format!(".{name}.{}.partial", crate::files::random_hex(8)));
         let file = crate::files::create_private_where_asked(&path).map_err(at(&path))?;
         Ok((
             Self {
@@ -1083,7 +1083,7 @@ mod tests {
     }
 
     async fn backup(dir: &Path, endpoint_id: Option<String>) -> Result<Made, BackupError> {
-        let out = dir.with_file_name(format!("backup-{}.zip", crate::random_hex(4)));
+        let out = dir.with_file_name(format!("backup-{}.zip", crate::files::random_hex(4)));
         let secrets = Secrets {
             keys: Default::default(),
             endpoint_id,

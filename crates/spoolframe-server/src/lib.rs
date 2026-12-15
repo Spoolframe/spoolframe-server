@@ -100,11 +100,3 @@ pub mod wan;
 pub mod warm_up;
 pub mod watch;
 mod web;
-
-/// `bytes` random bytes from the OS, as hex: a name or a secret no one
-/// can guess.
-pub(crate) fn random_hex(bytes: usize) -> String {
-    let mut buf = vec![0u8; bytes];
-    getrandom::fill(&mut buf).expect("the OS gives random bytes");
-    buf.iter().map(|b| format!("{b:02x}")).collect()
-}
