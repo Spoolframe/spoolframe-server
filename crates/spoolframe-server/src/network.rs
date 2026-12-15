@@ -5,7 +5,6 @@
 //! Being on the LAN is never a reason to trust it: authority comes from a
 //! session (P1-12), as it will for remote clients.
 
-use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -19,19 +18,12 @@ use spoolframe_protocol::relay_access::RELAY_ACCESS_ALPN;
 use spoolframe_protocol::{CLIENT_ALPN, FEDERATION_ALPN, PROTOCOL_VERSION, ServerInfo, close, lan};
 
 use spoolframe_catalog::Catalog;
-use spoolframe_media::Prober;
-use tokio::sync::watch;
 
-use crate::admission::{self, Admission, Peer, PeerKind};
+use crate::admission::{self, Admission};
 use crate::announce::{Announce, Told};
-use crate::artwork::ArtworkCache;
 use crate::auth::Auth;
 use crate::client::{self, ClientProtocol};
-use crate::encode::job::Jobs;
 use crate::playback::Playbacks;
-use crate::subtitles::Subtitles;
-use crate::transcode::Transcoding;
-use crate::watch::Watch;
 use url::Url;
 
 /// One entry of `network.relays` (P6-03): relays the endpoint may take
@@ -209,448 +201,27 @@ pub struct EndpointOptions {
     pub congestion: CongestionControl,
 }
 
-/// What the server knows about who is on the other end of a connection.
-/// Only the endpoint is proven by the connection itself; which user is
-/// acting is a property of each request's session (P1-12), so one
-/// connection can carry several users.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ConnectionAuth {
-    /// A client endpoint. Its requests are anonymous unless they carry a
-    /// session. Also a server on `spoolframe/federation/1` that is not a
-    /// live pair's (P8-01).
-    Anonymous { endpoint: EndpointId },
-    /// A paired server on `spoolframe/federation/1` (P8-01): its endpoint
-    /// and the server id it is pinned with.
-    FederationPeer {
-        endpoint: EndpointId,
-        peer: spoolframe_protocol::ServerId,
-    },
-}
+pub use crate::connections::ConnectionAuth;
+use crate::connections::Connections;
 
-/// The open client connections and their auth state, with who may open
-/// more (PX-10).
-#[derive(Debug, Clone, Default)]
-pub struct Connections {
-    peers: Arc<Mutex<HashMap<usize, Arc<Peer>>>>,
-    admission: Admission,
-    /// The requests in hand on connections let in by a paired server's
-    /// sessions alone: by pair, and in all.
-    remote_requests: Arc<Mutex<RemoteRequests>>,
-}
-
-/// How many requests of paired servers' sessions are in hand: every
-/// pair's together (watched, so a test waits for one to end), and each
-/// pair's by its row.
-#[derive(Debug)]
-struct RemoteRequests {
-    all: watch::Sender<usize>,
-    by_pair: HashMap<String, usize>,
-}
-
-impl Default for RemoteRequests {
-    fn default() -> Self {
-        Self {
-            all: watch::Sender::new(0),
-            by_pair: HashMap::new(),
+/// End the playbacks of every session that has ended (B-10), and
+/// close `connections` of every device that is no longer signed in:
+/// each time sessions end, and every [`admission::RECHECK`].
+async fn close_signed_out(connections: Connections, auth: Auth, playbacks: Arc<Playbacks>) {
+    let store = auth.store().clone();
+    let mut ended = store.sessions_ended();
+    loop {
+        tokio::select! {
+            changed = ended.changed() => if changed.is_err() { return },
+            () = tokio::time::sleep(admission::RECHECK) => {}
         }
-    }
-}
-
-/// One request's place among its pairs' [`RemoteRequests`], given back
-/// when dropped.
-#[derive(Debug)]
-pub(crate) struct RemotePlace {
-    requests: Arc<Mutex<RemoteRequests>>,
-    pairs: Vec<String>,
-}
-
-impl Drop for RemotePlace {
-    fn drop(&mut self) {
-        let mut requests = self.requests.lock();
-        requests.all.send_modify(|n| *n = n.saturating_sub(1));
-        for pair in &self.pairs {
-            if let Some(mine) = requests.by_pair.get_mut(pair) {
-                *mine = mine.saturating_sub(1);
-                if *mine == 0 {
-                    requests.by_pair.remove(pair);
-                }
-            }
-        }
-    }
-}
-
-/// The devices' connections among `peers`: what signing in and out is
-/// about. A server's federation connection has no session.
-fn devices(peers: &HashMap<usize, Arc<Peer>>) -> impl Iterator<Item = (&usize, &Arc<Peer>)> {
-    peers
-        .iter()
-        .filter(|(_, peer)| *peer.kind() == PeerKind::Device)
-}
-
-impl Connections {
-    pub(crate) fn new(admission: Admission) -> Self {
-        Self {
-            peers: Arc::default(),
-            admission,
-            remote_requests: Arc::default(),
-        }
-    }
-
-    /// A place for a request of pairs `pairs`' sessions, if there is one:
-    /// each pair's together hold [`Admission::max_pair_remote_connections`]
-    /// connections' worth of [`Admission::remote_requests_each`], every
-    /// pair's [`Admission::max_all_remote_connections`] connections' worth.
-    /// A connection held under several pairs' sessions takes a place of
-    /// each of them (D8-02), so it never spends one pair's share as
-    /// another's. Held while it is kept.
-    pub(crate) fn take_remote_request(&self, pairs: &[String]) -> Option<RemotePlace> {
-        let each = self.admission.remote_requests_each;
-        let mut requests = self.remote_requests.lock();
-        let full = |pair: &String| {
-            requests.by_pair.get(pair).copied().unwrap_or(0)
-                >= self.admission.max_pair_remote_connections * each
-        };
-        if *requests.all.borrow() >= self.admission.max_all_remote_connections * each
-            || pairs.iter().any(full)
-        {
-            return None;
-        }
-        requests.all.send_modify(|n| *n += 1);
-        for pair in pairs {
-            *requests.by_pair.entry(pair.clone()).or_insert(0) += 1;
-        }
-        Some(RemotePlace {
-            requests: self.remote_requests.clone(),
-            pairs: pairs.to_vec(),
-        })
-    }
-
-    /// How many requests of paired servers' sessions are in hand, as it
-    /// changes: for tests, which wait for a stream to end.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn remote_requests_in_hand(&self) -> watch::Receiver<usize> {
-        self.remote_requests.lock().all.subscribe()
-    }
-
-    fn lock(&self) -> parking_lot::MutexGuard<'_, HashMap<usize, Arc<Peer>>> {
-        self.peers.lock()
-    }
-
-    /// The device of open connection `id`.
-    pub(crate) fn endpoint(&self, id: usize) -> Option<EndpointId> {
-        self.lock().get(&id).map(|peer| peer.endpoint)
-    }
-
-    /// Hold open connection `id` while the guard lives, as a stream being
-    /// answered is: a sign-out lets it finish first.
-    pub(crate) fn keep_open(&self, id: usize) -> Option<admission::Answering> {
-        self.lock().get(&id).map(Peer::answering)
-    }
-
-    pub(crate) fn admission(&self) -> Admission {
-        self.admission
-    }
-
-    /// How many open client connections go straight to their device now,
-    /// and how many through a relay (P6-03): what remote access costs.
-    /// One with no path selected yet is neither.
-    pub fn paths(&self) -> (usize, usize) {
-        let (mut direct, mut relayed) = (0, 0);
-        for peer in self.lock().values() {
-            match peer.relayed() {
-                Some(false) => direct += 1,
-                Some(true) => relayed += 1,
-                None => {}
-            }
-        }
-        (direct, relayed)
-    }
-
-    /// Every open connection: the client protocol's, and federation's.
-    pub fn snapshot(&self) -> Vec<ConnectionAuth> {
-        self.lock()
-            .values()
-            .map(|peer| match peer.kind() {
-                PeerKind::Federation(Some(server)) => ConnectionAuth::FederationPeer {
-                    endpoint: peer.endpoint,
-                    peer: server.clone(),
-                },
-                PeerKind::Federation(None) | PeerKind::Device => ConnectionAuth::Anonymous {
-                    endpoint: peer.endpoint,
-                },
-            })
-            .collect()
-    }
-
-    /// Hold `connection`, if there is room: a signed-in device (`known`)
-    /// always, with the normal limits; a stranger only while fewer than
-    /// [`Admission::max_strangers`] are held.
-    pub(crate) fn admit(
-        &self,
-        connection: &Connection,
-        known: bool,
-        local: bool,
-    ) -> Option<Arc<Peer>> {
-        self.hold(Peer::new(connection), connection, known, local)
-    }
-
-    /// Hold the connection of a device known here by pairs `pairs`'
-    /// sessions alone (C8-04), with the normal limits, while its endpoint
-    /// holds fewer than [`Admission::max_remote_connections`] such, each
-    /// of its pairs' endpoints fewer than
-    /// [`Admission::max_pair_remote_connections`] and every endpoint's
-    /// fewer than [`Admission::max_all_remote_connections`]. A device in
-    /// several pairs' sessions counts in each pair's share (D8-02). "Known"
-    /// is not a local user here: a paired server holding one session must
-    /// not hold connections without end.
-    pub(crate) fn admit_remote(
-        &self,
-        connection: &Connection,
-        pairs: Vec<String>,
-    ) -> Option<Arc<Peer>> {
-        self.hold(Peer::remote(connection, pairs), connection, true, false)
-    }
-
-    /// Hold a server's `spoolframe/federation/1` connection (P8-01) as
-    /// [`Connections::admit`] holds a device's: a live pair's (`peer`)
-    /// with the normal limits, while its key holds fewer than
-    /// [`Admission::max_pair_connections`] and every pair's fewer than
-    /// [`Admission::max_paired_connections`] (F8-07); a stranger's on the
-    /// same cap as devices that are not signed in.
-    pub(crate) fn admit_federation(
-        &self,
-        connection: &Connection,
-        peer: Option<spoolframe_protocol::ServerId>,
-    ) -> Option<Arc<Peer>> {
-        let known = peer.is_some();
-        self.hold(Peer::federation(connection, peer), connection, known, false)
-    }
-
-    fn hold(
-        &self,
-        peer: Peer,
-        connection: &Connection,
-        known: bool,
-        local: bool,
-    ) -> Option<Arc<Peer>> {
-        let mut peers = self.lock();
-        if !known
-            && peers.values().filter(|peer| !peer.known()).count() >= self.admission.max_strangers
-        {
-            return None;
-        }
-        // Counted under the same lock as the insert, so connections at
-        // once never pass a cap.
-        if matches!(peer.kind(), PeerKind::Federation(Some(_))) {
-            let (all, this_key) = peers
-                .values()
-                .filter(|held| matches!(held.kind(), PeerKind::Federation(Some(_))))
-                .fold((0, 0), |(all, mine), held| {
-                    (all + 1, mine + usize::from(held.endpoint == peer.endpoint))
-                });
-            if all >= self.admission.max_paired_connections
-                || this_key >= self.admission.max_pair_connections
-            {
-                return None;
-            }
-        }
-        let pairs = peer.remote_pairs();
-        if !pairs.is_empty() && !self.remote_room(&peers, &peer.endpoint, &pairs) {
-            return None;
-        }
-        let peer = Arc::new(peer);
-        if known {
-            peer.raise();
-        }
-        if local {
-            peer.note_local();
-        }
-        peers.insert(connection.stable_id(), peer.clone());
-        Some(peer)
-    }
-
-    /// Whether `peers` leave room for one more connection of `endpoint`'s
-    /// held by pairs `pairs`' sessions alone: under the endpoint's cap,
-    /// each of those pairs' shares, and every pair's together.
-    fn remote_room(
-        &self,
-        peers: &HashMap<usize, Arc<Peer>>,
-        endpoint: &EndpointId,
-        pairs: &[String],
-    ) -> bool {
-        let held: Vec<(EndpointId, Vec<String>)> = peers
-            .values()
-            .map(|held| (held.endpoint, held.remote_pairs()))
-            .filter(|(_, of)| !of.is_empty())
-            .collect();
-        let this_key = held.iter().filter(|(e, _)| e == endpoint).count();
-        held.len() < self.admission.max_all_remote_connections
-            && self.pairs_have_room(peers, pairs)
-            && this_key < self.admission.max_remote_connections
-    }
-
-    /// Whether each of `pairs` holds fewer than
-    /// [`Admission::max_pair_remote_connections`] of `peers`.
-    fn pairs_have_room(&self, peers: &HashMap<usize, Arc<Peer>>, pairs: &[String]) -> bool {
-        pairs.iter().all(|pair| {
-            peers
-                .values()
-                .filter(|held| held.remote_pairs().contains(pair))
-                .count()
-                < self.admission.max_pair_remote_connections
-        })
-    }
-
-    /// `endpoint` redeemed a paired server's token (Z8-01): its sessions
-    /// here are pairs `pairs`' alone. Each of its connections that holds
-    /// no session of this server's own counts under every one of those
-    /// pairs from now on, as one let in by them would: one held so
-    /// already takes the pairs as they are now, if each it joins has room
-    /// for it (W4); a stranger's gets the normal limits only while the
-    /// remote caps have room for it. Either is closed `BUSY` once its
-    /// streams are answered otherwise ([`Peer::refuse`]), as one more past
-    /// the caps is. A device signed
-    /// in here is left as it is. The ids raised.
-    pub(crate) fn remote_signed_in(&self, endpoint: &EndpointId, pairs: &[String]) -> Vec<usize> {
-        let mut raised = Vec::new();
-        if pairs.is_empty() {
-            return raised;
-        }
-        let peers = self.lock();
-        let mine: Vec<(usize, Arc<Peer>)> = devices(&peers)
-            .filter(|(_, p)| &p.endpoint == endpoint)
-            .map(|(id, p)| (*id, p.clone()))
-            .collect();
-        for (id, peer) in mine {
-            let held_by = peer.remote_pairs();
-            if !held_by.is_empty() {
-                // Already counted, so the caps it fills are not asked
-                // again; only the pairs it joins now, whose shares it
-                // would spend without a place (W4).
-                let joined: Vec<String> = pairs
-                    .iter()
-                    .filter(|pair| !held_by.contains(pair))
-                    .cloned()
-                    .collect();
-                if self.pairs_have_room(&peers, &joined) {
-                    peer.set_remote_pairs(pairs.to_vec());
-                } else {
-                    peer.refuse(self.admission.sign_out_drain);
-                }
-            } else if !peer.known() {
-                if self.remote_room(&peers, endpoint, pairs) {
-                    peer.set_remote_pairs(pairs.to_vec());
-                    peer.raise();
-                    raised.push(id);
-                } else {
-                    peer.refuse(self.admission.sign_out_drain);
-                }
-            }
-        }
-        raised
-    }
-
-    pub(crate) fn remove(&self, id: usize) {
-        self.lock().remove(&id);
-    }
-
-    /// Connection `id` said `Hello`: close every other client connection
-    /// of its device ([`Peer::replace`]), when both are a device's own,
-    /// signed in here ([`Peer::replaceable`]). A device runs one connection
-    /// at a time, and one that dials again has given the older up; that
-    /// one would linger until its idle timeout, and iroh would select no
-    /// path for the newer while it did (#4). How many were closed.
-    pub(crate) fn replace_older(&self, id: usize) -> usize {
-        let peers = self.lock();
-        let Some(newer) = peers.get(&id).filter(|p| p.replaceable()) else {
-            return 0;
-        };
-        let mut replaced = 0;
-        for (_, peer) in devices(&peers)
-            .filter(|(other, p)| **other != id && p.endpoint == newer.endpoint && p.replaceable())
-        {
-            peer.replace();
-            replaced += 1;
-        }
-        replaced
-    }
-
-    /// Whether `endpoint` has a client connection open.
-    pub(crate) fn has_endpoint(&self, endpoint: &EndpointId) -> bool {
-        devices(&self.lock()).any(|(_, peer)| &peer.endpoint == endpoint)
-    }
-
-    /// `endpoint` signed in, as `user` when known, a local user if
-    /// `local` (else a portable guest, P7-06): each of its connections
-    /// gets the normal limits. Their ids.
-    pub(crate) fn signed_in(
-        &self,
-        endpoint: &EndpointId,
-        user: Option<&str>,
-        local: bool,
-    ) -> Vec<usize> {
-        let mut raised = Vec::new();
-        for (id, peer) in devices(&self.lock()).filter(|(_, p)| &p.endpoint == endpoint) {
-            peer.raise();
-            peer.note_own_session();
-            if local {
-                peer.note_local();
-            }
-            peer.note_signed_in(user);
-            raised.push(*id);
-        }
-        raised
-    }
-
-    /// Whether connection `id` is signed in, and not signed out since.
-    pub(crate) fn is_signed_in(&self, id: usize) -> bool {
-        self.lock().get(&id).is_some_and(|peer| peer.signed_in())
-    }
-
-    /// The endpoints of the client connections that have the normal
-    /// limits. A paired server's has them too, with no session behind it.
-    fn known_endpoints(&self) -> Vec<EndpointId> {
-        let mut endpoints: Vec<_> = devices(&self.lock())
-            .filter(|(_, peer)| peer.known())
-            .map(|(_, peer)| peer.endpoint)
-            .collect();
-        endpoints.sort();
-        endpoints.dedup();
-        endpoints
-    }
-
-    /// `endpoint` has no live session left: close its signed-in
-    /// connections. Only those: the check that found no session was made
-    /// a moment ago, and a connection the device opened since, not signed
-    /// in yet (as an app does once signed out, to sign in again), is not
-    /// one it ended.
-    fn sign_out(&self, endpoint: &EndpointId) {
-        for (_, peer) in devices(&self.lock()).filter(|(_, p)| &p.endpoint == endpoint && p.known())
-        {
-            peer.sign_out(self.admission.sign_out_drain);
-        }
-    }
-
-    /// End the playbacks of every session that has ended (B-10), and
-    /// close the connections of every device that is no longer signed in:
-    /// each time sessions end, and every [`admission::RECHECK`].
-    async fn close_signed_out(self, auth: Auth, playbacks: Arc<Playbacks>) {
-        let store = auth.store().clone();
-        let mut ended = store.sessions_ended();
-        loop {
-            tokio::select! {
-                changed = ended.changed() => if changed.is_err() { return },
-                () = tokio::time::sleep(admission::RECHECK) => {}
-            }
-            end_unplayed_remote_sessions(&auth, &playbacks);
-            end_signed_out_playbacks(&auth, &playbacks).await;
-            for endpoint in self.known_endpoints() {
-                match auth.endpoint_has_any_session(&endpoint.to_string()).await {
-                    Ok(true) => {}
-                    Ok(false) => self.sign_out(&endpoint),
-                    Err(e) => tracing::warn!(error = %e, "cannot check a device's sessions"),
-                }
+        end_unplayed_remote_sessions(&auth, &playbacks);
+        end_signed_out_playbacks(&auth, &playbacks).await;
+        for endpoint in connections.known_endpoints() {
+            match auth.endpoint_has_any_session(&endpoint.to_string()).await {
+                Ok(true) => {}
+                Ok(false) => connections.sign_out(&endpoint),
+                Err(e) => tracing::warn!(error = %e, "cannot check a device's sessions"),
             }
         }
     }
@@ -841,104 +412,7 @@ pub enum NetworkError {
     },
 }
 
-/// What the client protocol serves from.
-#[derive(Clone)]
-pub struct Services {
-    pub auth: Auth,
-    pub catalog: Arc<dyn Catalog>,
-    /// Changes each time the catalog's libraries may have changed
-    /// ([`crate::catalog::LiveCatalog::changes`]); `None` for a catalog
-    /// that never changes.
-    pub catalog_changes: Option<tokio::sync::watch::Receiver<u64>>,
-    /// The live catalog `catalog` is, when it is one: what a flush
-    /// changes and what Plex's changes are told from (RFC-007). `None`
-    /// for a catalog that is not Plex's, which has neither.
-    pub live: Option<Arc<crate::catalog::LiveCatalog>>,
-    pub prober: Arc<Prober>,
-    pub artwork: Arc<ArtworkCache>,
-    pub playbacks: Arc<Playbacks>,
-    pub watch: Arc<Watch>,
-    /// Playlists (PX-40).
-    pub playlists: Arc<crate::playlists::Playlists>,
-    /// The encoders the planner may use (P2-02).
-    pub transcoding: Arc<Transcoding>,
-    /// Running encodes (P2-03).
-    pub jobs: Arc<Jobs>,
-    /// Bitmap subtitles read as text (P2-07).
-    pub subtitles: Arc<Subtitles>,
-    /// External text subtitles synced and offset (PX-03).
-    pub subtitle_timings: Arc<crate::subtitle_sync::SubtitleTimings>,
-    /// Subtitles downloaded from OpenSubtitles on demand (PX-02).
-    pub subtitle_downloads: Arc<crate::subtitle_downloads::SubtitleDownloads>,
-    /// The optimized copies (PX-37), which a playback plays in place of
-    /// an encode whenever one fits; `None` plays none. The server always
-    /// gives it.
-    pub optimized: Option<Arc<crate::optimized::Pool>>,
-    /// `optimized.binge_ahead`: an episode's playback has the pool make
-    /// the next one ahead.
-    pub binge_ahead: bool,
-    /// Downloads (PX-38), with the pool they use.
-    pub downloads: Arc<crate::downloads::Downloads>,
-    /// Frame previews for scrubbing (P3-13).
-    pub previews: Arc<crate::previews::Previews>,
-    /// Keyframes read ahead of any play (`experimental.index_ahead`).
-    pub index_ahead: Arc<crate::index_ahead::IndexAhead>,
-    /// Picture subtitles read as text in the background
-    /// ([`crate::ocr_ahead`]).
-    pub ocr_ahead: Arc<crate::ocr_ahead::OcrAhead>,
-    /// The work told what will likely be played next ([`crate::next_up`]):
-    /// subtitles read ahead, the next episode's disk woken.
-    pub next_up: crate::next_up::NextUpHook,
-    /// The next episode's disk woken, as the hook has it: for its counts.
-    pub warm_up: Arc<crate::warm_up::WarmUp>,
-    /// Subtitles read ahead, as the hook has it: for its counts.
-    pub subtitles_ahead: Arc<crate::subtitle_ahead::SubtitlesAhead>,
-    /// The apps' passkeys (P3-19).
-    pub app_passkeys: Arc<crate::app_passkeys::AppPasskeys>,
-    /// The web UI's origin (`admin.public_url`), where a browser approves
-    /// a device's sign-in (P3-05); `None` without one.
-    pub public_url: Option<String>,
-    /// Users' Plex links and their sync (P3-12), for `GetPlexLink`; `None`
-    /// on a server that links no Plex accounts.
-    pub plex_accounts: Option<Arc<crate::plex_accounts::PlexAccounts>>,
-    pub plex_sync: Option<Arc<crate::plex_sync::WatchSync>>,
-    /// What the client protocol counts, and where its parts are read
-    /// from for the metrics (P3-14).
-    pub metrics: Arc<crate::metrics::Metrics>,
-    /// The devices connected now and what they play (P3-15).
-    pub connected: Arc<crate::connected::Connected>,
-    /// What finds the public addresses `network.wan` asks for (P6-02).
-    pub wan: crate::wan::Finders,
-    /// The WAN uplink budget, the LAN, and the playbacks off it (PX-46).
-    pub uplink: Arc<crate::uplink::Uplink>,
-    /// The HTTP playback port (PX-49), bound at start; off by default.
-    pub http_playback: crate::http_playback::Settings,
-    /// Federation (P8-01), while `experimental.federation` is on; `None`
-    /// closes `spoolframe/federation/1` at once.
-    pub federation: Option<Arc<crate::federation::Federation>>,
-    /// Who may see each source (P9-12): every request is served the
-    /// catalog without the sources hidden from its person.
-    pub sharing: Arc<crate::sharing::Sharing>,
-}
-
-impl Services {
-    /// What a range read checks its playback against
-    /// ([`crate::reads::use_playback_checked`]).
-    pub(crate) fn checks(&self) -> crate::reads::PlaybackChecks<'_> {
-        crate::reads::PlaybackChecks {
-            playbacks: &self.playbacks,
-            auth: &self.auth,
-            catalog: &self.catalog,
-            sharing: &self.sharing,
-        }
-    }
-}
-
-impl std::fmt::Debug for Services {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Services").finish_non_exhaustive()
-    }
-}
+pub use crate::services::Services;
 
 /// The running endpoint.
 #[derive(Debug)]
@@ -1079,11 +553,11 @@ impl Server {
         };
         let connections = Connections::new(options.admission);
         services.metrics.observe_services(&services, &connections);
-        let sign_outs = tokio::spawn(
-            connections
-                .clone()
-                .close_signed_out(services.auth.clone(), services.playbacks.clone()),
-        );
+        let sign_outs = tokio::spawn(close_signed_out(
+            connections.clone(),
+            services.auth.clone(),
+            services.playbacks.clone(),
+        ));
         let unserved = services.catalog_changes.clone().map(|changes| {
             // Served to nobody at all, not hidden from one person:
             // theirs is `end_hidden_playbacks_on_sharing`.
@@ -1149,7 +623,9 @@ impl Server {
             info,
             name.clone(),
             services,
-            http_playback.clone(),
+            http_playback
+                .clone()
+                .map(|http| http as Arc<dyn crate::services::PlaybackUrls>),
         );
         let mut router = Router::builder(endpoint).accept(CLIENT_ALPN, client);
         // Experimental (P8-01): off, the ALPN is refused with a reason, as
@@ -1393,9 +869,11 @@ mod tests {
             used += step;
             assert!(auth.remote_sessions().who(&session.0, &device).is_some());
         }
-        let sweep = tokio::spawn(
-            Connections::new(Admission::default()).close_signed_out(auth.clone(), Arc::default()),
-        );
+        let sweep = tokio::spawn(close_signed_out(
+            Connections::new(Admission::default()),
+            auth.clone(),
+            Arc::default(),
+        ));
         // Until the sweep has subscribed, a nudge may go unseen: nudged
         // again until the session is gone.
         let ended = async {

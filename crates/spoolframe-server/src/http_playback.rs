@@ -40,11 +40,11 @@ use tokio::task::JoinHandle;
 use crate::clock::Clock;
 use crate::encode::Conversion;
 use crate::federation::{ORIGIN_STALL, RelayedRead, RemotePlay, Stalling};
-use crate::network::Services;
 use crate::playback::{Playback, Sidecar, Using};
 use crate::reads::{
     RangeOf, converted_range, direct_range, subtitle_segment_of, use_playback_checked,
 };
+use crate::services::{PlaybackUrls, Services};
 
 /// How long a token lives with no request (PX-49): as long as an idle
 /// playback does ([`crate::playback::IDLE`]), so a TV paused for a while
@@ -55,31 +55,7 @@ pub const IDLE: Duration = crate::playback::IDLE;
 /// player as it is read.
 const PIECE: u64 = 256 << 10;
 
-/// `http_playback` (PX-49).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Settings {
-    /// Where the port listens; `None`, the default: off, and nothing
-    /// listens.
-    pub listen: Option<SocketAddr>,
-    /// The host a URL names for a client that reached the server through a
-    /// relay or over the Internet (`http_playback.address`); `None`: such a
-    /// client gets no URL. A client on the LAN gets the address it reached
-    /// the server at, or another of the same interface's that the port
-    /// listens on (`host_for`).
-    pub address: Option<String>,
-    /// How long a token lives with no request.
-    pub idle: Duration,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            listen: None,
-            address: None,
-            idle: IDLE,
-        }
-    }
-}
+pub use crate::services::HttpPlaybackSettings as Settings;
 
 /// What a token serves: its playback's shape when it was made. A token
 /// for another shape (a re-plan from direct play to HLS) is made anew.
@@ -907,6 +883,22 @@ fn bridge_error(error: Error) -> BridgeError {
         // again would only hear it again.
         Error::Unavailable { message } => BridgeError::Unavailable(message),
         other => BridgeError::Other(other.to_string()),
+    }
+}
+
+impl PlaybackUrls for HttpPlayback {
+    fn url(
+        &self,
+        handle: &PlaybackHandle,
+        playback: &Playback,
+        lan: Option<IpAddr>,
+        interfaces: &[crate::announce::Interface],
+    ) -> Result<String, HttpPlaybackRefusal> {
+        HttpPlayback::url(self, handle, playback, lan, interfaces)
+    }
+
+    fn holds(&self, handle: &str) -> bool {
+        HttpPlayback::holds(self, handle)
     }
 }
 

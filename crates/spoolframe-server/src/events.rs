@@ -22,7 +22,7 @@ use spoolframe_protocol::{Event, Feature, Features};
 
 use crate::announce::Told;
 use crate::connection_users::ConnectionUsers;
-use crate::network::Connections;
+use crate::connections::Connections;
 use crate::playlists::PlaylistNews;
 use crate::principal::Principal;
 use crate::store::users::LocalUserId;

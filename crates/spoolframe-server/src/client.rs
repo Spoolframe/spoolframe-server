@@ -42,15 +42,16 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::watch;
 
 use crate::admission::{Peer, SIGN_OUT_DRAIN};
+use crate::announce::ServerName;
 use crate::announce::Told;
 use crate::artwork::{Artwork, ArtworkError};
 use crate::auth::{self, Approval, LoginError, RECENT_SIGN_IN, SessionToken, UnlockError};
+use crate::connections::{Connections, RemotePlace};
 use crate::device_sign_in::{self, ClaimError, Grant, Outcome, Waiting};
 use crate::encode::job::JobError;
 use crate::encode::{Conversion, ConversionSource};
 use crate::events::{Addresses, EventStreams};
 use crate::metrics::stage::Stage;
-use crate::network::{Connections, RemotePlace, ServerName, Services};
 use crate::passkeys::{CeremonyError, SignInError};
 use crate::planner;
 use crate::playback::{
@@ -67,6 +68,7 @@ use crate::reads::{
 use crate::reads::{conversion_error, end_for_software, playback_refusal, read_text};
 use crate::refusals::{self, Channel, Kind};
 use crate::remote_sessions::Reach;
+use crate::services::{PlaybackUrls, Services};
 use crate::store::passkeys::{PasskeyError, PasskeyRecord};
 use crate::store::pins::PinError;
 use crate::store::sessions::{SessionBinding, SessionUser, SignedInWith};
@@ -128,7 +130,7 @@ pub(crate) struct ClientProtocol {
     pairing_relay: Arc<crate::pairing_relay::PairingRelay>,
     /// The HTTP playback port (PX-49), when it is on: what turns the
     /// `http-playback` experimental feature on.
-    http_playback: Option<Arc<crate::http_playback::HttpPlayback>>,
+    http_playback: Option<Arc<dyn PlaybackUrls>>,
     /// Who each connection acts as, by session: what every feature's
     /// listeners ask.
     users: crate::connection_users::ConnectionUsers,
@@ -826,7 +828,7 @@ impl ClientProtocol {
         info: ServerInfo,
         name: ServerName,
         services: Services,
-        http_playback: Option<Arc<crate::http_playback::HttpPlayback>>,
+        http_playback: Option<Arc<dyn PlaybackUrls>>,
     ) -> Self {
         let addresses = Addresses {
             streams: EventStreams::default(),

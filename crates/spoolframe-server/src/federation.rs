@@ -83,9 +83,9 @@ use spoolframe_types::Platform;
 use crate::announce::ServerName;
 use crate::announce::Told;
 use crate::auth::Auth;
+use crate::connections::Connections;
 use crate::invites::RedeemError;
 use crate::keyed_locks::KeyedLocks;
-use crate::network::Connections;
 use crate::store::StoreError;
 use crate::store::federation::{
     ExpectedKey, HeldKey, KeyHold, NewPeer, PairRedeemed, PeerError, PeerRecord,

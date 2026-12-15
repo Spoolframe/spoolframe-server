@@ -1042,8 +1042,8 @@ mod tests {
     use spoolframe_protocol::federation::{RemoteItem, RemoteKind, RemoteLibraryKind};
 
     use super::*;
+    use crate::announce::ServerName;
     use crate::auth::Auth;
-    use crate::network::ServerName;
     use crate::store::federation::NewPeer;
     use crate::store::tests::test_store;
     use crate::test_support::FakeCatalog;

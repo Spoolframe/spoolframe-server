@@ -25,6 +25,7 @@
       "announce",
       "clock",
       "connected",
+      "connections",
       "files",
       "identity",
       "ifaddrs",
@@ -108,6 +109,7 @@
       "metrics",
       "operations",
       "playback_debug",
+      "services",
       "telemetry",
       "uplink"
     ],
@@ -164,32 +166,8 @@
         "uses": "Type RemotePlay"
       },
       {
-        "edge": "federation -> network",
-        "uses": "Type Connections"
-      },
-      {
-        "edge": "metrics -> network",
-        "uses": "Type Connections, Type Services"
-      },
-      {
         "edge": "uplink -> events",
         "uses": "Type EventStreams"
-      },
-      {
-        "edge": "client -> http_playback",
-        "uses": "Type HttpPlayback"
-      },
-      {
-        "edge": "client -> network",
-        "uses": "Type Connections, Type RemotePlace, Type ServerName, Type Services"
-      },
-      {
-        "edge": "events -> network",
-        "uses": "Type Connections"
-      },
-      {
-        "edge": "http_playback -> network",
-        "uses": "Type Services"
       }
     ],
     "tests": [
