@@ -253,6 +253,7 @@ pub fn retry_safe(request: &Request) -> bool {
         | Request::UpdatePlaybackProgress { .. }
         // As a playback's progress.
         | Request::UpdateWatchProgress { .. }
+        | Request::SavePosition { .. }
         | Request::MarkWatched { .. }
         | Request::MarkUnwatched { .. }
         | Request::HideFromContinueWatching { .. }

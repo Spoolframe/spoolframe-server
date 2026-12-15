@@ -44,7 +44,9 @@ const KEPT_BRIEFLY_MS: u64 = 30_000;
 pub(crate) fn kept_ms(request: &Request) -> Option<u64> {
     matches!(
         request,
-        Request::UpdatePlaybackProgress { .. } | Request::UpdateWatchProgress { .. }
+        Request::UpdatePlaybackProgress { .. }
+            | Request::UpdateWatchProgress { .. }
+            | Request::SavePosition { .. }
     )
     .then_some(KEPT_BRIEFLY_MS)
 }
@@ -1097,6 +1099,22 @@ mod tests {
             .unwrap(),
         };
         assert_eq!(kept_ms(&mark), None);
+    }
+
+    /// A position saved with no playback is a playback's last report: its
+    /// outcome is kept briefly too.
+    #[test]
+    fn a_saved_position_is_kept_briefly_as_progress() {
+        let save = Request::SavePosition {
+            id: spoolframe_types::MediaId::new(
+                spoolframe_types::Namespace::Plex,
+                spoolframe_types::MediaKind::Movie,
+                "1",
+            )
+            .unwrap(),
+            position_ms: 1,
+        };
+        assert_eq!(kept_ms(&save), Some(KEPT_BRIEFLY_MS));
     }
 
     #[test]

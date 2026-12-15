@@ -686,6 +686,9 @@ const APP_CALLS: &[&str] = &[
     "blockShow",
     "unblockShow",
     "blockedShows",
+    // A position saved with no playback (`spoolframe:save-position`).
+    "savePositionApi",
+    "savePosition",
     // The player's play and pause, reported at once on pause.
     "setState",
 ];

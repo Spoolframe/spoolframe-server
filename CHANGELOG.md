@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+- Added, protocol (client-visible types): feature
+  `spoolframe:save-position` (`Feature::SavePosition`, also a new case
+  of the FFI's `Feature` enum in Kotlin and Swift) and the request
+  `Request::SavePosition { id, position_ms }`, answered `Done`: where
+  the person stopped in a movie or an episode, saved with no playback,
+  as a playback's last report and its stop would save it. An item they
+  may not see is `NotFound`.
+- Added, SDK: `On<SavePosition>::save_position(item, position)`, and
+  `PlaybackBackend::save_position`, whose default is `FeatureOff`.
+  FFI: `SpoolSession.save_position_api()` gives `SavePositionApi` with
+  `save_position(item, position)`.
+- Fixed, SDK: ending a playback the server had ended (it restarted, or
+  the playback idled out) no longer starts it again only to save the
+  position. `finish`, `close`, `flush_and_close`, `PlayerSession`'s
+  `end` and the start of its next item, and a pause's report save the
+  position with `SavePosition`. On a server without it, `finish` still
+  resumes the playback to save it, while a close drops the position and
+  starts nothing.
+- Fixed, SDK: a paused playback the server ended is no longer started
+  again by its keep-alive, which started a conversion while the screen
+  was paused: its position is saved once, the keep-alive stops, and the
+  player's play (`set_state`) or a read resumes it. A report alone
+  (`report_position` with no `set_state`) no longer resumes a playback
+  the server ended: call `set_state` too. A position refused for good
+  (`NotFound`) ends the playback, and `finish` closes it.
+- Fixed, SDK: `ManagedPlayback::close` closes the playback when the
+  server cannot be reached: `is_closed()` is true, and a new connection
+  does not ask after it or resume it. A stop it could not send is sent
+  later on the same handle, with the position the link could not carry
+  as that playback's report (never by item, so it never lands over
+  newer progress), within 30 minutes, after the app drops the playback
+  too, and no longer than the client lives. `close` still returns the
+  error. Nothing starts the playback once `close` or `finish` is
+  called, but `finish`'s own resume on an older server. A track's
+  playback saves no position and is not ended by one. New `PlaybackBackend::reacquire`
+  (default `None`) lets a backend's task reach it later without holding
+  it.
+
 - **BREAKING, protocol (Rust source only):** `ResourceRequest` is
   `#[non_exhaustive]`, and so is its `Media` variant, which gains
   `trace`. Rust code in another crate that matches `ResourceRequest`

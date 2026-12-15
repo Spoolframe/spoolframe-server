@@ -99,6 +99,12 @@ feature!(
     NextUpRemove = Feature::NextUpRemove
 );
 
+feature!(
+    /// `spoolframe:save-position`: where the person stopped in an item,
+    /// saved with no playback ([`On<SavePosition>`]).
+    SavePosition = Feature::SavePosition
+);
+
 /// Feature `G`'s calls in a session: [`crate::Session::feature`]. Cheap
 /// to clone.
 pub struct On<G: Gate> {
@@ -467,6 +473,30 @@ impl On<NextUpRemove> {
     /// The Home the SDK kept is dropped as the request goes
     /// ([`crate::catalog_cache`]): the next read asks the server.
     async fn done(&self, request: Request) -> Result<(), SdkError> {
+        match self.session.call(request).await? {
+            Reply::Done => Ok(()),
+            other => Err(crate::session::unexpected(other)),
+        }
+    }
+}
+
+impl On<SavePosition> {
+    /// Save where the user stopped in `item`, a movie or an episode, with
+    /// no playback: what a playback's last report and its stop save
+    /// together (Continue watching, Next up, watched), and no play is
+    /// counted. [`crate::ManagedPlayback::finish`] sends it for a playback
+    /// the server ended, rather than start the item again to save the
+    /// position on it. An item of another kind, or one the user may no
+    /// longer see, is [`SdkError::NotFound`].
+    pub async fn save_position(
+        &self,
+        item: &MediaId,
+        position: std::time::Duration,
+    ) -> Result<(), SdkError> {
+        let request = Request::SavePosition {
+            id: item.clone(),
+            position_ms: u64::try_from(position.as_millis()).unwrap_or(u64::MAX),
+        };
         match self.session.call(request).await? {
             Reply::Done => Ok(()),
             other => Err(crate::session::unexpected(other)),

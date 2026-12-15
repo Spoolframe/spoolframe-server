@@ -102,6 +102,12 @@ pub enum Feature {
     /// ([`crate::next_up`]). Named for what it brings, as
     /// `spoolframe:diagnostics` is.
     NextUpRemove,
+    /// `spoolframe:save-position`: `SavePosition`, where the user stopped
+    /// in a movie or an episode, saved with no playback: what a managed
+    /// playback the server ended sends at its end, rather than start the
+    /// item again to save the position on it. Named for what it brings,
+    /// at the owner's choice (2026-12-15), as `spoolframe:diagnostics` is.
+    SavePosition,
 }
 
 /// A set of features: [`Features::all`] is every one this build knows,
@@ -123,6 +129,7 @@ impl Feature {
             Feature::ChangeAudio => "spoolframe:change-audio",
             Feature::CatalogChanges => "spoolframe:catalog-changes",
             Feature::NextUpRemove => "spoolframe:next-up-remove",
+            Feature::SavePosition => "spoolframe:save-position",
         }
     }
 
@@ -267,6 +274,20 @@ mod tests {
         assert_eq!(
             Feature::of("spoolframe:catalog-changes"),
             Some(Feature::CatalogChanges)
+        );
+    }
+
+    /// The position save's name is fixed, and `SavePosition` is its request:
+    /// a server answers it only where both named it.
+    #[test]
+    fn save_position_comes_with_its_feature() {
+        let save = crate::Request::SavePosition {
+            id: "plex:movie:1".parse().unwrap(),
+            position_ms: 1,
+        };
+        assert_eq!(
+            (Feature::of("spoolframe:save-position"), save.feature()),
+            (Some(Feature::SavePosition), Some(Feature::SavePosition))
         );
     }
 

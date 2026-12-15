@@ -716,6 +716,19 @@ pub enum Request {
         id: MediaId,
         position_ms: u64,
     },
+    /// Feature `spoolframe:save-position`: where the session user stopped
+    /// in `id`, a movie or an episode, saved with no playback: `Done`. It
+    /// is a playback's last report and its stop together, for a playback
+    /// the server ended before the app gave it up (the server restarted,
+    /// the playback idled out). Continue watching, Next up and watched are
+    /// as after that stop; no play is counted. An id of another kind is
+    /// `NotFound` (it has no watch state), as is one the user may not see.
+    /// A paired server's session (on behalf of its user) may not ask it:
+    /// `Unauthenticated`, as for any request its token does not allow.
+    SavePosition {
+        id: MediaId,
+        position_ms: u64,
+    },
     MarkWatched {
         id: MediaId,
     },
@@ -1530,6 +1543,7 @@ impl Request {
             | Request::BlockShowFromNextUp { .. }
             | Request::UnblockShowFromNextUp { .. }
             | Request::ShowsBlockedFromNextUp => Some(Feature::NextUpRemove),
+            Request::SavePosition { .. } => Some(Feature::SavePosition),
             Request::Hello { .. }
             | Request::AuthMethods
             | Request::LoginPassword { .. }

@@ -87,6 +87,11 @@ impl PlaybackBackend for Routed {
     async fn stop(&self, h: &PlaybackHandle) -> Result<(), SdkError> {
         PlaybackBackend::stop(&self.on(), h).await
     }
+    /// Home, by the `fed:` id, as its reports go: the user's own server
+    /// keeps a paired server's item's progress with no playback anyway.
+    async fn save_position(&self, _: &MediaId, position: Duration) -> Result<(), SdkError> {
+        self.home.update_watch_progress(&self.item, position).await
+    }
     async fn change_quality(
         &self,
         h: &PlaybackHandle,

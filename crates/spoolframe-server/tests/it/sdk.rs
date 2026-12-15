@@ -2909,6 +2909,107 @@ async fn managed_playback_recovers_then_reports_and_stops_the_replacement() {
     server.stop().await;
 }
 
+/// The server ended the playback (as an idle expiry does) before the app
+/// finished it: `finish` saves the final position by item, with no
+/// playback, and the server starts none for it.
+#[tokio::test]
+async fn finishing_a_playback_the_server_ended_starts_no_playback() {
+    let (server, client, _) = ready("sdk-finish-ended").await;
+    server.write_media(1000);
+    let alice = alice(&server, &client).await;
+    let playback = alice
+        .open_playback(movie().id(), None, PlaybackOptions::default())
+        .await
+        .unwrap();
+    let old = playback.snapshot().handle;
+    alice.stop_playback(&old).await.unwrap();
+    playback.finish(Duration::from_secs(600)).await.unwrap();
+    assert_eq!(server.debug.playbacks.counts().started, 1);
+    assert_eq!(playback.snapshot().handle, old);
+    assert_eq!(continue_at(&alice).await, Some(Duration::from_secs(600)));
+    client.close().await;
+    server.stop().await;
+}
+
+/// Where alice's one Continue watching card is at.
+async fn continue_at(alice: &Session) -> Option<Duration> {
+    let home = alice.home().await.unwrap();
+    match home.continue_watching.as_slice() {
+        [Item::Movie(movie)] => movie.playback.position,
+        other => panic!("one movie in Continue watching, not {other:?}"),
+    }
+}
+
+/// `server` restarted, once `client` is connected to it again.
+async fn restarted(server: TestServer, client: &Client) -> TestServer {
+    let mut state = client.state(&id(&server)).unwrap();
+    let server = server.restart().await;
+    let addrs = server.server.addr().ip_addrs().copied().collect();
+    client.add_address(&id(&server), addrs).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while state.changed().await != Some(ConnectionState::Connected) {}
+    })
+    .await
+    .expect("connected again within 30 s");
+    server
+}
+
+/// The server restarted under a paused playback, a position pending: the
+/// app's `close` saves it with no playback, and the restarted server
+/// starts none.
+#[tokio::test]
+async fn closing_a_playback_after_a_server_restart_starts_no_playback() {
+    let (server, client, _) = ready("sdk-close-restarted").await;
+    server.write_media(1000);
+    let alice = alice(&server, &client).await;
+    let playback = alice
+        .open_playback(movie().id(), None, PlaybackOptions::default())
+        .await
+        .unwrap();
+    playback
+        .set_state(spoolframe_client_sdk::PlayerState::Paused {
+            pos: Duration::from_secs(100),
+        })
+        .unwrap();
+    let server = restarted(server, &client).await;
+    playback.report_position(Duration::from_secs(150)).unwrap();
+    playback.close().await.unwrap();
+    assert!(playback.is_closed());
+    assert_eq!(server.debug.playbacks.counts().started, 0);
+    assert_eq!(continue_at(&alice).await, Some(Duration::from_secs(150)));
+    client.close().await;
+    server.stop().await;
+}
+
+/// A player's next item after the server restarted under its last one:
+/// the server sees the app's own start of it, and no resume of the last.
+#[tokio::test]
+async fn a_players_next_playback_after_a_server_restart_is_its_only_start() {
+    let (server, client, _) = ready("sdk-player-restarted").await;
+    server.write_media(1000);
+    let alice = alice(&server, &client).await;
+    let player = PlayerSession::for_session(alice.clone());
+    let first = player
+        .start(movie().id().clone(), None, PlaybackOptions::default())
+        .await
+        .unwrap();
+    first
+        .set_state(spoolframe_client_sdk::PlayerState::Paused {
+            pos: Duration::from_secs(150),
+        })
+        .unwrap();
+    let server = restarted(server, &client).await;
+    player
+        .start(movie().id().clone(), None, PlaybackOptions::default())
+        .await
+        .unwrap();
+    player.end().await;
+    assert!(first.is_closed());
+    assert_eq!(server.debug.playbacks.counts().started, 1);
+    client.close().await;
+    server.stop().await;
+}
+
 /// A server that holds at most one device with no session (PX-10), with
 /// alice, and a TV signed in as her. The TV is let in past the cap: it is
 /// signed in. A stranger takes the one place left.

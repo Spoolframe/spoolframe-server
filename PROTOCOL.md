@@ -1839,6 +1839,65 @@ start is `NotFound` (the item is no longer served to the user),
 `CannotPlay` or `PlaybackStopped`. A client that holds raw handles does
 the same.
 
+It starts one only for the viewer to play on, never only to save a
+position. When the app ends a playback the server had ended (`finish`,
+`close`, `PlayerSession`'s `end`, or the start of the next item), and
+when a pause's report finds it ended, the position is saved with no
+playback: `SavePosition { id, position_ms }` (feature
+`spoolframe:save-position`), answered `Done`. It saves what the
+playback's last report and its `StopPlayback` would have: Continue
+watching, Next up and watched are as after that stop, and no play is
+counted. It is the session user's, in what they may see: an item of
+another kind, or one in a library no longer shared with them, is
+`NotFound`, and nothing is saved. A paired server's session, for its
+user, may not ask it: `Unauthenticated`, as for any request its token
+does not allow.
+
+On a server without the feature, `finish` resumes the playback to take
+the position and stops it, as before; `close`, the end of a player's
+item, and a pause's report drop the position and start nothing.
+
+A playback the server ended under a pause (or before the player said
+it plays, `set_state`) is not kept alive and not started: its position
+is saved once, and its keep-alive sends nothing more, so no conversion
+starts while the screen is paused. The player's play (`set_state`
+`Playing`), or a read, resumes it. Positions alone
+(`report_position`) do not say the player plays: an app that never
+calls `set_state` has its playback resumed only by a read.
+
+A position refused for good (`NotFound`: the item is no longer the
+user's to see; the session ended) ends the playback, as a resume
+refused so does: `finish` closes it and returns the error.
+
+A track has no watch state, only its plays: nothing is saved for one,
+and its play resumes it as any other.
+
+`close` closes the playback whatever the server answers: `is_closed`
+is true once it returns, and a new connection does not ask after it or
+start it again; from the moment it is called, nothing starts the
+playback again but `finish`'s own resume on a server without the
+feature. A stop it could not send goes later, by a task of its own that
+outlives the app's drop of the playback and ends with the client:
+`UpdatePlaybackProgress` with the position the link could not carry,
+on the same handle, then `StopPlayback`. Both name the playback, never
+the item: a server that let the playback go, or has a newer report of
+it, takes no position, so a late send never writes over what the person
+watched since, and starts nothing. A send the link failed under goes
+again on a connected link, a little later each time, within 30
+minutes; one refused for now (rate-limited, a server error) a while
+later, three times in all. A position whose stop went through, or whose
+playback the server no longer holds, is lost: a rare offline close
+loses its last seconds. `close` still returns the error. A `finish`
+whose position could not be saved stays open for a retry, as before.
+
+A paired server's item saves its position home, as its reports go
+(`UpdateWatchProgress`). Its stop, sent through that server's route, is
+not sent again later.
+
+| SDK | FFI |
+|---|---|
+| `Session::feature::<SavePosition>()` gives `save_position(item, position)`; `ManagedPlayback::finish`, `close` and `flush_and_close` use it themselves | `SpoolSession.save_position_api()` gives `SavePositionApi.save_position(item, position)`, `None` without the feature |
+
 ## Resource streams
 
 A resource stream starts with byte `2`. One CBOR `ResourceRequest` is
@@ -2474,15 +2533,16 @@ it is off, with nothing sent. A request of a feature that went off since
 | `spoolframe:change-audio` | `change_audio`, another audio track for a playing playback, kept as the person's pick ([changing tracks mid-play](#changing-tracks-mid-play)) |
 | `spoolframe:catalog-changes` | `content_changed` on the events stream, and `flush_catalog` ([what changed in Plex](#what-changed-in-plex)) |
 | `spoolframe:next-up-remove` | `hide_show_from_next_up`, `unhide_show_from_next_up`, `block_show_from_next_up`, `unblock_show_from_next_up` and `shows_blocked_from_next_up` ([removing a show from Next up](#removing-a-show-from-next-up)) |
+| `spoolframe:save-position` | `save_position`, a position saved with no playback ([SDK: a playback the server ended](#sdk-a-playback-the-server-ended)) |
 | `spoolframe:meta-libraries` | `libraries` lists Movies, Shows and Music (`meta:movies`, `meta:shows`, `meta:music`), each with the `sources` the person may see, rather than each source as a library; `items`, `item_filter_values`, search and Home take a `meta:` id and merge its sources ([meta libraries](#meta-libraries)); `item`'s `show_type`, and `episode_order`, `set_episode_order` and `show_episodes` ([show types](#show-types)). Without it, a `meta:` id is `not_found`. The SDK names it only when the app opts in |
 
 The names are dated: a feature is what was added by its date. Later
-additions get a new dated name, and a name stays once added. Nine are
+additions get a new dated name, and a name stays once added. Ten are
 not: `spoolframe:download-addons`, `spoolframe:diagnostics`,
 `spoolframe:phone-sign-in`, `spoolframe:recently-played-row`,
 `spoolframe:rating-sources`, `spoolframe:meta-libraries`,
-`spoolframe:change-audio`, `spoolframe:catalog-changes` and
-`spoolframe:next-up-remove` are named for what they bring, by the user's choice, so an app can name each on
+`spoolframe:change-audio`, `spoolframe:catalog-changes`,
+`spoolframe:next-up-remove` and `spoolframe:save-position` are named for what they bring, by the user's choice, so an app can name each on
 its own.
 
 A new reply field needs neither, unless an app built before it should

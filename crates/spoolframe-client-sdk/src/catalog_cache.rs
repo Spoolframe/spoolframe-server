@@ -360,7 +360,9 @@ pub(crate) fn clears(request: &Request) -> Option<Clear> {
         | R::SetPlayFrom { .. }
         | R::PlayPlaylist { .. }
         | R::NextInPlaylist { .. }
-        | R::SyncOfflineWatch { .. } => Clear::Watch,
+        | R::SyncOfflineWatch { .. }
+        // A playback's stop, with no playback.
+        | R::SavePosition { .. } => Clear::Watch,
         R::CreatePlaylist { .. }
         | R::UpdatePlaylist { .. }
         | R::EditPlaylist { .. }

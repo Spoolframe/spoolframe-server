@@ -7,13 +7,16 @@
 //! `spoolframe:download-addons`'s, as `october_2026()` is,
 //! `diagnostics()` `spoolframe:diagnostics`'s, `recently_played_row()`
 //! `spoolframe:recently-played-row`'s, `meta_libraries()`
-//! `spoolframe:meta-libraries`'s, and `next_up_remove()`
-//! `spoolframe:next-up-remove`'s.
+//! `spoolframe:meta-libraries`'s, `next_up_remove()`
+//! `spoolframe:next-up-remove`'s, and `save_position_api()`
+//! `spoolframe:save-position`'s (named `_api`, as its one call is
+//! `save_position` too).
 
 use std::sync::Arc;
 
 use spoolframe_client_sdk::gate::{
     Diagnostics, DownloadAddons, MetaLibraries, NextUpRemove, October2026, RecentlyPlayedRow,
+    SavePosition,
 };
 use spoolframe_client_sdk::types::{EpisodeOrder, Item, MediaId, ShowEpisodes};
 use spoolframe_client_sdk::{
@@ -172,6 +175,28 @@ impl MetaLibrariesApi {
     ) -> Result<(), SpoolError> {
         let on = self.0.clone();
         Ok(run(async move { on.set_episode_order(&show, order).await }).await?)
+    }
+}
+
+/// The calls of `spoolframe:save-position` in a session. A playback's
+/// `finish` uses it by itself, for a playback the server ended; an app
+/// calls it only for a position it keeps with no playback.
+#[derive(uniffi::Object)]
+pub struct SavePositionApi(sdk::On<SavePosition>);
+
+#[uniffi::export]
+impl SavePositionApi {
+    /// Save where the person stopped in `item`, a movie or an episode,
+    /// with no playback: Continue watching, Next up and watched are as
+    /// after a playback stopped there. An item of another kind, or one
+    /// the person may no longer see, is `NotFound`.
+    pub async fn save_position(
+        &self,
+        item: MediaId,
+        position: std::time::Duration,
+    ) -> Result<(), SpoolError> {
+        let on = self.0.clone();
+        Ok(run(async move { on.save_position(&item, position).await }).await?)
     }
 }
 
@@ -334,6 +359,15 @@ impl SpoolSession {
             .feature::<NextUpRemove>()
             .ok()
             .map(|on| Arc::new(NextUpRemoveApi(on)))
+    }
+
+    /// `spoolframe:save-position`: a position saved with no playback;
+    /// `None` when the feature is off for this connection.
+    pub fn save_position_api(&self) -> Option<Arc<SavePositionApi>> {
+        self.session
+            .feature::<SavePosition>()
+            .ok()
+            .map(|on| Arc::new(SavePositionApi(on)))
     }
 }
 

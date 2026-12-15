@@ -607,3 +607,87 @@ async fn a_choice_without_an_operation_id_is_still_done() {
     tv.close().await;
     server.stop().await;
 }
+
+/// `username` on a device that named `spoolframe:save-position`.
+async fn saving_positions(server: &TestServer, username: &str) -> (TestClient, SessionId) {
+    on_a_device(server, username, Features::only(Feature::SavePosition)).await
+}
+
+fn save(key: u32, secs: u64) -> Request {
+    Request::SavePosition {
+        id: episode(key),
+        position_ms: secs * 1000,
+    }
+}
+
+/// Continue watching's episodes, by id.
+async fn continue_watching(tv: &TestClient, session: &SessionId) -> Vec<String> {
+    home(tv, session)
+        .await
+        .continue_watching
+        .iter()
+        .map(|item| item.id().to_string())
+        .collect()
+}
+
+/// A position saved with no playback is the person's, as a playback's
+/// stop there would leave it: the episode is in their Continue watching
+/// at it, and not in another person's.
+#[tokio::test]
+async fn a_saved_position_lands_in_continue_watching() {
+    let (server, _pms) = server("save-position").await;
+    let (tv, alice) = saving_positions(&server, "alice").await;
+    let (bobs_tv, bob) = saving_positions(&server, "bob").await;
+    done(&tv, &alice, save(211, 600)).await;
+    assert_eq!(continue_watching(&tv, &alice).await, ids(&[211]));
+    assert_eq!(continue_watching(&bobs_tv, &bob).await, ids(&[]));
+    tv.close().await;
+    bobs_tv.close().await;
+    server.stop().await;
+}
+
+/// A connection whose `Hello` did not name `spoolframe:save-position` is
+/// answered `Unsupported`, and nothing is saved.
+#[tokio::test]
+async fn a_saved_position_without_the_feature_is_unsupported_and_continue_watching_unchanged() {
+    let (server, _pms) = server("save-position-off").await;
+    let (tv, alice) = on_a_device(&server, "alice", Features::empty()).await;
+    let response = tv.call(Some(&alice), save(211, 600)).await;
+    assert!(
+        matches!(response, Response::Err(Error::Unsupported { .. })),
+        "{response:?}"
+    );
+    assert_eq!(continue_watching(&tv, &alice).await, ids(&[]));
+    tv.close().await;
+    server.stop().await;
+}
+
+/// A position for an item in a library no longer shared with the person
+/// is refused as not there, and nothing is saved: shared again, their
+/// Continue watching is as it was.
+#[tokio::test]
+async fn a_saved_position_in_a_library_no_longer_shared_is_refused_and_continue_watching_unchanged()
+{
+    let (server, _pms, _web) = server_and_web("save-position-unshared").await;
+    let (tv, alice) = saving_positions(&server, "alice").await;
+    let bob = server.store.user_by_name("bob").await.unwrap().unwrap();
+    let only_bob = [Principal::LocalUser(bob.id).to_string()].into();
+    server
+        .sharing
+        .set(&SHOWS.parse().unwrap(), false, &only_bob, "root")
+        .await
+        .unwrap();
+    let response = tv.call(Some(&alice), save(211, 600)).await;
+    assert!(
+        matches!(response, Response::Err(Error::NotFound { .. })),
+        "{response:?}"
+    );
+    server
+        .sharing
+        .set(&SHOWS.parse().unwrap(), true, &Default::default(), "root")
+        .await
+        .unwrap();
+    assert_eq!(continue_watching(&tv, &alice).await, ids(&[]));
+    tv.close().await;
+    server.stop().await;
+}

@@ -303,6 +303,35 @@ async fn a_stop_writes_the_report_the_throttle_held() {
     .await
 }
 
+/// A position save refused (the item is in a library now hidden from the
+/// person) changes nothing: the report the throttle held is still the
+/// stop's to write.
+#[tokio::test]
+async fn a_refused_saved_position_keeps_the_held_report() {
+    crate::catalog::scope::as_person(async move {
+        let h = harness("save-refused").await;
+        let id = movie().id().clone();
+        h.progress(h.alice, &id, 1800).await;
+        h.progress(h.alice, &id, 1806).await;
+        let hidden = spoolframe_types::LibraryId::new(Namespace::Plex, "9").unwrap();
+        h.catalog.move_to(&id, hidden.clone());
+        let save = h
+            .watch
+            .save_position(h.alice, &id, Duration::from_secs(2400), None);
+        assert!(
+            crate::catalog::scope::within([hidden].into(), save)
+                .await
+                .is_err()
+        );
+        h.watch.stopped(h.alice, &id, None).await.unwrap();
+        assert_eq!(
+            h.state_of(h.alice, &id).await.position,
+            Some(Duration::from_secs(1806))
+        );
+    })
+    .await
+}
+
 /// A new playback started soon after the last one's write has all its
 /// reports held, its first too: its stop still writes where it stopped,
 /// not the last playback's place.

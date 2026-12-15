@@ -86,6 +86,9 @@ impl ManagedPlayback {
         match player {
             PlayerState::Playing { .. } => {
                 state.playing_since.get_or_insert_with(Instant::now);
+                // The viewer plays: a playback the server ended under the
+                // pause is resumed at its next report or read.
+                state.server_ended = false;
             }
             PlayerState::Paused { .. } => state.playing_since = None,
         }
@@ -105,10 +108,13 @@ impl ManagedPlayback {
     }
 
     /// Report where the player is, then stop: after every report queued
-    /// before it. As [`Self::finish`] at the last position known.
+    /// before it. A [`Self::close`] at the last position known: it never
+    /// starts a playback, and the playback is closed whatever the server
+    /// answers ([`PlayerSession`](super::PlayerSession)'s `end` and the
+    /// end of the playback before a `start`).
     pub async fn flush_and_close(&self) -> Result<(), SdkError> {
         let at = self.0.state.lock().position;
-        self.close_at(at).await
+        self.close_at(at, super::Ending::Close).await
     }
 
     /// What this tick sends, if anything.
@@ -145,6 +151,18 @@ impl ManagedPlayback {
                 Some(Tick::Report(pos))
             }
             PlayerState::Paused { pos } => {
+                // Ended under the pause: nothing keeps it alive, and
+                // nothing starts it, until the player plays. A position
+                // not saved yet (refused for now) is tried again each
+                // KEEP_ALIVE, until it is saved or refused for good.
+                if state.server_ended {
+                    let unsaved = state.pending?;
+                    if now.duration_since(state.contact) < Self::KEEP_ALIVE {
+                        return None;
+                    }
+                    state.contact = now;
+                    return Some(Tick::Report(unsaved));
+                }
                 if !keep_alive || now.duration_since(state.contact) < Self::KEEP_ALIVE {
                     return None;
                 }
@@ -161,7 +179,12 @@ impl ManagedPlayback {
 
     async fn on_tick(&self) {
         let Some(tick) = self.tick() else { return };
-        if let Tick::ReadByte = tick {
+        let paused = matches!(self.0.state.lock().player, Some(PlayerState::Paused { .. }));
+        if let Tick::ReadByte = tick
+            && paused
+        {
+            self.keep_paused_alive().await;
+        } else if let Tick::ReadByte = tick {
             let playback = self.snapshot();
             let read = match playback.plan {
                 PlaybackPlan::Converted {
@@ -183,6 +206,48 @@ impl ManagedPlayback {
         }
         if let Err(error) = self.flush_inner().await {
             let _ = self.0.errors.send(error);
+        }
+    }
+}
+
+impl ManagedPlayback {
+    /// A paused paired server's item's keep-alive read, on its handle as
+    /// it is: one the server ended is not started again for it
+    /// ([`super::State::server_ended`]), only when the player plays.
+    async fn keep_paused_alive(&self) {
+        let playback = self.snapshot();
+        let backend = &self.0.backend;
+        let read = match playback.plan {
+            PlaybackPlan::Converted {
+                delivery: Delivery::Progressive,
+                ..
+            } => backend
+                .read_chunk(&playback.handle, playback.epoch, 0, 1)
+                .await
+                .map(drop),
+            PlaybackPlan::Converted { .. } => backend
+                .manifest(
+                    &playback.handle,
+                    spoolframe_protocol::ManifestKind::Media,
+                    0,
+                )
+                .await
+                .map(drop),
+            _ => backend.read(&playback.handle, 0, 1).await.map(drop),
+        };
+        match read {
+            Ok(()) => self.0.state.lock().contact = Instant::now(),
+            Err(SdkError::PlaybackExpired) => {
+                let mut state = self.0.state.lock();
+                if state.playback.handle == playback.handle {
+                    state.server_ended = true;
+                }
+            }
+            Err(error) => {
+                // An admin's stop ends it for good, as any use's does.
+                self.latch(&playback.handle, &error);
+                tracing::debug!(%error, "keeping the paused playback alive");
+            }
         }
     }
 }

@@ -793,6 +793,11 @@ impl SpoolPlayback {
     /// (`seek_started`) does not wait, and nothing is lost: when the ticks
     /// stop the last goes out at its turn, and `flush`, `finish`, `stop`
     /// and dropping it send it now. Call `flush` on pause.
+    ///
+    /// Positions alone do not say the player plays: a playback the server
+    /// ended (it restarted, or the playback idled out) is resumed by a
+    /// report only once `set_state` has said `Playing`; else its position
+    /// is saved without it, and a read resumes it. Call `set_state` too.
     pub fn report_position(&self, position: Duration) -> Result<(), SpoolError> {
         Ok(self.managed()?.report_position(position)?)
     }

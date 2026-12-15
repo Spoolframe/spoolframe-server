@@ -767,7 +767,7 @@ impl SessionParts {
 /// cache entry reads itself again with. The cache is the client's, so
 /// a whole session there would keep the client from ever being dropped.
 #[derive(Clone)]
-struct WeakSession {
+pub(crate) struct WeakSession {
     client: crate::WeakClient,
     parts: SessionParts,
     remembered: Option<bool>,
@@ -775,7 +775,7 @@ struct WeakSession {
 }
 
 impl WeakSession {
-    fn of(session: &Session) -> Self {
+    pub(crate) fn of(session: &Session) -> Self {
         Self {
             client: session.client.downgrade(),
             parts: session.parts(),
@@ -787,7 +787,7 @@ impl WeakSession {
     /// The session, while any clone of its client is held, with its
     /// user's newest token here: the one it was made with may have been
     /// replaced by a resume or a sign-in since, and revoked.
-    fn upgrade(&self) -> Option<Session> {
+    pub(crate) fn upgrade(&self) -> Option<Session> {
         let mut session = self.parts.clone().attach(self.client.upgrade()?);
         let newest = session
             .client

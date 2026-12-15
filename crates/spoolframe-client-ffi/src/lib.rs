@@ -65,7 +65,7 @@ pub use events::{
 };
 pub use features::{
     DiagnosticsApi, NextUpRemoveApi, October2026Api, October2026InvitedApi, RecentlyPlayedRowApi,
-    diagnostics_log_limit,
+    SavePositionApi, diagnostics_log_limit,
 };
 pub use logs::{LogLevel, LogSink, set_log_sink};
 pub use markers::SpoolMarkers;

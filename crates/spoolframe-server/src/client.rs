@@ -88,6 +88,7 @@ pub(crate) fn features() -> Features {
         | Feature::ChangeAudio
         | Feature::CatalogChanges
         | Feature::NextUpRemove
+        | Feature::SavePosition
 }
 
 /// How long shutdown waits to deliver `ShuttingDown` to one client.
@@ -2484,7 +2485,17 @@ impl ClientProtocol {
                         revision,
                         Request::ReadSubtitleSegment { handle, n: segment },
                     ),
-                    _ => unreachable!(),
+                    // A kind added to the protocol with no handler here:
+                    // refused, not a panic that ends the connection's task.
+                    other => {
+                        tracing::warn!(
+                            kind = other.kind(),
+                            "a resource request of a kind this server does not serve"
+                        );
+                        return Err(Error::Unsupported {
+                            request: format!("resource request {}", other.kind()),
+                        });
+                    }
                 };
                 let (session, who) = self
                     .authenticate_unrestricted_or_remote(connection, state, Some(session))
@@ -5030,6 +5041,40 @@ impl ClientProtocol {
                         hello.device_name.clone(),
                     );
                 }
+                Ok(Reply::Done)
+            }
+            // Feature `spoolframe:save-position`: a playback's last report
+            // and its stop, for one the server ended, with no playback
+            // started to take them. Run in the person's scope as every
+            // request is: an item they may not see is `NotFound`.
+            Request::SavePosition { id, position_ms } => {
+                // A paired server's user keeps their state at home (P8-03),
+                // as their playback's reports and stop do. Its sessions'
+                // tokens do not allow this request (`Unauthenticated`
+                // before here, `RemoteSessionUser::allows`): this is a
+                // backstop should one ever.
+                if matches!(who, Who::Remote(_)) {
+                    return Err(Error::Unsupported {
+                        request: "a position saved on a paired server".into(),
+                    });
+                }
+                // In turn with the reports of a playback of it on this
+                // session, as each report is.
+                let _progress = self
+                    .services
+                    .playbacks
+                    .progress_control(&session, &id)
+                    .await;
+                self.services
+                    .watch
+                    .save_position(
+                        principal,
+                        &id,
+                        Duration::from_millis(position_ms),
+                        Some(connection.stable_id()),
+                    )
+                    .await
+                    .map_err(watch_error)?;
                 Ok(Reply::Done)
             }
             Request::MarkWatched { id } => {

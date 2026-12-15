@@ -117,6 +117,11 @@ pub struct Watch {
     /// Libraries walked for a filter or sort by watch state, kept for the
     /// pages after the first ([`browse`]).
     walks: Arc<browse::Walks>,
+    /// Each (principal, item)'s last write of a playback's end, in turn: a
+    /// stop writing the report it held, and a position saved with no
+    /// playback ([`Watch::save_position`]). Without it, a stop that took
+    /// its held report before the save could write it after.
+    ends: crate::keyed_locks::KeyedLocks,
 }
 
 /// Where a device got to in an item while it had no server (PX-38).
@@ -271,6 +276,7 @@ impl Watch {
             show_ids: Mutex::default(),
             changed: tokio::sync::broadcast::Sender::new(CHANGES),
             walks: Arc::default(),
+            ends: crate::keyed_locks::KeyedLocks::default(),
         }
     }
 
@@ -582,6 +588,7 @@ impl Watch {
         if !tracked(id) {
             return Ok(());
         }
+        let _end = self.ends.lock(&format!("{principal}:{id}")).await;
         let held = self
             .written
             .lock()
@@ -599,6 +606,48 @@ impl Watch {
             from,
         });
         saved.map(drop)
+    }
+
+    /// Where `principal` stopped in `id`, saved with no playback
+    /// (`SavePosition`): what a playback's last report and its
+    /// [`Watch::stopped`] write together, for one the server ended before
+    /// the app gave it up. Written whatever the throttle, as the stop
+    /// writes its held report, and told as shown, as a stop is. An item
+    /// with no watch state is `NotTracked`; one the person may not see
+    /// fails as the catalog's read of it does.
+    ///
+    /// Once written, the report the throttle holds for `(principal, id)` is
+    /// dropped, whichever playback held it: the map does not say which.
+    /// Most often it is the ended playback's own, which an idle expiry
+    /// does not write ([`Watch::stopped`] runs only at a `StopPlayback`),
+    /// and which a later stop of the item would write over this newer
+    /// position. A playback of the same item by the same person on another
+    /// device that is still playing loses only the one report held: its
+    /// next report, within the throttle or not, holds or writes its place
+    /// again. A save that fails (the item is not the person's to see)
+    /// changes nothing. It runs in turn with [`Watch::stopped`] for the
+    /// same principal and item.
+    pub async fn save_position(
+        &self,
+        principal: Principal,
+        id: &MediaId,
+        position: Duration,
+        from: Option<usize>,
+    ) -> Result<(), WatchError> {
+        if !tracked(id) {
+            return Err(WatchError::NotTracked(id.clone()));
+        }
+        let _end = self.ends.lock(&format!("{principal}:{id}")).await;
+        // Writes, then replaces the throttle's entry, held report and all.
+        let saved = self.write_progress(principal, id, position).await?;
+        self.tell(WatchChange {
+            principal,
+            items: vec![id.clone()],
+            written: saved.is_some(),
+            shown: true,
+            from,
+        });
+        Ok(())
     }
 
     /// Tell that what clients show of `id` changed, no state written.
