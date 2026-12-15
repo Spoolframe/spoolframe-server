@@ -31,6 +31,7 @@
       "keyed_locks",
       "link_stats",
       "media_sandbox",
+      "meter",
       "principal",
       "recent",
       "redact",
@@ -148,10 +149,6 @@
         "uses": "Type EventStream"
       },
       {
-        "edge": "admission -> metrics",
-        "uses": "sub stage"
-      },
-      {
         "edge": "announce -> admin_http",
         "uses": "Type Network"
       },
@@ -162,10 +159,6 @@
       {
         "edge": "principal -> remote_sessions",
         "uses": "Type RemoteSessionUser"
-      },
-      {
-        "edge": "refusals -> metrics",
-        "uses": "Type Counter"
       },
       {
         "edge": "sealing -> backup",
@@ -224,10 +217,6 @@
         "uses": "CONST FIRST_PLEX_SERVER, Type CatalogConfig"
       },
       {
-        "edge": "catalog -> metrics",
-        "uses": "sub caches, Type Counter, sub stage"
-      },
-      {
         "edge": "content_changes -> events",
         "uses": "Type ConnectionFeatures, Type EventStreams, Type ItemsByConnection, fn affected_connections"
       },
@@ -240,16 +229,8 @@
         "uses": "fn unserved"
       },
       {
-        "edge": "plex_sync -> metrics",
-        "uses": "Type Counter, Type Histograms, sub histogram"
-      },
-      {
         "edge": "watch -> client",
         "uses": "fn unserved"
-      },
-      {
-        "edge": "watch -> metrics",
-        "uses": "sub stage"
       },
       {
         "edge": "watch -> playback",
@@ -258,18 +239,6 @@
       {
         "edge": "ahead -> previews",
         "uses": "sub ahead"
-      },
-      {
-        "edge": "encode -> metrics",
-        "uses": "Type Histograms, sub histogram, Type Counter"
-      },
-      {
-        "edge": "index_ahead -> metrics",
-        "uses": "Type Counter"
-      },
-      {
-        "edge": "ocr_ahead -> metrics",
-        "uses": "Type Counter"
       },
       {
         "edge": "optimized -> config",
@@ -284,48 +253,12 @@
         "uses": "Type RemotePlay"
       },
       {
-        "edge": "playback -> metrics",
-        "uses": "Type Histograms, Type Counter, sub histogram, sub history"
-      },
-      {
-        "edge": "subtitle_ahead -> metrics",
-        "uses": "Type Counter"
-      },
-      {
-        "edge": "subtitles -> metrics",
-        "uses": "Type Counter"
-      },
-      {
-        "edge": "warm_up -> metrics",
-        "uses": "Type Counter"
-      },
-      {
-        "edge": "artwork -> metrics",
-        "uses": "sub caches, sub stage, Type Counter"
-      },
-      {
         "edge": "downloads -> config",
         "uses": "Type DownloadSettings"
       },
       {
-        "edge": "faces -> metrics",
-        "uses": "Type Counter"
-      },
-      {
-        "edge": "hybrid -> metrics",
-        "uses": "Type Counter, sub caches"
-      },
-      {
-        "edge": "previews -> metrics",
-        "uses": "sub caches, Type Counter"
-      },
-      {
         "edge": "federation -> client",
         "uses": "fn download_error"
-      },
-      {
-        "edge": "federation -> metrics",
-        "uses": "Type Counter, Type Histograms, fn histogram, sub history"
       },
       {
         "edge": "federation -> network",

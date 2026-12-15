@@ -301,7 +301,7 @@ fn instruments(provider: &SdkMeterProvider, metrics: &Arc<Metrics>, all: &[Famil
                     .build();
             }
             // No observable histogram in OpenTelemetry: each value is
-            // recorded as it is observed instead (`metrics::histogram`).
+            // recorded as it is observed instead (`meter::histogram`).
             Kind::Histogram => {}
         }
     }

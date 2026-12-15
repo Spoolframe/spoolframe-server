@@ -25,7 +25,7 @@ use spoolframe_media::sandbox::{GpuUse, Tool, Vulkan};
 use super::JobLimits;
 use super::args::{Made, PLAYLIST};
 use super::codec_strings::CodecStrings;
-use crate::metrics::{Counter, Histograms};
+use crate::meter::{Counter, Histograms};
 
 pub(crate) use self::budget::Yielding;
 pub use self::budget::{BudgetUse, CardLimit, Load, Slot, Units};

@@ -40,7 +40,7 @@ use tokio::sync::Notify;
 use super::stats::Proxying;
 use super::{AssertError, Federation, peer_addr};
 use crate::keyed_locks::KeyedLocks;
-use crate::metrics::Counter;
+use crate::meter::Counter;
 use crate::principal::Who;
 use crate::store::federation::PeerRecord;
 

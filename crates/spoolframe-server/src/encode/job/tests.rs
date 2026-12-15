@@ -452,12 +452,12 @@ async fn a_run_s_speed_is_observed_at_its_end_and_a_short_run_s_is_not() {
     // The run is timed from just after ffmpeg is spawned to its exit,
     // so within what the test waited for it.
     let waited = started.elapsed().as_secs_f64();
-    let family = histograms.family(&crate::metrics::histogram::CONVERSION_SPEED);
+    let family = histograms.family(&crate::meter::histogram::CONVERSION_SPEED);
     let [sample] = family.samples.as_slice() else {
         panic!("{family:?}");
     };
     assert_eq!(sample.labels, [("kind", "remux".to_owned())]);
-    let crate::metrics::Value::Histogram(h) = &sample.value else {
+    let crate::meter::Value::Histogram(h) = &sample.value else {
         panic!("{sample:?}");
     };
     assert_eq!(h.count, 1);

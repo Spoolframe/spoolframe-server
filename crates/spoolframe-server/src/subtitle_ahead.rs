@@ -30,7 +30,7 @@ use spoolframe_media::{MediaDescriptor, Prober};
 use spoolframe_protocol::{ConvertedSubtitle, PlaybackPlan, Selection, SubtitleAction};
 use spoolframe_types::{Delivery, MediaId, SubtitleFormat, TrackPreferences};
 
-use crate::metrics::Counter;
+use crate::meter::Counter;
 use crate::next_up::{AheadFor, NextUp, NextUpJob, Viewer};
 use crate::planner;
 use crate::recent::Recent;

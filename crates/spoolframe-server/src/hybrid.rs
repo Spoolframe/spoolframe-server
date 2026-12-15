@@ -11,8 +11,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::metrics::Counter;
-use crate::metrics::caches::Evictions;
+use crate::meter::Counter;
+use crate::meter::caches::Evictions;
 
 use foyer::{
     BlockEngineConfig, Code, DeviceBuilder, FsDeviceBuilder, HybridCache, HybridCacheBuilder,

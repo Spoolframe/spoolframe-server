@@ -561,10 +561,10 @@ pub struct WatchSync {
     tasks: Mutex<HashMap<LocalUserId, tokio::task::AbortHandle>>,
     /// Runs since the server started that synced, and that could not
     /// (P3-14). A dry run is not one.
-    runs_ok: crate::metrics::Counter,
-    runs_failed: crate::metrics::Counter,
+    runs_ok: crate::meter::Counter,
+    runs_failed: crate::meter::Counter,
     /// Where each run's time goes.
-    histograms: std::sync::OnceLock<Arc<crate::metrics::Histograms>>,
+    histograms: std::sync::OnceLock<Arc<crate::meter::Histograms>>,
 }
 
 impl std::fmt::Debug for WatchSync {
@@ -615,7 +615,7 @@ impl WatchSync {
     }
 
     /// Observe each run's time into `histograms` (P3-14).
-    pub fn record_into(&self, histograms: Arc<crate::metrics::Histograms>) {
+    pub fn record_into(&self, histograms: Arc<crate::meter::Histograms>) {
         let _ = self.histograms.set(histograms);
     }
 
@@ -666,7 +666,7 @@ impl WatchSync {
             };
             if let Some(histograms) = self.histograms.get() {
                 histograms.observe(
-                    &crate::metrics::histogram::PLEX_SYNC_DURATION,
+                    &crate::meter::histogram::PLEX_SYNC_DURATION,
                     began.elapsed().as_secs_f64(),
                     &[("outcome", outcome)],
                 );
@@ -1763,16 +1763,16 @@ mod tests {
             .await
             .unwrap();
         let sync = WatchSync::new(Arc::default(), accounts_at(&dir, store), STARTED, STARTED);
-        let histograms = Arc::new(crate::metrics::Histograms::default());
+        let histograms = Arc::new(crate::meter::Histograms::default());
         sync.record_into(histograms.clone());
         let _ = sync.run(alice, true).await;
         let _ = sync.run(alice, false).await;
-        let family = histograms.family(&crate::metrics::histogram::PLEX_SYNC_DURATION);
+        let family = histograms.family(&crate::meter::histogram::PLEX_SYNC_DURATION);
         let counts: Vec<_> = family
             .samples
             .iter()
             .map(|s| match &s.value {
-                crate::metrics::Value::Histogram(h) => (s.labels.clone(), h.count),
+                crate::meter::Value::Histogram(h) => (s.labels.clone(), h.count),
                 other => panic!("{other:?}"),
             })
             .collect();

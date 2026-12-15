@@ -78,7 +78,7 @@ impl EncodeJob {
     pub fn read_waited(&self, waited: Option<Duration>) {
         if let Some(histograms) = &self.shared.histograms {
             histograms.observe(
-                &crate::metrics::histogram::SEGMENT_READ_WAIT,
+                &crate::meter::histogram::SEGMENT_READ_WAIT,
                 waited.map_or(0.0, |w| w.as_secs_f64()),
                 &[],
             );

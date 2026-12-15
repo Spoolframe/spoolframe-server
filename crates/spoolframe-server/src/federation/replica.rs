@@ -706,7 +706,7 @@ impl Federation {
         };
         if let Some(ok) = outcome {
             self.stats
-                .synced(ok, began.elapsed(), crate::metrics::history::unix_ms());
+                .synced(ok, began.elapsed(), crate::meter::unix_ms());
         }
         tracing::Span::current().record(
             "outcome",

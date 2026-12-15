@@ -16,8 +16,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::hybrid::{self, Tiers};
-use crate::metrics::Counter;
-use crate::metrics::caches::CacheStats;
+use crate::meter::Counter;
+use crate::meter::caches::CacheStats;
 
 /// What a set is: everything a client needs to find the tile for a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,7 +176,7 @@ impl Cache {
     pub fn stats(&self) -> CacheStats {
         CacheStats {
             memory_bytes: self.memory_bytes(),
-            disk_bytes: Some(crate::metrics::caches::disk_bytes(&self.dir)),
+            disk_bytes: Some(crate::meter::caches::disk_bytes(&self.dir)),
             hits: self.hits.get(),
             misses: self.misses.get(),
             joined: None,
@@ -235,7 +235,7 @@ impl Cache {
         } else {
             self.misses.inc();
         }
-        crate::metrics::caches::record_hit(set.is_some());
+        crate::meter::caches::record_hit(set.is_some());
         set
     }
 

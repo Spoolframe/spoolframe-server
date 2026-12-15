@@ -39,7 +39,7 @@ use tracing::Instrument as _;
 use super::lookups::{self, WalkCache};
 use super::{ids, meta};
 use crate::config::FIRST_PLEX_SERVER;
-use crate::metrics::stage::PERF;
+use crate::meter::stage::PERF;
 
 /// One Plex server the catalog reads from.
 #[derive(Debug, Clone)]

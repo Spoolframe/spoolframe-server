@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 
-use crate::metrics::Counter;
+use crate::meter::Counter;
 use crate::next_up::{AheadFor, NextUp, NextUpJob};
 use crate::recent::Recent;
 

@@ -46,8 +46,8 @@ use spoolframe_catalog::{CatalogError, ItemPage, ItemWithChildren};
 use spoolframe_plex::{Changes, Stamp, Stamped, Tag};
 use spoolframe_types::{Item, Library, LibraryId};
 
-use crate::metrics::Counter;
-use crate::metrics::caches::{CacheStats, Evictions};
+use crate::meter::Counter;
+use crate::meter::caches::{CacheStats, Evictions};
 
 /// How long a reply is used as it is.
 pub const KEPT_FOR: Duration = Duration::from_secs(60);
@@ -418,7 +418,7 @@ impl Replies {
             inner.refresh(key, generation, stamp, tags.to_vec(), fill);
             return (Ok(value), "stale");
         }
-        crate::metrics::caches::record_hit(false);
+        crate::meter::caches::record_hit(false);
         let (answer, role) = inner
             .fetching
             .run_from(key, generation, stamp, inner.changes.joins(tags), fill)
@@ -453,7 +453,7 @@ impl Replies {
 impl Inner {
     fn hit(&self) {
         self.hits.inc();
-        crate::metrics::caches::record_hit(true);
+        crate::meter::caches::record_hit(true);
     }
 
     /// `fetch`, begun at `stamp`, its reply kept whole, or its failure

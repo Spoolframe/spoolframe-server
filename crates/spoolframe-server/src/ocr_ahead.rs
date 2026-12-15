@@ -31,7 +31,7 @@ use spoolframe_types::{MediaId, SubtitleFormat};
 
 use crate::ahead::{AheadJob, AheadWalk, AheadWorker};
 use crate::encode::Encoding;
-use crate::metrics::Counter;
+use crate::meter::Counter;
 use crate::subtitles::{Background, OcrMode, Subtitles, TextSource};
 
 /// What the background OCR is doing now.

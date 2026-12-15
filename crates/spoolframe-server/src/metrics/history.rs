@@ -12,6 +12,8 @@ use spoolframe_admin_api::{
 
 use super::Family;
 
+pub use crate::meter::unix_ms;
+
 /// How often the metrics are read.
 pub const SAMPLE_EVERY: Duration = Duration::from_secs(10);
 /// How far back the graphs go.
@@ -321,13 +323,6 @@ impl History {
         let before = readings.iter().rev().find(|r| now.at - r.at >= 1000);
         now.point(before)
     }
-}
-
-/// Unix milliseconds now.
-pub fn unix_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
 }
 
 #[cfg(test)]

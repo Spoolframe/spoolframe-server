@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::metrics::{Counter, Histograms, histogram};
+use crate::meter::{Counter, Histograms, histogram};
 
 /// What a pair asks this server, as the metrics name it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

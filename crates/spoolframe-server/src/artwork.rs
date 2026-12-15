@@ -23,7 +23,7 @@ use spoolframe_types::{ArtworkId, Namespace};
 
 use crate::covers::Local;
 use crate::hybrid::{self, Tiers};
-use crate::metrics::Counter;
+use crate::meter::Counter;
 
 /// JPEG quality for resized images without transparency.
 const JPEG_QUALITY: u8 = 85;
@@ -343,10 +343,10 @@ impl ArtworkCache {
 
     /// Its memory, disk, reads and evictions now (P3-14). Reads are the
     /// images served: an original fetched only to make a size is not one.
-    pub fn stats(&self) -> crate::metrics::caches::CacheStats {
-        crate::metrics::caches::CacheStats {
+    pub fn stats(&self) -> crate::meter::caches::CacheStats {
+        crate::meter::caches::CacheStats {
             memory_bytes: self.memory_bytes(),
-            disk_bytes: Some(crate::metrics::caches::disk_bytes(&self.dir)),
+            disk_bytes: Some(crate::meter::caches::disk_bytes(&self.dir)),
             hits: self.hits.get(),
             misses: self.misses.get(),
             joined: None,
@@ -369,7 +369,7 @@ impl ArtworkCache {
         } else {
             self.misses.inc();
         }
-        crate::metrics::caches::record_hit(hit);
+        crate::meter::caches::record_hit(hit);
         Ok(image)
     }
 
@@ -561,7 +561,7 @@ impl ArtworkCache {
         // The span covers the wait for a resize slot too, named as
         // `queued_ms`, so a trace shows no gap before the resize.
         let span = tracing::info_span!(
-            target: crate::metrics::stage::PERF,
+            target: crate::meter::stage::PERF,
             "artwork.resize",
             original.bytes = original.bytes.len(),
             queued_ms = tracing::field::Empty,
@@ -593,7 +593,7 @@ impl ArtworkCache {
     /// in a span of its own with its size: the upstream wait.
     async fn fetched(&self, id: &ArtworkId) -> Result<Image, ArtworkError> {
         let span = tracing::info_span!(
-            target: crate::metrics::stage::PERF,
+            target: crate::meter::stage::PERF,
             "artwork.fetch",
             bytes = tracing::field::Empty,
         );

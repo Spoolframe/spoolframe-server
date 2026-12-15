@@ -14,7 +14,7 @@ use tokio::time::MissedTickBehavior;
 use spoolframe_media::encoders::VideoEncoder;
 use spoolframe_media::sandbox::{Jail, Tool};
 
-use crate::metrics::Histograms;
+use crate::meter::Histograms;
 
 use super::process::{exit_blames_gpu, out_time_us, signal};
 use super::*;
@@ -121,7 +121,7 @@ impl Shared {
                 && running >= Duration::from_secs(1)
             {
                 histograms.observe(
-                    &crate::metrics::histogram::CONVERSION_SPEED,
+                    &crate::meter::histogram::CONVERSION_SPEED,
                     speed,
                     &[("kind", self.load.as_str())],
                 );

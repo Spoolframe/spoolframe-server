@@ -41,7 +41,7 @@ use spoolframe_media::codecs;
 use spoolframe_media::{Prober, VideoRange};
 use spoolframe_types::{ArtworkId, MediaId, MediaKind, Namespace};
 
-use crate::metrics::Counter;
+use crate::meter::Counter;
 use tokio::sync::{Notify, watch};
 
 use self::cache::Cache;
@@ -432,7 +432,7 @@ impl Previews {
     }
 
     /// The cache's memory, disk, reads and evictions now (P3-14).
-    pub fn cache_stats(&self) -> crate::metrics::caches::CacheStats {
+    pub fn cache_stats(&self) -> crate::meter::caches::CacheStats {
         self.cache.stats()
     }
 

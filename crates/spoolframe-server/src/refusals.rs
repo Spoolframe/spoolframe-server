@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
 use crate::clock::Clock;
-use crate::metrics::Counter;
+use crate::meter::Counter;
 
 /// The target every refused-request line has.
 pub const TARGET: &str = "spoolframe::refused";

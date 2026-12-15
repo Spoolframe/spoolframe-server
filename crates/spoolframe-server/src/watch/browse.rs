@@ -25,7 +25,7 @@ use spoolframe_types::{
 
 use super::{Watch, WatchError};
 use crate::catalog::lookups::{self, Lookup, WalkCache};
-use crate::metrics::stage::PERF;
+use crate::meter::stage::PERF;
 use crate::principal::Principal;
 use crate::store::watch::Seen;
 use tracing::Instrument as _;

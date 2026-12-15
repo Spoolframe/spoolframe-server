@@ -30,7 +30,7 @@ use tokio::sync::{Semaphore, watch};
 use tract_nnef::prelude::*;
 
 use crate::artwork::{ArtworkCache, ArtworkError};
-use crate::metrics::Counter;
+use crate::meter::Counter;
 use crate::store::Store;
 
 const MODEL: &[u8] = include_bytes!("../assets/yunet-2023mar.nnef.tar");

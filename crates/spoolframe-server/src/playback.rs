@@ -16,7 +16,7 @@ use std::sync::Arc;
 use tokio::sync::watch;
 
 use crate::encode::Conversion;
-use crate::metrics::Counter;
+use crate::meter::Counter;
 use crate::subtitles::TextState;
 
 /// How long a handle lives unused: no reads, and no request naming it (a
@@ -69,7 +69,7 @@ const ENDED_MAX: usize = 200;
 
 /// Unix milliseconds now.
 fn unix_ms() -> i64 {
-    crate::metrics::history::unix_ms()
+    crate::meter::unix_ms()
 }
 
 /// Who plays a playback, as playback debug names them (P3-15).
@@ -931,7 +931,7 @@ pub struct Playbacks {
     /// Told of each playback's start, progress and end ([`Observer`]).
     observers: parking_lot::RwLock<Vec<Arc<dyn Observer>>>,
     /// Where the time to a playback's first media goes (P3-14).
-    histograms: std::sync::OnceLock<Arc<crate::metrics::Histograms>>,
+    histograms: std::sync::OnceLock<Arc<crate::meter::Histograms>>,
 }
 
 /// What [`Playbacks::on_end`] calls.
@@ -1269,7 +1269,7 @@ impl Playbacks {
 
     /// Observe the time to each playback's first media into `histograms`
     /// (P3-14).
-    pub fn record_into(&self, histograms: Arc<crate::metrics::Histograms>) {
+    pub fn record_into(&self, histograms: Arc<crate::meter::Histograms>) {
         let _ = self.histograms.set(histograms);
     }
 
@@ -1615,7 +1615,7 @@ impl Playbacks {
         };
         if let (Some((plan, took)), Some(histograms)) = (first, self.histograms.get()) {
             histograms.observe(
-                &crate::metrics::histogram::PLAYBACK_FIRST_SEGMENT,
+                &crate::meter::histogram::PLAYBACK_FIRST_SEGMENT,
                 took.as_secs_f64(),
                 &[("plan", plan.as_str())],
             );

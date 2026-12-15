@@ -357,7 +357,7 @@ impl Peer {
             // When a device stops waiting on a stranger's few streams: a
             // trace's waits before this line are the limit's.
             tracing::debug!(
-                target: crate::metrics::stage::PERF,
+                target: crate::meter::stage::PERF,
                 streams = KNOWN_BI_STREAMS,
                 "a connection's limits raised to a known device's"
             );

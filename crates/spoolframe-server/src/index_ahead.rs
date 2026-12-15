@@ -28,7 +28,7 @@ use spoolframe_types::MediaId;
 
 use crate::ahead::{AheadJob, AheadWalk, AheadWorker};
 use crate::encode::Encoding;
-use crate::metrics::Counter;
+use crate::meter::Counter;
 
 /// The keyframes read ahead's worker.
 pub type IndexAhead = AheadWorker<IndexJob>;
