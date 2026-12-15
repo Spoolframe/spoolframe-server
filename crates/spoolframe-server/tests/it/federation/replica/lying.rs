@@ -3,7 +3,9 @@
 //! handler over fakes, and its client protocol answers a proxied play as a
 //! server would, but answers a read with a length far past what was asked,
 //! and sends none of it. SB, a whole server, plays its film through itself
-//! to a device over QUIC and to a player over HTTP.
+//! to a device over QUIC and to a player over HTTP. The same stand-in,
+//! honest but slow ([`Trickle`]), shows SB's HTTP port handing SA's bytes
+//! on as they come.
 
 use spoolframe_federation::{
     FederationProtocol, Live, Peers, Shares, Strangers, SyncAnswer, Unshared,
@@ -19,7 +21,7 @@ use spoolframe_protocol::resource::{ResourceMetadata, ResourceRequest, ResourceR
 use spoolframe_protocol::rpc::{RpcReply, RpcRequest, RpcResponse, ServerInstance};
 use spoolframe_protocol::streams::bi;
 use spoolframe_protocol::{
-    PlaybackHandle, PlaybackPlan, Reply, Selection, ServerId, ServerInfo, SessionId,
+    MediaRead, PlaybackHandle, PlaybackPlan, Reply, Selection, ServerId, ServerInfo, SessionId,
 };
 use spoolframe_server::store::federation::NewPeer;
 use spoolframe_types::Container;
@@ -173,6 +175,57 @@ impl Shares for OneFilm {
 struct Lying {
     reads: Arc<std::sync::atomic::AtomicUsize>,
     asked: Arc<std::sync::atomic::AtomicUsize>,
+    /// With one, reads are answered honestly, but slowly.
+    trickle: Option<Arc<Trickle>>,
+}
+
+/// SA, honest but slow: a read is answered its true length of the film's
+/// bytes ([`film_byte`]), the first [`Self::FIRST`] at once and the rest
+/// only once [`Self::go`] is told. How many reads SB let go before their
+/// end.
+#[derive(Debug, Default)]
+struct Trickle {
+    go: tokio::sync::Notify,
+    stopped: std::sync::atomic::AtomicUsize,
+}
+
+impl Trickle {
+    const FIRST: u64 = 1000;
+
+    /// Answer `read` on `send`.
+    async fn answer(&self, send: &mut iroh::endpoint::SendStream, read: &MediaRead) {
+        let length = read.length.min(FILM.saturating_sub(read.offset));
+        let ready = ResourceResponse::Ready {
+            length,
+            metadata: ResourceMetadata::Media {
+                size: FILM,
+                complete: true,
+                epoch: 0,
+                revision: 0,
+            },
+        };
+        let _ = write_frame(&mut *send, &ready).await;
+        let bytes: Vec<u8> = (read.offset..read.offset + length).map(film_byte).collect();
+        let (first, rest) = bytes.split_at((Self::FIRST as usize).min(bytes.len()));
+        let _ = send.write_all(first).await;
+        tokio::select! {
+            () = self.go.notified() => {
+                let _ = send.write_all(rest).await;
+                let _ = send.finish();
+            }
+            _ = send.stopped() => {
+                self.stopped.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
+        }
+    }
+}
+
+/// The stand-in SA's film's size.
+const FILM: u64 = 1 << 20;
+
+/// The film's byte at `at`.
+fn film_byte(at: u64) -> u8 {
+    (at % 251) as u8
 }
 
 impl Lying {
@@ -205,7 +258,7 @@ impl Lying {
                     subtitle: None,
                     source_codec: None,
                 },
-                size: 1 << 20,
+                size: FILM,
                 chosen: None,
                 epoch: 0,
                 markers: spoolframe_types::Markers::default(),
@@ -240,10 +293,16 @@ impl iroh::protocol::ProtocolHandler for Lying {
                         let _ = send.finish();
                     }
                     Ok(bi::RESOURCE) => {
-                        let Ok(ResourceRequest::Media { .. }) = read_frame(&mut recv).await else {
+                        let Ok(ResourceRequest::Media { request, .. }) =
+                            read_frame(&mut recv).await
+                        else {
                             return;
                         };
                         this.reads.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        if let Some(trickle) = &this.trickle {
+                            trickle.answer(&mut send, &request).await;
+                            return;
+                        }
                         let ready = ResourceResponse::Ready {
                             length: LIE,
                             metadata: ResourceMetadata::Media {
@@ -268,7 +327,11 @@ impl iroh::protocol::ProtocolHandler for Lying {
 
 /// The stand-in SA on its own endpoint, and what its client side saw.
 async fn lying_sa() -> (iroh::protocol::Router, Lying) {
-    let lying = Lying::default();
+    stand_in_sa(Lying::default()).await
+}
+
+/// The stand-in SA answering reads as `lying` says.
+async fn stand_in_sa(lying: Lying) -> (iroh::protocol::Router, Lying) {
     let federation = FederationProtocol::new(
         Arc::new(AnyPeer),
         Arc::new(Room),
@@ -440,6 +503,130 @@ async fn a_paired_server_s_lying_read_is_refused_over_http() {
         .await
         .expect("answered")
         .unwrap();
+    both_answer(&sb, &device).await;
+    sb.stop().await;
+    sa.shutdown().await.unwrap();
+}
+
+/// Wait for `done`, polled, for at most ten seconds.
+async fn within_ten_seconds(what: &str, mut done: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("not within ten seconds: {what}"));
+}
+
+/// SB's HTTP port hands a paired server's bytes on as they come (P8-04):
+/// the player has SA's first bytes, under the range's exact headers,
+/// while SA still holds the rest. A player that lets go part-way stops
+/// SA's read. The read is on the playback's chart once it was all served,
+/// and not for the one let go.
+#[tokio::test]
+async fn a_slow_paired_server_s_bytes_go_on_over_http_as_they_come() {
+    use spoolframe_protocol::experimental::HTTP_PLAYBACK;
+    use spoolframe_server::playback::Furthest;
+    let trickle = Arc::new(Trickle::default());
+    let (sa, _) = stand_in_sa(Lying {
+        trickle: Some(trickle.clone()),
+        ..Lying::default()
+    })
+    .await;
+    let sb = sb_paired_with("fed-slow-http", &sa).await;
+    let (device, bob, handle) = bob_plays(&sb, &[FEDERATION, HTTP_PLAYBACK]).await;
+    let url = match device
+        .call(Some(&bob), Request::HttpPlaybackUrl { handle })
+        .await
+    {
+        Response::Ok(Reply::HttpPlaybackUrl { url }) => url,
+        other => panic!("no URL: {other:?}"),
+    };
+    let http = reqwest::Client::new();
+    let furthest = || sb.debug.playbacks.snapshots()[0].furthest;
+    let held = "SA's first bytes, with the rest held";
+
+    // Let go after the first bytes: SA is told to stop.
+    let mut response = tokio::time::timeout(
+        Duration::from_secs(10),
+        http.get(&url).header("range", "bytes=0-65535").send(),
+    )
+    .await
+    .expect(held)
+    .unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(10), response.chunk())
+        .await
+        .expect(held)
+        .unwrap()
+        .expect("a piece");
+    assert!(!first.is_empty() && first.len() as u64 <= Trickle::FIRST);
+    drop(response);
+    within_ten_seconds("SA's read stopped", || {
+        trickle.stopped.load(std::sync::atomic::Ordering::Acquire) == 1
+    })
+    .await;
+    // What went on of it before it was let go is served, and no more.
+    assert_eq!(
+        furthest(),
+        Some(Furthest::Byte(Trickle::FIRST)),
+        "a range let go is served as far as it went"
+    );
+
+    // Read whole: its first bytes come while SA holds the rest.
+    let mut response = tokio::time::timeout(
+        Duration::from_secs(10),
+        http.get(&url).header("range", "bytes=1000-66535").send(),
+    )
+    .await
+    .expect(held)
+    .unwrap();
+    assert_eq!(response.status().as_u16(), 206);
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    assert_eq!(header("content-length").as_deref(), Some("65536"));
+    assert_eq!(
+        header("content-range").as_deref(),
+        Some(format!("bytes 1000-66535/{FILM}").as_str())
+    );
+    let mut body = Vec::new();
+    while (body.len() as u64) < Trickle::FIRST {
+        let piece = tokio::time::timeout(Duration::from_secs(10), response.chunk())
+            .await
+            .expect(held)
+            .unwrap()
+            .expect("a piece");
+        body.extend_from_slice(&piece);
+    }
+    assert_eq!(body.len() as u64, Trickle::FIRST);
+    assert_eq!(
+        furthest(),
+        Some(Furthest::Byte(Trickle::FIRST)),
+        "not all served yet"
+    );
+    trickle.go.notify_one();
+    while let Some(piece) = tokio::time::timeout(Duration::from_secs(10), response.chunk())
+        .await
+        .expect("the rest")
+        .unwrap()
+    {
+        body.extend_from_slice(&piece);
+    }
+    let film: Vec<u8> = (1000..66536).map(film_byte).collect();
+    assert_eq!(body, film);
+    within_ten_seconds("the read on the chart", || {
+        furthest() == Some(Furthest::Byte(66536))
+    })
+    .await;
+    assert_eq!(
+        trickle.stopped.load(std::sync::atomic::Ordering::Acquire),
+        1
+    );
     both_answer(&sb, &device).await;
     sb.stop().await;
     sa.shutdown().await.unwrap();

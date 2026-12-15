@@ -28,7 +28,8 @@ sdk = ["dep:spoolframe-client-sdk"]
 
 [dependencies]
 bytes = { workspace = true, optional = true }
-futures-util = { workspace = true, optional = true }
+# `alloc`: a direct read's boxed stream of pieces (`FileRead`).
+futures-util = { workspace = true, optional = true, features = ["alloc"] }
 # The playback tokens in the path.
 getrandom = { workspace = true }
 http-body-util = { workspace = true, optional = true }
@@ -57,4 +58,8 @@ required-features = ["http"]
 
 [[test]]
 name = "options"
+required-features = ["http"]
+
+[[test]]
+name = "direct"
 required-features = ["http"]

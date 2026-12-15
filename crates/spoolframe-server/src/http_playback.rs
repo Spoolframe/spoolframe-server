@@ -26,7 +26,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use spoolframe_hls_bridge::{
-    Bridge, Chunk, Error as BridgeError, Kind, ManifestKind, Segment, Source, Stream, Subtitle,
+    Bridge, Chunk, Error as BridgeError, FileRead, Kind, ManifestKind, Segment, Source, Stream,
+    Subtitle,
 };
 use spoolframe_protocol::experimental::HttpPlaybackRefusal;
 use spoolframe_protocol::{Error, MediaRead, PlaybackHandle, PlaybackPlan, SessionId};
@@ -363,7 +364,8 @@ impl HttpPlayback {
             handle: handle.clone(),
             session: playback.session.clone(),
             endpoint: playback.endpoint.clone(),
-            revision: watch::channel(playback.revision).0,
+            revision: watch::channel((playback.revision, 0)).0,
+            origin: parking_lot::Mutex::new(None),
             marked: Default::default(),
         }));
         let kind = || match shape {
@@ -460,10 +462,14 @@ struct Inner {
     handle: PlaybackHandle,
     session: SessionId,
     endpoint: String,
-    /// The playback's configuration revision as last read: it moves on a
-    /// seek or a re-plan, and a segment read begun before is not
-    /// continued after.
-    revision: watch::Sender<u64>,
+    /// The playback's configuration revision as last read (it moves on a
+    /// seek or a re-plan), and how many times the paired server's
+    /// playback moved to another revision under a relayed read (P8-04):
+    /// a read begun before either moved is not continued after.
+    revision: watch::Sender<(u64, u64)>,
+    /// The paired server's playback's revision the last relayed read was
+    /// answered at.
+    origin: parking_lot::Mutex<Option<u64>>,
     /// The playback's activity row says it is played over HTTP.
     marked: std::sync::atomic::AtomicBool,
 }
@@ -483,8 +489,8 @@ impl ServerSource {
         .await
         .map_err(bridge_error)?;
         inner.revision.send_if_modified(|seen| {
-            let moved = *seen != revision;
-            *seen = revision;
+            let moved = seen.0 != revision;
+            seen.0 = revision;
             moved
         });
         if !inner
@@ -494,6 +500,18 @@ impl ServerSource {
             inner.services.playbacks.served_over_http(&inner.handle);
         }
         Ok(read)
+    }
+
+    /// A relayed read was answered at the paired server's playback's
+    /// `revision`: one other than the last read's is a change of the
+    /// playback for every read open ([`Source::changes`]). The paired
+    /// server's playback started again (a resume behind this server's
+    /// back), maybe of another file, and what follows is not what came
+    /// before's continuation.
+    fn answered_at(&self, revision: u64) {
+        if origin_moved(&mut self.0.origin.lock(), revision) {
+            self.0.revision.send_modify(|seen| seen.1 += 1);
+        }
     }
 
     async fn range(&self) -> Result<RangeOf, BridgeError> {
@@ -548,7 +566,12 @@ impl ServerSource {
                 complete,
                 epoch,
                 stream,
+                revision,
+                relayed,
             } = remote.read(&read).await.map_err(bridge_error)?;
+            self.answered_at(revision);
+            // A segment is held whole before it goes on: counted so.
+            relayed.add(length);
             playbacks.read(&self.0.handle, offset, length, Some(n));
             return Ok(ServerSegment {
                 source: self.clone(),
@@ -585,10 +608,10 @@ impl ServerSource {
 }
 
 impl Source for ServerSource {
-    type Snapshot = u64;
+    type Snapshot = (u64, u64);
     type Segment = ServerSegment;
 
-    fn changes(&self) -> watch::Receiver<u64> {
+    fn changes(&self) -> watch::Receiver<(u64, u64)> {
         self.0.revision.subscribe()
     }
 
@@ -597,31 +620,53 @@ impl Source for ServerSource {
         false
     }
 
+    /// [`Self::read_stream`], gathered whole.
     async fn read(&self, offset: u64, length: u64) -> Result<Vec<u8>, BridgeError> {
-        if let Some(remote) = self.remote().await? {
-            let read = self.media_read(offset, length, None, 0);
-            let relayed = remote.read(&read).await.map_err(bridge_error)?;
-            let length = relayed.length;
-            let bytes = read_all(Stalling::new(relayed.stream, ORIGIN_STALL), length).await?;
-            self.0
+        let mut read = self.read_stream(offset, length).await?;
+        // As `read_all`: no length sizes the buffer alone.
+        let mut bytes = Vec::with_capacity(read.sent().min(spoolframe_protocol::MAX_READ) as usize);
+        while let Some(piece) = read.next().await? {
+            bytes.extend_from_slice(&piece);
+        }
+        Ok(bytes)
+    }
+
+    /// The paired server's answer as it arrives (P8-04), or the file's
+    /// range as it is read, each piece handed on as it comes. What of it
+    /// was handed on is the playback's read (its chart, its first media),
+    /// once: all of it, or the part before it failed or was dropped (a
+    /// resumed range's first answer, cut by the link); a range read ahead
+    /// and never reached handed nothing on, and is not. A relayed
+    /// answer's bytes are counted as they are handed on.
+    async fn read_stream(&self, offset: u64, length: u64) -> Result<FileRead, BridgeError> {
+        let read = self.media_read(offset, length, None, 0);
+        let (file, sent, counted): (Box<dyn tokio::io::AsyncRead + Send + Unpin>, u64, _) =
+            if let Some(remote) = self.remote().await? {
+                let relayed = remote.read(&read).await.map_err(bridge_error)?;
+                self.answered_at(relayed.revision);
+                (
+                    Box::new(Stalling::new(relayed.stream, ORIGIN_STALL)),
+                    relayed.length,
+                    Some(relayed.relayed),
+                )
+            } else {
+                let range = self.range().await?;
+                if range.conversion.is_some() {
+                    // Planned again into a conversion: this token's file is gone.
+                    return Err(BridgeError::Expired);
+                }
+                let (file, reply) = direct_range(&range, &read).await.map_err(bridge_error)?;
+                (Box::new(file), reply.sent, None)
+            };
+        let source = self.clone();
+        let served = move |read: u64| {
+            source
+                .0
                 .services
                 .playbacks
-                .read(&self.0.handle, offset, relayed.length, None);
-            return Ok(bytes);
-        }
-        let range = self.range().await?;
-        if range.conversion.is_some() {
-            // Planned again into a conversion: this token's file is gone.
-            return Err(BridgeError::Expired);
-        }
-        let read = self.media_read(offset, length, None, 0);
-        let (file, reply) = direct_range(&range, &read).await.map_err(bridge_error)?;
-        let bytes = read_all(file, reply.sent).await?;
-        self.0
-            .services
-            .playbacks
-            .read(&self.0.handle, offset, reply.sent, None);
-        Ok(bytes)
+                .read(&source.0.handle, offset, read, None);
+        };
+        Ok(FileRead::new(sent, pieces(file, sent, counted, served)))
     }
 
     async fn manifest(&self, kind: ManifestKind, variant: u32) -> Result<String, BridgeError> {
@@ -771,6 +816,81 @@ async fn read_all(
     Ok(bytes)
 }
 
+/// The `sent` bytes `file` is open at, piece by piece as they are read:
+/// each what one read brought, at most [`PIECE`]. `served` is called once,
+/// with how many were handed on: all `sent` once the last was read, or
+/// those before the pieces failed or were dropped, if any. Each piece is
+/// added to `counted` as it is handed on. A file shorter than `sent` ends
+/// them with an error, as in [`read_all`].
+fn pieces(
+    file: impl tokio::io::AsyncRead + Send + Unpin + 'static,
+    sent: u64,
+    counted: Option<Arc<crate::metrics::Counter>>,
+    served: impl FnOnce(u64) + Send + 'static,
+) -> impl futures_util::Stream<Item = Result<bytes::Bytes, BridgeError>> + Send + 'static {
+    /// `served`, called with what was handed on when it is dropped.
+    struct Served<F: FnOnce(u64)> {
+        served: Option<F>,
+        handed: u64,
+    }
+    impl<F: FnOnce(u64)> Drop for Served<F> {
+        fn drop(&mut self) {
+            if let Some(served) = self.served.take()
+                && self.handed > 0
+            {
+                served(self.handed);
+            }
+        }
+    }
+    let mut served = Served {
+        served: Some(served),
+        handed: 0,
+    };
+    if sent == 0
+        && let Some(served) = served.served.take()
+    {
+        // Nothing to read: served as it is answered, as a whole read was.
+        served(0);
+    }
+    futures_util::stream::try_unfold(
+        (file, sent, served, counted),
+        move |(mut file, left, mut served, counted)| async move {
+            if left == 0 {
+                return Ok(None);
+            }
+            let mut piece = bytes::BytesMut::with_capacity(left.min(PIECE) as usize);
+            let got = (&mut file)
+                .take(left.min(PIECE))
+                .read_buf(&mut piece)
+                .await
+                .map_err(|e| BridgeError::Other(format!("cannot read the playback: {e}")))?;
+            if got == 0 {
+                return Err(BridgeError::Other("the playback's file ended short".into()));
+            }
+            if let Some(counted) = &counted {
+                counted.add(got as u64);
+            }
+            served.handed += got as u64;
+            let left = left - got as u64;
+            if left == 0
+                && let Some(served) = served.served.take()
+            {
+                served(sent);
+            }
+            Ok(Some((piece.freeze(), (file, left, served, counted))))
+        },
+    )
+}
+
+/// The paired server's playback, last seen at `seen`, answered a read at
+/// `now`: whether it moved to another revision since a read before. The
+/// first read moves nothing.
+fn origin_moved(seen: &mut Option<u64>, now: u64) -> bool {
+    let moved = seen.is_some_and(|seen| seen != now);
+    *seen = Some(now);
+    moved
+}
+
 /// What the HTTP side makes of a read's error: a player is told a
 /// playback is gone (`410`), not there (`404`), not ready (`503`), or the
 /// rest (`502`).
@@ -783,6 +903,9 @@ fn bridge_error(error: Error) -> BridgeError {
         // Its session ended: as gone for this token as an idled-out one.
         Error::PlaybackExpired | Error::Unauthenticated => BridgeError::Expired,
         Error::NotFound { .. } => BridgeError::NotFound,
+        // The media file changed, the paired server refused: asking
+        // again would only hear it again.
+        Error::Unavailable { message } => BridgeError::Unavailable(message),
         other => BridgeError::Other(other.to_string()),
     }
 }
@@ -924,6 +1047,117 @@ mod tests {
             Bound::of(v6.local_addr().unwrap(), only),
             Bound::AnyV6 { v6_only: only }
         );
+    }
+
+    /// What [`pieces`] hands on of a slow source, and what it called
+    /// served (`u64::MAX`: nothing yet).
+    fn slow_pieces(
+        sent: u64,
+    ) -> (
+        tokio::io::DuplexStream,
+        impl futures_util::Stream<Item = Result<bytes::Bytes, BridgeError>>,
+        Arc<std::sync::atomic::AtomicU64>,
+    ) {
+        let (source, file) = tokio::io::duplex(1 << 20);
+        let served = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+        let flag = served.clone();
+        let pieces = pieces(file, sent, None, move |read| {
+            flag.store(read, std::sync::atomic::Ordering::Release);
+        });
+        (source, pieces, served)
+    }
+
+    fn served_of(served: &std::sync::atomic::AtomicU64) -> Option<u64> {
+        Some(served.load(std::sync::atomic::Ordering::Acquire)).filter(|n| *n != u64::MAX)
+    }
+
+    /// A paired server's playback moving to another revision between two
+    /// relayed reads is a change; its first read, or the same revision
+    /// again, is not.
+    #[test]
+    fn only_a_revision_moved_between_relayed_reads_is_a_change() {
+        let mut seen = None;
+        let moved: Vec<bool> = [4, 4, 5, 5]
+            .into_iter()
+            .map(|now| origin_moved(&mut seen, now))
+            .collect();
+        assert_eq!(moved, [false, false, true, false]);
+    }
+
+    /// Each piece of a relayed answer is counted as it is handed on: one
+    /// given up part-way counts what went, not what it said.
+    #[tokio::test]
+    async fn relayed_bytes_are_counted_as_they_go_on() {
+        use futures_util::StreamExt as _;
+        use tokio::io::AsyncWriteExt as _;
+        let (mut source, file) = tokio::io::duplex(1 << 20);
+        let counted = Arc::new(crate::metrics::Counter::default());
+        let pieces = pieces(file, 4096, Some(counted.clone()), |_| {});
+        let mut pieces = Box::pin(pieces);
+        source.write_all(&[7; 1000]).await.unwrap();
+        pieces.next().await.unwrap().unwrap();
+        drop(pieces);
+        assert_eq!(counted.get(), 1000);
+    }
+
+    #[tokio::test]
+    async fn a_range_s_first_bytes_go_on_before_the_rest_is_read() {
+        use futures_util::StreamExt as _;
+        use tokio::io::AsyncWriteExt as _;
+        let (mut source, pieces, served) = slow_pieces(4096);
+        let mut pieces = std::pin::pin!(pieces);
+        source.write_all(&[7; 1000]).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), pieces.next())
+            .await
+            .expect("the first bytes, with the rest not yet sent")
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.as_ref(), &[7; 1000][..]);
+        assert_eq!(served_of(&served), None);
+        source.write_all(&[8; 3096]).await.unwrap();
+        let mut rest = Vec::new();
+        while let Some(piece) = pieces.next().await {
+            rest.extend_from_slice(&piece.unwrap());
+        }
+        assert_eq!(rest, vec![8; 3096]);
+        assert_eq!(served_of(&served), Some(4096));
+    }
+
+    /// Dropped part-way (the player sought, or the link failed and the
+    /// range is read on), the pieces stop the read, and what was handed
+    /// on is served: a resumed range's first answer counts for its part.
+    #[tokio::test]
+    async fn dropped_pieces_stop_the_read_and_serve_what_went() {
+        use futures_util::StreamExt as _;
+        use tokio::io::AsyncWriteExt as _;
+        let (mut source, pieces, served) = slow_pieces(4096);
+        let mut pieces = Box::pin(pieces);
+        source.write_all(&[7; 1000]).await.unwrap();
+        pieces.next().await.unwrap().unwrap();
+        drop(pieces);
+        let write = source.write_all(&[8; 3096]).await;
+        assert_eq!(
+            write.map_err(|e| e.kind()),
+            Err(std::io::ErrorKind::BrokenPipe)
+        );
+        assert_eq!(served_of(&served), Some(1000));
+    }
+
+    #[tokio::test]
+    async fn a_source_that_ends_short_fails_the_pieces_serving_what_went() {
+        use futures_util::StreamExt as _;
+        use tokio::io::AsyncWriteExt as _;
+        let (mut source, pieces, served) = slow_pieces(4096);
+        let mut pieces = std::pin::pin!(pieces);
+        source.write_all(&[7; 1000]).await.unwrap();
+        drop(source);
+        assert_eq!(pieces.next().await.unwrap().unwrap().len(), 1000);
+        assert!(matches!(
+            pieces.next().await,
+            Some(Err(BridgeError::Other(_)))
+        ));
+        // Served as it fails: the failed read's state goes with it.
+        assert_eq!(served_of(&served), Some(1000));
     }
 
     /// F8-01's defence behind `within_read`: the length a read is said

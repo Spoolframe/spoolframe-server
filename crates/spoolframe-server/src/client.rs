@@ -787,6 +787,8 @@ enum ResourceBody {
     Relayed(
         iroh::endpoint::RecvStream,
         Option<crate::federation::DownloadHold>,
+        /// Where a playback's relayed bytes are counted as they are sent on.
+        Option<Arc<crate::metrics::Counter>>,
     ),
 }
 
@@ -2283,9 +2285,15 @@ impl ClientProtocol {
                             drop((reading, slot));
                             Some(copied)
                         }
-                        ResourceBody::Relayed(stream, hold) => {
-                            let relayed =
-                                relay_unless_stalled(stream, length, &mut send, stall).await?;
+                        ResourceBody::Relayed(stream, hold, counted) => {
+                            let relayed = relay_unless_stalled(
+                                stream,
+                                length,
+                                &mut send,
+                                stall,
+                                counted.as_deref(),
+                            )
+                            .await?;
                             drop(hold);
                             Some(relayed)
                         }
@@ -2638,7 +2646,7 @@ impl ClientProtocol {
                 return Ok((
                     ResourceMetadata::Download { size: read.size },
                     read.length,
-                    ResourceBody::Relayed(read.stream, Some(read.hold)),
+                    ResourceBody::Relayed(read.stream, Some(read.hold), None),
                 ));
             }
             Err(e) => return Err(downloads_error(e)),
@@ -3158,7 +3166,7 @@ impl ClientProtocol {
                 revision,
             },
             relayed.length,
-            ResourceBody::Relayed(relayed.stream, None),
+            ResourceBody::Relayed(relayed.stream, None, Some(relayed.relayed)),
         ))
     }
 
@@ -9433,6 +9441,7 @@ async fn relay_unless_stalled(
     length: u64,
     send: &mut SendStream,
     stall: Duration,
+    counted: Option<&crate::metrics::Counter>,
 ) -> std::io::Result<u64> {
     let mut relayed = 0u64;
     let mut part = bytes::BytesMut::with_capacity(RELAY_PART);
@@ -9460,11 +9469,15 @@ async fn relay_unless_stalled(
             done = true;
         }
         if part.len() == RELAY_PART || (done && !part.is_empty()) {
-            relayed += part.len() as u64;
+            let sent = part.len() as u64;
+            relayed += sent;
             tokio::time::timeout(stall, send.write_chunk(part.split().freeze()))
                 .await
                 .map_err(|_| stalled(stall))?
                 .map_err(std::io::Error::other)?;
+            if let Some(counted) = counted {
+                counted.add(sent);
+            }
         }
     }
     Ok(relayed)

@@ -64,4 +64,6 @@ pub use http::Body;
 pub use resource::SEGMENT_MAX;
 #[cfg(feature = "sdk")]
 pub use sdk::{SdkSegment, SdkSource, mime};
+#[cfg(feature = "http")]
+pub use source::FileRead;
 pub use source::{Chunk, ManifestKind, Segment, Source, Subtitle};

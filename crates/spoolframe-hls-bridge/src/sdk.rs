@@ -69,6 +69,7 @@ impl From<SdkError> for Error {
             // Rewritten while read: asked for again, as one not ready is.
             SdkError::SubtitleChanged => Error::NotReady { done_percent: 0 },
             SdkError::NotFound(_) => Error::NotFound,
+            SdkError::Unavailable(message) => Error::Unavailable(message),
             other => Error::Other(other.to_string()),
         }
     }
@@ -96,8 +97,28 @@ impl Source for SdkSource {
         !self.playback.is_planned(&self.plan)
     }
 
+    /// The file is the plan's: a resume (another handle), a seek or a
+    /// new verdict on the link leaves a direct play's file as it was; a
+    /// plan not this source's, or planned again, does not.
+    fn file_changed(&self, now: &sdk::Playback) -> bool {
+        now.plan != self.plan || self.replanned()
+    }
+
     async fn read(&self, offset: u64, length: u64) -> Result<Vec<u8>, Error> {
         Ok(self.playback.read(offset, length).await?)
+    }
+
+    /// Over [`sdk::ManagedPlayback::read_stream`]: each piece goes on as
+    /// the link brings it, as the `Bytes` of the SDK's own buffer.
+    #[cfg(feature = "http")]
+    async fn read_stream(&self, offset: u64, length: u64) -> Result<crate::FileRead, Error> {
+        let answer = self.playback.read_stream(offset, length).await?;
+        let sent = answer.sent;
+        let pieces = futures_util::stream::try_unfold(answer, |mut answer| async move {
+            let piece = answer.next().await?;
+            Ok(piece.map(|piece| (bytes::Bytes::from(piece), answer)))
+        });
+        Ok(crate::FileRead::new(sent, pieces))
     }
 
     async fn manifest(&self, kind: ManifestKind, variant: u32) -> Result<String, Error> {

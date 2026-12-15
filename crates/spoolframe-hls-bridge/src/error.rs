@@ -36,6 +36,11 @@ pub enum Error {
     /// The playback has no such resource: `404`.
     #[error("not found")]
     NotFound,
+    /// Cannot be read, and reading again will not change that (the media
+    /// file changed on the server): `502`, and a direct play's body is
+    /// not read on from where it failed.
+    #[error("{0}")]
+    Unavailable(String),
     /// Anything else: `502`.
     #[error("{0}")]
     Other(String),

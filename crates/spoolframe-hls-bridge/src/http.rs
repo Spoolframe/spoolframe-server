@@ -18,7 +18,7 @@ use tokio::net::TcpListener;
 
 use crate::bridge::{Bridge, Kind, Stream};
 use crate::resource::{note, number, READ, SEGMENT_DEADLINE, SEGMENT_MAX, SEGMENT_RESTARTS};
-use crate::source::{Segment, Source};
+use crate::source::{FileRead, Segment, Source};
 use crate::Error;
 
 
@@ -171,40 +171,285 @@ fn direct<S: Source>(stream: Arc<Stream<S>>, size: u64, mime: &str, range: Optio
     if head || length == 0 {
         return response.body(empty()).expect("a valid response");
     }
-    // The length is promised: a read that fails ends the body short, which
-    // tells AVPlayer.
-    let reads = futures_util::stream::try_unfold(start, move |offset| {
-        let stream = stream.clone();
-        async move {
-            if offset > end {
+    // The length is promised: a read that fails, or a file that ends
+    // early, ends the body short (never padded), which tells AVPlayer.
+    let identity = stream.playback.changes();
+    let delivery = FileDelivery { stream, start, offset: start, end, boundary: start, identity, current: None, ahead: None, failures: 0 };
+    let pieces = futures_util::stream::try_unfold(delivery, |mut delivery| async move {
+        Ok(delivery.next().await?.map(|bytes| (Frame::data(bytes), delivery)))
+    });
+    response.body(StreamBody::new(pieces).boxed_unsync()).expect("a valid response")
+}
+
+/// How many times in a row a direct range is read on from its last byte
+/// handed on, its answer having failed part-way, before it is cut short.
+const FILE_RESUMES: u32 = 3;
+
+/// An upstream answer being handed on.
+struct Answer {
+    read: FileRead,
+    /// Its bytes, and those still to come.
+    sent: u64,
+    left: u64,
+}
+
+/// The next range's answer, asked for before the current one ends.
+enum Ahead {
+    Opening(std::pin::Pin<Box<dyn std::future::Future<Output = Result<FileRead, Error>> + Send>>),
+    Opened(Result<FileRead, Error>),
+}
+
+/// Why a direct body could not go on.
+enum Failure {
+    /// The token was retired.
+    Retired,
+    /// The playback changed, or the source broke the read's terms:
+    /// nothing more of this body.
+    Fatal(Error),
+    /// The link failed: read on from the last byte handed on.
+    Retry(Error),
+}
+
+impl From<Error> for Failure {
+    /// Only a failure of the link is read on from: the rest (the playback
+    /// gone, a file that changed on the server: [`Error::Unavailable`])
+    /// would fail the same again.
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Other(_) => Self::Retry(error),
+            error => Self::Fatal(error),
+        }
+    }
+}
+
+/// A direct playback's range on its way to AVPlayer, each piece handed on
+/// as it arrives. One answer is open for at most [`READ`] bytes; once it is
+/// half handed on, the next range's answer is asked for, so it is arriving
+/// as this one ends: never more than that one ahead, and nothing gathered
+/// here (its bytes wait on the link). The player dropping the body (a
+/// seek, a closed connection) drops both answers, which gives the
+/// upstream reads up.
+///
+/// The bytes after the first answer's must be of the same file: a later
+/// answer (the next range's, or one reading on after a failure) is taken
+/// only while the playback's file is the one the first answer was asked
+/// of: not planned again, and no change the source says may be of the
+/// file ([`Source::file_changed`]; a resume or a new verdict on the link
+/// of the same plan is not). Otherwise the body ends short and AVPlayer
+/// asks again.
+struct FileDelivery<S: Source> {
+    stream: Arc<Stream<S>>,
+    /// The range's first byte.
+    start: u64,
+    /// The next byte AVPlayer gets.
+    offset: u64,
+    /// The range's last byte.
+    end: u64,
+    /// Where the current (or last) answer ends: the next range's start.
+    boundary: u64,
+    identity: tokio::sync::watch::Receiver<S::Snapshot>,
+    current: Option<Answer>,
+    /// The next range's answer, and where it starts.
+    ahead: Option<(u64, Ahead)>,
+    /// Answers failed part-way since one was handed on whole.
+    failures: u32,
+}
+
+impl<S: Source> FileDelivery<S> {
+    /// The next piece for AVPlayer; `None` once the range is all handed on.
+    async fn next(&mut self) -> Result<Option<Bytes>, std::io::Error> {
+        loop {
+            if self.offset > self.end {
                 return Ok(None);
             }
-            let want = (end - offset + 1).min(READ);
-            let read = tokio::select! {
-                read = stream.playback.read(offset, want) => read,
-                _ = stream.cancelled() => return Err(std::io::Error::other("playback URL retired")),
-            };
-            match read {
-                Ok(bytes) if !bytes.is_empty() && bytes.len() as u64 <= want => {
-                    let next = offset + bytes.len() as u64;
-                    Ok(Some((Frame::data(Bytes::from(bytes)), next)))
-                }
-                Ok(bytes) if bytes.is_empty() => Ok(None),
-                Ok(_) => Err(std::io::Error::other("read exceeded the requested range")),
-                Err(e) => {
-                    if matches!(e, Error::Stopped) {
-                        stream.stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+            if self.current.is_none() {
+                match self.answer().await {
+                    Ok(answer) => self.current = Some(answer),
+                    Err(failure) => {
+                        self.recover(failure)?;
+                        continue;
                     }
-                    if matches!(e, Error::Expired) {
-                        stream.expired.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    tracing::warn!(error = %e, offset, "bridge file read failed");
-                    Err(std::io::Error::other(e.to_string()))
                 }
             }
+            self.read_ahead();
+            let piece = {
+                let answer = self.current.as_mut().expect("opened");
+                tokio::select! {
+                    _ = self.stream.cancelled() => return Err(url_retired()),
+                    piece = answer.read.next() => piece,
+                    () = settle(&mut self.ahead) => continue,
+                }
+            };
+            let left = self.current.as_ref().expect("opened").left;
+            let bytes = match piece {
+                Ok(Some(bytes)) if bytes.is_empty() => continue,
+                Ok(Some(bytes)) if bytes.len() as u64 <= left => bytes,
+                Ok(Some(_)) => return Err(self.fail(Error::Other("read exceeded the requested range".into()))),
+                Ok(None) => {
+                    self.recover(Failure::Retry(Error::Other(format!("an answer ended {left} bytes short"))))?;
+                    continue;
+                }
+                Err(e) => {
+                    self.recover(e.into())?;
+                    continue;
+                }
+            };
+            let length = bytes.len() as u64;
+            self.offset += length;
+            if left == length {
+                self.current = None;
+                self.failures = 0;
+            } else {
+                self.current.as_mut().expect("opened").left = left - length;
+            }
+            return Ok(Some(bytes));
         }
-    });
-    response.body(StreamBody::new(reads).boxed_unsync()).expect("a valid response")
+    }
+
+    /// An answer from `offset`: the next range's, read ahead, if it starts
+    /// there; else a new one, up to where the failed answer would have
+    /// ended or at most [`READ`] bytes. Past the first, only while the
+    /// playback is as the first found it.
+    async fn answer(&mut self) -> Result<Answer, Failure> {
+        let first = self.offset == self.start;
+        if first {
+            // What the playback is as the first answer is asked for: a
+            // change while it is on its way is one it may span, and fails
+            // it (nothing went out yet: AVPlayer asks again).
+            self.identity.borrow_and_update();
+            if self.stream.playback.replanned() {
+                return Err(Failure::Fatal(Error::Replanned));
+            }
+        } else {
+            self.unchanged()?;
+        }
+        let mut length = if self.boundary > self.offset { self.boundary - self.offset } else { (self.end - self.offset + 1).min(READ) };
+        let read = match self.ahead.take_if(|(at, _)| *at == self.offset) {
+            Some((_, Ahead::Opened(read))) => read,
+            Some((_, Ahead::Opening(open))) => tokio::select! {
+                read = open => read,
+                _ = self.stream.cancelled() => return Err(Failure::Retired),
+            },
+            None => {
+                // The next range's answer, read ahead, is reached, never
+                // passed: a read on after a failure that came back short of
+                // it ends where it starts. One already behind is given up.
+                match &self.ahead {
+                    Some((at, _)) if *at < self.offset => self.ahead = None,
+                    Some((at, _)) => length = length.min(at - self.offset),
+                    None => {}
+                }
+                tokio::select! {
+                    read = self.stream.playback.read_stream(self.offset, length) => read,
+                    _ = self.stream.cancelled() => return Err(Failure::Retired),
+                }
+            }
+        }?;
+        if read.sent() == 0 {
+            return Err(Failure::Fatal(Error::Other(format!("the file ended at {}, short of the range", self.offset))));
+        }
+        if read.sent() > length {
+            return Err(Failure::Fatal(Error::Other("read exceeded the requested range".into())));
+        }
+        // It may have changed while this one was on its way.
+        self.unchanged()?;
+        self.boundary = self.offset + read.sent();
+        Ok(Answer { sent: read.sent(), left: read.sent(), read })
+    }
+
+    /// Whether the playback's file is still the one the first answer came
+    /// from: not planned again, and no change since that the source says
+    /// may be of the file ([`Source::file_changed`]). A change that is not
+    /// (a resume of the same plan, a new verdict on the link) is taken as
+    /// seen, and the body goes on.
+    fn unchanged(&mut self) -> Result<(), Failure> {
+        if self.stream.playback.replanned() {
+            note(&self.stream, format!("bridge: file cut at {}: planned again", self.offset));
+            return Err(Failure::Fatal(Error::Replanned));
+        }
+        let changed = match self.identity.has_changed() {
+            Ok(false) => false,
+            Ok(true) => self.stream.playback.file_changed(&self.identity.borrow_and_update()),
+            // The playback is gone.
+            Err(_) => true,
+        };
+        if changed {
+            note(&self.stream, format!("bridge: file cut at {}: the playback changed", self.offset));
+            return Err(Failure::Fatal(Error::Other("the playback changed under the read".into())));
+        }
+        Ok(())
+    }
+
+    /// Ask for the next range's answer, once the current one is half
+    /// handed on and if the range goes on past it.
+    fn read_ahead(&mut self) {
+        let Some(current) = &self.current else { return };
+        if self.ahead.is_some() || self.boundary > self.end || current.left * 2 > current.sent {
+            return;
+        }
+        let (at, length) = (self.boundary, (self.end - self.boundary + 1).min(READ));
+        let stream = self.stream.clone();
+        self.ahead = Some((at, Ahead::Opening(Box::pin(async move { stream.playback.read_stream(at, length).await }))));
+    }
+
+    /// Read on after `failure`, if it may be: the link failed after bytes
+    /// went out, not too often, and the playback is the same.
+    fn recover(&mut self, failure: Failure) -> Result<(), std::io::Error> {
+        if self.stream.retired() {
+            return Err(url_retired());
+        }
+        let error = match failure {
+            Failure::Retired => return Err(url_retired()),
+            Failure::Fatal(error) => return Err(self.fail(error)),
+            Failure::Retry(error) => error,
+        };
+        // Nothing went out yet: AVPlayer asks again as it would have.
+        if self.offset == self.start {
+            return Err(self.fail(error));
+        }
+        self.failures += 1;
+        if self.failures > FILE_RESUMES {
+            return Err(self.fail(Error::Other(format!("keeps failing: {error}"))));
+        }
+        if let Err(failure) = self.unchanged() {
+            return Err(match failure {
+                Failure::Fatal(e) | Failure::Retry(e) => self.fail(e),
+                Failure::Retired => url_retired(),
+            });
+        }
+        note(&self.stream, format!("bridge: file read on from {} after: {error}", self.offset));
+        self.current = None;
+        Ok(())
+    }
+
+    fn fail(&self, error: Error) -> std::io::Error {
+        file_failed(&self.stream, self.offset, error)
+    }
+}
+
+/// What a direct body ends with once its playback URL is retired.
+fn url_retired() -> std::io::Error {
+    std::io::Error::other("playback URL retired")
+}
+
+/// Wait for the next range's answer to come, if it is being asked for.
+async fn settle(slot: &mut Option<(u64, Ahead)>) {
+    let Some((_, ahead)) = slot else { return std::future::pending().await };
+    let Ahead::Opening(open) = ahead else { return std::future::pending().await };
+    let opened = open.await;
+    *ahead = Ahead::Opened(opened);
+}
+
+/// A direct read's `error` at `offset`, flagged on `stream` when it ends
+/// the playback.
+fn file_failed<S: Source>(stream: &Stream<S>, offset: u64, error: Error) -> std::io::Error {
+    match error {
+        Error::Stopped => stream.stopped.store(true, std::sync::atomic::Ordering::Relaxed),
+        Error::Expired => stream.expired.store(true, std::sync::atomic::Ordering::Relaxed),
+        _ => {}
+    }
+    tracing::warn!(error = %error, offset, "bridge file read failed");
+    std::io::Error::other(error.to_string())
 }
 
 /// What a failed HLS read answers.

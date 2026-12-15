@@ -286,6 +286,14 @@ pub struct RelayedRead {
     pub complete: bool,
     pub epoch: u32,
     pub stream: iroh::endpoint::RecvStream,
+    /// SA's playback's revision the read was answered at: one that moved
+    /// since an earlier read (SA's playback started again, maybe of
+    /// another file) is not that read's continuation.
+    pub revision: u64,
+    /// Where the bytes relayed of it are counted, as they are sent on
+    /// ([`super::stats::Stats::proxied_bytes`]): a read given up part-way
+    /// counts what went, not what it said.
+    pub relayed: Arc<Counter>,
 }
 
 /// `inner`, failing with `TimedOut` once a read of it waits `stall` with
@@ -438,11 +446,12 @@ impl RemotePlay {
         };
         // A revision SA moved on from is asked again at its own, once.
         for _ in 0..2 {
+            let revision = self.revision.load(Ordering::Acquire);
             let (response, stream) = self
                 .client
                 .resource(&ResourceRequest::Media {
                     request: request.clone(),
-                    revision: self.revision.load(Ordering::Acquire),
+                    revision,
                 })
                 .await
                 .map_err(origin_error)?;
@@ -458,15 +467,14 @@ impl RemotePlay {
                         },
                 } => {
                     let length = within_read(&request, length, size)?;
-                    // Counted as SA answers it: the relay sends this much
-                    // on, or fails part-way.
-                    self.relayed.add(length);
                     return Ok(RelayedRead {
                         length,
                         size,
                         complete,
                         epoch,
                         stream,
+                        revision,
+                        relayed: self.relayed.clone(),
                     });
                 }
                 ResourceResponse::Ready { .. } => {

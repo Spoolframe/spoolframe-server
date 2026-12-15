@@ -188,6 +188,45 @@
   per-stream cap set, where before nothing was told; with a quality the
   viewer chose too, kept. That tell is no longer lost under load (a busy
   uplink, a slow app). Since 0.17.0.
+
+- Changed, HLS bridge (Apple apps): direct play (the original file)
+  reaches AVPlayer as it comes off the link. The bridge read up to
+  4 MiB from the server, waited for all of it, then sent it on; at
+  25 Mbps the player waited about 1.3 s for its first byte of each
+  range. Each piece now goes on as it arrives, through the new
+  `Source::read_stream` (`FileRead`), which `SdkSource` reads with
+  `ManagedPlayback::read_stream`. A request the player drops (a seek, a
+  closed connection) gives its server read up at once. A source that
+  does not implement `read_stream` reads each range whole, as before.
+  Once a range is half sent, the bridge asks for the next one, so it is
+  already arriving when the first ends; at most one range is asked for
+  ahead. If the link fails part-way, the bridge reads on from the last
+  byte sent, while the playback's file is the same, at most three times
+  in a row, and not after a failure reading again would not mend (the
+  new `Error::Unavailable`: the media file changed on the server).
+  Otherwise, and when the file changes between ranges, the body ends
+  short and AVPlayer asks again. Which changes are of the file is the
+  new `Source::file_changed`'s to say: by default every change is;
+  `SdkSource`'s is a re-plan, or a plan not its own, so a body goes on
+  through a resume of the same plan or a new verdict on the link. A
+  change while a body's first answer is on its way fails it before any
+  byte goes out. A read on after a failure stops where the range read
+  ahead starts, and takes it.
+
+- Changed, server: a direct play's URL for AirPlay or a cast target (the
+  HTTP playback port) sends each piece of the file as it is read, and
+  of a paired server's film as it arrives from that server. Before, the
+  server read up to 4 MiB, waited for all of it, then sent it. A player
+  that drops a request stops the read at once. What of a read went out
+  goes on the playback's activity chart: all of it, or the part sent
+  before the link failed or the player let go. A paired server's
+  playback that moved to another revision between two relayed reads
+  (it started again behind this server) ends the body, rather than
+  join its bytes to the ones before. The bytes relayed from a paired
+  server are counted (`proxied_bytes`) as they are sent on, so a read
+  given up part-way, or read ahead and never reached, no longer counts
+  what it did not send.
+
 - Fixed, server: run as root over a state directory another user owns,
   the server's advice for a GPU at `/dev/dri` is now the render node's
   group by number, `--group-add "$(stat -c %g /dev/dri/renderD128)"`,
