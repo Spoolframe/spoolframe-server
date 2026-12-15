@@ -4426,7 +4426,7 @@ impl AdminApiServer for AdminApi {
             request,
             &created_by,
             &origin,
-            self.federation.as_deref(),
+            self.federation.is_some(),
         )
         .await
         .map_err(|e| match e {

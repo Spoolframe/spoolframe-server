@@ -46,7 +46,7 @@ pub use exposure::{PeerPage, PlayDay, Received, ServerRowError};
 pub use grants::ShareError;
 pub use limits::Limits;
 pub use proxy::{
-    ORIGIN_STALL, ProxyError, ProxyStart, ProxyStarted, RelayedRead, RemotePlay, Stalling,
+    ORIGIN_STALL, ProxyError, ProxyStart, ProxyStarted, Relay, RelayedRead, RemotePlay, Stalling,
     error_kind,
 };
 pub use redeem::PlayTokenError;

@@ -770,7 +770,7 @@ enum ResourceBody {
     /// from there through this server, or a download of its item's (P8-07)
     /// read there, with its hold on the pair's connection.
     Relayed(
-        iroh::endpoint::RecvStream,
+        Box<dyn crate::playback::OriginStream>,
         Option<crate::federation::DownloadHold>,
         /// Where a playback's relayed bytes are counted as they are sent on.
         Option<Arc<crate::metrics::Counter>>,
@@ -2397,13 +2397,17 @@ impl ClientProtocol {
                 let checked = self
                     .checked_read(connection, state, &request, revision)
                     .await;
-                if let Ok((_, Some(remote))) = &checked {
+                if let Ok(RangeOf {
+                    remote: Some(remote),
+                    ..
+                }) = &checked
+                {
                     return self
-                        .relay_range(connection, &request, revision, remote)
+                        .relay_range(connection, &request, revision, remote.as_ref())
                         .await;
                 }
                 let result = match checked {
-                    Ok((range, _)) => self.open_range(&range, &request).await,
+                    Ok(range) => self.open_range(&range, &request).await,
                     Err(e) => Err(e),
                 };
                 if let (Some(n), Err(error)) = (request.segment, &result) {
@@ -2649,7 +2653,11 @@ impl ClientProtocol {
                 return Ok((
                     ResourceMetadata::Download { size: read.size },
                     read.length,
-                    ResourceBody::Relayed(read.stream, Some(read.hold), None),
+                    ResourceBody::Relayed(
+                        Box::new(crate::federation::Relay(read.stream)),
+                        Some(read.hold),
+                        None,
+                    ),
                 ));
             }
             Err(e) => return Err(downloads_error(e)),
@@ -3101,19 +3109,22 @@ impl ClientProtocol {
 
     /// The file positioned for `read`, and the reply that will precede it.
     /// `read`'s playback, checked as every read is: its session's and
-    /// endpoint's, at `revision`, and the session's lock; with the paired
-    /// server it plays from, if it does (P8-04): its reads are relayed.
+    /// endpoint's, at `revision`, and the session's lock.
     async fn checked_read(
         &self,
         connection: &Connection,
         state: &ConnectionState,
         read: &MediaRead,
         revision: u64,
-    ) -> Result<(RangeOf, Option<Arc<crate::federation::RemotePlay>>), Error> {
-        let (playback, remote) = self
-            .use_playback_with(connection, &read.handle, &read.session, Using::Plays, |p| {
-                (RangeOf::of(p), p.remote.clone())
-            })
+    ) -> Result<RangeOf, Error> {
+        let playback = self
+            .use_playback_with(
+                connection,
+                &read.handle,
+                &read.session,
+                Using::Plays,
+                RangeOf::of,
+            )
             .await?;
         if playback.revision != revision {
             return Err(Error::RevisionConflict {
@@ -3129,7 +3140,7 @@ impl ClientProtocol {
                 .await?;
         }
         state.locks.lock().use_session(&read.session)?;
-        Ok((playback, remote))
+        Ok(playback)
     }
 
     /// `read` of `playback`, checked: its file open where the bytes start.
@@ -3157,7 +3168,7 @@ impl ClientProtocol {
         connection: &Connection,
         read: &MediaRead,
         revision: u64,
-        remote: &crate::federation::RemotePlay,
+        remote: &dyn crate::playback::RemoteOrigin,
     ) -> Result<(ResourceMetadata, u64, ResourceBody), Error> {
         let relayed = self.remote_answered(&read.handle, remote.read(read).await)?;
         let _control = self
@@ -3708,7 +3719,7 @@ impl ClientProtocol {
             }
             let before = remote.revision();
             let asked = request.clone();
-            let answered = remote.control(request).await;
+            let answered = remote.control_wire(request).await;
             let mut answered = self.remote_answered(&handle, answered);
             // SA's is of this server's link to it, as at the start.
             if let Ok(Reply::PlaybackChanged {
@@ -3769,7 +3780,7 @@ impl ClientProtocol {
             // paused: once checked here, as below.
             let forwarded = request.clone();
             tokio::spawn(async move {
-                let _ = remote.control(forwarded).await;
+                let _ = remote.control_wire(forwarded).await;
             });
         }
         match request {
@@ -6339,7 +6350,7 @@ impl ClientProtocol {
                     request,
                     &user.username,
                     &origin,
-                    federation.map(|f| &**f),
+                    federation.is_some(),
                 )
                 .await
                 .map_err(create_invite_error)?;
@@ -8598,6 +8609,8 @@ impl ClientProtocol {
             .start_proxy(who, start)
             .await
             .map_err(proxy_error)?;
+        // Held as the playbacks hold it: what follows it holds a `Weak`.
+        let remote: Arc<dyn crate::playback::RemoteOrigin> = remote;
         let (trace, _span) = crate::playback::PlaybackTrace::begin();
         let principal = who.principal();
         let title_key = self.services.watch.title_key(&found).await;
@@ -9482,7 +9495,7 @@ async fn copy_unless_stalled(
 /// parts it lost none of six, though the device's connection still
 /// dropped once and the SDK read again.
 async fn relay_unless_stalled(
-    mut from: RecvStream,
+    mut from: Box<dyn crate::playback::OriginStream>,
     length: u64,
     send: &mut SendStream,
     stall: Duration,
@@ -9506,7 +9519,7 @@ async fn relay_unless_stalled(
                         format!("the paired server sent nothing for {stall:?}"),
                     )
                 })?;
-            match read.map_err(std::io::Error::other)? {
+            match read? {
                 Some(piece) => part.extend_from_slice(&piece),
                 None => done = true,
             }
@@ -10711,39 +10724,28 @@ pub(crate) fn auth_methods() -> Vec<AuthMethod> {
 /// playback ends here too, and the device is told. A play does not move
 /// to another way of playing mid-play.
 async fn follow_remote(
-    remote: std::sync::Weak<crate::federation::RemotePlay>,
+    remote: std::sync::Weak<dyn crate::playback::RemoteOrigin>,
     handle: PlaybackHandle,
     playbacks: Arc<Playbacks>,
     streams: crate::events::EventStreams,
     device: usize,
 ) {
+    use crate::playback::OriginEvent;
     use spoolframe_protocol::Event;
-    use tokio::sync::broadcast::error::RecvError;
-    let Some((client, theirs, ended)) = remote
-        .upgrade()
-        .map(|r| (r.client().clone(), r.handle().clone(), r.ended()))
-    else {
+    let Some(mut events) = remote.upgrade().map(|r| r.events()) else {
         return;
     };
-    let mut events = client.events();
-    let error = loop {
-        tokio::select! {
-            () = ended.notified() => return,
-            () = client.closed() => break Error::PlaybackExpired,
-            event = events.recv() => match event {
-                Ok(Event::PlaybackShare { handle: of, max_bitrate }) if of == theirs => {
-                    streams.send(
-                        device,
-                        Event::PlaybackShare {
-                            handle: handle.clone(),
-                            max_bitrate,
-                        },
-                    );
-                }
-                Ok(Event::PlaybackEnded { handle: of, error }) if of == theirs => break error,
-                Ok(_) | Err(RecvError::Lagged(_)) => {}
-                Err(RecvError::Closed) => break Error::PlaybackExpired,
-            },
+    let (stopped, error) = loop {
+        match events.next().await {
+            None => return,
+            Some(OriginEvent::Share { max_bitrate }) => streams.send(
+                device,
+                Event::PlaybackShare {
+                    handle: handle.clone(),
+                    max_bitrate,
+                },
+            ),
+            Some(OriginEvent::Ended { stopped, why }) => break (stopped, why),
         }
     };
     // Ended there while the playback is still here: not by its end here.
@@ -10753,7 +10755,7 @@ async fn follow_remote(
     tracing::info!(handle = %handle.0, %error, "the paired server a playback plays from ended it; it ends");
     let why = crate::playback::EndReason::Failed(ORIGIN_GONE.into());
     // Stopped there is stopped here: the device does not start it again.
-    if error == Error::PlaybackStopped {
+    if stopped {
         playbacks.end_stopped(&handle, why);
     } else {
         playbacks.end(&handle, why);

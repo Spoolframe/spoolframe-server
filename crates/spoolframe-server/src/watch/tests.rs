@@ -100,20 +100,20 @@ fn only_credits_that_run_to_the_end_give_the_watched_point() {
 /// [`Watch`] over a store of its own with alice and bob, the fake
 /// catalog, and the stand-in ffprobe: the movie is probed as 7020 s long,
 /// an episode's file as Brooklyn Nine-Nine S07E01 (1309.472 s).
-struct Harness {
+pub(crate) struct Harness {
     // Declared first, so the store closes before its directory goes.
-    watch: Arc<Watch>,
-    store: Store,
+    pub(crate) watch: Arc<Watch>,
+    pub(crate) store: Store,
     catalog: Arc<FakeCatalog>,
     /// The store's, and so the watch's: moved on instead of sleeping.
-    clock: Clock,
+    pub(crate) clock: Clock,
     media: PathBuf,
-    alice: Principal,
+    pub(crate) alice: Principal,
     bob: Principal,
     _dir: spoolframe_test_dir::TestDir,
 }
 
-async fn harness(test: &str) -> Harness {
+pub(crate) async fn harness(test: &str) -> Harness {
     let dir = crate::store::tests::state_dir(&format!("watch-{test}")).await;
     let clock = Clock::default();
     let store = Store::open(dir.as_ref())
@@ -1279,88 +1279,6 @@ async fn a_copy_s_plays_stay_with_it() {
         assert_eq!(play_count(&h, h.alice, movie()).await, 1);
     })
     .await
-}
-
-/// A paired server's item's play, which has no playback here, is closed
-/// when the playbacks' sweep finds it idle as long as a playback may be
-/// (L8); one reported within it stays open.
-#[tokio::test]
-async fn a_remote_play_idle_past_the_limit_is_closed_by_the_sweep() {
-    use crate::playback::tests::played;
-    use crate::playback::{IDLE, Observer, Played};
-
-    let h = harness("remote-play-idle").await;
-    let plays = Plays::new(h.watch.clone());
-    let theirs = Played {
-        principal: h.alice,
-        item: fed_copy(),
-        ..played()
-    };
-    plays.remote_progressed(&theirs, Duration::from_secs(60), "tv".into(), None);
-    let closed = || async {
-        let rows = h.store.all_plays(h.alice).await.unwrap();
-        rows.first().map(|r| r.closed)
-    };
-    for _ in 0..100 {
-        if closed().await.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    h.clock.advance(IDLE / 2);
-    plays.swept(IDLE);
-    assert_eq!(closed().await, Some(false), "reported within the limit");
-    h.clock.advance(IDLE);
-    plays.swept(IDLE);
-    for _ in 0..100 {
-        if closed().await == Some(true) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!(
-        "not closed: {:?}",
-        h.store.all_plays(h.alice).await.unwrap()
-    );
-}
-
-/// Plays are kept by observing the playbacks, not by the requests: a
-/// playback ended a way no request handler knows of (its session ended),
-/// at once after it started, closes its play, opened first.
-#[tokio::test]
-async fn a_playback_ended_however_it_ends_closes_its_play() {
-    use crate::playback::tests::{opened_on, played};
-    use crate::playback::{Opened, Playbacks, Played};
-
-    let h = harness("plays-observed").await;
-    let playbacks = Playbacks::default();
-    playbacks.observe(Arc::new(Plays::new(h.watch.clone())));
-    playbacks.start(
-        Playbacks::new_handle(),
-        Opened {
-            played: Played {
-                principal: h.alice,
-                item: movie(),
-                ..played()
-            },
-            ..opened_on("tv")
-        },
-    );
-    assert_eq!(
-        playbacks.end_session(&spoolframe_protocol::SessionId("s".into())),
-        1
-    );
-    let mut rows = h.store.all_plays(h.alice).await.unwrap();
-    for _ in 0..100 {
-        if rows.first().is_some_and(|r| r.closed) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        rows = h.store.all_plays(h.alice).await.unwrap();
-    }
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert!(rows[0].closed, "{rows:?}");
-    assert_eq!(rows[0].media_id, movie().id().to_string());
 }
 
 // Taking a show off Next up (`spoolframe:next-up-remove`).

@@ -39,8 +39,8 @@ use tokio::task::JoinHandle;
 
 use crate::clock::Clock;
 use crate::encode::Conversion;
-use crate::federation::{ORIGIN_STALL, RelayedRead, RemotePlay, Stalling};
-use crate::playback::{Playback, Sidecar, Using};
+use crate::federation::{ORIGIN_STALL, Stalling};
+use crate::playback::{OriginRead, Playback, RemoteOrigin, Sidecar, Using};
 use crate::reads::{
     RangeOf, converted_range, direct_range, subtitle_segment_of, use_playback_checked,
 };
@@ -496,7 +496,7 @@ impl ServerSource {
 
     /// The paired server the playback plays from, when it is played
     /// through this one (P8-04): its reads are that server's.
-    async fn remote(&self) -> Result<Option<Arc<RemotePlay>>, BridgeError> {
+    async fn remote(&self) -> Result<Option<Arc<dyn RemoteOrigin>>, BridgeError> {
         self.using(|p| (p.revision, p.remote.clone())).await
     }
 
@@ -536,7 +536,7 @@ impl ServerSource {
         let read = self.media_read(offset, length, Some(n), variant);
         let playbacks = &self.0.services.playbacks;
         if let Some(remote) = self.remote().await? {
-            let RelayedRead {
+            let OriginRead {
                 length,
                 size,
                 complete,

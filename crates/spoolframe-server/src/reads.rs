@@ -473,11 +473,11 @@ pub(crate) async fn direct_range(
     ))
 }
 
-/// What a range read uses of its playback (review 2026-10-11 M10). A
-/// playback from a paired server (P8-04) is read from there instead: its
-/// `remote` is taken beside this.
+/// What a range read uses of its playback (review 2026-10-11 M10).
 pub(crate) struct RangeOf {
     pub(crate) revision: u64,
+    /// The paired server it plays from (P8-04): its reads are relayed.
+    pub(crate) remote: Option<Arc<dyn crate::playback::RemoteOrigin>>,
     pub(crate) conversion: Option<Arc<Conversion>>,
     pub(crate) size: u64,
     pub(crate) path: PathBuf,
@@ -488,6 +488,7 @@ impl RangeOf {
     pub(crate) fn of(playback: &Playback) -> Self {
         Self {
             revision: playback.revision,
+            remote: playback.remote.clone(),
             conversion: playback.conversion.clone(),
             size: playback.size,
             path: playback.read_path().to_path_buf(),

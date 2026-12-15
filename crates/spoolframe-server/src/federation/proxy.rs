@@ -41,6 +41,7 @@ use super::stats::Proxying;
 use super::{AssertError, Federation, peer_addr};
 use crate::keyed_locks::KeyedLocks;
 use crate::meter::Counter;
+use crate::playback::{OriginEvent, OriginEvents, OriginRead, OriginStream, RemoteOrigin};
 use crate::principal::Who;
 use crate::store::federation::PeerRecord;
 
@@ -352,24 +353,9 @@ impl RemotePlay {
         &self.peer
     }
 
-    /// SA's handle: what its events name.
-    pub fn handle(&self) -> &PlaybackHandle {
-        &self.handle
-    }
-
     /// SA's playback's revision, as its last answer said.
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
-    }
-
-    /// The connection to SA: its events, and when it closes.
-    pub fn client(&self) -> &Arc<PlayClient> {
-        &self.client
-    }
-
-    /// Told once the play ends here.
-    pub fn ended(&self) -> Arc<Notify> {
-        self.ended.clone()
     }
 
     /// `request`, a control of SB's playback, on SA's: its handle and
@@ -521,6 +507,120 @@ fn within_read(read: &MediaRead, length: u64, size: u64) -> Result<u64, Error> {
         });
     }
     Ok(length)
+}
+
+/// SA's stream, as the playbacks read it ([`OriginStream`]): a newtype,
+/// as neither the trait nor iroh's stream is the federation's own.
+pub struct Relay(pub iroh::endpoint::RecvStream);
+
+impl AsyncRead for Relay {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+#[async_trait::async_trait]
+impl OriginStream for Relay {
+    async fn read_chunk(&mut self, most: usize) -> std::io::Result<Option<bytes::Bytes>> {
+        self.0.read_chunk(most).await.map_err(std::io::Error::other)
+    }
+}
+
+/// SA's events for its playback, on SB's connection to it. Holds the
+/// connection and the play's end, never the play: dropping the play
+/// still stops SA's.
+struct Followed {
+    client: Arc<PlayClient>,
+    /// SA's handle: what its events name.
+    theirs: PlaybackHandle,
+    /// Told once the play ends here.
+    ended: Arc<Notify>,
+    events: tokio::sync::broadcast::Receiver<spoolframe_protocol::Event>,
+}
+
+#[async_trait::async_trait]
+impl OriginEvents for Followed {
+    async fn next(&mut self) -> Option<OriginEvent> {
+        use spoolframe_protocol::Event;
+        use tokio::sync::broadcast::error::RecvError;
+        let gone = |error: Error| OriginEvent::Ended {
+            stopped: error == Error::PlaybackStopped,
+            why: error.to_string(),
+        };
+        loop {
+            tokio::select! {
+                () = self.ended.notified() => return None,
+                () = self.client.closed() => return Some(gone(Error::PlaybackExpired)),
+                event = self.events.recv() => match event {
+                    Ok(Event::PlaybackShare { handle, max_bitrate }) if handle == self.theirs => {
+                        return Some(OriginEvent::Share { max_bitrate });
+                    }
+                    Ok(Event::PlaybackEnded { handle, error }) if handle == self.theirs => {
+                        return Some(gone(error));
+                    }
+                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => return Some(gone(Error::PlaybackExpired)),
+                },
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl RemoteOrigin for RemotePlay {
+    fn peer(&self) -> &str {
+        RemotePlay::peer(self)
+    }
+
+    fn revision(&self) -> u64 {
+        RemotePlay::revision(self)
+    }
+
+    async fn control_wire(&self, request: Request) -> Result<Reply, Error> {
+        RemotePlay::control(self, request).await
+    }
+
+    async fn manifest(&self, kind: ManifestKind, variant: u32) -> Result<String, Error> {
+        RemotePlay::manifest(self, kind, variant).await
+    }
+
+    async fn subtitle_segment(&self, n: u32) -> Result<Vec<u8>, Error> {
+        RemotePlay::subtitle_segment(self, n).await
+    }
+
+    async fn read(&self, read: &MediaRead) -> Result<OriginRead, Error> {
+        let RelayedRead {
+            length,
+            size,
+            complete,
+            epoch,
+            stream,
+            revision,
+            relayed,
+        } = RemotePlay::read(self, read).await?;
+        Ok(OriginRead {
+            length,
+            size,
+            complete,
+            epoch,
+            stream: Box::new(Relay(stream)),
+            revision,
+            relayed,
+        })
+    }
+
+    fn events(&self) -> Box<dyn OriginEvents> {
+        Box::new(Followed {
+            events: self.client.events(),
+            client: self.client.clone(),
+            theirs: self.handle.clone(),
+            ended: self.ended.clone(),
+        })
+    }
 }
 
 impl Drop for RemotePlay {

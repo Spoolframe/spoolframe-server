@@ -135,20 +135,20 @@ impl Created {
 }
 
 /// Make the invite `request` asks for, as `created_by` from `origin`, once
-/// every field is within its limits. A `federation` one only with a
-/// `federation` (`experimental.federation`, P8-01).
+/// every field is within its limits. A `federation` one only with
+/// `federation_on`: federation running (`experimental.federation`, P8-01).
 pub async fn create(
     store: &Store,
     request: InviteRequest<'_>,
     created_by: &str,
     origin: &InviteOrigin,
-    federation: Option<&crate::federation::Federation>,
+    federation_on: bool,
 ) -> Result<Created, CreateError> {
     use spoolframe_admin_api::invite::{
         DEFAULT_EXPIRES_SECS, DEFAULT_USES, MAX_EXPIRES_SECS, MAX_NOTE_CHARS, MAX_USES,
         MIN_EXPIRES_SECS,
     };
-    if request.kind == InviteKind::Federation && federation.is_none() {
+    if request.kind == InviteKind::Federation && !federation_on {
         return Err(InviteError::NotYet(request.kind).into());
     }
     let uses = request.uses.unwrap_or(DEFAULT_USES);

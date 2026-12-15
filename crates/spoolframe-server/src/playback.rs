@@ -18,6 +18,8 @@ use tokio::sync::watch;
 use crate::encode::Conversion;
 use crate::meter::Counter;
 use crate::subtitles::TextState;
+pub use crate::watch::Played;
+use crate::watch::{Observer, Started};
 
 /// How long a handle lives unused: no reads, and no request naming it (a
 /// paused client's progress report counts). Long enough for a pause: a
@@ -558,7 +560,7 @@ pub struct Playback {
     /// Where it plays from, when that is a paired server (P8-04, on the
     /// server whose user plays): its bytes come from there, and pass
     /// through.
-    pub remote: Option<Arc<crate::federation::RemotePlay>>,
+    pub remote: Option<Arc<dyn RemoteOrigin>>,
     /// The file's picture, width × height (PX-24): what direct play
     /// writes.
     pub video_size: Option<(u32, u32)>,
@@ -784,7 +786,7 @@ pub struct Opened {
     /// proxied session.
     pub holder: Holder,
     /// The paired server it plays from (P8-04).
-    pub remote: Option<Arc<crate::federation::RemotePlay>>,
+    pub remote: Option<Arc<dyn RemoteOrigin>>,
     /// The file's picture, width × height.
     pub video_size: Option<(u32, u32)>,
     /// How long it took to start (PX-24); its first segment filled in
@@ -798,48 +800,87 @@ pub struct Opened {
     pub played: Played,
 }
 
-/// What a playback plays, for whom, and from where: what its observers
-/// ([`Observer::started`]) need beyond what it serves. Its endpoint, its
-/// device's name and its id are [`Opened`]'s own.
-#[derive(Debug, Clone)]
-pub struct Played {
-    pub principal: crate::principal::Principal,
-    /// The item as the catalog has it: its kind, and its show, or its
-    /// album and artist.
-    pub item: Item,
-    /// Its title's key ([`crate::watch::Watch::title_key`]): what its play
-    /// is kept with.
-    pub title_key: Vec<String>,
-    /// Its length ([`crate::watch::length`]).
-    pub duration: Option<Duration>,
-    /// Where its credits that run to the end start, when known.
-    pub credits: Option<Duration>,
-    /// Where in it the playback starts.
-    pub from: Duration,
-    /// Where its client started it, for a track (`StartPlayback.source`).
-    pub source: Option<spoolframe_protocol::recently_played::PlaySource>,
+/// A playback this server plays from a paired server (P8-04, proxy
+/// mode), as the playbacks see it: `federation::RemotePlay` implements
+/// it, and it names no type of the federation. The playback holds the
+/// `Arc`; what follows it holds a `Weak`, so dropping the playback still
+/// drops the origin's, which stops it there and ends its session.
+///
+/// Its controls are still the client protocol's requests and replies
+/// (RFC-016 §3.6, stage one): the paired server is answered in its own
+/// words, which the device is told.
+#[async_trait::async_trait]
+pub trait RemoteOrigin: Send + Sync + std::fmt::Debug {
+    /// The pair's row here.
+    fn peer(&self) -> &str;
+    /// The origin playback's revision, as its last answer said.
+    fn revision(&self) -> u64;
+    /// `request`, a control of this server's playback, on the origin's:
+    /// its handle and revision the origin's, and the origin's answer.
+    async fn control_wire(
+        &self,
+        request: spoolframe_protocol::Request,
+    ) -> Result<spoolframe_protocol::Reply, spoolframe_protocol::Error>;
+    /// The origin's manifest of `kind` for `variant`.
+    async fn manifest(
+        &self,
+        kind: spoolframe_protocol::ManifestKind,
+        variant: u32,
+    ) -> Result<String, spoolframe_protocol::Error>;
+    /// The origin's subtitle segment `n`.
+    async fn subtitle_segment(&self, n: u32) -> Result<Vec<u8>, spoolframe_protocol::Error>;
+    /// `read` of this server's playback, from the origin's: its bytes to
+    /// follow on.
+    async fn read(
+        &self,
+        read: &spoolframe_protocol::MediaRead,
+    ) -> Result<OriginRead, spoolframe_protocol::Error>;
+    /// The origin playback's events, from now. They hold no strong
+    /// reference to the origin, and end once it is dropped here.
+    fn events(&self) -> Box<dyn OriginEvents>;
 }
 
-/// What follows each playback through its life, as play history does
-/// (PX-52): told as it starts, as its client reports where it is, and as
-/// it ends, however it ends. Each call is made on the path that changes
-/// the playback (a request, the sweep), and can neither fail nor hold it
-/// up: an observer does what it writes in the background.
-pub trait Observer: Send + Sync {
-    /// `handle` is about to be registered as `opened`. Nothing can end it
-    /// before this returns, so whatever ends it finds what this keeps.
-    fn started(&self, handle: &str, opened: &Opened);
-    /// Its client reported `position`. `over_http`: a player fetched it
-    /// from the HTTP playback port (PX-49).
-    fn progressed(&self, handle: &str, position: Duration, over_http: bool);
-    /// It ended: its client stopped it, it expired, an admin stopped it,
-    /// its session or device ended, another took its place.
-    fn ended(&self, handle: &str, over_http: bool);
+/// A read the origin answered: its bytes follow on `stream`.
+pub struct OriginRead {
+    pub length: u64,
+    pub size: u64,
+    pub complete: bool,
+    pub epoch: u32,
+    pub stream: Box<dyn OriginStream>,
+    /// The origin playback's revision the read was answered at: one that
+    /// moved since an earlier read (the origin's playback started again,
+    /// maybe of another file) is not that read's continuation.
+    pub revision: u64,
+    /// Where the bytes relayed of it are counted, as they are sent on: a
+    /// read given up part-way counts what went, not what it said.
+    pub relayed: Arc<Counter>,
+}
 
-    /// The idle playbacks were just ended ([`Playbacks::sweep`]): one that
-    /// keeps plays of its own, with no playback here (a paired server's
-    /// item, P8-03), ends its idle ones on the same beat.
-    fn swept(&self, _idle: Duration) {}
+/// A paired server's bytes, read as they arrive: in the pieces they came
+/// in, which the client protocol's relay passes on without a copy, or as
+/// a reader, as the HTTP playback port reads them.
+#[async_trait::async_trait]
+pub trait OriginStream: tokio::io::AsyncRead + Send + Sync + Unpin {
+    /// The next piece, at most `most` bytes; `None` at the end.
+    async fn read_chunk(&mut self, most: usize) -> std::io::Result<Option<bytes::Bytes>>;
+}
+
+/// What the origin says of its playback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OriginEvent {
+    /// Its share of the uplink changed.
+    Share { max_bitrate: Option<u64> },
+    /// It ended there, or the connection to it closed. `stopped`: by a
+    /// stop, which the device does not start again; `why`, the origin's
+    /// words.
+    Ended { stopped: bool, why: String },
+}
+
+/// The origin playback's events, as they come.
+#[async_trait::async_trait]
+pub trait OriginEvents: Send {
+    /// The next event; `None` once the origin was dropped here.
+    async fn next(&mut self) -> Option<OriginEvent>;
 }
 
 /// What a playback becomes when its subtitle or its quality changes.
@@ -938,12 +979,6 @@ pub struct Playbacks {
 pub type EndHook = Box<dyn Fn(&str) + Send + Sync>;
 
 struct OnEnd(EndHook);
-
-impl std::fmt::Debug for dyn Observer {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Observer")
-    }
-}
 
 impl std::fmt::Debug for OnEnd {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1379,8 +1414,14 @@ impl Playbacks {
     /// just now.
     pub fn start(&self, handle: PlaybackHandle, opened: Opened) -> PlaybackHandle {
         // Before it is registered: nothing can end it until it is.
+        let started = Started {
+            played: &opened.played,
+            endpoint: &opened.endpoint,
+            device_name: opened.viewer.device_name.as_deref(),
+            playback_id: &opened.trace.id,
+        };
         for observer in self.observers.read().iter() {
-            observer.started(&handle.0, &opened);
+            observer.started(&handle.0, &started);
         }
         let now = self.clock.now();
         let mut handles = self.lock();
@@ -3062,5 +3103,89 @@ pub(crate) mod tests {
         let b = start(&p);
         assert_ne!(a, b);
         assert_eq!(a.0.len(), 32);
+    }
+
+    /// A paired server's item's play, which has no playback here, is closed
+    /// when the playbacks' sweep finds it idle as long as a playback may be
+    /// (L8); one reported within it stays open.
+    #[tokio::test]
+    async fn a_remote_play_idle_past_the_limit_is_closed_by_the_sweep() {
+        use crate::test_support::fed_copy;
+        use crate::watch::tests::harness;
+        use crate::watch::{Observer, Plays};
+
+        let h = harness("remote-play-idle").await;
+        let plays = Plays::new(h.watch.clone());
+        let theirs = Played {
+            principal: h.alice,
+            item: fed_copy(),
+            ..played()
+        };
+        plays.remote_progressed(&theirs, Duration::from_secs(60), "tv".into(), None);
+        let closed = || async {
+            let rows = h.store.all_plays(h.alice).await.unwrap();
+            rows.first().map(|r| r.closed)
+        };
+        for _ in 0..100 {
+            if closed().await.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        h.clock.advance(IDLE / 2);
+        plays.swept(IDLE);
+        assert_eq!(closed().await, Some(false), "reported within the limit");
+        h.clock.advance(IDLE);
+        plays.swept(IDLE);
+        for _ in 0..100 {
+            if closed().await == Some(true) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!(
+            "not closed: {:?}",
+            h.store.all_plays(h.alice).await.unwrap()
+        );
+    }
+
+    /// Plays are kept by observing the playbacks, not by the requests: a
+    /// playback ended a way no request handler knows of (its session ended),
+    /// at once after it started, closes its play, opened first.
+    #[tokio::test]
+    async fn a_playback_ended_however_it_ends_closes_its_play() {
+        use crate::test_support::movie;
+        use crate::watch::Plays;
+        use crate::watch::tests::harness;
+
+        let h = harness("plays-observed").await;
+        let playbacks = Playbacks::default();
+        playbacks.observe(Arc::new(Plays::new(h.watch.clone())));
+        playbacks.start(
+            Playbacks::new_handle(),
+            Opened {
+                played: Played {
+                    principal: h.alice,
+                    item: movie(),
+                    ..played()
+                },
+                ..opened_on("tv")
+            },
+        );
+        assert_eq!(
+            playbacks.end_session(&spoolframe_protocol::SessionId("s".into())),
+            1
+        );
+        let mut rows = h.store.all_plays(h.alice).await.unwrap();
+        for _ in 0..100 {
+            if rows.first().is_some_and(|r| r.closed) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            rows = h.store.all_plays(h.alice).await.unwrap();
+        }
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].closed, "{rows:?}");
+        assert_eq!(rows[0].media_id, movie().id().to_string());
     }
 }

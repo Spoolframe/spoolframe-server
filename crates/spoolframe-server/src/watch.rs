@@ -25,7 +25,7 @@ use spoolframe_policy::watch::credits_to_end;
 mod browse;
 mod next_up;
 mod plays;
-pub use plays::{OfflinePlay, Plays};
+pub use plays::{Observer, OfflinePlay, Played, Plays, Started};
 
 #[derive(Debug, thiserror::Error)]
 pub enum WatchError {
@@ -1528,4 +1528,4 @@ pub(crate) fn show_run(mut episodes: Vec<Item>, specials: bool) -> Vec<Item> {
     clippy::disallowed_methods,
     reason = "test code: fixtures are made and checked with blocking calls"
 )]
-mod tests;
+pub(crate) mod tests;

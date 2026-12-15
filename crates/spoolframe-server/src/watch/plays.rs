@@ -1,6 +1,6 @@
 //! Play history (PX-52): a row per play, tracks included. [`Plays`]
 //! keeps them as an observer of every playback
-//! ([`crate::playback::Observer`]): a play opens as its playback starts,
+//! ([`Observer`]): a play opens as its playback starts,
 //! moves on with each progress report, and closes as the playback ends,
 //! however it ends (its client stops it, it expires, an admin stops it,
 //! its session ends). What counts as a play is
@@ -26,9 +26,71 @@ use spoolframe_protocol::playlists::Kinds;
 use spoolframe_types::{Item, MediaId, MediaKind};
 
 use super::{Watch, WatchError, ms, playback_mut};
-use crate::playback::{Observer, Opened};
 use crate::principal::Principal;
 use crate::store::plays::{NewPlay, PlayUpdate, PlayedKind};
+
+/// What a playback plays, for whom, and from where: what its observers
+/// ([`Observer::started`]) need beyond what it serves. Its endpoint, its
+/// device's name and its id are the playback's own ([`Started`]).
+#[derive(Debug, Clone)]
+pub struct Played {
+    pub principal: crate::principal::Principal,
+    /// The item as the catalog has it: its kind, and its show, or its
+    /// album and artist.
+    pub item: Item,
+    /// Its title's key ([`Watch::title_key`]): what its play
+    /// is kept with.
+    pub title_key: Vec<String>,
+    /// Its length ([`crate::watch::length`]).
+    pub duration: Option<Duration>,
+    /// Where its credits that run to the end start, when known.
+    pub credits: Option<Duration>,
+    /// Where in it the playback starts.
+    pub from: Duration,
+    /// Where its client started it, for a track (`StartPlayback.source`).
+    pub source: Option<spoolframe_protocol::recently_played::PlaySource>,
+}
+
+/// A playback about to be registered, as its observers see it
+/// ([`Observer::started`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Started<'a> {
+    pub played: &'a Played,
+    /// The endpoint it plays on.
+    pub endpoint: &'a str,
+    /// What the device calls itself (its `Hello`).
+    pub device_name: Option<&'a str>,
+    /// Its id, as its trace has it.
+    pub playback_id: &'a str,
+}
+
+/// What follows each playback through its life, as play history does
+/// (PX-52): told as it starts, as its client reports where it is, and as
+/// it ends, however it ends. Each call is made on the path that changes
+/// the playback (a request, the sweep), and can neither fail nor hold it
+/// up: an observer does what it writes in the background.
+pub trait Observer: Send + Sync {
+    /// `handle` is about to be registered as `started`. Nothing can end
+    /// it before this returns, so whatever ends it finds what this keeps.
+    fn started(&self, handle: &str, started: &Started<'_>);
+    /// Its client reported `position`. `over_http`: a player fetched it
+    /// from the HTTP playback port (PX-49).
+    fn progressed(&self, handle: &str, position: Duration, over_http: bool);
+    /// It ended: its client stopped it, it expired, an admin stopped it,
+    /// its session or device ended, another took its place.
+    fn ended(&self, handle: &str, over_http: bool);
+
+    /// The idle playbacks were just ended (`Playbacks::sweep`): one that
+    /// keeps plays of its own, with no playback here (a paired server's
+    /// item, P8-03), ends its idle ones on the same beat.
+    fn swept(&self, _idle: Duration) {}
+}
+
+impl std::fmt::Debug for dyn Observer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Observer")
+    }
+}
 
 /// The most one progress report can add to a play's time played.
 ///
@@ -139,20 +201,20 @@ impl Plays {
 }
 
 impl Observer for Plays {
-    /// Open the play of `opened`'s item (`Plays::open`).
-    fn started(&self, handle: &str, opened: &Opened) {
+    /// Open the play of `started`'s item (`Plays::open`).
+    fn started(&self, handle: &str, started: &Started<'_>) {
         // A paired server's user keeps their history at home (P8-03): its
         // server records the play, not this one.
-        if matches!(opened.played.principal, Principal::RemoteUser { .. }) {
+        if matches!(started.played.principal, Principal::RemoteUser { .. }) {
             return;
         }
         self.open(
             handle,
-            &opened.played,
+            started.played,
             Where {
-                endpoint_id: opened.endpoint.clone(),
-                device_name: opened.viewer.device_name.clone(),
-                playback_id: Some(opened.trace.id.clone()),
+                endpoint_id: started.endpoint.to_owned(),
+                device_name: started.device_name.map(str::to_owned),
+                playback_id: Some(started.playback_id.to_owned()),
             },
         );
     }
@@ -211,7 +273,7 @@ impl Plays {
     /// server's: this server is the user's home.
     pub fn remote_progressed(
         &self,
-        played: &crate::playback::Played,
+        played: &Played,
         position: Duration,
         endpoint_id: String,
         device_name: Option<String>,
@@ -221,7 +283,7 @@ impl Plays {
             self.moved_on(&handle, position, false);
             return;
         }
-        let from = crate::playback::Played {
+        let from = Played {
             from: position,
             ..played.clone()
         };
@@ -239,7 +301,7 @@ impl Plays {
     /// state under an earlier key is brought over ([`Watch::relink`]): the
     /// row takes the item's external ids for its key, and the earlier
     /// key's plays would not be found by them after.
-    fn open(&self, handle: &str, played: &crate::playback::Played, at: Where) {
+    fn open(&self, handle: &str, played: &Played, at: Where) {
         let Where {
             endpoint_id,
             device_name,

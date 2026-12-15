@@ -146,18 +146,6 @@
   ],
   "allowed": {
     "production": [
-      {
-        "edge": "invites -> federation",
-        "uses": "Type Federation"
-      },
-      {
-        "edge": "watch -> playback",
-        "uses": "Type Played, Type Observer, Type Opened"
-      },
-      {
-        "edge": "playback -> federation",
-        "uses": "Type RemotePlay"
-      }
     ],
     "tests": [
       {

@@ -62,7 +62,7 @@ async fn pairing_link(server: &TestServer, uses: Option<u32>) -> String {
         },
         "alice",
         &InviteOrigin::Web,
-        server.federation.as_deref(),
+        server.federation.is_some(),
     )
     .await
     .unwrap();
@@ -881,7 +881,7 @@ async fn with_federation_off_the_alpn_closes_and_no_invite_is_made() {
         },
         "alice",
         &InviteOrigin::Web,
-        None,
+        false,
     )
     .await;
     assert!(refused.is_err());
@@ -911,7 +911,7 @@ async fn a_federation_invite_takes_no_role() {
         },
         "alice",
         &InviteOrigin::Web,
-        sa.federation.as_deref(),
+        sa.federation.is_some(),
     )
     .await;
     assert!(
