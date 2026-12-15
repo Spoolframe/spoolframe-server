@@ -37,6 +37,7 @@ use futures_util::StreamExt as _;
 use replies::{Call, Reply};
 use spoolframe_catalog::ITEMS_KEPT_AT_ONCE;
 use tracing::Instrument as _;
+use uclicious::Uclicious;
 
 /// The libraries now, if there are any. Every call without them is
 /// [`CatalogError::NotSetUp`].
@@ -116,7 +117,7 @@ impl LiveCatalog {
         let changes = now
             .as_ref()
             .map_or_else(Changes::new, |c| c.changes().clone());
-        let items_limit = crate::config::CatalogConfig::DEFAULT_ITEMS_MEMORY_MB << 20;
+        let items_limit = CatalogConfig::DEFAULT_ITEMS_MEMORY_MB << 20;
         if let Some(now) = &now {
             items_of(now, |items| items.set_limit(items_limit));
         }
@@ -127,7 +128,7 @@ impl LiveCatalog {
                 replaced: tokio::sync::watch::Sender::new(0),
                 hook: OnceLock::new(),
                 replies: Replies::following(
-                    crate::config::CatalogConfig::DEFAULT_MEMORY_MB << 20,
+                    CatalogConfig::DEFAULT_MEMORY_MB << 20,
                     changes.clone(),
                 ),
                 changes,
@@ -851,6 +852,46 @@ pub fn kinds(library: LibraryKind) -> &'static [MediaKind] {
     }
 }
 
+/// The id of the Plex server `plex { url = …; }` names: the first one,
+/// whose items' IDs have no server in them (`plex:movie:12`), as they had
+/// before a server could have several (P3-11).
+pub const FIRST_PLEX_SERVER: &str = "plex";
+
+/// `catalog { memory_mb = 64; }`, optional: the catalog's replies kept in
+/// memory for a minute. Its own section, not under `plex`, which is left
+/// out until a Plex server is set up; it covers every Plex server.
+#[derive(Debug, Clone, Default, Uclicious)]
+#[ucl(skip_builder, deny_unknown_fields)]
+pub struct CatalogConfig {
+    /// The most the replies may take, in MiB; 64 if left out.
+    #[ucl(default)]
+    pub memory_mb: Option<u64>,
+    /// The most the items read from each Plex server, kept five minutes,
+    /// may take, in MiB; 32 if left out.
+    #[ucl(default)]
+    pub items_memory_mb: Option<u64>,
+}
+
+impl CatalogConfig {
+    /// A quarter of the 256 MiB the caches' memory tiers take by default.
+    pub const DEFAULT_MEMORY_MB: u64 = 64;
+
+    /// Each Plex server's items read lately.
+    pub const DEFAULT_ITEMS_MEMORY_MB: u64 = 32;
+
+    /// The replies' limit in bytes.
+    pub fn memory_bytes(&self) -> u64 {
+        self.memory_mb.unwrap_or(Self::DEFAULT_MEMORY_MB) << 20
+    }
+
+    /// Each Plex server's items' limit in bytes.
+    pub fn items_memory_bytes(&self) -> u64 {
+        self.items_memory_mb
+            .unwrap_or(Self::DEFAULT_ITEMS_MEMORY_MB)
+            << 20
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1102,14 +1143,14 @@ mod tests {
                 server: None,
                 sources: Vec::new(),
             },
-            server: crate::config::FIRST_PLEX_SERVER.into(),
+            server: crate::catalog::FIRST_PLEX_SERVER.into(),
             section: section.into(),
             sync: spoolframe_admin_api::SyncDirection::Off,
         };
         let plex = PlexCatalog::new("http://127.0.0.1:9".parse().unwrap(), None).unwrap();
         Arc::new(Composite::new(
             vec![PlexSource {
-                id: crate::config::FIRST_PLEX_SERVER.into(),
+                id: crate::catalog::FIRST_PLEX_SERVER.into(),
                 name: "Tower".into(),
                 catalog: Arc::new(plex),
                 named: true,
@@ -1132,14 +1173,14 @@ mod tests {
                 server: None,
                 sources: Vec::new(),
             },
-            server: crate::config::FIRST_PLEX_SERVER.into(),
+            server: crate::catalog::FIRST_PLEX_SERVER.into(),
             section: section.into(),
             sync: spoolframe_admin_api::SyncDirection::Off,
         };
         let plex = PlexCatalog::new("http://127.0.0.1:9".parse().unwrap(), None).unwrap();
         let live = LiveCatalog::new(Some(Arc::new(Composite::new(
             vec![PlexSource {
-                id: crate::config::FIRST_PLEX_SERVER.into(),
+                id: crate::catalog::FIRST_PLEX_SERVER.into(),
                 name: "Tower".into(),
                 catalog: Arc::new(plex),
                 named: true,
@@ -1149,7 +1190,7 @@ mod tests {
                 served("3", LibraryKind::Shows),
             ]),
         ))));
-        let server = crate::config::FIRST_PLEX_SERVER;
+        let server = crate::catalog::FIRST_PLEX_SERVER;
         for call in [
             Call::Episodes("plex:show:10".into()),
             Call::Episodes("plex:season:11".into()),
@@ -1670,7 +1711,7 @@ mod tests {
                 ),
             };
             let two = Composite::new(
-                vec![source(crate::config::FIRST_PLEX_SERVER), source("cabin")],
+                vec![source(crate::catalog::FIRST_PLEX_SERVER), source("cabin")],
                 None,
             );
             let live = LiveCatalog::new(Some(Arc::new(two)));
@@ -1685,7 +1726,7 @@ mod tests {
                 panic!("never {n} streams");
             };
             streams(2).await;
-            let one = Composite::new(vec![source(crate::config::FIRST_PLEX_SERVER)], None);
+            let one = Composite::new(vec![source(crate::catalog::FIRST_PLEX_SERVER)], None);
             live.replace(Some(Arc::new(one)));
             streams(1).await;
             live.replace(None);

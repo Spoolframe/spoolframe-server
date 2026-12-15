@@ -107,7 +107,7 @@ async fn setup_with(test: &str, ffmpeg: PathBuf, max_jobs: u32, max_size: u64) -
         stalled_after: crate::encode::job::STALLED_AFTER,
         gpu_filters: false,
         tone_map: spoolframe_media::encoders::ToneMapSetting::Auto,
-        video_codecs: crate::config::DEFAULT_VIDEO_CODECS.to_vec(),
+        video_codecs: crate::transcode::DEFAULT_VIDEO_CODECS.to_vec(),
     };
     let jobs = Arc::new(Jobs::new(limits, Tool::unconfined(&ffmpeg)).unwrap());
     let transcoding = Arc::new(Transcoding::new(

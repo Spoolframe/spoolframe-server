@@ -22,8 +22,7 @@ use spoolframe_admin_api::{PlexAccountServer, PlexLink};
 use spoolframe_plex::account::{AccountError, Pin, PinState, PlexConnection, PlexResource, PlexTv};
 use url::Url;
 
-use crate::config::ServerConfig;
-use crate::config::secrets::Secrets;
+use crate::secrets::Secrets;
 use crate::store::Store;
 use crate::store::users::{LocalUserId, UserError, UserRecord};
 
@@ -425,12 +424,19 @@ fn read_link(
     Ok((owner == Some(user)).then_some(Link::Owner))
 }
 
+/// Where the name of the user linked as the Plex servers' owner is set:
+/// the config's `plex.watch_sync.user`.
+pub trait OwnerSetting {
+    /// The name, if one is set.
+    fn plex_owner(&self) -> Option<&str>;
+}
+
 /// The user `plex.watch_sync.user` names, if it does and they exist.
 pub async fn configured_owner(
-    config: &ServerConfig,
+    config: &impl OwnerSetting,
     store: &Store,
 ) -> Result<Option<LocalUserId>, UserError> {
-    let Some(name) = config.plex.as_ref().and_then(|p| p.owner()) else {
+    let Some(name) = config.plex_owner() else {
         return Ok(None);
     };
     match store.password_login(name).await? {
@@ -536,7 +542,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let accounts = PlexAccounts::new(
-            crate::config::secrets::Secrets::new(dir.as_ref()),
+            crate::secrets::Secrets::new(dir.as_ref()),
             store,
             PlexSite {
                 // Nothing listens: a begin let through fails reaching it.

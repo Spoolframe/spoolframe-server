@@ -617,7 +617,7 @@ mod tests {
             spoolframe_plex::PlexCatalog::new("http://127.0.0.1:9".parse().unwrap(), None).unwrap();
         let composite = Composite::new(
             vec![crate::catalog::PlexSource {
-                id: crate::config::FIRST_PLEX_SERVER.into(),
+                id: crate::catalog::FIRST_PLEX_SERVER.into(),
                 name: "Tower".into(),
                 catalog: std::sync::Arc::new(plex),
                 named: true,
@@ -645,7 +645,7 @@ mod tests {
             store: store.clone(),
             streams: EventStreams::default(),
         };
-        let edited = batch(&[Tag::section(crate::config::FIRST_PLEX_SERVER, "2")]);
+        let edited = batch(&[Tag::section(crate::catalog::FIRST_PLEX_SERVER, "2")]);
         // Every connection of the database held: the admins' read waits.
         let mut held = Vec::new();
         for _ in 0..store.pool().options().get_max_connections() {

@@ -50,7 +50,6 @@ use spoolframe_protocol::downloads::{
 };
 use spoolframe_types::{BitmapPreference, ClientCapabilities, Container};
 
-use crate::config::DownloadSettings;
 use crate::encode::job::{JobError, Jobs, Load, remove_file, stopped};
 use crate::optimized::mux::{DefaultSubtitle, MuxFormat, MuxPicks};
 use crate::optimized::{CopyFiles, Pool};
@@ -2253,6 +2252,14 @@ async fn pause(wait: Duration, cancelled: &mut watch::Receiver<bool>) -> Result<
         () = tokio::time::sleep(wait) => Ok(()),
         () = stopped(cancelled) => Err(Ended::Stopped),
     }
+}
+
+/// The download area's place and size, read from `downloads { .. }`
+/// (`config::DownloadsConfig`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadSettings {
+    pub dir: PathBuf,
+    pub max_size_bytes: u64,
 }
 
 pub use crate::store::device_class::DeviceClass;

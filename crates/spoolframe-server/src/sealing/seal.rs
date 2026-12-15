@@ -668,7 +668,7 @@ mod tests {
         Store::open(&state).await.unwrap().close().await;
         super::super::prepare(&state, &super::super::Delivery::Absent).unwrap();
         crate::identity::load_or_create(&state, &Default::default()).unwrap();
-        crate::config::secrets::Secrets::new(&state)
+        crate::secrets::Secrets::new(&state)
             .set("plex-token", "abc")
             .await
             .unwrap();

@@ -565,7 +565,7 @@ mod tests {
             stalled_after: STALLED_AFTER,
             gpu_filters: false,
             tone_map: spoolframe_media::encoders::ToneMapSetting::Auto,
-            video_codecs: crate::config::DEFAULT_VIDEO_CODECS.to_vec(),
+            video_codecs: crate::transcode::DEFAULT_VIDEO_CODECS.to_vec(),
         };
         let jobs = Jobs::new(limits.clone(), Tool::unconfined("ffmpeg")).unwrap();
         jobs.set_limits(JobLimits {

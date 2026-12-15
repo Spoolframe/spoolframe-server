@@ -55,7 +55,6 @@ use spoolframe_catalog::Catalog;
 use spoolframe_media::sandbox::Tool;
 use spoolframe_media::{MediaDescriptor, Prober};
 
-use crate::config::OptimizedSettings;
 use crate::encode::job::{
     JobError, Jobs, Yielding, drain_stderr, exit_blames_gpu, jail, keep, launch, out_time_us,
     relink, remove_file, remove_file_blocking, signal, stopped,
@@ -1457,6 +1456,18 @@ pub mod ahead;
 pub mod music;
 pub mod mux;
 pub mod play;
+/// The pool's place and size, read from `optimized { .. }`
+/// (`config::OptimizedConfig`), and
+/// whether the server makes the next episode ahead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OptimizedSettings {
+    pub dir: PathBuf,
+    pub max_size_bytes: u64,
+    /// `optimized.binge_ahead`: off, the pool drops at start the
+    /// binge-ahead copies a server that had it on left unmade.
+    pub binge_ahead: bool,
+}
+
 pub mod requests;
 
 #[cfg(test)]

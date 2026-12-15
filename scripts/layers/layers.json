@@ -37,6 +37,7 @@
       "redact",
       "refusals",
       "sealing",
+      "secrets",
       "store",
       "subtitle_site",
       "tls",
@@ -143,28 +144,12 @@
   "allowed": {
     "production": [
       {
-        "edge": "store -> config",
-        "uses": "sub secrets"
-      },
-      {
         "edge": "auth -> events",
         "uses": "Type ProfileTellers, Type ProfileTeller, Type ProfileTicket"
       },
       {
         "edge": "invites -> federation",
         "uses": "Type Federation"
-      },
-      {
-        "edge": "oidc -> config",
-        "uses": "fn slug, Type OidcConfig, fn on_loopback, sub secrets"
-      },
-      {
-        "edge": "plex_accounts -> config",
-        "uses": "Type ServerConfig, sub secrets"
-      },
-      {
-        "edge": "catalog -> config",
-        "uses": "CONST FIRST_PLEX_SERVER, Type CatalogConfig"
       },
       {
         "edge": "content_changes -> events",
@@ -175,16 +160,8 @@
         "uses": "Type Played, Type Observer, Type Opened"
       },
       {
-        "edge": "optimized -> config",
-        "uses": "Type OptimizedSettings"
-      },
-      {
         "edge": "playback -> federation",
         "uses": "Type RemotePlay"
-      },
-      {
-        "edge": "downloads -> config",
-        "uses": "Type DownloadSettings"
       },
       {
         "edge": "federation -> network",
@@ -193,10 +170,6 @@
       {
         "edge": "metrics -> network",
         "uses": "Type Connections, Type Services"
-      },
-      {
-        "edge": "playback_debug -> config",
-        "uses": "CONST DEFAULT_VIDEO_CODECS"
       },
       {
         "edge": "uplink -> events",
@@ -221,24 +194,8 @@
     ],
     "tests": [
       {
-        "edge": "sealing -> config",
-        "uses": "sub secrets"
-      },
-      {
         "edge": "store -> subtitles",
         "uses": "Type OcrMode"
-      },
-      {
-        "edge": "content_changes -> config",
-        "uses": "CONST FIRST_PLEX_SERVER"
-      },
-      {
-        "edge": "plex_sync -> config",
-        "uses": "sub secrets"
-      },
-      {
-        "edge": "encode -> config",
-        "uses": "CONST DEFAULT_VIDEO_CODECS"
       },
       {
         "edge": "transcode -> logs",
@@ -247,10 +204,6 @@
       {
         "edge": "federation -> config",
         "uses": "Type FederationConfig"
-      },
-      {
-        "edge": "gpu_status -> config",
-        "uses": "CONST DEFAULT_VIDEO_CODECS"
       },
       {
         "edge": "metrics -> logs",

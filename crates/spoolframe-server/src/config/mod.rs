@@ -13,7 +13,7 @@
 
 pub mod layers;
 pub mod schema;
-pub mod secrets;
+pub use crate::secrets;
 pub mod settings;
 pub mod tree;
 
@@ -704,113 +704,11 @@ pub const DEFAULT_TRUST_IDLE_DAYS: u64 = 180;
 /// The longest `auth.trust_idle_days` may be: ten years.
 pub const MAX_TRUST_IDLE_DAYS: u64 = 3650;
 
-/// One OpenID Connect provider (P3-04): Pocket ID, Authentik, Kanidm,
-/// Keycloak, Google, …. Spoolframe is its confidential client, with PKCE,
-/// and the callback `<admin.public_url>/auth/oidc/callback`.
-#[derive(Debug, Clone, PartialEq, Eq, Uclicious)]
-#[ucl(skip_builder, deny_unknown_fields)]
-pub struct OidcConfig {
-    /// What the buttons say: "Continue with \<name\>". Unique.
-    pub name: String,
-    /// The issuer, as its ID tokens' `iss` says it; its discovery document
-    /// is at `<issuer>/.well-known/openid-configuration`. HTTPS, or HTTP
-    /// on loopback only.
-    pub issuer: String,
-    pub client_id: String,
-    /// A file holding the client secret. Read before `client_secret`.
-    #[ucl(default)]
-    pub client_secret_file: Option<PathBuf>,
-    /// The client secret itself (PX-22). Meant as `${SF_ENV_NAME}`, so
-    /// the secret stays in the environment: the runtime layer takes
-    /// nothing else, and the provided file is plain text. Without either,
-    /// the secret pasted in the web UI, kept as `secrets/oidc-<name>`
-    /// under the state directory.
-    #[ucl(default)]
-    pub client_secret: Option<String>,
-    /// The scopes asked for; `openid profile email` if left out. `openid`
-    /// is asked for whether it is listed or not.
-    #[ucl(default)]
-    pub scopes: Option<Vec<String>>,
-}
-
-/// Whether `url`'s host is this machine: `localhost` or a loopback
-/// address.
-pub(crate) fn on_loopback(url: &Url) -> bool {
-    match url.host() {
-        Some(url::Host::Domain(d)) => d == "localhost",
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
-    }
-}
-
 /// The most characters a provider's name has: it is a button's label.
 pub const MAX_OIDC_NAME_LEN: usize = 40;
 
-impl OidcConfig {
-    /// The issuer, checked: HTTPS, or HTTP on a loopback host (a provider
-    /// on this machine, or a test's), with no query or fragment. Its keys
-    /// are fetched from it, so plain HTTP across a network would let
-    /// anyone on the way sign tokens.
-    pub fn issuer_url(&self) -> Result<Url, ConfigError> {
-        let invalid = |message: String| ConfigError::Invalid {
-            key: "auth.oidc",
-            message: format!("{:?}: {message}", self.name),
-        };
-        let url = Url::parse(&self.issuer)
-            .map_err(|e| invalid(format!("issuer {:?}: {e}", self.issuer)))?;
-        match url.scheme() {
-            "https" => {}
-            "http" if on_loopback(&url) => {}
-            _ => {
-                return Err(invalid(format!(
-                    "issuer {:?} is not an https URL (http only on localhost)",
-                    self.issuer
-                )));
-            }
-        }
-        if url.query().is_some() || url.fragment().is_some() {
-            return Err(invalid(format!(
-                "issuer {:?} has a query or a fragment",
-                self.issuer
-            )));
-        }
-        Ok(url)
-    }
-
-    /// The scopes asked for.
-    pub fn scopes(&self) -> Vec<String> {
-        match &self.scopes {
-            Some(scopes) => scopes.clone(),
-            None => crate::oidc::DEFAULT_SCOPES.map(str::to_owned).to_vec(),
-        }
-    }
-
-    /// The secret it is kept as when set in the web UI: `oidc-<name>`, the
-    /// name lower-cased with anything but letters and digits as `-`.
-    pub fn secret_name(&self) -> String {
-        oidc_secret_name(&self.name)
-    }
-}
-
-/// See [`OidcConfig::secret_name`].
-pub fn oidc_secret_name(name: &str) -> String {
-    format!("oidc-{}", slug(name))
-}
-
-/// `name` lower-cased, each run of anything but ASCII letters and digits
-/// one `-`, none at either end: a name for a file or a secret.
-pub fn slug(name: &str) -> String {
-    let mut slug = String::new();
-    for c in name.chars() {
-        if c.is_ascii_alphanumeric() {
-            slug.push(c.to_ascii_lowercase());
-        } else if !slug.ends_with('-') {
-            slug.push('-');
-        }
-    }
-    slug.trim_matches('-').to_owned()
-}
+use crate::oidc::on_loopback;
+pub use crate::oidc::{OidcConfig, slug};
 
 impl AuthConfig {
     /// How long a trusted device may go unused before its trust lapses:
@@ -852,7 +750,10 @@ impl AuthConfig {
                 )));
             }
             names.push(secret);
-            p.issuer_url()?;
+            p.issuer_url().map_err(|e| ConfigError::Invalid {
+                key: "auth.oidc",
+                message: e.0,
+            })?;
             if issuers.contains(&p.issuer.as_str()) {
                 return Err(invalid(format!(
                     "{:?}: issuer {:?} is another provider's too",
@@ -1447,16 +1348,7 @@ pub struct OptimizedConfig {
     pub max_size_mb: Option<u64>,
 }
 
-/// The pool's place and size, read from [`OptimizedConfig`], and
-/// whether the server makes the next episode ahead.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OptimizedSettings {
-    pub dir: PathBuf,
-    pub max_size_bytes: u64,
-    /// `optimized.binge_ahead`: off, the pool drops at start the
-    /// binge-ahead copies a server that had it on left unmade.
-    pub binge_ahead: bool,
-}
+pub use crate::optimized::OptimizedSettings;
 
 impl OptimizedConfig {
     /// A few films in each shipped profile: a 1080p film in `TV` is
@@ -1520,12 +1412,7 @@ pub struct DownloadsConfig {
     pub max_size_mb: Option<u64>,
 }
 
-/// The download area's place and size, read from [`DownloadsConfig`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DownloadSettings {
-    pub dir: PathBuf,
-    pub max_size_bytes: u64,
-}
+pub use crate::downloads::DownloadSettings;
 
 impl DownloadsConfig {
     /// A few films at once, as they are, while their devices fetch them.
@@ -1745,11 +1632,7 @@ impl GpuConfig {
 /// `transcode.video_codecs`' key, for its messages.
 const VIDEO_CODECS: &str = "transcode.video_codecs";
 
-/// `transcode.video_codecs` left out (PGPU-06): HEVC, then H.264. AV1,
-/// the smallest for what it shows, is off unless listed: GPUs' support
-/// for it is spotty (a Radeon 890M's video engine hung converting 4K
-/// Dolby Vision to AV1, and the kernel reset it mid-playback).
-pub const DEFAULT_VIDEO_CODECS: [VideoCodec; 2] = [VideoCodec::Hevc, VideoCodec::H264];
+pub use crate::transcode::DEFAULT_VIDEO_CODECS;
 
 impl TranscodeConfig {
     /// `video_codecs`, in order (PGPU-06).
@@ -1918,40 +1801,7 @@ impl ArtworkConfig {
     }
 }
 
-/// `catalog { memory_mb = 64; }`, optional: the catalog's replies kept in
-/// memory for a minute. Its own section, not under `plex`, which is left
-/// out until a Plex server is set up; it covers every Plex server.
-#[derive(Debug, Clone, Default, Uclicious)]
-#[ucl(skip_builder, deny_unknown_fields)]
-pub struct CatalogConfig {
-    /// The most the replies may take, in MiB; 64 if left out.
-    #[ucl(default)]
-    pub memory_mb: Option<u64>,
-    /// The most the items read from each Plex server, kept five minutes,
-    /// may take, in MiB; 32 if left out.
-    #[ucl(default)]
-    pub items_memory_mb: Option<u64>,
-}
-
-impl CatalogConfig {
-    /// A quarter of the 256 MiB the caches' memory tiers take by default.
-    pub const DEFAULT_MEMORY_MB: u64 = 64;
-
-    /// Each Plex server's items read lately.
-    pub const DEFAULT_ITEMS_MEMORY_MB: u64 = 32;
-
-    /// The replies' limit in bytes.
-    pub fn memory_bytes(&self) -> u64 {
-        self.memory_mb.unwrap_or(Self::DEFAULT_MEMORY_MB) << 20
-    }
-
-    /// Each Plex server's items' limit in bytes.
-    pub fn items_memory_bytes(&self) -> u64 {
-        self.items_memory_mb
-            .unwrap_or(Self::DEFAULT_ITEMS_MEMORY_MB)
-            << 20
-    }
-}
+use crate::catalog::CatalogConfig;
 
 /// `federation { sync_interval_secs = 3600; cache_max_mb = 2048;
 /// cache_total_mb = 8192; … }`, optional (P8-02): how often this server
@@ -2972,10 +2822,7 @@ impl NetworkConfig {
     }
 }
 
-/// The id of the Plex server `plex { url = …; }` names: the first one,
-/// whose items' IDs have no server in them (`plex:movie:12`), as they had
-/// before a server could have several (P3-11).
-pub const FIRST_PLEX_SERVER: &str = "plex";
+pub use crate::catalog::FIRST_PLEX_SERVER;
 
 /// `plex { ... }`: where the first PMS is, how to authenticate to it, and
 /// the further Plex servers (P3-11).
@@ -3246,6 +3093,12 @@ pub struct PathMappingConfig {
     pub from: PathBuf,
     /// The same directory on this host.
     pub to: PathBuf,
+}
+
+impl crate::plex_accounts::OwnerSetting for ServerConfig {
+    fn plex_owner(&self) -> Option<&str> {
+        self.plex.as_ref().and_then(|p| p.owner())
+    }
 }
 
 impl PlexConfig {

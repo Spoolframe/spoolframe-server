@@ -75,6 +75,7 @@ pub mod remote_sessions;
 pub mod runtime;
 pub mod sealing;
 pub mod search;
+pub mod secrets;
 pub mod sharing;
 pub mod shows;
 pub mod store;

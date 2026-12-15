@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use sqlx::SqlitePool;
 
 use super::{DB_FILE, StoreError};
-use crate::config::secrets::Secrets;
+use crate::secrets::Secrets;
 
 /// The name a user's Plex account link is kept under in the secrets.
 pub fn secret_name(user: impl std::fmt::Display) -> String {

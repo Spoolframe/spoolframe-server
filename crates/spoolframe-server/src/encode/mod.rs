@@ -1617,7 +1617,7 @@ pub(crate) mod tests {
                     stalled_after: Duration::from_secs(60),
                     gpu_filters: false,
                     tone_map: spoolframe_media::encoders::ToneMapSetting::Auto,
-                    video_codecs: crate::config::DEFAULT_VIDEO_CODECS.to_vec(),
+                    video_codecs: crate::transcode::DEFAULT_VIDEO_CODECS.to_vec(),
                 },
                 spoolframe_media::sandbox::Tool::unconfined(&ffmpeg),
             )
@@ -2182,7 +2182,7 @@ pub(crate) mod tests {
                     stalled_after: Duration::from_secs(60),
                     gpu_filters: false,
                     tone_map: spoolframe_media::encoders::ToneMapSetting::Auto,
-                    video_codecs: crate::config::DEFAULT_VIDEO_CODECS.to_vec(),
+                    video_codecs: crate::transcode::DEFAULT_VIDEO_CODECS.to_vec(),
                 },
                 spoolframe_media::sandbox::Tool::unconfined(&ffmpeg),
             )
@@ -2318,7 +2318,7 @@ pub(crate) mod tests {
                     stalled_after: Duration::from_secs(60),
                     gpu_filters: false,
                     tone_map: spoolframe_media::encoders::ToneMapSetting::Auto,
-                    video_codecs: crate::config::DEFAULT_VIDEO_CODECS.to_vec(),
+                    video_codecs: crate::transcode::DEFAULT_VIDEO_CODECS.to_vec(),
                 },
                 spoolframe_media::sandbox::Tool::unconfined("ffmpeg"),
             )
@@ -2398,7 +2398,7 @@ pub(crate) mod tests {
                         stalled_after: Duration::from_secs(60),
                         gpu_filters: false,
                         tone_map: spoolframe_media::encoders::ToneMapSetting::Auto,
-                        video_codecs: crate::config::DEFAULT_VIDEO_CODECS.to_vec(),
+                        video_codecs: crate::transcode::DEFAULT_VIDEO_CODECS.to_vec(),
                     },
                     spoolframe_media::sandbox::Tool::unconfined(&ffmpeg),
                 )
@@ -2637,7 +2637,7 @@ pub(crate) mod tests {
                         stalled_after: Duration::from_secs(60),
                         gpu_filters: false,
                         tone_map: spoolframe_media::encoders::ToneMapSetting::Auto,
-                        video_codecs: crate::config::DEFAULT_VIDEO_CODECS.to_vec(),
+                        video_codecs: crate::transcode::DEFAULT_VIDEO_CODECS.to_vec(),
                     },
                     spoolframe_media::sandbox::Tool::unconfined(&ffmpeg),
                 )
@@ -2883,7 +2883,7 @@ pub(crate) mod tests {
                     stalled_after: Duration::from_secs(60),
                     gpu_filters: false,
                     tone_map: spoolframe_media::encoders::ToneMapSetting::Auto,
-                    video_codecs: crate::config::DEFAULT_VIDEO_CODECS.to_vec(),
+                    video_codecs: crate::transcode::DEFAULT_VIDEO_CODECS.to_vec(),
                 },
                 spoolframe_media::sandbox::Tool::unconfined(&ffmpeg),
             )
@@ -3011,7 +3011,7 @@ pub(crate) mod tests {
                     stalled_after: Duration::from_secs(60),
                     gpu_filters: true,
                     tone_map: spoolframe_media::encoders::ToneMapSetting::Auto,
-                    video_codecs: crate::config::DEFAULT_VIDEO_CODECS.to_vec(),
+                    video_codecs: crate::transcode::DEFAULT_VIDEO_CODECS.to_vec(),
                 },
                 spoolframe_media::sandbox::Tool::unconfined(&ffmpeg),
             )
@@ -3148,7 +3148,7 @@ pub(crate) mod tests {
                     stalled_after: Duration::from_secs(60),
                     gpu_filters: false,
                     tone_map: spoolframe_media::encoders::ToneMapSetting::Libplacebo,
-                    video_codecs: crate::config::DEFAULT_VIDEO_CODECS.to_vec(),
+                    video_codecs: crate::transcode::DEFAULT_VIDEO_CODECS.to_vec(),
                 },
                 spoolframe_media::sandbox::Tool::unconfined(&ffmpeg),
             )

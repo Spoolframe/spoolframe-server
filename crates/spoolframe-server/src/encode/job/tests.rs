@@ -268,7 +268,7 @@ async fn jobs_stalled_after(
         stalled_after,
         gpu_filters: false,
         tone_map: spoolframe_media::encoders::ToneMapSetting::Auto,
-        video_codecs: crate::config::DEFAULT_VIDEO_CODECS.to_vec(),
+        video_codecs: crate::transcode::DEFAULT_VIDEO_CODECS.to_vec(),
     };
     (Jobs::new(limits, Tool::unconfined(bin)).unwrap(), tmp)
 }
@@ -2277,7 +2277,7 @@ async fn jobs_within(
         stalled_after: STALLED_AFTER,
         gpu_filters: false,
         tone_map: spoolframe_media::encoders::ToneMapSetting::Auto,
-        video_codecs: crate::config::DEFAULT_VIDEO_CODECS.to_vec(),
+        video_codecs: crate::transcode::DEFAULT_VIDEO_CODECS.to_vec(),
     };
     (Jobs::new(limits, Tool::unconfined(bin)).unwrap(), tmp)
 }
@@ -2558,7 +2558,7 @@ async fn leftovers_from_a_previous_run_are_removed() {
         stalled_after: STALLED_AFTER,
         gpu_filters: false,
         tone_map: spoolframe_media::encoders::ToneMapSetting::Auto,
-        video_codecs: crate::config::DEFAULT_VIDEO_CODECS.to_vec(),
+        video_codecs: crate::transcode::DEFAULT_VIDEO_CODECS.to_vec(),
     };
     let jobs = Jobs::new(limits, Tool::unconfined("ffmpeg")).unwrap();
     assert!(!jobs.dir().join("oldhandle").exists());
@@ -2588,7 +2588,7 @@ async fn what_else_is_in_the_scratch_directory_is_left_alone() {
         stalled_after: STALLED_AFTER,
         gpu_filters: false,
         tone_map: spoolframe_media::encoders::ToneMapSetting::Auto,
-        video_codecs: crate::config::DEFAULT_VIDEO_CODECS.to_vec(),
+        video_codecs: crate::transcode::DEFAULT_VIDEO_CODECS.to_vec(),
     };
     Jobs::new(limits, Tool::unconfined("ffmpeg")).unwrap();
     assert_eq!(std::fs::read(&key).unwrap(), b"secret");

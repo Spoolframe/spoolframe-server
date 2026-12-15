@@ -1660,7 +1660,7 @@ mod tests {
         store: crate::store::Store,
     ) -> Arc<PlexAccounts> {
         Arc::new(PlexAccounts::new(
-            crate::config::secrets::Secrets::new(dir.as_ref()),
+            crate::secrets::Secrets::new(dir.as_ref()),
             store,
             crate::plex_accounts::PlexSite {
                 api: "http://127.0.0.1:9".parse().unwrap(),
@@ -1735,7 +1735,7 @@ mod tests {
             .await
             .unwrap();
         let accounts = Arc::new(PlexAccounts::new(
-            crate::config::secrets::Secrets::new(dir.as_ref()),
+            crate::secrets::Secrets::new(dir.as_ref()),
             store,
             crate::plex_accounts::PlexSite {
                 api: "http://127.0.0.1:9".parse().unwrap(),

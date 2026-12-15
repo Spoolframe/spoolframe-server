@@ -12,8 +12,15 @@ use spoolframe_media::encoders::{
 };
 use spoolframe_media::gpus::{self, Card, Found, GpuEntry, HostCard, Missing};
 use spoolframe_media::sandbox::Tool;
+use spoolframe_types::VideoCodec;
 
 use crate::encode::job::CardLimit;
+
+/// `transcode.video_codecs` left out (PGPU-06): HEVC, then H.264. AV1,
+/// the smallest for what it shows, is off unless listed: GPUs' support
+/// for it is spotty (a Radeon 890M's video engine hung converting 4K
+/// Dolby Vision to AV1, and the kernel reset it mid-playback).
+pub const DEFAULT_VIDEO_CODECS: [VideoCodec; 2] = [VideoCodec::Hevc, VideoCodec::H264];
 
 /// One GPU the server uses: a card an entry of `transcode.gpus` took,
 /// what detection found it does, and ffmpeg confined to its nodes.

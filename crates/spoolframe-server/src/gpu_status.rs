@@ -451,7 +451,7 @@ mod tests {
         );
         // The default leaves AV1 off: HEVC for every device.
         assert_eq!(
-            said(&crate::config::DEFAULT_VIDEO_CODECS),
+            said(&crate::transcode::DEFAULT_VIDEO_CODECS),
             [
                 (api::PickDevice::HdrAv1, some("hevc"), true),
                 (api::PickDevice::HdrHevc, some("hevc"), true),

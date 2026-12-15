@@ -1265,7 +1265,7 @@ mod tests {
             let (_tmp, dir) = state_dir(&format!("exposed-{}", what.replace('/', "-"))).await;
             crate::identity::load_or_create(&dir, &Keyring::default()).unwrap();
             crate::identity::load_or_create_at(&dir, RELAY_KEY_FILE, &Keyring::default()).unwrap();
-            crate::config::secrets::Secrets::new(&dir)
+            crate::secrets::Secrets::new(&dir)
                 .set("plex-token", "abc")
                 .await
                 .unwrap();

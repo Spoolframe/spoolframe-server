@@ -1072,7 +1072,7 @@ impl PlaybackDebug {
             Some(jobs) => crate::encode::planning_encoders(jobs, &detected),
             None => crate::encode::pick::planning(
                 &detected,
-                &crate::config::DEFAULT_VIDEO_CODECS,
+                &crate::transcode::DEFAULT_VIDEO_CODECS,
                 &|_| true,
             ),
         };

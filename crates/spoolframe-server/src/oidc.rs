@@ -41,9 +41,10 @@ use openidconnect::{
     ProviderMetadata, RedirectUrl, RequestTokenError, Scope, TokenResponse,
 };
 use serde::{Deserialize, Serialize};
+use uclicious::Uclicious;
+use url::Url;
 
-use crate::config::OidcConfig;
-use crate::config::secrets::Secrets;
+use crate::secrets::Secrets;
 use crate::store::users::LocalUserId;
 
 /// Where a provider sends the browser back to, under `admin.public_url`.
@@ -51,13 +52,13 @@ pub const CALLBACK: &str = "/auth/oidc/callback";
 
 /// Where a provider with a callback of its own sends the browser back to:
 /// [`CALLBACK`], then `/` and the provider's key, its name as
-/// [`crate::config::slug`] makes it. A provider has one while more than
+/// [`slug`] makes it. A provider has one while more than
 /// one is configured and its discovery document does not say it sends
 /// `iss` in its authorization responses
 /// (`authorization_response_iss_parameter_supported`); the others, and a
 /// provider configured alone, use [`CALLBACK`].
 fn own_callback_path(name: &str) -> String {
-    format!("{CALLBACK}/{}", crate::config::slug(name))
+    format!("{CALLBACK}/{}", slug(name))
 }
 
 /// How long a flow waits for its callback: time to sign in at the
@@ -437,9 +438,8 @@ struct Flow {
 /// this machine, for an issuer that is plain HTTP on this machine itself
 /// (the one plain HTTP issuer the config takes).
 fn may_call(url: &str, issuer: &str) -> bool {
-    let plain_here = |text: &str| {
-        url::Url::parse(text).is_ok_and(|u| u.scheme() == "http" && crate::config::on_loopback(&u))
-    };
+    let plain_here =
+        |text: &str| url::Url::parse(text).is_ok_and(|u| u.scheme() == "http" && on_loopback(&u));
     match url::Url::parse(url) {
         Ok(u) if u.scheme() == "https" => true,
         _ => plain_here(url) && plain_here(issuer),
@@ -944,7 +944,7 @@ impl Oidc {
             Some(url) => {
                 let redirect = RedirectUrl::new(url)
                     .map_err(|e| OidcError::NotConfigured(format!("{}: {e}", provider.name)))?;
-                Ok((Some(crate::config::slug(&provider.name)), redirect))
+                Ok((Some(slug(&provider.name)), redirect))
             }
         }
     }
@@ -1290,6 +1290,115 @@ fn error_chain(e: &dyn std::error::Error) -> String {
     }
     text
 }
+
+/// One OpenID Connect provider (P3-04): Pocket ID, Authentik, Kanidm,
+/// Keycloak, Google, …. Spoolframe is its confidential client, with PKCE,
+/// and the callback `<admin.public_url>/auth/oidc/callback`.
+#[derive(Debug, Clone, PartialEq, Eq, Uclicious)]
+#[ucl(skip_builder, deny_unknown_fields)]
+pub struct OidcConfig {
+    /// What the buttons say: "Continue with \<name\>". Unique.
+    pub name: String,
+    /// The issuer, as its ID tokens' `iss` says it; its discovery document
+    /// is at `<issuer>/.well-known/openid-configuration`. HTTPS, or HTTP
+    /// on loopback only.
+    pub issuer: String,
+    pub client_id: String,
+    /// A file holding the client secret. Read before `client_secret`.
+    #[ucl(default)]
+    pub client_secret_file: Option<PathBuf>,
+    /// The client secret itself (PX-22). Meant as `${SF_ENV_NAME}`, so
+    /// the secret stays in the environment: the runtime layer takes
+    /// nothing else, and the provided file is plain text. Without either,
+    /// the secret pasted in the web UI, kept as `secrets/oidc-<name>`
+    /// under the state directory.
+    #[ucl(default)]
+    pub client_secret: Option<String>,
+    /// The scopes asked for; `openid profile email` if left out. `openid`
+    /// is asked for whether it is listed or not.
+    #[ucl(default)]
+    pub scopes: Option<Vec<String>>,
+}
+
+/// Whether `url`'s host is this machine: `localhost` or a loopback
+/// address.
+pub(crate) fn on_loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(d)) => d == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+impl OidcConfig {
+    /// The issuer, checked: HTTPS, or HTTP on a loopback host (a provider
+    /// on this machine, or a test's), with no query or fragment. Its keys
+    /// are fetched from it, so plain HTTP across a network would let
+    /// anyone on the way sign tokens.
+    pub fn issuer_url(&self) -> Result<Url, IssuerError> {
+        let invalid = |message: String| IssuerError(format!("{:?}: {message}", self.name));
+        let url = Url::parse(&self.issuer)
+            .map_err(|e| invalid(format!("issuer {:?}: {e}", self.issuer)))?;
+        match url.scheme() {
+            "https" => {}
+            "http" if on_loopback(&url) => {}
+            _ => {
+                return Err(invalid(format!(
+                    "issuer {:?} is not an https URL (http only on localhost)",
+                    self.issuer
+                )));
+            }
+        }
+        if url.query().is_some() || url.fragment().is_some() {
+            return Err(invalid(format!(
+                "issuer {:?} has a query or a fragment",
+                self.issuer
+            )));
+        }
+        Ok(url)
+    }
+
+    /// The scopes asked for.
+    pub fn scopes(&self) -> Vec<String> {
+        match &self.scopes {
+            Some(scopes) => scopes.clone(),
+            None => DEFAULT_SCOPES.map(str::to_owned).to_vec(),
+        }
+    }
+
+    /// The secret it is kept as when set in the web UI: `oidc-<name>`, the
+    /// name lower-cased with anything but letters and digits as `-`.
+    pub fn secret_name(&self) -> String {
+        oidc_secret_name(&self.name)
+    }
+}
+
+/// See [`OidcConfig::secret_name`].
+pub fn oidc_secret_name(name: &str) -> String {
+    format!("oidc-{}", slug(name))
+}
+
+/// `name` lower-cased, each run of anything but ASCII letters and digits
+/// one `-`, none at either end: a name for a file or a secret.
+pub fn slug(name: &str) -> String {
+    let mut slug = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    slug.trim_matches('-').to_owned()
+}
+
+/// An issuer that keys cannot be fetched from ([`OidcConfig::issuer_url`]):
+/// the provider's name and what is wrong. The config names it under
+/// `auth.oidc`.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct IssuerError(pub String);
 
 #[cfg(test)]
 mod tests {

@@ -168,7 +168,7 @@ mod tests {
     }
 
     fn composite(base: &str, changes: &Arc<Changes>) -> Composite {
-        let id = crate::config::FIRST_PLEX_SERVER;
+        let id = crate::catalog::FIRST_PLEX_SERVER;
         Composite::new(
             vec![PlexSource {
                 id: id.into(),
@@ -200,7 +200,7 @@ mod tests {
     #[tokio::test]
     async fn a_replaced_stream_leaves_its_server_down_until_the_new_one_is_up() {
         let changes = Changes::new();
-        let server = crate::config::FIRST_PLEX_SERVER;
+        let server = crate::catalog::FIRST_PLEX_SERVER;
         let listening = Listening::default();
         let connected = || listening.counts().first().is_some_and(|(_, c)| c.connected);
         listening.follow(Some(&composite(&pms(true).await, &changes)));

@@ -11,6 +11,11 @@ use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+/// The target of the lines `config::secrets` logged before RFC-016 moved
+/// their code here, so a `SPOOLFRAME_LOG` filter or the admin Logs page
+/// that names that module still matches them.
+const CONFIG_SECRETS_TARGET: &str = "spoolframe_server::config::secrets";
+
 /// The secrets of the server whose state is in `state_dir`.
 #[derive(Debug, Clone)]
 pub struct Secrets {
@@ -265,6 +270,7 @@ pub(crate) fn warn_if_open(path: &Path) {
     }
     warned.push(path.to_owned());
     tracing::warn!(
+        target: CONFIG_SECRETS_TARGET,
         path = %path.display(),
         "a token file other users can read: chmod 600 it"
     );

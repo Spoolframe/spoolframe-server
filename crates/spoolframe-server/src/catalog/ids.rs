@@ -15,7 +15,7 @@ use spoolframe_types::{
     Person, PersonId, Season, Show, Track,
 };
 
-use crate::config::FIRST_PLEX_SERVER;
+use crate::catalog::FIRST_PLEX_SERVER;
 
 /// The server a key names, and the key Plex knows.
 ///
