@@ -8,9 +8,9 @@ use std::process::Command;
 use spoolframe_types::{AudioCodec, VideoCodec};
 
 use super::*;
-use crate::downloads::DeviceClass;
 use crate::encode::JobLimits;
 use crate::encode::job::{Load, Units, tests::ffmpeg};
+use crate::store::device_class::DeviceClass;
 use crate::store::optimized::{CopyTarget, CopyVideo};
 use crate::store::tests::{TestStore, test_store};
 

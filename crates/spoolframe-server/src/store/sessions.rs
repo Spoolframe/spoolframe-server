@@ -781,7 +781,7 @@ impl Store {
                 // OAuth's codes and tokens past their time, and clients
                 // nobody granted anything (PX-42).
                 match store
-                    .purge_oauth(crate::oauth::UNUSED_CLIENT.as_secs() as i64)
+                    .purge_oauth(super::oauth::UNUSED_CLIENT.as_secs() as i64)
                     .await
                 {
                     Ok(0) => {}

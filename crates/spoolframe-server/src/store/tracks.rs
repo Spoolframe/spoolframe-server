@@ -6,7 +6,7 @@ use spoolframe_types::{BitmapPreference, RecentlyPlayedPreferences, TrackPrefere
 
 use super::{Store, StoreError};
 use crate::principal::Principal;
-use crate::tracks::TrackOverride;
+use spoolframe_policy::tracks::TrackOverride;
 
 /// A stored document that does not parse. Only this build writes them, so
 /// it is a bug or a hand edit; reading falls back to the defaults.
@@ -292,7 +292,7 @@ mod tests {
     use super::super::tests::test_store;
     use super::*;
     use crate::store::users::LocalUserId;
-    use crate::tracks::SubtitleChoice;
+    use spoolframe_policy::tracks::SubtitleChoice;
 
     const ALICE: Principal = Principal::LocalUser(LocalUserId::from_uuid(uuid::Uuid::from_u128(1)));
     const BOB: Principal = Principal::LocalUser(LocalUserId::from_uuid(uuid::Uuid::from_u128(2)));

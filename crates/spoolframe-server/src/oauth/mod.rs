@@ -36,8 +36,6 @@ pub const REFRESH_TOKEN: Duration = Duration::from_secs(30 * 24 * 3600);
 pub const CODE: Duration = Duration::from_secs(60);
 /// How long an authorization request waits for its user to consent.
 pub const PENDING: Duration = Duration::from_secs(600);
-/// How long a client nobody granted anything is kept.
-pub const UNUSED_CLIENT: Duration = Duration::from_secs(24 * 3600);
 /// The longest name a client may register, in characters.
 pub const MAX_CLIENT_NAME: usize = 64;
 /// The most redirect URIs one client registers.

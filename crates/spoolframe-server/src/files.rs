@@ -6,6 +6,9 @@
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::Path;
 
+pub mod owner;
+pub mod state_lock;
+
 /// `work`, which blocks on the disk, a child or the terminal, run on the
 /// blocking pool and waited for: how async code runs the server's own
 /// blocking helpers (MAINTAINER.md, Blocking I/O). A panic in it is
@@ -207,7 +210,7 @@ fn refuse_root_in_theirs(path: &Path) -> std::io::Result<()> {
     let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return Ok(());
     };
-    let (uid, _) = crate::backup::owner::owner_of(parent)?;
+    let (uid, _) = owner::owner_of(parent)?;
     root_may_write(0, uid, path)
 }
 

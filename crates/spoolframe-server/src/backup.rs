@@ -3,7 +3,7 @@
 
 pub mod archive;
 pub mod cli;
-pub mod owner;
+pub use crate::files::owner;
 pub mod phrase;
 pub mod ready;
 pub mod restore;

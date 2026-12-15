@@ -9,11 +9,11 @@ use std::collections::{BTreeSet, HashMap};
 use spoolframe_protocol::{ConvertedVideo, PlaybackPlan};
 use spoolframe_types::{AudioCodec, VideoCodec};
 
+use super::device_class::DeviceClass;
 use super::{Store, StoreError};
-use crate::downloads::DeviceClass;
 
 pub mod requests;
-use crate::downloads::music::MusicQuality;
+use super::device_class::MusicQuality;
 
 /// A profile (migration 0038): what its copies' video is converted to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -599,7 +599,7 @@ fn copy_row(r: &sqlx::sqlite::SqliteRow, tracks: Vec<TrackRow>) -> Result<CopyRo
         video: match target {
             // A track's (PX-51) has no video: its row's says so as
             // `unknown`, which no film's is.
-            CopyTarget::Music { .. } => crate::downloads::music::NO_VIDEO,
+            CopyTarget::Music { .. } => super::device_class::NO_VIDEO,
             _ => CopyVideo {
                 codec: codec(&r.try_get::<String, _>("video_codec")?)?,
                 height: u32::try_from(r.try_get::<i64, _>("height")?).unwrap_or(0),
@@ -1964,7 +1964,7 @@ mod tests {
                 class: DeviceClass::Linux,
                 quality: MusicQuality::Aac256,
             },
-            video: crate::downloads::music::NO_VIDEO,
+            video: crate::store::device_class::NO_VIDEO,
             ..for_apple()
         };
         let (copy, _) = store.request_optimized_copy(&asked, &[]).await.unwrap();

@@ -20,54 +20,18 @@
 //! A converted or remuxed file keeps the file's tags (`-map_metadata 0`)
 //! and its embedded cover, where the container takes one.
 
-use serde::{Deserialize, Serialize};
-
 use spoolframe_media::{MediaDescriptor, codecs};
 use spoolframe_types::{AudioCodec, Container};
 
 use super::DeviceClass;
 use super::plan::{Decision, PlanError};
-use crate::store::optimized::{AudioRecipe, CopyTarget, CopyVideo};
-
-/// AAC's rate for a lossy file converted in original quality: the best
-/// a player tells from the source, in stereo.
-pub const BEST_AAC: u64 = 320_000;
-
-/// AAC's rate in the 256 kbit/s quality.
-pub const AAC_256: u64 = 256_000;
+pub use crate::optimized::music::{AAC_256, BEST_AAC, lossless, recipe};
+pub use crate::store::device_class::{MusicQuality, NO_VIDEO};
+use crate::store::optimized::CopyTarget;
 
 /// How far over [`AAC_256`] a lossy file may be and still be sent as it
 /// is in that quality: its file's rate counts its tags and cover too.
 const AAC_256_SLACK: u64 = AAC_256 / 10;
-
-/// A track download's quality (a setting per device).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MusicQuality {
-    /// The file, converted only where the device needs it.
-    Original,
-    /// AAC at 256 kbit/s.
-    Aac256,
-}
-
-impl MusicQuality {
-    /// The name in a copy's target, in the database.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Original => "original",
-            Self::Aac256 => "aac256",
-        }
-    }
-
-    /// The quality `s` names, as [`MusicQuality::as_str`] spells it.
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "original" => Some(Self::Original),
-            "aac256" => Some(Self::Aac256),
-            _ => None,
-        }
-    }
-}
 
 /// The container a track's file is written in, when it is written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -136,25 +100,6 @@ pub struct MusicPlan {
     pub format: Option<MusicFormat>,
 }
 
-/// Whether a lossless codec: ffprobe's name of the track's.
-pub fn lossless(ffprobe: &str) -> bool {
-    matches!(
-        ffprobe,
-        "flac"
-            | "alac"
-            | "ape"
-            | "wavpack"
-            | "tta"
-            | "tak"
-            | "shorten"
-            | "mlp"
-            | "truehd"
-            | "wmalossless"
-            | "dst"
-    ) || ffprobe.starts_with("pcm_")
-        || ffprobe.starts_with("dsd_")
-}
-
 /// Whether a device of `class` plays `codec` at all, in some container.
 fn plays_codec(class: DeviceClass, codec: AudioCodec) -> bool {
     match class {
@@ -203,42 +148,6 @@ fn remux_format(codec: AudioCodec) -> MusicFormat {
         _ => MusicFormat::Matroska,
     }
 }
-
-/// The track a copy of `descriptor`'s file for `class` in `quality`
-/// stores, if it converts: what [`plan`] decides and the pool makes.
-pub fn recipe(
-    descriptor: &MediaDescriptor,
-    class: DeviceClass,
-    quality: MusicQuality,
-) -> Option<AudioRecipe> {
-    let audio = descriptor.audio.first()?;
-    let channels = audio.channels.unwrap_or(2).max(1);
-    let lossless = lossless(&audio.codec);
-    let (codec, bitrate) = match quality {
-        MusicQuality::Aac256 => (AudioCodec::Aac, AAC_256),
-        MusicQuality::Original if lossless => match class {
-            DeviceClass::Apple => (AudioCodec::Alac, 0),
-            DeviceClass::Linux => (AudioCodec::Flac, 0),
-        },
-        MusicQuality::Original => (AudioCodec::Aac, BEST_AAC),
-    };
-    Some(AudioRecipe {
-        stream: audio.index,
-        codec,
-        channels,
-        bitrate,
-    })
-}
-
-/// The video a track's copy is asked with: none, as if copied, so the
-/// pool stores no video.
-pub const NO_VIDEO: CopyVideo = CopyVideo {
-    codec: spoolframe_types::VideoCodec::Unknown,
-    height: 0,
-    max_bitrate: None,
-    tone_map: false,
-    copied: true,
-};
 
 /// How a download of track `descriptor`'s file is written for a `class`
 /// device in `quality`.

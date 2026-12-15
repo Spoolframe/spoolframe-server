@@ -33,10 +33,7 @@ use spoolframe_media::ocr::Ocr;
 use spoolframe_media::{MediaDescriptor, SubtitleKind, SubtitleSource, SubtitleStream, codecs};
 use spoolframe_protocol::downloads::DownloadTracks;
 use spoolframe_types::language::{of_tag, same_language};
-use spoolframe_types::{
-    BitmapPreference, ClientCapabilities, Container, HdrFormat, TrackPreferences, VideoCodec,
-    VideoLimits,
-};
+use spoolframe_types::{BitmapPreference, ClientCapabilities, TrackPreferences, VideoCodec};
 
 use super::DeviceClass;
 use crate::encode::track_args::kept;
@@ -148,46 +145,6 @@ pub enum PlanError {
     /// The profile's video codec is not one the device plays.
     #[error("this device does not play {0}")]
     NotPlayed(VideoCodec),
-}
-
-impl DeviceClass {
-    /// The container its downloads are written in.
-    pub fn container(self) -> Container {
-        match self {
-            Self::Apple => Container::Mp4,
-            Self::Linux => Container::Matroska,
-        }
-    }
-
-    /// What a device of this class plays, for a client that sent no
-    /// capabilities: Apple's players take H.264 and HEVC with their HDR;
-    /// the Linux app plays every codec the server names.
-    pub fn capabilities(self) -> ClientCapabilities {
-        let video = match self {
-            Self::Apple => [VideoCodec::H264, VideoCodec::Hevc].into(),
-            Self::Linux => [
-                VideoCodec::H264,
-                VideoCodec::Hevc,
-                VideoCodec::Av1,
-                VideoCodec::Vp9,
-                VideoCodec::Vp8,
-                VideoCodec::Mpeg2,
-                VideoCodec::Mpeg4,
-                VideoCodec::Vc1,
-            ]
-            .into(),
-        };
-        ClientCapabilities {
-            video,
-            audio: self.keep_audio(),
-            containers: [self.container()].into(),
-            max_video: Some(VideoLimits {
-                hdr: Some([HdrFormat::Hdr10, HdrFormat::Hlg, HdrFormat::DolbyVision].into()),
-                ..VideoLimits::default()
-            }),
-            ..ClientCapabilities::default()
-        }
-    }
 }
 
 /// Check that `tracks` names tracks of `descriptor`.
@@ -512,7 +469,7 @@ mod tests {
     use std::time::Duration;
 
     use spoolframe_media::{AudioStream, VideoStream};
-    use spoolframe_types::{AudioRole, SubtitleRole};
+    use spoolframe_types::{AudioRole, HdrFormat, SubtitleRole};
 
     use super::*;
     use spoolframe_types::preferences::DEVICE_LANGUAGE;

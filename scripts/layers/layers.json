@@ -153,40 +153,8 @@
         "uses": "Type Network"
       },
       {
-        "edge": "files -> backup",
-        "uses": "sub owner"
-      },
-      {
-        "edge": "principal -> remote_sessions",
-        "uses": "Type RemoteSessionUser"
-      },
-      {
-        "edge": "sealing -> backup",
-        "uses": "sub owner, sub restore"
-      },
-      {
-        "edge": "store -> app_passkeys",
-        "uses": "Type InvitePasskey"
-      },
-      {
         "edge": "store -> config",
         "uses": "sub secrets"
-      },
-      {
-        "edge": "store -> downloads",
-        "uses": "sub music, Type DeviceClass"
-      },
-      {
-        "edge": "store -> oauth",
-        "uses": "CONST UNUSED_CLIENT"
-      },
-      {
-        "edge": "store -> plex_accounts",
-        "uses": "fn secret_name"
-      },
-      {
-        "edge": "store -> tracks",
-        "uses": "Type TrackOverride"
       },
       {
         "edge": "auth -> events",
@@ -207,10 +175,6 @@
       {
         "edge": "plex_accounts -> config",
         "uses": "Type ServerConfig, sub secrets"
-      },
-      {
-        "edge": "remote_sessions -> downloads",
-        "uses": "CONST KEPT_AFTER_READ"
       },
       {
         "edge": "catalog -> config",
@@ -243,10 +207,6 @@
       {
         "edge": "optimized -> config",
         "uses": "Type OptimizedSettings"
-      },
-      {
-        "edge": "optimized -> downloads",
-        "uses": "sub music"
       },
       {
         "edge": "playback -> federation",
@@ -337,10 +297,6 @@
       {
         "edge": "encode -> config",
         "uses": "CONST DEFAULT_VIDEO_CODECS"
-      },
-      {
-        "edge": "encode -> downloads",
-        "uses": "Type DeviceClass"
       },
       {
         "edge": "transcode -> logs",

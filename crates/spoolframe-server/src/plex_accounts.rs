@@ -143,9 +143,7 @@ pub const MAX_LINK_BEGINS: usize = 5;
 /// PINs last 15 minutes.
 const LINK_BEGIN_WINDOW: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
-pub(crate) fn secret_name(user: impl std::fmt::Display) -> String {
-    format!("plex-account-{}", user)
-}
+pub(crate) use crate::store::user_ids::secret_name;
 
 impl PlexAccounts {
     pub fn new(secrets: Secrets, store: Store, site: PlexSite, owner: Option<LocalUserId>) -> Self {

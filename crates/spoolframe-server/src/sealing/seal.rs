@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 
 use super::sealer::Sealer;
 use super::{MasterKey, SealedWith, Sealing, SealingError, at};
-use crate::backup::owner::AsOwner;
+use crate::files::owner::AsOwner;
 use crate::identity::KEY_FILE;
 
 /// What [`seal`] did. `kept`, where there is one, is where the sealed
@@ -187,7 +187,7 @@ fn seal_blocking(
     // The owner: the plain key and the wrapped files.
     let (plain, current, saved, lock) = {
         let _owner = AsOwner::enter(state_dir).map_err(at(state_dir))?;
-        let lock = crate::backup::restore::lock_state(state_dir)
+        let lock = crate::files::state_lock::lock_state(state_dir)
             .map_err(|e| SealingError::Seal(e.to_string()))?;
         // What the server refuses at start is refused here first: a secret
         // others may read would otherwise be wrapped into a private file,
@@ -1230,7 +1230,7 @@ mod tests {
     #[tokio::test]
     async fn a_running_server_is_never_sealed_under() {
         let m = machine("running").await;
-        let _lock = crate::backup::restore::lock_state(&m.state).unwrap();
+        let _lock = crate::files::state_lock::lock_state(&m.state).unwrap();
         assert!(
             m.seal(Sealing::Off, &Arc::new(FakeSealer::default()))
                 .await

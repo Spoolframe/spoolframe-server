@@ -4,7 +4,12 @@
 //! business (the user's decision, 2026-10-20). Writing, serving and
 //! removing the files is [`crate::downloads`]'s.
 
+use std::time::Duration;
+
 use super::{Store, StoreError};
+
+/// How long a ready file stays after it was last read.
+pub const KEPT_AFTER_READ: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Where a download's file is, as the database keeps it.
 #[derive(Debug, Clone, PartialEq, Eq)]

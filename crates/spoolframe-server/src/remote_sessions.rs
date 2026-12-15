@@ -39,7 +39,7 @@ use spoolframe_types::MediaId;
 
 use crate::auth::SessionToken;
 use crate::clock::Clock;
-use crate::principal::{Principal, RemoteServerId};
+pub use crate::principal::{Reach, RemoteSessionUser};
 
 /// How long a session is kept past its last use: a play token's lifetime.
 /// A paused player reports once a minute, which keeps it.
@@ -47,7 +47,7 @@ pub const IDLE: Duration = Duration::from_secs(5 * 60);
 
 /// How long a download token's session (P8-07) is kept past its last use:
 /// as long as the download's file is kept past its last read.
-pub const DOWNLOAD_IDLE: Duration = crate::downloads::KEPT_AFTER_READ;
+pub const DOWNLOAD_IDLE: Duration = crate::store::downloads::KEPT_AFTER_READ;
 
 /// How long a download token's session (P8-07) lives at the most, used or
 /// not: a film is made and read well within it, and the user's server
@@ -72,120 +72,63 @@ pub struct PlayRoom {
     pub total: u64,
 }
 
-/// Who a play token's session acts as, and what it may reach.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemoteSessionUser {
-    /// The paired server the user is at home on.
-    pub server: RemoteServerId,
-    /// The user's stable id there.
-    pub user: uuid::Uuid,
-    /// What their server shows them as: for the logs and the Playback
-    /// page, never an admin list of users.
-    pub display_name: String,
-    /// The pair's row here.
-    pub peer: String,
-    /// The shared library the item is in: a revoked grant ends the session.
-    pub library: String,
-    /// The one item it opens.
-    pub item: MediaId,
-    pub scope: TokenScope,
-    /// Redeemed by the pair's own endpoint, which plays on to the device
-    /// (proxy mode), rather than by the device.
-    pub proxied: bool,
-    /// The user's track preferences on their own server, as its assertion
-    /// gave them: what a play with no selection chooses tracks by.
-    pub preferences: Option<spoolframe_types::TrackPreferences>,
-    /// A download token's one download, by this server's id (P8-07): what
-    /// a device's own token reads. `None` for a play token, and for the
-    /// token the user's server prepares the download with.
-    pub download: Option<String>,
-}
-
-/// What a request a remote session allows reaches
-/// ([`RemoteSessionUser::allows`]): what the check that its item is still
-/// where its token placed it (F8-04) is held to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Reach {
-    /// Its one item, by id: a start, or a change of its subtitles'
-    /// timing. Served only while the item is in the library the token was
-    /// for, checked as each is served (X8-03): a timing change of an item
-    /// that left its library is a change for everyone who still has it.
-    Item,
-    /// A playback it started, a download it prepared, or the session
-    /// itself: begun while the item was placed, and checked where each is
-    /// served. A playback already running finishes after its item moves,
-    /// as agreed; a download's reads are checked at each read (C8-03).
-    Held,
-}
-
-impl RemoteSessionUser {
-    pub fn principal(&self) -> Principal {
-        Principal::RemoteUser {
-            server: self.server,
-            user: self.user,
-        }
-    }
-
-    /// What the session may ask `request` for, if it may at all; anything
-    /// else is `Unauthenticated`, as for no session. A play token's
-    /// (P8-04): `StartPlayback` of its one item, the controls and reads of
-    /// its own playback (which only the session that started a playback
-    /// may use, checked where each is served), and a subtitle's timing on
-    /// that item (P8-07). A download token's (P8-07): its item's
-    /// `DownloadOptions` and `PrepareDownload` (not a device's, whose
-    /// token is of one download to read), and `DownloadStatus` and
-    /// `CancelDownload` of the downloads it
-    /// [reaches](RemoteSessionUser::reaches_download). Either may
-    /// `Logout`: a paired server ends a session so.
-    ///
-    /// What names the item is [`Reach::Item`], held to where the item is
-    /// now; what names a playback, a download or the session itself is
-    /// [`Reach::Held`]. A request added here later is one or the other,
-    /// never checked less than the item's.
-    pub fn allows(&self, request: &Request) -> Option<Reach> {
-        match self.scope {
-            TokenScope::Play => match request {
-                Request::StartPlayback { id, .. }
-                | Request::SyncSubtitle { id, .. }
-                | Request::UseOriginalSubtitleTiming { id, .. }
-                | Request::SetSubtitleOffset { id, .. } => {
-                    (*id == self.item).then_some(Reach::Item)
-                }
-                Request::UpdatePlaybackProgress { .. }
-                | Request::ChangeSubtitle { .. }
-                | Request::ChangeAudio { .. }
-                | Request::ChangeQuality { .. }
-                | Request::SeekPlayback { .. }
-                | Request::StopPlayback { .. }
-                | Request::PlaybackProgressSequence { .. }
-                | Request::PlaybackRevision { .. }
-                | Request::GetManifest { .. }
-                | Request::ReadSubtitle { .. }
-                | Request::ReadSubtitleSegment { .. }
-                | Request::Logout => Some(Reach::Held),
-                _ => None,
-            },
-            TokenScope::Download => match request {
-                Request::DownloadOptions { id, .. } | Request::PrepareDownload { id, .. } => {
-                    (*id == self.item && self.download.is_none()).then_some(Reach::Item)
-                }
-                Request::DownloadStatus { .. }
-                | Request::CancelDownload { .. }
-                | Request::Logout => Some(Reach::Held),
-                _ => None,
-            },
+/// What the session may ask `request` for, if it may at all; anything
+/// else is `Unauthenticated`, as for no session. A play token's
+/// (P8-04): `StartPlayback` of its one item, the controls and reads of
+/// its own playback (which only the session that started a playback
+/// may use, checked where each is served), and a subtitle's timing on
+/// that item (P8-07). A download token's (P8-07): its item's
+/// `DownloadOptions` and `PrepareDownload` (not a device's, whose
+/// token is of one download to read), and `DownloadStatus` and
+/// `CancelDownload` of the downloads it
+/// [reaches](reaches_download). Either may
+/// `Logout`: a paired server ends a session so.
+///
+/// What names the item is [`Reach::Item`], held to where the item is
+/// now; what names a playback, a download or the session itself is
+/// [`Reach::Held`]. A request added here later is one or the other,
+/// never checked less than the item's.
+pub fn allows(user: &RemoteSessionUser, request: &Request) -> Option<Reach> {
+    match user.scope {
+        TokenScope::Play => match request {
+            Request::StartPlayback { id, .. }
+            | Request::SyncSubtitle { id, .. }
+            | Request::UseOriginalSubtitleTiming { id, .. }
+            | Request::SetSubtitleOffset { id, .. } => (*id == user.item).then_some(Reach::Item),
+            Request::UpdatePlaybackProgress { .. }
+            | Request::ChangeSubtitle { .. }
+            | Request::ChangeAudio { .. }
+            | Request::ChangeQuality { .. }
+            | Request::SeekPlayback { .. }
+            | Request::StopPlayback { .. }
+            | Request::PlaybackProgressSequence { .. }
+            | Request::PlaybackRevision { .. }
+            | Request::GetManifest { .. }
+            | Request::ReadSubtitle { .. }
+            | Request::ReadSubtitleSegment { .. }
+            | Request::Logout => Some(Reach::Held),
             _ => None,
-        }
+        },
+        TokenScope::Download => match request {
+            Request::DownloadOptions { id, .. } | Request::PrepareDownload { id, .. } => {
+                (*id == user.item && user.download.is_none()).then_some(Reach::Item)
+            }
+            Request::DownloadStatus { .. } | Request::CancelDownload { .. } | Request::Logout => {
+                Some(Reach::Held)
+            }
+            _ => None,
+        },
+        _ => None,
     }
+}
 
-    /// Whether the session reaches download `id`, of item `media_id`
-    /// (P8-07): a download token's reaches its item's, and only its one
-    /// download when it names one. A play token's reaches none.
-    pub fn reaches_download(&self, id: &str, media_id: &str) -> bool {
-        self.scope == TokenScope::Download
-            && media_id == self.item.to_string()
-            && self.download.as_deref().is_none_or(|one| one == id)
-    }
+/// Whether the session reaches download `id`, of item `media_id`
+/// (P8-07): a download token's reaches its item's, and only its one
+/// download when it names one. A play token's reaches none.
+pub fn reaches_download(user: &RemoteSessionUser, id: &str, media_id: &str) -> bool {
+    user.scope == TokenScope::Download
+        && media_id == user.item.to_string()
+        && user.download.as_deref().is_none_or(|one| one == id)
 }
 
 #[derive(Debug)]
@@ -520,6 +463,7 @@ impl Drop for Pending<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::principal::RemoteServerId;
 
     const ROOMY: PlayRoom = PlayRoom {
         per_peer: 100,
@@ -572,7 +516,7 @@ mod tests {
                 },
                 FlushTarget::Everything,
             ] {
-                assert_eq!(session.allows(&Request::FlushCatalog { target }), None);
+                assert_eq!(allows(&session, &Request::FlushCatalog { target }), None);
             }
         }
     }

@@ -35,7 +35,7 @@
 //! class and quality converts its one audio track. What an artist, a
 //! playlist or Liked a device follows holds is [`followed`]'s.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -48,7 +48,7 @@ use spoolframe_media::{MediaDescriptor, SubtitleSource, codecs};
 use spoolframe_protocol::downloads::{
     DownloadEstimate, DownloadFailure, DownloadReadiness, DownloadSource,
 };
-use spoolframe_types::{AudioCodec, BitmapPreference, ClientCapabilities, Container, Platform};
+use spoolframe_types::{BitmapPreference, ClientCapabilities, Container};
 
 use crate::config::DownloadSettings;
 use crate::encode::job::{JobError, Jobs, Load, remove_file, stopped};
@@ -72,8 +72,7 @@ use music::{MusicFormat, MusicQuality};
 use plan::{Decision, PlanError, Source, Subtitle, Tracks};
 use write::{Run, RunError, SubtitleFile};
 
-/// How long a ready file stays after it was last read.
-pub const KEPT_AFTER_READ: Duration = Duration::from_secs(24 * 60 * 60);
+use crate::store::downloads::KEPT_AFTER_READ;
 
 /// How often the area looks for files to remove besides when a download
 /// is cancelled or the last read of a file it kept ends.
@@ -2256,77 +2255,7 @@ async fn pause(wait: Duration, cancelled: &mut watch::Receiver<bool>) -> Result<
     }
 }
 
-/// The kind of device a download is written for: its container, and what
-/// it plays as it is. A platform family, from `Hello.platform`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DeviceClass {
-    /// iPhone, iPad and Mac: MP4, text subtitles as `mov_text`.
-    Apple,
-    /// The Linux app and the SDK's command-line clients: Matroska.
-    Linux,
-}
-
-impl DeviceClass {
-    /// The class of a client on `platform`; `None` for one that has no
-    /// downloads (tvOS, Android, Android TV and Xbox for now, the web, a
-    /// platform this build does not know).
-    pub fn of(platform: Platform) -> Option<Self> {
-        match platform {
-            Platform::Ios | Platform::Macos => Some(Self::Apple),
-            Platform::Linux | Platform::Cli => Some(Self::Linux),
-            Platform::Tvos
-            | Platform::Android
-            | Platform::AndroidTv
-            | Platform::Xbox
-            | Platform::Web
-            | Platform::Unknown => None,
-        }
-    }
-
-    /// The name in a copy's target, in the database.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Apple => "apple",
-            Self::Linux => "linux",
-        }
-    }
-
-    /// The class `s` names, as [`DeviceClass::as_str`] spells it.
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "apple" => Some(Self::Apple),
-            "linux" => Some(Self::Linux),
-            _ => None,
-        }
-    }
-
-    /// The audio codecs a copy for this class keeps as they are; any
-    /// other is converted. Apple's players take no DTS or TrueHD; the
-    /// Linux app plays every codec the server names.
-    pub fn keep_audio(self) -> BTreeSet<AudioCodec> {
-        let apple = [
-            AudioCodec::Aac,
-            AudioCodec::Ac3,
-            AudioCodec::Eac3,
-            AudioCodec::Alac,
-            AudioCodec::Flac,
-            AudioCodec::Mp3,
-        ];
-        match self {
-            Self::Apple => apple.into(),
-            Self::Linux => apple
-                .into_iter()
-                .chain([
-                    AudioCodec::Dts,
-                    AudioCodec::TrueHd,
-                    AudioCodec::Opus,
-                    AudioCodec::Vorbis,
-                    AudioCodec::Pcm,
-                ])
-                .collect(),
-        }
-    }
-}
+pub use crate::store::device_class::DeviceClass;
 
 #[cfg(test)]
 #[allow(
@@ -2335,45 +2264,6 @@ impl DeviceClass {
 )]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_iphone_and_a_mac_download_for_apple() {
-        assert_eq!(
-            [Platform::Ios, Platform::Macos].map(DeviceClass::of),
-            [Some(DeviceClass::Apple); 2]
-        );
-    }
-
-    #[test]
-    fn the_linux_app_and_the_cli_download_for_linux() {
-        assert_eq!(
-            [Platform::Linux, Platform::Cli].map(DeviceClass::of),
-            [Some(DeviceClass::Linux); 2]
-        );
-    }
-
-    #[test]
-    fn an_apple_tv_android_xbox_and_the_web_have_no_downloads() {
-        assert_eq!(
-            [
-                Platform::Tvos,
-                Platform::Android,
-                Platform::AndroidTv,
-                Platform::Xbox,
-                Platform::Web,
-                Platform::Unknown
-            ]
-            .map(DeviceClass::of),
-            [None; 6]
-        );
-    }
-
-    #[test]
-    fn a_class_s_name_reads_back_as_the_class() {
-        for class in [DeviceClass::Apple, DeviceClass::Linux] {
-            assert_eq!(DeviceClass::parse(class.as_str()), Some(class));
-        }
-    }
 
     #[test]
     fn a_progress_is_told_once_per_percent() {

@@ -864,7 +864,7 @@ impl Inner {
         // A track's (PX-51): its one audio track, converted as its
         // download's plan says. Asked for only when the plan converts.
         if let CopyTarget::Music { class, quality } = copy.target {
-            return crate::downloads::music::recipe(&descriptor, class, quality)
+            return music::recipe(&descriptor, class, quality)
                 .map(|audio| vec![Recipe::Audio(audio)])
                 .ok_or_else(|| "the track has no audio".to_owned());
         }
@@ -1454,6 +1454,7 @@ async fn reserve(recipe: &Recipe, descriptor: &MediaDescriptor, media: &Path) ->
 
 pub mod admin;
 pub mod ahead;
+pub mod music;
 pub mod mux;
 pub mod play;
 pub mod requests;

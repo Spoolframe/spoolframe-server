@@ -793,7 +793,7 @@ async fn hear_revoked(
 ///
 /// An error names `dir` by the path it was opened by. The steps' own
 /// log lines (a plain master key removed, say) name the path they were
-/// given, which for [`OpenedDir::for_owner`](crate::backup::owner::OpenedDir::for_owner)
+/// given, which for [`OpenedDir::for_owner`](crate::files::owner::OpenedDir::for_owner)
 /// is `/proc/self/fd/N`.
 #[expect(
     clippy::disallowed_methods,

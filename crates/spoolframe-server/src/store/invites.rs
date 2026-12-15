@@ -536,7 +536,7 @@ impl Store {
     /// passkey is the account's one way to sign in, with no password.
     pub async fn redeem_invite_with_passkey(
         &self,
-        made: &crate::app_passkeys::InvitePasskey,
+        made: &InvitePasskey,
     ) -> Result<Redeemed, UserError> {
         let name = normalize_username(&made.username)?;
         let display = display_name(made.display_name.as_deref())?;
@@ -727,6 +727,27 @@ pub(super) async fn state(
             role: role(row.try_get("role")?),
         }
     })
+}
+
+/// An account to make with an invite and its passkey, made and verified
+/// ([`AppPasskeys::finish_invite_registration`](crate::app_passkeys::AppPasskeys::finish_invite_registration)): what
+/// [`Store::redeem_invite_with_passkey`] keeps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvitePasskey {
+    /// The invite's code's hash.
+    pub code_hash: String,
+    /// The id the account is made with: chosen at the beginning.
+    pub user: LocalUserId,
+    pub username: String,
+    pub display_name: Option<String>,
+    /// The WebAuthn user handle the passkey was made with.
+    pub handle: String,
+    pub credential_id: String,
+    /// The credential, as JSON.
+    pub credential: String,
+    /// As [`passkey_name`](super::passkeys::passkey_name) gives it.
+    pub name: String,
+    pub rp_id: String,
 }
 
 #[cfg(test)]

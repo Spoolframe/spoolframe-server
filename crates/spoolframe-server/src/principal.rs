@@ -3,8 +3,10 @@
 
 use std::fmt;
 
+use spoolframe_protocol::federation::TokenScope;
 use spoolframe_protocol::server_id::SERVER_ID_LEN;
 use spoolframe_protocol::{PortableUserId, ServerId};
+use spoolframe_types::MediaId;
 
 use crate::store::grants::PortableSessionUser;
 use crate::store::sessions::SessionUser;
@@ -145,6 +147,61 @@ pub async fn local_actor(store: &crate::store::Store, principal: Principal) -> A
     }
 }
 
+/// Who a play token's session acts as, and what it may reach.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteSessionUser {
+    /// The paired server the user is at home on.
+    pub server: RemoteServerId,
+    /// The user's stable id there.
+    pub user: uuid::Uuid,
+    /// What their server shows them as: for the logs and the Playback
+    /// page, never an admin list of users.
+    pub display_name: String,
+    /// The pair's row here.
+    pub peer: String,
+    /// The shared library the item is in: a revoked grant ends the session.
+    pub library: String,
+    /// The one item it opens.
+    pub item: MediaId,
+    pub scope: TokenScope,
+    /// Redeemed by the pair's own endpoint, which plays on to the device
+    /// (proxy mode), rather than by the device.
+    pub proxied: bool,
+    /// The user's track preferences on their own server, as its assertion
+    /// gave them: what a play with no selection chooses tracks by.
+    pub preferences: Option<spoolframe_types::TrackPreferences>,
+    /// A download token's one download, by this server's id (P8-07): what
+    /// a device's own token reads. `None` for a play token, and for the
+    /// token the user's server prepares the download with.
+    pub download: Option<String>,
+}
+
+/// What a request a remote session allows reaches
+/// ([`allows`](crate::remote_sessions::allows)): what the check that its item is still
+/// where its token placed it (F8-04) is held to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    /// Its one item, by id: a start, or a change of its subtitles'
+    /// timing. Served only while the item is in the library the token was
+    /// for, checked as each is served (X8-03): a timing change of an item
+    /// that left its library is a change for everyone who still has it.
+    Item,
+    /// A playback it started, a download it prepared, or the session
+    /// itself: begun while the item was placed, and checked where each is
+    /// served. A playback already running finishes after its item moves,
+    /// as agreed; a download's reads are checked at each read (C8-03).
+    Held,
+}
+
+impl RemoteSessionUser {
+    pub fn principal(&self) -> Principal {
+        Principal::RemoteUser {
+            server: self.server,
+            user: self.user,
+        }
+    }
+}
+
 /// Whose a live endpoint session is: a local user's, or a granted
 /// portable user's (P7-06). The tied case is a local user's: a credential
 /// for a tied identity signs in as the account (§58).
@@ -154,7 +211,7 @@ pub enum Who {
     Portable(PortableSessionUser),
     /// A paired server's user, by a play token's session (P8-04): one
     /// item's playback, nothing else.
-    Remote(crate::remote_sessions::RemoteSessionUser),
+    Remote(RemoteSessionUser),
 }
 
 impl Who {

@@ -145,8 +145,8 @@ mod tests {
     use spoolframe_types::{AudioRole, HdrFormat, VideoCodec};
 
     use super::*;
-    use crate::downloads::DeviceClass;
     use crate::encode::args::Inputs;
+    use crate::store::device_class::DeviceClass;
 
     /// A 4K HDR10 HEVC MKV: stream 0 video, 1 DTS 5.1, 2 AC-3 5.1.
     fn film() -> MediaDescriptor {

@@ -2,10 +2,15 @@
 //! PKCE, lifetimes) live in `crate::oauth`; this is storage. Codes and
 //! tokens arrive here already hashed.
 
+use std::time::Duration;
+
 use spoolframe_types::Role;
 
 use super::users::{LocalUserId, role};
 use super::{Store, StoreError};
+
+/// How long a client nobody granted anything is kept.
+pub const UNUSED_CLIENT: Duration = Duration::from_secs(24 * 3600);
 
 /// The seconds in a day: what "calls today" is counted by, in UTC.
 const DAY: i64 = 86_400;

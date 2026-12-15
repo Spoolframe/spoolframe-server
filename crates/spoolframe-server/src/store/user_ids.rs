@@ -8,7 +8,11 @@ use sqlx::SqlitePool;
 
 use super::{DB_FILE, StoreError};
 use crate::config::secrets::Secrets;
-use crate::plex_accounts::secret_name;
+
+/// The name a user's Plex account link is kept under in the secrets.
+pub fn secret_name(user: impl std::fmt::Display) -> String {
+    format!("plex-account-{}", user)
+}
 
 /// The migration that changes user ids.
 const VERSION: i64 = 12;

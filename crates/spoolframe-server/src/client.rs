@@ -2618,7 +2618,9 @@ impl ClientProtocol {
                     .status(&who.principal(), id)
                     .await
                     .map_err(downloads_error)?;
-                if !status.is_some_and(|status| remote.reaches_download(id, &status.media_id)) {
+                if !status.is_some_and(|status| {
+                    crate::remote_sessions::reaches_download(remote, id, &status.media_id)
+                }) {
                     return Err(no_such_download());
                 }
                 // Each read begins only while the item is where its token
@@ -3572,7 +3574,7 @@ impl ClientProtocol {
         // added later is held the same. A playback or download it holds
         // already is checked where each is served.
         if let Who::Remote(remote) = &who {
-            match remote.allows(&request) {
+            match crate::remote_sessions::allows(remote, &request) {
                 None => return Err(Error::Unauthenticated),
                 Some(Reach::Item) => self.still_placed(&session, remote).await?,
                 Some(Reach::Held) => {}
@@ -5051,7 +5053,7 @@ impl ClientProtocol {
                 // A paired server's user keeps their state at home (P8-03),
                 // as their playback's reports and stop do. Its sessions'
                 // tokens do not allow this request (`Unauthenticated`
-                // before here, `RemoteSessionUser::allows`): this is a
+                // before here, `remote_sessions::allows`): this is a
                 // backstop should one ever.
                 if matches!(who, Who::Remote(_)) {
                     return Err(Error::Unsupported {
@@ -6488,7 +6490,9 @@ impl ClientProtocol {
                     }
                     // A download token's session (P8-07) sees its own item's.
                     let status = statuses.get(&id).cloned().filter(|status| match &who {
-                        Who::Remote(remote) => remote.reaches_download(&id, &status.media_id),
+                        Who::Remote(remote) => {
+                            crate::remote_sessions::reaches_download(remote, &id, &status.media_id)
+                        }
                         _ => true,
                     });
                     match status {
@@ -6531,8 +6535,9 @@ impl ClientProtocol {
                         .status(&principal, &id)
                         .await
                         .map_err(downloads_error)?;
-                    if !status.is_some_and(|status| remote.reaches_download(&id, &status.media_id))
-                    {
+                    if !status.is_some_and(|status| {
+                        crate::remote_sessions::reaches_download(remote, &id, &status.media_id)
+                    }) {
                         return Err(no_such_download());
                     }
                 }
