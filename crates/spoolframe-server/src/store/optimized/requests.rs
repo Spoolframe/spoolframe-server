@@ -357,7 +357,7 @@ impl Store {
 
     /// Request `id`'s item `media_id`: whether it was asked for, and the
     /// copy made for it.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn optimized_request_item(
         &self,
         id: &str,
@@ -492,7 +492,7 @@ pub(super) async fn delete_profile_requests(
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::tests::test_store;
+    use super::super::super::test_helpers::test_store;
     use super::*;
 
     fn season(pinned: bool) -> NewRequest<'static> {

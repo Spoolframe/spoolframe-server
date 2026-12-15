@@ -752,7 +752,7 @@ pub struct InvitePasskey {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{TestStore, test_store};
+    use super::super::test_helpers::{TestStore, test_store};
     use super::*;
 
     const DAY: i64 = 24 * 3600;
@@ -1026,7 +1026,7 @@ mod tests {
     /// P7-05: a grant, a use taken, and no user made.
     #[tokio::test]
     async fn a_portable_invite_grants_and_makes_no_user() {
-        use crate::store::portable::tests::user;
+        use crate::store::test_helpers::portable::user;
         let store = portable_store("invite-portable", 2).await;
         assert_eq!(
             store
@@ -1068,7 +1068,7 @@ mod tests {
     /// after the revocation; an older one keeps its use.
     #[tokio::test]
     async fn a_revoked_guest_needs_an_invite_made_after_the_revocation() {
-        use crate::store::portable::tests::user;
+        use crate::store::test_helpers::portable::user;
         let store = portable_store("invite-portable-tombstone", 3).await;
         store
             .redeem_portable_invite("p1", user(7), None)
@@ -1113,7 +1113,7 @@ mod tests {
     /// Neither kind's code redeems the other way, and neither use goes.
     #[tokio::test]
     async fn a_code_redeems_only_as_its_kind() {
-        use crate::store::portable::tests::user;
+        use crate::store::test_helpers::portable::user;
         let store = portable_store("invite-wrong-kind", 1).await;
         store
             .create_invite(new_invite(&store, "h1", 1))

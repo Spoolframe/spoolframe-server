@@ -10,6 +10,7 @@ use spoolframe_protocol::ServerRow;
 use spoolframe_types::{Library, LibraryServer};
 
 use super::Federation;
+use super::cache::store_failure;
 use crate::store::StoreError;
 use crate::store::federation::PeerRecord;
 use crate::store::federation_tokens::{DAY, PlayCount, PlaySide};
@@ -114,7 +115,7 @@ impl Federation {
     /// each with its server: browsed from the cache, online or not. Those
     /// of a pair that is gone are not listed.
     pub async fn libraries(&self) -> Result<Vec<Library>, CatalogError> {
-        let servers = self.servers().await?;
+        let servers = self.servers().await.map_err(store_failure)?;
         Ok(self
             .cache
             .libraries()

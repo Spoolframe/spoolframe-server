@@ -994,7 +994,7 @@ pub(super) async fn delete_principal_rows(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{TestStore, state_dir, test_store};
+    use super::super::test_helpers::{TestStore, state_dir, test_store};
     use super::*;
 
     async fn store(test: &str) -> TestStore {
@@ -1207,7 +1207,7 @@ mod tests {
             .create_if_missing(true)
             .foreign_keys(true);
         let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
-        let mut before = sqlx::migrate!("./migrations");
+        let mut before = crate::store::migrator();
         before.migrations = before
             .iter()
             .filter(|m| m.version < 6)

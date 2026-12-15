@@ -3111,7 +3111,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_remote_play_idle_past_the_limit_is_closed_by_the_sweep() {
         use crate::test_support::fed_copy;
-        use crate::watch::tests::harness;
+        use crate::watch::test_helpers::harness;
         use crate::watch::{Observer, Plays};
 
         let h = harness("remote-play-idle").await;
@@ -3156,7 +3156,7 @@ pub(crate) mod tests {
     async fn a_playback_ended_however_it_ends_closes_its_play() {
         use crate::test_support::movie;
         use crate::watch::Plays;
-        use crate::watch::tests::harness;
+        use crate::watch::test_helpers::harness;
 
         let h = harness("plays-observed").await;
         let playbacks = Playbacks::default();

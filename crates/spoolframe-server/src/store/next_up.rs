@@ -440,7 +440,7 @@ async fn add_ids(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{TestStore, test_store};
+    use super::super::test_helpers::{TestStore, test_store};
     use super::super::watch::WatchUpdate;
     use super::*;
     use crate::store::users::LocalUserId;

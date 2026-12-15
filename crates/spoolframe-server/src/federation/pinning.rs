@@ -24,13 +24,13 @@ use spoolframe_protocol::{
 use spoolframe_types::{MediaId, Role, SubtitleDownloaded, SubtitleRole, SubtitleTrack};
 use tokio::io::AsyncReadExt;
 
-use super::tokens::tests::{bob_s_key, bob_wants, sharing};
+use super::test_pairs::{bob_s_key, bob_wants, sharing};
 use super::*;
 use crate::principal::Who;
 use crate::store::Store;
 use crate::store::federation::NewPeer;
 use crate::store::sessions::SessionUser;
-use crate::store::tests::{TestStore, test_store};
+use crate::store::test_helpers::{TestStore, test_store};
 use crate::store::users::LocalUserId;
 use crate::test_support::{FakeCatalog, movie};
 

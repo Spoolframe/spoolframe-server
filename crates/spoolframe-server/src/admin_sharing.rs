@@ -9,7 +9,7 @@ use spoolframe_admin_api::{
 };
 use spoolframe_types::LibraryId;
 
-use super::{AdminApi, error, internal};
+use super::{AdminApi, IntoRpc, error, internal};
 use crate::principal::Principal;
 use crate::sharing::Sharing;
 
@@ -56,7 +56,12 @@ impl AdminApi {
     /// username and display name when they are an account here.
     async fn shared_person(&self, principal: &str) -> super::RpcResult<SharedPerson> {
         let account = match principal.parse::<Principal>() {
-            Ok(Principal::LocalUser(id)) => self.auth.store().user_by_id(id).await?,
+            Ok(Principal::LocalUser(id)) => self
+                .auth
+                .store()
+                .user_by_id(id)
+                .await
+                .map_err(IntoRpc::into_rpc)?,
             _ => None,
         };
         Ok(SharedPerson {
@@ -115,7 +120,8 @@ impl AdminApi {
             .auth
             .store()
             .user_by_name(text)
-            .await?
+            .await
+            .map_err(IntoRpc::into_rpc)?
             .ok_or_else(|| error(error_code::INVALID_INPUT, format!("no user {text}")))?;
         Ok(Principal::LocalUser(user.id).to_string())
     }

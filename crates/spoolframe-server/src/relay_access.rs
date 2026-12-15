@@ -357,7 +357,11 @@ mod tests {
     /// knows nothing of, so every check before a token's passes.
     async fn access_for_a_stranger(
         test: &str,
-    ) -> (crate::store::tests::TestStore, RelayAccess, EndpointId) {
+    ) -> (
+        crate::store::test_helpers::TestStore,
+        RelayAccess,
+        EndpointId,
+    ) {
         let (store, federation, _) = sharing(test).await;
         let access = RelayAccess::new(
             vec![],

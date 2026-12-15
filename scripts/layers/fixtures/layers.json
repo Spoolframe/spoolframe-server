@@ -2,6 +2,5 @@
   "about": ["The layering every fixture of tests/it/layering.rs is checked against: high may name low, not the other way."],
   "order": ["low", "high"],
   "crates": {"low": ["low"], "high": ["high"]},
-  "siblings": [],
-  "allowed": {"production": [], "tests": []}
+  "siblings": []
 }

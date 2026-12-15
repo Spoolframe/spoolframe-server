@@ -11,7 +11,7 @@ use spoolframe_types::Role;
 
 use super::Store;
 use super::sessions::{RENEW_EVERY_SECS, SessionBinding};
-use super::tests::state_dir;
+use super::test_helpers::state_dir;
 use super::watch::WatchUpdate;
 use crate::principal::Principal;
 use crate::store::users::LocalUserId;

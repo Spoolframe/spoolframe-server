@@ -256,7 +256,7 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::test_store;
+    use super::super::test_helpers::test_store;
     use super::*;
 
     fn new<'a>(remote_id: &'a str, library: &'a str) -> NewRemoteDownload<'a> {
@@ -609,7 +609,7 @@ mod tests {
     /// second paired server's same id is a download of its own after it.
     #[tokio::test]
     async fn the_migration_keeps_every_download_and_widens_its_key() {
-        let dir = super::super::tests::state_dir("fed-downloads-by-origin").await;
+        let dir = super::super::test_helpers::state_dir("fed-downloads-by-origin").await;
         let options = sqlx::sqlite::SqliteConnectOptions::new()
             .filename(dir.as_ref().join(super::super::DB_FILE))
             .create_if_missing(true)
@@ -619,7 +619,7 @@ mod tests {
             .connect_with(options)
             .await
             .unwrap();
-        let mut before = sqlx::migrate!("./migrations");
+        let mut before = crate::store::migrator();
         before.migrations = before
             .iter()
             .filter(|m| m.version < 57)

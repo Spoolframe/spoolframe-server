@@ -161,8 +161,8 @@ mod tests {
     };
 
     use super::*;
-    use crate::store::portable::tests::{T, device, entry, root, state, user};
-    use crate::store::tests::{TestStore, test_store};
+    use crate::store::test_helpers::portable::{T, device, entry, root, state, user};
+    use crate::store::test_helpers::{TestStore, test_store};
 
     const SERVER: [u8; 32] = [0x5a; 32];
     const NONCE: [u8; 32] = [0xa5; 32];

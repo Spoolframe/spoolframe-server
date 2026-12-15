@@ -206,15 +206,15 @@ fn within_browse(what: &str, browsed: Browsed) -> Result<Vec<RemoteItem>, Catalo
 }
 
 /// A store failure as a catalog's: the federation cache is the one
-/// catalog that reads this server's store.
-impl From<StoreError> for CatalogError {
-    fn from(e: StoreError) -> Self {
-        CatalogError::Backend {
-            url: "the federation cache".into(),
-            call: "a read".into(),
-            item: None,
-            message: e.to_string(),
-        }
+/// catalog that reads this server's store. A function, not `From`: the
+/// store and the catalog are in crates below the federation's (RFC-016),
+/// so `From` here would be an orphan impl.
+pub(super) fn store_failure(e: StoreError) -> CatalogError {
+    CatalogError::Backend {
+        url: "the federation cache".into(),
+        call: "a read".into(),
+        item: None,
+        message: e.to_string(),
     }
 }
 
@@ -276,7 +276,8 @@ impl PeerCache {
         let cached = self
             .store
             .cached_library(origin, &remote.to_string())
-            .await?
+            .await
+            .map_err(store_failure)?
             .ok_or_else(|| CatalogError::NotFound(library.to_string()))?;
         let kind =
             top_kind(&cached.kind).ok_or_else(|| CatalogError::NotFound(library.to_string()))?;
@@ -291,7 +292,11 @@ impl PeerCache {
         let Ok(principal) = viewer.principal.parse::<crate::principal::Principal>() else {
             return Ok(Vec::new());
         };
-        let rows = self.store.all_watch(principal).await?;
+        let rows = self
+            .store
+            .all_watch(principal)
+            .await
+            .map_err(store_failure)?;
         let started_ms = i64::try_from(viewer.started_after_ms).unwrap_or(i64::MAX);
         let seen: Vec<(String, MediaKind, Seen)> = Seen::of_rows(&rows, started_ms)
             .into_iter()
@@ -306,7 +311,11 @@ impl PeerCache {
             .filter(|(_, kind, _)| *kind == MediaKind::Show)
             .map(|(item, _, _)| item.as_str())
             .collect();
-        let leaves = self.store.cached_episode_counts(origin, &shows).await?;
+        let leaves = self
+            .store
+            .cached_episode_counts(origin, &shows)
+            .await
+            .map_err(store_failure)?;
         Ok(seen
             .iter()
             .map(|(item, kind, seen)| SeenCached {
@@ -611,7 +620,8 @@ impl PeerCache {
         let cached = self
             .store
             .cached_item(origin, &remote.to_string())
-            .await?
+            .await
+            .map_err(store_failure)?
             .ok_or_else(|| CatalogError::NotFound(id.to_string()))?;
         if cached.unavailable {
             return Err(CatalogError::NotServed(id.to_string()));
@@ -753,7 +763,11 @@ async fn write_atomically(dir: &Path, file: &str, bytes: &[u8]) -> std::io::Resu
 #[async_trait]
 impl Catalog for PeerCache {
     async fn libraries(&self) -> Result<Vec<Library>, CatalogError> {
-        let cached = self.store.cached_libraries(None).await?;
+        let cached = self
+            .store
+            .cached_libraries(None)
+            .await
+            .map_err(store_failure)?;
         Ok(cached
             .into_iter()
             .filter_map(|l| {
@@ -773,14 +787,16 @@ impl Catalog for PeerCache {
         let cached = self
             .store
             .cached_library(origin, &remote.to_string())
-            .await?
+            .await
+            .map_err(store_failure)?
             .ok_or_else(|| CatalogError::NotFound(library.to_string()))?;
         let kind =
             top_kind(&cached.kind).ok_or_else(|| CatalogError::NotFound(library.to_string()))?;
         let (items, total) = self
             .store
             .cached_page(origin, &cached.library, kind, page.offset, page.limit)
-            .await?;
+            .await
+            .map_err(store_failure)?;
         Ok(ItemPage {
             items: locals(origin, &items),
             total,
@@ -802,7 +818,7 @@ impl Catalog for PeerCache {
             kind,
         };
         let browsing = Browsing::cached(library.kind);
-        let mut values = self.store.cached_values(of).await?;
+        let mut values = self.store.cached_values(of).await.map_err(store_failure)?;
         let offered = |part| browsing.filters.contains(&part);
         if !offered(FilterPart::Resolutions) {
             values.resolutions.clear();
@@ -847,7 +863,8 @@ impl Catalog for PeerCache {
                 page.offset,
                 page.limit,
             )
-            .await?;
+            .await
+            .map_err(store_failure)?;
         Ok(ItemPage {
             items: locals(origin, &items),
             total,
@@ -861,7 +878,8 @@ impl Catalog for PeerCache {
         let children = self
             .store
             .cached_children(&origin, &remote.id, self.browse)
-            .await?;
+            .await
+            .map_err(store_failure)?;
         let children = within_browse(&remote.id, children)?;
         Ok(ItemWithChildren {
             item,
@@ -876,7 +894,8 @@ impl Catalog for PeerCache {
         let episodes = self
             .store
             .cached_grandchildren(&origin, &remote.id, "episode", self.browse)
-            .await?;
+            .await
+            .map_err(store_failure)?;
         let episodes = within_browse(&remote.id, episodes)?;
         Ok(locals(&origin, &episodes))
     }
@@ -887,7 +906,8 @@ impl Catalog for PeerCache {
         let tracks = self
             .store
             .cached_all(origin, &remote, "track", self.browse)
-            .await?;
+            .await
+            .map_err(store_failure)?;
         let tracks = within_browse(&remote, tracks)?;
         Ok(locals(origin, &tracks))
     }
@@ -904,7 +924,8 @@ impl Catalog for PeerCache {
         let found = self
             .store
             .find_cached_external(kind.as_str(), external_ids)
-            .await?;
+            .await
+            .map_err(store_failure)?;
         Ok(found.and_then(|(origin, item)| items::media_id(&origin, kind, &item)))
     }
 
@@ -913,7 +934,8 @@ impl Catalog for PeerCache {
         let cached = self
             .store
             .cached_item(origin, &remote.to_string())
-            .await?
+            .await
+            .map_err(store_failure)?
             .ok_or_else(|| CatalogError::NotFound(id.to_string()))?;
         if !cached.unavailable {
             let reach = if self.online(origin) {
@@ -978,13 +1000,17 @@ impl Catalog for PeerCache {
                     scope.as_ref().map(|(o, l)| (o.as_str(), l.as_str())),
                     query.limit,
                 )
-                .await?;
+                .await
+                .map_err(store_failure)?;
             let mut items = Vec::with_capacity(found.len());
             for (origin, remote) in &found {
                 let Some(item) = local(origin, remote) else {
                     continue;
                 };
-                titles.insert(item.id().clone(), self.title(origin, remote).await?);
+                titles.insert(
+                    item.id().clone(),
+                    self.title(origin, remote).await.map_err(store_failure)?,
+                );
                 items.push(item);
             }
             groups.push(FoundGroup {
@@ -1012,7 +1038,11 @@ impl Catalog for PeerCache {
     /// server: when this server first cached them, not when their origin
     /// added them.
     async fn recently_added(&self, limit: u32) -> Result<Vec<Item>, CatalogError> {
-        let recent = self.store.recent_cached(None, limit).await?;
+        let recent = self
+            .store
+            .recent_cached(None, limit)
+            .await
+            .map_err(store_failure)?;
         Ok(recent
             .iter()
             .filter_map(|(origin, item)| local(origin, item))
@@ -1024,7 +1054,8 @@ impl Catalog for PeerCache {
         let named = self
             .store
             .cached_artwork_named(origin, &remote.to_string())
-            .await?;
+            .await
+            .map_err(store_failure)?;
         if named {
             Ok(())
         } else {
@@ -1047,7 +1078,8 @@ impl Catalog for PeerCache {
         let peer = self
             .store
             .live_peer_by_server_id(origin)
-            .await?
+            .await
+            .map_err(store_failure)?
             .ok_or_else(|| unreachable("it is not paired".into()))?;
         let dialed = self
             .links
@@ -1073,7 +1105,7 @@ mod tests {
     use super::*;
     use crate::store::federation::NewPeer;
     use crate::store::federation_cache::{CacheSynced, OriginLimits};
-    use crate::store::tests::{TestStore, state_dir, test_store};
+    use crate::store::test_helpers::{TestStore, state_dir, test_store};
 
     const ORIGIN: &str = "aaaaaaaaaaaaaaaa";
 

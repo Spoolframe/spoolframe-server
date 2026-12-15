@@ -40,6 +40,7 @@ pub mod invites;
 mod keyed_locks;
 pub mod libraries;
 pub mod link_stats;
+pub mod log_ring;
 pub mod logs;
 pub mod mcp;
 pub mod media_sandbox;

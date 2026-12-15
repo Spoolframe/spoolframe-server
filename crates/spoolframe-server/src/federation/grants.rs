@@ -290,7 +290,7 @@ mod tests {
     use crate::announce::ServerName;
     use crate::auth::Auth;
     use crate::store::federation::NewPeer;
-    use crate::store::tests::test_store;
+    use crate::store::test_helpers::test_store;
     use crate::test_support::{FakeCatalog, artist, episode, movie};
 
     /// An item is shared when the catalog places it in a library shared

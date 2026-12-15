@@ -17,10 +17,11 @@ path = "src/main.rs"
 # Carry the web UI (P3-01): the `dx bundle` output at SPOOLFRAME_WEB_DIST,
 # as `nix build` makes it.
 embed-web = ["dep:rust-embed"]
-# The stand-ins in `test_support` (a fake catalog, a stand-in ffprobe), for
-# the integration tests: only the crate's own dev-dependency below turns it
-# on.
-test-support = []
+# The stand-ins in `test_support` (a fake catalog, a stand-in ffprobe), and
+# the helpers modules' unit tests share (`store::test_helpers` and the like),
+# for the integration tests: only the crate's own dev-dependency below turns
+# it on. What the helpers need comes with it, and never in a release build.
+test-support = ["dep:spoolframe-test-dir", "dep:ed25519-dalek"]
 
 [dependencies]
 snmalloc-rs.workspace = true
@@ -104,6 +105,10 @@ webauthn-rs-proto = { workspace = true }
 openidconnect = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
+
+# The test helpers' (`test-support` above), and nothing else's.
+spoolframe-test-dir = { workspace = true, optional = true }
+ed25519-dalek = { workspace = true, optional = true }
 
 [dev-dependencies]
 # The tests post forms (OAuth, the fake identity provider); the server

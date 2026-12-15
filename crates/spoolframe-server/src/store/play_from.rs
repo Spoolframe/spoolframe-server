@@ -92,7 +92,7 @@ pub fn chosen<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::test_store;
+    use super::super::test_helpers::test_store;
     use super::*;
 
     fn ids(ids: &[&str]) -> Vec<String> {

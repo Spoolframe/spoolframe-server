@@ -1523,9 +1523,11 @@ pub(crate) fn show_run(mut episodes: Vec<Item>, specials: bool) -> Vec<Item> {
     episodes
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_helpers;
 #[cfg(test)]
 #[allow(
     clippy::disallowed_methods,
     reason = "test code: fixtures are made and checked with blocking calls"
 )]
-pub(crate) mod tests;
+mod tests;

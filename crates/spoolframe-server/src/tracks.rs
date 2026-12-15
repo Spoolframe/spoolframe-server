@@ -92,7 +92,7 @@ mod tests {
     use spoolframe_types::{Container, VideoCodec, VideoTrack};
 
     use crate::principal::Principal;
-    use crate::store::tests::test_store;
+    use crate::store::test_helpers::test_store;
     use crate::store::users::LocalUserId;
     use crate::test_support::{FakeCatalog, episode};
 

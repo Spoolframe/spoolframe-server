@@ -458,7 +458,7 @@ mod tests {
 
     use super::super::federation_cache::OriginLimits;
     use super::super::federation_cache::tests::{ORIGIN, film, movies, paired, synced};
-    use super::super::tests::state_dir;
+    use super::super::test_helpers::state_dir;
     use super::*;
 
     const MOVIES: CachedLibraryOf<'static> = CachedLibraryOf {
@@ -486,7 +486,7 @@ mod tests {
             .connect_with(options)
             .await
             .unwrap();
-        let mut before = sqlx::migrate!("./migrations");
+        let mut before = crate::store::migrator();
         before.migrations = before
             .iter()
             .filter(|m| m.version < 60)

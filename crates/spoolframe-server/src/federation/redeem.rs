@@ -286,7 +286,7 @@ mod tests {
     use spoolframe_protocol::federation::AssertionRefused;
     use spoolframe_protocol::relay_access::{Tier, play_relay_token};
 
-    use super::super::tokens::tests::{bob_s_key, bob_wants, minted, sharing, sharing_from};
+    use super::super::test_pairs::{bob_s_key, bob_wants, minted, sharing, sharing_from};
     use super::*;
     use crate::store::federation::KeyHold;
     use crate::test_support::{FakeCatalog, movie, music_library};

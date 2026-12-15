@@ -451,7 +451,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::super::federation::NewPeer;
-    use super::super::tests::{TestStore, test_store};
+    use super::super::test_helpers::{TestStore, test_store};
     use super::*;
 
     async fn paired(test: &str) -> (TestStore, String) {

@@ -102,7 +102,7 @@ fn at(path: &Path) -> impl FnOnce(io::Error) -> RestoreError + '_ {
 
 /// The last migration this server knows.
 pub fn known_migration() -> i64 {
-    sqlx::migrate!("./migrations")
+    crate::store::migrator()
         .iter()
         .map(|m| m.version)
         .max()

@@ -569,7 +569,7 @@ fn past(prefix: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::test_store;
+    use super::super::test_helpers::test_store;
     use super::*;
 
     fn asked<'a>(principal: &'a str, request: &'a str, key: &'a str) -> NewDownload<'a> {

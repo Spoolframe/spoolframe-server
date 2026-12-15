@@ -289,7 +289,7 @@ impl Store {
 mod tests {
     use spoolframe_types::{SubtitleMode, SubtitleRole};
 
-    use super::super::tests::test_store;
+    use super::super::test_helpers::test_store;
     use super::*;
     use crate::store::users::LocalUserId;
     use spoolframe_policy::tracks::SubtitleChoice;
@@ -403,10 +403,10 @@ mod tests {
     /// "text", which every save wrote whether or not the person chose
     /// it: it is read as no choice, so the server's mode decides (its
     /// default, pictures where the device draws them), not always text.
+    /// What the mode makes of no choice is the subtitles' test
+    /// `no_choice_of_picture_subtitles_is_the_servers_mode`.
     #[tokio::test]
     async fn a_stored_text_choice_is_left_to_the_servers_mode() {
-        use crate::subtitles::OcrMode;
-        use spoolframe_types::BitmapPreference;
         let store = test_store("track-preferences-stored-text").await;
         plant_preferences(
             &store,
@@ -418,10 +418,6 @@ mod tests {
         .await;
         let read = store.track_preferences(ALICE).await.unwrap();
         assert_eq!(read.subtitles.bitmap, None);
-        assert_eq!(
-            OcrMode::IfNotSupported.preference(read.subtitles.bitmap),
-            BitmapPreference::IfNotSupported
-        );
     }
 
     /// compat(0.19): an app before 0.20 saving its preferences writes

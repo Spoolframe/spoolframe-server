@@ -159,7 +159,7 @@ mod tests {
             .set(&crate::plex_accounts::secret_name(alice), "{ not a link")
             .await
             .unwrap();
-        let accounts = crate::plex_accounts::tests::accounts_at(&dir, store.clone(), None);
+        let accounts = crate::plex_accounts::test_helpers::accounts_at(&dir, store.clone(), None);
         let config = config(
             r#"
             plex { url = "http://tower:32400"; }

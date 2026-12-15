@@ -5,7 +5,7 @@ use spoolframe_media::{AudioStream, SubtitleStream};
 use spoolframe_types::{AudioRole, SubtitleRole};
 
 use super::*;
-use crate::store::tests::{TestStore, test_store};
+use crate::store::test_helpers::{TestStore, test_store};
 
 /// A small deterministic generator.
 struct Rng(u64);

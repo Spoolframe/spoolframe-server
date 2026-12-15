@@ -227,8 +227,8 @@ impl Store {
 
     /// The kept downloads can no longer be read: a test's store failing
     /// once a download is kept.
-    #[cfg(test)]
-    pub(crate) async fn lose_subtitle_downloads(&self) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn lose_subtitle_downloads(&self) {
         sqlx::query("ALTER TABLE subtitle_downloads RENAME TO subtitle_downloads_lost")
             .execute(&self.pool)
             .await
@@ -423,7 +423,7 @@ impl Store {
 mod tests {
     use std::time::Duration;
 
-    use super::super::tests::test_store;
+    use super::super::test_helpers::test_store;
     use super::*;
 
     /// Item 1's rejected file ids at `source`.
@@ -584,7 +584,7 @@ mod tests {
     /// OpenSubtitles ids as text, in their order.
     #[tokio::test]
     async fn the_migration_keeps_every_download_its_id_as_text() {
-        let dir = super::super::tests::state_dir("subtitle-ids-as-text").await;
+        let dir = super::super::test_helpers::state_dir("subtitle-ids-as-text").await;
         let options = sqlx::sqlite::SqliteConnectOptions::new()
             .filename(dir.as_ref().join(super::super::DB_FILE))
             .create_if_missing(true)
@@ -594,7 +594,7 @@ mod tests {
             .connect_with(options)
             .await
             .unwrap();
-        let mut before = sqlx::migrate!("./migrations");
+        let mut before = crate::store::migrator();
         before.migrations = before
             .iter()
             .filter(|m| m.version < 37)

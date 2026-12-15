@@ -1,11 +1,12 @@
 //! The devices connected now and what their `Hello` said they play
 //! (P3-15): what playback debug's "Plan for…" offers beside the stored
-//! profiles. In memory; a connection's entry goes when it closes.
+//! profiles. In memory; a connection's entry goes when it closes. The
+//! client protocol reads the `Hello`; this keeps only what it said
+//! ([`ConnectedDevice`]).
 
 use parking_lot::Mutex;
 use std::collections::HashMap;
 
-use spoolframe_protocol::Hello;
 use spoolframe_types::{ClientCapabilities, Platform};
 
 /// One connected device, as its last `Hello` described it.
@@ -30,19 +31,9 @@ impl Connected {
         self.0.lock()
     }
 
-    /// Connection `id` from `endpoint` said `hello`.
-    pub fn hello(&self, id: usize, endpoint: String, hello: &Hello) {
-        self.lock().insert(
-            id,
-            ConnectedDevice {
-                endpoint,
-                device_name: hello.device_name.clone(),
-                client_name: hello.client_name.clone(),
-                client_version: hello.client_version.clone(),
-                platform: hello.platform,
-                capabilities: hello.capabilities.clone(),
-            },
-        );
+    /// Connection `id` said hello, as `device`.
+    pub fn hello(&self, id: usize, device: ConnectedDevice) {
+        self.lock().insert(id, device);
     }
 
     /// Connection `id` closed.
@@ -86,30 +77,28 @@ impl ConnectedDevice {
 mod tests {
     use super::*;
 
-    fn hello(name: &str, caps: Option<ClientCapabilities>) -> Hello {
-        Hello {
-            protocol_version: spoolframe_protocol::PROTOCOL_VERSION,
+    /// The Linux app on `endpoint`, called `name`.
+    fn hello(endpoint: &str, name: &str, caps: Option<ClientCapabilities>) -> ConnectedDevice {
+        ConnectedDevice {
+            endpoint: endpoint.into(),
+            device_name: Some(name.into()),
             client_name: "spoolframe-linux".into(),
             client_version: "1".into(),
             platform: Platform::Linux,
-            device_name: Some(name.into()),
             capabilities: caps,
-            experimental: Vec::new(),
-            features: spoolframe_protocol::Features::empty(),
-            language: None,
         }
     }
 
     #[test]
     fn a_device_is_listed_once_with_its_newest_hello_until_it_goes() {
         let connected = Connected::default();
-        connected.hello(1, "aa".into(), &hello("Den PC", None));
+        connected.hello(1, hello("aa", "Den PC", None));
         let caps = ClientCapabilities {
             max_bitrate: Some(8_000_000),
             ..ClientCapabilities::default()
         };
-        connected.hello(2, "aa".into(), &hello("Den PC", Some(caps.clone())));
-        connected.hello(3, "bb".into(), &hello("Attic", None));
+        connected.hello(2, hello("aa", "Den PC", Some(caps.clone())));
+        connected.hello(3, hello("bb", "Attic", None));
         let devices = connected.devices();
         assert_eq!(
             devices.iter().map(|d| d.label()).collect::<Vec<_>>(),

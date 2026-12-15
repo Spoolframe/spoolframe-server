@@ -809,7 +809,7 @@ mod tests {
         test: &str,
         catalog: Arc<crate::test_support::FakeCatalog>,
     ) -> (
-        crate::store::tests::TestStore,
+        crate::store::test_helpers::TestStore,
         Arc<crate::federation::Federation>,
         crate::auth::SessionToken,
         String,

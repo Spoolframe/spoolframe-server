@@ -913,12 +913,8 @@ impl Store {
 
     /// Pair `id` is reached at `addrs` from now: for a test whose pair's
     /// new key answers elsewhere.
-    #[cfg(test)]
-    pub(crate) async fn set_peer_addrs(
-        &self,
-        id: &str,
-        addrs: &[String],
-    ) -> Result<(), StoreError> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn set_peer_addrs(&self, id: &str, addrs: &[String]) -> Result<(), StoreError> {
         sqlx::query("UPDATE federation_peers SET addrs = ?2 WHERE id = ?1")
             .bind(id)
             .bind(serde_json::to_string(addrs).expect("strings serialize"))
@@ -957,7 +953,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::super::invites::{InviteKind, InviteOrigin, NewInvite};
-    use super::super::tests::{TestStore, test_store};
+    use super::super::test_helpers::{TestStore, test_store};
     use super::*;
     use spoolframe_types::Role;
 

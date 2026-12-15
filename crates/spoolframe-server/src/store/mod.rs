@@ -59,6 +59,8 @@ pub mod watch;
 
 #[cfg(test)]
 mod disk_full_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_helpers;
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -309,10 +311,19 @@ pub struct Store {
     clock: crate::clock::Clock,
 }
 
+/// The store's migrations, `migrations/` of this package. The one place
+/// `sqlx::migrate!` is expanded: its path is relative to the package that
+/// expands it, so when the store and `migrations/` move to a crate of
+/// their own (RFC-016), the backup's restore and the tests, which call
+/// this, still read the same files.
+pub fn migrator() -> sqlx::migrate::Migrator {
+    sqlx::migrate!("./migrations")
+}
+
 impl Store {
     /// Its connections, for a test that holds them all.
-    #[cfg(test)]
-    pub(crate) fn pool(&self) -> &SqlitePool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pool(&self) -> &SqlitePool {
         &self.pool
     }
 
@@ -364,7 +375,7 @@ impl Store {
                 source,
             })?;
         user_ids::back_up_if_pending(&pool, state_dir).await?;
-        sqlx::migrate!("./migrations")
+        migrator()
             .run(&pool)
             .await
             .map_err(|source| StoreError::Migrate { path, source })?;
@@ -461,6 +472,7 @@ pub(crate) fn now() -> i64 {
     reason = "test code: fixtures are made and checked with blocking calls"
 )]
 pub(crate) mod tests {
+    use super::test_helpers::{state_dir, test_store};
     use super::*;
 
     /// A device clock 50 s ahead: what it did 30 s before it sent is 30 s
@@ -475,40 +487,6 @@ pub(crate) mod tests {
             ),
             (now - 30, now)
         );
-    }
-
-    /// A fresh state directory for one test, under a random name, so
-    /// tests running at once (in this run or another) never share one.
-    /// Removed when dropped.
-    pub(crate) async fn state_dir(test: &str) -> spoolframe_test_dir::TestDir {
-        spoolframe_test_dir::TestDir::new(&format!("spoolframe-store-{test}")).await
-    }
-
-    /// A store in a state directory of its own, which goes with it.
-    pub(crate) struct TestStore {
-        // Declared first, so it closes before its directory goes.
-        pub(crate) store: Store,
-        _dir: spoolframe_test_dir::TestDir,
-    }
-
-    impl std::ops::Deref for TestStore {
-        type Target = Store;
-
-        fn deref(&self) -> &Store {
-            &self.store
-        }
-    }
-
-    pub(crate) async fn test_store(test: &str) -> TestStore {
-        open_in(state_dir(test).await).await
-    }
-
-    /// The store in `dir`, which lives as long as the store: a pool opens
-    /// connections when it likes, and one opened after its directory went
-    /// fails.
-    pub(crate) async fn open_in(dir: spoolframe_test_dir::TestDir) -> TestStore {
-        let store = Store::open(dir.as_ref()).await.unwrap();
-        TestStore { store, _dir: dir }
     }
 
     /// WAL with synchronous NORMAL (review 2026-10-11 M21): no fsync per
@@ -532,10 +510,7 @@ pub(crate) mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(
-            applied as usize,
-            sqlx::migrate!("./migrations").iter().count()
-        );
+        assert_eq!(applied as usize, migrator().iter().count());
     }
 
     /// A write transaction that reads first, while another connection

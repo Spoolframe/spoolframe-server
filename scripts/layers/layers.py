@@ -4,8 +4,8 @@
 RFC-016 splits crates/spoolframe-server into crates. Cargo allows no cycle
 between crates, so a module may name only modules of its own future crate
 or of a crate below it. `layers.json` (next to this file) says which crate
-each top-level module goes to, in what order, and which forbidden edges
-exist today: those are the work still to do, and the list only shrinks.
+each top-level module goes to, and in what order. No forbidden edge is
+left, in production code or in tests: the ratchet fails on any.
 
     python3 -I scripts/layers/layers.py check    # the ratchet (tests/it/layering.rs)
     python3 -I scripts/layers/layers.py report   # cycles, crate sizes, every forbidden edge
@@ -506,15 +506,10 @@ class Layers:
                     raise LayersError(f"module {m!r} is in both {self.crate_of[m]!r} and {crate!r}")
                 self.crate_of[m] = crate
         self.siblings = {frozenset(p) for p in data.get("siblings", [])}
-        self.allowed = {
-            kind: [_parse_edge(e["edge"]) for e in data["allowed"][kind]] for kind in ("production", "tests")
-        }
-        for kind, edges in self.allowed.items():
-            seen = set()
-            for e in edges:
-                if e in seen:
-                    raise LayersError(f"allowed.{kind} lists {_fmt(e)} twice")
-                seen.add(e)
+        if "allowed" in data:
+            raise LayersError(
+                "`allowed` is gone: no forbidden edge may exist (RFC-016 step 9), so none is listed"
+            )
 
     def forbidden(self, a, b):
         """Whether module a may not name module b: b's crate is above a's,
@@ -529,13 +524,6 @@ class Layers:
         if frozenset((ca, cb)) in self.siblings:
             return f"{ca} and {cb} are sibling crates"
         return f"{ca} is below {cb}"
-
-
-def _parse_edge(text):
-    a, sep, b = text.partition(" -> ")
-    if not sep or not a.strip() or not b.strip():
-        raise LayersError(f"an allowed edge must read `from -> to`, not {text!r}")
-    return a.strip(), b.strip()
 
 
 def _fmt(edge):
@@ -565,8 +553,8 @@ def describe(graph, layers, edge):
 
 
 def check(src, layers):
-    """The ratchet: every forbidden edge is listed, and every listed edge
-    still exists. Returns the problems, one paragraph each."""
+    """The ratchet: no forbidden edge, in production code or in tests.
+    Returns the problems, one paragraph each."""
     prod = Graph(src, with_tests=False)
     tests = Graph(src, with_tests=True)
     problems = root_problems(src)
@@ -593,27 +581,16 @@ def check(src, layers):
 
     in_prod = forbidden_edges(prod, layers)
     in_tests_only = forbidden_edges(tests, layers) - in_prod
-    for kind, found, graph in (("production", in_prod, prod), ("tests", in_tests_only, tests)):
-        listed = set(layers.allowed[kind])
-        new = sorted(found - listed)
-        stale = sorted(listed - found)
-        where = "production code" if kind == "production" else "test code only"
-        if new:
+    for found, graph, where in ((in_prod, prod, "production code"), (in_tests_only, tests, "test code only")):
+        if found:
             problems.append(
-                f"new forbidden module edges in {where}:\n"
-                + "\n".join("  " + describe(graph, layers, e) for e in new)
+                f"forbidden module edges in {where}:\n"
+                + "\n".join("  " + describe(graph, layers, e) for e in sorted(found))
                 + "\n  A module may name only its own crate's modules and those of crates"
                 " below it (layers.json `order`; the two handler crates are siblings)."
                 " Move the item down, pass the value in, or invert the dependency"
-                " (RFC-016 §1.3). Do not list the edge in layers.json: that list only"
-                " shrinks."
-            )
-        if stale:
-            problems.append(
-                f"edges listed in layers.json `allowed.{kind}` that no longer exist"
-                f" in {where}:\n"
-                + "\n".join("  " + _fmt(e) for e in stale)
-                + f"\n  Good: delete them from `allowed.{kind}`, so they cannot come back."
+                " (RFC-016 §1.3). A test of a lower module may not name a higher one"
+                " either: it would keep the lower crate's unit tests from building."
             )
     return problems
 
@@ -746,10 +723,7 @@ def main(argv):
         print(f"layers: the crate layering of RFC-016 is broken ({args.layers}):\n", file=sys.stderr)
         print("\n\n".join(problems), file=sys.stderr)
         return 1
-    print(
-        f"layers: ok, {len(layers.allowed['production'])} forbidden edges left in production code"
-        f" and {len(layers.allowed['tests'])} in tests only, all listed"
-    )
+    print("layers: ok, no forbidden edges in production code or in tests")
     return 0
 
 

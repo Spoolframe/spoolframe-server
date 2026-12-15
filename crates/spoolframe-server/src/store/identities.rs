@@ -178,7 +178,7 @@ impl Store {
 mod tests {
     use spoolframe_types::Role;
 
-    use super::super::tests::{TestStore, test_store};
+    use super::super::test_helpers::{TestStore, test_store};
     use super::*;
 
     const ISSUER: &str = "https://id.example.org";

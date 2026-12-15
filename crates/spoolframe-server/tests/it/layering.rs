@@ -2,14 +2,12 @@
 //! module gains a dependency that the split would have to cut again.
 //!
 //! `scripts/layers/layers.json` assigns each top-level module of `src/` to
-//! the crate it moves to, and lists the forbidden edges (a module naming
-//! one of a crate above its own, or of its sibling handler) that exist
-//! today. `scripts/layers/layers.py check` builds the module graph of the
-//! real source, production and test code apart, and fails on a forbidden
-//! edge that is not listed, and on a listed edge that is gone. So the list
-//! can only shrink: each step of the split deletes the entries it fixed,
-//! and nothing new is added meanwhile. lib.rs may only declare modules:
-//! a path through the crate root names none, so the check refuses one.
+//! the crate it moves to. `scripts/layers/layers.py check` builds the
+//! module graph of the real source, production and test code apart, and
+//! fails on any forbidden edge: a module naming one of a crate above its
+//! own, or of its sibling handler. None is left, so the crates can be cut
+//! along the assignment. lib.rs may only declare modules: a path through
+//! the crate root names none, so the check refuses one.
 //!
 //! The script is Python because it reads the source as text and has to
 //! run before any of the crates exist; `python3` is in the devenv shell.

@@ -521,12 +521,38 @@ pub fn token_for_url(resources: &[PlexResource], url: &str) -> Option<String> {
         .and_then(|r| r.access_token.clone())
 }
 
+/// Accounts for tests, here and in the modules above (RFC-016: built for
+/// the `test-support` feature too, so a crate above can use them).
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_helpers {
+    use super::{LocalUserId, PlexAccounts, PlexSite, Secrets, Store};
+
+    /// The accounts of the server whose state is in `dir`, with a
+    /// plex.tv nothing listens at.
+    pub fn accounts_at(
+        dir: &spoolframe_test_dir::TestDir,
+        store: Store,
+        owner: Option<LocalUserId>,
+    ) -> PlexAccounts {
+        PlexAccounts::new(
+            Secrets::new(dir.as_ref()),
+            store,
+            PlexSite {
+                api: "http://127.0.0.1:9".parse().unwrap(),
+                app: "http://127.0.0.1:9".parse().unwrap(),
+            },
+            owner,
+        )
+    }
+}
+
 #[cfg(test)]
 #[allow(
     clippy::disallowed_methods,
     reason = "test code: fixtures are made and checked with blocking calls"
 )]
-pub(crate) mod tests {
+mod tests {
+    use super::test_helpers::accounts_at;
     use super::*;
 
     /// The begin window is timed by the store's clock: a user at the
@@ -661,24 +687,6 @@ pub(crate) mod tests {
         let users = accounts.users().await.unwrap();
         assert_eq!(users.len(), 1);
         assert_eq!(users[0].1, None);
-    }
-
-    /// The accounts of the server whose state is in `dir`, with a
-    /// plex.tv nothing listens at.
-    pub(crate) fn accounts_at(
-        dir: &spoolframe_test_dir::TestDir,
-        store: Store,
-        owner: Option<LocalUserId>,
-    ) -> PlexAccounts {
-        PlexAccounts::new(
-            Secrets::new(dir.as_ref()),
-            store,
-            PlexSite {
-                api: "http://127.0.0.1:9".parse().unwrap(),
-                app: "http://127.0.0.1:9".parse().unwrap(),
-            },
-            owner,
-        )
     }
 
     /// A link kept as nothing, or with no token, is unreadable too: never

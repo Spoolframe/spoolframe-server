@@ -1377,7 +1377,7 @@ pub(super) mod tests {
     };
 
     use super::super::federation::NewPeer;
-    use super::super::tests::{TestStore, test_store};
+    use super::super::test_helpers::{TestStore, test_store};
     use super::*;
 
     pub(in crate::store) const ORIGIN: &str = "aaaaaaaaaaaaaaaa";

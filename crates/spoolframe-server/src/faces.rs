@@ -574,8 +574,8 @@ mod tests {
         ArtworkId::new(Namespace::Plex, format!("/library/metadata/{n}/art/1")).unwrap()
     }
 
-    async fn faces(test: &str) -> (Faces, crate::store::tests::TestStore) {
-        let store = crate::store::tests::test_store(test).await;
+    async fn faces(test: &str) -> (Faces, crate::store::test_helpers::TestStore) {
+        let store = crate::store::test_helpers::test_store(test).await;
         let faces = Faces::new((*store).clone(), Arc::new(Semaphore::new(2))).unwrap();
         (faces, store)
     }
@@ -726,7 +726,7 @@ mod tests {
             asked: Mutex::default(),
         });
         let tmp = spoolframe_test_dir::TestDir::new("spoolframe-faces-sweep").await;
-        let store = crate::store::tests::test_store("faces-sweep").await;
+        let store = crate::store::test_helpers::test_store("faces-sweep").await;
         let tiers = crate::hybrid::Tiers {
             memory: 1 << 20,
             disk: 1 << 20,

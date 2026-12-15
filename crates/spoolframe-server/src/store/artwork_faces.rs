@@ -46,7 +46,7 @@ impl Store {
 mod tests {
     use spoolframe_types::Namespace;
 
-    use super::super::tests::test_store;
+    use super::super::test_helpers::test_store;
     use super::*;
 
     fn id(n: u32) -> ArtworkId {

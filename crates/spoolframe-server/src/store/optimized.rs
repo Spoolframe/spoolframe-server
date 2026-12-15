@@ -1289,7 +1289,7 @@ async fn outdate_profile_copies(
     reason = "test code: fixtures are made and checked with blocking calls"
 )]
 mod tests {
-    use super::super::tests::{TestStore, test_store};
+    use super::super::test_helpers::{TestStore, test_store};
     use super::*;
 
     fn mobile() -> Profile {
@@ -1414,12 +1414,12 @@ mod tests {
         /// The store, migrated, with the directory it lives in.
         async fn open(self) -> TestStore {
             self.0.close().await;
-            super::super::tests::open_in(self.1).await
+            super::super::test_helpers::open_in(self.1).await
         }
     }
 
     async fn before_migration(test: &str, version: i64) -> Before {
-        let dir = super::super::tests::state_dir(test).await;
+        let dir = super::super::test_helpers::state_dir(test).await;
         let options = sqlx::sqlite::SqliteConnectOptions::new()
             .filename(dir.as_ref().join(super::super::DB_FILE))
             .create_if_missing(true)
@@ -1429,7 +1429,7 @@ mod tests {
             .connect_with(options)
             .await
             .unwrap();
-        let mut before = sqlx::migrate!("./migrations");
+        let mut before = crate::store::migrator();
         before.migrations = before
             .iter()
             .filter(|m| m.version < version)
@@ -2064,7 +2064,7 @@ mod tests {
     /// and the pool removes their files at its next start.
     #[tokio::test]
     async fn the_migration_drops_whole_file_copies() {
-        let dir = super::super::tests::state_dir("optimized-whole-files-dropped").await;
+        let dir = super::super::test_helpers::state_dir("optimized-whole-files-dropped").await;
         let options = sqlx::sqlite::SqliteConnectOptions::new()
             .filename(dir.as_ref().join(super::super::DB_FILE))
             .create_if_missing(true)
@@ -2074,7 +2074,7 @@ mod tests {
             .connect_with(options)
             .await
             .unwrap();
-        let mut before = sqlx::migrate!("./migrations");
+        let mut before = crate::store::migrator();
         before.migrations = before
             .iter()
             .filter(|m| m.version < 39)

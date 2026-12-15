@@ -890,9 +890,19 @@ fn internal(e: impl std::fmt::Display) -> ErrorObjectOwned {
     )
 }
 
-impl From<LoginError> for ErrorObjectOwned {
-    fn from(e: LoginError) -> Self {
-        match e {
+/// An error of a module below the admin API, as the API answers it.
+///
+/// A trait of the admin's own rather than `From`: neither these errors nor
+/// jsonrpsee's `ErrorObjectOwned` belong to the admin, and once the modules
+/// that own the errors are crates of their own (RFC-016), `From` between
+/// them would be an orphan impl. So each `?` on one says `.map_err(IntoRpc::into_rpc)`.
+pub(crate) trait IntoRpc {
+    fn into_rpc(self) -> ErrorObjectOwned;
+}
+
+impl IntoRpc for LoginError {
+    fn into_rpc(self) -> ErrorObjectOwned {
+        match self {
             LoginError::InvalidCredentials => {
                 error(error_code::INVALID_CREDENTIALS, "invalid credentials")
             }
@@ -906,11 +916,11 @@ impl From<LoginError> for ErrorObjectOwned {
     }
 }
 
-impl From<InviteError> for ErrorObjectOwned {
-    fn from(e: InviteError) -> Self {
-        match e {
-            InviteError::NotYet(_) => error(error_code::INVALID_INPUT, e.to_string()),
-            InviteError::NoSuchInvite(_) => error(error_code::NO_SUCH_INVITE, e.to_string()),
+impl IntoRpc for InviteError {
+    fn into_rpc(self) -> ErrorObjectOwned {
+        match self {
+            InviteError::NotYet(_) => error(error_code::INVALID_INPUT, self.to_string()),
+            InviteError::NoSuchInvite(_) => error(error_code::NO_SUCH_INVITE, self.to_string()),
             InviteError::Store(e) => internal(e),
         }
     }
@@ -931,53 +941,57 @@ fn invite_entry(record: crate::store::invites::InviteRecord) -> InviteEntry {
     }
 }
 
-impl From<UserError> for ErrorObjectOwned {
-    fn from(e: UserError) -> Self {
-        match &e {
-            UserError::Exists(_) => error(error_code::USER_EXISTS, e.to_string()),
-            UserError::NoSuchUser(_) => error(error_code::NO_SUCH_USER, e.to_string()),
+impl IntoRpc for UserError {
+    fn into_rpc(self) -> ErrorObjectOwned {
+        match &self {
+            UserError::Exists(_) => error(error_code::USER_EXISTS, self.to_string()),
+            UserError::NoSuchUser(_) => error(error_code::NO_SUCH_USER, self.to_string()),
             UserError::InvalidUsername(_) | UserError::InvalidDisplayName => {
-                error(error_code::INVALID_INPUT, e.to_string())
+                error(error_code::INVALID_INPUT, self.to_string())
             }
-            UserError::AlreadySetUp => error(error_code::ALREADY_SET_UP, e.to_string()),
+            UserError::AlreadySetUp => error(error_code::ALREADY_SET_UP, self.to_string()),
             UserError::LastAdmin(_) | UserError::LastPasswordAdmin(_) => {
-                error(error_code::LAST_ADMIN, e.to_string())
+                error(error_code::LAST_ADMIN, self.to_string())
             }
-            UserError::LastSignInMethod(_) => error(error_code::LAST_SIGN_IN_METHOD, e.to_string()),
-            UserError::NoPassword(_) => error(error_code::INVALID_INPUT, e.to_string()),
-            UserError::Store(_) => internal(e),
+            UserError::LastSignInMethod(_) => {
+                error(error_code::LAST_SIGN_IN_METHOD, self.to_string())
+            }
+            UserError::NoPassword(_) => error(error_code::INVALID_INPUT, self.to_string()),
+            UserError::Store(_) => internal(self),
         }
     }
 }
 
-impl From<PasswordError> for ErrorObjectOwned {
-    fn from(e: PasswordError) -> Self {
-        match e {
-            PasswordError::TooShort => error(error_code::INVALID_INPUT, e.to_string()),
-            PasswordError::Hash(_) => internal(e),
+impl IntoRpc for PasswordError {
+    fn into_rpc(self) -> ErrorObjectOwned {
+        match self {
+            PasswordError::TooShort => error(error_code::INVALID_INPUT, self.to_string()),
+            PasswordError::Hash(_) => internal(self),
         }
     }
 }
 
-impl From<PasskeyError> for ErrorObjectOwned {
-    fn from(e: PasskeyError) -> Self {
-        match &e {
-            PasskeyError::NoSuchPasskey => error(error_code::NO_SUCH_PASSKEY, e.to_string()),
+impl IntoRpc for PasskeyError {
+    fn into_rpc(self) -> ErrorObjectOwned {
+        match &self {
+            PasskeyError::NoSuchPasskey => error(error_code::NO_SUCH_PASSKEY, self.to_string()),
             PasskeyError::Exists | PasskeyError::InvalidName => {
-                error(error_code::INVALID_INPUT, e.to_string())
+                error(error_code::INVALID_INPUT, self.to_string())
             }
-            PasskeyError::LastSignInMethod => error(error_code::LAST_SIGN_IN_METHOD, e.to_string()),
-            PasskeyError::Store(_) => internal(e),
+            PasskeyError::LastSignInMethod => {
+                error(error_code::LAST_SIGN_IN_METHOD, self.to_string())
+            }
+            PasskeyError::Store(_) => internal(self),
         }
     }
 }
 
-impl From<SignInError> for ErrorObjectOwned {
-    fn from(e: SignInError) -> Self {
-        match e {
-            SignInError::Refused => error(error_code::PASSKEY_REFUSED, e.to_string()),
+impl IntoRpc for SignInError {
+    fn into_rpc(self) -> ErrorObjectOwned {
+        match self {
+            SignInError::Refused => error(error_code::PASSKEY_REFUSED, self.to_string()),
             SignInError::RateLimited { retry_after } => {
-                LoginError::RateLimited { retry_after }.into()
+                LoginError::RateLimited { retry_after }.into_rpc()
             }
             SignInError::Unavailable(why) => error(error_code::NOT_CONFIGURED, why),
             SignInError::Internal(e) => internal(e),
@@ -985,14 +999,14 @@ impl From<SignInError> for ErrorObjectOwned {
     }
 }
 
-impl From<CeremonyError> for ErrorObjectOwned {
-    fn from(e: CeremonyError) -> Self {
-        match e {
+impl IntoRpc for CeremonyError {
+    fn into_rpc(self) -> ErrorObjectOwned {
+        match self {
             CeremonyError::Unavailable(why) => error(error_code::NOT_CONFIGURED, why),
             CeremonyError::NoCeremony | CeremonyError::Refused(_) => {
-                error(error_code::INVALID_INPUT, e.to_string())
+                error(error_code::INVALID_INPUT, self.to_string())
             }
-            CeremonyError::Passkey(e) => e.into(),
+            CeremonyError::Passkey(e) => e.into_rpc(),
             CeremonyError::Internal(e) => internal(e),
         }
     }
@@ -1107,7 +1121,8 @@ impl AdminApi {
             .auth
             .store()
             .list_users()
-            .await?
+            .await
+            .map_err(IntoRpc::into_rpc)?
             .into_iter()
             .map(|u| self.info(u))
             .collect())
@@ -1117,7 +1132,12 @@ impl AdminApi {
     pub(crate) async fn disable(&self, username: &str) -> RpcResult<u64> {
         let user = self.record(username).await?;
         let told = self.auth.profile_ticket(user.id);
-        let revoked = self.auth.store().disable_user(username).await?;
+        let revoked = self
+            .auth
+            .store()
+            .disable_user(username)
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         told.tell(ProfileNews::Removed {
             user: user.id,
             device: None,
@@ -1353,7 +1373,13 @@ impl AdminApi {
         if self.setup_code.is_none() {
             return Ok(false);
         }
-        Ok(self.auth.store().user_count().await? == 0)
+        Ok(self
+            .auth
+            .store()
+            .user_count()
+            .await
+            .map_err(IntoRpc::into_rpc)?
+            == 0)
     }
 
     /// Whether `given` is the setup code, while setup can be done at all;
@@ -1374,7 +1400,7 @@ impl AdminApi {
     /// right, counted as every guess is, about a code that opens nothing.
     fn setup_code(&self, ext: &Extensions, given: &str) -> RpcResult<()> {
         let Some(code) = &self.setup_code else {
-            return Err(UserError::AlreadySetUp.into());
+            return Err(UserError::AlreadySetUp.into_rpc());
         };
         let source = source(ext)?;
         let what = format!("setup@{}", source.as_deref().unwrap_or_default());
@@ -1382,7 +1408,8 @@ impl AdminApi {
         let guess = self
             .auth
             .guess(what, source)
-            .map_err(|retry_after| LoginError::RateLimited { retry_after })?;
+            .map_err(|retry_after| LoginError::RateLimited { retry_after })
+            .map_err(IntoRpc::into_rpc)?;
         if !code.matches(given) {
             return Err(error(
                 error_code::INVALID_SETUP_CODE,
@@ -1649,7 +1676,8 @@ impl AdminApi {
         let guess = self
             .auth
             .guess(what, from)
-            .map_err(|retry_after| LoginError::RateLimited { retry_after })?;
+            .map_err(|retry_after| LoginError::RateLimited { retry_after })
+            .map_err(IntoRpc::into_rpc)?;
         match spoolframe_protocol::device_sign_in::normalize(typed) {
             Some(code) => Ok((code, guess)),
             None => Err(wrong_sign_in_code()),
@@ -1661,7 +1689,8 @@ impl AdminApi {
         self.auth
             .store()
             .user_by_id(user.user)
-            .await?
+            .await
+            .map_err(IntoRpc::into_rpc)?
             .ok_or_else(|| error(error_code::UNAUTHENTICATED, "session is not valid"))
     }
 
@@ -1724,13 +1753,14 @@ impl AdminApi {
     }
 
     async fn user_info(&self, username: &str) -> RpcResult<UserInfo> {
-        let name = normalize_username(username)?;
+        let name = normalize_username(username).map_err(IntoRpc::into_rpc)?;
         self.auth
             .store()
             .user_by_name(&name)
-            .await?
+            .await
+            .map_err(IntoRpc::into_rpc)?
             .map(|u| self.info(u))
-            .ok_or_else(|| UserError::NoSuchUser(name).into())
+            .ok_or_else(|| UserError::NoSuchUser(name).into_rpc())
     }
 }
 
@@ -1765,41 +1795,41 @@ impl From<LibraryError> for ErrorObjectOwned {
     }
 }
 
-impl From<LinkError> for ErrorObjectOwned {
-    fn from(e: LinkError) -> Self {
-        match &e {
-            LinkError::NotYourPin => error(error_code::INVALID_INPUT, e.to_string()),
+impl IntoRpc for LinkError {
+    fn into_rpc(self) -> ErrorObjectOwned {
+        match &self {
+            LinkError::NotYourPin => error(error_code::INVALID_INPUT, self.to_string()),
             LinkError::TooMany { retry_after } => LoginError::RateLimited {
                 retry_after: *retry_after,
             }
-            .into(),
-            LinkError::ByConfig => error(error_code::NOT_CONFIGURED, e.to_string()),
-            LinkError::PlexTv(_) => error(error_code::UNAVAILABLE, e.to_string()),
-            LinkError::Io(_) | LinkError::Users(_) | LinkError::Store(_) => internal(e),
+            .into_rpc(),
+            LinkError::ByConfig => error(error_code::NOT_CONFIGURED, self.to_string()),
+            LinkError::PlexTv(_) => error(error_code::UNAVAILABLE, self.to_string()),
+            LinkError::Io(_) | LinkError::Users(_) | LinkError::Store(_) => internal(self),
         }
     }
 }
 
-impl From<IdentityError> for ErrorObjectOwned {
-    fn from(e: IdentityError) -> Self {
-        match &e {
-            IdentityError::NoSuchLink => error(error_code::NO_SUCH_LINK, e.to_string()),
+impl IntoRpc for IdentityError {
+    fn into_rpc(self) -> ErrorObjectOwned {
+        match &self {
+            IdentityError::NoSuchLink => error(error_code::NO_SUCH_LINK, self.to_string()),
             IdentityError::LinkedToAnother | IdentityError::ProviderLinked => {
-                error(error_code::LINK_REFUSED, e.to_string())
+                error(error_code::LINK_REFUSED, self.to_string())
             }
             IdentityError::LastSignInMethod => {
-                error(error_code::LAST_SIGN_IN_METHOD, e.to_string())
+                error(error_code::LAST_SIGN_IN_METHOD, self.to_string())
             }
-            IdentityError::Store(_) => internal(e),
+            IdentityError::Store(_) => internal(self),
         }
     }
 }
 
-impl From<OidcError> for ErrorObjectOwned {
-    fn from(e: OidcError) -> Self {
-        match &e {
+impl IntoRpc for OidcError {
+    fn into_rpc(self) -> ErrorObjectOwned {
+        match &self {
             OidcError::NoSuchProvider(_) | OidcError::NotConfigured(_) => {
-                error(error_code::NOT_CONFIGURED, e.to_string())
+                error(error_code::NOT_CONFIGURED, self.to_string())
             }
             OidcError::Unavailable { provider, .. } => error(
                 error_code::UNAVAILABLE,
@@ -1807,9 +1837,9 @@ impl From<OidcError> for ErrorObjectOwned {
                     "{provider} can't be reached right now. Sign in another way, or try again later."
                 ),
             ),
-            OidcError::Busy => error(error_code::UNAVAILABLE, e.to_string()),
+            OidcError::Busy => error(error_code::UNAVAILABLE, self.to_string()),
             OidcError::NoFlow | OidcError::Refused { .. } => {
-                error(error_code::INVALID_INPUT, e.to_string())
+                error(error_code::INVALID_INPUT, self.to_string())
             }
         }
     }
@@ -1861,22 +1891,22 @@ fn failed(page: &str, e: &OidcError) -> SsoOutcome {
     }
 }
 
-impl From<TrustError> for ErrorObjectOwned {
-    fn from(e: TrustError) -> Self {
-        match e {
-            TrustError::NoSuchDevice => error(error_code::NO_SUCH_DEVICE, e.to_string()),
-            TrustError::AutoLoginUntrusted => error(error_code::INVALID_INPUT, e.to_string()),
-            TrustError::Store(_) => internal(e),
+impl IntoRpc for TrustError {
+    fn into_rpc(self) -> ErrorObjectOwned {
+        match self {
+            TrustError::NoSuchDevice => error(error_code::NO_SUCH_DEVICE, self.to_string()),
+            TrustError::AutoLoginUntrusted => error(error_code::INVALID_INPUT, self.to_string()),
+            TrustError::Store(_) => internal(self),
         }
     }
 }
 
-impl From<PinError> for ErrorObjectOwned {
-    fn from(e: PinError) -> Self {
-        match &e {
-            PinError::NoPin => error(error_code::INVALID_INPUT, e.to_string()),
-            PinError::NoSuchDevice => error(error_code::NO_SUCH_DEVICE, e.to_string()),
-            PinError::Store(_) => internal(e),
+impl IntoRpc for PinError {
+    fn into_rpc(self) -> ErrorObjectOwned {
+        match &self {
+            PinError::NoPin => error(error_code::INVALID_INPUT, self.to_string()),
+            PinError::NoSuchDevice => error(error_code::NO_SUCH_DEVICE, self.to_string()),
+            PinError::Store(_) => internal(self),
         }
     }
 }
@@ -2065,7 +2095,8 @@ impl AdminApi {
         self.auth
             .store()
             .user_by_id(user.user)
-            .await?
+            .await
+            .map_err(IntoRpc::into_rpc)?
             .ok_or_else(|| error(error_code::UNAUTHENTICATED, "session is not valid"))
     }
 
@@ -2142,10 +2173,10 @@ impl AdminApi {
             }
         };
         let source = source(ext)?;
-        Ok(self
-            .oidc
+        self.oidc
             .begin(provider, purpose, source.as_deref())
-            .await?)
+            .await
+            .map_err(IntoRpc::into_rpc)
     }
 
     /// The provider's callback: `code` (or, without, its `error`) for
@@ -2224,7 +2255,7 @@ impl AdminApi {
                     );
                     return Ok(back(page, "unlinked", Some(provider)));
                 };
-                let Some(record) = store.user_by_id(user).await? else {
+                let Some(record) = store.user_by_id(user).await.map_err(IntoRpc::into_rpc)? else {
                     return Ok(back(page, "failed", Some(provider)));
                 };
                 if record.disabled_at.is_some() {
@@ -2275,7 +2306,7 @@ impl AdminApi {
                     Err(IdentityError::ProviderLinked) => {
                         Ok(back("/profile", "already", Some(provider)))
                     }
-                    Err(e) => Err(e.into()),
+                    Err(e) => Err(e.into_rpc()),
                 }
             }
             Purpose::Confirm { user, session } => {
@@ -2352,12 +2383,13 @@ impl AdminApi {
 
     /// The account called `username`.
     async fn record(&self, username: &str) -> RpcResult<UserRecord> {
-        let name = normalize_username(username)?;
+        let name = normalize_username(username).map_err(IntoRpc::into_rpc)?;
         self.auth
             .store()
             .user_by_name(&name)
-            .await?
-            .ok_or_else(|| UserError::NoSuchUser(name).into())
+            .await
+            .map_err(IntoRpc::into_rpc)?
+            .ok_or_else(|| UserError::NoSuchUser(name).into_rpc())
     }
 }
 
@@ -2460,8 +2492,9 @@ impl MeApiServer for AdminApi {
                 // never makes trust (P4-01).
                 false,
             )
-            .await?;
-        let username = normalize_username(&credentials.username)?;
+            .await
+            .map_err(IntoRpc::into_rpc)?;
+        let username = normalize_username(&credentials.username).map_err(IntoRpc::into_rpc)?;
         tracing::info!(
             username = %username,
             peer = ?ext.get::<Peer>().and_then(|p| p.0),
@@ -2478,7 +2511,10 @@ impl MeApiServer for AdminApi {
 
     async fn passkey_login_begin(&self, ext: &Extensions) -> RpcResult<PasskeyChallenge> {
         let source = source(ext)?;
-        let (ceremony, options) = self.passkeys.begin_sign_in(source.as_deref())?;
+        let (ceremony, options) = self
+            .passkeys
+            .begin_sign_in(source.as_deref())
+            .map_err(IntoRpc::into_rpc)?;
         Ok(PasskeyChallenge {
             ceremony,
             options: serde_json::to_value(options).map_err(internal)?,
@@ -2501,7 +2537,8 @@ impl MeApiServer for AdminApi {
         let user = self
             .passkeys
             .finish_sign_in(&self.auth, &ceremony, &signed, source.as_deref())
-            .await?;
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         let token = self
             .auth
             .open_api_session(user.id, SignedInWith::Passkey)
@@ -2531,7 +2568,12 @@ impl MeApiServer for AdminApi {
 
     async fn who_am_i(&self, ext: &Extensions) -> RpcResult<UserInfo> {
         let (_, user) = self.any_caller(ext).await?;
-        let record = self.auth.store().user_by_id(user.user).await?;
+        let record = self
+            .auth
+            .store()
+            .user_by_id(user.user)
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         record
             .map(|u| self.info(u))
             .ok_or_else(|| error(error_code::UNAUTHENTICATED, "session is not valid"))
@@ -2545,7 +2587,8 @@ impl MeApiServer for AdminApi {
             let source = source(ext)?;
             self.auth
                 .check_password(&me.username, &change.current_password, source.as_deref())
-                .await?;
+                .await
+                .map_err(IntoRpc::into_rpc)?;
             if change.new_password == change.current_password {
                 return Err(error(
                     error_code::INVALID_INPUT,
@@ -2557,14 +2600,17 @@ impl MeApiServer for AdminApi {
             // a recent sign-in does, as for adding a passkey.
             recent(&user, self.auth.store().now())?;
         }
-        let phc = hash_password(&change.new_password).await?;
+        let phc = hash_password(&change.new_password)
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         // Every other session of theirs ends, on the web and on devices.
         let keep = session;
         let revoked = self
             .auth
             .store()
             .set_password(&me.username, &phc, Some(&keep))
-            .await?;
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         tracing::info!(
             username = %me.username,
             revoked,
@@ -2595,7 +2641,7 @@ impl MeApiServer for AdminApi {
         let Some(digits) = pin_digits(&pin) else {
             return Err(error(error_code::INVALID_INPUT, "a PIN is 4 to 8 digits"));
         };
-        let phc = hash_pin(&pin).await?;
+        let phc = hash_pin(&pin).await.map_err(IntoRpc::into_rpc)?;
         let told = self.auth.profile_ticket(me.id);
         self.auth
             .store()
@@ -2658,7 +2704,8 @@ impl MeApiServer for AdminApi {
         self.auth
             .store()
             .set_pin_required(user.user, &endpoint_id, required)
-            .await?;
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         // That device alone, as for `admin.userSetPinRequired`.
         told.tell(ProfileNews::PinChanged {
             user: user.user,
@@ -2683,7 +2730,8 @@ impl MeApiServer for AdminApi {
             .auth
             .store()
             .set_device_trust(user.user, &endpoint_id, trusted, auto_login)
-            .await?;
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         tracing::info!(
             user = %user.user,
             endpoint_id,
@@ -2704,7 +2752,8 @@ impl MeApiServer for AdminApi {
             .auth
             .store()
             .delete_device(user.user, &endpoint_id)
-            .await?;
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         told.tell(ProfileNews::Removed {
             user: user.user,
             device: Some(endpoint_id.clone()),
@@ -2720,7 +2769,8 @@ impl MeApiServer for AdminApi {
         let source = source(ext)?;
         self.auth
             .check_password(&me.username, &password, source.as_deref())
-            .await?;
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         self.auth
             .store()
             .confirm_session(&session)
@@ -2834,14 +2884,15 @@ impl MeApiServer for AdminApi {
         let signer = self
             .passkeys
             .finish_sign_in(&self.auth, &ceremony, &signed, source.as_deref())
-            .await?;
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         if signer.id != user.user {
             tracing::warn!(
                 user = %user.user,
                 passkey_of = %signer.username,
                 "a passkey of another user's was offered as a confirmation"
             );
-            return Err(SignInError::Refused.into());
+            return Err(SignInError::Refused.into_rpc());
         }
         self.auth
             .store()
@@ -2852,7 +2903,7 @@ impl MeApiServer for AdminApi {
 
     async fn passkey_host(&self, ext: &Extensions) -> RpcResult<PasskeyHost> {
         self.caller(ext).await?;
-        let (rp_id, origin) = self.passkeys.host()?;
+        let (rp_id, origin) = self.passkeys.host().map_err(IntoRpc::into_rpc)?;
         Ok(PasskeyHost {
             rp_id: rp_id.to_owned(),
             origin: origin.to_owned(),
@@ -2870,7 +2921,8 @@ impl MeApiServer for AdminApi {
         let options = self
             .passkeys
             .begin_registration(self.auth.store(), &session, &me)
-            .await?;
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         serde_json::to_value(options).map_err(internal)
     }
 
@@ -2891,7 +2943,8 @@ impl MeApiServer for AdminApi {
         let record = self
             .passkeys
             .finish_registration(self.auth.store(), &session, &me, &name, &made)
-            .await?;
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         Ok(self.passkey_entry(record))
     }
 
@@ -2901,7 +2954,8 @@ impl MeApiServer for AdminApi {
             .auth
             .store()
             .rename_passkey(user.user, &id, &name)
-            .await?)
+            .await
+            .map_err(IntoRpc::into_rpc)?)
     }
 
     async fn password_remove(&self, ext: &Extensions) -> RpcResult<()> {
@@ -2913,14 +2967,19 @@ impl MeApiServer for AdminApi {
             .auth
             .store()
             .remove_password(&me.username, Some(&keep))
-            .await?;
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         tracing::info!(username = %me.username, revoked, "password removed by its user");
         Ok(())
     }
 
     async fn passkey_remove(&self, ext: &Extensions, id: String) -> RpcResult<()> {
         let (_, user) = self.recently_signed_in(ext).await?;
-        self.auth.store().remove_passkey(user.user, &id).await?;
+        self.auth
+            .store()
+            .remove_passkey(user.user, &id)
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         tracing::info!(user = %user.user, "passkey removed by its user");
         Ok(())
     }
@@ -2935,7 +2994,8 @@ impl MeApiServer for AdminApi {
         self.auth
             .store()
             .unlink_identity(user.user, &issuer)
-            .await?;
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         tracing::info!(user = %user.user, provider = ?self.oidc.provider_of(&issuer), "sign-in provider account unlinked by its user");
         Ok(())
     }
@@ -2957,7 +3017,8 @@ impl MeApiServer for AdminApi {
         let pin = self
             .accounts()?
             .begin(user.user, plex_forward(ext).as_deref())
-            .await?;
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         Ok(PlexPin {
             id: pin.id,
             auth_url: pin.auth_url,
@@ -2967,16 +3028,26 @@ impl MeApiServer for AdminApi {
 
     async fn plex_link_check(&self, ext: &Extensions, id: u64) -> RpcResult<PlexLinkState> {
         let (_, user) = self.caller(ext).await?;
-        Ok(match self.accounts()?.check(user.user, id).await? {
-            Linking::Waiting => PlexLinkState::Waiting,
-            Linking::Expired => PlexLinkState::Expired,
-            Linking::Linked(link) => PlexLinkState::Linked { link: link.shown() },
-        })
+        Ok(
+            match self
+                .accounts()?
+                .check(user.user, id)
+                .await
+                .map_err(IntoRpc::into_rpc)?
+            {
+                Linking::Waiting => PlexLinkState::Waiting,
+                Linking::Expired => PlexLinkState::Expired,
+                Linking::Linked(link) => PlexLinkState::Linked { link: link.shown() },
+            },
+        )
     }
 
     async fn plex_unlink(&self, ext: &Extensions) -> RpcResult<()> {
         let me = self.me(ext).await?;
-        self.accounts()?.unlink(me.id, &me.username).await?;
+        self.accounts()?
+            .unlink(me.id, &me.username)
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         Ok(())
     }
 
@@ -3027,7 +3098,8 @@ impl MeApiServer for AdminApi {
         self.auth
             .store()
             .set_display_name(user.user, display_name.as_deref())
-            .await?;
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         Ok(self.info(self.account(user).await?))
     }
 
@@ -3315,12 +3387,15 @@ impl MeApiServer for AdminApi {
 impl AdminApiServer for AdminApi {
     async fn setup(&self, ext: &Extensions, request: SetupRequest) -> RpcResult<LoggedIn> {
         self.setup_code(ext, &request.code)?;
-        let phc = hash_password(&request.password).await?;
+        let phc = hash_password(&request.password)
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         let user = self
             .auth
             .store()
             .add_first_admin(&request.username, &phc)
-            .await?;
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         let token = self
             .auth
             .open_api_session(user, SignedInWith::Password)
@@ -3329,7 +3404,7 @@ impl AdminApiServer for AdminApi {
         tracing::info!(username = %request.username, "first admin created");
         Ok(LoggedIn {
             token: token.0,
-            username: normalize_username(&request.username)?,
+            username: normalize_username(&request.username).map_err(IntoRpc::into_rpc)?,
             role: Role::Admin,
             password_change_required: false,
         })
@@ -3344,10 +3419,13 @@ impl AdminApiServer for AdminApi {
         // Refused now rather than after the browser's prompt: a passkey
         // made for nothing stays on the device.
         if !self.setup_open().await? {
-            return Err(UserError::AlreadySetUp.into());
+            return Err(UserError::AlreadySetUp.into_rpc());
         }
-        let username = normalize_username(&request.username)?;
-        let (ceremony, options) = self.passkeys.begin_setup(&username)?;
+        let username = normalize_username(&request.username).map_err(IntoRpc::into_rpc)?;
+        let (ceremony, options) = self
+            .passkeys
+            .begin_setup(&username)
+            .map_err(IntoRpc::into_rpc)?;
         Ok(PasskeyChallenge {
             ceremony,
             options: serde_json::to_value(options).map_err(internal)?,
@@ -3368,8 +3446,11 @@ impl AdminApiServer for AdminApi {
             )
         })?;
         // Before the request is used up: a name can be typed again.
-        let name = passkey_name(&request.name)?;
-        let passkey = self.passkeys.finish_setup(&request.ceremony, &made)?;
+        let name = passkey_name(&request.name).map_err(IntoRpc::into_rpc)?;
+        let passkey = self
+            .passkeys
+            .finish_setup(&request.ceremony, &made)
+            .map_err(IntoRpc::into_rpc)?;
         let user = self
             .auth
             .store()
@@ -3383,7 +3464,8 @@ impl AdminApiServer for AdminApi {
                     rp_id: &passkey.rp_id,
                 },
             )
-            .await?;
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         let token = self
             .auth
             .open_api_session(user, SignedInWith::Passkey)
@@ -3416,7 +3498,9 @@ impl AdminApiServer for AdminApi {
         if user.role == Role::Unknown {
             return Err(error(error_code::INVALID_INPUT, "use admin or consumer"));
         }
-        let phc = hash_password(&user.password).await?;
+        let phc = hash_password(&user.password)
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         self.auth
             .store()
             .add_user(
@@ -3425,14 +3509,17 @@ impl AdminApiServer for AdminApi {
                 &phc,
                 user.role,
             )
-            .await?;
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         tracing::info!(username = %user.username, role = %user.role, "user added");
         self.user_info(&user.username).await
     }
 
     async fn user_set_password(&self, ext: &Extensions, credentials: Credentials) -> RpcResult<()> {
         let (session, _) = self.recent_admin_session(ext).await?;
-        let phc = hash_password(&credentials.password).await?;
+        let phc = hash_password(&credentials.password)
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         // Every session of theirs ends; the admin's own is kept, which is
         // one of theirs only when they reset their own password.
         let keep = session;
@@ -3440,7 +3527,8 @@ impl AdminApiServer for AdminApi {
             .auth
             .store()
             .set_password(&credentials.username, &phc, Some(&keep))
-            .await?;
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         tracing::info!(username = %credentials.username, revoked, "password set by an admin");
         Ok(())
     }
@@ -3452,20 +3540,21 @@ impl AdminApiServer for AdminApi {
     ) -> RpcResult<OneTimePassword> {
         let admin = self.recent_admin(ext).await?;
         let by = self.account(admin).await?;
-        if normalize_username(&username)? == by.username {
+        if normalize_username(&username).map_err(IntoRpc::into_rpc)? == by.username {
             return Err(error(
                 error_code::INVALID_INPUT,
                 "change your own password in My profile",
             ));
         }
         let password = crate::auth::one_time_password();
-        let phc = hash_password(&password).await?;
+        let phc = hash_password(&password).await.map_err(IntoRpc::into_rpc)?;
         let expires_at = self.auth.store().now() + crate::auth::ONE_TIME_PASSWORD.as_secs() as i64;
         let reset = self
             .auth
             .store()
             .reset_password(&username, &phc, expires_at)
-            .await?;
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         tracing::info!(
             %username,
             by = %by.username,
@@ -3495,7 +3584,11 @@ impl AdminApiServer for AdminApi {
         if role == Role::Unknown {
             return Err(error(error_code::INVALID_INPUT, "use admin or consumer"));
         }
-        self.auth.store().set_role(&username, role).await?;
+        self.auth
+            .store()
+            .set_role(&username, role)
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         tracing::info!(%username, %role, "role changed");
         self.user_info(&username).await
     }
@@ -3507,7 +3600,12 @@ impl AdminApiServer for AdminApi {
 
     async fn user_enable(&self, ext: &Extensions, username: String) -> RpcResult<()> {
         self.admin(ext).await?;
-        Ok(self.auth.store().enable_user(&username).await?)
+        Ok(self
+            .auth
+            .store()
+            .enable_user(&username)
+            .await
+            .map_err(IntoRpc::into_rpc)?)
     }
 
     async fn user_delete(&self, ext: &Extensions, username: String) -> RpcResult<()> {
@@ -3524,12 +3622,18 @@ impl AdminApiServer for AdminApi {
         self.auth
             .store()
             .check_admin_kept(user.id, &user.username)
-            .await?;
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         let told = self.auth.profile_ticket(user.id);
         // Their playlists go in the same transaction, so a delete refused
         // or failed leaves every one; whoever saw one is told once it is
         // done.
-        let deleted = self.auth.store().delete_user(&username).await?;
+        let deleted = self
+            .auth
+            .store()
+            .delete_user(&username)
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         told.tell(ProfileNews::Removed {
             user: deleted.id,
             device: None,
@@ -3616,7 +3720,8 @@ impl AdminApiServer for AdminApi {
         self.auth
             .store()
             .set_pin_required(user.id, &endpoint_id, required)
-            .await?;
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         // That device relocks, or stops asking, now; their others are as
         // they were.
         told.tell(ProfileNews::PinChanged {
@@ -3643,7 +3748,8 @@ impl AdminApiServer for AdminApi {
             .auth
             .store()
             .set_device_trust(user.id, &endpoint_id, trusted, auto_login)
-            .await?;
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         tracing::info!(
             %username,
             endpoint_id,
@@ -3668,7 +3774,8 @@ impl AdminApiServer for AdminApi {
             .auth
             .store()
             .delete_device(user.id, &endpoint_id)
-            .await?;
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         told.tell(ProfileNews::Removed {
             user: user.id,
             device: Some(endpoint_id.clone()),
@@ -3715,7 +3822,8 @@ impl AdminApiServer for AdminApi {
             .auth
             .store()
             .remove_password(&username, Some(&keep))
-            .await?;
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         tracing::info!(%username, revoked, "password removed by an admin");
         Ok(())
     }
@@ -3728,7 +3836,11 @@ impl AdminApiServer for AdminApi {
     ) -> RpcResult<()> {
         self.recent_admin(ext).await?;
         let user = self.record(&username).await?;
-        self.auth.store().remove_passkey(user.id, &id).await?;
+        self.auth
+            .store()
+            .remove_passkey(user.id, &id)
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         tracing::info!(%username, "passkey removed by an admin");
         Ok(())
     }
@@ -3747,7 +3859,11 @@ impl AdminApiServer for AdminApi {
     ) -> RpcResult<()> {
         self.recent_admin(ext).await?;
         let user = self.record(&username).await?;
-        self.auth.store().unlink_identity(user.id, &issuer).await?;
+        self.auth
+            .store()
+            .unlink_identity(user.id, &issuer)
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         tracing::info!(%username, provider = ?self.oidc.provider_of(&issuer), "sign-in provider account unlinked by an admin");
         Ok(())
     }
@@ -3767,7 +3883,7 @@ impl AdminApiServer for AdminApi {
         let (settings, by) = self.settings_as_recent_admin(ext, true).await?;
         let config = settings.layers().config().map_err(internal)?;
         let Some(p) = config.auth.oidc.iter().find(|p| p.name.trim() == provider) else {
-            return Err(OidcError::NoSuchProvider(provider).into());
+            return Err(OidcError::NoSuchProvider(provider).into_rpc());
         };
         if let Some(file) = &p.client_secret_file {
             return Err(error(
@@ -4105,7 +4221,7 @@ impl AdminApiServer for AdminApi {
         }
         // Everyone linked, in turn; one who fails does not stop the rest.
         let mut reports = Vec::new();
-        for (user, link) in self.accounts()?.users().await? {
+        for (user, link) in self.accounts()?.users().await.map_err(IntoRpc::into_rpc)? {
             if link.is_none() {
                 continue;
             }
@@ -4123,7 +4239,7 @@ impl AdminApiServer for AdminApi {
 
     async fn plex_sync_overview(&self, ext: &Extensions) -> RpcResult<PlexSyncOverview> {
         self.admin(ext).await?;
-        let users = self.accounts()?.users().await?;
+        let users = self.accounts()?.users().await.map_err(IntoRpc::into_rpc)?;
         let interval = self
             .plex_sync
             .as_ref()
@@ -4148,7 +4264,10 @@ impl AdminApiServer for AdminApi {
         let by = self.admin(ext).await?;
         let by = self.account(by).await?.username;
         let user = self.record(&username).await?;
-        self.accounts()?.unlink(user.id, &by).await?;
+        self.accounts()?
+            .unlink(user.id, &by)
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         Ok(())
     }
 
@@ -4341,7 +4460,13 @@ impl AdminApiServer for AdminApi {
         let (settings, by) = self.settings_as_admin(ext).await?;
         // A first admin made with a passkey adds a password before setup
         // ends: passkeys can all be lost, and then only a shell gets in.
-        if !self.auth.store().an_admin_has_a_password().await? {
+        if !self
+            .auth
+            .store()
+            .an_admin_has_a_password()
+            .await
+            .map_err(IntoRpc::into_rpc)?
+        {
             return Err(error(
                 error_code::INVALID_INPUT,
                 "give the admin account a password before finishing: at least one admin needs one",
@@ -4433,7 +4558,7 @@ impl AdminApiServer for AdminApi {
             crate::invites::CreateError::Invalid(message) => {
                 error(error_code::INVALID_INPUT, message)
             }
-            crate::invites::CreateError::Invite(e) => e.into(),
+            crate::invites::CreateError::Invite(e) => e.into_rpc(),
         })?;
         let invite = created.invite(server);
         Ok(InviteCreated {
@@ -4452,7 +4577,11 @@ impl AdminApiServer for AdminApi {
 
     async fn invite_revoke(&self, ext: &Extensions, id: String) -> RpcResult<()> {
         self.recent_admin(ext).await?;
-        self.auth.store().revoke_invite(&id).await?;
+        self.auth
+            .store()
+            .revoke_invite(&id)
+            .await
+            .map_err(IntoRpc::into_rpc)?;
         tracing::info!(%id, "invite revoked");
         Ok(())
     }
@@ -5069,7 +5198,8 @@ impl AdminApiServer for AdminApi {
             .auth
             .store()
             .list_users()
-            .await?
+            .await
+            .map_err(IntoRpc::into_rpc)?
             .into_iter()
             .map(|u| (u.id, u.username))
             .collect();
@@ -5370,7 +5500,8 @@ impl AdminApiServer for AdminApi {
             .auth
             .store()
             .list_users()
-            .await?
+            .await
+            .map_err(IntoRpc::into_rpc)?
             .into_iter()
             .map(|u| {
                 let shown = u.display_name.clone().unwrap_or_else(|| u.username.clone());
@@ -5754,7 +5885,7 @@ impl AdminApi {
         token: &str,
     ) -> RpcResult<Vec<spoolframe_plex::account::PlexResource>> {
         if let Some(accounts) = &self.accounts {
-            return Ok(accounts.servers(token).await?);
+            return accounts.servers(token).await.map_err(IntoRpc::into_rpc);
         }
         let Some(settings) = &self.settings else {
             return Err(error(
@@ -5816,7 +5947,7 @@ impl AdminApi {
     ) -> RpcResult<()> {
         self.setup_code(ext, code)?;
         if !self.setup_open().await? {
-            return Err(UserError::AlreadySetUp.into());
+            return Err(UserError::AlreadySetUp.into_rpc());
         }
         if insecure_cookies {
             let Some(settings) = &self.settings else {
@@ -6155,7 +6286,7 @@ mod tests {
     /// The API over a store of its own, and alice's session in it: what
     /// her calls carry, and the session's key in the store.
     async fn api_with_alice(test: &str) -> (AdminApi, Extensions, String, impl Sized) {
-        let dir = crate::store::tests::state_dir(test).await;
+        let dir = crate::store::test_helpers::state_dir(test).await;
         let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
         let phc = hash_password("correct horse").await.unwrap();
         store
@@ -6231,7 +6362,7 @@ mod tests {
     #[tokio::test]
     async fn a_reload_finishes_after_the_client_that_asked_goes_away() {
         use std::time::Duration;
-        let dir = crate::store::tests::state_dir("reload-left").await;
+        let dir = crate::store::test_helpers::state_dir("reload-left").await;
         let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
         let root = store.add_first_admin("root", "phc").await.unwrap();
         let auth = Auth::new(store);
@@ -6368,7 +6499,7 @@ mod tests {
     /// with, so a first password needs a recent sign-in, as a passkey does.
     #[tokio::test]
     async fn a_first_password_is_set_only_soon_after_signing_in() {
-        let dir = crate::store::tests::state_dir("first-password").await;
+        let dir = crate::store::test_helpers::state_dir("first-password").await;
         let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
         let root = store
             .add_first_admin_with_passkey(
@@ -6418,7 +6549,7 @@ mod tests {
     /// on is enough, as for every other expiry.
     #[tokio::test]
     async fn a_sign_in_stops_being_recent_by_the_store_s_clock() {
-        let dir = crate::store::tests::state_dir("recent-by-clock").await;
+        let dir = crate::store::test_helpers::state_dir("recent-by-clock").await;
         let clock = crate::clock::Clock::default();
         let store = crate::store::Store::open(dir.as_ref())
             .await
@@ -6447,7 +6578,7 @@ mod tests {
     /// sign-in; and the last admin with a password keeps it.
     #[tokio::test]
     async fn a_password_is_removed_only_soon_after_signing_in() {
-        let dir = crate::store::tests::state_dir("remove-password-api").await;
+        let dir = crate::store::test_helpers::state_dir("remove-password-api").await;
         let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
         let root = store.add_first_admin("root", "phc").await.unwrap();
         store

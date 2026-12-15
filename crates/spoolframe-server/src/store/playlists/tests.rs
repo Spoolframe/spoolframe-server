@@ -1,5 +1,5 @@
 use super::*;
-use crate::store::tests::{TestStore, test_store};
+use crate::store::test_helpers::{TestStore, test_store};
 
 const ALICE: &str = "local:00000000-0000-0000-0000-000000000001";
 const BOB: &str = "local:00000000-0000-0000-0000-000000000002";

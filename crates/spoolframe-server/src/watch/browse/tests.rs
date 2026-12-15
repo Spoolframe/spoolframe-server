@@ -300,7 +300,7 @@ struct Harness {
 }
 
 async fn harness(test: &str) -> Harness {
-    let dir = crate::store::tests::state_dir(&format!("browse-{test}")).await;
+    let dir = crate::store::test_helpers::state_dir(&format!("browse-{test}")).await;
     let store = Store::open(dir.as_ref()).await.unwrap();
     let shelf = Arc::new(Shelf::default());
     let prober = Arc::new(Prober::new(

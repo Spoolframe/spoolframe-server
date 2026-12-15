@@ -317,7 +317,7 @@ impl Store {
 mod tests {
     use spoolframe_types::{Platform, Role};
 
-    use super::super::tests::{TestStore, test_store};
+    use super::super::test_helpers::{TestStore, test_store};
     use super::*;
     use crate::store::now;
 

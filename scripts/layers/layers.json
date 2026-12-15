@@ -2,10 +2,9 @@
   "about": [
     "RFC-016: the crates spoolframe-server's library modules move to, lowest first.",
     "A module may name modules of its own crate and of crates before it in `order`;",
-    "`siblings` may not name each other either way. `allowed` lists the forbidden",
-    "edges that exist today (`uses` is for the reader, and not checked). The list",
-    "only shrinks: tests/it/layering.rs fails on an edge not listed, and on a listed",
-    "edge that is gone. Run `python3 -I scripts/layers/layers.py report` for the picture."
+    "`siblings` may not name each other either way. No module does, in production",
+    "code or in tests: tests/it/layering.rs fails on any forbidden edge. Run",
+    "`python3 -I scripts/layers/layers.py report` for the picture."
   ],
   "order": [
     "kernel",
@@ -31,6 +30,7 @@
       "ifaddrs",
       "keyed_locks",
       "link_stats",
+      "log_ring",
       "media_sandbox",
       "meter",
       "principal",
@@ -143,27 +143,5 @@
       "alpn-client1",
       "http-playback"
     ]
-  ],
-  "allowed": {
-    "production": [
-    ],
-    "tests": [
-      {
-        "edge": "store -> subtitles",
-        "uses": "Type OcrMode"
-      },
-      {
-        "edge": "transcode -> logs",
-        "uses": "Type LogRing, Type RingLayer"
-      },
-      {
-        "edge": "federation -> config",
-        "uses": "Type FederationConfig"
-      },
-      {
-        "edge": "metrics -> logs",
-        "uses": "Type LogRing, Type RingLayer"
-      }
-    ]
-  }
+  ]
 }

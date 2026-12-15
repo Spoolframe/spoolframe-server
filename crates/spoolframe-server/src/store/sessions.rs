@@ -479,8 +479,8 @@ impl Store {
     }
 
     /// Make the session's sign-in `secs` older than it is.
-    #[cfg(test)]
-    pub(crate) async fn age_session(&self, token_hash: &str, secs: i64) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn age_session(&self, token_hash: &str, secs: i64) {
         sqlx::query(
             "UPDATE sessions SET authenticated_at = authenticated_at - ?2 WHERE token_hash = ?1",
         )
@@ -813,7 +813,7 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{TestStore, test_store};
+    use super::super::test_helpers::{TestStore, test_store};
     use super::*;
     use crate::store::now;
 

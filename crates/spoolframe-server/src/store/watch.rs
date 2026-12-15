@@ -805,7 +805,7 @@ async fn write_watch(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{TestStore, test_store};
+    use super::super::test_helpers::{TestStore, test_store};
     use super::*;
     use crate::store::users::LocalUserId;
 
@@ -1037,7 +1037,7 @@ mod tests {
     /// movie's and an episode's own stay.
     #[tokio::test]
     async fn the_migration_drops_the_hides_of_shows() {
-        let dir = super::super::tests::state_dir("hidden-per-card").await;
+        let dir = super::super::test_helpers::state_dir("hidden-per-card").await;
         let options = sqlx::sqlite::SqliteConnectOptions::new()
             .filename(dir.as_ref().join(super::super::DB_FILE))
             .create_if_missing(true)
@@ -1047,7 +1047,7 @@ mod tests {
             .connect_with(options)
             .await
             .unwrap();
-        let mut before = sqlx::migrate!("./migrations");
+        let mut before = crate::store::migrator();
         before.migrations = before
             .iter()
             .filter(|m| m.version < 15)

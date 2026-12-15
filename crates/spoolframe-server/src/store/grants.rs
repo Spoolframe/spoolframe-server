@@ -416,9 +416,9 @@ async fn revoke_grant_in(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::test_store;
+    use super::super::test_helpers::test_store;
     use super::*;
-    use crate::store::portable::tests::{device, state, user};
+    use crate::store::test_helpers::portable::{device, state, user};
 
     /// User `u`'s credential for device 9, good for a day from now.
     fn binding(store: &Store, u: u8) -> CredentialBinding {

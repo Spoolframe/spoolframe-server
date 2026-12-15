@@ -823,10 +823,13 @@ mod tests {
     ) -> (
         ArtworkCache,
         Arc<Counting>,
-        (spoolframe_test_dir::TestDir, crate::store::tests::TestStore),
+        (
+            spoolframe_test_dir::TestDir,
+            crate::store::test_helpers::TestStore,
+        ),
     ) {
         let (cache, catalog, tmp) = cache(test, ROOMY).await;
-        let store = crate::store::tests::test_store(&format!("{test}-store")).await;
+        let store = crate::store::test_helpers::test_store(&format!("{test}-store")).await;
         let cache = cache.with_faces((*store).clone()).unwrap();
         (cache, catalog, (tmp, store))
     }
@@ -893,7 +896,7 @@ mod tests {
         crate::catalog::scope::as_person(async move {
             let (off, catalog, _tmp) = cache("faces-kept", ROOMY).await;
             off.get(&backdrop(1), ArtworkSize::Original).await.unwrap();
-            let store = crate::store::tests::test_store("faces-kept-store").await;
+            let store = crate::store::test_helpers::test_store("faces-kept-store").await;
             let on = off.with_faces((*store).clone()).unwrap();
             assert!(on.scan_backlog(&backdrop(1)).await);
             assert_eq!(fetches(&catalog), 1);

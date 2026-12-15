@@ -411,7 +411,7 @@ mod tests {
     /// that lets them back in gives them only what is everyone's.
     #[tokio::test]
     async fn a_guest_let_back_in_does_not_regain_old_grants() {
-        let store = crate::store::tests::test_store("sharing-guest-back").await;
+        let store = crate::store::test_helpers::test_store("sharing-guest-back").await;
         let portable: spoolframe_protocol::portable::PortableUserId =
             "a".repeat(64).parse().unwrap();
         let guest = Principal::PortableUser(portable);

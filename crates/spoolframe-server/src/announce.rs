@@ -232,6 +232,16 @@ pub(crate) fn direct_addrs(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<S
     told
 }
 
+/// Where the server is, as a signed-in device is told it
+/// ([`Told::announced`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Announced {
+    pub addrs: Vec<SocketAddr>,
+    pub relays: Vec<String>,
+    /// The pkarr relay it publishes to, if any.
+    pub lookup: Option<String>,
+}
+
 /// The endpoint and `network.announce`: what a signed-in device is told,
 /// worked out at each ask, so an interface that comes or goes counts.
 #[derive(Clone)]
@@ -330,9 +340,9 @@ impl Told {
 
     /// What a signed-in connection is pushed now: [`Self::addrs`],
     /// [`Self::relays`] and [`Self::lookup`]. It reads the interfaces, as
-    /// `addrs` does.
-    pub fn event(&self) -> spoolframe_protocol::Event {
-        spoolframe_protocol::Event::ServerAddresses {
+    /// `addrs` does. The client protocol wraps it in its event.
+    pub fn announced(&self) -> Announced {
+        Announced {
             addrs: self.addrs(),
             relays: self.relays(),
             lookup: self.lookup(),

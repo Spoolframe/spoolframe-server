@@ -42,7 +42,7 @@ struct Harness {
 }
 
 async fn harness(test: &str) -> Harness {
-    let dir = crate::store::tests::state_dir(&format!("playlists-{test}")).await;
+    let dir = crate::store::test_helpers::state_dir(&format!("playlists-{test}")).await;
     let store = Store::open(dir.as_ref()).await.unwrap();
     let media = dir.join("media").join("movie.mkv");
     let catalog = Arc::new(FakeCatalog::new(media.clone()));

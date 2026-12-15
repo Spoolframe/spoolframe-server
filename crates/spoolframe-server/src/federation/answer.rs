@@ -1141,7 +1141,7 @@ mod tests {
     fn no_cache_keeps_an_entry_past_what_a_change_is_remembered() {
         use crate::catalog::{meta, replies};
         use spoolframe_plex::changes::{FORGOTTEN_AFTER, LONGEST_KEPT};
-        let walk_reuse = Duration::from_secs(crate::config::FederationConfig::MAX_WALK_REUSE_SECS);
+        let walk_reuse = Duration::from_secs(Limits::MAX_WALK_REUSE_SECS);
         for (what, kept) in [
             ("a walk reused", walk_reuse),
             ("a reply", replies::KEPT_FOR),
@@ -1206,7 +1206,7 @@ mod tests {
     /// kept from before it had them is read once more.
     #[tokio::test]
     async fn a_film_s_details_are_read_once_and_kept() {
-        use super::super::tokens::tests::sharing_from;
+        use super::super::test_pairs::sharing_from;
         use crate::test_support::FakeCatalog;
         let catalog = Arc::new(FakeCatalog::new("/nowhere/movie.mkv".into()));
         let (store, federation, _) = sharing_from("fed-walk-details", catalog.clone()).await;
@@ -1256,12 +1256,12 @@ mod tests {
     async fn branching(
         test: &str,
     ) -> (
-        crate::store::tests::TestStore,
+        crate::store::test_helpers::TestStore,
         Arc<crate::test_support::FakeCatalog>,
         Federation,
         LibraryId,
     ) {
-        use super::super::tokens::tests::sharing_from;
+        use super::super::test_pairs::sharing_from;
         use crate::test_support::{FakeCatalog, artist, show};
         let catalog = Arc::new(FakeCatalog::new("/nowhere/movie.mkv".into()));
         catalog.list_too(vec![show(), artist()]);
@@ -1572,7 +1572,7 @@ mod tests {
     /// naming the cursor it was given is still answered with the changes.
     #[tokio::test]
     async fn a_pair_s_whole_library_syncs_past_the_burst_are_refused() {
-        use super::super::tokens::tests::{bob_s_key, sharing};
+        use super::super::test_pairs::{bob_s_key, sharing};
         let (_store, federation, bob_s) = sharing("fed-sync-snapshots").await;
         let unknown = SyncLibrary {
             library: "plex:1".into(),
@@ -1609,7 +1609,7 @@ mod tests {
     /// not.
     #[tokio::test]
     async fn a_whole_library_sync_that_fails_gives_its_token_back() {
-        use super::super::tokens::tests::{bob_s_key, sharing};
+        use super::super::test_pairs::{bob_s_key, sharing};
         let (store, federation, bob_s) = sharing("fed-sync-refund").await;
         let limits = federation.limits();
         // Fifteen of sixteen used up; one is left.
@@ -1669,7 +1669,7 @@ mod tests {
     /// answered as ever.
     #[tokio::test]
     async fn a_pair_replaying_an_old_cursor_is_paced() {
-        use super::super::tokens::tests::{bob_s_key, sharing_from};
+        use super::super::test_pairs::{bob_s_key, sharing_from};
         use crate::test_support::{FakeCatalog, movie};
         let catalog = Arc::new(FakeCatalog::new("/nowhere/movie.mkv".into()));
         let (store, federation, bob_s) = sharing_from("fed-sync-replay", catalog.clone()).await;

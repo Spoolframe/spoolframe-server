@@ -1,6 +1,8 @@
-//! The last log lines, in memory (P3-14), for the web UI's Logs page: a
-//! `tracing` layer beside the one writing to stderr, under the same
-//! filter, so it holds what the journal holds and nothing more.
+//! The server's logging: stderr, off the logging thread, and the filter.
+//! The last log lines, in memory (P3-14), for the web UI's Logs page, are
+//! [`crate::log_ring`]'s: a `tracing` layer beside the one writing to
+//! stderr, under the same filter, so it holds what the journal holds and
+//! nothing more.
 //!
 //! A page follows new lines by asking again with the cursor it was given
 //! (`after`): the admin API has no subscriptions, and a poll every few
@@ -8,172 +10,16 @@
 
 use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
-use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use spoolframe_admin_api::{LogLevel, LogLine, LogPage, LogQuery};
-use tracing::field::{Field, Visit};
-use tracing::{Event, Level, Subscriber};
-use tracing_subscriber::layer::{Context, Layer};
+use tracing::Subscriber;
+use tracing_subscriber::layer::Layer;
 use tracing_subscriber::registry::LookupSpan;
 
-/// `logs.buffer_lines` when left out.
-pub const DEFAULT_LINES: usize = 5000;
-/// What a page gets when it does not say.
-pub const DEFAULT_PAGE: usize = 500;
-
-/// The ring of the last lines.
-#[derive(Debug)]
-pub struct LogRing {
-    inner: Mutex<Ring>,
-}
-
-#[derive(Debug)]
-struct Ring {
-    lines: VecDeque<LogLine>,
-    capacity: usize,
-    /// The next line's number: lines are numbered from 1, never again.
-    next: u64,
-}
-
-impl Default for LogRing {
-    fn default() -> Self {
-        Self::new(DEFAULT_LINES)
-    }
-}
-
-pub fn level_of(level: &Level) -> LogLevel {
-    match *level {
-        Level::ERROR => LogLevel::Error,
-        Level::WARN => LogLevel::Warn,
-        Level::INFO => LogLevel::Info,
-        Level::DEBUG => LogLevel::Debug,
-        Level::TRACE => LogLevel::Trace,
-    }
-}
-
-/// How severe: lower is worse.
-fn severity(level: LogLevel) -> u8 {
-    match level {
-        LogLevel::Error => 0,
-        LogLevel::Warn => 1,
-        LogLevel::Info => 2,
-        LogLevel::Debug => 3,
-        LogLevel::Trace => 4,
-    }
-}
-
-impl LogRing {
-    pub fn new(capacity: usize) -> Self {
-        Self {
-            inner: Mutex::new(Ring {
-                lines: VecDeque::with_capacity(capacity.min(DEFAULT_LINES)),
-                capacity: capacity.max(1),
-                next: 1,
-            }),
-        }
-    }
-
-    fn lock(&self) -> parking_lot::MutexGuard<'_, Ring> {
-        self.inner.lock()
-    }
-
-    /// Keep the last `capacity` lines from now on: a smaller ring drops
-    /// the oldest at once (`logs.buffer_lines` is live).
-    pub fn set_capacity(&self, capacity: usize) {
-        let mut ring = self.lock();
-        ring.capacity = capacity.max(1);
-        while ring.lines.len() > ring.capacity {
-            ring.lines.pop_front();
-        }
-    }
-
-    pub fn capacity(&self) -> usize {
-        self.lock().capacity
-    }
-
-    pub fn push(&self, at: i64, level: LogLevel, target: &str, text: String) {
-        let mut ring = self.lock();
-        let seq = ring.next;
-        ring.next += 1;
-        if ring.lines.len() == ring.capacity {
-            ring.lines.pop_front();
-        }
-        ring.lines.push_back(LogLine {
-            seq,
-            at,
-            level,
-            target: target.to_owned(),
-            text,
-        });
-    }
-
-    /// The lines `query` asks for, oldest first: after its cursor, or else
-    /// the last ones; at least as severe as its level, and containing its
-    /// text (any case).
-    pub fn page(&self, query: &LogQuery) -> LogPage {
-        let ring = self.lock();
-        let limit = query
-            .limit
-            .map_or(DEFAULT_PAGE, |l| l as usize)
-            .clamp(1, ring.capacity);
-        let text = query
-            .text
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(str::to_lowercase);
-        let wanted = |line: &LogLine| {
-            query
-                .level
-                .is_none_or(|level| severity(line.level) <= severity(level))
-                && text.as_deref().is_none_or(|t| {
-                    line.text.to_lowercase().contains(t) || line.target.to_lowercase().contains(t)
-                })
-        };
-        let newest = ring.next - 1;
-        let oldest = ring.lines.front().map_or(ring.next, |l| l.seq);
-        let (lines, missed) = match query.after {
-            Some(after) => {
-                let lines: Vec<LogLine> = ring
-                    .lines
-                    .iter()
-                    .filter(|l| l.seq > after)
-                    .filter(|l| wanted(l))
-                    .take(limit)
-                    .cloned()
-                    .collect();
-                // Lines after the cursor that the ring no longer has.
-                (lines, after + 1 < oldest && after < newest)
-            }
-            None => {
-                let mut lines: Vec<LogLine> = ring
-                    .lines
-                    .iter()
-                    .rev()
-                    .filter(|l| wanted(l))
-                    .take(limit)
-                    .cloned()
-                    .collect();
-                lines.reverse();
-                (lines, false)
-            }
-        };
-        // Taken whole: where the next ask starts. Cut short by the limit:
-        // the last line given.
-        let next = match (query.after, lines.last()) {
-            (Some(_), Some(last)) if lines.len() == limit => last.seq,
-            _ => newest,
-        };
-        LogPage {
-            lines,
-            next,
-            missed,
-            capacity: ring.capacity as u32,
-        }
-    }
-}
+/// The ring is a module of the kernel's: the tests of modules below this
+/// one (transcode, metrics) read what they log from it (RFC-016).
+pub use crate::log_ring::{DEFAULT_LINES, LogRing, RingLayer};
 
 /// The filter when `SPOOLFRAME_LOG` does not give one: `level`, and only
 /// errors from iroh's net report. Behind a NAT that maps ports per
@@ -183,6 +29,73 @@ impl LogRing {
 /// changes. iroh's other warnings stay.
 pub fn default_filter(level: &str) -> String {
     format!("{level},iroh::net_report::report=error")
+}
+
+/// The library's crate split (RFC-016): which crate each top-level module
+/// of `spoolframe_server` goes to, and the crates in order. The ratchet's
+/// own table, so the two never differ.
+const SPLIT: &str = include_str!("../../../scripts/layers/layers.json");
+
+/// The crate the split names `key` (`alpn-client1`): `spoolframe_alpn_client1`.
+fn split_crate(key: &str) -> String {
+    format!("spoolframe_{}", key.replace('-', "_"))
+}
+
+/// `filter` (a `SPOOLFRAME_LOG` expression) with each of its directives
+/// for `spoolframe_server` kept, and repeated for the crates its code
+/// moves to (RFC-016 §6, risk 1): `spoolframe_server` for every server
+/// crate, `spoolframe_server::<path>` for `<crate>::<path>`, whatever its
+/// spans and level. So `spoolframe_server=debug` keeps reaching every line
+/// of the server as its modules move. A target that begins no module's
+/// name, and every other directive, stay as they are.
+///
+/// `EnvFilter` matches a target as a prefix of the line's:
+/// `spoolframe_server::playback` reaches `playback_debug` too, and
+/// `spoolframe_server::play` every module whose name begins so. So a path
+/// is repeated for each crate with a module it reaches there: its first
+/// segment names that module whole when the path goes on (`playback::x`),
+/// and begins its name when it does not (`playback`, `play`). A target
+/// named in the code is kept, and repeated too where it begins a module's
+/// name: `spoolframe_server::link` reaches `link_stats` today.
+pub fn split_targets(filter: &str) -> String {
+    // The table is the ratchet's and checked by it, and this crate's
+    // tests parse it: it cannot fail to read.
+    let split: serde_json::Value = serde_json::from_str(SPLIT).expect("layers.json is JSON");
+    let names = |value: &serde_json::Value| -> Vec<String> {
+        value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect()
+    };
+    // Each crate of the split, in order, with the modules it is given.
+    let crates: Vec<(String, Vec<String>)> = names(&split["order"])
+        .into_iter()
+        .map(|key| (split_crate(&key), names(&split["crates"][key.as_str()])))
+        .collect();
+    let mut directives: Vec<String> = Vec::new();
+    for directive in filter.split(',') {
+        directives.push(directive.to_owned());
+        let trimmed = directive.trim();
+        // The target ends where its spans (`[`) or its level (`=`) begin.
+        let end = trimmed.find(['[', '=']).unwrap_or(trimmed.len());
+        let (target, rest) = trimmed.split_at(end);
+        if target == "spoolframe_server" {
+            directives.extend(crates.iter().map(|(c, _)| format!("{c}{rest}")));
+        } else if let Some(path) = target.strip_prefix("spoolframe_server::") {
+            let reaches: &dyn Fn(&str) -> bool = match path.split_once("::") {
+                Some((first, _)) => &move |module: &str| module == first,
+                None => &|module: &str| module.starts_with(path),
+            };
+            for (owner, modules) in &crates {
+                if modules.iter().any(|m| reaches(m)) {
+                    directives.push(format!("{owner}::{path}{rest}"));
+                }
+            }
+        }
+    }
+    directives.join(",")
 }
 
 /// Whether stderr's lines are coloured: only at a terminal. Under systemd
@@ -426,76 +339,10 @@ where
         .with_ansi(colour)
 }
 
-/// The layer that fills a [`LogRing`].
-pub struct RingLayer(pub Arc<LogRing>);
-
-impl<S> Layer<S> for RingLayer
-where
-    S: Subscriber + for<'a> LookupSpan<'a>,
-{
-    fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
-        let mut text = String::new();
-        // Its spans, outermost first, as stderr shows them.
-        if let Some(scope) = ctx.event_scope(event) {
-            for span in scope.from_root() {
-                let _ = write!(text, "{}: ", span.name());
-            }
-        }
-        let mut fields = Fields::default();
-        event.record(&mut fields);
-        text.push_str(&fields.message);
-        if !fields.rest.is_empty() {
-            if !fields.message.is_empty() {
-                text.push(' ');
-            }
-            text.push_str(&fields.rest);
-        }
-        let meta = event.metadata();
-        self.0.push(
-            crate::metrics::history::unix_ms(),
-            level_of(meta.level()),
-            meta.target(),
-            text,
-        );
-    }
-}
-
-/// An event's message, and its other fields as `name=value`.
-#[derive(Default)]
-struct Fields {
-    message: String,
-    rest: String,
-}
-
-impl Visit for Fields {
-    fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == "message" {
-            self.message.push_str(value);
-        } else {
-            self.add(field, &format_args!("{value:?}"));
-        }
-    }
-
-    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "message" {
-            let _ = write!(self.message, "{value:?}");
-        } else {
-            self.add(field, value);
-        }
-    }
-}
-
-impl Fields {
-    fn add(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        if !self.rest.is_empty() {
-            self.rest.push(' ');
-        }
-        let _ = write!(self.rest, "{}={value:?}", field.name());
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use spoolframe_admin_api::{LogLevel, LogPage, LogQuery};
+
     use super::*;
     use tracing_subscriber::layer::SubscriberExt as _;
 
@@ -519,6 +366,119 @@ mod tests {
             texts(&ring.page(&LogQuery::default())),
             ["no home relay", "listening"]
         );
+    }
+
+    /// `spoolframe_server` reaches every crate of the split, at its level
+    /// and with its spans; a module reaches the crate it moves to; the
+    /// directive as given stays, for the code not moved yet.
+    #[test]
+    fn a_spoolframe_server_directive_reaches_the_crates_of_the_split() {
+        assert_eq!(
+            split_targets("info,spoolframe_server=debug"),
+            "info,spoolframe_server=debug,spoolframe_kernel=debug,spoolframe_session=debug,\
+             spoolframe_library=debug,spoolframe_vod=debug,spoolframe_bulk=debug,\
+             spoolframe_peering=debug,spoolframe_services=debug,\
+             spoolframe_alpn_client1=debug,spoolframe_http_playback=debug,\
+             spoolframe_runtime=debug"
+        );
+        assert_eq!(
+            split_targets("spoolframe_server::store::users=trace"),
+            "spoolframe_server::store::users=trace,spoolframe_kernel::store::users=trace"
+        );
+        assert_eq!(
+            split_targets("spoolframe_server::client[connection]=debug"),
+            "spoolframe_server::client[connection]=debug,\
+             spoolframe_alpn_client1::client[connection]=debug"
+        );
+        assert_eq!(
+            split_targets("spoolframe_server::http_playback"),
+            "spoolframe_server::http_playback,spoolframe_http_playback::http_playback"
+        );
+    }
+
+    /// A target is a prefix to `EnvFilter`: `spoolframe_server::playback`
+    /// reaches `playback_debug` as well, so it is repeated for the crate of
+    /// each, and a part of a name (`play`) for every crate with a module
+    /// whose name begins so. A path that goes on names its module whole.
+    #[test]
+    fn a_directive_reaches_every_module_its_target_begins() {
+        assert_eq!(
+            split_targets("spoolframe_server::playback=off"),
+            "spoolframe_server::playback=off,spoolframe_vod::playback=off,\
+             spoolframe_services::playback=off"
+        );
+        assert_eq!(
+            split_targets("spoolframe_server::play=debug"),
+            "spoolframe_server::play=debug,spoolframe_library::play=debug,\
+             spoolframe_vod::play=debug,spoolframe_services::play=debug"
+        );
+        // A target named in the code that also begins `link_stats`.
+        assert_eq!(
+            split_targets("spoolframe_server::link=debug"),
+            "spoolframe_server::link=debug,spoolframe_kernel::link=debug"
+        );
+        assert_eq!(
+            split_targets("spoolframe_server::playback::x=debug"),
+            "spoolframe_server::playback::x=debug,spoolframe_vod::playback::x=debug"
+        );
+    }
+
+    /// What `tracing` does with the expanded filter: `playback=off` silences
+    /// the lines of `playback` and of `playback_debug`, in the crates they
+    /// move to and where they are now, and no other module's.
+    #[test]
+    fn a_module_turned_off_stays_off_in_every_crate_it_reaches() {
+        let ring = Arc::new(LogRing::new(10));
+        let filter = split_targets("info,spoolframe_server::playback=off");
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_subscriber::EnvFilter::try_new(&filter).unwrap())
+            .with(RingLayer(ring.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(target: "spoolframe_vod::playback", "vod playback");
+            tracing::info!(target: "spoolframe_services::playback_debug", "services playback_debug");
+            tracing::info!(target: "spoolframe_server::playback_debug", "server playback_debug");
+            tracing::info!(target: "spoolframe_vod::reads", "vod reads");
+            tracing::info!(target: "spoolframe_library::playlists", "library playlists");
+        });
+        assert_eq!(
+            texts(&ring.page(&LogQuery::default())),
+            ["vod reads", "library playlists"]
+        );
+    }
+
+    /// A target that begins no module's name, other crates' directives and
+    /// a bare level are left alone.
+    #[test]
+    fn other_directives_are_left_as_they_are() {
+        for filter in [
+            "debug",
+            "spoolframe_server::no_such_module=debug",
+            "spoolframe_perf=trace,iroh::net_report::report=error",
+            "spoolframe_server_extra=debug",
+        ] {
+            assert_eq!(split_targets(filter), filter);
+        }
+        assert_eq!(
+            split_targets(&default_filter("info")),
+            default_filter("info")
+        );
+    }
+
+    /// Every module of the table reaches a crate, and what comes out is a
+    /// filter `tracing` takes.
+    #[test]
+    fn every_module_of_the_split_has_a_crate_and_the_filter_parses() {
+        let split: serde_json::Value = serde_json::from_str(SPLIT).unwrap();
+        for (key, modules) in split["crates"].as_object().unwrap() {
+            for module in modules.as_array().unwrap() {
+                let module = module.as_str().unwrap();
+                let expanded = split_targets(&format!("spoolframe_server::{module}=debug"));
+                let own = format!("{}::{module}=debug", split_crate(key));
+                assert!(expanded.split(',').any(|d| d == own), "{expanded}");
+                tracing_subscriber::EnvFilter::try_new(&expanded).unwrap();
+            }
+        }
+        tracing_subscriber::EnvFilter::try_new(split_targets("spoolframe_server=debug")).unwrap();
     }
 
     #[test]

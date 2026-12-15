@@ -2,23 +2,18 @@
 //! itself: a store, the fake catalog and the stand-in ffprobe, no
 //! connection. `tests/it/watch.rs` keeps the requests' wiring.
 
-use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 use spoolframe_catalog::Catalog;
-use spoolframe_media::Prober;
-use spoolframe_media::sandbox::Tool;
 use spoolframe_protocol::HomeScreen;
 use spoolframe_types::{Item, Marker, MarkerKind, MediaId, MediaKind, Namespace, PlaybackState};
 
+use super::test_helpers::{Harness, harness};
 use super::*;
-use crate::clock::Clock;
 use crate::principal::Principal;
 use crate::store::watch::WatchUpdate;
 use crate::test_support::{
-    FED_ORIGIN, FakeCatalog, OldKey, episode, fake_ffprobe, fed_copy, movie, second_copy, show,
-    write_episode,
+    FED_ORIGIN, OldKey, episode, fed_copy, movie, second_copy, show, write_episode,
 };
 
 #[test]
@@ -95,68 +90,6 @@ fn only_credits_that_run_to_the_end_give_the_watched_point() {
         ]),
         Some(Duration::from_secs(2400))
     );
-}
-
-/// [`Watch`] over a store of its own with alice and bob, the fake
-/// catalog, and the stand-in ffprobe: the movie is probed as 7020 s long,
-/// an episode's file as Brooklyn Nine-Nine S07E01 (1309.472 s).
-pub(crate) struct Harness {
-    // Declared first, so the store closes before its directory goes.
-    pub(crate) watch: Arc<Watch>,
-    pub(crate) store: Store,
-    catalog: Arc<FakeCatalog>,
-    /// The store's, and so the watch's: moved on instead of sleeping.
-    pub(crate) clock: Clock,
-    media: PathBuf,
-    pub(crate) alice: Principal,
-    bob: Principal,
-    _dir: spoolframe_test_dir::TestDir,
-}
-
-pub(crate) async fn harness(test: &str) -> Harness {
-    let dir = crate::store::tests::state_dir(&format!("watch-{test}")).await;
-    let clock = Clock::default();
-    let store = Store::open(dir.as_ref())
-        .await
-        .unwrap()
-        .with_clock(clock.clone());
-    let media = dir.join("media").join("movie.mkv");
-    let catalog = Arc::new(FakeCatalog::new(media.clone()));
-    // Files written and `install` waited on: off the test's runtime.
-    let ffprobe = {
-        let dir = dir.as_ref().to_path_buf();
-        tokio::task::spawn_blocking(move || fake_ffprobe(&dir, "mkv-forced-subs.json"))
-            .await
-            .unwrap()
-    };
-    let prober = Arc::new(Prober::new(
-        Tool::unconfined(ffprobe),
-        Prober::DEFAULT_TIMEOUT,
-    ));
-    let watch = Arc::new(Watch::new(
-        store.clone(),
-        catalog.clone(),
-        prober,
-        WatchRules::default(),
-    ));
-    let mut users = Vec::new();
-    for name in ["alice", "bob"] {
-        let id = store
-            .add_user(name, None, "phc", spoolframe_types::Role::Consumer)
-            .await
-            .unwrap();
-        users.push(Principal::LocalUser(id));
-    }
-    Harness {
-        watch,
-        store,
-        catalog,
-        clock,
-        media,
-        alice: users[0],
-        bob: users[1],
-        _dir: dir,
-    }
 }
 
 impl Harness {

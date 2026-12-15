@@ -44,6 +44,14 @@ pub struct Limits {
     pub play_sessions: u64,
 }
 
+impl Limits {
+    /// Six hours: a walk reused longer could outlive the Plex changes
+    /// that made it out of date, which are remembered only a while past
+    /// [`spoolframe_plex::changes::LONGEST_KEPT`]. A setting above it is
+    /// held to it (`federation.walk_reuse_secs`).
+    pub const MAX_WALK_REUSE_SECS: u64 = spoolframe_plex::changes::LONGEST_KEPT.as_secs();
+}
+
 impl Default for Limits {
     /// Today's values: generous for a big library (a 200,000-item answer
     /// takes 1,000 full pages), a sync and a few images at a time, and a

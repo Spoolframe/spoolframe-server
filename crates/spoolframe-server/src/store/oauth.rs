@@ -500,7 +500,7 @@ async fn insert_tokens(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{state_dir, test_store};
+    use super::super::test_helpers::{state_dir, test_store};
     use super::*;
 
     const ALICE: &str = "00000000-0000-7000-8000-000000000001";
@@ -533,7 +533,7 @@ mod tests {
             .create_if_missing(true)
             .foreign_keys(true);
         let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
-        let mut before = sqlx::migrate!("./migrations");
+        let mut before = crate::store::migrator();
         before.migrations = before
             .iter()
             .filter(|m| m.version < 71)

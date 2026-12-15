@@ -192,8 +192,8 @@ impl Seen {
     }
 
     /// Seen by `owner`, everyone when `server_wide`, and `shares`.
-    #[cfg(test)]
-    pub(crate) fn for_tests(owner: Principal, server_wide: bool, shares: &[Principal]) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_tests(owner: Principal, server_wide: bool, shares: &[Principal]) -> Self {
         Self {
             owner: owner.to_string(),
             server_wide,

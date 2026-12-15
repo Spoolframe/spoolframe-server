@@ -462,44 +462,13 @@ impl Store {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use ed25519_dalek::{Signer, SigningKey};
-    use spoolframe_protocol::portable::{DevicePublicKey, RevokedKey};
+mod tests {
+    use ed25519_dalek::Signer;
+    use spoolframe_protocol::portable::RevokedKey;
 
-    use super::super::tests::test_store;
+    use super::super::test_helpers::portable::{T, device, entry, root, state, user};
+    use super::super::test_helpers::test_store;
     use super::*;
-
-    /// 2026-10-09T00:00:00Z.
-    pub(crate) const T: i64 = 1_791_504_000;
-
-    pub(crate) fn root(seed: u8) -> SigningKey {
-        SigningKey::from_bytes(&[seed; 32])
-    }
-
-    pub(crate) fn user(seed: u8) -> PortableUserId {
-        PortableUserId::from_bytes(root(seed).verifying_key().to_bytes()).unwrap()
-    }
-
-    pub(crate) fn device(seed: u8) -> DevicePublicKey {
-        DevicePublicKey::from_bytes(root(seed).verifying_key().to_bytes()).unwrap()
-    }
-
-    /// Device `seed`'s key, revoked at [`T`].
-    pub(crate) fn entry(seed: u8) -> RevokedKey {
-        RevokedKey {
-            key: device(seed),
-            revoked_at: T,
-        }
-    }
-
-    /// User 7's state at `revision`, revoking `revoked` at [`T`].
-    pub(crate) fn state(revision: u64, revoked: &[DevicePublicKey]) -> PortableIdentityState {
-        let entries = revoked
-            .iter()
-            .map(|&key| RevokedKey { key, revoked_at: T })
-            .collect();
-        PortableIdentityState::new(user(7), revision, entries, T, |m| root(7).sign(m)).unwrap()
-    }
 
     #[tokio::test]
     async fn a_user_with_no_state_has_none() {

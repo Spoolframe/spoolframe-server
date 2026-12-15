@@ -1900,11 +1900,10 @@ impl FederationConfig {
     /// A week: past it a pair's sync is as good as never, and a time
     /// added to now stays far from overflowing.
     pub const MAX_SYNC_INTERVAL_SECS: u64 = 7 * 86_400;
-    /// Six hours: a walk reused longer could outlive the Plex changes
-    /// that made it out of date, which are remembered only a while past
-    /// [`spoolframe_plex::changes::LONGEST_KEPT`]. A setting above it is
-    /// held to it, as every limit here is to its ceiling.
-    pub const MAX_WALK_REUSE_SECS: u64 = spoolframe_plex::changes::LONGEST_KEPT.as_secs();
+    /// The federation's ceiling, [`crate::federation::Limits::MAX_WALK_REUSE_SECS`]:
+    /// a setting above it is held to it, as every limit here is to its
+    /// ceiling.
+    pub const MAX_WALK_REUSE_SECS: u64 = crate::federation::Limits::MAX_WALK_REUSE_SECS;
     pub const DEFAULT_CACHE_MAX_MB: u64 = 2048;
     pub const DEFAULT_CACHE_TOTAL_MB: u64 = 8192;
 

@@ -192,9 +192,9 @@ impl Store {
 mod tests {
     use spoolframe_types::Role;
 
-    use super::super::tests::test_store;
+    use super::super::test_helpers::test_store;
     use super::*;
-    use crate::store::portable::tests::user as portable;
+    use crate::store::test_helpers::portable::user as portable;
 
     async fn account(store: &Store, name: &str) -> LocalUserId {
         store
@@ -332,7 +332,7 @@ mod tests {
     /// still there after it, not yet used.
     #[tokio::test]
     async fn the_migration_keeps_every_tie() {
-        let dir = super::super::tests::state_dir("ties-migrated").await;
+        let dir = super::super::test_helpers::state_dir("ties-migrated").await;
         let options = sqlx::sqlite::SqliteConnectOptions::new()
             .filename(dir.as_ref().join(super::super::DB_FILE))
             .create_if_missing(true)
@@ -342,7 +342,7 @@ mod tests {
             .connect_with(options)
             .await
             .unwrap();
-        let mut before = sqlx::migrate!("./migrations");
+        let mut before = crate::store::migrator();
         before.migrations = before
             .iter()
             .filter(|m| m.version < 28)

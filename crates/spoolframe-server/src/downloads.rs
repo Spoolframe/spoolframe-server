@@ -2431,7 +2431,7 @@ mod tests {
     #[tokio::test]
     async fn a_media_folder_is_refused_though_the_store_has_downloads() {
         use std::os::unix::fs::PermissionsExt as _;
-        let store = crate::store::tests::test_store("downloads-claim-rows").await;
+        let store = crate::store::test_helpers::test_store("downloads-claim-rows").await;
         let tmp = spoolframe_test_dir::TestDir::new("spoolframe-downloads-claim-rows").await;
         ready_in(&store, &tmp.as_ref().join("area"), &"ab".repeat(32)).await;
         let theirs = tmp.as_ref().join("theirs");
@@ -2456,7 +2456,7 @@ mod tests {
     /// adopted, whatever its `making` holds.
     #[tokio::test]
     async fn an_area_holding_a_download_s_file_is_adopted() {
-        let store = crate::store::tests::test_store("downloads-claim-adopt").await;
+        let store = crate::store::test_helpers::test_store("downloads-claim-adopt").await;
         let tmp = spoolframe_test_dir::TestDir::new("spoolframe-downloads-claim-adopt").await;
         let area = tmp.as_ref().join("area");
         ready_in(&store, &area, &"ab".repeat(32)).await;

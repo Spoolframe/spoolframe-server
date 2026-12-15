@@ -327,7 +327,7 @@ async fn listed(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::test_store;
+    use super::super::test_helpers::test_store;
     use super::*;
 
     fn watched_at(at: i64) -> ListedState {
@@ -545,13 +545,13 @@ mod tests {
     /// before is unknown; a user added since has none to miss.
     #[tokio::test]
     async fn the_upgrade_marks_every_user_s_earlier_listing_unknown() {
-        let dir = super::super::tests::state_dir("plex-baseline-migration").await;
+        let dir = super::super::test_helpers::state_dir("plex-baseline-migration").await;
         let options = sqlx::sqlite::SqliteConnectOptions::new()
             .filename(dir.as_ref().join(super::super::DB_FILE))
             .create_if_missing(true)
             .foreign_keys(true);
         let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
-        let mut before = sqlx::migrate!("./migrations");
+        let mut before = crate::store::migrator();
         before.migrations = before
             .iter()
             .filter(|m| m.version < 72)

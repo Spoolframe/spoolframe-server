@@ -329,7 +329,7 @@ pub(super) async fn insert_passkey_in(
 mod tests {
     use spoolframe_types::Role;
 
-    use super::super::tests::{TestStore, test_store};
+    use super::super::test_helpers::{TestStore, test_store};
     use super::*;
 
     /// A server's app relying party (PX-14).

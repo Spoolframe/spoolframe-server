@@ -1665,6 +1665,19 @@ mod tests {
 
     use super::*;
 
+    /// A person who chose nothing for picture subtitles, as a row from
+    /// before 0.20 reads (`store::tracks`'
+    /// `a_stored_text_choice_is_left_to_the_servers_mode`), gets the
+    /// server's mode: by default, pictures where the device draws them,
+    /// not always text.
+    #[test]
+    fn no_choice_of_picture_subtitles_is_the_servers_mode() {
+        assert_eq!(
+            OcrMode::IfNotSupported.preference(None),
+            BitmapPreference::IfNotSupported
+        );
+    }
+
     /// A stand-in ffmpeg, in `bin`, that marks itself running in `dir`
     /// for `secs`, then writes its output (its last argument).
     /// Past its limit the cache lets the least recently used texts go,

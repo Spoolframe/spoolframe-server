@@ -6,7 +6,7 @@ use super::*;
 use crate::clock::Clock;
 use crate::store::oauth::UNUSED_CLIENT;
 use crate::store::sessions::SessionBinding;
-use crate::store::tests::{TestStore, test_store};
+use crate::store::test_helpers::{TestStore, test_store};
 
 const RETURN: &str = "https://claude.ai/api/mcp/auth_callback";
 /// A PKCE verifier and its S256 challenge.

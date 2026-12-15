@@ -117,8 +117,8 @@ impl Detected {
 
     /// `gpus` as detection would have found them, software's baseline
     /// beside: for tests.
-    #[cfg(test)]
-    pub(crate) fn with_gpus(gpus: Vec<Gpu>) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_gpus(gpus: Vec<Gpu>) -> Self {
         let software = Encoders::software_baseline();
         let gpus: Vec<Arc<Gpu>> = gpus.into_iter().map(Arc::new).collect();
         Self {
@@ -134,8 +134,8 @@ impl Detected {
 /// A GPU for tests: card `n` of `api` (PCI `0000:0n:00.0`, render node
 /// `renderD(128 + n)`, NVIDIA index `n`), its detection `encoders`, run
 /// with a plain `ffmpeg`.
-#[cfg(test)]
-pub(crate) fn test_gpu(
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_gpu(
     n: u8,
     api: spoolframe_media::encoders::Hardware,
     kind: spoolframe_media::gpus::Kind,
@@ -641,7 +641,7 @@ mod tests {
     use tracing_subscriber::layer::SubscriberExt as _;
 
     use super::*;
-    use crate::logs::{LogRing, RingLayer};
+    use crate::log_ring::{LogRing, RingLayer};
 
     /// A card's line names its own family's GPU filters and tone maps,
     /// not every family's with the summary's tail (Review 2026-10-11

@@ -171,7 +171,7 @@ mod tests {
     use sqlx::sqlite::SqliteConnectOptions;
     use uuid::{Uuid, Variant};
 
-    use super::super::tests::state_dir;
+    use super::super::test_helpers::state_dir;
     use super::super::{DB_FILE, Store};
     use super::*;
     use crate::principal::Principal;
@@ -189,7 +189,7 @@ mod tests {
             .connect_with(options)
             .await
             .unwrap();
-        let mut before = sqlx::migrate!("./migrations");
+        let mut before = crate::store::migrator();
         before.migrations = before
             .iter()
             .filter(|m| m.version < VERSION)

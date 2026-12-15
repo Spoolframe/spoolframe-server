@@ -178,8 +178,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::store::portable::tests::{T, device, root, state, user};
-    use crate::store::tests::test_store;
+    use crate::store::test_helpers::portable::{T, device, root, state, user};
+    use crate::store::test_helpers::test_store;
 
     const SERVER: [u8; 32] = [0x5a; 32];
     const NONCE: [u8; 32] = [0xa5; 32];

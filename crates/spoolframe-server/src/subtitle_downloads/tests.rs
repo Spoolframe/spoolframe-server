@@ -11,7 +11,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
 use crate::principal::Principal;
-use crate::store::tests::{TestStore, test_store};
+use crate::store::test_helpers::{TestStore, test_store};
 use crate::store::users::LocalUserId;
 use crate::subtitle_sync::{FfmpegSpeech, SyncSettings};
 use crate::test_support::{FakeCatalog, fake_ffprobe, movie};

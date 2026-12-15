@@ -20,7 +20,7 @@ use iroh::endpoint::SendStream;
 use spoolframe_protocol::codec::write_frame;
 use spoolframe_protocol::{Event, Feature, Features};
 
-use crate::announce::Told;
+use crate::announce::{Announced, Told};
 pub(crate) use crate::auth::ProfileNews;
 use crate::auth::{ProfileListener, ProfileTicket};
 use crate::connection_users::ConnectionUsers;
@@ -250,7 +250,9 @@ impl Addresses {
                 return;
             }
             let told = this.told.clone();
-            let Ok(event) = tokio::task::spawn_blocking(move || told.event()).await else {
+            let Ok(event) =
+                tokio::task::spawn_blocking(move || server_addresses(told.announced())).await
+            else {
                 return;
             };
             if let Err(e) = write_frame(&mut *stream, &event).await {
@@ -284,7 +286,24 @@ impl Addresses {
 
     async fn current(&self) -> Option<Event> {
         let told = self.told.clone();
-        tokio::task::spawn_blocking(move || told.event()).await.ok()
+        tokio::task::spawn_blocking(move || server_addresses(told.announced()))
+            .await
+            .ok()
+    }
+}
+
+/// The event that tells a device where the server is.
+fn server_addresses(
+    Announced {
+        addrs,
+        relays,
+        lookup,
+    }: Announced,
+) -> Event {
+    Event::ServerAddresses {
+        addrs,
+        relays,
+        lookup,
     }
 }
 

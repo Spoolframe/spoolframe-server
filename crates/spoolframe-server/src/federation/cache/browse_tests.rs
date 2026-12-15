@@ -16,7 +16,7 @@ use super::*;
 use crate::principal::Principal;
 use crate::store::federation::NewPeer;
 use crate::store::federation_cache::{CacheSynced, OriginLimits};
-use crate::store::tests::{TestStore, state_dir, test_store};
+use crate::store::test_helpers::{TestStore, state_dir, test_store};
 use crate::store::watch::WatchUpdate;
 
 const ORIGIN: &str = "aaaaaaaaaaaaaaaa";

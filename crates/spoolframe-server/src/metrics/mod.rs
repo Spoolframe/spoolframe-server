@@ -1714,7 +1714,7 @@ mod tests {
 
     #[test]
     fn the_nat_gauge_flips_and_each_change_is_logged_once() {
-        use crate::logs::{LogRing, RingLayer};
+        use crate::log_ring::{LogRing, RingLayer};
         use tracing_subscriber::layer::SubscriberExt as _;
         let metrics = Metrics::default();
         let gauge = || {

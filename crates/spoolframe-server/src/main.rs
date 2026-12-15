@@ -792,9 +792,11 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
         _ => "trace",
     };
     // SPOOLFRAME_LOG overrides the level with a full filter
-    // expression, e.g. `SPOOLFRAME_LOG=spoolframe_server=trace`.
+    // expression, e.g. `SPOOLFRAME_LOG=spoolframe_server=trace`; its
+    // `spoolframe_server` directives reach the crates the server's
+    // modules move to as well (RFC-016).
     let filter = std::env::var("SPOOLFRAME_LOG")
-        .map(EnvFilter::new)
+        .map(|filter| EnvFilter::new(logs::split_targets(&filter)))
         .unwrap_or_else(|_| EnvFilter::new(logs::default_filter(level)));
     // Logs go to stderr: stdout is the output of `id`, `media probe` and
     // `plex check-paths`, and must stay parseable.

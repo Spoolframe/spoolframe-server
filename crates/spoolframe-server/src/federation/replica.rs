@@ -1045,7 +1045,7 @@ mod tests {
     use crate::announce::ServerName;
     use crate::auth::Auth;
     use crate::store::federation::NewPeer;
-    use crate::store::tests::test_store;
+    use crate::store::test_helpers::test_store;
     use crate::test_support::FakeCatalog;
 
     const ORIGIN: &str = "aaaaaaaaaaaaaaaa";
@@ -1113,7 +1113,7 @@ mod tests {
     }
 
     /// Bob's server, paired with Alice's (ORIGIN), whose Movies it caches.
-    async fn replica(test: &str) -> (crate::store::tests::TestStore, Federation, String) {
+    async fn replica(test: &str) -> (crate::store::test_helpers::TestStore, Federation, String) {
         let store = test_store(test).await;
         let federation = Federation::new(
             Auth::new(store.store.clone()),
@@ -1636,13 +1636,15 @@ mod tests {
         );
         assert_eq!(cached(&federation).await, 0);
 
-        let raised = crate::config::FederationConfig {
-            sync_max_items: Some(300_000),
-            max_cached_items: Some(300_000),
-            ..crate::config::FederationConfig::default()
-        }
-        .limits()
-        .sync;
+        // What `federation { sync_max_items = 300000; max_cached_items =
+        // 300000; }` gives: the config's own test
+        // (`a_pair_s_limits_are_today_s_unless_set_and_never_under_their_floor`)
+        // has the settings raise the limits to these.
+        let raised = SyncLimits {
+            items: 300_000,
+            origin_items: 300_000,
+            ..defaults
+        };
         sync(pair, pages(), false, raised).await.unwrap();
         assert_eq!(cached(&federation).await, 300_000);
     }

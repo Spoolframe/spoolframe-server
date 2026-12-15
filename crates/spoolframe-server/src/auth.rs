@@ -1499,7 +1499,7 @@ impl Auth {
 )]
 mod tests {
     use super::*;
-    use crate::store::tests::state_dir;
+    use crate::store::test_helpers::state_dir;
 
     mod api_sessions;
     mod device_sign_in;

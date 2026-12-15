@@ -46,6 +46,7 @@ use crate::announce::ServerName;
 use crate::announce::Told;
 use crate::artwork::{Artwork, ArtworkError};
 use crate::auth::{self, Approval, LoginError, RECENT_SIGN_IN, SessionToken, UnlockError};
+use crate::connected::ConnectedDevice;
 use crate::connections::{Connections, RemotePlace};
 use crate::device_sign_in::{self, ClaimError, Grant, Outcome, Waiting};
 use crate::encode::job::JobError;
@@ -1705,9 +1706,17 @@ impl ClientProtocol {
             let endpoint = connection.remote_id().to_string();
             let mut profile_events = false;
             if let Some(hello) = state.hello.get() {
-                self.services
-                    .connected
-                    .hello(connection.stable_id(), endpoint.clone(), hello);
+                self.services.connected.hello(
+                    connection.stable_id(),
+                    ConnectedDevice {
+                        endpoint: endpoint.clone(),
+                        device_name: hello.device_name.clone(),
+                        client_name: hello.client_name.clone(),
+                        client_version: hello.client_version.clone(),
+                        platform: hello.platform,
+                        capabilities: hello.capabilities.clone(),
+                    },
+                );
                 let agreed = hello.features & features();
                 self.features.note(connection.stable_id(), agreed);
                 profile_events = agreed.contains(Feature::October2026);

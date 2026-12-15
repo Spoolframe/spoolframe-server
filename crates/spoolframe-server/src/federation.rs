@@ -37,6 +37,8 @@ pub mod stats;
 mod subtitles;
 #[cfg(test)]
 mod test_holds;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_pairs;
 mod tokens;
 
 pub use cache::{Links, PeerCache};
@@ -51,10 +53,6 @@ pub use proxy::{
 };
 pub use redeem::PlayTokenError;
 pub use replica::{DEFAULT_SYNC_EVERY, ReplicaError, SyncLimits};
-/// A server sharing its movies with Bob's, for the tests of what uses a
-/// federation.
-#[cfg(test)]
-pub(crate) use tokens::tests as test_pairs;
 pub use tokens::{AssertError, PLAY_TOKEN_LIFETIME};
 
 use std::net::SocketAddr;
@@ -478,8 +476,8 @@ impl Federation {
     }
 
     /// The auth its sessions are kept in: for tests.
-    #[cfg(test)]
-    pub(crate) fn auth(&self) -> &Auth {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn auth(&self) -> &Auth {
         &self.auth
     }
 

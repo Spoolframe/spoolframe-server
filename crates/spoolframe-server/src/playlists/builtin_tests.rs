@@ -225,7 +225,7 @@ struct Harness {
 
 /// Alice and Bob; Bob may not see track 103.
 async fn harness(test: &str) -> Harness {
-    let dir = crate::store::tests::state_dir(&format!("liked-{test}")).await;
+    let dir = crate::store::test_helpers::state_dir(&format!("liked-{test}")).await;
     let store = Store::open(dir.as_ref()).await.unwrap();
     let music = Arc::new(Music::new());
     let ffprobe = fake_ffprobe(dir.as_ref(), "mkv-forced-subs.json");
