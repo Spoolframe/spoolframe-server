@@ -449,8 +449,8 @@ async fn intrude(
 
 /// The first [`READ`] bytes of HLS segment `n` (0 is the init segment).
 fn segment(session: &str, handle: &PlaybackHandle, revision: u64, n: u32) -> ResourceRequest {
-    ResourceRequest::Media {
-        request: MediaRead {
+    ResourceRequest::media(
+        MediaRead {
             session: SessionId(session.to_owned()),
             handle: handle.clone(),
             offset: 0,
@@ -460,7 +460,8 @@ fn segment(session: &str, handle: &PlaybackHandle, revision: u64, n: u32) -> Res
             variant: 0,
         },
         revision,
-    }
+        None,
+    )
 }
 
 /// The session user's progress on `id`, as `Item` shows it.

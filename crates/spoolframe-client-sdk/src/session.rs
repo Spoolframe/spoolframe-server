@@ -2692,6 +2692,7 @@ impl Session {
         direct: bool,
     ) -> Result<(MediaReadResponse, Vec<u8>), SdkError> {
         let timeouts = self.client.inner.timeouts;
+        let trace = self.client.trace();
         let revision = self
             .client
             .playback_revision(self.server, &self.token, &request.handle)
@@ -2699,11 +2700,12 @@ impl Session {
         let metering = self.metering(direct);
         self.client
             .on_connection(self.server, Some(&self.token), true, |conn| {
-                let metering = metering.clone();
+                let (metering, trace) = (metering.clone(), trace.clone());
                 async move {
                     conn.read(
                         request,
                         revision,
+                        trace,
                         timeouts.of_read(),
                         timeouts.request,
                         metering,
@@ -2724,6 +2726,7 @@ impl Session {
         direct: bool,
     ) -> Result<(MediaReadResponse, Option<crate::connection::BodyStream>), SdkError> {
         let timeouts = self.client.inner.timeouts;
+        let trace = self.client.trace();
         let revision = self
             .client
             .playback_revision(self.server, &self.token, &request.handle)
@@ -2731,11 +2734,12 @@ impl Session {
         let metering = self.metering(direct);
         self.client
             .on_connection(self.server, Some(&self.token), true, |conn| {
-                let metering = metering.clone();
+                let (metering, trace) = (metering.clone(), trace.clone());
                 async move {
                     conn.read_open(
                         request,
                         revision,
+                        trace,
                         timeouts.of_read(),
                         timeouts.request,
                         metering,

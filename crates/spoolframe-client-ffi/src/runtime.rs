@@ -80,10 +80,11 @@ where
 }
 
 /// Spawn on the SDK's runtime, as the SDK's readers take it: their
-/// fetches run there while a foreign thread waits on a read.
-pub(crate) fn spawner() -> spoolframe_client_sdk::reader::Spawn {
-    std::sync::Arc::new(|work| {
-        RUNTIME.spawn(work);
+/// fetches run there while a foreign thread waits on a read, each with
+/// the trace of the player's latest read (`reads`).
+pub(crate) fn spawner(reads: crate::trace::PlayerReads) -> spoolframe_client_sdk::reader::Spawn {
+    std::sync::Arc::new(move |work| {
+        RUNTIME.spawn(reads.within(work));
     })
 }
 

@@ -32,6 +32,7 @@ use crate::reader::PlaybackReader;
 use crate::resources::{PlaybackResource, bridge};
 use crate::runtime::{block, run};
 use crate::session::SpoolSession;
+use crate::trace::Captured;
 use crate::values::{AudioOutput, ScreenCapabilities};
 
 /// A playback as it plays now, for the player.
@@ -465,8 +466,9 @@ impl SpoolPlayback {
     }
 
     /// The plan the player is on, and its reader, made on first use (or
-    /// why not: the plan moved on): one lock, no lookup.
-    fn reader(&self) -> Result<Reading, SpoolError> {
+    /// why not: the plan moved on): one lock, no lookup. `asked` is the
+    /// trace of the read that makes it, asked before this lock.
+    fn reader(&self, asked: &Captured) -> Result<Reading, SpoolError> {
         let mut current = self.current.lock().expect("never poisoned");
         if current.ended {
             return Err(SpoolError::PlaybackExpired);
@@ -475,7 +477,8 @@ impl SpoolPlayback {
         if let Some(reader) = &current.reader {
             return Ok((plan, Ok(reader.clone())));
         }
-        let reader = crate::reader::reader(plan.clone(), current.start.duration).map(Arc::new);
+        let reader = crate::reader::reader(plan.clone(), current.start.duration, asked.clone())
+            .map(Arc::new);
         if let Ok(reader) = &reader {
             reader.set_flushing(current.flushing);
             current.reader = Some(reader.clone());
@@ -580,9 +583,13 @@ impl SpoolPlayback {
     /// kept, a player starting over, is `ReadBehind`, and `seek` is the way
     /// back. An HLS conversion is read by name (`open_resource`).
     pub fn read(self: Arc<Self>, offset: u64, length: u64) -> Result<Vec<u8>, SpoolError> {
-        let (seen, reader) = self.reader()?;
+        // The app's trace source is asked once per read, here on the
+        // player's thread as the read starts, and before `current` is
+        // taken: it is foreign code, never run under the playback's lock.
+        let asked = crate::trace::capture();
+        let (seen, reader) = self.reader(&asked)?;
         reader
-            .and_then(|reader| reader.read(offset, length))
+            .and_then(|reader| reader.read(offset, length, asked))
             .map_err(|error| self.failed(seen, error))
     }
 

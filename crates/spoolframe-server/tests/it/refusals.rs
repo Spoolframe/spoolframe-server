@@ -561,8 +561,8 @@ async fn another_session_s_playback_is_logged() {
     // handle would read: the test helper would ask for it as bob first.
     let revision = tv.revision(&alice, &handle).await.unwrap();
     let (response, _) = tv
-        .resource(&ResourceRequest::Media {
-            request: MediaRead {
+        .resource(&ResourceRequest::media(
+            MediaRead {
                 session: bob.clone(),
                 handle: handle.clone(),
                 offset: 0,
@@ -572,7 +572,8 @@ async fn another_session_s_playback_is_logged() {
                 variant: 0,
             },
             revision,
-        })
+            None,
+        ))
         .await;
     assert!(
         matches!(

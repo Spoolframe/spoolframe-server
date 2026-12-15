@@ -171,8 +171,7 @@ fn resources() -> Vec<(&'static str, ResourceRequest)> {
     vec![
         (
             "media",
-            ResourceRequest::Media {
-                request: MediaRead {
+            ResourceRequest::media(MediaRead {
                     session: session.clone(),
                     handle: handle.clone(),
                     offset: 0,
@@ -180,14 +179,11 @@ fn resources() -> Vec<(&'static str, ResourceRequest)> {
                     epoch: 0,
                     segment: Some(1),
                     variant: 0,
-                },
-                revision: 0,
-            },
+                }, 0, None),
         ),
         (
             "media-rung",
-            ResourceRequest::Media {
-                request: MediaRead {
+            ResourceRequest::media(MediaRead {
                     session: session.clone(),
                     handle: handle.clone(),
                     offset: 0,
@@ -195,9 +191,7 @@ fn resources() -> Vec<(&'static str, ResourceRequest)> {
                     epoch: 1,
                     segment: Some(7),
                     variant: 2,
-                },
-                revision: 1,
-            },
+                }, 1, None),
         ),
         (
             "subtitle",

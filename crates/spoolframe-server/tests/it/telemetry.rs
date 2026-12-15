@@ -737,8 +737,8 @@ async fn a_media_read_is_a_span_about_its_playback() {
     assert_eq!(bytes.len(), 500);
     // A read at a revision the playback is not at is refused.
     let (refused, _) = client
-        .resource(&ResourceRequest::Media {
-            request: MediaRead {
+        .resource(&ResourceRequest::media(
+            MediaRead {
                 session: session.clone(),
                 handle: handle.clone(),
                 offset: 0,
@@ -747,8 +747,9 @@ async fn a_media_read_is_a_span_about_its_playback() {
                 segment: None,
                 variant: 0,
             },
-            revision: 7,
-        })
+            7,
+            None,
+        ))
         .await;
     assert!(
         matches!(refused, ResourceResponse::Error { .. }),
@@ -786,6 +787,156 @@ async fn a_media_read_is_a_span_about_its_playback() {
         attribute(&reads[1].attributes, "outcome").as_deref(),
         Some("revision_conflict")
     );
+}
+
+/// `bytes` as lowercase hex, as a traceparent writes ids.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The `segment read` spans exported, as (trace id, parent span id).
+fn read_parents(spans: &[Span]) -> Vec<(String, String)> {
+    named(spans, "segment read")
+        .into_iter()
+        .map(|s| (hex(&s.trace_id), hex(&s.parent_span_id)))
+        .collect()
+}
+
+/// The app's trace a test read names, and its parent span: one per read.
+const READ_TRACE: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+
+fn read_traceparent(span_id: &str) -> String {
+    format!("00-{READ_TRACE}-{span_id}-01")
+}
+
+/// A read of a direct play's file that names the app's span
+/// (`ResourceRequest::Media.trace`) is that span's child, and still about
+/// its playback. A read that names none, or a value that is not a
+/// traceparent, is answered all the same, and its span is a root.
+#[tokio::test]
+async fn a_direct_read_is_a_child_of_the_span_its_app_names() {
+    if !support::alone("telemetry::a_direct_read_is_a_child_of_the_span_its_app_names") {
+        return;
+    }
+    let traced = Traced::start("trace-read-parent").await;
+    traced.server.write_media(4096);
+    let (client, session) = traced.alice().await;
+    let handle = start_playback(&client, &session).await;
+    let named_span = read_traceparent("00f067aa0ba902b7");
+    for trace in [
+        Some(named_span.as_str()),
+        None,
+        Some("00-not-a-traceparent"),
+    ] {
+        let (read, bytes) = client
+            .media_in(
+                MediaRead {
+                    session: session.clone(),
+                    handle: handle.clone(),
+                    offset: 1000,
+                    length: 500,
+                    epoch: 0,
+                    segment: None,
+                    variant: 0,
+                },
+                trace,
+            )
+            .await;
+        assert!(
+            matches!(read, spoolframe_protocol::MediaReadResponse::Ok(_)),
+            "{trace:?}: {read:?}"
+        );
+        assert_eq!(bytes.len(), 500, "{trace:?}");
+    }
+
+    traced
+        .until_spans("the three reads' spans", |spans| {
+            named(spans, "segment read").len() == 3
+        })
+        .await;
+    let spans = traced.spans().await;
+    let playback = named(&spans, "playback")[0];
+    for read in named(&spans, "segment read") {
+        assert!(about(read, playback), "{read:?}");
+    }
+    let parents = read_parents(&spans);
+    assert!(
+        parents.contains(&(READ_TRACE.to_owned(), "00f067aa0ba902b7".to_owned())),
+        "the read is the app's span's child: {parents:?}"
+    );
+    assert_eq!(
+        parents
+            .iter()
+            .filter(|(trace, parent)| trace != READ_TRACE && parent.is_empty())
+            .count(),
+        2,
+        "no trace, or not a traceparent, leaves a root: {parents:?}"
+    );
+}
+
+/// A read of a conversion's output names the app's span as a direct read
+/// does: a progressive conversion's output, and an HLS segment over QUIC.
+/// Real ffmpeg, on generated media whose AC-3 each device has converted.
+#[tokio::test]
+async fn a_converted_read_is_a_child_of_the_span_its_app_names() {
+    if !support::alone("telemetry::a_converted_read_is_a_child_of_the_span_its_app_names") {
+        return;
+    }
+    let traced = Traced::start_with(
+        "trace-converted-parent",
+        ServerOptions {
+            real_media: true,
+            ..ServerOptions::default()
+        },
+    )
+    .await;
+    traced.server.generate_media(20, "libx264", "ac3");
+    let (desktop, desktop_session) = traced.alice_on(support::progressive_capabilities()).await;
+    let phone = traced.server.client().await;
+    phone
+        .hello_with(None, Some(support::hls_capabilities()))
+        .await;
+    let phone_session = phone.login("alice", "correct horse").await;
+    let reads = [
+        (&desktop, &desktop_session, None, "1111111111111111"),
+        (&phone, &phone_session, Some(1), "2222222222222222"),
+    ];
+    for (client, session, segment, span_id) in reads {
+        let handle = start_playback(client, session).await;
+        let (read, bytes) = client
+            .media_in(
+                MediaRead {
+                    session: session.clone(),
+                    handle,
+                    offset: 0,
+                    length: 4096,
+                    epoch: 0,
+                    segment,
+                    variant: 0,
+                },
+                Some(&read_traceparent(span_id)),
+            )
+            .await;
+        assert!(
+            matches!(read, spoolframe_protocol::MediaReadResponse::Ok(_)),
+            "{segment:?}: {read:?}"
+        );
+        assert!(!bytes.is_empty(), "{segment:?}");
+    }
+
+    traced
+        .until_spans("both reads' spans", |spans| {
+            named(spans, "segment read").len() >= 2
+        })
+        .await;
+    let spans = traced.spans().await;
+    let parents = read_parents(&spans);
+    for (_, _, segment, span_id) in reads {
+        assert!(
+            parents.contains(&(READ_TRACE.to_owned(), span_id.to_owned())),
+            "the read of {segment:?} is the app's span's child: {parents:?}"
+        );
+    }
 }
 
 /// The names of `span`'s events.
@@ -1194,8 +1345,8 @@ async fn a_client_request_is_a_child_of_the_span_its_app_names() {
 }
 
 /// The SDK sends the trace its app's source gives (`ClientOptions::trace`)
-/// with each request, so the server's span of it is the app's span's
-/// child; with no source, it sends none.
+/// with each request and each media read, so the server's span of it is
+/// the app's span's child; with no source, it sends none.
 #[tokio::test]
 async fn the_sdk_sends_its_app_s_trace() {
     if !support::alone("telemetry::the_sdk_sends_its_app_s_trace") {
@@ -1203,6 +1354,7 @@ async fn the_sdk_sends_its_app_s_trace() {
     }
     use spoolframe_client_sdk::{ClientOptions, MemoryStorage, TraceParent, TraceSource};
     let traced = Traced::start("trace-sdk").await;
+    traced.server.write_media(4096);
     traced.server.add_user("alice", "correct horse", None).await;
     let parent = TraceParent {
         trace_id: [0x4b; 16],
@@ -1237,108 +1389,114 @@ async fn the_sdk_sends_its_app_s_trace() {
         .await
         .unwrap();
     alice.libraries().await.unwrap();
+    // A read whole, and a read whose bytes are handed on as they arrive.
+    let playback = alice
+        .open_playback(
+            support::movie().id(),
+            None,
+            spoolframe_client_sdk::PlaybackOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(playback.read(1000, 500).await.unwrap().len(), 500);
+    let stream = playback.read_stream(2000, 500).await.unwrap();
+    assert_eq!(stream.sent, 500);
 
     traced
-        .until_spans("the libraries request's span", |spans| {
+        .until_spans("the libraries request's and the reads' spans", |spans| {
             named(spans, "client request")
                 .iter()
                 .any(|s| attribute(&s.attributes, "request").as_deref() == Some("libraries"))
+                && named(spans, "segment read").len() == 2
         })
         .await;
     let spans = traced.spans().await;
     let libraries = request(&spans, "libraries");
-    assert_eq!(
-        libraries.trace_id,
-        parent.trace_id.to_vec(),
-        "{libraries:?}"
-    );
-    assert_eq!(
-        libraries.parent_span_id,
-        parent.span_id.to_vec(),
-        "{libraries:?}"
-    );
+    for span in [libraries].into_iter().chain(named(&spans, "segment read")) {
+        assert_eq!(span.trace_id, parent.trace_id.to_vec(), "{span:?}");
+        assert_eq!(span.parent_span_id, parent.span_id.to_vec(), "{span:?}");
+    }
     client.close().await;
 }
 
-/// The FFI's `SpoolClient.open(…, trace)` is `ClientOptions::trace` for
-/// the apps: a request carries the traceparent the app's
-/// `TraceContextSource` gives, so the server's span is the app's span's
-/// child. The source answers as OpenTelemetry's `Span.current()` does:
-/// only on the thread that made the call (a Java ThreadLocal, Swift's
-/// TaskLocal), so it is asked there, not on the core's own threads. Two
-/// calls at once from two threads each carry their own. A value that is
-/// not a traceparent is no trace: the request is still answered, and its
-/// span is a root of its own.
-#[tokio::test]
-async fn the_ffi_sends_the_trace_its_app_gives() {
-    if !support::alone("telemetry::the_ffi_sends_the_trace_its_app_gives") {
-        return;
-    }
-    use spoolframe_client_ffi::{CoreStorage, DeviceSpec, SpoolClient, TraceContextSource};
+/// An app's storage, in memory.
+#[derive(Default)]
+struct Memory(std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>);
 
-    #[derive(Default)]
-    struct Memory(std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>);
-    type Kept = Result<Option<Vec<u8>>, spoolframe_client_ffi::StorageFailure>;
-    impl Memory {
-        fn get(&self, key: String) -> Kept {
-            Ok(self.0.lock().unwrap().get(&key).cloned())
-        }
-        fn put(&self, key: String, value: Option<Vec<u8>>) {
-            let mut kept = self.0.lock().unwrap();
-            match value {
-                Some(value) => kept.insert(key, value),
-                None => kept.remove(&key),
-            };
-        }
-    }
-    impl CoreStorage for Memory {
-        fn secret(&self, key: String) -> Kept {
-            self.get(format!("secret/{key}"))
-        }
-        fn set_secret(
-            &self,
-            key: String,
-            value: Option<Vec<u8>>,
-        ) -> Result<(), spoolframe_client_ffi::StorageFailure> {
-            self.put(format!("secret/{key}"), value);
-            Ok(())
-        }
-        fn data(&self, key: String) -> Kept {
-            self.get(format!("data/{key}"))
-        }
-        fn set_data(
-            &self,
-            key: String,
-            value: Option<Vec<u8>>,
-        ) -> Result<(), spoolframe_client_ffi::StorageFailure> {
-            self.put(format!("data/{key}"), value);
-            Ok(())
-        }
-    }
+type Kept = Result<Option<Vec<u8>>, spoolframe_client_ffi::StorageFailure>;
 
-    std::thread_local! {
-        /// The span current on this thread, as the app's tracer has it.
-        static CURRENT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+impl Memory {
+    fn get(&self, key: String) -> Kept {
+        Ok(self.0.lock().unwrap().get(&key).cloned())
     }
-    /// The app's tracer: it answers with the span current on the thread
-    /// that asks, and with none on any other.
-    struct App;
-    impl TraceContextSource for App {
-        fn current_traceparent(&self) -> Option<String> {
-            CURRENT.with_borrow(Clone::clone)
-        }
+    fn put(&self, key: String, value: Option<Vec<u8>>) {
+        let mut kept = self.0.lock().unwrap();
+        match value {
+            Some(value) => kept.insert(key, value),
+            None => kept.remove(&key),
+        };
     }
+}
 
-    let traced = Traced::start("trace-ffi").await;
+impl spoolframe_client_ffi::CoreStorage for Memory {
+    fn secret(&self, key: String) -> Kept {
+        self.get(format!("secret/{key}"))
+    }
+    fn set_secret(
+        &self,
+        key: String,
+        value: Option<Vec<u8>>,
+    ) -> Result<(), spoolframe_client_ffi::StorageFailure> {
+        self.put(format!("secret/{key}"), value);
+        Ok(())
+    }
+    fn data(&self, key: String) -> Kept {
+        self.get(format!("data/{key}"))
+    }
+    fn set_data(
+        &self,
+        key: String,
+        value: Option<Vec<u8>>,
+    ) -> Result<(), spoolframe_client_ffi::StorageFailure> {
+        self.put(format!("data/{key}"), value);
+        Ok(())
+    }
+}
+
+std::thread_local! {
+    /// The span current on this thread, as the app's tracer has it.
+    static CURRENT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The app's tracer: it answers with the span current on the thread
+/// that asks, and with none on any other.
+struct App;
+
+impl spoolframe_client_ffi::TraceContextSource for App {
+    fn current_traceparent(&self) -> Option<String> {
+        CURRENT.with_borrow(Clone::clone)
+    }
+}
+
+/// An app on the FFI, its trace from [`App`], that plays what
+/// `capabilities` say: signed in to `traced`'s server as alice, whom this
+/// adds.
+async fn ffi_alice(
+    traced: &Traced,
+    capabilities: spoolframe_client_ffi::values::DeviceCapabilities,
+) -> (
+    Arc<spoolframe_client_ffi::SpoolClient>,
+    Arc<spoolframe_client_ffi::SpoolSession>,
+) {
     traced.server.add_user("alice", "correct horse", None).await;
-    let client = SpoolClient::open(
+    let client = spoolframe_client_ffi::SpoolClient::open(
         Arc::new(Memory::default()),
-        DeviceSpec {
+        spoolframe_client_ffi::DeviceSpec {
             name: "phone".into(),
             client_name: "trace-ffi-test".into(),
             client_version: "0".into(),
             platform: spoolframe_client_sdk::types::Platform::Android,
-            capabilities: spoolframe_client_ffi::values::DeviceCapabilities::default(),
+            capabilities,
             relays: false,
             experimental: spoolframe_client_sdk::Experimental::default(),
             downloads_dir: None,
@@ -1365,6 +1523,25 @@ async fn the_ffi_sends_the_trace_its_app_gives() {
         .sign_in(server, "alice".into(), "correct horse".into(), false)
         .await
         .unwrap();
+    (client, alice)
+}
+
+/// The FFI's `SpoolClient.open(…, trace)` is `ClientOptions::trace` for
+/// the apps: a request carries the traceparent the app's
+/// `TraceContextSource` gives, so the server's span is the app's span's
+/// child. The source answers as OpenTelemetry's `Span.current()` does:
+/// only on the thread that made the call (a Java ThreadLocal, Swift's
+/// TaskLocal), so it is asked there, not on the core's own threads. Two
+/// calls at once from two threads each carry their own. A value that is
+/// not a traceparent is no trace: the request is still answered, and its
+/// span is a root of its own.
+#[tokio::test]
+async fn the_ffi_sends_the_trace_its_app_gives() {
+    if !support::alone("telemetry::the_ffi_sends_the_trace_its_app_gives") {
+        return;
+    }
+    let traced = Traced::start("trace-ffi").await;
+    let (client, alice) = ffi_alice(&traced, Default::default()).await;
 
     // Two calls at once, each from a thread of its own with its own span
     // current, as two screens' coroutines would make them.
@@ -1427,6 +1604,72 @@ async fn the_ffi_sends_the_trace_its_app_gives() {
             apps.iter().all(|(app, _)| trace != app) && parent.is_empty()
         }),
         "a value that is not a traceparent leaves a root: {parents:?}"
+    );
+    client.close().await;
+}
+
+/// A player's read of a playback on the FFI (`SpoolPlayback.read`, from
+/// Media3's `DataSource` on its loading thread) is no call that runs on
+/// the core: the reads it needs from the server are made by the reader's
+/// fetches on the core's threads, read ahead of the player. Each read
+/// asks the app's source on the player's thread as it starts, and the
+/// fetches carry what the latest read was given: the server's spans of
+/// them are children of the app's span of the player's read.
+#[tokio::test]
+async fn the_ffi_sends_the_player_s_read_trace_with_its_fetches() {
+    if !support::alone("telemetry::the_ffi_sends_the_player_s_read_trace_with_its_fetches") {
+        return;
+    }
+    use spoolframe_types::{AudioCodec, Container, SubtitleFormat, VideoCodec};
+    let traced = Traced::start("trace-ffi-read").await;
+    traced.server.write_media(4096);
+    let (client, alice) = ffi_alice(
+        &traced,
+        spoolframe_client_ffi::values::DeviceCapabilities {
+            video: vec![VideoCodec::Hevc],
+            audio: vec![AudioCodec::Eac3],
+            containers: vec![Container::Matroska],
+            subtitles: vec![SubtitleFormat::Srt],
+            ..Default::default()
+        },
+    )
+    .await;
+    let playback = alice
+        .open_playback(
+            support::movie().id().clone(),
+            None,
+            None,
+            spoolframe_client_sdk::PlaybackQuality::Original,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let span = "3333333333333333";
+    // The player's loading thread, its `data.read` span current: not
+    // this runtime's, which the server runs on.
+    let player = std::thread::spawn(move || {
+        CURRENT.set(Some(read_traceparent(span)));
+        playback.read(1000, 500).map(|bytes| bytes.len())
+    });
+    let read = tokio::task::spawn_blocking(move || player.join().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(read.unwrap(), 500);
+
+    traced
+        .until_spans("the fetch's span", |spans| {
+            !named(spans, "segment read").is_empty()
+        })
+        .await;
+    let parents = read_parents(&traced.spans().await);
+    assert!(
+        parents
+            .iter()
+            .all(|parent| parent == &(READ_TRACE.to_owned(), span.to_owned())),
+        "each fetch is the player's read's child: {parents:?}"
     );
     client.close().await;
 }

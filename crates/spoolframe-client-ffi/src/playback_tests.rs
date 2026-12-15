@@ -774,9 +774,10 @@ async fn a_playback_the_bridge_does_not_serve_is_open_under_its_token() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reader_s_bytes_from_after_a_new_plan_are_refused() {
     let playback = playing(Arc::default(), snapshot());
-    let reader = crate::reader::reader(playback.registered().unwrap(), None).unwrap();
+    let reader =
+        crate::reader::reader(playback.registered().unwrap(), None, Default::default()).unwrap();
     plan_again_behind(&playback).await;
-    let read = tokio::task::spawn_blocking(move || reader.read(0, 2))
+    let read = tokio::task::spawn_blocking(move || reader.read(0, 2, Default::default()))
         .await
         .unwrap();
     assert_eq!(read, Err(SpoolError::Replanned));
@@ -1278,5 +1279,62 @@ fn a_start_and_a_seek_carry_the_trace_of_the_apps_call() {
     assert_eq!(
         *backend.traced.lock().unwrap(),
         [("start", span.clone()), ("seek", span)]
+    );
+}
+
+/// A player's read asks the app's trace source once, on the player's
+/// thread, and never with the playback's lock held: the source is
+/// foreign code, which may be slow or call back into the core. The first
+/// read, which makes the reader, asks once too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_asks_the_trace_source_once_and_not_under_the_playback_s_lock() {
+    /// Counts what it is asked on the player's thread (other tests'
+    /// calls ask every source too), and whether the playback's lock was
+    /// held then.
+    struct Counting {
+        player: std::sync::OnceLock<std::thread::ThreadId>,
+        playback: std::sync::OnceLock<std::sync::Weak<SpoolPlayback>>,
+        asked: std::sync::atomic::AtomicUsize,
+        under_lock: std::sync::atomic::AtomicUsize,
+    }
+    impl crate::trace::TraceContextSource for Counting {
+        fn current_traceparent(&self) -> Option<String> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.player.get() != Some(&std::thread::current().id()) {
+                return None;
+            }
+            self.asked.fetch_add(1, SeqCst);
+            let playback = self.playback.get().and_then(std::sync::Weak::upgrade);
+            if playback.is_some_and(|playback| playback.current.try_lock().is_err()) {
+                self.under_lock.fetch_add(1, SeqCst);
+            }
+            None
+        }
+    }
+    const READS: usize = 3;
+    let source = Arc::new(Counting {
+        player: std::sync::OnceLock::new(),
+        playback: std::sync::OnceLock::new(),
+        asked: Default::default(),
+        under_lock: Default::default(),
+    });
+    // Held for the test: a source is asked while its probe lives.
+    let _registered = crate::trace::probe(source.clone());
+    let playback = playing(Arc::default(), snapshot());
+    source.playback.set(Arc::downgrade(&playback)).unwrap();
+    let reading = playback.clone();
+    let counting = source.clone();
+    let reads = tokio::task::spawn_blocking(move || {
+        counting.player.set(std::thread::current().id()).unwrap();
+        [(0, 2), (0, 1), (1, 1)].map(|(offset, length)| reading.clone().read(offset, length))
+    })
+    .await
+    .unwrap();
+    assert!(reads.iter().all(Result::is_ok), "{reads:?}");
+    let asked =
+        |count: &std::sync::atomic::AtomicUsize| count.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        (asked(&source.asked), asked(&source.under_lock)),
+        (READS, 0)
     );
 }

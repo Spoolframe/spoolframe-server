@@ -14,6 +14,15 @@
 //! playback's start, seek or track change). The SDK's [`TraceSource`]
 //! reads them there: work outside any app call (a reconnect, a download)
 //! has none, and sends no trace.
+//!
+//! A player's read (`SpoolPlayback.read`, on its loading thread) is not
+//! answered by a request of its own: the playback's reader fetches ahead
+//! of it on the runtime. So each read asks the sources once, on the
+//! player's thread as it starts and before it takes any playback lock
+//! ([`capture`]), and hands the answer to [`PlayerReads::read_starts`];
+//! the reader's fetches run with it, kept as the latest read's
+//! ([`PlayerReads::within`]): each request a fetch sends carries the
+//! span of the player's read that was latest when it went out.
 
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -40,8 +49,45 @@ pub trait TraceContextSource: Send + Sync {
 }
 
 /// Each source's answer, by its [`Registered`] (its address).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Captured(Vec<(usize, TraceParent)>);
+
+impl Captured {
+    /// What the source `key` names answered.
+    fn of(&self, key: usize) -> Option<TraceParent> {
+        self.0
+            .iter()
+            .find_map(|(of, parent)| (*of == key).then_some(*parent))
+    }
+}
+
+/// What the sources answered on a player's thread as its latest read of
+/// a playback started: the trace a playback reader's fetches send.
+#[derive(Clone, Default)]
+pub(crate) struct PlayerReads(Arc<Mutex<Captured>>);
+
+impl PlayerReads {
+    /// A read starts: keep what the sources gave on the player's thread
+    /// as it started (`asked`, from [`capture`]) in place of the read
+    /// before's. A read with no span current leaves the fetches with none.
+    /// Asks no source itself: the caller asked once, holding no lock.
+    pub(crate) fn read_starts(&self, asked: Captured) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = asked;
+    }
+
+    /// `work`, a fetch of the reader's: each request it sends carries the
+    /// latest read's trace, as it is when the request goes out.
+    pub(crate) fn within<F: Future>(&self, work: F) -> impl Future<Output = F::Output> + use<F> {
+        CallScope::new(self.clone()).run(work)
+    }
+
+    fn of(&self, key: usize) -> Option<TraceParent> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .of(key)
+    }
+}
 
 /// One client's source, while its client is open.
 struct Registered(Arc<dyn TraceContextSource>);
@@ -80,14 +126,16 @@ fn register(app: Arc<dyn TraceContextSource>) -> Arc<Registered> {
     registered
 }
 
-/// What `registered` answered for the call this runs in, if any.
+/// What `registered` answered for the call this runs in, if any: as the
+/// call started, or, for a playback reader's fetch, as the player's
+/// latest read did.
 fn from_caller(registered: &Arc<Registered>) -> Option<TraceParent> {
     let key = key(registered);
-    CallScope::current()?
-        .get::<Captured>()?
-        .0
-        .iter()
-        .find_map(|(of, parent)| (*of == key).then_some(*parent))
+    let scope = CallScope::current()?;
+    if let Some(reads) = scope.get::<PlayerReads>() {
+        return reads.of(key);
+    }
+    scope.get::<Captured>()?.of(key)
 }
 
 /// Ask every open client's source, here: on the caller's thread, as a
@@ -261,6 +309,39 @@ mod tests {
         SOURCES.lock().unwrap().push(Arc::downgrade(&registered));
         CURRENT.set(Some(VALID.to_owned()));
         assert_eq!(from_caller(&registered), None);
+    }
+
+    /// A playback reader's fetch, on the runtime, sends the span current
+    /// on the player's thread as its latest read started, as it is when
+    /// each request goes out; a read with none current leaves none.
+    #[test]
+    fn a_fetch_carries_the_player_s_latest_read() {
+        let registered = Arc::new(Registered(Arc::new(ThreadSpan)));
+        SOURCES.lock().unwrap().push(Arc::downgrade(&registered));
+        let reads = PlayerReads::default();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let sent_now = || {
+            let registered = registered.clone();
+            // Not this thread's span: the fetch runs on the runtime.
+            CURRENT.set(None);
+            runtime.block_on(
+                reads.within(async move { from_caller(&registered).map(|p| p.to_string()) }),
+            )
+        };
+        let mut sent = Vec::new();
+        for span in [Some(VALID), Some(OTHER), None] {
+            let reads = reads.clone();
+            std::thread::spawn(move || {
+                CURRENT.set(span.map(str::to_owned));
+                reads.read_starts(capture());
+            })
+            .join()
+            .unwrap();
+            sent.push(sent_now());
+        }
+        assert_eq!(sent, [Some(VALID.to_owned()), Some(OTHER.to_owned()), None]);
     }
 
     struct Panics;

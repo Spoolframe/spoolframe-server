@@ -2358,16 +2358,27 @@ impl TestClient {
 
     /// One MEDIA stream: `read` out, the response frame and the bytes back.
     pub async fn media(&self, read: MediaRead) -> (MediaReadResponse, Vec<u8>) {
+        self.media_in(read, None).await
+    }
+
+    /// [`Self::media`], the read part of the app's trace `trace` (a W3C
+    /// traceparent, sent as it is).
+    pub async fn media_in(
+        &self,
+        read: MediaRead,
+        trace: Option<&str>,
+    ) -> (MediaReadResponse, Vec<u8>) {
         use spoolframe_protocol::resource::{ResourceMetadata, ResourceRequest, ResourceResponse};
         let revision = match self.revision(&read.session, &read.handle).await {
             Ok(revision) => revision,
             Err(error) => return (MediaReadResponse::Err(error), Vec::new()),
         };
         let (response, bytes) = self
-            .resource(&ResourceRequest::Media {
-                request: read,
+            .resource(&ResourceRequest::media(
+                read,
                 revision,
-            })
+                trace.map(str::to_owned),
+            ))
             .await;
         let response = match response {
             ResourceResponse::Ready {

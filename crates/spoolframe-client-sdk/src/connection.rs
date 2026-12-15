@@ -523,17 +523,19 @@ impl ServerConnection {
     }
 
     /// One media read, counted as `metering` says: a direct read whole, a
-    /// converted one from its first byte.
+    /// converted one from its first byte. `trace`: the app's span it is
+    /// part of, as a W3C traceparent.
     pub async fn read(
         &self,
         request: &MediaRead,
         revision: u64,
+        trace: Option<String>,
         limit: Duration,
         stall: Duration,
         metering: Metering,
     ) -> Result<(MediaReadResponse, Vec<u8>), SdkError> {
         let (response, body) = self
-            .read_open(request, revision, limit, stall, metering)
+            .read_open(request, revision, trace, limit, stall, metering)
             .await?;
         let bytes = match body {
             Some(body) => body.collect().await?,
@@ -549,15 +551,13 @@ impl ServerConnection {
         &self,
         request: &MediaRead,
         revision: u64,
+        trace: Option<String>,
         limit: Duration,
         stall: Duration,
         metering: Metering,
     ) -> Result<(MediaReadResponse, Option<BodyStream>), SdkError> {
         let maximum = request.length.min(MAX_READ);
-        let request = ResourceRequest::Media {
-            request: request.clone(),
-            revision,
-        };
+        let request = ResourceRequest::media(request.clone(), revision, trace);
         let (response, body) = self
             .resource_open(&request, maximum, limit, stall, metering)
             .await?;

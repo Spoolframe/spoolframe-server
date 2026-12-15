@@ -165,7 +165,9 @@ pub struct ClientOptions {
     pub language: Option<String>,
     /// Where each request's trace comes from: the app's current span,
     /// as a W3C traceparent, sent with the request so the server's span
-    /// of it is that span's child. None by default, and then no trace
+    /// of it is that span's child. Media reads (a range of a direct
+    /// play's file, a progressive conversion's output, an HLS segment)
+    /// carry it too, asked as each read is sent. None by default, and then no trace
     /// is sent. The SDK makes no trace of its own: a parent the app
     /// never exports would leave the server's spans under one that
     /// does not exist.
@@ -2352,6 +2354,13 @@ impl Client {
         answered
     }
 
+    /// The app's trace a request made now is part of
+    /// ([`ClientOptions::trace`]), if it gives one. Asked before any
+    /// playback revision lock is taken, so a slow source never holds it.
+    pub(crate) fn trace(&self) -> Option<String> {
+        self.inner.trace.as_ref().and_then(TraceSource::current)
+    }
+
     /// [`Client::call_until`]'s work, in its span.
     async fn ask_until(
         &self,
@@ -2364,7 +2373,7 @@ impl Client {
         // it, so the server's span is its child. And before the revision
         // lock below, so a slow source never holds it; other locks of
         // ours may be held (a first progress report's sequence lock).
-        let trace = self.inner.trace.as_ref().and_then(TraceSource::current);
+        let trace = self.trace();
         let limit = self.inner.timeouts.of(&request);
         let handle = match &request {
             Request::ChangeSubtitle { handle, .. }

@@ -25,6 +25,7 @@ use spoolframe_protocol::rpc::{
     PlaybackRevision, RpcReply, RpcRequest, RpcResponse, ServerInstance,
 };
 use spoolframe_protocol::streams::{bi, reset, uni};
+use spoolframe_protocol::trace::TraceParent;
 use spoolframe_protocol::{
     ArtworkRequest, ArtworkSize, BitmapSubtitles, ChosenTracks, ConvertedSubtitle, MAX_READ,
     MediaRead, MediaReadReply, PlaybackHandle, PlaybackPlan, SUBTITLE_CHUNK, Selection,
@@ -2180,12 +2181,20 @@ impl ClientProtocol {
             .as_ref()
             .map_err(ToString::to_string)
             .and_then(|bytes| codec::decode::<ResourceRequest>(bytes).map_err(|e| e.to_string()));
-        // A read of a playback's media is its `segment read` span, in the
-        // playback's trace; any other resource (an image, a subtitle, a
-        // download) is a `resource` span. A resource request carries no
-        // trace context, so it is a root of its own.
+        // A read of a playback's media is its `segment read` span, linked
+        // to its playback, and a child of the app's span when the read
+        // names one (`ResourceRequest::Media.trace`), as an RPC's is; else
+        // a root of its own. Any other resource (an image, a subtitle, a
+        // download) carries no trace context: a `resource` span, a root.
         let span = match &request {
-            Ok(ResourceRequest::Media { request, .. }) => self.segment_read_span(request),
+            Ok(ResourceRequest::Media { request, trace, .. }) => {
+                let span = self.segment_read_span(request);
+                // Before the span is first entered.
+                if let Some(parent) = trace.as_deref().and_then(TraceParent::parse) {
+                    crate::telemetry::adopt(&span, parent);
+                }
+                span
+            }
             _ => tracing::info_span!(
                 target: crate::metrics::stage::PERF,
                 "resource",
@@ -2398,7 +2407,9 @@ impl ClientProtocol {
                     ResourceBody::Bytes(image.bytes),
                 ))
             }
-            ResourceRequest::Media { request, revision } => {
+            ResourceRequest::Media {
+                request, revision, ..
+            } => {
                 let checked = self
                     .checked_read(connection, state, &request, revision)
                     .await;
@@ -9680,17 +9691,10 @@ impl Asked {
     }
 
     fn resource(bytes: &[u8]) -> Self {
+        // `kind` and `session` match every kind in the protocol crate, so a
+        // new one is named there before it builds.
         let (request, session) = match codec::decode::<ResourceRequest>(bytes) {
-            Ok(ResourceRequest::Artwork { request, .. }) => ("artwork", Some(request.session)),
-            Ok(ResourceRequest::Media { request, .. }) => ("media", Some(request.session)),
-            Ok(ResourceRequest::Subtitle { session, .. }) => ("subtitle", Some(session)),
-            Ok(ResourceRequest::SubtitleSegment { session, .. }) => {
-                ("subtitle_segment", Some(session))
-            }
-            Ok(ResourceRequest::SetPlaylistArt { session, .. }) => {
-                ("set_playlist_art", Some(session))
-            }
-            Ok(ResourceRequest::Download { session, .. }) => ("download", Some(session)),
+            Ok(request) => (request.kind(), Some(request.session().clone())),
             Err(_) => ("resource", None),
         };
         Self {
@@ -10037,15 +10041,8 @@ fn create_invite_error(e: crate::invites::CreateError) -> Error {
 
 /// A resource request's kind, as its span names it: never what it reads.
 fn resource_kind(request: &Result<ResourceRequest, String>) -> &'static str {
-    match request {
-        Ok(ResourceRequest::Artwork { .. }) => "artwork",
-        Ok(ResourceRequest::Media { .. }) => "media",
-        Ok(ResourceRequest::Subtitle { .. }) => "subtitle",
-        Ok(ResourceRequest::SubtitleSegment { .. }) => "subtitle_segment",
-        Ok(ResourceRequest::SetPlaylistArt { .. }) => "set_playlist_art",
-        Ok(ResourceRequest::Download { .. }) => "download",
-        Err(_) => "malformed",
-    }
+    // `ResourceRequest::kind` matches every kind in the protocol crate.
+    request.as_ref().map_or("malformed", ResourceRequest::kind)
 }
 
 /// Whether a request is a catalog read the server stops working on when

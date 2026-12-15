@@ -424,6 +424,49 @@ Work that several calls wait on at once runs once, and carries the trace
 of the call that started it: a reconnect, a playback's
 `playback_revision`. The calls that joined it are not its parents.
 
+Media reads carry a trace too (server 0.22.0 and later; an older server
+ignores it), so the server's span of each read (`segment read`) is a
+child of the app's span:
+
+- A read the core makes for a call (`openResource` and the reads of the
+  `PlaybackResource` it returns, an HLS segment read by name) carries
+  what any call does: the span current on the thread that made it. A
+  segment the core already had, fetched ahead, was sent with none. The
+  loopback bridge's reads (`play`, a URL player) are made for the
+  player's HTTP requests, not for an app call, and carry none.
+- `SpoolPlayback.read` is different. It is not an async call, and the
+  core does not answer it from the server directly: the playback's
+  reader fetches blocks (direct play) or chunks (a progressive
+  conversion) on the core's threads, ahead of the player. So each
+  `read` asks the source on the thread that calls it, as it starts, and
+  the reader's fetches send what the latest `read` was given, as each
+  fetch request goes out. Make the span of a read current on the
+  player's loading thread for the length of `read` (in Media3, wrap the
+  `DataSource`'s `read` in its span's `makeCurrent()` scope), and the
+  server's spans of the fetches become children of your `data.read`
+  spans. A fetch sent ahead of the player is the child of the read that
+  was latest when it was sent, not of the read that later took its
+  bytes. A request the reader makes because the link is too slow (a new
+  plan for the link) carries the same trace.
+
+On the reading path the source is asked once per `read`, on the
+player's thread: keep it as quick as `Span.current()`. A read never
+waits for it beyond that call.
+
+```kotlin
+override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+    val span = tracer.spanBuilder("data.read").startSpan()
+    try {
+        span.makeCurrent().use { // the fetches this read sends carry it
+            val bytes = playback.read(position.toULong(), length.toULong())
+            // ...
+        }
+    } finally {
+        span.end()
+    }
+}
+```
+
 Asking on the caller's thread relies on how UniFFI 0.32's Kotlin and
 Swift bindings poll an async call: first from inside the foreign side's
 `suspendCancellableCoroutine` / `withUnsafeContinuation`, on the thread

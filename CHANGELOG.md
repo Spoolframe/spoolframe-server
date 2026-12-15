@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- **BREAKING, protocol (Rust source only):** `ResourceRequest` is
+  `#[non_exhaustive]`, and so is its `Media` variant, which gains
+  `trace`. Rust code in another crate that matches `ResourceRequest`
+  needs a `_ =>` arm, a pattern on `Media` needs `..`, and a `Media` is
+  made with `ResourceRequest::media(request, revision, trace)`. Once
+  done, a later version can add a kind of resource request, or a field
+  of `Media`, without breaking your build. The wire is unchanged for
+  either side; Kotlin and Swift do not see the type.
+- Added, protocol: a `media` resource request may carry `trace`, the
+  app's span as a W3C `traceparent`, as `RpcRequest.trace` does. The
+  server's `segment read` span of the read is then a child of the app's
+  span: a range of a direct play's file, a progressive conversion's
+  output and an HLS segment alike. The field is left out when absent,
+  and a server that does not know it ignores it, so either side may be
+  older. A value that is not a traceparent is ignored and never
+  refused.
+- Added, SDK: media reads carry the trace `ClientOptions::trace` gives,
+  asked as each read is sent.
+- Added, FFI: `SpoolPlayback.read` asks the `TraceContextSource` on the
+  player's thread as each read starts, and the playback reader's
+  fetches carry the latest read's span. Wrap a Media3 `DataSource`'s
+  `read` in its span, and the server's spans of the fetches are
+  children of your `data.read` spans. `openResource` reads carry the
+  calling thread's span, as any call does.
 - Added, protocol (client-visible types): `Reply::PlaybackStarted` and
   `Reply::PlaybackChanged` have `seen_path: Option<SeenPath>` beside
   `wan`: the path the server saw the device's connection go by, which

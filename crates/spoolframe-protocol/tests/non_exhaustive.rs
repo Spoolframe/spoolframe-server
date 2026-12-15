@@ -1,7 +1,7 @@
 //! Every public enum the wire can grow is `#[non_exhaustive]` (0.21): one
 //! with a `#[serde(other)]` catch-all, which an older reader decodes a
-//! newer variant into, and the message enums `Request`, `Event` and
-//! `Reply`. `Response` is the one exception ([`EXHAUSTIVE`]). Rust code of another
+//! newer variant into, the message enums `Request`, `Event` and
+//! `Reply`, and `ResourceRequest` (0.22). `Response` is the one exception ([`EXHAUSTIVE`]). Rust code of another
 //! crate that matches one then has a `_ =>` arm already, so a variant
 //! added later breaks no build, and can ship in a patch release.
 //!
@@ -15,7 +15,7 @@
 use std::path::{Path, PathBuf};
 
 /// The message enums that can grow, which have no catch-all of their own.
-const MESSAGES: [&str; 3] = ["Request", "Event", "Reply"];
+const MESSAGES: [&str; 4] = ["Request", "Event", "Reply", "ResourceRequest"];
 
 /// The enums kept exhaustive on purpose. `Response` is an `Ok` or `Err`
 /// envelope that will never grow: a wildcard arm on it would only hide a

@@ -920,8 +920,8 @@ async fn mutation_ids_survive_reconnect_and_reject_changed_payloads() {
         Response::Err(Error::RevisionConflict { revision: 0 })
     );
     let (response, bytes) = reconnected
-        .resource(&ResourceRequest::Media {
-            request: MediaRead {
+        .resource(&ResourceRequest::media(
+            MediaRead {
                 session: session.clone(),
                 handle: handle.clone(),
                 offset: 0,
@@ -930,8 +930,9 @@ async fn mutation_ids_survive_reconnect_and_reject_changed_payloads() {
                 segment: None,
                 variant: 0,
             },
-            revision: 1,
-        })
+            1,
+            None,
+        ))
         .await;
     assert_eq!(
         response,
@@ -1127,8 +1128,8 @@ async fn a_read_nobody_takes_is_reset() {
     let revision = client.revision(&session, &handle).await.unwrap();
     let (mut send, mut recv) = client.conn.open_bi().await.unwrap();
     send.write_u8(bi::RESOURCE).await.unwrap();
-    let request = ResourceRequest::Media {
-        request: MediaRead {
+    let request = ResourceRequest::media(
+        MediaRead {
             session: session.clone(),
             handle,
             offset: 0,
@@ -1138,7 +1139,8 @@ async fn a_read_nobody_takes_is_reset() {
             variant: 0,
         },
         revision,
-    };
+        None,
+    );
     write_frame(&mut send, &request).await.unwrap();
     send.finish().unwrap();
     let ready: ResourceResponse = read_frame(&mut recv).await.unwrap();

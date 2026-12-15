@@ -59,8 +59,9 @@ where
 }
 
 /// Make `span` a child of the app's span `parent` names
-/// ([`spoolframe_protocol::rpc::RpcRequest::trace`]): one trace from the
-/// app to the server. Before `span` is first entered. Always recorded:
+/// ([`spoolframe_protocol::rpc::RpcRequest::trace`], and a media read's
+/// [`spoolframe_protocol::resource::ResourceRequest::Media`] `trace`): one
+/// trace from the app to the server. Before `span` is first entered. Always recorded:
 /// the server samples every trace it makes, and an app's unsampled flag
 /// must not turn the server's spans off, so the flag is not taken.
 pub fn adopt(span: &tracing::Span, parent: spoolframe_protocol::trace::TraceParent) {

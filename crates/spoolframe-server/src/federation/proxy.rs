@@ -447,12 +447,10 @@ impl RemotePlay {
         // A revision SA moved on from is asked again at its own, once.
         for _ in 0..2 {
             let revision = self.revision.load(Ordering::Acquire);
+            // No trace: a read to another server sends none, as its RPCs do.
             let (response, stream) = self
                 .client
-                .resource(&ResourceRequest::Media {
-                    request: request.clone(),
-                    revision,
-                })
+                .resource(&ResourceRequest::media(request.clone(), revision, None))
                 .await
                 .map_err(origin_error)?;
             match response {

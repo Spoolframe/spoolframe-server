@@ -24,7 +24,7 @@ be updated together. The changes per revision are in
 
 - [Basics](#basics): ALPNs, encoding, required fields
 - [Connections and streams](#connections-and-streams): stream kinds,
-  RPC framing, limits, events
+  RPC framing, traces, limits, events
 - [Mutation replay](#mutation-replay)
 - [The server id](#the-server-id), [server addresses](#server-addresses)
   and [finding a server](#finding-a-server): the LAN, an invite,
@@ -142,6 +142,7 @@ them. A few fields may still be left out, each for a reason of its own:
 | `already_granted` on `LoggedIn` | `false` | sent only when true ([portable-account invites](#portable-account-invites)) |
 | `merge` on an item, and each of its fields ([merging libraries](#merging-libraries)) | `{}`; `null`, `[]` | left out when the catalog has none; an older server has no such field |
 | the experimental features' fields (`federation`'s `unavailable`, `servers`, a library's `server`, `copies`; `smart-crop`'s `faces` on an artwork reply) | none | left out for a client without the feature |
+| `trace` on `RpcRequest` and on a `media` resource request ([traces](#traces)) | none | telemetry only; an older peer has no such field |
 
 ## Connections and streams
 
@@ -207,6 +208,23 @@ clock (`ServerInstance { id, time_ms }`).
 The SDK assembles the reply and returns its own result types. Catalog
 collections come back whole; there is no paging cursor beyond the
 `offset` and `limit` that `Items` and `PersonItems` take.
+
+### Traces
+
+An `RpcRequest` and a `media` resource request may carry `trace`: the
+app's span the request is part of, as a W3C `traceparent`
+(`00-<32 hex trace id>-<16 hex span id>-<2 hex flags>`, lowercase). The
+server's span of the request (`client request`, `segment read`) is then
+a child of that span, so one trace shows the app and the server. It is
+telemetry only: never an operation's identity, never authority.
+
+- It is left out when there is none, never sent as `null`.
+- A server that does not know the field ignores it, and a request
+  without it is answered as before, so either side may be older. No
+  feature names it.
+- A value that is not a valid traceparent is ignored, and the request
+  is answered; its span is a root of its own.
+- The server records its span whatever the app's sampled flag says.
 
 ### Connection limits
 
@@ -1831,7 +1849,7 @@ stream.
 | Request | Carries | Header (`ResourceMetadata`) |
 |---|---|---|
 | `artwork { request, max_bytes }` | an `ArtworkRequest` | `artwork { content_type, etag, faces? }` |
-| `media { request, revision }` | a `MediaRead { session, handle, offset, length, epoch, segment, variant }` | `media { size, complete, epoch, revision }` |
+| `media { request, revision, trace? }` | a `MediaRead { session, handle, offset, length, epoch, segment, variant }` | `media { size, complete, epoch, revision }` |
 | `subtitle { session, handle, revision, offset, version }` | a chunk of a whole-file subtitle | `subtitle { format, total, version, revision }` |
 | `subtitle_segment { session, handle, revision, segment }` | an HLS subtitle segment | `subtitle { … }` |
 | `set_playlist_art { session, id, length }` | an upload: `length` bytes of a picture follow the request | `playlist_art { artwork }`, no body |
@@ -1857,6 +1875,11 @@ progressive output, `0` for an HLS init segment, and `n` for segment `n`.
 `variant` is the ladder rung (see "Quality and adaptive HLS"), 0 for one
 encode and for anything that is not a segment. The end of the file is
 `complete` and `offset + sent == size`.
+
+A `media` request may carry `trace`, as an RPC request does (see
+[traces](#traces)): the server's `segment read` span of the read is then
+a child of the app's span, for a range of the file, a progressive
+conversion's output and an HLS segment alike.
 
 Media reads, download reads and subtitle segments are at most 16 MiB (`MAX_READ`);
 subtitle file chunks at most 512 KiB (`SUBTITLE_CHUNK`). Artwork

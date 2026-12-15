@@ -435,8 +435,8 @@ fn resource_reads(
 }
 
 fn media(session: &str, handle: &PlaybackHandle, revision: u64) -> ResourceRequest {
-    ResourceRequest::Media {
-        request: MediaRead {
+    ResourceRequest::media(
+        MediaRead {
             session: SessionId(session.to_owned()),
             handle: handle.clone(),
             offset: 0,
@@ -446,7 +446,8 @@ fn media(session: &str, handle: &PlaybackHandle, revision: u64) -> ResourceReque
             variant: 0,
         },
         revision,
-    }
+        None,
+    )
 }
 
 /// How many bytes a media read gave, if it was answered as one and they
