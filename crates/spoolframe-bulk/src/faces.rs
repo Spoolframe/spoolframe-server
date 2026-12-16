@@ -557,7 +557,8 @@ mod tests {
 
     /// Eileen Collins, the top of NASA's portrait, public domain, as
     /// `skimage.data.astronaut`.
-    const PORTRAIT: &[u8] = include_bytes!("../tests/fixtures/astronaut-16x9.jpg");
+    const PORTRAIT: &[u8] =
+        include_bytes!("../../spoolframe-server/tests/fixtures/astronaut-16x9.jpg");
 
     fn portrait() -> DynamicImage {
         image::load_from_memory(PORTRAIT).unwrap()

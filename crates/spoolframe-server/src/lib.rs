@@ -25,6 +25,8 @@ pub use spoolframe_library::{
 pub use spoolframe_library::{test_holds, test_support};
 // The vod layer (step 13), the same way; reads and wire_errors privately,
 // as they were private.
+// The assets and downloads layer (step 14), the same way.
+pub use spoolframe_bulk::{artwork, downloads, faces, hybrid, previews};
 pub use spoolframe_session::{
     app_passkeys, auth, device_sign_in, invites, oauth, oidc, pairing_relay, passkeys,
     plex_accounts, portable, remote_sessions, ties,
@@ -37,18 +39,14 @@ use spoolframe_vod::{reads, wire_errors};
 
 pub mod admin;
 mod admin_http;
-pub mod artwork;
 pub mod backup;
 mod client;
 pub mod config;
 mod content_teller;
-pub mod downloads;
 mod events;
-pub mod faces;
 pub mod federation;
 pub mod gpu_status;
 pub mod http_playback;
-pub mod hybrid;
 pub mod libraries;
 pub mod logs;
 pub mod mcp;
@@ -58,7 +56,6 @@ mod operations;
 pub mod own_relay;
 pub mod playback_debug;
 pub mod plex_sync_seed;
-pub mod previews;
 pub mod protocol_info;
 pub mod relay_access;
 pub mod relay_nat;

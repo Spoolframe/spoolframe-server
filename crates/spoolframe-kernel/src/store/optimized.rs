@@ -99,7 +99,7 @@ pub enum CopyTarget {
     /// plays it. Queued and evicted as a profile's copy is.
     Original { class: DeviceClass },
     /// A track's download (PX-51) for a device class, in a quality: its
-    /// one audio track converted as `spoolframe_server::downloads::music` says.
+    /// one audio track converted as `spoolframe_bulk::downloads::music` says.
     /// Queued and evicted as a profile's copy is.
     Music {
         class: DeviceClass,

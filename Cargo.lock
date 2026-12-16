@@ -7392,6 +7392,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "spoolframe-bulk"
+version = "0.22.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "blake3",
+ "bytes",
+ "foyer",
+ "futures-util",
+ "image",
+ "libc",
+ "parking_lot 0.13.0",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "spoolframe-bulk",
+ "spoolframe-catalog",
+ "spoolframe-kernel",
+ "spoolframe-library",
+ "spoolframe-media",
+ "spoolframe-protocol",
+ "spoolframe-test-dir",
+ "spoolframe-types",
+ "spoolframe-vod",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tract-nnef",
+]
+
+[[package]]
 name = "spoolframe-catalog"
 version = "0.22.0"
 dependencies = [
@@ -7699,7 +7731,6 @@ dependencies = [
  "clap",
  "ed25519-dalek",
  "encoding_rs",
- "foyer",
  "futures-util",
  "getrandom 0.4.4",
  "hyper",
@@ -7722,13 +7753,13 @@ dependencies = [
  "rmcp",
  "rpassword",
  "rust-embed",
- "rustix",
  "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "snmalloc-rs",
  "spoolframe-admin-api",
+ "spoolframe-bulk",
  "spoolframe-catalog",
  "spoolframe-client-ffi",
  "spoolframe-client-sdk",
@@ -7754,7 +7785,6 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
- "tract-nnef",
  "uclicious",
  "url",
  "uuid",

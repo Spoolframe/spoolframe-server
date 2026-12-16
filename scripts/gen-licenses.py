@@ -114,7 +114,7 @@ PROGRAMS = [
     ("Tesseract", "5.5.4", "Apache-2.0", []),
 ]
 
-# The face detector's model, in crates/spoolframe-server/assets.
+# The face detector's model, in crates/spoolframe-bulk/assets.
 YUNET = "yunet-2023mar.nnef.tar"
 
 # A license file's id, by its wording. The first that matches wins, so the
@@ -418,7 +418,7 @@ def model(text_id):
     if classify(text) != ["MIT"] or "Shiqi Yu" not in text:
         sys.exit("gen-licenses: scripts/licenses/yunet.LICENSE is no longer MIT, Shiqi Yu: "
                  "update the entry in model")
-    if not os.path.exists(os.path.join(ROOT, "crates", "spoolframe-server", "assets", YUNET)):
+    if not os.path.exists(os.path.join(ROOT, "crates", "spoolframe-bulk", "assets", YUNET)):
         sys.exit(f"gen-licenses: the server no longer carries {YUNET}: update the entry in model")
     return [{"name": "YuNet", "version": "2023mar", "group": "models", "ships": ["server"],
              "license": "MIT", "copyright": holders([text]), "texts": {"MIT": text_id(text)}}]

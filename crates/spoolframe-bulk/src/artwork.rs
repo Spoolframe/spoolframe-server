@@ -635,7 +635,7 @@ impl ArtworkCache {
 
 /// Whether `bytes` are an image this server serves and resizes: a JPEG,
 /// PNG or WebP by its first bytes (a paired server's, P8-02).
-pub(crate) fn is_raster(bytes: &[u8]) -> bool {
+pub fn is_raster(bytes: &[u8]) -> bool {
     reader(bytes).is_ok()
 }
 

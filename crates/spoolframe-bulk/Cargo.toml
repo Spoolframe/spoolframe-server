@@ -1,0 +1,56 @@
+[package]
+name = "spoolframe-bulk"
+description = "The Spoolframe server's assets and downloads: artwork and its faces, previews, the hybrid cache and downloads for offline play."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "AGPL-3.0-or-later"
+publish = false
+
+[features]
+# Downloads' test knobs (`Downloads::set_pair_downloads`) the integration
+# tests set, and the layers' below: only dev-dependencies turn it on,
+# through `spoolframe-server/test-support`, never a release build.
+test-support = ["spoolframe-vod/test-support"]
+
+[dependencies]
+async-trait = { workspace = true }
+# A followed download's cursor.
+base64 = { workspace = true }
+blake3 = { workspace = true }
+bytes = { workspace = true }
+# The previews' and artwork's caches.
+foyer = { workspace = true }
+futures-util = { workspace = true }
+# Artwork, faces and preview sheets: decoded, cropped and encoded here.
+image = { workspace = true }
+# Preview runs and download writes: their processes.
+libc = { workspace = true }
+parking_lot = { workspace = true }
+# Opens the hybrid cache's directory, following a link only there.
+rustix = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# A downloaded file's checksum.
+sha2 = { workspace = true }
+spoolframe-catalog = { workspace = true }
+# The layers below (RFC-016): each re-exports nothing of the one under it,
+# so each is named.
+spoolframe-kernel = { workspace = true }
+spoolframe-library = { workspace = true }
+spoolframe-media = { workspace = true }
+spoolframe-protocol = { workspace = true }
+spoolframe-types = { workspace = true }
+spoolframe-vod = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+# The face detector (YuNet, assets/), run on tract.
+tract-nnef = { workspace = true }
+
+[dev-dependencies]
+# Itself, with the knobs its unit tests share with the crates above.
+spoolframe-bulk = { path = ".", features = ["test-support"] }
+spoolframe-test-dir = { workspace = true }

@@ -417,8 +417,9 @@ mod tests {
     /// the session layer's (`spoolframe_session::auth`, as paired servers'
     /// sessions end), the library layer's (`spoolframe_library::catalog::meta`,
     /// a meta library's source failing), the vod layer's
-    /// (`spoolframe_vod::playback`, a start's times) and this crate's. None
-    /// is an ERROR, so a bare `error` passes none of them.
+    /// (`spoolframe_vod::playback`, a start's times), the assets layer's
+    /// (`spoolframe_bulk::hybrid`, a new previews cache) and this crate's.
+    /// None is an ERROR, so a bare `error` passes none of them.
     #[expect(
         clippy::disallowed_methods,
         reason = "test code: a plain test thread, no async worker to block"
@@ -440,7 +441,7 @@ mod tests {
             "spoolframe-logs-split",
         ));
         let auth = crate::auth::Auth::new(store.store.clone());
-        tracing::subscriber::with_default(subscriber, || {
+        let previews = tracing::subscriber::with_default(subscriber, || {
             crate::identity::load_or_create_server_id(dir.path()).unwrap();
             auth.remote_sessions_ended(1, "a test");
             let source =
@@ -460,8 +461,20 @@ mod tests {
                 first_segment: crate::playback::FirstSegment::Direct,
             }
             .log(&item);
+            let tiers = crate::hybrid::Tiers {
+                memory: 1 << 20,
+                disk: 8 << 20,
+            };
+            let previews = runtime
+                .block_on(crate::previews::cache::Cache::open(
+                    &dir.path().join("previews"),
+                    tiers,
+                ))
+                .unwrap();
             tracing::info!("a line of the server crate's");
+            previews
         });
+        runtime.block_on(previews.close());
         drop((auth, store));
         ring.page(&LogQuery::default())
             .lines
@@ -492,6 +505,7 @@ mod tests {
                 "spoolframe_session::auth",
                 "spoolframe_library::catalog::meta",
                 "spoolframe_vod::playback",
+                "spoolframe_bulk::hybrid",
                 "spoolframe_server::logs::tests"
             ]
         );

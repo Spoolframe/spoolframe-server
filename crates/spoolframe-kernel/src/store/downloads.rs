@@ -2,7 +2,7 @@
 //! random id of their own (migration 0040), so a restart does not write a
 //! ready file again. No admin API reads this: downloads are the user's
 //! business (the user's decision, 2026-10-20). Writing, serving and
-//! removing the files is `spoolframe_server::downloads`'s.
+//! removing the files is `spoolframe_bulk::downloads`'s.
 
 use std::time::Duration;
 

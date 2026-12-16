@@ -1,7 +1,7 @@
 # yunet-to-nnef
 
-Makes `crates/spoolframe-server/assets/yunet-2023mar.nnef.tar`, the model
-`crates/spoolframe-server/src/faces.rs` embeds (PX-64). A checked-in step,
+Makes `crates/spoolframe-bulk/assets/yunet-2023mar.nnef.tar`, the model
+`crates/spoolframe-bulk/src/faces.rs` embeds (PX-64). A checked-in step,
 not part of the build: the server has no ONNX parser, and this crate is
 not in the workspace.
 
