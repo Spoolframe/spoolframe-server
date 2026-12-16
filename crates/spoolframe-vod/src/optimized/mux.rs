@@ -25,7 +25,7 @@ use crate::encode::args::{PROGRESS_ARGS, QUIET_ARGS, s};
 /// decodes to pictures or needs a library builds often leave out, and
 /// closed captions ride in the video. Left out of a mux, so it is made at
 /// all.
-pub(crate) const UNWRITABLE_TEXT: [&str; 2] = ["dvb_teletext", "eia_608"];
+pub const UNWRITABLE_TEXT: [&str; 2] = ["dvb_teletext", "eia_608"];
 
 /// What one ffmpeg input of a mux is read for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,7 +148,7 @@ fn disposition(forced: bool, default: bool) -> &'static str {
 
 /// `-metadata:s:<at>` for a track's language and title. The language as
 /// ISO 639-2: a file beside the media is often named in two letters.
-pub(crate) fn tags(at: usize, language: &Option<String>, title: &Option<String>) -> Vec<String> {
+pub fn tags(at: usize, language: &Option<String>, title: &Option<String>) -> Vec<String> {
     let mut args = Vec::new();
     if let Some(language) = language {
         args.extend([

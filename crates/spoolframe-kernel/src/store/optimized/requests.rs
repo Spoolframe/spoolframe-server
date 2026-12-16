@@ -4,7 +4,7 @@
 //! as its items, each with the copy made for it, and the items its scope
 //! gains later are added. A pinned request's copies are never evicted.
 //! Expanding a scope and asking the pool is the pool's
-//! (`spoolframe_server::optimized::requests`); this module only keeps the records.
+//! (`spoolframe_vod::optimized::requests`); this module only keeps the records.
 
 use super::super::{Store, StoreError};
 use super::decode_error;

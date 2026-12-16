@@ -13,7 +13,7 @@ use spoolframe_protocol::Error;
 const CLIENT_TARGET: &str = "spoolframe_server::client";
 
 /// A failure the client cannot act on: logged, and told as `Internal`.
-pub(crate) fn internal(e: impl std::fmt::Display) -> Error {
+pub fn internal(e: impl std::fmt::Display) -> Error {
     tracing::error!(target: CLIENT_TARGET, error = %e, "request failed");
     Error::Internal
 }
@@ -21,7 +21,7 @@ pub(crate) fn internal(e: impl std::fmt::Display) -> Error {
 /// A subtitle search, download or removal refused, as the client sees it
 /// (PX-02). The site's own words go to the log: they may name the
 /// account.
-pub(crate) fn download_error(e: crate::subtitle_downloads::DownloadError) -> Error {
+pub fn download_error(e: crate::subtitle_downloads::DownloadError) -> Error {
     use crate::subtitle_downloads::DownloadError;
     use crate::subtitle_site::SiteError;
     match e {
@@ -65,7 +65,7 @@ pub(crate) fn download_error(e: crate::subtitle_downloads::DownloadError) -> Err
 
 /// A catalog failure as the client sees it. Backend details (the PMS URL,
 /// file paths) go to the log, not to the client.
-pub(crate) fn catalog_error(e: CatalogError) -> Error {
+pub fn catalog_error(e: CatalogError) -> Error {
     match e {
         // A library removed or never added is, to a client, not there.
         CatalogError::NotFound(what)

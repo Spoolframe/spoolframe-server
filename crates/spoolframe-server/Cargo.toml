@@ -27,6 +27,7 @@ test-support = [
   "spoolframe-kernel/test-support",
   "spoolframe-session/test-support",
   "spoolframe-library/test-support",
+  "spoolframe-vod/test-support",
 ]
 
 [dependencies]
@@ -77,6 +78,9 @@ spoolframe-session = { workspace = true }
 # The library layer above that (RFC-016): the catalog, playlists, watch
 # state, search, the Plex sync and subtitle downloads.
 spoolframe-library = { workspace = true }
+# The video-on-demand layer above that (RFC-016): playbacks, encoding,
+# optimized copies, subtitles and the work made ahead of time.
+spoolframe-vod = { workspace = true }
 # The federation/1 handler and pairing (P8-01), over this crate's store.
 spoolframe-federation = { workspace = true }
 spoolframe-media = { workspace = true }

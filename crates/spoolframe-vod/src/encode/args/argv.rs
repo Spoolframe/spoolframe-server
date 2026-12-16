@@ -19,15 +19,15 @@ pub fn ffmpeg_args(spec: &EncodeSpec<'_>) -> Result<Vec<String>, String> {
 }
 
 /// What asks ffmpeg for its progress, on stdout, for the job to read.
-pub(crate) const PROGRESS_ARGS: [&str; 3] = ["-progress", "pipe:1", "-nostats"];
+pub const PROGRESS_ARGS: [&str; 3] = ["-progress", "pipe:1", "-nostats"];
 
 /// What every run of ffmpeg starts with: no banner, no keyboard, an
 /// output there already overwritten, and only errors said.
-pub(crate) const QUIET_ARGS: [&str; 5] = ["-hide_banner", "-nostdin", "-y", "-loglevel", "error"];
+pub const QUIET_ARGS: [&str; 5] = ["-hide_banner", "-nostdin", "-y", "-loglevel", "error"];
 
 /// No version or random ids of ffmpeg's own in the output, so the same
 /// inputs make the same bytes.
-pub(crate) const BITEXACT_ARGS: [&str; 4] = ["-fflags", "+bitexact", "-flags", "+bitexact"];
+pub const BITEXACT_ARGS: [&str; 4] = ["-fflags", "+bitexact", "-flags", "+bitexact"];
 
 /// The most media time, µs, the progressive muxer holds packets back
 /// waiting on a stream that has none: see [`output_args`].

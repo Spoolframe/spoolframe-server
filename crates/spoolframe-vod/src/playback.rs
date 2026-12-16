@@ -1383,7 +1383,7 @@ impl Playbacks {
     /// Serialize changes to this handle. The caller must look up the
     /// playback again after acquiring this guard: a preceding operation
     /// may have replaced its conversion or stopped it entirely.
-    pub(crate) async fn control(
+    pub async fn control(
         &self,
         handle: &PlaybackHandle,
         session: &SessionId,
@@ -1739,7 +1739,7 @@ impl Playbacks {
         }
     }
 
-    pub(crate) async fn progress_control(
+    pub async fn progress_control(
         &self,
         session: &SessionId,
         item: &MediaId,
@@ -1749,7 +1749,7 @@ impl Playbacks {
             .await
     }
 
-    pub(crate) fn check_progress(
+    pub fn check_progress(
         &self,
         handle: &PlaybackHandle,
         sequence: u64,
@@ -1768,7 +1768,7 @@ impl Playbacks {
     /// The client reported `position`: its observers are told. Before its
     /// watch state, which a catalog that is down can fail
     /// ([`Self::record_progress`] after it).
-    pub(crate) fn progressed(&self, handle: &PlaybackHandle, position: Duration) {
+    pub fn progressed(&self, handle: &PlaybackHandle, position: Duration) {
         let Some(over_http) = self.lock().get(&handle.0).map(|p| p.over_http) else {
             return;
         };
@@ -1778,7 +1778,7 @@ impl Playbacks {
     }
 
     /// The client reported `position_ms` as `sequence`.
-    pub(crate) fn record_progress(&self, handle: &PlaybackHandle, sequence: u64, position_ms: u64) {
+    pub fn record_progress(&self, handle: &PlaybackHandle, sequence: u64, position_ms: u64) {
         if let Some(playback) = self.lock().get_mut(&handle.0) {
             playback.progress_sequence = sequence;
             playback.trace.lock().position = Some((position_ms, unix_ms()));

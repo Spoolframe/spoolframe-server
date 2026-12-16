@@ -15,7 +15,7 @@ use super::*;
 
 /// HDR to SDR (BT.709) with the Hable curve, in software: it works for any
 /// source and any encoder, where `tonemap_vaapi` needs a VA-API decode.
-pub(crate) const TONE_MAP: &str = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,\
+pub const TONE_MAP: &str = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,\
                         tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,\
                         format=yuv420p";
 
@@ -30,7 +30,7 @@ pub(crate) fn s(v: impl ToString) -> String {
 /// plain names, and a path that would need escaping is refused.
 /// The characters [`filter_path`] refuses in a path: ffmpeg's filter
 /// syntax would read them as its own.
-pub(crate) const FILTER_SPECIAL: [char; 7] = ['\'', ':', '\\', ',', ';', '[', ']'];
+pub const FILTER_SPECIAL: [char; 7] = ['\'', ':', '\\', ',', ';', '[', ']'];
 
 /// `path` as a filter option, or why not, naming `what` the path is: the
 /// encode's scratch space or a subtitle file (Review 2026-10-11 N5.1).

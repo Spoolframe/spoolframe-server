@@ -23,53 +23,47 @@ pub use spoolframe_library::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use spoolframe_library::{test_holds, test_support};
+// The vod layer (step 13), the same way; reads and wire_errors privately,
+// as they were private.
 pub use spoolframe_session::{
     app_passkeys, auth, device_sign_in, invites, oauth, oidc, pairing_relay, passkeys,
     plex_accounts, portable, remote_sessions, ties,
 };
+pub use spoolframe_vod::{
+    ahead, encode, index_ahead, ocr_ahead, optimized, planner, playback, subtitle_ahead, subtitles,
+    transcode, warm_up,
+};
+use spoolframe_vod::{reads, wire_errors};
 
 pub mod admin;
 mod admin_http;
-pub mod ahead;
 pub mod artwork;
 pub mod backup;
 mod client;
 pub mod config;
 mod content_teller;
 pub mod downloads;
-pub mod encode;
 mod events;
 pub mod faces;
 pub mod federation;
 pub mod gpu_status;
 pub mod http_playback;
 pub mod hybrid;
-pub mod index_ahead;
 pub mod libraries;
 pub mod logs;
 pub mod mcp;
 pub mod metrics;
 pub mod network;
-pub mod ocr_ahead;
 mod operations;
-pub mod optimized;
 pub mod own_relay;
-pub mod planner;
-pub mod playback;
 pub mod playback_debug;
 pub mod plex_sync_seed;
 pub mod previews;
 pub mod protocol_info;
-mod reads;
 pub mod relay_access;
 pub mod relay_nat;
 pub mod runtime;
 pub mod services;
-pub mod subtitle_ahead;
-pub mod subtitles;
 pub mod telemetry;
-pub mod transcode;
 pub mod uplink;
-pub mod warm_up;
 mod web;
-mod wire_errors;

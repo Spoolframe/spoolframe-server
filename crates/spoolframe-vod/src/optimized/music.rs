@@ -35,7 +35,7 @@ pub fn lossless(ffprobe: &str) -> bool {
 }
 
 /// The track a copy of `descriptor`'s file for `class` in `quality`
-/// stores, if it converts: what [`plan`](crate::downloads::music::plan)
+/// stores, if it converts: what `spoolframe_server::downloads::music::plan`
 /// decides and the pool makes.
 pub fn recipe(
     descriptor: &MediaDescriptor,

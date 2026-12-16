@@ -73,7 +73,7 @@ impl Quarantine {
 /// made and spawned on the blocking pool ([`spawn_off_thread`]), since
 /// the jail's inputs are opened, the sandbox set up and the program
 /// exec'd all synchronously.
-pub(crate) async fn launch(
+pub async fn launch(
     ffmpeg: &Tool,
     jail: &Jail,
     args: &[String],
@@ -113,12 +113,7 @@ fn ffmpeg_command(ffmpeg: &Tool, jail: &Jail, args: &[String]) -> std::io::Resul
 /// server's own `reads` and the `inputs` someone else may have put
 /// there, and no file of the job's is larger than all it may write,
 /// `scratch_limit` bytes.
-pub(crate) fn jail(
-    scratch_limit: u64,
-    writes: &Path,
-    reads: &[PathBuf],
-    inputs: &[PathBuf],
-) -> Jail {
+pub fn jail(scratch_limit: u64, writes: &Path, reads: &[PathBuf], inputs: &[PathBuf]) -> Jail {
     let mut jail = Jail::new(Limits::encode(scratch_limit));
     for dir in reads {
         jail = jail.reads(dir.clone());
@@ -144,7 +139,7 @@ pub(super) fn remove_run_dir(dir: &Path) {
 }
 
 /// `sig` to the run's process group, which `pid` (ffmpeg) leads.
-pub(crate) fn signal(pid: u32, sig: libc::c_int) {
+pub fn signal(pid: u32, sig: libc::c_int) {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return;
     };
@@ -161,7 +156,7 @@ pub(crate) fn signal(pid: u32, sig: libc::c_int) {
 pub(crate) const STDERR_LINES: usize = 5;
 
 /// `line` kept as ffmpeg's last, with at most [`STDERR_LINES`] before it.
-pub(crate) fn keep(last: &mut VecDeque<String>, line: String) {
+pub fn keep(last: &mut VecDeque<String>, line: String) {
     if last.len() == STDERR_LINES {
         last.pop_front();
     }
@@ -170,10 +165,7 @@ pub(crate) fn keep(last: &mut VecDeque<String>, line: String) {
 
 /// The rest of what an ended ffmpeg said on `err`, briefly: kept as
 /// [`keep`] does, for at most a second.
-pub(crate) async fn drain_stderr(
-    err: &mut Lines<BufReader<ChildStderr>>,
-    last: &mut VecDeque<String>,
-) {
+pub async fn drain_stderr(err: &mut Lines<BufReader<ChildStderr>>, last: &mut VecDeque<String>) {
     let rest = async {
         while let Ok(Some(line)) = err.next_line().await {
             keep(last, line);
@@ -185,12 +177,12 @@ pub(crate) async fn drain_stderr(
 /// Until `stop` says to stop (or its sender is gone). The guard
 /// `wait_for` gives back is not `Send`: it is dropped here, not held
 /// across the caller's awaits.
-pub(crate) async fn stopped(stop: &mut watch::Receiver<bool>) {
+pub async fn stopped(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|stop| *stop).await;
 }
 
 /// `link` made to lead to `target` (made absolute), on the blocking pool.
-pub(crate) async fn link(target: &Path, link: &Path) -> std::io::Result<()> {
+pub async fn link(target: &Path, link: &Path) -> std::io::Result<()> {
     tokio::fs::symlink(std::path::absolute(target)?, link).await
 }
 
@@ -201,7 +193,7 @@ pub(crate) async fn relink(target: &Path, at: &Path) -> std::io::Result<()> {
 }
 
 /// `path` removed, on the blocking pool; one already gone is fine.
-pub(crate) async fn remove_file(path: &Path) {
+pub async fn remove_file(path: &Path) {
     removed(tokio::fs::remove_file(path).await, path);
 }
 
@@ -226,7 +218,7 @@ fn removed(result: std::io::Result<()>, path: &Path) {
 
 /// The encoded media time in a line of ffmpeg's `-progress`, µs: its
 /// `out_time_us` (`out_time_ms` is µs too). `None` for any other line.
-pub(crate) fn out_time_us(line: &str) -> Option<u64> {
+pub fn out_time_us(line: &str) -> Option<u64> {
     line.strip_prefix("out_time_us=")?.trim().parse().ok()
 }
 

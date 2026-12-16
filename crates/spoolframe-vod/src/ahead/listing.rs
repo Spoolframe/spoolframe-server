@@ -1,5 +1,5 @@
 //! The items work done ahead is for, in order: previews' made ahead
-//! ([`crate::previews::ahead`]) and the walk of [`super::AheadWalk`] ask
+//! (`spoolframe_server::previews::ahead`) and the walk of [`super::AheadWalk`] ask
 //! the catalog for them alike.
 
 use std::collections::HashSet;

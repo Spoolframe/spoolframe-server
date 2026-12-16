@@ -577,14 +577,14 @@ pub(crate) fn judged_string(video: &VideoStream, caps: &ClientCapabilities) -> O
 /// Whether a client with `caps` plays `video` as it is, bitrate aside: a
 /// download in original quality (PX-38) keeps it then, at any bitrate, as
 /// it is read from a file on the device.
-pub(crate) fn plays_video(video: &VideoStream, caps: &ClientCapabilities) -> bool {
+pub fn plays_video(video: &VideoStream, caps: &ClientCapabilities) -> bool {
     let codec = codecs::video_codec(&video.codec);
     supported(&caps.video, codec, VideoCodec::Unknown) && over_limits(video, caps).is_empty()
 }
 
 /// Whether `video`, converted for a client with `caps`, is tone mapped:
 /// it shows the video's HDR neither as it is nor by its base layer.
-pub(crate) fn tone_maps(video: &VideoStream, caps: &ClientCapabilities) -> bool {
+pub fn tone_maps(video: &VideoStream, caps: &ClientCapabilities) -> bool {
     hdr_shown(video, caps) == Showing::No
 }
 
@@ -1386,11 +1386,11 @@ fn encode_audio(
 /// The most channels an encoded track keeps: AC-3 tops out at 5.1; AAC
 /// and Opus beyond stereo stay at 5.1 too. A copy's converted tracks
 /// (PX-37) keep to it as a playback's do.
-pub(crate) const MAX_ENCODED_CHANNELS: u32 = 6;
+pub const MAX_ENCODED_CHANNELS: u32 = 6;
 
 /// The bitrate an encoded track of `codec` with `channels` gets, bits per
 /// second.
-pub(crate) fn encoded_audio_bitrate(codec: AudioCodec, channels: u32) -> u64 {
+pub fn encoded_audio_bitrate(codec: AudioCodec, channels: u32) -> u64 {
     match (codec, channels > 2) {
         (AudioCodec::Eac3 | AudioCodec::Ac3, true) => 640_000,
         (AudioCodec::Aac, true) => 384_000,
@@ -1551,7 +1551,7 @@ fn audio_index(descriptor: &MediaDescriptor, picked: Option<u32>) -> Result<Opti
 
 /// The file's default audio track: the first marked default, else the
 /// first; none if it has no audio.
-pub(crate) fn default_audio(descriptor: &MediaDescriptor) -> Option<usize> {
+pub fn default_audio(descriptor: &MediaDescriptor) -> Option<usize> {
     (!descriptor.audio.is_empty())
         .then(|| descriptor.audio.iter().position(|a| a.default).unwrap_or(0))
 }

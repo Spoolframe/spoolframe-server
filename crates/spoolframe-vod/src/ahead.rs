@@ -3,7 +3,7 @@
 //! the keyframes read ahead ([`crate::index_ahead`]) and the background
 //! OCR ([`crate::ocr_ahead`]).
 //!
-//! The walk's order is previews' made ahead ([`crate::previews::ahead`]):
+//! The walk's order is previews' made ahead (`spoolframe_server::previews::ahead`):
 //! the catalog's newest items every [`NEWEST_EVERY`], and every movie and
 //! episode of every library at start, when a job is turned on, when the
 //! catalog changes, and every [`ALL_EVERY`]. The newest go ahead of the

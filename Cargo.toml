@@ -52,6 +52,7 @@ spoolframe-catalog = { path = "crates/spoolframe-catalog" }
 spoolframe-kernel = { path = "crates/spoolframe-kernel" }
 spoolframe-session = { path = "crates/spoolframe-session" }
 spoolframe-library = { path = "crates/spoolframe-library" }
+spoolframe-vod = { path = "crates/spoolframe-vod" }
 spoolframe-federation = { path = "crates/spoolframe-federation" }
 spoolframe-plex = { path = "crates/spoolframe-plex" }
 spoolframe-media = { path = "crates/spoolframe-media" }

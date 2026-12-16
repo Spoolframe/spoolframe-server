@@ -33,10 +33,10 @@ use self::budget::{Place, YieldEntry};
 pub use self::encode_job::{CaughtUp, EncodeJob};
 pub(crate) use self::process::Quarantine;
 use self::process::{DecodeFailures, QUARANTINE, launch_here};
-pub(crate) use self::process::{
-    drain_stderr, exit_blames_gpu, jail, keep, launch, link, out_time_us, relink, remove_file,
-    remove_file_blocking, signal, stopped,
+pub use self::process::{
+    drain_stderr, jail, keep, launch, link, out_time_us, remove_file, signal, stopped,
 };
+pub(crate) use self::process::{exit_blames_gpu, relink, remove_file_blocking};
 #[cfg(test)]
 pub(super) use self::supervisor::listed_segments;
 use self::supervisor::{Group, Launched, RunSpan, Shared, Supervisor};
@@ -361,7 +361,7 @@ impl Jobs {
     }
 
     /// Whether `path` is one of the server's own subtitles.
-    pub(crate) fn is_own_subtitle(&self, path: &Path) -> bool {
+    pub fn is_own_subtitle(&self, path: &Path) -> bool {
         self.own_subtitles
             .as_deref()
             .is_some_and(|dir| path.starts_with(dir))
@@ -515,7 +515,7 @@ impl Jobs {
         &self.codec_strings
     }
 
-    pub(crate) fn ffmpeg(&self) -> &Tool {
+    pub fn ffmpeg(&self) -> &Tool {
         &self.ffmpeg
     }
 
@@ -571,7 +571,7 @@ impl Jobs {
     /// a job's run, held until the slot is dropped: taken as a start takes
     /// one, from a yielding hold if none is free; `Busy` when there is
     /// none. Not counted as a refused start.
-    pub(crate) fn hold(&self, load: Load, card: Option<CardLimit>) -> Result<Slot, JobError> {
+    pub fn hold(&self, load: Load, card: Option<CardLimit>) -> Result<Slot, JobError> {
         self.admit(load, card, None)
     }
 

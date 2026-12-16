@@ -36,7 +36,7 @@ const NO_METADATA: [&str; 4] = ["-map_metadata", "-1", "-map_chapters", "-1"];
 
 /// Whether audio in `codec` is kept: it is in `keep`, the copy's own set
 /// (PX-38), or in [`KEPT_AUDIO`] for a copy without one.
-pub(crate) fn kept(codec: AudioCodec, keep: Option<&BTreeSet<AudioCodec>>) -> bool {
+pub fn kept(codec: AudioCodec, keep: Option<&BTreeSet<AudioCodec>>) -> bool {
     match keep {
         Some(keep) => keep.contains(&codec),
         None => KEPT_AUDIO.contains(&codec),

@@ -24,6 +24,7 @@ use spoolframe_protocol::{ConvertedAudio, ConvertedSubtitle, ConvertedVideo};
 
 pub use self::argv::*;
 pub(crate) use self::graph::*;
+pub use self::graph::{FILTER_SPECIAL, TONE_MAP};
 pub use self::place::*;
 
 /// HLS segment length (P2-05): Apple's recommendation.

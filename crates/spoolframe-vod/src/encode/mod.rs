@@ -15,7 +15,7 @@ mod run;
     reason = "test code: fixtures are made and checked with blocking calls"
 )]
 mod segment_muxer_tests;
-pub(crate) mod track_args;
+pub mod track_args;
 pub(crate) mod track_run;
 
 use parking_lot::Mutex;
@@ -1820,7 +1820,7 @@ pub(crate) mod tests {
     ///
     /// ```text
     /// SPOOLFRAME_PROBE_VAAPI=/dev/dri/renderD129 devenv shell -- cargo test \\
-    ///     -p spoolframe-server --lib real_probes -- --ignored --nocapture
+    ///     -p spoolframe-vod --lib real_probes -- --ignored --nocapture
     /// ```
     #[tokio::test]
     #[ignore = "needs a GPU: SPOOLFRAME_PROBE_VAAPI"]

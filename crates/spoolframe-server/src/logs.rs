@@ -416,8 +416,9 @@ mod tests {
     /// kernel's (`spoolframe_kernel::identity`, as it makes a server id),
     /// the session layer's (`spoolframe_session::auth`, as paired servers'
     /// sessions end), the library layer's (`spoolframe_library::catalog::meta`,
-    /// a meta library's source failing) and this crate's. None is an
-    /// ERROR, so a bare `error` passes none of them.
+    /// a meta library's source failing), the vod layer's
+    /// (`spoolframe_vod::playback`, a start's times) and this crate's. None
+    /// is an ERROR, so a bare `error` passes none of them.
     #[expect(
         clippy::disallowed_methods,
         reason = "test code: a plain test thread, no async worker to block"
@@ -447,6 +448,18 @@ mod tests {
             let failed: Result<(), _> =
                 Err(spoolframe_catalog::CatalogError::NotFound("a test".into()));
             crate::catalog::meta::answered("a test", vec![(source, failed)]).unwrap_err();
+            let item = spoolframe_types::MediaId::new(
+                spoolframe_types::Namespace::Plex,
+                spoolframe_types::MediaKind::Movie,
+                "1",
+            )
+            .unwrap();
+            crate::playback::StartTimes {
+                plan: std::time::Duration::ZERO,
+                keyframes: None,
+                first_segment: crate::playback::FirstSegment::Direct,
+            }
+            .log(&item);
             tracing::info!("a line of the server crate's");
         });
         drop((auth, store));
@@ -478,6 +491,7 @@ mod tests {
                 "spoolframe_kernel::identity",
                 "spoolframe_session::auth",
                 "spoolframe_library::catalog::meta",
+                "spoolframe_vod::playback",
                 "spoolframe_server::logs::tests"
             ]
         );

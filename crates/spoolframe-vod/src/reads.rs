@@ -32,11 +32,11 @@ const CLIENT_TARGET: &str = "spoolframe_server::client";
 /// the sessions, catalog and sharing that a playback is checked against
 /// again.
 #[derive(Clone, Copy)]
-pub(crate) struct PlaybackChecks<'a> {
-    pub(crate) playbacks: &'a Arc<Playbacks>,
-    pub(crate) auth: &'a Auth,
-    pub(crate) catalog: &'a Arc<dyn Catalog>,
-    pub(crate) sharing: &'a Sharing,
+pub struct PlaybackChecks<'a> {
+    pub playbacks: &'a Arc<Playbacks>,
+    pub auth: &'a Auth,
+    pub catalog: &'a Arc<dyn Catalog>,
+    pub sharing: &'a Sharing,
 }
 
 /// `handle`'s playback, as `session` on `endpoint` uses it `how`, taking
@@ -45,7 +45,7 @@ pub(crate) struct PlaybackChecks<'a> {
 /// playback's own session and device. The session is checked again at
 /// most every `playback::RECHECK`, and whether its item is still served
 /// with it (B-10).
-pub(crate) async fn use_playback_checked<T>(
+pub async fn use_playback_checked<T>(
     services: PlaybackChecks<'_>,
     handle: &PlaybackHandle,
     session: &SessionId,
@@ -96,7 +96,7 @@ pub(crate) async fn use_playback_checked<T>(
     Ok(using.playback)
 }
 
-pub(crate) fn playback_refusal(refusal: Refusal) -> Error {
+pub fn playback_refusal(refusal: Refusal) -> Error {
     match refusal {
         Refusal::Expired => Error::PlaybackExpired,
         Refusal::Stopped => Error::PlaybackStopped,
@@ -109,7 +109,7 @@ pub(crate) const READ_WAIT: Duration = spoolframe_protocol::policy::wait::READ;
 
 /// A range of a converted playback's progressive output (P2-04): the bytes
 /// written so far, waiting a while for more when the read is past them.
-pub(crate) async fn converted_range(
+pub async fn converted_range(
     conversion: &Arc<Conversion>,
     read: &MediaRead,
     keep_alive: &(dyn Fn() + Sync),
@@ -171,7 +171,7 @@ pub(crate) async fn converted_range(
 /// `PlaybackExpired`: its GPU decode failed mid-film. Its client starts it
 /// again where it is, as it does any playback the server ended, and finds
 /// its slot free; the new start decodes in software.
-pub(crate) fn end_for_software(playbacks: &crate::playback::Playbacks, handle: &PlaybackHandle) {
+pub fn end_for_software(playbacks: &crate::playback::Playbacks, handle: &PlaybackHandle) {
     // Reads in flight together are each answered so: the first ends it.
     let Some(item) = playbacks.item(handle) else {
         return;
@@ -404,7 +404,7 @@ async fn segment_range(
 
 /// WebVTT segment `n` of an HLS playback's subtitle rendition (P2-07),
 /// made from `subtitle`, its text: the cues over that segment's time.
-pub(crate) async fn subtitle_segment_of(
+pub async fn subtitle_segment_of(
     conversion: Option<&Conversion>,
     subtitle: Option<Sidecar>,
     n: u32,
@@ -430,7 +430,7 @@ pub(crate) async fn subtitle_segment_of(
 /// A range of a direct playback's file: at most [`MAX_READ`] bytes from
 /// `read.offset`, from the file the playback started with or not at all
 /// (PX-09 B-1).
-pub(crate) async fn direct_range(
+pub async fn direct_range(
     playback: &RangeOf,
     read: &MediaRead,
 ) -> Result<(tokio::fs::File, MediaReadReply), Error> {
@@ -474,18 +474,18 @@ pub(crate) async fn direct_range(
 }
 
 /// What a range read uses of its playback (review 2026-10-11 M10).
-pub(crate) struct RangeOf {
-    pub(crate) revision: u64,
+pub struct RangeOf {
+    pub revision: u64,
     /// The paired server it plays from (P8-04): its reads are relayed.
-    pub(crate) remote: Option<Arc<dyn crate::playback::RemoteOrigin>>,
-    pub(crate) conversion: Option<Arc<Conversion>>,
+    pub remote: Option<Arc<dyn crate::playback::RemoteOrigin>>,
+    pub conversion: Option<Arc<Conversion>>,
     pub(crate) size: u64,
     pub(crate) path: PathBuf,
     pub(crate) file: Option<FileId>,
 }
 
 impl RangeOf {
-    pub(crate) fn of(playback: &Playback) -> Self {
+    pub fn of(playback: &Playback) -> Self {
         Self {
             revision: playback.revision,
             remote: playback.remote.clone(),
@@ -500,7 +500,7 @@ impl RangeOf {
 /// A conversion that could not start or restart, as the client is told:
 /// a failure to run ffmpeg names where it is, so only the log has it
 /// (PX-09 finding 23).
-pub(crate) fn conversion_error(e: JobError) -> Error {
+pub fn conversion_error(e: JobError) -> Error {
     match e {
         JobError::Busy => Error::Busy,
         JobError::Prepare(reason) => Error::PlaybackFailed { reason },
@@ -513,7 +513,7 @@ pub(crate) fn conversion_error(e: JobError) -> Error {
     }
 }
 
-pub(crate) async fn read_text(mut state: watch::Receiver<TextState>) -> Result<PathBuf, Error> {
+pub async fn read_text(mut state: watch::Receiver<TextState>) -> Result<PathBuf, Error> {
     let _ = tokio::time::timeout(READ_WAIT, state.wait_for(TextState::finished)).await;
     let now = state.borrow().clone();
     match now {

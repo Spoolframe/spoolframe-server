@@ -1,0 +1,56 @@
+[package]
+name = "spoolframe-vod"
+description = "The Spoolframe server's video-on-demand layer: playback plans, encoding and transcoding on the GPUs, optimized copies, subtitles, the work made ahead of time and range reads."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "AGPL-3.0-or-later"
+publish = false
+
+[features]
+# The stand-in GPUs in `transcode` (`test_gpu`, `Detected::with_gpus`) the
+# unit tests of the crates above share with this crate's own, and the
+# layers' below: only dev-dependencies turn it on, through
+# `spoolframe-server/test-support`, never a release build.
+test-support = ["spoolframe-library/test-support"]
+
+[dependencies]
+async-trait = { workspace = true }
+bytes = { workspace = true }
+futures-util = { workspace = true }
+# A playback's id: the OS's random bytes.
+getrandom = { workspace = true }
+# Encode runs: their process group, limits and signals.
+libc = { workspace = true }
+# A playback's and an encode run's spans, to the OTLP export.
+opentelemetry = { workspace = true }
+tracing-opentelemetry = { workspace = true }
+parking_lot = { workspace = true }
+serde_json = { workspace = true }
+spoolframe-admin-api = { workspace = true }
+spoolframe-catalog = { workspace = true }
+# The layers below (RFC-016): each re-exports nothing of the one under it,
+# so all three are named.
+spoolframe-kernel = { workspace = true }
+spoolframe-library = { workspace = true }
+spoolframe-media = { workspace = true }
+spoolframe-policy = { workspace = true }
+spoolframe-protocol = { workspace = true }
+spoolframe-session = { workspace = true }
+spoolframe-types = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+# Itself, with the stand-ins its unit tests share with the crates above.
+spoolframe-vod = { path = ".", features = ["test-support"] }
+# Checks the playlists the HLS writer makes.
+m3u8-rs = { workspace = true }
+# The real optimized copies' checksums (optimized/tests/real.rs).
+sha2 = { workspace = true }
+spoolframe-test-dir = { workspace = true }
+tracing-subscriber = { workspace = true }

@@ -381,7 +381,7 @@ impl Transcoding {
 }
 
 /// `entry N (vaapi pick=dgpu)`, for the log.
-pub(crate) fn entry_label(entries: &[GpuEntry], n: usize) -> String {
+pub fn entry_label(entries: &[GpuEntry], n: usize) -> String {
     match entries.get(n) {
         Some(entry) => format!("transcode.gpus entry {} ({})", n + 1, entry.describe()),
         None => format!("transcode.gpus entry {}", n + 1),
@@ -439,17 +439,14 @@ fn log_no_encoder(entries: &[GpuEntry], found: &Found, quiet: bool) {
 /// filters and tone maps, not every family's as [`Encoders::summary`]
 /// lists them (Review 2026-10-11 N5.3). The start-up line and Server ›
 /// Playback's card both read it.
-pub(crate) struct CardDoes {
+pub struct CardDoes {
     pub encodes: Vec<String>,
     pub decodes: Vec<String>,
     pub filters: Vec<&'static str>,
     pub tone_mappers: Vec<spoolframe_media::encoders::ToneMapper>,
 }
 
-pub(crate) fn card_does(
-    encoders: &Encoders,
-    api: spoolframe_media::encoders::Hardware,
-) -> CardDoes {
+pub fn card_does(encoders: &Encoders, api: spoolframe_media::encoders::Hardware) -> CardDoes {
     CardDoes {
         encodes: encoders
             .video
