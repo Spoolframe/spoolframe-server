@@ -7,10 +7,15 @@ or of a crate below it. `layers.json` (next to this file) says which crate
 each top-level module goes to, and in what order. No forbidden edge is
 left, in production code or in tests: the ratchet fails on any.
 
+The crates already cut (`crates/spoolframe-<crate>/src` for a crate of
+`order`) are read together with spoolframe-server's `src/`, as one graph:
+a module's crate is the one layers.json gives it, wherever its file is,
+and `check` fails a module whose file is in another crate's directory.
+
     python3 -I scripts/layers/layers.py check    # the ratchet (tests/it/layering.rs)
     python3 -I scripts/layers/layers.py report   # cycles, crate sizes, every forbidden edge
     python3 -I scripts/layers/layers.py graph    # the module graph as JSON
-          [--src DIR] [--layers FILE] [--with-tests]
+          [--src DIR]... [--layers FILE] [--with-tests]
 
 Only the standard library is used, and the script runs isolated (`-I`), so
 nothing on the machine can change what it reports.
@@ -29,8 +34,10 @@ Method (RFC-016 §1.1):
   `#[cfg(test)] mod x;` and inline `#[cfg(test)] mod x { .. }` blocks. The
   test graph keeps all of it, to find edges that exist only in tests: those
   block a crate's unit tests, not its build.
-- An edge A -> B is any path `crate::B..` in A, a `super::` chain that
-  climbs to the crate root (an inline `mod x { .. }` adds one level to
+- An edge A -> B is any path `crate::B..` in A, or `spoolframe_<crate>::B..`
+  (or `::spoolframe_<crate>::B..`) for a crate of `order` (how a module
+  names one of a crate already cut, without the server's re-export), a
+  `super::` chain that climbs to the crate root (an inline `mod x { .. }` adds one level to
   climb), each member of a `use crate::{..}` group, and `B::sym` after
   `use crate::B;` (or `as C`). Each edge keeps the symbols named after B,
   their kind, and where the first use of each is.
@@ -50,7 +57,8 @@ import sys
 from collections import defaultdict
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_SRC = os.path.normpath(os.path.join(HERE, "..", "..", "crates", "spoolframe-server", "src"))
+CRATES = os.path.normpath(os.path.join(HERE, "..", "..", "crates"))
+SERVER_SRC = os.path.join(CRATES, "spoolframe-server", "src")
 DEFAULT_LAYERS = os.path.join(HERE, "layers.json")
 
 # The two roots that are no module of the library: edges from them are not
@@ -242,10 +250,11 @@ ROOT_MOD = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*;")
 ROOT_USE = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?use\s+(?:::)?(\w+)[^;]*;")
 
 
-def root_problems(src):
+def root_problems(src, shown=""):
     """What lib.rs holds besides file modules and re-exports of other
     crates, one line each: an item, an inline module or a re-export of a
-    module's, which `crate::name` reaches without naming a module."""
+    module's, which `crate::name` reaches without naming a module. Each
+    line is shown with `shown` before lib.rs."""
     try:
         with open(os.path.join(src, "lib.rs"), encoding="utf-8") as f:
             text = f.read()
@@ -274,11 +283,11 @@ def root_problems(src):
         else:
             i = len(code) if semi < 0 else semi + 1
         line = code.count("\n", 0, start) + 1
-        found.append(f"  lib.rs:{line}: {lines[line - 1].strip()}")
+        found.append(f"  {os.path.join(shown, 'lib.rs')}:{line}: {lines[line - 1].strip()}")
     if not found:
         return []
     return [
-        "lib.rs holds more than its file modules:\n"
+        f"{os.path.join(shown, 'lib.rs')} holds more than its file modules:\n"
         + "\n".join(found)
         + "\n  lib.rs may only declare file modules (`mod x;`) and re-export other crates:"
         " no re-exports of its own modules, no inline modules, no other items. `crate::name`"
@@ -290,16 +299,18 @@ def root_problems(src):
 # ---------------------------------------------------------------- the graph
 
 
-def read_sources(src):
+def read_sources(src, shown=""):
     """Every .rs file under `src`, keyed by its path as the module tree sees
-    it: `#[path]` modules under their parent, `admin_cli.rs` under main."""
+    it: `#[path]` modules under their parent, `admin_cli.rs` under main.
+    Each comes with the path it is shown by: `shown` and its path in `src`."""
     files = {}
     for root, _dirs, names in os.walk(src):
         for name in names:
             if name.endswith(".rs"):
                 path = os.path.join(root, name)
                 with open(path, encoding="utf-8") as f:
-                    files[os.path.relpath(path, src)] = (os.path.relpath(path, src), f.read())
+                    rel = os.path.relpath(path, src)
+                    files[rel] = (os.path.join(shown, rel), f.read())
     for rel, (_, text) in list(files.items()):
         if os.sep in rel:
             continue
@@ -310,6 +321,45 @@ def read_sources(src):
         # `mod admin_cli;` in main.rs: part of the binary, not the library.
         files[os.path.join("main", "admin_cli.rs")] = files.pop("admin_cli.rs")
     return files
+
+
+def crate_dir(src):
+    """The crate directory `src` is the `src/` of (`spoolframe-kernel`)."""
+    return os.path.basename(os.path.dirname(os.path.abspath(src)))
+
+
+def shown_as(k, src):
+    """The directory the `k`-th of the library's crates is shown by: none
+    for the first (spoolframe-server's `src/`), `<crate>/src` for the rest."""
+    return "" if k == 0 else os.path.join(crate_dir(src), "src")
+
+
+def read_all(srcs):
+    """The files of every crate in `srcs`, as one library. The first is
+    shown by its path in `src/`, the others with their crate's directory
+    before it. Their roots (lib.rs) declare and re-export, and are read
+    by `root_problems` alone. A file two crates have is a config error."""
+    files, where = {}, {}
+    for k, src in enumerate(srcs):
+        for rel, value in read_sources(src, shown_as(k, src)).items():
+            if k and top(rel) in (LIB, MAIN):
+                continue
+            if rel in files:
+                raise LayersError(f"{rel} is in both {where[rel]} and {src}")
+            files[rel], where[rel] = value, src
+    return files
+
+
+def homes(srcs):
+    """Each top-level module and the directories of the crates its files
+    are in: every one, so a module half moved is seen in both."""
+    found = defaultdict(set)
+    for src in srcs:
+        for rel in read_sources(src):
+            m = top(rel)
+            if m not in (LIB, MAIN):
+                found[m].add(crate_dir(src))
+    return found
 
 
 def top(rel):
@@ -361,8 +411,11 @@ def code_of(files, with_tests):
 class Graph:
     """Modules, their code lines, and edges a -> b -> symbol -> uses."""
 
-    def __init__(self, src, with_tests):
-        self.files = read_sources(src)
+    def __init__(self, srcs, with_tests, externs=()):
+        # `externs`: the split's crate names (`spoolframe_kernel`), whose
+        # paths name a module as `crate::` does.
+        self.externs = tuple(externs)
+        self.files = read_all(srcs)
         self.code = code_of(self.files, with_tests)
         self.lines = defaultdict(int)
         for rel, c in self.code.items():
@@ -393,12 +446,14 @@ class Graph:
             parts = parts[:-1]
         # How many `super`s climb from this file to the crate root.
         depth = len(parts) - 1 if parts[0] in ("lib", "main") else len(parts)
-        root = "spoolframe_server" if a == MAIN else "crate"
+        # A cut crate's name may begin an absolute path (`::spoolframe_kernel::..`).
+        own = "spoolframe_server" if a == MAIN else "crate"
+        root = "|".join((own,) + tuple(f"(?:::)?{e}" for e in self.externs))
         spans = inline_mod_spans(code)
         aliases = {}
 
         def reaches_root(head, pos):
-            return head == root or head.count("super") == depth + depth_at(spans, pos)
+            return not head.startswith("super") or head.count("super") == depth + depth_at(spans, pos)
 
         # `use crate::{..}` groups first; each is blanked once read, so the
         # plain-path pass below does not count its head again.
@@ -510,6 +565,14 @@ class Layers:
             raise LayersError(
                 "`allowed` is gone: no forbidden edge may exist (RFC-016 step 9), so none is listed"
             )
+        # Each crate's directory under crates/ and its name in a path.
+        self.dirs = {f"spoolframe-{c}": c for c in self.order}
+        self.externs = [f"spoolframe_{c.replace('-', '_')}" for c in self.order]
+
+    def sources(self):
+        """spoolframe-server's src/ and those of the crates already cut."""
+        cut = [os.path.join(CRATES, d, "src") for d in self.dirs]
+        return [SERVER_SRC] + [src for src in cut if os.path.isdir(src)]
 
     def forbidden(self, a, b):
         """Whether module a may not name module b: b's crate is above a's,
@@ -552,12 +615,16 @@ def describe(graph, layers, edge):
 # ---------------------------------------------------------------- commands
 
 
-def check(src, layers):
-    """The ratchet: no forbidden edge, in production code or in tests.
-    Returns the problems, one paragraph each."""
-    prod = Graph(src, with_tests=False)
-    tests = Graph(src, with_tests=True)
-    problems = root_problems(src)
+def check(srcs, layers):
+    """The ratchet: no forbidden edge, in production code or in tests, and
+    each module in the directory of its crate. Returns the problems, one
+    paragraph each."""
+    prod = Graph(srcs, with_tests=False, externs=layers.externs)
+    tests = Graph(srcs, with_tests=True, externs=layers.externs)
+    problems = []
+    for k, src in enumerate(srcs):
+        problems += root_problems(src, shown_as(k, src))
+    problems += misplaced(srcs, layers)
 
     known = set(layers.crate_of)
     present = set(prod.modules) | set(tests.modules)
@@ -595,11 +662,37 @@ def check(src, layers):
     return problems
 
 
-def report(src, layers, out):
+def misplaced(srcs, layers):
+    """Modules whose file is not in their crate's directory: one in the
+    directory of a crate layers.json does not give it, or one still in
+    spoolframe-server whose crate is cut."""
+    cut = {layers.dirs[crate_dir(src)] for src in srcs if crate_dir(src) in layers.dirs}
+    found = []
+    for module, dirs in sorted(homes(srcs).items()):
+        crate = layers.crate_of.get(module)
+        if crate is None:
+            continue
+        for home in sorted(dirs):
+            here = layers.dirs.get(home)
+            if here is not None and here != crate:
+                found.append(f"  {module} is in {home}, and layers.json gives it to {crate}")
+            elif here is None and crate in cut:
+                found.append(f"  {module} is in {home}, and its crate is cut: spoolframe-{crate}")
+    if not found:
+        return []
+    return [
+        "modules outside their crate's directory:\n"
+        + "\n".join(found)
+        + "\n  Move the file to the crate layers.json gives the module, or give it the"
+        " crate its file is in."
+    ]
+
+
+def report(srcs, layers, out):
     """The cycle, crate sizes, each forbidden edge with its symbols, and
     the crate graph."""
-    prod = Graph(src, with_tests=False)
-    tests = Graph(src, with_tests=True)
+    prod = Graph(srcs, with_tests=False, externs=layers.externs)
+    tests = Graph(srcs, with_tests=True, externs=layers.externs)
     adj = defaultdict(set)
     for a, b in prod.edge_set():
         adj[a].add(b)
@@ -683,8 +776,8 @@ def sccs(nodes, adj):
     return out
 
 
-def graph_json(src, with_tests, out):
-    g = Graph(src, with_tests)
+def graph_json(srcs, with_tests, externs, out):
+    g = Graph(srcs, with_tests, externs)
     json.dump(
         {
             "modules": {m: {"lines": g.lines[m]} for m in g.modules},
@@ -700,22 +793,29 @@ def graph_json(src, with_tests, out):
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("command", choices=("check", "report", "graph"))
-    parser.add_argument("--src", default=DEFAULT_SRC, help="the library's src/ (default: spoolframe-server's)")
+    parser.add_argument(
+        "--src",
+        action="append",
+        help="a crate's src/, the library's first; repeat for more (default: spoolframe-server's"
+        " and those of the crates of layers.json `order` that exist)",
+    )
     parser.add_argument("--layers", default=DEFAULT_LAYERS, help="the crate layering (default: layers.json here)")
     parser.add_argument("--with-tests", action="store_true", help="graph: keep test code")
     args = parser.parse_args(argv)
-    if not os.path.isdir(args.src):
-        print(f"layers: no source directory at {args.src}", file=sys.stderr)
-        return 2
-    if args.command == "graph":
-        graph_json(args.src, args.with_tests, sys.stdout)
-        return 0
     try:
         layers = Layers(args.layers)
-        if args.command == "report":
-            report(args.src, layers, sys.stdout)
+        srcs = args.src or layers.sources()
+        for src in srcs:
+            if not os.path.isdir(src):
+                print(f"layers: no source directory at {src}", file=sys.stderr)
+                return 2
+        if args.command == "graph":
+            graph_json(srcs, args.with_tests, layers.externs, sys.stdout)
             return 0
-        problems = check(args.src, layers)
+        if args.command == "report":
+            report(srcs, layers, sys.stdout)
+            return 0
+        problems = check(srcs, layers)
     except (LayersError, KeyError, ValueError) as e:
         print(f"layers: {args.layers} is not valid: {e}", file=sys.stderr)
         return 2

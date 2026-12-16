@@ -7501,6 +7501,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "spoolframe-kernel"
+version = "0.22.0"
+dependencies = [
+ "anyhow",
+ "aws-lc-rs",
+ "blake3",
+ "bytes",
+ "ed25519-dalek",
+ "foyer",
+ "futures-util",
+ "getrandom 0.4.4",
+ "iroh",
+ "libc",
+ "opentelemetry",
+ "parking_lot 0.13.0",
+ "portmapper",
+ "reqwest 0.13.5",
+ "rustls",
+ "serde",
+ "serde_json",
+ "spoolframe-admin-api",
+ "spoolframe-kernel",
+ "spoolframe-media",
+ "spoolframe-plex",
+ "spoolframe-policy",
+ "spoolframe-protocol",
+ "spoolframe-test-dir",
+ "spoolframe-types",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "wiremock",
+ "zeroize",
+]
+
+[[package]]
 name = "spoolframe-media"
 version = "0.22.0"
 dependencies = [
@@ -7636,7 +7677,6 @@ dependencies = [
  "opentelemetry-proto",
  "p256",
  "parking_lot 0.13.0",
- "portmapper",
  "rcgen",
  "reqwest 0.13.5",
  "rmcp",
@@ -7654,6 +7694,7 @@ dependencies = [
  "spoolframe-client-sdk",
  "spoolframe-federation",
  "spoolframe-hls-bridge",
+ "spoolframe-kernel",
  "spoolframe-media",
  "spoolframe-plex",
  "spoolframe-policy",

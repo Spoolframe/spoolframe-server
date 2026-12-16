@@ -812,7 +812,7 @@ mod tests {
     /// Never redeemed, an offer runs out with nothing made.
     #[tokio::test]
     async fn an_offer_not_redeemed_expires() {
-        let clock = Clock::default();
+        let clock = Clock::frozen();
         let sign_ins = DeviceSignIns::default().with_clock(clock.clone());
         let request = sign_ins.offer(tv("tv"), grant()).unwrap();
         clock.advance(LIFETIME);
@@ -824,7 +824,7 @@ mod tests {
     /// expired, and the session is not handed over.
     #[tokio::test]
     async fn an_offer_whose_session_is_made_too_late_is_not_handed_over() {
-        let clock = Clock::default();
+        let clock = Clock::frozen();
         let sign_ins = DeviceSignIns::default().with_clock(clock.clone());
         let request = sign_ins.offer(tv("tv"), grant()).unwrap();
         assert!(matches!(
@@ -1001,7 +1001,7 @@ mod tests {
     /// waits then, still gets the session the approver was told it got.
     #[tokio::test]
     async fn an_approval_just_before_expiry_is_handed_over() {
-        let clock = Clock::default();
+        let clock = Clock::frozen();
         // Shorter than the handover, which then keeps it.
         let lifetime = HANDOVER / 2;
         let sign_ins = DeviceSignIns::with_lifetime(lifetime).with_clock(clock.clone());
@@ -1019,7 +1019,7 @@ mod tests {
     /// device has been told it expired, so the approver must hear so too.
     #[tokio::test]
     async fn an_approval_after_expiry_is_not_handed_over() {
-        let clock = Clock::default();
+        let clock = Clock::frozen();
         let sign_ins = DeviceSignIns::default().with_clock(clock.clone());
         let started = sign_ins.begin(tv("tv")).unwrap();
         let claim = sign_ins.claim(&started.code, Some("phone")).unwrap();
@@ -1084,7 +1084,7 @@ mod tests {
 
     #[tokio::test]
     async fn waiting_is_pending_until_decided_and_expired_after() {
-        let clock = Clock::default();
+        let clock = Clock::frozen();
         let sign_ins = DeviceSignIns::default().with_clock(clock.clone());
         let started = sign_ins.begin(tv("tv")).unwrap();
         assert_eq!(

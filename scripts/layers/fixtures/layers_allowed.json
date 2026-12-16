@@ -1,0 +1,7 @@
+{
+  "about": ["The fixtures' layering with an `allowed` list, which tests/it/layering.rs expects the check to refuse."],
+  "order": ["low", "high"],
+  "crates": {"low": ["low"], "high": ["high"]},
+  "siblings": [],
+  "allowed": [["low", "high"]]
+}

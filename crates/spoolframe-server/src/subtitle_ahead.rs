@@ -490,7 +490,10 @@ mod tests {
                     Tool::unconfined("ffprobe"),
                     Prober::DEFAULT_TIMEOUT,
                 )),
-                store: Store::open(dir.as_ref()).await.unwrap(),
+                store: Store::open(dir.as_ref())
+                    .await
+                    .unwrap()
+                    .with_clock(crate::clock::Clock::frozen()),
                 subtitles,
             },
             true,

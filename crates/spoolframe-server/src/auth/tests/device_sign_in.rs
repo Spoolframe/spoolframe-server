@@ -24,7 +24,7 @@ struct Approvals {
 
 async fn approvals(test: &str) -> Approvals {
     let dir = state_dir(&format!("dsi-{test}")).await;
-    let clock = Clock::default();
+    let clock = Clock::frozen();
     let store = Store::open(dir.as_ref())
         .await
         .unwrap()

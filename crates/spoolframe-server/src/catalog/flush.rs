@@ -226,7 +226,7 @@ mod tests {
 
     #[test]
     fn a_second_flush_within_ten_seconds_waits_for_the_rest_of_them() {
-        let clock = Clock::default();
+        let clock = Clock::frozen();
         let flushes = Flushes::new(clock.clone());
         assert!(flushes.admit("local:a").is_ok());
         clock.advance(Duration::from_secs(3));
@@ -243,7 +243,7 @@ mod tests {
     /// back, and the account still waits after the other.
     #[test]
     fn a_turn_given_back_late_leaves_the_turn_after_it() {
-        let clock = Clock::default();
+        let clock = Clock::frozen();
         let flushes = Flushes::new(clock.clone());
         let slow = flushes.admit("local:a").unwrap();
         clock.advance(Duration::from_secs(10));

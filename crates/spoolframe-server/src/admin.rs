@@ -6287,7 +6287,10 @@ mod tests {
     /// her calls carry, and the session's key in the store.
     async fn api_with_alice(test: &str) -> (AdminApi, Extensions, String, impl Sized) {
         let dir = crate::store::test_helpers::state_dir(test).await;
-        let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
+        let store = crate::store::Store::open(dir.as_ref())
+            .await
+            .unwrap()
+            .with_clock(crate::clock::Clock::frozen());
         let phc = hash_password("correct horse").await.unwrap();
         store
             .add_user("alice", None, &phc, Role::Consumer)
@@ -6363,7 +6366,10 @@ mod tests {
     async fn a_reload_finishes_after_the_client_that_asked_goes_away() {
         use std::time::Duration;
         let dir = crate::store::test_helpers::state_dir("reload-left").await;
-        let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
+        let store = crate::store::Store::open(dir.as_ref())
+            .await
+            .unwrap()
+            .with_clock(crate::clock::Clock::frozen());
         let root = store.add_first_admin("root", "phc").await.unwrap();
         let auth = Auth::new(store);
         let token = auth
@@ -6500,7 +6506,10 @@ mod tests {
     #[tokio::test]
     async fn a_first_password_is_set_only_soon_after_signing_in() {
         let dir = crate::store::test_helpers::state_dir("first-password").await;
-        let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
+        let store = crate::store::Store::open(dir.as_ref())
+            .await
+            .unwrap()
+            .with_clock(crate::clock::Clock::frozen());
         let root = store
             .add_first_admin_with_passkey(
                 "root",
@@ -6550,7 +6559,7 @@ mod tests {
     #[tokio::test]
     async fn a_sign_in_stops_being_recent_by_the_store_s_clock() {
         let dir = crate::store::test_helpers::state_dir("recent-by-clock").await;
-        let clock = crate::clock::Clock::default();
+        let clock = crate::clock::Clock::frozen();
         let store = crate::store::Store::open(dir.as_ref())
             .await
             .unwrap()
@@ -6579,7 +6588,10 @@ mod tests {
     #[tokio::test]
     async fn a_password_is_removed_only_soon_after_signing_in() {
         let dir = crate::store::test_helpers::state_dir("remove-password-api").await;
-        let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
+        let store = crate::store::Store::open(dir.as_ref())
+            .await
+            .unwrap()
+            .with_clock(crate::clock::Clock::frozen());
         let root = store.add_first_admin("root", "phc").await.unwrap();
         store
             .add_passkey(root, "cred-1", "iPhone", "{}", "media.example.org")

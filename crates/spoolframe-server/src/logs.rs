@@ -81,8 +81,16 @@ pub fn split_targets(filter: &str) -> String {
         // The target ends where its spans (`[`) or its level (`=`) begin.
         let end = trimmed.find(['[', '=']).unwrap_or(trimmed.len());
         let (target, rest) = trimmed.split_at(end);
-        if target == "spoolframe_server" {
-            directives.extend(crates.iter().map(|(c, _)| format!("{c}{rest}")));
+        // A target is a prefix to `EnvFilter`: `spoolframe_serv` reached
+        // every line of the server's as `spoolframe_server` did, so it is
+        // repeated for each crate it does not reach as given.
+        if !target.is_empty() && "spoolframe_server".starts_with(target) {
+            directives.extend(
+                crates
+                    .iter()
+                    .filter(|(c, _)| !c.starts_with(target))
+                    .map(|(c, _)| format!("{c}{rest}")),
+            );
         } else if let Some(path) = target.strip_prefix("spoolframe_server::") {
             let reaches: &dyn Fn(&str) -> bool = match path.split_once("::") {
                 Some((first, _)) => &move |module: &str| module == first,
@@ -382,6 +390,14 @@ mod tests {
              spoolframe_runtime=debug"
         );
         assert_eq!(
+            split_targets("spoolframe_se=debug"),
+            "spoolframe_se=debug,spoolframe_kernel=debug,spoolframe_library=debug,\
+             spoolframe_vod=debug,spoolframe_bulk=debug,spoolframe_peering=debug,\
+             spoolframe_alpn_client1=debug,spoolframe_http_playback=debug,\
+             spoolframe_runtime=debug",
+            "a part of the crate's name, as given, reaches the crates whose names begin so"
+        );
+        assert_eq!(
             split_targets("spoolframe_server::store::users=trace"),
             "spoolframe_server::store::users=trace,spoolframe_kernel::store::users=trace"
         );
@@ -394,6 +410,60 @@ mod tests {
             split_targets("spoolframe_server::http_playback"),
             "spoolframe_server::http_playback,spoolframe_http_playback::http_playback"
         );
+    }
+
+    /// The targets of the lines `filter` lets through, of two real ones:
+    /// the kernel's (`spoolframe_kernel::identity`, as it makes a server
+    /// id) and this crate's.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test code: a plain test thread, no async worker to block"
+    )]
+    fn targets_passed(filter: &str) -> Vec<String> {
+        let ring = Arc::new(LogRing::new(10));
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_subscriber::EnvFilter::try_new(filter).unwrap())
+            .with(RingLayer(ring.clone()));
+        let dir = spoolframe_test_dir::TestDir::new_blocking("spoolframe-logs-split");
+        tracing::subscriber::with_default(subscriber, || {
+            crate::identity::load_or_create_server_id(dir.path()).unwrap();
+            tracing::info!("a line of the server crate's");
+        });
+        ring.page(&LogQuery::default())
+            .lines
+            .into_iter()
+            .map(|line| line.target)
+            .collect()
+    }
+
+    /// RFC-016 §5.1: `spoolframe_server=info`, expanded, lets through a
+    /// line of every crate of the server's cut so far; as given, the
+    /// kernel's would be lost. Each crate the split cuts adds its line.
+    #[test]
+    fn a_spoolframe_server_directive_lets_through_a_line_of_every_server_crate() {
+        // Alone: tracing decides once per call site, for every thread,
+        // whether its lines are wanted, and a call site another test
+        // reached first, with no subscriber, stays off here too.
+        if !crate::test_support::alone(
+            module_path!(),
+            "a_spoolframe_server_directive_lets_through_a_line_of_every_server_crate",
+        ) {
+            return;
+        }
+        let every = targets_passed(&split_targets("warn,spoolframe_server=info"));
+        assert_eq!(
+            every,
+            [
+                "spoolframe_kernel::identity",
+                "spoolframe_server::logs::tests"
+            ]
+        );
+        let unexpanded = targets_passed("warn,spoolframe_server=info");
+        assert_eq!(unexpanded, ["spoolframe_server::logs::tests"]);
+        // A part of the name reached every line of the server's, and does
+        // still.
+        let abbreviated = targets_passed(&split_targets("warn,spoolframe_serv=info"));
+        assert_eq!(abbreviated, every);
     }
 
     /// A target is a prefix to `EnvFilter`: `spoolframe_server::playback`

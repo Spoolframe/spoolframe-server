@@ -19,7 +19,7 @@ struct Signed {
 
 async fn signed_in(test: &str) -> Signed {
     let dir = state_dir(&format!("api-sessions-{test}")).await;
-    let clock = Clock::default();
+    let clock = Clock::frozen();
     let store = Store::open(dir.as_ref())
         .await
         .unwrap()

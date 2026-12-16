@@ -21,7 +21,11 @@ embed-web = ["dep:rust-embed"]
 # the helpers modules' unit tests share (`store::test_helpers` and the like),
 # for the integration tests: only the crate's own dev-dependency below turns
 # it on. What the helpers need comes with it, and never in a release build.
-test-support = ["dep:spoolframe-test-dir", "dep:ed25519-dalek"]
+test-support = [
+  "dep:spoolframe-test-dir",
+  "dep:ed25519-dalek",
+  "spoolframe-kernel/test-support",
+]
 
 [dependencies]
 snmalloc-rs.workspace = true
@@ -63,6 +67,9 @@ rustix = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 spoolframe-catalog = { workspace = true }
+# The lowest layer of the server's crates (RFC-016): the store, keys,
+# files, the clock, admission and the network's facts.
+spoolframe-kernel = { workspace = true }
 # The federation/1 handler and pairing (P8-01), over this crate's store.
 spoolframe-federation = { workspace = true }
 spoolframe-media = { workspace = true }
@@ -84,7 +91,6 @@ noq-proto = { version = "1.5", default-features = false }
 # The path events of a connection, followed for the log.
 futures-util = { workspace = true }
 iroh-mdns-address-lookup = { workspace = true }
-portmapper = { workspace = true }
 spoolframe-types = { workspace = true }
 spoolframe-policy = { workspace = true }
 sqlx = { workspace = true }

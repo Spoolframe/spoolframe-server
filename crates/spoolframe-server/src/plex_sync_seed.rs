@@ -150,7 +150,10 @@ mod tests {
     async fn a_person_whose_link_cannot_be_read_is_seeded_too() {
         use crate::principal::Principal;
         let dir = spoolframe_test_dir::TestDir::new("spoolframe-seed-unreadable").await;
-        let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
+        let store = crate::store::Store::open(dir.as_ref())
+            .await
+            .unwrap()
+            .with_clock(crate::clock::Clock::frozen());
         let alice = store
             .add_user("alice", None, "phc", spoolframe_types::Role::Consumer)
             .await

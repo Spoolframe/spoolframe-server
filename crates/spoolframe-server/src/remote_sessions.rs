@@ -525,7 +525,7 @@ mod tests {
     /// use, and not after.
     #[test]
     fn a_session_works_from_its_device_while_it_is_used() {
-        let clock = Clock::default();
+        let clock = Clock::frozen();
         let sessions = RemoteSessions::new(clock.clone(), Duration::from_secs(60));
         let token = open(&sessions, user("p", "plex:1"), "ab");
         assert!(sessions.who(&token.0, "cd").is_none(), "another device");
@@ -542,7 +542,7 @@ mod tests {
     /// A revoked grant ends its library's sessions alone.
     #[test]
     fn ending_a_library_s_sessions_leaves_the_others() {
-        let sessions = RemoteSessions::new(Clock::default(), Duration::from_secs(60));
+        let sessions = RemoteSessions::new(Clock::frozen(), Duration::from_secs(60));
         let one = open(&sessions, user("p", "plex:1"), "ab");
         let two = open(&sessions, user("p", "plex:2"), "ab");
         assert_eq!(sessions.end_where(|u| u.library == "plex:1"), 1);
@@ -554,7 +554,7 @@ mod tests {
     /// play's minutes, and is counted among the download sessions.
     #[test]
     fn a_download_session_lives_while_its_file_is_kept() {
-        let clock = Clock::default();
+        let clock = Clock::frozen();
         let sessions = RemoteSessions::new(clock.clone(), Duration::from_secs(60));
         let play = open(&sessions, user("p", "plex:1"), "ab");
         let download = open(
@@ -580,7 +580,7 @@ mod tests {
     /// [`DOWNLOAD_MAX_AGE`] after it opened.
     #[test]
     fn a_download_session_ends_at_its_most_however_used() {
-        let clock = Clock::default();
+        let clock = Clock::frozen();
         let sessions = RemoteSessions::new(clock.clone(), Duration::from_secs(60));
         let download = open(
             &sessions,
@@ -606,7 +606,7 @@ mod tests {
     /// one alone, its device's others kept.
     #[test]
     fn ending_a_session_leaves_its_device_s_others() {
-        let sessions = RemoteSessions::new(Clock::default(), Duration::from_secs(60));
+        let sessions = RemoteSessions::new(Clock::frozen(), Duration::from_secs(60));
         let one = open(&sessions, user("p", "plex:1"), "ab");
         let two = open(&sessions, user("p", "plex:1"), "ab");
         assert!(sessions.end(&one.0));
@@ -621,7 +621,7 @@ mod tests {
     /// dropped unopened, it goes.
     #[test]
     fn a_registered_session_is_counted_and_ended_but_used_by_no_one() {
-        let sessions = RemoteSessions::new(Clock::default(), Duration::from_secs(60));
+        let sessions = RemoteSessions::new(Clock::frozen(), Duration::from_secs(60));
         let pending = sessions.register(user("p", "plex:1"), "ab", ROOMY).unwrap();
         assert_eq!(sessions.count(|_| true), 1);
         assert!(!sessions.endpoint_has("ab"), "no one's yet");
@@ -636,7 +636,7 @@ mod tests {
     /// A key moved on ends the sessions bound to the old one alone.
     #[test]
     fn ending_an_endpoint_s_sessions_leaves_the_others() {
-        let sessions = RemoteSessions::new(Clock::default(), Duration::from_secs(60));
+        let sessions = RemoteSessions::new(Clock::frozen(), Duration::from_secs(60));
         let old = open(&sessions, user("p", "plex:1"), "ab");
         let device = open(&sessions, user("p", "plex:1"), "cd");
         let other = open(&sessions, user("q", "plex:1"), "ab");
@@ -651,7 +651,7 @@ mod tests {
     /// a play's, and an ended one makes room (F8-06).
     #[test]
     fn play_sessions_are_held_to_their_room() {
-        let sessions = RemoteSessions::new(Clock::default(), Duration::from_secs(60));
+        let sessions = RemoteSessions::new(Clock::frozen(), Duration::from_secs(60));
         let room = PlayRoom {
             per_peer: 2,
             total: 3,
@@ -682,7 +682,7 @@ mod tests {
     /// (F8-06).
     #[test]
     fn a_play_session_with_no_playback_ends_at_its_most() {
-        let clock = Clock::default();
+        let clock = Clock::frozen();
         let sessions = RemoteSessions::new(clock.clone(), IDLE);
         let idle = open(&sessions, user("p", "plex:1"), "ab");
         let playing = open(&sessions, user("p", "plex:1"), "ab");

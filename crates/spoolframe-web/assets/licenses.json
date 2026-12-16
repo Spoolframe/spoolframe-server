@@ -7510,6 +7510,21 @@
 ],
 "group": "spoolframe",
 "license": "AGPL-3.0-or-later",
+"name": "spoolframe-kernel",
+"ships": [
+"server"
+],
+"texts": {
+"AGPL-3.0-or-later": 149
+},
+"version": "0.22.0"
+},
+{
+"copyright": [
+"Copyright (c) Andrey Cherkashin"
+],
+"group": "spoolframe",
+"license": "AGPL-3.0-or-later",
 "name": "spoolframe-media",
 "ships": [
 "server"

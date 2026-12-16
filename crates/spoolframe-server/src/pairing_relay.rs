@@ -213,7 +213,7 @@ mod tests {
 
     #[test]
     fn a_request_is_fetched_answered_and_collected_by_its_device_once() {
-        let relay = PairingRelay::new(Clock::default());
+        let relay = PairingRelay::new(Clock::frozen());
         relay.offer("tv", offer("ABCDE-FGHJK", 9)).unwrap();
         // Typed in lowercase, with I for 1: the same code.
         assert_eq!(relay.fetch(&code("abcdefghjk")).unwrap().device_key, key(9));
@@ -238,7 +238,7 @@ mod tests {
 
     #[test]
     fn an_answer_for_another_key_is_refused() {
-        let relay = PairingRelay::new(Clock::default());
+        let relay = PairingRelay::new(Clock::frozen());
         relay.offer("tv", offer("ABCDEFGHJK", 9)).unwrap();
         assert_eq!(
             relay.answer(&code("ABCDEFGHJK"), answer(11)),
@@ -249,7 +249,7 @@ mod tests {
 
     #[test]
     fn a_code_another_device_holds_is_taken_and_one_device_holds_one() {
-        let relay = PairingRelay::new(Clock::default());
+        let relay = PairingRelay::new(Clock::frozen());
         relay.offer("tv", offer("ABCDEFGHJK", 9)).unwrap();
         assert_eq!(
             relay.offer("laptop", offer("ABCDEFGHJK", 11)),
@@ -263,7 +263,7 @@ mod tests {
 
     #[test]
     fn a_request_is_dropped_after_its_fetches_or_its_time() {
-        let clock = Clock::default();
+        let clock = Clock::frozen();
         let relay = PairingRelay::new(clock.clone());
         relay.offer("tv", offer("ABCDEFGHJK", 9)).unwrap();
         for _ in 0..MAX_FETCHES {

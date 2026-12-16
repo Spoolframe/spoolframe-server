@@ -1147,7 +1147,10 @@ pub(crate) mod tests {
     async fn watch_rules_change_for_the_next_report_and_keep_what_the_config_does_not_set() {
         use crate::watch::WatchRules;
         let dir = spoolframe_test_dir::TestDir::new("spoolframe-runtime-watch").await;
-        let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
+        let store = crate::store::Store::open(dir.as_ref())
+            .await
+            .unwrap()
+            .with_clock(crate::clock::Clock::frozen());
         let rules = WatchRules {
             throttle: std::time::Duration::from_millis(1),
             ..WatchRules::default()
@@ -1282,7 +1285,10 @@ pub(crate) mod tests {
                     Tool::unconfined("ffprobe"),
                     spoolframe_media::Prober::DEFAULT_TIMEOUT,
                 )),
-                store: crate::store::Store::open(dir.as_ref()).await.unwrap(),
+                store: crate::store::Store::open(dir.as_ref())
+                    .await
+                    .unwrap()
+                    .with_clock(crate::clock::Clock::frozen()),
                 subtitles,
             },
             true,

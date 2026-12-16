@@ -4,22 +4,27 @@
 //! AGPL-3.0-or-later. Clients reach it only over the protocol; they never
 //! link this crate.
 
+// The kernel (RFC-016 step 10) is a crate of its own; its modules keep
+// their `crate::` and `spoolframe_server::` paths through these
+// re-exports, for the modules not moved yet and for tests/it.
+pub use spoolframe_kernel::{
+    admission, announce, clock, connected, connections, files, identity, link_stats, log_ring,
+    media_sandbox, meter, principal, recent, redact, refusals, sealing, secrets, store,
+    subtitle_site, tls, wan,
+};
+use spoolframe_kernel::{ifaddrs, keyed_locks};
+
 pub mod admin;
 mod admin_http;
-pub mod admission;
 pub mod ahead;
-pub mod announce;
 pub mod app_passkeys;
 pub mod artwork;
 pub mod auth;
 pub mod backup;
 pub mod catalog;
 mod client;
-pub mod clock;
 pub mod config;
-pub mod connected;
 mod connection_users;
-pub mod connections;
 pub mod content_changes;
 mod content_teller;
 pub mod covers;
@@ -29,22 +34,14 @@ pub mod encode;
 mod events;
 pub mod faces;
 pub mod federation;
-pub mod files;
 pub mod gpu_status;
 pub mod http_playback;
 pub mod hybrid;
-pub mod identity;
-mod ifaddrs;
 pub mod index_ahead;
 pub mod invites;
-mod keyed_locks;
 pub mod libraries;
-pub mod link_stats;
-pub mod log_ring;
 pub mod logs;
 pub mod mcp;
-pub mod media_sandbox;
-pub mod meter;
 pub mod metrics;
 pub mod network;
 pub mod next_up;
@@ -66,27 +63,19 @@ pub mod plex_sync;
 pub mod plex_sync_seed;
 pub mod portable;
 pub mod previews;
-pub mod principal;
 pub mod protocol_info;
 mod reads;
-pub mod recent;
-pub mod redact;
-pub mod refusals;
 pub mod relay_access;
 pub mod relay_nat;
 pub mod remote_sessions;
 pub mod runtime;
-pub mod sealing;
 pub mod search;
-pub mod secrets;
 pub mod services;
 pub mod sharing;
 pub mod shows;
-pub mod store;
 pub mod subdl;
 pub mod subtitle_ahead;
 pub mod subtitle_downloads;
-pub mod subtitle_site;
 pub mod subtitle_sync;
 pub mod subtitles;
 pub mod telemetry;
@@ -99,11 +88,9 @@ pub mod test_holds;
 )]
 pub mod test_support;
 pub mod ties;
-pub mod tls;
 pub mod tracks;
 pub mod transcode;
 pub mod uplink;
-pub mod wan;
 pub mod warm_up;
 pub mod watch;
 mod web;

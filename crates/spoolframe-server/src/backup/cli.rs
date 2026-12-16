@@ -719,7 +719,10 @@ mod tests {
     async fn lost_key(test: &str) -> spoolframe_test_dir::TestDir {
         let tmp =
             spoolframe_test_dir::TestDir::new(&format!("spoolframe-identity-new-{test}")).await;
-        let store = crate::store::Store::open(tmp.as_ref()).await.unwrap();
+        let store = crate::store::Store::open(tmp.as_ref())
+            .await
+            .unwrap()
+            .with_clock(crate::clock::Clock::frozen());
         store
             .add_user("alice", None, "$argon2id$x", spoolframe_types::Role::Admin)
             .await
@@ -743,7 +746,10 @@ mod tests {
         crate::identity::refuse_lost(dir).unwrap();
         let keys = crate::sealing::Keyring::Find(Delivery::Absent);
         let key = crate::identity::load_or_create(dir, &keys).unwrap();
-        let store = crate::store::Store::open(dir).await.unwrap();
+        let store = crate::store::Store::open(dir)
+            .await
+            .unwrap()
+            .with_clock(crate::clock::Clock::frozen());
         let saved = store.key_saved(&key.public().to_string()).await.unwrap();
         store.close().await;
         assert_eq!(saved, None);
@@ -976,7 +982,10 @@ mod tests {
             .await;
         let key = crate::identity::load_or_create(&state, &Default::default()).unwrap();
         async fn is_saved(state: &Path, id: &str) -> bool {
-            let store = crate::store::Store::open(state).await.unwrap();
+            let store = crate::store::Store::open(state)
+                .await
+                .unwrap()
+                .with_clock(crate::clock::Clock::frozen());
             let saved = store.key_saved(id).await.unwrap();
             store.close().await;
             saved.is_some()

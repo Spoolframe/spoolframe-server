@@ -1633,7 +1633,10 @@ mod tests {
     async fn the_live_rules_threshold_is_read_at_each_run() {
         use crate::watch::{Watch, WatchRules};
         let dir = spoolframe_test_dir::TestDir::new("spoolframe-sync-started").await;
-        let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
+        let store = crate::store::Store::open(dir.as_ref())
+            .await
+            .unwrap()
+            .with_clock(crate::clock::Clock::frozen());
         let watch = Arc::new(Watch::new(
             store,
             Arc::new(LiveCatalog::default()),
@@ -1677,7 +1680,10 @@ mod tests {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let dir = spoolframe_test_dir::TestDir::new("spoolframe-sync-machine").await;
-        let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
+        let store = crate::store::Store::open(dir.as_ref())
+            .await
+            .unwrap()
+            .with_clock(crate::clock::Clock::frozen());
         let sync = WatchSync::new(Arc::default(), accounts_at(&dir, store), STARTED, STARTED);
         let pms = MockServer::start().await;
         let plex = PlexCatalog::new(pms.uri().parse().unwrap(), None).unwrap();
@@ -1706,7 +1712,10 @@ mod tests {
     #[tokio::test]
     async fn a_reconcile_lets_go_of_who_is_no_longer_linked() {
         let dir = spoolframe_test_dir::TestDir::new("spoolframe-sync-reconcile").await;
-        let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
+        let store = crate::store::Store::open(dir.as_ref())
+            .await
+            .unwrap()
+            .with_clock(crate::clock::Clock::frozen());
         let alice = store
             .add_user("alice", None, "phc", spoolframe_types::Role::Consumer)
             .await
@@ -1729,7 +1738,10 @@ mod tests {
     #[tokio::test]
     async fn runs_are_counted_and_dry_runs_are_not() {
         let dir = spoolframe_test_dir::TestDir::new("spoolframe-sync-runs").await;
-        let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
+        let store = crate::store::Store::open(dir.as_ref())
+            .await
+            .unwrap()
+            .with_clock(crate::clock::Clock::frozen());
         let alice = store
             .add_user("alice", None, "phc", spoolframe_types::Role::Consumer)
             .await
@@ -1757,7 +1769,10 @@ mod tests {
     #[tokio::test]
     async fn runs_are_timed_and_dry_runs_are_not() {
         let dir = spoolframe_test_dir::TestDir::new("spoolframe-sync-timed").await;
-        let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
+        let store = crate::store::Store::open(dir.as_ref())
+            .await
+            .unwrap()
+            .with_clock(crate::clock::Clock::frozen());
         let alice = store
             .add_user("alice", None, "phc", spoolframe_types::Role::Consumer)
             .await
@@ -1804,7 +1819,10 @@ mod tests {
         }
 
         let dir = spoolframe_test_dir::TestDir::new("spoolframe-sync-span").await;
-        let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
+        let store = crate::store::Store::open(dir.as_ref())
+            .await
+            .unwrap()
+            .with_clock(crate::clock::Clock::frozen());
         let alice = store
             .add_user("alice", None, "phc", spoolframe_types::Role::Consumer)
             .await
@@ -1829,7 +1847,10 @@ mod tests {
     #[tokio::test]
     async fn a_pull_does_not_overwrite_a_state_saved_since_the_plan() {
         let dir = spoolframe_test_dir::TestDir::new("spoolframe-sync-pull-race").await;
-        let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
+        let store = crate::store::Store::open(dir.as_ref())
+            .await
+            .unwrap()
+            .with_clock(crate::clock::Clock::frozen());
         let alice = store
             .add_user("alice", None, "phc", spoolframe_types::Role::Consumer)
             .await
@@ -1891,7 +1912,10 @@ mod tests {
     #[tokio::test]
     async fn a_clear_taken_from_plex_is_unwatched_with_no_position() {
         let dir = spoolframe_test_dir::TestDir::new("spoolframe-sync-clear").await;
-        let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
+        let store = crate::store::Store::open(dir.as_ref())
+            .await
+            .unwrap()
+            .with_clock(crate::clock::Clock::frozen());
         let alice = store
             .add_user("alice", None, "phc", spoolframe_types::Role::Consumer)
             .await

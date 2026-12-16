@@ -208,7 +208,7 @@ mod tests {
 
     #[test]
     fn a_challenge_is_its_session_s_and_used_once() {
-        let challenges = TieChallenges::new(Clock::default());
+        let challenges = TieChallenges::new(Clock::frozen());
         let (nonce, lasts) = challenges.begin("s1", local(1)).unwrap();
         assert_eq!(lasts, TIE_CHALLENGE_LIFETIME);
         // Not another session's, nor another user's in this one.
@@ -220,7 +220,7 @@ mod tests {
 
     #[test]
     fn beginning_again_replaces_the_session_s_challenge() {
-        let challenges = TieChallenges::new(Clock::default());
+        let challenges = TieChallenges::new(Clock::frozen());
         let (first, _) = challenges.begin("s1", local(1)).unwrap();
         let (second, _) = challenges.begin("s1", local(1)).unwrap();
         assert_ne!(first, second);
@@ -229,7 +229,7 @@ mod tests {
 
     #[test]
     fn a_challenge_past_its_lifetime_is_over() {
-        let clock = Clock::default();
+        let clock = Clock::frozen();
         let challenges = TieChallenges::new(clock.clone());
         challenges.begin("s1", local(1)).unwrap();
         clock.advance(TIE_CHALLENGE_LIFETIME);
@@ -238,7 +238,7 @@ mod tests {
 
     #[test]
     fn a_user_holds_a_few_challenges_at_most() {
-        let clock = Clock::default();
+        let clock = Clock::frozen();
         let challenges = TieChallenges::new(clock.clone());
         for n in 0..=MAX_TIE_CHALLENGES_PER_USER {
             challenges.begin(&format!("s{n}"), local(1)).unwrap();

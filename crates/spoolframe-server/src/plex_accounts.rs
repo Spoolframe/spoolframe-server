@@ -561,7 +561,10 @@ mod tests {
     #[tokio::test]
     async fn a_user_at_the_begin_limit_may_begin_again_after_the_window() {
         let dir = spoolframe_test_dir::TestDir::new("spoolframe-link-window").await;
-        let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
+        let store = crate::store::Store::open(dir.as_ref())
+            .await
+            .unwrap()
+            .with_clock(crate::clock::Clock::frozen());
         let clock = store.clock().clone();
         let alice = store
             .add_user("alice", None, "phc", spoolframe_types::Role::Consumer)
@@ -667,7 +670,10 @@ mod tests {
     #[tokio::test]
     async fn an_unreadable_link_is_an_error_not_the_owner_s_link() {
         let dir = spoolframe_test_dir::TestDir::new("spoolframe-link-unreadable").await;
-        let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
+        let store = crate::store::Store::open(dir.as_ref())
+            .await
+            .unwrap()
+            .with_clock(crate::clock::Clock::frozen());
         let alice = store
             .add_user("alice", None, "phc", spoolframe_types::Role::Consumer)
             .await
@@ -694,7 +700,10 @@ mod tests {
     #[tokio::test]
     async fn an_empty_link_is_an_error_not_the_owner_s_link() {
         let dir = spoolframe_test_dir::TestDir::new("spoolframe-link-empty").await;
-        let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
+        let store = crate::store::Store::open(dir.as_ref())
+            .await
+            .unwrap()
+            .with_clock(crate::clock::Clock::frozen());
         let alice = store
             .add_user("alice", None, "phc", spoolframe_types::Role::Consumer)
             .await
@@ -720,7 +729,10 @@ mod tests {
     #[tokio::test]
     async fn any_unreadable_link_is_one_user_s_not_the_list_s() {
         let dir = spoolframe_test_dir::TestDir::new("spoolframe-link-dir").await;
-        let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
+        let store = crate::store::Store::open(dir.as_ref())
+            .await
+            .unwrap()
+            .with_clock(crate::clock::Clock::frozen());
         let alice = store
             .add_user("alice", None, "phc", spoolframe_types::Role::Consumer)
             .await
@@ -750,7 +762,10 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let dir = spoolframe_test_dir::TestDir::new("spoolframe-link-off-thread").await;
-            let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
+            let store = crate::store::Store::open(dir.as_ref())
+                .await
+                .unwrap()
+                .with_clock(crate::clock::Clock::frozen());
             let alice = store
                 .add_user("alice", None, "phc", spoolframe_types::Role::Consumer)
                 .await

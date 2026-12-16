@@ -32,7 +32,7 @@ fn on(endpoint: &str) -> SessionBinding {
 
 async fn pins(test: &str) -> Pins {
     let dir = state_dir(&format!("pins-{test}")).await;
-    let clock = Clock::default();
+    let clock = Clock::frozen();
     let store = Store::open(dir.as_ref())
         .await
         .unwrap()

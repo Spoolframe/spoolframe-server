@@ -530,7 +530,10 @@ mod tests {
     #[tokio::test]
     async fn the_teller_ends_with_the_live_catalog() {
         let dir = spoolframe_test_dir::TestDir::new("spoolframe-teller-ends").await;
-        let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
+        let store = crate::store::Store::open(dir.as_ref())
+            .await
+            .unwrap()
+            .with_clock(crate::clock::Clock::frozen());
         let live = std::sync::Arc::new(LiveCatalog::new(None));
         let sharing = crate::sharing::Sharing::load(store.clone(), Some(live.clone()))
             .await
@@ -595,7 +598,10 @@ mod tests {
     #[tokio::test]
     async fn a_profile_locked_while_the_admins_are_read_is_told_nothing() {
         let dir = spoolframe_test_dir::TestDir::new("spoolframe-teller-locked").await;
-        let store = crate::store::Store::open(dir.as_ref()).await.unwrap();
+        let store = crate::store::Store::open(dir.as_ref())
+            .await
+            .unwrap()
+            .with_clock(crate::clock::Clock::frozen());
         let plex =
             spoolframe_plex::PlexCatalog::new("http://127.0.0.1:9".parse().unwrap(), None).unwrap();
         let composite = Composite::new(

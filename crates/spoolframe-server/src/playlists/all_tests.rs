@@ -254,7 +254,10 @@ struct Harness {
 /// Alice and her All, on `music`; `kept` makes the playlists as wanted.
 async fn harness(test: &str, music: Big, kept: impl FnOnce(Playlists) -> Playlists) -> Harness {
     let dir = crate::store::test_helpers::state_dir(&format!("all-{test}")).await;
-    let store = Store::open(dir.as_ref()).await.unwrap();
+    let store = Store::open(dir.as_ref())
+        .await
+        .unwrap()
+        .with_clock(crate::clock::Clock::frozen());
     let music = Arc::new(music);
     let ffprobe = fake_ffprobe(dir.as_ref(), "mkv-forced-subs.json");
     let prober = Arc::new(Prober::new(

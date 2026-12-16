@@ -25,7 +25,7 @@ struct World {
 
 async fn world(test: &str) -> World {
     let store = test_store(&format!("oauth-{test}")).await;
-    let clock = Clock::default();
+    let clock = Clock::frozen();
     let alice = store
         .add_user("alice", None, "phc", Role::Consumer)
         .await

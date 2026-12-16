@@ -1523,7 +1523,10 @@ mod tests {
 
     async fn auth_with_alice(test: &str) -> TestAuth {
         let dir = state_dir(test).await;
-        let store = Store::open(dir.as_ref()).await.unwrap();
+        let store = Store::open(dir.as_ref())
+            .await
+            .unwrap()
+            .with_clock(crate::clock::Clock::frozen());
         let phc = hash_password("correct horse").await.unwrap();
         store
             .add_user("alice", None, &phc, Role::Consumer)

@@ -2528,7 +2528,7 @@ pub(crate) mod tests {
     /// Each playback ends once in the counts, however it ends (P3-14).
     #[test]
     fn playbacks_are_counted_open_and_ended_once_each() {
-        let clock = Clock::default();
+        let clock = Clock::frozen();
         let p = Playbacks::default().with_clock(clock.clone());
         let stopped = start(&p);
         let idle = start(&p);
@@ -2569,7 +2569,7 @@ pub(crate) mod tests {
 
     #[test]
     fn an_idle_handle_expires() {
-        let clock = Clock::default();
+        let clock = Clock::frozen();
         let p = Playbacks::default().with_clock(clock.clone());
         let h = start(&p);
         let s = SessionId("s".into());
@@ -2585,7 +2585,7 @@ pub(crate) mod tests {
 
     #[test]
     fn use_asks_for_a_recheck_once_per_interval() {
-        let clock = Clock::default();
+        let clock = Clock::frozen();
         let p = Playbacks::default().with_clock(clock.clone());
         let h = start(&p);
         let s = SessionId("s".into());
@@ -2676,7 +2676,7 @@ pub(crate) mod tests {
     /// way to its new start.
     #[test]
     fn a_leftover_conversion_ends_and_the_track_being_read_plays_on() {
-        let clock = Clock::default();
+        let clock = Clock::frozen();
         let p = Playbacks::default().with_clock(clock.clone());
         let s = SessionId("s".into());
         let leftover = start_next(&p, "phone");
@@ -2739,7 +2739,7 @@ pub(crate) mod tests {
     /// plays on.
     #[test]
     fn starts_past_the_next_end_the_ones_far_ahead_not_the_one_being_read() {
-        let clock = Clock::default();
+        let clock = Clock::frozen();
         let p = Playbacks::default().with_clock(clock.clone());
         let s = SessionId("s".into());
         let now = start_next(&p, "phone");
@@ -2787,7 +2787,7 @@ pub(crate) mod tests {
     /// way to the new start when no slot is free.
     #[test]
     fn an_older_connection_s_playbacks_end_at_a_newer_one_s_start() {
-        let clock = Clock::default();
+        let clock = Clock::frozen();
         let p = Playbacks::default().with_clock(clock.clone());
         let s = SessionId("s".into());
         let killed = p.connection_opened();
@@ -2813,7 +2813,7 @@ pub(crate) mod tests {
     /// killed app's.
     #[test]
     fn a_playback_read_after_a_reconnect_is_not_a_killed_app_s() {
-        let clock = Clock::default();
+        let clock = Clock::frozen();
         let p = Playbacks::default().with_clock(clock.clone());
         let s = SessionId("s".into());
         let before = p.connection_opened();
@@ -2842,7 +2842,7 @@ pub(crate) mod tests {
     /// read, is refused rather than ending one that plays.
     #[test]
     fn a_device_reading_all_it_holds_gets_a_third_and_no_fourth() {
-        let clock = Clock::default();
+        let clock = Clock::frozen();
         let p = Playbacks::default().with_clock(clock.clone());
         let s = SessionId("s".into());
         let mut held = Vec::new();
@@ -2873,7 +2873,7 @@ pub(crate) mod tests {
     /// than being refused as busy.
     #[test]
     fn a_long_paused_playback_lives_and_gives_way_to_its_device_s_next_start() {
-        let clock = Clock::default();
+        let clock = Clock::frozen();
         let p = Playbacks::default().with_clock(clock.clone());
         let s = SessionId("s".into());
         let paused = start_next(&p, "tv");
@@ -2973,7 +2973,7 @@ pub(crate) mod tests {
     /// The last hour's list says how each one ended.
     #[test]
     fn an_ended_playback_is_listed_with_how_it_ended_newest_first() {
-        let clock = Clock::default();
+        let clock = Clock::frozen();
         let p = Playbacks::default().with_clock(clock.clone());
         let finished = start_on(&p, "a");
         start_on(&p, "b");

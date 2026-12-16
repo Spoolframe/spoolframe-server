@@ -34,7 +34,7 @@ pub struct Harness {
 
 pub async fn harness(test: &str) -> Harness {
     let dir = state_dir(&format!("watch-{test}")).await;
-    let clock = Clock::default();
+    let clock = Clock::frozen();
     let store = Store::open(dir.as_ref())
         .await
         .unwrap()

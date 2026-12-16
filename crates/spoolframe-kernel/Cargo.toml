@@ -1,0 +1,74 @@
+[package]
+name = "spoolframe-kernel"
+description = "The Spoolframe server's lowest layer: the store, keys and sealing, files, the clock, admission and the network's facts."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "AGPL-3.0-or-later"
+publish = false
+
+[features]
+# The helpers the unit tests of the crates above share with this crate's
+# own (`store::test_helpers`, a sealer with a fixed key, a clock that can
+# be moved): only dev-dependencies turn it on, through
+# `spoolframe-server/test-support`. What the helpers need comes with it,
+# and never in a release build.
+test-support = [
+  "dep:spoolframe-test-dir",
+  "dep:ed25519-dalek",
+  "spoolframe-protocol/soft-key",
+]
+
+[dependencies]
+anyhow = { workspace = true }
+# A backup's and a secret's sealing (RFC-012): AES-256-GCM-SIV.
+aws-lc-rs = { workspace = true }
+blake3 = { workspace = true }
+bytes = { workspace = true }
+# The caches' metrics (meter::caches).
+foyer = { workspace = true }
+# Salts, nonces, tokens and keys: the OS's random bytes.
+getrandom = { workspace = true }
+iroh = { workspace = true }
+libc = { workspace = true }
+opentelemetry = { workspace = true }
+parking_lot = { workspace = true }
+# Asks the router to forward the server's port (wan).
+portmapper = { workspace = true }
+reqwest = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+spoolframe-admin-api = { workspace = true }
+spoolframe-media = { workspace = true }
+spoolframe-plex = { workspace = true }
+spoolframe-policy = { workspace = true }
+spoolframe-protocol = { workspace = true }
+spoolframe-types = { workspace = true }
+sqlx = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-opentelemetry = { workspace = true }
+tracing-subscriber = { workspace = true }
+url = { workspace = true }
+# Random ids (v4) for rows; the workspace has only v7.
+uuid = { workspace = true, features = ["v4"] }
+zeroize = { workspace = true }
+
+# The test helpers' (`test-support` above), and nothing else's.
+spoolframe-test-dir = { workspace = true, optional = true }
+ed25519-dalek = { workspace = true, optional = true }
+
+[dev-dependencies]
+# Itself, with the helpers its unit tests share with the crates above.
+spoolframe-kernel = { path = ".", features = ["test-support"] }
+spoolframe-test-dir = { workspace = true }
+# Signs the portable credentials and states the store tests check (P7-02).
+ed25519-dalek = { workspace = true }
+futures-util = { workspace = true }
+# A stand-in subtitle site (subtitle_site).
+wiremock = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
