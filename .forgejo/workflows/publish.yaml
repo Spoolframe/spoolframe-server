@@ -1,9 +1,10 @@
 name: Publish
 
-# The SDK and the crates it needs (spoolframe-types, -protocol, -policy,
-# -client-sdk, -client-ffi, -test-dir, -hls-bridge: every crate with
-# `publish = ["crates-io", "coldsteel"]`) go to crates.io and to the
-# Coldsteel registry (kellnr, https://cargo.coldsteel.casa). The apps take
+# The SDK and the crates it needs (spoolframe-types, -protocol-types,
+# -protocol, -policy, -client-sdk, -client-ffi, -test-dir, -hls-bridge:
+# every crate with `publish = ["crates-io", "coldsteel"]`) go to
+# crates.io and to the Coldsteel registry (kellnr,
+# https://cargo.coldsteel.casa). The apps take
 # them from Coldsteel during development, past the kellnr crates.io
 # proxy's cache, by patching each spoolframe crate to it
 # (crates/spoolframe-client-sdk/README.md); everyone else from crates.io.

@@ -21,7 +21,9 @@ use crate::fingerprint;
 
 mod client_data;
 mod roots;
-pub(crate) use roots::handle_hex;
+// Public, hidden: serde helpers spoolframe-protocol's messages use.
+#[doc(hidden)]
+pub use roots::handle_hex;
 #[cfg(any(test, feature = "soft-key"))]
 pub mod soft_key;
 
@@ -208,8 +210,10 @@ impl<'de> Deserialize<'de> for DevicePublicKey {
     }
 }
 
-/// A signature in serde: 128 lowercase hex digits (64 bytes).
-pub(crate) mod signature_hex {
+/// A signature in serde: 128 lowercase hex digits (64 bytes). Public,
+/// hidden, for spoolframe-protocol's messages.
+#[doc(hidden)]
+pub mod signature_hex {
     use super::*;
 
     struct Hex<'a>(&'a Signature);

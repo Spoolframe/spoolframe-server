@@ -8,29 +8,15 @@
 //! raw body length. Several reads may be in flight at once. End of file is
 //! `offset + sent == size`; a read at or past the end has `sent = 0`.
 
-use std::fmt;
-
 use serde::{Deserialize, Serialize};
+
+pub use spoolframe_protocol_types::media::PlaybackHandle;
 
 use crate::messages::{Error, SessionId};
 
 /// The largest range one read returns. A reply shorter than asked is
 /// normal: the client asks again from where it stopped.
 pub const MAX_READ: u64 = 16 << 20;
-
-/// A playback session on the server: one planned file, bound to the
-/// session and endpoint that started it. Opaque to the client.
-#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct PlaybackHandle(pub String);
-
-impl fmt::Debug for PlaybackHandle {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Not a credential on its own (it is bound to a session and an
-        // endpoint), but there is no reason to log it.
-        f.write_str("PlaybackHandle(<redacted>)")
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaRead {

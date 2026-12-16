@@ -42,14 +42,15 @@ Coldsteel copy, at the same exact version:
 
 ```toml
 [dependencies]
-spoolframe-client-sdk = "=0.21.3"
+spoolframe-client-sdk = "=0.22.0"
 
 [patch.crates-io]
-spoolframe-types = { version = "=0.21.3", registry = "coldsteel" }
-spoolframe-protocol = { version = "=0.21.3", registry = "coldsteel" }
-spoolframe-policy = { version = "=0.21.3", registry = "coldsteel" }
-spoolframe-client-sdk = { version = "=0.21.3", registry = "coldsteel" }
-spoolframe-hls-bridge = { version = "=0.21.3", registry = "coldsteel" }
+spoolframe-types = { version = "=0.22.0", registry = "coldsteel" }
+spoolframe-protocol-types = { version = "=0.22.0", registry = "coldsteel" }
+spoolframe-protocol = { version = "=0.22.0", registry = "coldsteel" }
+spoolframe-policy = { version = "=0.22.0", registry = "coldsteel" }
+spoolframe-client-sdk = { version = "=0.22.0", registry = "coldsteel" }
+spoolframe-hls-bridge = { version = "=0.22.0", registry = "coldsteel" }
 ```
 
 The Coldsteel copies depend on each other as crates.io crates, and a
@@ -70,7 +71,7 @@ registry on the dependency:
 
 ```toml
 [dependencies]
-spoolframe-client-sdk = { version = "=0.21.3-gab12d3b", registry = "coldsteel" }
+spoolframe-client-sdk = { version = "=0.22.0-gab12d3b", registry = "coldsteel" }
 ```
 
 Always use `=`. `"0.18"` does not match a PR build, but

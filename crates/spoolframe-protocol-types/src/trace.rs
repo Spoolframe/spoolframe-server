@@ -1,5 +1,5 @@
 //! The W3C `traceparent` an RPC request may carry
-//! ([`crate::rpc::RpcRequest::trace`]), so the server's span of it is a
+//! (`spoolframe_protocol::rpc::RpcRequest::trace`), so the server's span of it is a
 //! child of the app's and one trace shows both (proposals 1/3 and 2/3,
 //! library performance). Version `00` only:
 //! `00-<32 hex trace id>-<16 hex span id>-<2 hex flags>`.

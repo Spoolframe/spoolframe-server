@@ -80,7 +80,7 @@ pub enum RecentCard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::{decode, encode};
+    use crate::test_codec::{decode, encode};
     use spoolframe_types::{MediaKind, Namespace};
 
     fn round_trip<T: Serialize + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug>(t: T) {

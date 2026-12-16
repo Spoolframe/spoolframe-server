@@ -2,7 +2,7 @@
 //! `spoolframe:diagnostics`): Settings › About › "Send diagnostics".
 //!
 //! A report is one request, and a request is one frame of at most
-//! [`MAX_FRAME`](crate::codec::MAX_FRAME) (1 MiB). So the log is capped
+//! `spoolframe_protocol::codec::MAX_FRAME` (1 MiB). So the log is capped
 //! below that, at [`MAX_LOG_BYTES`], with room left for the rest. A report
 //! over any limit is refused whole, saying which part and by how much:
 //! nothing is cut on the way, so what the admin reads is what the app
@@ -95,9 +95,6 @@ impl DiagnosticsReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::{MAX_FRAME, encode};
-    use crate::rpc::{Operation, RpcRequest};
-    use crate::{Request, RequestEnvelope, SessionId};
 
     fn report(log: String) -> DiagnosticsReport {
         DiagnosticsReport {
@@ -138,37 +135,5 @@ mod tests {
         let mut long_model = report(String::new());
         long_model.device_model = "m".repeat(MAX_FIELD_BYTES + 1);
         assert!(long_model.refusal().unwrap().contains("device_model"));
-    }
-
-    /// Every part at its limit still fits in one request frame, with its
-    /// session and operation: the limits are below the frame's.
-    #[test]
-    fn a_report_at_every_limit_fits_one_frame() {
-        let field = "f".repeat(MAX_FIELD_BYTES);
-        let full = DiagnosticsReport {
-            device_model: field.clone(),
-            os_name: field.clone(),
-            os_version: field.clone(),
-            app_name: field.clone(),
-            app_version: field,
-            log: "l".repeat(MAX_LOG_BYTES),
-            note: Some("n".repeat(MAX_NOTE_BYTES)),
-        };
-        assert_eq!(full.refusal(), None);
-        let wire = RpcRequest {
-            envelope: RequestEnvelope {
-                session: Some(SessionId("0".repeat(64))),
-                request: Request::SendDiagnostics { report: full },
-            },
-            operation: Some(Operation {
-                id: "0".repeat(64),
-                instance: "0".repeat(64),
-                expires_at_ms: u64::MAX,
-            }),
-            expected_revision: Some(u64::MAX),
-            trace: Some(format!("00-{}-{}-01", "f".repeat(32), "f".repeat(16))),
-        };
-        let len = encode(&wire).unwrap().len();
-        assert!(len <= MAX_FRAME as usize, "{len} bytes");
     }
 }

@@ -102,10 +102,11 @@ fn generate_into(name: &str, language: TargetLanguage) -> BTreeMap<String, PathB
 /// without UniFFI's scaffolding (0.33 writes it only with the
 /// `macro-scaffolding` feature) still gives every module a file, but an
 /// empty one: these say the types are in it.
-const EXPORTED: [(&str, &str); 4] = [
+const EXPORTED: [(&str, &str); 5] = [
     ("spoolframe_client_ffi", "SpoolClient"),
     ("spoolframe_client_sdk", "ConnectionPath"),
     ("spoolframe_protocol", "DeviceInfo"),
+    ("spoolframe_protocol_types", "PlaybackPlan"),
     ("spoolframe_types", "Album"),
 ];
 
@@ -133,7 +134,7 @@ fn generate_in(out_dir: &Utf8PathBuf, language: TargetLanguage) {
         languages: vec![language],
         source: cdylib(),
         out_dir: out_dir.clone(),
-        // Each crate's uniffi.toml, by its root: the four are this
+        // Each crate's uniffi.toml, by its root: the five are this
         // workspace's, so no registry is read (a CI shard has none).
         metadata_no_deps: true,
         ..GenerateOptions::default()

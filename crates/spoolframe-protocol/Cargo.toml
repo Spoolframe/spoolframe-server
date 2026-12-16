@@ -12,10 +12,10 @@ publish = ["crates-io", "coldsteel"]
 [features]
 # A software security key that writes real CTAP2 assertions: for
 # tests, and for a device that has no key at hand to test with.
-soft-key = []
+soft-key = ["spoolframe-protocol-types/soft-key"]
 # UniFFI's traits on the public types an app sees, for
 # spoolframe-client-ffi. Off by default: the server never builds UniFFI.
-uniffi = ["dep:uniffi", "spoolframe-types/uniffi"]
+uniffi = ["dep:uniffi", "spoolframe-types/uniffi", "spoolframe-protocol-types/uniffi"]
 
 [dependencies]
 # The invite holder's token for the server's relay.
@@ -26,11 +26,9 @@ ciborium-ll = { workspace = true }
 # Checks what a portable user's root signed; never signs.
 ed25519-dalek = { workspace = true }
 enumset = { workspace = true }
-# Checks what a security key root signed; never signs.
-p256 = { workspace = true }
 serde = { workspace = true }
 serde_bytes = { workspace = true }
-sha2 = { workspace = true }
+spoolframe-protocol-types = { workspace = true }
 spoolframe-types = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

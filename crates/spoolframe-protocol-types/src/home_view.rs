@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use spoolframe_types::{Item, MediaId};
 
-use crate::messages::HomeScreen;
+use crate::payloads::HomeScreen;
 
 /// Which of Home's rows a featured item came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

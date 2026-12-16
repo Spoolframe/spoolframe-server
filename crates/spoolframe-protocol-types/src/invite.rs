@@ -223,7 +223,7 @@ pub fn parse_link(text: &str) -> Option<Invite> {
             ("cap", None) => return None,
             // Shown in the join form: cut as a device's name is.
             ("name", Some(mut value)) => {
-                crate::messages::cut(&mut value);
+                crate::payloads::cut(&mut value);
                 invite.name = Some(value);
             }
             ("addr", Some(value)) if invite.addrs.len() < MAX_HINTS => {
@@ -307,8 +307,9 @@ fn plain(b: u8) -> bool {
 }
 
 /// `value` percent-encoded where it is not [`plain`], byte by byte of its
-/// UTF-8.
-pub(crate) fn encode(value: &str) -> String {
+/// UTF-8. Public, hidden, for spoolframe-protocol's pairing links only.
+#[doc(hidden)]
+pub fn encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for b in value.bytes() {
         if plain(b) {
@@ -322,8 +323,10 @@ pub(crate) fn encode(value: &str) -> String {
 
 /// `raw` with its `%XX` escapes decoded; `None` if an escape is broken or
 /// the bytes are not UTF-8. `+` is itself, as [`encode`] never writes one
-/// for a space.
-pub(crate) fn decode(raw: &str) -> Option<String> {
+/// for a space. Public, hidden, for spoolframe-protocol's pairing links
+/// only.
+#[doc(hidden)]
+pub fn decode(raw: &str) -> Option<String> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

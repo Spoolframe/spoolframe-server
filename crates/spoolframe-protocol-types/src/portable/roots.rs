@@ -857,7 +857,7 @@ pub struct IdentityGenesis {
 }
 
 /// Hex for serde, over a genesis handle.
-pub(crate) mod handle_hex {
+pub mod handle_hex {
     use super::*;
 
     pub fn serialize<S: Serializer>(handle: &[u8; HANDLE_LEN], s: S) -> Result<S::Ok, S::Error> {

@@ -40,9 +40,10 @@ bytes = "1.12"
 # and the Plex replies' memory cache. Apache-2.0.
 foyer = "0.22.5"
 # Internal crates. The ones the SDK publishes (`publish = ["crates-io"]`:
-# types, protocol, policy, client-sdk, test-dir, hls-bridge, telemetry) carry the
-# workspace version as well, which `cargo publish` needs to turn the path
-# into a crates.io dependency; bump it with `workspace.package.version`.
+# types, protocol-types, protocol, policy, client-sdk, test-dir, hls-bridge,
+# telemetry) carry the workspace version as well, which `cargo publish`
+# needs to turn the path into a crates.io dependency; bump it with
+# `workspace.package.version`.
 # No `registry`: crates.io is the default, and a published crate's
 # dependencies must come from crates.io too.
 spoolframe-types = { path = "crates/spoolframe-types", version = "0.22.0" }
@@ -58,6 +59,7 @@ spoolframe-peering = { path = "crates/spoolframe-peering" }
 spoolframe-federation = { path = "crates/spoolframe-federation" }
 spoolframe-plex = { path = "crates/spoolframe-plex" }
 spoolframe-media = { path = "crates/spoolframe-media" }
+spoolframe-protocol-types = { path = "crates/spoolframe-protocol-types", version = "0.22.0" }
 spoolframe-protocol = { path = "crates/spoolframe-protocol", version = "0.22.0" }
 spoolframe-admin-api = { path = "crates/spoolframe-admin-api" }
 spoolframe-client-sdk = { path = "crates/spoolframe-client-sdk", version = "0.22.0" }

@@ -32,9 +32,9 @@ const MESSAGES: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../spoolframe-protocol/src/messages.rs"
 ));
-const ASSERTION: &str = include_str!(concat!(
+const FEDERATION: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../spoolframe-protocol/src/federation/assertion.rs"
+    "/../spoolframe-protocol-types/src/federation.rs"
 ));
 
 fn item(key: &str) -> MediaId {
@@ -707,7 +707,7 @@ fn every_request_is_in_the_matrix() {
 fn every_token_scope_is_in_the_matrix() {
     let sampled: BTreeSet<String> = SCOPES.iter().map(|s| format!("{s:?}")).collect();
     assert_eq!(sampled.len(), SCOPES.len(), "a scope is listed twice");
-    let declared = variants(ASSERTION, "TokenScope");
+    let declared = variants(FEDERATION, "TokenScope");
     assert_eq!(
         sampled, declared,
         "SCOPES must list every TokenScope variant, and the table be blessed again \

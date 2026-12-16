@@ -50,8 +50,8 @@ Everything is typed. Nothing is passed as JSON.
   `SpoolClient.openFiles`: on Android, `open` aborts the app.
 
 The bindings are one file per crate: `spoolframe_client_ffi`,
-`spoolframe_client_sdk`, `spoolframe_protocol` and `spoolframe_types`.
-Swift compiles all four into one module (their type names do not clash);
+`spoolframe_client_sdk`, `spoolframe_protocol`, `spoolframe_protocol_types`
+and `spoolframe_types`. Swift compiles all five into one module (their type names do not clash);
 Kotlin gets a package each, `uniffi.<crate>`.
 
 ## Errors
@@ -570,8 +570,9 @@ Coldsteel copy:
 
 ```toml
 [patch.crates-io]
-spoolframe-client-ffi = { version = "=0.21.3", registry = "coldsteel" }
-# and spoolframe-types, -protocol, -policy, -client-sdk, -hls-bridge
+spoolframe-client-ffi = { version = "=0.22.0", registry = "coldsteel" }
+# and spoolframe-types, -protocol-types, -protocol, -policy, -client-sdk,
+# -hls-bridge
 ```
 
 To try a PR before it merges, take the build of its commit. It needs no
@@ -579,7 +580,7 @@ To try a PR before it merges, take the build of its commit. It needs no
 
 ```toml
 [dependencies]
-spoolframe-client-ffi = { version = "=0.21.3-gab12d3b", registry = "coldsteel" }
+spoolframe-client-ffi = { version = "=0.22.0-gab12d3b", registry = "coldsteel" }
 ```
 
 ## Building
@@ -608,7 +609,7 @@ cargo run -p spoolframe-client-ffi --features bindgen --bin uniffi-bindgen -- \
   --language swift --out-dir out/bindings
 ```
 
-Then one headers directory with the four `*FFI.h` headers and a
+Then one headers directory with the five `*FFI.h` headers and a
 `module.modulemap` naming a module for each, the names the generated
 Swift imports:
 
@@ -616,13 +617,14 @@ Swift imports:
 module spoolframe_client_ffiFFI { header "spoolframe_client_ffiFFI.h" export * }
 module spoolframe_client_sdkFFI { header "spoolframe_client_sdkFFI.h" export * }
 module spoolframe_protocolFFI { header "spoolframe_protocolFFI.h" export * }
+module spoolframe_protocol_typesFFI { header "spoolframe_protocol_typesFFI.h" export * }
 module spoolframe_typesFFI { header "spoolframe_typesFFI.h" export * }
 ```
 
 and `xcodebuild -create-xcframework` with `-library <target>/release/libspoolframe_client_ffi.a -headers <headers>`
 per target (outside Nix's SDK and toolchain: unset `SDKROOT`,
 `DEVELOPER_DIR`, `NIX_CFLAGS_COMPILE`, `NIX_LDFLAGS`, `CC`, `CXX`, `LD`).
-The four `.swift` files go into the Swift package beside it.
+The five `.swift` files go into the Swift package beside it.
 
 tvOS, and iOS's IPv6 flags, need iroh's `netdev` 0.47.0 and `netwatch`
 0.20.2 patched. This workspace does not carry those patches: the iOS

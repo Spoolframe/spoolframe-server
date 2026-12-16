@@ -7735,6 +7735,25 @@ dependencies = [
  "ciborium-ll",
  "ed25519-dalek",
  "enumset",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "spoolframe-protocol-types",
+ "spoolframe-types",
+ "thiserror 2.0.21",
+ "tokio",
+ "uniffi",
+ "url",
+]
+
+[[package]]
+name = "spoolframe-protocol-types"
+version = "0.22.0"
+dependencies = [
+ "base64 0.23.1",
+ "blake3",
+ "ciborium",
+ "ed25519-dalek",
  "p256",
  "serde",
  "serde_bytes",
@@ -7742,7 +7761,6 @@ dependencies = [
  "sha2 0.11.3",
  "spoolframe-types",
  "thiserror 2.0.21",
- "tokio",
  "uniffi",
  "url",
 ]

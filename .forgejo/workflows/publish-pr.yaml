@@ -19,6 +19,7 @@ on:
       - Cargo.toml
       - Cargo.lock
       - crates/spoolframe-types/**
+      - crates/spoolframe-protocol-types/**
       - crates/spoolframe-protocol/**
       - crates/spoolframe-policy/**
       - crates/spoolframe-client-sdk/**

@@ -195,10 +195,10 @@ but committed, and `ci:style` fails when it is stale.
 push to `master`, once for each registry: crates.io first, then the
 Coldsteel registry (kellnr, `https://cargo.coldsteel.casa`). Each run publishes,
 in dependency order, each crate with `publish = ["crates-io", "coldsteel"]`
-whose version is not on that registry yet: spoolframe-types, -protocol,
--policy, -client-sdk, -client-ffi, -test-dir and -hls-bridge. test-dir is
-only a dev-dependency of the SDK, but cargo needs it on the registry to
-publish the SDK. A crate without exactly that `publish` pair (or `publish =
+whose version is not on that registry yet: spoolframe-types,
+-protocol-types, -protocol, -policy, -client-sdk, -client-ffi, -test-dir
+and -hls-bridge. test-dir is only a dev-dependency of the SDK, but cargo
+needs it on the registry to publish the SDK. A crate without exactly that `publish` pair (or `publish =
 false`) stops the script.
 
 The apps take the crates from Coldsteel during development, by patching each

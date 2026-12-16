@@ -9,45 +9,33 @@
 //! [`messages`].
 
 pub mod artwork;
-pub mod catalog_changes;
 pub mod codec;
-pub mod device_sign_in;
-pub mod diagnostics;
-pub mod dns_record;
-pub mod downloads;
+#[cfg(test)]
+mod diagnostics_tests;
 pub mod experimental;
 pub mod features;
 pub mod federation;
-pub mod fingerprint;
-mod home_view;
-pub mod invite;
-pub mod invite_admin;
 pub mod lan;
 pub mod media;
 pub mod messages;
 pub mod meta_libraries;
-pub mod next_up;
 pub mod pairing;
-pub mod passkeys;
 pub mod phone_sign_in;
-mod plan_summary;
-pub mod playback;
-pub mod playlists;
 pub mod plex;
 pub mod policy;
-pub mod portable;
-pub mod previews;
-pub mod recently_played;
 pub mod relay_access;
 pub mod resource;
 pub mod rpc;
-pub mod search;
 pub mod search_rank;
-mod search_view;
-pub mod server_id;
 pub mod streams;
-pub mod trace;
-pub mod well_known;
+
+// The payloads, which spoolframe-protocol-types defines (no envelope, so a
+// crate can hold them without the wire), at the paths they had here.
+pub use spoolframe_protocol_types::{
+    catalog_changes, device_sign_in, diagnostics, dns_record, downloads, fingerprint, invite,
+    invite_admin, next_up, passkeys, playback, playlists, portable, previews, recently_played,
+    search, server_id, trace, well_known,
+};
 
 #[cfg(feature = "uniffi")]
 uniffi::setup_scaffolding!();
@@ -55,7 +43,6 @@ uniffi::setup_scaffolding!();
 pub use artwork::{ArtworkFace, ArtworkReply, ArtworkRequest, ArtworkResponse, ArtworkSize};
 pub use catalog_changes::FlushTarget;
 pub use features::{Feature, Features};
-pub use home_view::{Featured, FeaturedLimits, FeaturedRow};
 pub use media::{MAX_READ, MediaRead, MediaReadReply, MediaReadResponse, PlaybackHandle};
 pub use messages::{
     AddressNetwork, AuthMethod, BeginInvitePasskey, ChangePassword, ConfirmPassword, DeviceAddress,
@@ -70,9 +57,6 @@ pub use passkeys::{
     FinishPasskeyRegistration, FinishPasskeySignIn, LEGACY_APP_RP_ID, MAX_NAME_CHARS, NONCE_LEN,
     PasskeyCreation, PasskeyInfo, PasskeyRegistrationBegun, PasskeyRequest, PasskeySignInBegun,
     app_passkey_challenge, fit_name, is_app_rp_id,
-};
-pub use plan_summary::{
-    AudioSummary, PlanKind, PlanSummary, SubtitleHow, SubtitleSummary, VideoSummary,
 };
 pub use playback::{
     AudioAction, BitmapSubtitles, ChosenTracks, ConvertedAudio, ConvertedSubtitle, ConvertedVideo,
@@ -90,8 +74,11 @@ pub use search::{
     Copies, SearchCounts, SearchGroup, SearchHit, SearchRequest, SearchResult, SearchResults,
     TitleCopy, TopResult,
 };
-pub use search_view::{HiddenUnder, PlayFromChoice};
 pub use server_id::{APP_RP_DOMAIN, InvalidServerId, SERVER_ID_LEN, ServerId};
+pub use spoolframe_protocol_types::{
+    AudioSummary, Featured, FeaturedLimits, FeaturedRow, HiddenUnder, PlanKind, PlanSummary,
+    PlayFromChoice, SubtitleHow, SubtitleSummary, VideoSummary,
+};
 
 /// Development ALPN. Breaking revisions currently retain `/1` and require
 /// a coordinated server/SDK update; [`PROTOCOL_VERSION`] identifies the revision.

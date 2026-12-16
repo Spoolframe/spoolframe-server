@@ -7630,6 +7630,22 @@
 "Copyright (c) Andrey Cherkashin"
 ],
 "group": "spoolframe",
+"license": "MIT OR Apache-2.0",
+"name": "spoolframe-protocol-types",
+"ships": [
+"server"
+],
+"texts": {
+"Apache-2.0": 28,
+"MIT": 150
+},
+"version": "0.22.0"
+},
+{
+"copyright": [
+"Copyright (c) Andrey Cherkashin"
+],
+"group": "spoolframe",
 "license": "AGPL-3.0-or-later",
 "name": "spoolframe-server",
 "ships": [

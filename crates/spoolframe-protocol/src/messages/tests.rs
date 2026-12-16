@@ -673,11 +673,11 @@ fn every_reply_round_trips() {
             size: 0,
             epoch: 3,
             wan: Some(false),
-            seen_path: Some(crate::SeenPath {
-                kind: crate::SeenPathKind::Lan,
-                addr: Some("192.168.86.7:54983".parse().unwrap()),
-                relay: None,
-            }),
+            seen_path: Some(crate::SeenPath::new(
+                crate::SeenPathKind::Lan,
+                Some("192.168.86.7:54983".parse().unwrap()),
+                None,
+            )),
         },
         Reply::Manifest {
             text: "#EXTM3U\n".into(),
@@ -705,11 +705,11 @@ fn every_reply_round_trips() {
             markers: markers().into(),
             duration: None,
             wan: Some(true),
-            seen_path: Some(crate::SeenPath {
-                kind: crate::SeenPathKind::Relay,
-                addr: None,
-                relay: Some("https://relay.example/".parse().unwrap()),
-            }),
+            seen_path: Some(crate::SeenPath::new(
+                crate::SeenPathKind::Relay,
+                None,
+                Some("https://relay.example/".parse().unwrap()),
+            )),
         },
         Reply::TrackPreferences(TrackPreferencesInfo {
             preferences: TrackPreferences::default(),
@@ -2115,11 +2115,11 @@ fn the_seen_path_is_optional_both_ways() {
         panic!("not a changed playback")
     };
     assert_eq!(seen_path, None);
-    let lan = crate::SeenPath {
-        kind: crate::SeenPathKind::Lan,
-        addr: Some("192.168.86.7:54983".parse().unwrap()),
-        relay: None,
-    };
+    let lan = crate::SeenPath::new(
+        crate::SeenPathKind::Lan,
+        Some("192.168.86.7:54983".parse().unwrap()),
+        None,
+    );
     let with = |seen: Option<crate::SeenPath>| {
         let mut started = playback_started(markers());
         if let Reply::PlaybackStarted { seen_path, .. } = &mut started {

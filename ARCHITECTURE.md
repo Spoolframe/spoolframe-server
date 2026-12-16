@@ -1289,6 +1289,7 @@ spoolframe-federation      AGPL-3.0-or-later
 spoolframe-plex            AGPL-3.0-or-later
 
 spoolframe-protocol        MIT OR Apache-2.0
+spoolframe-protocol-types  MIT OR Apache-2.0
 spoolframe-types           MIT OR Apache-2.0
 spoolframe-client-sdk      MIT OR Apache-2.0
 

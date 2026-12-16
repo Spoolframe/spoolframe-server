@@ -51,6 +51,22 @@
   and waits again. A reachable paired server is still played from
   directly.
 
+- **BREAKING, FFI (Kotlin imports; Swift builds add a fifth module):** the payloads the protocol's
+  messages carry (plans, playlists, search results, downloads, passkeys,
+  portable identities, and the rest) are a crate of their own,
+  `spoolframe-protocol-types`, which `spoolframe-protocol` depends on and
+  re-exports at every old path: Rust code changes nothing. UniFFI makes
+  one set of bindings per crate, so 75 types move from Kotlin's
+  `uniffi.spoolframe_protocol` package to `uniffi.spoolframe_protocol_types`
+  under the same names, among them `PlaybackPlan`, `Selection`,
+  `PlaySettings`, `SearchResult`, `HomeScreen`, `ArtworkSize`, the
+  `Playlist*` and `Download*` types and `PasskeyInfo`; change their
+  imports. Swift sees no change in its source, but the bindings are five
+  files and five `*FFI.h` headers now: add `spoolframe_protocol_types` to
+  the crates whose header, module map and `.swift` an app's build copies.
+  An app that patches each spoolframe crate to the Coldsteel registry
+  adds `spoolframe-protocol-types` to its `[patch.crates-io]`. The wire is
+  unchanged.
 - **BREAKING, protocol (Rust source only):** `ResourceRequest` is
   `#[non_exhaustive]`, and so is its `Media` variant, which gains
   `trace`. Rust code in another crate that matches `ResourceRequest`

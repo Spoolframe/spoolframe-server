@@ -1,10 +1,7 @@
-//! Downloads for offline viewing (feature `spoolframe:downloads`):
-//! the messages of [`crate::Request::DownloadOptions`],
-//! [`crate::Request::PrepareDownload`], [`crate::Request::DownloadStatus`],
-//! [`crate::Request::CancelDownload`] and
-//! [`crate::Request::SyncOfflineWatch`], the
-//! [`crate::Event::DownloadChanged`] event, and the
-//! [`crate::resource::ResourceRequest::Download`] read.
+//! Downloads for offline viewing (feature `spoolframe:downloads`): what
+//! `spoolframe-protocol`'s `Request::DownloadOptions`, `PrepareDownload`,
+//! `DownloadStatus`, `CancelDownload` and `SyncOfflineWatch`, its
+//! `Event::DownloadChanged` and its `ResourceRequest::Download` read carry.
 //!
 //! A download is a film or an episode written as one file for the
 //! device: the source file as it is (with every track, when the device
@@ -19,13 +16,13 @@
 //! (Linux) and lossy as AAC; or as AAC at 256 kbit/s (`aac256`). A
 //! converted track keeps its tags and its cover. What a device follows
 //! (an artist, a playlist, Liked) is asked with
-//! [`crate::Request::MusicDownloadChanges`], and what it played offline
-//! sent with [`crate::Request::SyncOfflinePlays`].
+//! `Request::MusicDownloadChanges`, and what it played offline sent with
+//! `Request::SyncOfflinePlays`.
 //!
 //! With `spoolframe:download-addons`, a device adds tracks to a download
-//! it has ([`crate::Request::DownloadAddonOptions`]): a subtitle read as
-//! WebVTT ([`crate::Request::ReadTrackSubtitle`]), and an audio track
-//! downloaded as a file of its own ([`crate::Request::PrepareAudioAddon`]),
+//! it has (`Request::DownloadAddonOptions`): a subtitle read as WebVTT
+//! (`Request::ReadTrackSubtitle`), and an audio track downloaded as a file
+//! of its own (`Request::PrepareAudioAddon`),
 //! which is a download like any other.
 
 use serde::{Deserialize, Serialize};

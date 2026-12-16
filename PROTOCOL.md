@@ -6,8 +6,10 @@ and a server's own relay asking the server who may relay. The design
 behind it is in [ARCHITECTURE.md](ARCHITECTURE.md); `§N` below cites its
 sections.
 
-The types are in `spoolframe-protocol` (MIT OR Apache-2.0), with shared
-models in `spoolframe-types`. `spoolframe-client-sdk` is the supported
+The types are in `spoolframe-protocol` (MIT OR Apache-2.0): the
+envelope, requests, replies, events and codec there, and the payloads
+they carry in `spoolframe-protocol-types`, which `spoolframe-protocol`
+re-exports at the same paths. Shared models are in `spoolframe-types`. `spoolframe-client-sdk` is the supported
 client and handles most of what follows; the SDK notes in each section
 say what it does for an app.
 
@@ -4746,10 +4748,11 @@ one ([signing in with a phone](#signing-in-with-a-phone)).
 
 ### Test vectors
 
-The test vectors in `spoolframe_protocol::portable` (`portable/mod.rs`; root seed `[7; 32]`, device seeds
-`[9; 32]` and `[11; 32]`) were computed apart from the code, with Python
-and `openssl pkeyutl -rawin`; the tie vector signs for username `alice`
-on server `[0x5a; 32]` over nonce `[0xa5; 32]`.
+The test vectors in `spoolframe_protocol::portable`
+(`spoolframe-protocol-types` `portable/mod.rs`; root seed `[7; 32]`,
+device seeds `[9; 32]` and `[11; 32]`) were computed apart from the
+code, with Python and `openssl pkeyutl -rawin`; the tie vector signs for
+username `alice` on server `[0x5a; 32]` over nonce `[0xa5; 32]`.
 
 ## Federation
 
