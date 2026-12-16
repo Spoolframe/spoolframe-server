@@ -88,6 +88,11 @@ struct State {
     sign_out_on_logout: AtomicBool,
     /// The playbacks it holds, by handle; and how many it started.
     playbacks: Mutex<(HashSet<String>, usize)>,
+    /// Where its one paired server is to be dialled, as `RemoteHints`
+    /// tells a device of every `fed:` item.
+    paired: Mutex<Option<spoolframe_protocol::federation::RemoteHints>>,
+    /// How many play tokens `RemoteGrant` gave.
+    grants: std::sync::atomic::AtomicUsize,
 }
 
 pub struct Stub {
@@ -162,6 +167,11 @@ impl Stub {
 
     pub fn id(&self) -> String {
         self.endpoint.id().to_string()
+    }
+
+    /// The server id `ServerInfo` says.
+    pub fn server_id(&self) -> String {
+        server_id_of(self.endpoint.id(), &self.state)
     }
 
     pub fn addrs(&self) -> Vec<std::net::SocketAddr> {
@@ -368,6 +378,18 @@ impl Stub {
                 let _ = tokio::time::timeout(wait, events.stopped()).await;
             }
         }
+    }
+
+    /// Be paired with the server `hints` name: `RemoteHints` answers
+    /// them, `RemoteGrant` a play token, and a `RedeemPlayToken` of it on
+    /// any stub a session for that one item.
+    pub fn pair_with(&self, hints: spoolframe_protocol::federation::RemoteHints) {
+        *self.state.paired.lock() = Some(hints);
+    }
+
+    /// How many play tokens of the paired server were granted.
+    pub fn grants(&self) -> usize {
+        self.state.grants.load(Ordering::SeqCst)
     }
 
     /// How many playbacks were started.
@@ -685,6 +707,31 @@ async fn push(state: &State, index: usize) {
     let _ = write_frame(&mut *events.lock().await, &event).await;
 }
 
+/// The server id a stub with key `id` says unless a test set another:
+/// made from its key, so two stubs are two servers (PX-14).
+pub fn server_id_for(id: EndpointId) -> String {
+    spoolframe_protocol::ServerId::from_bytes(
+        id.as_bytes()[..10].try_into().expect("a key is 32 bytes"),
+    )
+    .to_string()
+}
+
+/// The server id a stub with key `id` says.
+fn server_id_of(id: EndpointId, state: &State) -> String {
+    state
+        .server_id
+        .lock()
+        .clone()
+        .unwrap_or_else(|| server_id_for(id))
+}
+
+/// A stub's answer to a federation request when it is paired with no one.
+fn not_paired() -> Response {
+    Response::Err(Error::NotFound {
+        what: "a paired server".into(),
+    })
+}
+
 fn answer(
     id: EndpointId,
     state: &State,
@@ -699,13 +746,7 @@ fn answer(
         .and_then(|s| s.0.strip_prefix("stub-session-"))
         .unwrap_or("alice")
         .to_owned();
-    // Made from its key: two stubs are two servers (PX-14).
-    let server_id = state.server_id.lock().clone().unwrap_or_else(|| {
-        spoolframe_protocol::ServerId::from_bytes(
-            id.as_bytes()[..10].try_into().expect("a key is 32 bytes"),
-        )
-        .to_string()
-    });
+    let server_id = server_id_of(id, state);
     let reply = match envelope.request {
         // What the server answers a Hello of another revision.
         Request::Hello(_) if state.refuse_hellos.load(Ordering::SeqCst) => {
@@ -722,7 +763,13 @@ fn answer(
             server_version: "0".into(),
             auth_methods: vec![AuthMethod::Password],
             web_url,
-            experimental: Vec::new(),
+            // Federation, the one experimental feature a stub has.
+            experimental: hello
+                .experimental
+                .iter()
+                .filter(|name| *name == spoolframe_protocol::experimental::FEDERATION)
+                .cloned()
+                .collect(),
             features: hello.features & *state.features.lock(),
             invite_only: !state.open_sign_up.load(Ordering::SeqCst),
         }),
@@ -828,6 +875,30 @@ fn answer(
                 wan: None,
                 seen_path: None,
             }
+        }
+        Request::RemoteHints { .. } => match state.paired.lock().clone() {
+            Some(hints) => Reply::RemoteHints(hints),
+            None => return not_paired(),
+        },
+        Request::RemoteGrant { id, .. } => match state.paired.lock().as_ref() {
+            Some(hints) => Reply::RemoteGranted({
+                state.grants.fetch_add(1, Ordering::SeqCst);
+                spoolframe_protocol::federation::RemoteGranted {
+                    token: "stub-play-token".into(),
+                    item: id,
+                    endpoint_id: hints.endpoint_id.clone(),
+                    expires_at: 0,
+                    download: None,
+                }
+            }),
+            None => return not_paired(),
+        },
+        Request::RedeemPlayToken(_) => {
+            Reply::PlayTokenRedeemed(spoolframe_protocol::federation::PlayTokenRedeemed {
+                session: SessionId("stub-paired-session".into()),
+                item: "plex:movie:1".parse().expect("an item id"),
+                scope: spoolframe_protocol::federation::TokenScope::Play,
+            })
         }
         Request::PlaybackProgressSequence { .. } => Reply::PlaybackProgressSequence { sequence: 0 },
         Request::UpdatePlaybackProgress { handle, .. } => {

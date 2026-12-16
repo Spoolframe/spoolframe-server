@@ -39,6 +39,17 @@
   playback saves no position and is not ended by one. New `PlaybackBackend::reacquire`
   (default `None`) lets a backend's task reach it later without holding
   it.
+- Fixed, SDK (experimental `federation`): starting an item from a paired
+  server this device cannot reach no longer waits out the 5 s direct dial
+  (`DIRECT_DIAL`) on every start. After one dial that does not answer,
+  later starts in the app's run play through the user's own server at
+  once (`RemoteMode::Proxied`), and `Session::remote_download` answers
+  `SdkError::Unreachable` at once (read through the user's own server),
+  while the SDK dials the paired server again in the background; once it
+  answers, the next start plays from it directly. The first start after
+  `Client::resume`, or after the paired server's address changes, dials
+  and waits again. A reachable paired server is still played from
+  directly.
 
 - **BREAKING, protocol (Rust source only):** `ResourceRequest` is
   `#[non_exhaustive]`, and so is its `Media` variant, which gains

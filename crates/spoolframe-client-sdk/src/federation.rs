@@ -36,8 +36,14 @@
 //! When the paired server is not reached, this session's server plays it
 //! from the paired server and on to this device (proxy mode,
 //! [`RemoteMode::Proxied`]). The playback is then this session's, read and
-//! controlled through it. An HTTP player (a cast target) cannot present a
-//! token to the paired server, so its play is always proxied
+//! controlled through it. A paired server not reached is not waited for
+//! again in the app's run: its later starts, and reads of its downloads
+//! ([`Session::remote_download`]), go through this session's server at
+//! once while the SDK dials it again in the background, and go to it
+//! directly once it answers. It is waited for again once the app comes
+//! back ([`crate::Client::resume`]) or it is to be found elsewhere. An
+//! HTTP player (a cast target) cannot present a token to the paired
+//! server, so its play is always proxied
 //! ([`Session::start_proxied_playback`]). A play that fails mid-way,
 //! because the paired server or the route to it is gone, does not switch
 //! to the other way: it ends. Start it again, and the SDK picks the way
@@ -53,6 +59,7 @@ use spoolframe_protocol::{Reply, Request, SearchHit, SearchRequest, SearchResult
 use spoolframe_types::{LibraryId, MediaId, Namespace};
 
 use crate::session::unexpected;
+use crate::unreached::{Attempt, Start};
 use crate::{Playback, PlaybackOptions, SdkError, Session};
 
 /// How long a device tries to reach a paired server itself before it
@@ -122,6 +129,44 @@ struct Opened {
     redeemed: PlayTokenRedeemed,
     granted: RemoteGranted,
     relays: Option<std::sync::Arc<crate::client::PlayRelays>>,
+}
+
+/// The paired server a dial is to reach: its key, and the server id its
+/// pair knows it by.
+struct Expected {
+    endpoint_id: String,
+    server_id: String,
+}
+
+impl Expected {
+    fn of(hints: &RemoteHints) -> Self {
+        Self {
+            endpoint_id: hints.endpoint_id.clone(),
+            server_id: hints.server_id.clone(),
+        }
+    }
+
+    /// Dial `origin`, or use its open connection: `Ok` once it answered
+    /// as the server expected; [`SdkError::ServerIdChanged`] for another.
+    /// Within the request time limit ([`crate::Timeouts::request`]), and
+    /// no less than [`DIRECT_DIAL`]: a dial a start stopped waiting for
+    /// goes on in its task that long, and holds the client no longer.
+    async fn dial(&self, client: &crate::Client, origin: iroh::EndpointId) -> Result<(), SdkError> {
+        let life = client.inner.timeouts.request.max(DIRECT_DIAL);
+        let conn = tokio::time::timeout(life, client.link(origin).connection(client))
+            .await
+            .map_err(|_| {
+                SdkError::Unreachable(format!("the paired server did not answer within {life:?}"))
+            })??;
+        if conn.info.server_id != self.server_id {
+            return Err(SdkError::ServerIdChanged {
+                endpoint_id: self.endpoint_id.clone(),
+                saved: self.server_id.clone(),
+                now: conn.info.server_id.clone(),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// A server told that its libraries changed: a paired server came
@@ -330,15 +375,34 @@ impl Session {
         let origin = crate::client::parse_id(&hints.endpoint_id)?;
         self.client
             .remember_paired_server(self.server, origin, &hints.addrs, &hints.relays);
+        let open = self.client.link(origin).open().is_some();
+        let dial_hints = self.client.dial_hints(origin);
+        let attempt = match self.client.inner.unreached.start(origin, dial_hints, open) {
+            Start::Dial(attempt) => attempt,
+            // Not reached in this run: not waited for again, and no
+            // token asked for that this start would not use.
+            Start::Proxy(redial) => {
+                if let Some(attempt) = redial {
+                    self.redial(id, &hints, origin, attempt);
+                }
+                return Ok(Opening::NotReached(SdkError::Unreachable(
+                    "the paired server was not reached in this run; dialling it again in the background"
+                        .into(),
+                )));
+            }
+        };
         let relayed = !self.client.relays_to(origin).is_empty();
         let (early, relays) = if relayed {
             let granted = self.grant(id, download).await?;
             let relays = self.client.hold_play_token(origin, &granted.token).await;
-            (Some(granted), relays)
+            (Some(granted), relays.map(std::sync::Arc::new))
         } else {
             (None, None)
         };
-        match self.reach_origin(origin, &hints).await {
+        match self
+            .reach_origin(origin, &hints, attempt, relays.clone())
+            .await
+        {
             Ok(()) => {}
             Err(e @ SdkError::ServerIdChanged { .. }) => return Err(e),
             Err(e) => return Ok(Opening::NotReached(e)),
@@ -358,7 +422,7 @@ impl Session {
             session: self.on_paired_server(origin, redeemed.session.clone()),
             redeemed,
             granted,
-            relays: relays.map(std::sync::Arc::new),
+            relays,
         })))
     }
 
@@ -446,26 +510,67 @@ impl Session {
 
     /// Dial paired server `origin`, as `hints` name it, once, within
     /// [`DIRECT_DIAL`]: `Ok` once it answered as the server id its pair
-    /// knows.
+    /// knows. The dial is `attempt`, in a task of its own with `relays`
+    /// held: one that does not answer in time goes on, so a server that
+    /// answers late is played from directly by the next start.
     async fn reach_origin(
         &self,
         origin: iroh::EndpointId,
         hints: &RemoteHints,
+        attempt: Attempt,
+        relays: Option<std::sync::Arc<crate::client::PlayRelays>>,
     ) -> Result<(), SdkError> {
-        let link = self.client.link(origin);
-        let conn = tokio::time::timeout(DIRECT_DIAL, link.connection(&self.client))
-            .await
-            .map_err(|_| {
-                SdkError::Unreachable("the paired server did not answer in time".into())
-            })??;
-        if conn.info.server_id != hints.server_id {
-            return Err(SdkError::ServerIdChanged {
-                endpoint_id: hints.endpoint_id.clone(),
-                saved: hints.server_id.clone(),
-                now: conn.info.server_id.clone(),
-            });
+        let waited = attempt.waited();
+        let client = self.client.clone();
+        let expected = Expected::of(hints);
+        let dial = tokio::spawn(async move {
+            let _relays = relays;
+            let dialled = expected.dial(&client, origin).await;
+            attempt.finish(&dialled);
+            dialled
+        });
+        match tokio::time::timeout(DIRECT_DIAL, dial).await {
+            Ok(Ok(dialled)) => dialled,
+            Ok(Err(join)) if join.is_panic() => std::panic::resume_unwind(join.into_panic()),
+            Ok(Err(join)) => Err(SdkError::Unreachable(join.to_string())),
+            Err(_) => {
+                self.client.inner.unreached.timed_out(waited);
+                Err(SdkError::Unreachable(
+                    "the paired server did not answer in time".into(),
+                ))
+            }
         }
-        Ok(())
+    }
+
+    /// Dial paired server `origin`, not reached in this run, again in the
+    /// background as `attempt`: through its relays, with a play token of
+    /// `id` asked for this dial alone and held as long as it. A token not
+    /// granted ends the attempt with nothing learnt of the server.
+    fn redial(
+        &self,
+        id: &MediaId,
+        hints: &RemoteHints,
+        origin: iroh::EndpointId,
+        attempt: Attempt,
+    ) {
+        let session = self.clone();
+        let id = id.clone();
+        let expected = Expected::of(hints);
+        tokio::spawn(async move {
+            let _relays = if session.client.relays_to(origin).is_empty() {
+                None
+            } else {
+                match session.grant(&id, None).await {
+                    Ok(granted) => session.client.hold_play_token(origin, &granted.token).await,
+                    Err(e) => {
+                        tracing::debug!(%id, error = %e, "no token to dial a paired server again");
+                        return;
+                    }
+                }
+            };
+            let dialled = expected.dial(&session.client, origin).await;
+            attempt.finish(&dialled);
+        });
     }
 
     /// A session on paired server `origin` for what `token` opened there:

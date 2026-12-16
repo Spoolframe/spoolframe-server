@@ -329,6 +329,8 @@ pub(crate) struct Inner {
     /// The plays holding each paired server's relays with a play token:
     /// its relays leave the relay map once none does.
     play_relays: Mutex<HashMap<EndpointId, usize>>,
+    /// The paired servers this device did not reach itself in this run.
+    pub(crate) unreached: crate::unreached::Unreached,
     /// The pkarr relays servers are looked up at.
     pub(crate) lookups: Mutex<std::collections::HashSet<String>>,
     /// Which servers are reached through relays: their choices, and
@@ -565,6 +567,7 @@ impl Client {
                 txt_lookup: Mutex::default(),
                 dns_misses: Mutex::default(),
                 play_relays: Mutex::default(),
+                unreached: crate::unreached::Unreached::default(),
                 lookups: Mutex::default(),
                 relay_policy,
                 reach,
@@ -2721,6 +2724,9 @@ impl Client {
     /// Returns within about [`Timeouts::ping`]; it is cheap, and safe to
     /// call at any time.
     pub async fn resume(&self) {
+        // The network may be another: a paired server not reached before
+        // is dialled and waited for at its next start.
+        self.inner.unreached.resumed();
         let links: Vec<Arc<Link>> = self.inner.links.lock().values().cloned().collect();
         let ping = self.inner.timeouts.ping;
         let mut checks = tokio::task::JoinSet::new();
