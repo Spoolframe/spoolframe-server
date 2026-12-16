@@ -418,8 +418,11 @@ mod tests {
     /// sessions end), the library layer's (`spoolframe_library::catalog::meta`,
     /// a meta library's source failing), the vod layer's
     /// (`spoolframe_vod::playback`, a start's times), the assets layer's
-    /// (`spoolframe_bulk::hybrid`, a new previews cache) and this crate's.
-    /// None is an ERROR, so a bare `error` passes none of them.
+    /// (`spoolframe_bulk::hybrid`, a new previews cache), the paired
+    /// servers' layer's (`spoolframe_peering::relay_access`, an invite's
+    /// lookup failing, which `spoolframe_session::invites` logs first) and
+    /// this crate's. None is an ERROR, so a bare
+    /// `error` passes none of them.
     #[expect(
         clippy::disallowed_methods,
         reason = "test code: a plain test thread, no async worker to block"
@@ -441,6 +444,16 @@ mod tests {
             "spoolframe-logs-split",
         ));
         let auth = crate::auth::Auth::new(store.store.clone());
+        // A relay's question the store cannot answer: its invites are gone.
+        let server = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let device = iroh::SecretKey::from_bytes(&[7; 32]).public();
+        let access = crate::relay_access::RelayAccess::new(Vec::new(), server, auth.clone(), None);
+        let invite =
+            spoolframe_protocol::relay_access::invite_token("QW7K2MFPXR4T", device.as_bytes())
+                .unwrap();
+        runtime
+            .block_on(sqlx::query("DROP TABLE invites").execute(store.store.pool()))
+            .unwrap();
         let previews = tracing::subscriber::with_default(subscriber, || {
             crate::identity::load_or_create_server_id(dir.path()).unwrap();
             auth.remote_sessions_ended(1, "a test");
@@ -471,11 +484,12 @@ mod tests {
                     tiers,
                 ))
                 .unwrap();
+            runtime.block_on(access.tier(&device.to_string(), Some(&invite)));
             tracing::info!("a line of the server crate's");
             previews
         });
         runtime.block_on(previews.close());
-        drop((auth, store));
+        drop((access, auth, store));
         ring.page(&LogQuery::default())
             .lines
             .into_iter()
@@ -506,6 +520,8 @@ mod tests {
                 "spoolframe_library::catalog::meta",
                 "spoolframe_vod::playback",
                 "spoolframe_bulk::hybrid",
+                "spoolframe_session::invites",
+                "spoolframe_peering::relay_access",
                 "spoolframe_server::logs::tests"
             ]
         );

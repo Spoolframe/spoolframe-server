@@ -54,6 +54,7 @@ spoolframe-session = { path = "crates/spoolframe-session" }
 spoolframe-library = { path = "crates/spoolframe-library" }
 spoolframe-vod = { path = "crates/spoolframe-vod" }
 spoolframe-bulk = { path = "crates/spoolframe-bulk" }
+spoolframe-peering = { path = "crates/spoolframe-peering" }
 spoolframe-federation = { path = "crates/spoolframe-federation" }
 spoolframe-plex = { path = "crates/spoolframe-plex" }
 spoolframe-media = { path = "crates/spoolframe-media" }

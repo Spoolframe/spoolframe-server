@@ -7640,6 +7640,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "spoolframe-peering"
+version = "0.22.0"
+dependencies = [
+ "async-trait",
+ "blake3",
+ "bytes",
+ "futures-util",
+ "iroh",
+ "parking_lot 0.13.0",
+ "serde",
+ "serde_json",
+ "spoolframe-bulk",
+ "spoolframe-catalog",
+ "spoolframe-federation",
+ "spoolframe-kernel",
+ "spoolframe-library",
+ "spoolframe-media",
+ "spoolframe-peering",
+ "spoolframe-plex",
+ "spoolframe-protocol",
+ "spoolframe-session",
+ "spoolframe-test-dir",
+ "spoolframe-types",
+ "spoolframe-vod",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "spoolframe-plex"
 version = "0.22.0"
 dependencies = [
@@ -7768,6 +7802,7 @@ dependencies = [
  "spoolframe-kernel",
  "spoolframe-library",
  "spoolframe-media",
+ "spoolframe-peering",
  "spoolframe-plex",
  "spoolframe-policy",
  "spoolframe-probe",

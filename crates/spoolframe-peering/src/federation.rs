@@ -414,12 +414,7 @@ impl Federation {
 
     /// The endpoint is up: what dials from it, holds its connections and
     /// tells where it is. The replica starts (P8-02).
-    pub(crate) fn attach(
-        self: &Arc<Self>,
-        endpoint: Endpoint,
-        connections: Connections,
-        told: Told,
-    ) {
+    pub fn attach(self: &Arc<Self>, endpoint: Endpoint, connections: Connections, told: Told) {
         if self
             .attached
             .set(Attached {
@@ -458,7 +453,7 @@ impl Federation {
     }
 
     /// The handler for `spoolframe/federation/1`.
-    pub(crate) fn protocol(self: &Arc<Self>) -> FederationProtocol<Self, Self, Self> {
+    pub fn protocol(self: &Arc<Self>) -> FederationProtocol<Self, Self, Self> {
         let name = self.name.clone();
         FederationProtocol::new(
             self.clone(),

@@ -29,6 +29,7 @@ test-support = [
   "spoolframe-library/test-support",
   "spoolframe-vod/test-support",
   "spoolframe-bulk/test-support",
+  "spoolframe-peering/test-support",
 ]
 
 [dependencies]
@@ -82,6 +83,9 @@ spoolframe-vod = { workspace = true }
 # The assets and downloads layer above that (RFC-016): artwork, faces,
 # previews, the hybrid cache and downloads.
 spoolframe-bulk = { workspace = true }
+# The paired servers' layer above that (RFC-016): the federation and
+# relay access.
+spoolframe-peering = { workspace = true }
 # The federation/1 handler and pairing (P8-01), over this crate's store.
 spoolframe-federation = { workspace = true }
 spoolframe-media = { workspace = true }

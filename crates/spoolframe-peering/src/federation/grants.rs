@@ -255,7 +255,7 @@ impl Federation {
     /// Whether item `id` is in `library` now, shared with live pair
     /// `peer`: what a paired server's token and sessions are held to as
     /// the catalog changes (F8-04). `None` when the catalog cannot say now.
-    pub(crate) async fn shared_in(&self, peer: &str, id: &MediaId, library: &str) -> Option<bool> {
+    pub async fn shared_in(&self, peer: &str, id: &MediaId, library: &str) -> Option<bool> {
         match self.placed_shared(peer, id).await {
             Ok(found) => Some(found.is_some_and(|l| l.to_string() == library)),
             Err(e) => {

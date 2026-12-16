@@ -1,0 +1,58 @@
+[package]
+name = "spoolframe-peering"
+description = "The Spoolframe server's paired servers: federation/1 over the server's store and catalog, shares, copies and plays from a pair, and relay access."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "AGPL-3.0-or-later"
+publish = false
+
+[features]
+# The paired-servers stand-in (`federation::test_pairs`) and the
+# federation's test knobs (`Federation::with_inner_relays`, `auth`) the
+# integration tests share with this crate's own, and the layers' below:
+# only dev-dependencies turn it on, through
+# `spoolframe-server/test-support`, never a release build.
+test-support = ["spoolframe-bulk/test-support"]
+
+[dependencies]
+async-trait = { workspace = true }
+# A paired server's artwork's key in the cache.
+blake3 = { workspace = true }
+bytes = { workspace = true }
+futures-util = { workspace = true }
+iroh = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# The layers below (RFC-016): each re-exports nothing of the one under it,
+# so each is named.
+spoolframe-bulk = { workspace = true }
+spoolframe-catalog = { workspace = true }
+# The federation/1 handler (P8-01), whose traits this crate implements.
+spoolframe-federation = { workspace = true }
+spoolframe-kernel = { workspace = true }
+spoolframe-library = { workspace = true }
+spoolframe-plex = { workspace = true }
+spoolframe-protocol = { workspace = true }
+spoolframe-session = { workspace = true }
+spoolframe-types = { workspace = true }
+spoolframe-vod = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+# Itself, with the stand-ins its unit tests share with the crates above.
+spoolframe-peering = { path = ".", features = ["test-support"] }
+# The pinned-key tests' subtitle timings run a stand-in ffmpeg.
+spoolframe-media = { workspace = true }
+spoolframe-test-dir = { workspace = true }
+sqlx = { workspace = true }
+tracing-subscriber = { workspace = true }
+# Paused time, for a relayed read's stall.
+tokio = { workspace = true, features = ["test-util"] }

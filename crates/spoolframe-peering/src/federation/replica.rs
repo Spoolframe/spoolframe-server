@@ -143,7 +143,7 @@ impl ReplicaError {
 
 /// What the replica keeps of each pair between ticks: of the key it was
 /// last tended at, as a new key starts afresh. Its times are the server's
-/// [`Clock`](crate::clock::Clock)'s, read as each attempt ends, not as it
+/// [`Clock`](spoolframe_kernel::clock::Clock)'s, read as each attempt ends, not as it
 /// began (X8-05): an attempt that fails after its wait's worth of time
 /// would otherwise have used its wait up before it ended, and be made
 /// again at the next tick.
