@@ -51,6 +51,7 @@ spoolframe-catalog = { path = "crates/spoolframe-catalog" }
 # The server's own crates (RFC-016), AGPL and never published.
 spoolframe-kernel = { path = "crates/spoolframe-kernel" }
 spoolframe-session = { path = "crates/spoolframe-session" }
+spoolframe-library = { path = "crates/spoolframe-library" }
 spoolframe-federation = { path = "crates/spoolframe-federation" }
 spoolframe-plex = { path = "crates/spoolframe-plex" }
 spoolframe-media = { path = "crates/spoolframe-media" }

@@ -174,7 +174,7 @@ pub(super) fn carry_as<F: Future>(strict: bool, f: F) -> impl Future<Output = F:
 
 /// `f`, to be run on a task of its own, in the scope this is called in,
 /// if any: for a helper that spawns whatever work it is handed, as
-/// [`crate::runtime::to_the_end`] does. Called outside any scope, `f` has
+/// `spoolframe_server::runtime::to_the_end` does. Called outside any scope, `f` has
 /// none either, and its catalog reads fail closed as the caller's would.
 pub fn pass_on<F: Future>(f: F) -> impl Future<Output = F::Output> {
     let scope = SCOPE.try_with(Clone::clone).ok();

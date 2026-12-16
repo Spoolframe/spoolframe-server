@@ -1,0 +1,81 @@
+[package]
+name = "spoolframe-library"
+description = "The Spoolframe server's library layer: the catalog over its sources, playlists and covers, watch state, search, sharing, the Plex sync and subtitle downloads."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "AGPL-3.0-or-later"
+publish = false
+
+[features]
+# The stand-ins in `test_support` (a fake catalog, a stand-in ffprobe),
+# `test_holds`, and the helpers the unit tests of the crates above share
+# with this crate's own (`watch::test_helpers`, the catalog scope's
+# counters), and the layers' below: only dev-dependencies turn it on,
+# through `spoolframe-server/test-support`. What the helpers need comes
+# with it, and never in a release build. It also keeps the catalog's scope
+# check strict in a release-profile test run (`catalog::scope::STRICT`).
+test-support = [
+  "dep:spoolframe-test-dir",
+  "dep:tracing-subscriber",
+  "spoolframe-session/test-support",
+]
+
+[dependencies]
+async-trait = { workspace = true }
+base64 = { workspace = true }
+blake3 = { workspace = true }
+# The replies cache's metrics.
+foyer = { workspace = true }
+futures-util = { workspace = true }
+# Salts and ids: the OS's random bytes.
+getrandom = { workspace = true }
+# Covers and playlist art: decoded, checked and composed here.
+image = { workspace = true }
+# Opens a file for the OpenSubtitles hash without blocking on a FIFO.
+libc = { workspace = true }
+parking_lot = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+spoolframe-admin-api = { workspace = true }
+spoolframe-catalog = { workspace = true }
+# The layers below (RFC-016): the kernel through the session layer, which
+# re-exports nothing of it, so both are named.
+spoolframe-kernel = { workspace = true }
+spoolframe-media = { workspace = true }
+spoolframe-plex = { workspace = true }
+spoolframe-policy = { workspace = true }
+spoolframe-protocol = { workspace = true }
+spoolframe-session = { workspace = true }
+spoolframe-types = { workspace = true }
+sqlx = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+# The catalog's section of the config (`catalog`), read from UCL.
+uclicious = { workspace = true }
+url = { workspace = true }
+# Random ids (v4) for a downloaded subtitle's file; the workspace has
+# only v7.
+uuid = { workspace = true, features = ["v4"] }
+
+# The test helpers' (`test-support` above), and nothing else's.
+spoolframe-test-dir = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
+
+[dev-dependencies]
+# Itself, with the stand-ins its unit tests share with the crates above.
+spoolframe-library = { path = ".", features = ["test-support"] }
+spoolframe-test-dir = { workspace = true }
+tracing-subscriber = { workspace = true }
+# A CP-1251 subtitle for the download tests (PX-02).
+encoding_rs = { workspace = true }
+# A zipped subtitle, as a site sends one.
+zip = { workspace = true }
+# A stand-in PMS and stand-in subtitle sites.
+wiremock = { workspace = true }
+# Paused time, for the Plex sync's schedule.
+tokio = { workspace = true, features = ["test-util"] }

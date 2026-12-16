@@ -7542,6 +7542,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "spoolframe-library"
+version = "0.22.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "blake3",
+ "encoding_rs",
+ "foyer",
+ "futures-util",
+ "getrandom 0.4.4",
+ "image",
+ "libc",
+ "parking_lot 0.13.0",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "spoolframe-admin-api",
+ "spoolframe-catalog",
+ "spoolframe-kernel",
+ "spoolframe-library",
+ "spoolframe-media",
+ "spoolframe-plex",
+ "spoolframe-policy",
+ "spoolframe-protocol",
+ "spoolframe-session",
+ "spoolframe-test-dir",
+ "spoolframe-types",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uclicious",
+ "url",
+ "uuid",
+ "wiremock",
+ "zip",
+]
+
+[[package]]
 name = "spoolframe-media"
 version = "0.22.0"
 dependencies = [
@@ -7695,6 +7735,7 @@ dependencies = [
  "spoolframe-federation",
  "spoolframe-hls-bridge",
  "spoolframe-kernel",
+ "spoolframe-library",
  "spoolframe-media",
  "spoolframe-plex",
  "spoolframe-policy",

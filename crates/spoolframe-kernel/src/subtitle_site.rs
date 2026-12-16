@@ -1,7 +1,7 @@
 //! What the subtitle sites (PX-02) have in common: which one a result or a
 //! download is from, how a call to one fails, and the pacing and capped
 //! reading every call to one goes through. Each site's own API is in
-//! `spoolframe_server::opensubtitles` and `spoolframe_server::subdl`.
+//! `spoolframe_library::opensubtitles` and `spoolframe_library::subdl`.
 
 use std::time::{Duration, Instant};
 

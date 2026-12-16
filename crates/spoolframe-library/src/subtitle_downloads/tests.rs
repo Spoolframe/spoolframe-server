@@ -16,7 +16,8 @@ use crate::store::users::LocalUserId;
 use crate::subtitle_sync::{FfmpegSpeech, SyncSettings};
 use crate::test_support::{FakeCatalog, fake_ffprobe, movie};
 
-const SEARCH: &str = include_str!("../../tests/fixtures/opensubtitles/search.json");
+const SEARCH: &str =
+    include_str!("../../../spoolframe-server/tests/fixtures/opensubtitles/search.json");
 const SUBDL_SEARCH: &str = crate::subdl::tests::SEARCH;
 
 /// An SRT in CP-1251, as many old Russian subtitles are.

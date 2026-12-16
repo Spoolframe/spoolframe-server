@@ -1,6 +1,6 @@
 //! Playlist covers (PX-53): what a playlist's `artwork` names, every kind
 //! of it an [`ArtworkId`] in the `image:` namespace, served through the
-//! artwork cache ([`crate::artwork`]) and its sizes like any other:
+//! artwork cache (`spoolframe_server::artwork`) and its sizes like any other:
 //!
 //! - `image:playlist/<hash>`: a cover an editor uploaded, kept in
 //!   `state_dir/images/playlists/<hash>.jpg`. Only what the server

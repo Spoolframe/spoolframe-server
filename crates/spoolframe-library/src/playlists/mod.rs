@@ -61,7 +61,7 @@ pub const MAX_PAGE: u32 = 200;
 /// The most entries one `UpcomingInPlaylist` lists.
 pub const MAX_UPCOMING: u32 = 100;
 /// The most catalog lookups one call has in flight at once, as Home's.
-pub(crate) const CATALOG_FETCHES: usize = 8;
+pub const CATALOG_FETCHES: usize = 8;
 /// The kinds Liked and All hold.
 const TRACKS: Kinds = Kinds {
     movies: false,
@@ -584,7 +584,7 @@ impl Playlists {
     /// Whether `actor` may see `item`: a paired server's only from a
     /// client that named the experimental `federation` feature (P8-03),
     /// and anything only as [`ItemVisibility`] says.
-    pub(crate) fn may_see(&self, actor: &Actor, item: &Item) -> bool {
+    pub fn may_see(&self, actor: &Actor, item: &Item) -> bool {
         (actor.federated || item.id().namespace() != Namespace::Federated)
             && self.visibility.may_see(actor, item)
     }

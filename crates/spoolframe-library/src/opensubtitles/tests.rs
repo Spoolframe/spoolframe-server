@@ -6,7 +6,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
 
-const SEARCH: &str = include_str!("../../tests/fixtures/opensubtitles/search.json");
+const SEARCH: &str =
+    include_str!("../../../spoolframe-server/tests/fixtures/opensubtitles/search.json");
 
 fn account(server: &MockServer, login: bool) -> Account {
     Account {

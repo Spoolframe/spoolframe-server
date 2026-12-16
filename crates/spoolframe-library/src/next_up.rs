@@ -4,8 +4,8 @@
 //! (that item). The client protocol finds the item and fires
 //! [`NextUpHook::fire`] once; each job subscribed ([`NextUpJob`]) decides
 //! for itself what to do with it: subtitles read ahead
-//! ([`crate::subtitle_ahead::SubtitlesAhead`]), the next episode's disk
-//! woken ([`crate::warm_up::WarmUp`]). A later job (music, downloads)
+//! (`spoolframe_server::subtitle_ahead::SubtitlesAhead`), the next episode's disk
+//! woken (`spoolframe_server::warm_up::WarmUp`). A later job (music, downloads)
 //! subscribes the same way.
 //!
 //! The jobs' work runs in one task, together, in the request's catalog

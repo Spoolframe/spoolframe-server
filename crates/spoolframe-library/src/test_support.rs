@@ -1095,7 +1095,8 @@ impl Catalog for FakeCatalog {
         }
         if id.key() == BACKDROP {
             return Ok(Image {
-                bytes: include_bytes!("../tests/fixtures/astronaut-16x9.jpg").to_vec(),
+                bytes: include_bytes!("../../spoolframe-server/tests/fixtures/astronaut-16x9.jpg")
+                    .to_vec(),
                 content_type: "image/jpeg".into(),
             });
         }

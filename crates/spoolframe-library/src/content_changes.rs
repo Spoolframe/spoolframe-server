@@ -15,7 +15,7 @@ pub struct Told {
 
 impl Told {
     /// One event was sent; `capped` when it named too many items to list.
-    pub(crate) fn note(&self, capped: bool) {
+    pub fn note(&self, capped: bool) {
         self.events.fetch_add(1, Ordering::Relaxed);
         if capped {
             self.capped.fetch_add(1, Ordering::Relaxed);

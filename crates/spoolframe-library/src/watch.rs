@@ -1514,7 +1514,7 @@ fn remote(key: &str) -> bool {
 /// With `specials`, the specials (season 0) come first, as the show lists
 /// them; without, they are not part of it. Next up and binge-ahead (PX-37)
 /// go on along the run without them.
-pub(crate) fn show_run(mut episodes: Vec<Item>, specials: bool) -> Vec<Item> {
+pub fn show_run(mut episodes: Vec<Item>, specials: bool) -> Vec<Item> {
     episodes.retain(|e| matches!(e, Item::Episode(e) if specials || e.season > 0));
     episodes.sort_by_key(|e| match e {
         Item::Episode(e) => (e.season, e.episode),

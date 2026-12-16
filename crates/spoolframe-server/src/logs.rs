@@ -415,8 +415,9 @@ mod tests {
     /// The targets of the lines `filter` lets through, of real ones: the
     /// kernel's (`spoolframe_kernel::identity`, as it makes a server id),
     /// the session layer's (`spoolframe_session::auth`, as paired servers'
-    /// sessions end) and this crate's. All at INFO, so a bare `warn`
-    /// passes none of them.
+    /// sessions end), the library layer's (`spoolframe_library::catalog::meta`,
+    /// a meta library's source failing) and this crate's. None is an
+    /// ERROR, so a bare `error` passes none of them.
     #[expect(
         clippy::disallowed_methods,
         reason = "test code: a plain test thread, no async worker to block"
@@ -441,6 +442,11 @@ mod tests {
         tracing::subscriber::with_default(subscriber, || {
             crate::identity::load_or_create_server_id(dir.path()).unwrap();
             auth.remote_sessions_ended(1, "a test");
+            let source =
+                spoolframe_types::LibraryId::new(spoolframe_types::Namespace::Plex, "1").unwrap();
+            let failed: Result<(), _> =
+                Err(spoolframe_catalog::CatalogError::NotFound("a test".into()));
+            crate::catalog::meta::answered("a test", vec![(source, failed)]).unwrap_err();
             tracing::info!("a line of the server crate's");
         });
         drop((auth, store));
@@ -465,20 +471,21 @@ mod tests {
         ) {
             return;
         }
-        let every = targets_passed(&split_targets("warn,spoolframe_server=info"));
+        let every = targets_passed(&split_targets("error,spoolframe_server=info"));
         assert_eq!(
             every,
             [
                 "spoolframe_kernel::identity",
                 "spoolframe_session::auth",
+                "spoolframe_library::catalog::meta",
                 "spoolframe_server::logs::tests"
             ]
         );
-        let unexpanded = targets_passed("warn,spoolframe_server=info");
+        let unexpanded = targets_passed("error,spoolframe_server=info");
         assert_eq!(unexpanded, ["spoolframe_server::logs::tests"]);
         // A part of the name reached every line of the server's, and does
         // still.
-        let abbreviated = targets_passed(&split_targets("warn,spoolframe_serv=info"));
+        let abbreviated = targets_passed(&split_targets("error,spoolframe_serv=info"));
         assert_eq!(abbreviated, every);
     }
 

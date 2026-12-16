@@ -21,10 +21,12 @@ embed-web = ["dep:rust-embed"]
 # the helpers modules' unit tests share (`store::test_helpers` and the like),
 # for the integration tests: only the crate's own dev-dependency below turns
 # it on. What the helpers need comes with it, and never in a release build.
+# The server's crates (RFC-016) each have the feature; it reaches every one,
+# or a release-profile test run would turn the catalog's scope check off.
 test-support = [
-  "dep:spoolframe-test-dir",
   "spoolframe-kernel/test-support",
   "spoolframe-session/test-support",
+  "spoolframe-library/test-support",
 ]
 
 [dependencies]
@@ -72,6 +74,9 @@ spoolframe-catalog = { workspace = true }
 spoolframe-kernel = { workspace = true }
 # The sign-in layer above it (RFC-016): sessions, passkeys, OAuth, invites.
 spoolframe-session = { workspace = true }
+# The library layer above that (RFC-016): the catalog, playlists, watch
+# state, search, the Plex sync and subtitle downloads.
+spoolframe-library = { workspace = true }
 # The federation/1 handler and pairing (P8-01), over this crate's store.
 spoolframe-federation = { workspace = true }
 spoolframe-media = { workspace = true }
@@ -110,9 +115,6 @@ tokio = { workspace = true }
 uclicious = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
-
-# The test helpers' (`test-support` above), and nothing else's.
-spoolframe-test-dir = { workspace = true, optional = true }
 
 [dev-dependencies]
 # The tests post forms (OAuth, the fake identity provider); the server

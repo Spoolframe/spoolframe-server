@@ -1,7 +1,7 @@
 //! Stores for tests: of this module's own and of the modules that use a
 //! store, here and, once the store is a crate of its own (RFC-016), in the
 //! crates above it. Built for `cfg(test)` and for the `test-support`
-//! feature, as `spoolframe_server::test_support` is.
+//! feature, as `spoolframe_library::test_support` is.
 
 use super::Store;
 

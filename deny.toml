@@ -17,6 +17,7 @@ exceptions = [
   { crate = "spoolframe-server", allow = ["AGPL-3.0-or-later"] },
   { crate = "spoolframe-kernel", allow = ["AGPL-3.0-or-later"] },
   { crate = "spoolframe-session", allow = ["AGPL-3.0-or-later"] },
+  { crate = "spoolframe-library", allow = ["AGPL-3.0-or-later"] },
   { crate = "spoolframe-web", allow = ["AGPL-3.0-or-later"] },
   { crate = "spoolframe-media", allow = ["AGPL-3.0-or-later"] },
   { crate = "spoolframe-catalog", allow = ["AGPL-3.0-or-later"] },

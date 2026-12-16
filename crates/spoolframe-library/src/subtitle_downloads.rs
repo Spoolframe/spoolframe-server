@@ -488,7 +488,7 @@ impl By {
 /// A user's daily limit here held for a download of a paired server's
 /// item there (P8-07): from [`SubtitleDownloads::elsewhere`]. Owned, so
 /// work of its own may carry it past its request.
-pub(crate) struct Elsewhere {
+pub struct Elsewhere {
     store: Store,
     _held: crate::keyed_locks::Guard,
     who: By,
@@ -501,7 +501,7 @@ impl Elsewhere {
     /// counted here as one of the user's own. What they have left today;
     /// `None` without a limit. A count that cannot be kept is logged: the
     /// download is the user's all the same.
-    pub(crate) async fn downloaded(self, source: &str) -> Option<u32> {
+    pub async fn downloaded(self, source: &str) -> Option<u32> {
         if let Err(e) = self
             .store
             .log_subtitle_download(&self.who.key, &self.who.name, source)
@@ -1999,11 +1999,7 @@ impl SubtitleDownloads {
     /// paired server is asked, until the download is counted
     /// ([`Elsewhere::downloaded`]) or the hold dropped. This server needs
     /// no site of its own for it: the pair's are asked.
-    pub(crate) async fn elsewhere(
-        &self,
-        principal: &str,
-        name: &str,
-    ) -> Result<Elsewhere, DownloadError> {
+    pub async fn elsewhere(&self, principal: &str, name: &str) -> Result<Elsewhere, DownloadError> {
         let who = By::elsewhere(principal, name);
         let held = self.limits.lock(principal).await;
         let limit = who.limit(&self.live.lock());

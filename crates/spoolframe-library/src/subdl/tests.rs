@@ -6,7 +6,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
 
-pub(crate) const SEARCH: &str = include_str!("../../tests/fixtures/subdl/search.json");
+pub(crate) const SEARCH: &str =
+    include_str!("../../../spoolframe-server/tests/fixtures/subdl/search.json");
 
 fn account(server: &MockServer) -> Account {
     Account {
