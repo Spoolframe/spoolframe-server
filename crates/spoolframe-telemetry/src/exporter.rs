@@ -606,8 +606,7 @@ async fn export_queue<T: Item>(
     let size = timings.batch.max(1);
     let mut batch: Vec<T> = Vec::with_capacity(size);
     let mut received: Vec<Msg<T>> = Vec::with_capacity(size);
-    let mut tick = tokio::time::interval(timings.flush_every);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut tick = flush_ticker(timings.flush_every);
     loop {
         tokio::select! {
             n = rx.recv_many(&mut received, size - batch.len()) => {
@@ -634,6 +633,14 @@ async fn export_queue<T: Item>(
             _ = tick.tick() => send(&exporter, &watch, &mut batch, size).await,
         }
     }
+}
+
+/// A ticker whose first tick is one full `every` away. `interval` ticks at
+/// once, so items queued before the task first ran went out right away.
+fn flush_ticker(every: Duration) -> tokio::time::Interval {
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick
 }
 
 /// Exports `batch`, leaving a fresh one of `size` in its place; drops it
@@ -759,6 +766,19 @@ impl PushMetricExporter for Watched {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first flush waits a full period: CI run 726 on PR #102 saw a
+    /// span queued before the task started exported at once.
+    #[tokio::test(start_paused = true)]
+    async fn flush_ticker_first_tick_waits_a_full_period() {
+        let every = Duration::from_secs(600);
+        let mut tick = flush_ticker(every);
+        let early = tokio::time::timeout(every - Duration::from_millis(1), tick.tick()).await;
+        assert!(early.is_err(), "ticked before {every:?}");
+        tokio::time::timeout(Duration::from_millis(1), tick.tick())
+            .await
+            .expect("ticks at one period");
+    }
 
     /// Spans and logs are flushed at once: a collector that never
     /// answers costs one wait, not two (review 2026-10-11 L44).
