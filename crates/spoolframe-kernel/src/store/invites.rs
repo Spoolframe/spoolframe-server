@@ -329,7 +329,7 @@ fn record(row: &sqlx::sqlite::SqliteRow) -> Result<InviteRecord, sqlx::Error> {
 
 impl Store {
     /// Keep a new invite. Whether its kind may be made here is the
-    /// caller's (`spoolframe_server::invites::create`): a `federation` one only while
+    /// caller's (`spoolframe_session::invites::create`): a `federation` one only while
     /// `experimental.federation` is on (P8-01).
     pub async fn create_invite(&self, invite: NewInvite<'_>) -> Result<InviteRecord, InviteError> {
         let now = self.now();
@@ -730,8 +730,8 @@ pub(super) async fn state(
 }
 
 /// An account to make with an invite and its passkey, made and verified
-/// (`AppPasskeys::finish_invite_registration` (`spoolframe_server::app_passkeys::AppPasskeys::finish_invite_registration`)): what
-/// [`Store::redeem_invite_with_passkey`] keeps.
+/// (`spoolframe_session::app_passkeys::AppPasskeys::finish_invite_registration`):
+/// what [`Store::redeem_invite_with_passkey`] keeps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvitePasskey {
     /// The invite's code's hash.

@@ -412,9 +412,11 @@ mod tests {
         );
     }
 
-    /// The targets of the lines `filter` lets through, of two real ones:
-    /// the kernel's (`spoolframe_kernel::identity`, as it makes a server
-    /// id) and this crate's.
+    /// The targets of the lines `filter` lets through, of real ones: the
+    /// kernel's (`spoolframe_kernel::identity`, as it makes a server id),
+    /// the session layer's (`spoolframe_session::auth`, as paired servers'
+    /// sessions end) and this crate's. All at INFO, so a bare `warn`
+    /// passes none of them.
     #[expect(
         clippy::disallowed_methods,
         reason = "test code: a plain test thread, no async worker to block"
@@ -425,10 +427,23 @@ mod tests {
             .with(tracing_subscriber::EnvFilter::try_new(filter).unwrap())
             .with(RingLayer(ring.clone()));
         let dir = spoolframe_test_dir::TestDir::new_blocking("spoolframe-logs-split");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // Opened before the filter is in place, so its own lines are not
+        // counted; closed while the runtime still runs.
+        let _in_runtime = runtime.enter();
+        let store = runtime.block_on(crate::store::test_helpers::test_store(
+            "spoolframe-logs-split",
+        ));
+        let auth = crate::auth::Auth::new(store.store.clone());
         tracing::subscriber::with_default(subscriber, || {
             crate::identity::load_or_create_server_id(dir.path()).unwrap();
+            auth.remote_sessions_ended(1, "a test");
             tracing::info!("a line of the server crate's");
         });
+        drop((auth, store));
         ring.page(&LogQuery::default())
             .lines
             .into_iter()
@@ -455,6 +470,7 @@ mod tests {
             every,
             [
                 "spoolframe_kernel::identity",
+                "spoolframe_session::auth",
                 "spoolframe_server::logs::tests"
             ]
         );

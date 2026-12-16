@@ -1322,7 +1322,7 @@ pub struct OidcConfig {
 
 /// Whether `url`'s host is this machine: `localhost` or a loopback
 /// address.
-pub(crate) fn on_loopback(url: &Url) -> bool {
+pub fn on_loopback(url: &Url) -> bool {
     match url.host() {
         Some(url::Host::Domain(d)) => d == "localhost",
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),

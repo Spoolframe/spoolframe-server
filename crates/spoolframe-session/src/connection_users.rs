@@ -22,7 +22,7 @@ use spoolframe_protocol::SessionId;
 use crate::principal::Principal;
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct ConnectionUsers(Arc<Mutex<Users>>);
+pub struct ConnectionUsers(Arc<Mutex<Users>>);
 
 #[derive(Debug, Default)]
 struct Users {
@@ -65,7 +65,7 @@ impl Users {
 impl ConnectionUsers {
     /// Connection `id` made a request with `session`, which is
     /// `principal`'s, locked there or not.
-    pub(crate) fn note(&self, id: usize, session: &SessionId, principal: Principal, locked: bool) {
+    pub fn note(&self, id: usize, session: &SessionId, principal: Principal, locked: bool) {
         let mut users = self.0.lock();
         users.set_locked(id, &session.0, locked);
         let before = users
@@ -80,12 +80,12 @@ impl ConnectionUsers {
     }
 
     /// `session` is now locked on connection `id`, or unlocked.
-    pub(crate) fn set_locked(&self, id: usize, session: &str, locked: bool) {
+    pub fn set_locked(&self, id: usize, session: &str, locked: bool) {
         self.0.lock().set_locked(id, session, locked);
     }
 
     /// Let go of `session`, which has ended, on every connection.
-    pub(crate) fn forget(&self, session: &str) {
+    pub fn forget(&self, session: &str) {
         let mut users = self.0.lock();
         users.locked.retain(|(_, s)| s != session);
         let gone: Vec<(usize, Principal)> = users
@@ -99,7 +99,7 @@ impl ConnectionUsers {
     }
 
     /// Connection `id` closed.
-    pub(crate) fn remove(&self, id: usize) {
+    pub fn remove(&self, id: usize) {
         let mut users = self.0.lock();
         users.locked.retain(|(connection, _)| *connection != id);
         let Some(sessions) = users.sessions.remove(&id) else {
@@ -111,7 +111,7 @@ impl ConnectionUsers {
     }
 
     /// The users connection `id` acts as.
-    pub(crate) fn who(&self, id: usize) -> Vec<Principal> {
+    pub fn who(&self, id: usize) -> Vec<Principal> {
         let users = self.0.lock();
         let Some(sessions) = users.sessions.get(&id) else {
             return Vec::new();
@@ -122,7 +122,7 @@ impl ConnectionUsers {
 
     /// The users connection `id` may browse as now: those with a session
     /// there that is not locked.
-    pub(crate) fn browsing(&self, id: usize) -> Vec<Principal> {
+    pub fn browsing(&self, id: usize) -> Vec<Principal> {
         let users = self.0.lock();
         let Some(sessions) = users.sessions.get(&id) else {
             return Vec::new();
@@ -136,12 +136,12 @@ impl ConnectionUsers {
     }
 
     /// Every connection that acts as someone.
-    pub(crate) fn all(&self) -> Vec<usize> {
+    pub fn all(&self) -> Vec<usize> {
         self.0.lock().sessions.keys().copied().collect()
     }
 
     /// The connections that act as `principal`.
-    pub(crate) fn of(&self, principal: &Principal) -> Vec<usize> {
+    pub fn of(&self, principal: &Principal) -> Vec<usize> {
         self.0
             .lock()
             .connections
@@ -166,7 +166,7 @@ impl ConnectionUsers {
 /// [`crate::admission::RECHECK`], until the store is gone. A session that
 /// cannot be looked up is kept until the next look. Looked up one by one:
 /// a session is an endpoint's or a portable user's, in two tables.
-pub(crate) async fn forget_ended_sessions(auth: crate::auth::Auth, users: ConnectionUsers) {
+pub async fn forget_ended_sessions(auth: crate::auth::Auth, users: ConnectionUsers) {
     let mut ended = auth.store().sessions_ended();
     loop {
         tokio::select! {

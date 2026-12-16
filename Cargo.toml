@@ -50,6 +50,7 @@ spoolframe-policy = { path = "crates/spoolframe-policy", version = "0.22.0" }
 spoolframe-catalog = { path = "crates/spoolframe-catalog" }
 # The server's own crates (RFC-016), AGPL and never published.
 spoolframe-kernel = { path = "crates/spoolframe-kernel" }
+spoolframe-session = { path = "crates/spoolframe-session" }
 spoolframe-federation = { path = "crates/spoolframe-federation" }
 spoolframe-plex = { path = "crates/spoolframe-plex" }
 spoolframe-media = { path = "crates/spoolframe-media" }

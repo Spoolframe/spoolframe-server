@@ -7701,6 +7701,7 @@ dependencies = [
  "spoolframe-probe",
  "spoolframe-protocol",
  "spoolframe-server",
+ "spoolframe-session",
  "spoolframe-telemetry",
  "spoolframe-test-dir",
  "spoolframe-types",
@@ -7721,6 +7722,43 @@ dependencies = [
  "wiremock",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "spoolframe-session"
+version = "0.22.0"
+dependencies = [
+ "argon2",
+ "base64 0.23.1",
+ "blake3",
+ "ed25519-dalek",
+ "futures-util",
+ "getrandom 0.4.4",
+ "iroh",
+ "openidconnect",
+ "parking_lot 0.13.0",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "spoolframe-admin-api",
+ "spoolframe-kernel",
+ "spoolframe-plex",
+ "spoolframe-protocol",
+ "spoolframe-session",
+ "spoolframe-test-dir",
+ "spoolframe-types",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uclicious",
+ "url",
+ "uuid",
+ "webauthn-authenticator-rs",
+ "webauthn-rs",
+ "webauthn-rs-proto",
+ "wiremock",
 ]
 
 [[package]]

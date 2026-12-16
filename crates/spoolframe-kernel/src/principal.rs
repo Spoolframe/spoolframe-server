@@ -177,8 +177,8 @@ pub struct RemoteSessionUser {
 }
 
 /// What a request a remote session allows reaches
-/// (`allows` (`spoolframe_server::remote_sessions::allows`)): what the check that its item is still
-/// where its token placed it (F8-04) is held to.
+/// (`spoolframe_session::remote_sessions::allows`): what the check that its
+/// item is still where its token placed it (F8-04) is held to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reach {
     /// Its one item, by id: a start, or a change of its subtitles'

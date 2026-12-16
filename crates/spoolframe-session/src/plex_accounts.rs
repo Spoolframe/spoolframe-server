@@ -142,7 +142,7 @@ pub const MAX_LINK_BEGINS: usize = 5;
 /// PINs last 15 minutes.
 const LINK_BEGIN_WINDOW: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
-pub(crate) use crate::store::user_ids::secret_name;
+pub use crate::store::user_ids::secret_name;
 
 impl PlexAccounts {
     pub fn new(secrets: Secrets, store: Store, site: PlexSite, owner: Option<LocalUserId>) -> Self {
@@ -464,7 +464,7 @@ fn address(resource: &PlexResource) -> Option<(&str, bool)> {
 /// The URL as the catalog keeps it, for telling whether two are the same
 /// server: the add path's "added already" and the account list's badge
 /// agree by sharing it.
-pub(crate) fn same_url(a: &str, b: &str) -> bool {
+pub fn same_url(a: &str, b: &str) -> bool {
     a.trim_end_matches('/') == b.trim_end_matches('/')
 }
 

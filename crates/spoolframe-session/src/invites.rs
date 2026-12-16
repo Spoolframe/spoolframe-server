@@ -355,7 +355,7 @@ pub async fn redeem_with_passkey(
 /// is looked at, and taken back for any code a live-or-spent invite has:
 /// expired, used up or of another kind, it was still the right code. A
 /// revoked invite is `Invalid` here, as no invite is, and stays counted.
-pub(crate) async fn usable_code(
+pub async fn usable_code(
     auth: &Auth,
     endpoint: &str,
     typed: &str,
@@ -484,7 +484,7 @@ pub async fn holder_tier(
 /// time each, whether one matched or not; `hashes` is read only once the
 /// budget allows. `Err` if `hashes` could not be read: no answer, which is
 /// not that nothing matched.
-pub(crate) async fn mac_matches<T: Copy>(
+pub async fn mac_matches<T: Copy>(
     auth: &Auth,
     endpoint: &iroh::EndpointId,
     label: &str,

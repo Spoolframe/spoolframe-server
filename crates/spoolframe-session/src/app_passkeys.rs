@@ -700,8 +700,10 @@ mod tests {
 
     /// What webauthn-rs 0.5.5 wrote (see `crate::passkeys`' tests).
     fn fixture() -> (serde_json::Value, RelyingParty) {
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../tests/fixtures/webauthn-0.5.5.json")).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../spoolframe-server/tests/fixtures/webauthn-0.5.5.json"
+        ))
+        .unwrap();
         let party = RelyingParty::at(
             fixture["rp_id"].as_str().unwrap(),
             fixture["origin"].as_str().unwrap(),

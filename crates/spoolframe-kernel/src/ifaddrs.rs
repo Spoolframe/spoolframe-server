@@ -1,9 +1,9 @@
 //! This machine's interface addresses, read once through `getifaddrs`
 //! for everything that asks: the addresses told to devices
 //! ([`crate::announce`]), the on-link networks a device sign-in is
-//! judged by (`spoolframe_server::device_sign_in`), and the subnets the uplink
-//! budget calls the LAN (`spoolframe_server::uplink`). One walker, so the unsafe
-//! reading of the C list is in one place (Review 2026-10-11 N8.1).
+//! judged by (`spoolframe_session::device_sign_in`), and the subnets the
+//! uplink budget calls the LAN (`spoolframe_server::uplink`). One walker, so
+//! the unsafe reading of the C list is in one place (Review 2026-10-11 N8.1).
 
 use std::net::IpAddr;
 

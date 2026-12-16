@@ -13,22 +13,24 @@ pub use spoolframe_kernel::{
     subtitle_site, tls, wan,
 };
 use spoolframe_kernel::{ifaddrs, keyed_locks};
+// The session layer (step 11), the same way.
+use spoolframe_session::connection_users;
+pub use spoolframe_session::{
+    app_passkeys, auth, device_sign_in, invites, oauth, oidc, pairing_relay, passkeys,
+    plex_accounts, portable, remote_sessions, ties,
+};
 
 pub mod admin;
 mod admin_http;
 pub mod ahead;
-pub mod app_passkeys;
 pub mod artwork;
-pub mod auth;
 pub mod backup;
 pub mod catalog;
 mod client;
 pub mod config;
-mod connection_users;
 pub mod content_changes;
 mod content_teller;
 pub mod covers;
-pub mod device_sign_in;
 pub mod downloads;
 pub mod encode;
 mod events;
@@ -38,36 +40,28 @@ pub mod gpu_status;
 pub mod http_playback;
 pub mod hybrid;
 pub mod index_ahead;
-pub mod invites;
 pub mod libraries;
 pub mod logs;
 pub mod mcp;
 pub mod metrics;
 pub mod network;
 pub mod next_up;
-pub mod oauth;
 pub mod ocr_ahead;
-pub mod oidc;
 pub mod opensubtitles;
 mod operations;
 pub mod optimized;
 pub mod own_relay;
-pub mod pairing_relay;
-pub mod passkeys;
 pub mod planner;
 pub mod playback;
 pub mod playback_debug;
 pub mod playlists;
-pub mod plex_accounts;
 pub mod plex_sync;
 pub mod plex_sync_seed;
-pub mod portable;
 pub mod previews;
 pub mod protocol_info;
 mod reads;
 pub mod relay_access;
 pub mod relay_nat;
-pub mod remote_sessions;
 pub mod runtime;
 pub mod search;
 pub mod services;
@@ -87,7 +81,6 @@ pub mod test_holds;
     reason = "test code: fixtures are made and checked with blocking calls"
 )]
 pub mod test_support;
-pub mod ties;
 pub mod tracks;
 pub mod transcode;
 pub mod uplink;

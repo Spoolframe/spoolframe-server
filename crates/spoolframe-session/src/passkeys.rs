@@ -105,7 +105,7 @@ impl From<StoreError> for CeremonyError {
 /// What the limit on failed logins counts a passkey of `user`'s under,
 /// besides its source: apart from their password's, so neither uses up
 /// the other's tries.
-pub(crate) fn limit_key(user: LocalUserId) -> String {
+pub fn limit_key(user: LocalUserId) -> String {
     format!("passkey:{user}")
 }
 
@@ -643,8 +643,10 @@ mod tests {
     /// the soft token and with an RS256 key signed by hand, as Windows
     /// Hello makes them: attestation none, backed up.
     fn fixture() -> (serde_json::Value, RelyingParty) {
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../tests/fixtures/webauthn-0.5.5.json")).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../spoolframe-server/tests/fixtures/webauthn-0.5.5.json"
+        ))
+        .unwrap();
         let party = RelyingParty::at(
             fixture["rp_id"].as_str().unwrap(),
             fixture["origin"].as_str().unwrap(),

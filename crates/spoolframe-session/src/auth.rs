@@ -85,7 +85,7 @@ pub fn one_time_password() -> String {
 }
 
 impl SessionToken {
-    pub(crate) fn generate() -> Self {
+    pub fn generate() -> Self {
         let mut bytes = [0u8; 32];
         getrandom::fill(&mut bytes).expect("the OS gives random bytes");
         Self(bytes.iter().map(|b| format!("{b:02x}")).collect())
@@ -664,7 +664,7 @@ pub enum Approval {
 /// (`ProfileRemoved`, `PinChanged`). Never told to connection `except`,
 /// which made it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ProfileNews {
+pub enum ProfileNews {
     /// `user` was disabled, deleted or left; with `device`, only that
     /// device was forgotten for them.
     Removed {
@@ -684,20 +684,20 @@ pub(crate) enum ProfileNews {
 }
 
 impl ProfileNews {
-    pub(crate) fn user(&self) -> LocalUserId {
+    pub fn user(&self) -> LocalUserId {
         match self {
             Self::Removed { user, .. } | Self::PinChanged { user, .. } => *user,
         }
     }
 
-    pub(crate) fn except(&self) -> Option<usize> {
+    pub fn except(&self) -> Option<usize> {
         match self {
             Self::Removed { except, .. } | Self::PinChanged { except, .. } => *except,
         }
     }
 
     /// The one device it is told to, when it is of that device alone.
-    pub(crate) fn device(&self) -> Option<&str> {
+    pub fn device(&self) -> Option<&str> {
         match self {
             Self::Removed { device, .. } | Self::PinChanged { device, .. } => device.as_deref(),
         }
@@ -707,7 +707,7 @@ impl ProfileNews {
 /// What tells connections of their users' profiles: the client
 /// protocol's. Auth pushes nothing itself; it asks each listener, before
 /// a change, who is to be told of it.
-pub(crate) trait ProfileListener: Send + Sync + fmt::Debug {
+pub trait ProfileListener: Send + Sync + fmt::Debug {
     /// Who a change to `user`'s profile, about to be made, is to be told
     /// to, each held open until told or the ticket is dropped.
     fn ticket(&self, user: LocalUserId) -> Box<dyn ProfileTicket>;
@@ -715,7 +715,7 @@ pub(crate) trait ProfileListener: Send + Sync + fmt::Debug {
 
 /// The connections one [`ProfileListener`] found for a change, held open
 /// until it is told.
-pub(crate) trait ProfileTicket: Send {
+pub trait ProfileTicket: Send {
     /// Tell `news` to the connections found.
     fn tell(self: Box<Self>, news: &ProfileNews);
 }
@@ -729,12 +729,12 @@ struct ProfileListeners(Arc<Mutex<Vec<Box<dyn ProfileListener>>>>);
 /// act as, and signs a device out, closing its connection. Each is held
 /// open until told, or the ticket is dropped.
 #[must_use = "a ticket tells nobody until it is told"]
-pub(crate) struct ProfileTickets(Vec<Box<dyn ProfileTicket>>);
+pub struct ProfileTickets(Vec<Box<dyn ProfileTicket>>);
 
 impl ProfileTickets {
     /// Tell `news` to the connections found, but the one that made it;
     /// of one device, only that device's.
-    pub(crate) fn tell(self, news: ProfileNews) {
+    pub fn tell(self, news: ProfileNews) {
         for ticket in self.0 {
             ticket.tell(&news);
         }
@@ -798,14 +798,14 @@ impl Auth {
 
     /// Tell connections of their users' profiles through `listener`,
     /// from now on.
-    pub(crate) fn on_profile(&self, listener: impl ProfileListener + 'static) {
+    pub fn on_profile(&self, listener: impl ProfileListener + 'static) {
         self.profiles.0.lock().push(Box::new(listener));
     }
 
     /// Who a change to `user`'s profile, about to be made, is to be told
     /// to: found before it, while their sessions are known and their
     /// devices signed in. Tell it once the change is made.
-    pub(crate) fn profile_ticket(&self, user: LocalUserId) -> ProfileTickets {
+    pub fn profile_ticket(&self, user: LocalUserId) -> ProfileTickets {
         let listeners = self.profiles.0.lock();
         ProfileTickets(listeners.iter().map(|l| l.ticket(user)).collect())
     }
@@ -1156,7 +1156,7 @@ impl Auth {
     /// End paired servers' session `token`, `why`: whether it was open,
     /// in which case it is logged and the playbacks it held end with it,
     /// as [`Auth::remote_sessions_ended`] says.
-    pub(crate) fn end_remote_session(&self, token: &str, why: impl std::fmt::Display) -> bool {
+    pub fn end_remote_session(&self, token: &str, why: impl std::fmt::Display) -> bool {
         let ended = self.remote.end(token);
         self.remote_sessions_ended(usize::from(ended), why);
         ended
@@ -1165,7 +1165,7 @@ impl Auth {
     /// `ended` paired servers' sessions were ended, `why`: logged, and the
     /// playbacks they held end with them, at once, as signed-out
     /// sessions' do. Nothing when none was.
-    pub(crate) fn remote_sessions_ended(&self, ended: usize, why: impl std::fmt::Display) {
+    pub fn remote_sessions_ended(&self, ended: usize, why: impl std::fmt::Display) {
         if ended > 0 {
             tracing::info!(ended, %why, "paired servers' sessions ended");
             self.store.note_sessions_ended();
