@@ -277,10 +277,19 @@ impl<S: Source> Bridge<S> {
 
     /// Answer every connection `listener` takes. Ends when accepting fails
     /// again and again (the socket is gone, taken back while the app was
-    /// suspended): serve the bridge again on a new listener then.
+    /// suspended): serve the bridge again on a new listener then. For a
+    /// loopback listener; one other machines reach takes
+    /// [`serve_with`](Self::serve_with).
     #[cfg(feature = "http")]
     pub async fn serve(&self, listener: TcpListener) {
-        crate::http::accept(self.clone(), listener).await
+        self.serve_with(listener, crate::ServeLimits::default()).await
+    }
+
+    /// Answer every connection `listener` takes, as `limits` say. Ends
+    /// only as [`OnAcceptError`](crate::OnAcceptError) says.
+    #[cfg(feature = "http")]
+    pub async fn serve_with(&self, listener: TcpListener, limits: crate::ServeLimits) {
+        crate::http::accept(self.clone(), listener, limits).await
     }
 
     /// Answer one connection's requests, HTTP/1.1 kept alive.

@@ -51,6 +51,8 @@ mod error;
 #[cfg(feature = "http")]
 #[rustfmt::skip]
 mod http;
+#[cfg(feature = "http")]
+mod limits;
 #[rustfmt::skip]
 mod resource;
 #[cfg(feature = "sdk")]
@@ -61,6 +63,8 @@ pub use bridge::{Bridge, BridgeOptions, Kind, MenuEntry, RequestHook, Stream, to
 pub use error::Error;
 #[cfg(feature = "http")]
 pub use http::Body;
+#[cfg(feature = "http")]
+pub use limits::{OnAcceptError, ServeLimits};
 pub use resource::SEGMENT_MAX;
 #[cfg(feature = "sdk")]
 pub use sdk::{SdkSegment, SdkSource, mime};

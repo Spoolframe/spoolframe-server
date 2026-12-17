@@ -680,3 +680,41 @@ async fn a_device_back_after_the_grace_finds_the_same_handle_and_url() {
     back.close().await;
     server.stop().await;
 }
+
+#[tokio::test]
+async fn a_quiet_client_does_not_hold_the_playback_port() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let options = ServerOptions {
+        http_playback: spoolframe_server::http_playback::Settings {
+            listen: Some("127.0.0.1:0".parse().unwrap()),
+            max_connections: std::num::NonZeroUsize::new(2).unwrap(),
+            header_timeout: Duration::from_millis(300),
+            ..Default::default()
+        },
+        ..ServerOptions::default()
+    };
+    let server = TestServer::start_with(fresh_dir("http-quiet").await, options).await;
+    let addr = server.server.http_playback().unwrap().addr();
+    let mut quiet = Vec::new();
+    for _ in 0..2 {
+        let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+        socket.write_all(b"GET /x HTTP/1.1\r\n").await.unwrap();
+        quiet.push(socket);
+    }
+    for socket in &mut quiet {
+        let mut buf = [0u8; 1024];
+        let closed = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Ok(1..) = socket.read(&mut buf).await {}
+        })
+        .await;
+        assert!(closed.is_ok(), "a quiet connection stayed open");
+    }
+    let answered = tokio::time::timeout(
+        Duration::from_secs(3),
+        get(&format!("http://{addr}/no-token/file"), None),
+    )
+    .await
+    .expect("the port answers");
+    assert_eq!(answered.0, 404);
+    server.stop().await;
+}

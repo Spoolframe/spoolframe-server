@@ -26,8 +26,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use spoolframe_hls_bridge::{
-    Bridge, Chunk, Error as BridgeError, FileRead, Kind, ManifestKind, Segment, Source, Stream,
-    Subtitle,
+    Bridge, Chunk, Error as BridgeError, FileRead, Kind, ManifestKind, Segment, ServeLimits,
+    Source, Stream, Subtitle,
 };
 use spoolframe_protocol::experimental::HttpPlaybackRefusal;
 use spoolframe_protocol::{Error, MediaRead, PlaybackHandle, PlaybackPlan, SessionId};
@@ -239,7 +239,11 @@ impl HttpPlayback {
             tasks: parking_lot::Mutex::default(),
         });
         let bridge = this.bridge.clone();
-        let serving = tokio::spawn(async move { bridge.serve(listener).await });
+        let limits = ServeLimits::exposed(settings.max_connections, settings.header_timeout);
+        let serving = tokio::spawn(async move {
+            bridge.serve_with(listener, limits).await;
+            tracing::error!(%addr, "HTTP playback stopped listening");
+        });
         let every = (settings.idle / 4).clamp(Duration::from_secs(1), Duration::from_secs(30));
         let weak = Arc::downgrade(&this);
         let sweeping = tokio::spawn(async move {

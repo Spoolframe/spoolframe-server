@@ -5,6 +5,7 @@
 
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -13,10 +14,12 @@ use http_body_util::{BodyExt, Empty, Full, StreamBody};
 use hyper::body::Frame;
 use hyper::header::{ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 
 use crate::bridge::{Bridge, Kind, Stream};
+use crate::limits::{AcceptFailures, PerAddress, SendIdle, ServeLimits};
 use crate::resource::{note, number, READ, SEGMENT_DEADLINE, SEGMENT_MAX, SEGMENT_RESTARTS};
 use crate::source::{FileRead, Segment, Source};
 use crate::Error;
@@ -26,34 +29,86 @@ use crate::Error;
 /// as the SDK reads it.
 pub type Body = UnsyncBoxBody<Bytes, std::io::Error>;
 
-pub(crate) async fn accept<S: Source>(bridge: Bridge<S>, listener: TcpListener) {
-    // Failing again and again, the socket is gone (taken back while the app
-    // was suspended): end, and the next `base` makes another.
-    let mut failures = 0;
+pub(crate) async fn accept<S: Source>(bridge: Bridge<S>, listener: TcpListener, limits: ServeLimits) {
+    let permits = limits.max_connections.map(|most| Arc::new(Semaphore::new(most.get())));
+    let per_address = limits.max_per_address.map(PerAddress::new);
+    // Failing again and again with the default limits, the socket is gone
+    // (taken back while the app was suspended): end, and the next `base`
+    // makes another.
+    let mut failures = AcceptFailures::new(limits.on_accept_error);
     loop {
+        // Past the cap, the next connection waits in the backlog, not here.
+        let permit = match &permits {
+            Some(permits) => Some(permits.clone().acquire_owned().await.expect("never closed")),
+            None => None,
+        };
         match listener.accept().await {
-            Ok((socket, _)) => {
-                failures = 0;
+            Ok((socket, peer)) => {
+                failures.reset();
+                // One address past its share is closed now, and gives its
+                // place in the cap straight back.
+                let slot = match &per_address {
+                    Some(per_address) => match per_address.admit(peer.ip()) {
+                        Some(slot) => Some(slot),
+                        None => {
+                            tracing::debug!(%peer, "bridge connection closed: its address has its share open");
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
                 let bridge = bridge.clone();
+                let limits = limits.clone();
                 tokio::spawn(async move {
-                    // HTTP/1.1, kept alive as AVPlayer expects.
-                    let served = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(TokioIo::new(socket), hyper::service::service_fn(move |request| answer(bridge.clone(), request)))
-                        .await;
-                    if let Err(e) = served {
-                        tracing::debug!(error = %e, "bridge connection ended");
-                    }
+                    serve_connection(bridge, socket, &limits).await;
+                    drop((permit, slot));
                 });
             }
             Err(e) => {
                 tracing::warn!(error = %e, "bridge accept failed");
-                failures += 1;
-                if failures >= 20 {
-                    return;
+                match failures.next() {
+                    Some(wait) => tokio::time::sleep(wait).await,
+                    None => return,
                 }
-                tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
+    }
+}
+
+/// Answer `socket`'s requests, HTTP/1.1 kept alive as AVPlayer expects,
+/// for as long as `limits` let it stay.
+async fn serve_connection<S: Source>(bridge: Bridge<S>, socket: tokio::net::TcpStream, limits: &ServeLimits) {
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    if let Some(timeout) = limits.header_read_timeout {
+        builder.timer(TokioTimer::new()).header_read_timeout(timeout);
+    }
+    // Whether a whole request head has been read yet.
+    let asked = Arc::new(AtomicBool::new(false));
+    let heard = asked.clone();
+    let service = hyper::service::service_fn(move |request| {
+        heard.store(true, Ordering::Relaxed);
+        answer(bridge.clone(), request)
+    });
+    let socket = SendIdle::new(socket, limits.send_idle_timeout);
+    let connection = builder.serve_connection(TokioIo::new(socket), service);
+    let served = match limits.first_header_timeout {
+        Some(first) => {
+            tokio::pin!(connection);
+            tokio::select! {
+                served = &mut connection => served,
+                () = tokio::time::sleep(first) => {
+                    if !asked.load(Ordering::Relaxed) {
+                        tracing::debug!("bridge connection closed: no request in time");
+                        return;
+                    }
+                    connection.await
+                }
+            }
+        }
+        None => connection.await,
+    };
+    if let Err(e) = served {
+        tracing::debug!(error = %e, "bridge connection ended");
     }
 }
 

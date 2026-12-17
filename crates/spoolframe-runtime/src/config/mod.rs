@@ -588,6 +588,7 @@ impl HttpPlaybackConfig {
             listen,
             address,
             idle: crate::http_playback::IDLE,
+            ..Default::default()
         })
     }
 }

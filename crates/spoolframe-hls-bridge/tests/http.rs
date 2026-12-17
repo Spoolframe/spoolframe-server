@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -15,9 +16,10 @@ use hyper::{HeaderMap, Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use parking_lot::Mutex;
 use spoolframe_hls_bridge::{
-    Bridge, Chunk, Error, Kind, ManifestKind, MenuEntry, SEGMENT_MAX, Segment, Source, Stream,
-    Subtitle,
+    Bridge, Chunk, Error, Kind, ManifestKind, MenuEntry, SEGMENT_MAX, Segment, ServeLimits, Source,
+    Stream, Subtitle,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
@@ -1026,4 +1028,211 @@ async fn the_request_hook_hears_each_served_token_before_its_answer() {
     get(addr, &format!("/{token}/nothing-here")).await;
     get(addr, "/0123456789abcdef/media.m3u8").await;
     assert_eq!(*heard.lock(), vec![token.clone(), token]);
+}
+
+/// A bridge on 127.0.0.1 serving as `limits` say, and its address.
+async fn bridge_with(limits: ServeLimits) -> (Bridge<Src>, SocketAddr) {
+    let bridge = Bridge::new();
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("binds loopback");
+    let addr = listener.local_addr().expect("bound");
+    let serving = bridge.clone();
+    tokio::spawn(async move { serving.serve_with(listener, limits).await });
+    (bridge, addr)
+}
+
+/// Whether the bridge closes `socket` within `within`: an end of stream
+/// or a reset, after any answer it sends first.
+async fn closed_within(socket: &mut TcpStream, within: Duration) -> bool {
+    let mut buf = [0u8; 4096];
+    let read_to_end = async {
+        loop {
+            match socket.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    };
+    tokio::time::timeout(within, read_to_end).await.is_ok()
+}
+
+fn timed(header_read_timeout: Duration) -> ServeLimits {
+    let mut limits = ServeLimits::default();
+    limits.header_read_timeout = Some(header_read_timeout);
+    limits
+}
+
+#[tokio::test]
+async fn a_connection_that_sends_half_a_head_is_closed_after_the_header_timeout() {
+    let (_bridge, addr) = bridge_with(timed(Duration::from_millis(200))).await;
+    let mut socket = TcpStream::connect(addr).await.expect("connects");
+    socket
+        .write_all(b"GET /x HTTP/1.1\r\n")
+        .await
+        .expect("writes");
+    assert!(closed_within(&mut socket, Duration::from_secs(2)).await);
+}
+
+#[tokio::test]
+async fn an_idle_kept_alive_connection_is_closed_after_the_header_timeout() {
+    let (_bridge, addr) = bridge_with(timed(Duration::from_millis(200))).await;
+    let mut socket = TcpStream::connect(addr).await.expect("connects");
+    socket
+        .write_all(format!("GET /nothing/here HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes())
+        .await
+        .expect("writes");
+    let mut head = [0u8; 12];
+    socket.read_exact(&mut head).await.expect("an answer");
+    assert_eq!(&head, b"HTTP/1.1 404");
+    assert!(closed_within(&mut socket, Duration::from_secs(2)).await);
+}
+
+#[tokio::test]
+async fn serve_keeps_a_quiet_connection_open() {
+    let (_bridge, addr) = bridge().await;
+    let mut socket = TcpStream::connect(addr).await.expect("connects");
+    socket
+        .write_all(b"GET /x HTTP/1.1\r\n")
+        .await
+        .expect("writes");
+    assert!(!closed_within(&mut socket, Duration::from_millis(500)).await);
+}
+
+#[tokio::test]
+async fn past_the_cap_the_next_connection_waits_for_one_to_close() {
+    let mut limits = ServeLimits::default();
+    limits.max_connections = Some(NonZeroUsize::new(1).expect("one"));
+    let (bridge, addr) = bridge_with(limits).await;
+    let source = Src::new(b"");
+    source.playlist(ManifestKind::Media, 0, "#EXTM3U\n");
+    let token = hls(&bridge, &source);
+    let first = TcpStream::connect(addr).await.expect("connects");
+    // Let the bridge take the first before the second asks.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let path = format!("/{token}/media.m3u8");
+    let second = tokio::spawn(async move { get(addr, &path).await.status });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!second.is_finished(), "answered past the cap");
+    drop(first);
+    let status = tokio::time::timeout(Duration::from_secs(2), second)
+        .await
+        .expect("answered once the first closed")
+        .expect("no panic");
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// Limits with only `set` changed from the loopback defaults.
+fn limits(set: impl FnOnce(&mut ServeLimits)) -> ServeLimits {
+    let mut limits = ServeLimits::default();
+    set(&mut limits);
+    limits
+}
+
+#[tokio::test]
+async fn a_connection_is_given_less_time_for_its_first_request_than_between_requests() {
+    let (_bridge, addr) = bridge_with(limits(|l| {
+        l.header_read_timeout = Some(Duration::from_secs(30));
+        l.first_header_timeout = Some(Duration::from_millis(200));
+    }))
+    .await;
+    let mut silent = TcpStream::connect(addr).await.expect("connects");
+    assert!(closed_within(&mut silent, Duration::from_secs(2)).await);
+
+    let mut asked = TcpStream::connect(addr).await.expect("connects");
+    asked
+        .write_all(format!("GET /nothing/here HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes())
+        .await
+        .expect("writes");
+    let mut head = [0u8; 12];
+    asked.read_exact(&mut head).await.expect("an answer");
+    assert_eq!(&head, b"HTTP/1.1 404");
+    assert!(!closed_within(&mut asked, Duration::from_millis(600)).await);
+}
+
+#[tokio::test]
+async fn one_address_past_its_share_is_closed_and_others_are_still_answered() {
+    let (_bridge, addr) = bridge_with(limits(|l| {
+        l.max_per_address = Some(NonZeroUsize::new(1).expect("one"));
+    }))
+    .await;
+    let first = TcpStream::connect(addr).await.expect("connects");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut second = TcpStream::connect(addr).await.expect("connects");
+    assert!(closed_within(&mut second, Duration::from_secs(2)).await);
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let answered = tokio::time::timeout(Duration::from_secs(2), get(addr, "/nothing/here"))
+        .await
+        .expect("answered once the first closed");
+    assert_eq!(answered.status, StatusCode::NOT_FOUND);
+}
+
+/// A connection to `addr` that takes little at a time: its receive
+/// buffer is small, so what it does not read soon stops the sender.
+async fn narrow(addr: SocketAddr) -> TcpStream {
+    let socket = tokio::net::TcpSocket::new_v4().expect("a socket");
+    socket
+        .set_recv_buffer_size(16 * 1024)
+        .expect("a buffer size");
+    socket.connect(addr).await.expect("connects")
+}
+
+#[tokio::test]
+async fn an_answer_that_stops_moving_frees_its_connection_s_place() {
+    let (bridge, addr) = bridge_with(limits(|l| {
+        l.max_connections = Some(NonZeroUsize::new(1).expect("one"));
+        l.send_idle_timeout = Some(Duration::from_millis(300));
+    }))
+    .await;
+    let file = vec![7u8; 32 << 20];
+    let token = direct(&bridge, &file);
+    let mut unread = narrow(addr).await;
+    unread
+        .write_all(format!("GET /{token}/file HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes())
+        .await
+        .expect("writes");
+    // Nothing read: the answer stops once the buffers are full.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let answered = tokio::time::timeout(Duration::from_secs(3), get(addr, "/nothing/here"))
+        .await
+        .expect("answered once the stopped one closed");
+    assert_eq!(answered.status, StatusCode::NOT_FOUND);
+    drop(unread);
+}
+
+#[tokio::test]
+async fn an_answer_read_slowly_but_steadily_is_sent_whole() {
+    let (bridge, addr) = bridge_with(limits(|l| {
+        l.send_idle_timeout = Some(Duration::from_millis(300));
+    }))
+    .await;
+    let file = vec![7u8; 8 << 20];
+    let token = direct(&bridge, &file);
+    let mut slow = narrow(addr).await;
+    slow.write_all(
+        format!("GET /{token}/file HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    )
+    .await
+    .expect("writes");
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0usize;
+    let mut since_pause = 0usize;
+    loop {
+        match slow.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                since_pause += n;
+            }
+            Err(e) => panic!("cut off after {total} bytes: {e}"),
+        }
+        // Pauses shorter than the limit, over far longer than it in all.
+        if since_pause >= 512 * 1024 {
+            since_pause = 0;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    assert!(total > file.len(), "the head and the whole file: {total}");
 }

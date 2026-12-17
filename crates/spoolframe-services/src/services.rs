@@ -3,6 +3,7 @@
 //! interfaces of the front ends one handler reaches another through.
 
 use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -134,6 +135,12 @@ pub struct HttpPlaybackSettings {
     pub address: Option<String>,
     /// How long a token lives with no request.
     pub idle: Duration,
+    /// At most this many connections open on the port at once. Not read
+    /// from the config: tests lower it.
+    pub max_connections: NonZeroUsize,
+    /// How long the port waits for a connection's next request head. Not
+    /// read from the config: tests shorten it.
+    pub header_timeout: Duration,
 }
 
 impl Default for HttpPlaybackSettings {
@@ -142,6 +149,11 @@ impl Default for HttpPlaybackSettings {
             listen: None,
             address: None,
             idle: crate::playback::IDLE,
+            // A TV or a phone holds a handful.
+            max_connections: NonZeroUsize::new(256).expect("not zero"),
+            // Longer than a playing player waits between segments; a
+            // paused one's connection is closed, and it opens another.
+            header_timeout: Duration::from_secs(30),
         }
     }
 }
