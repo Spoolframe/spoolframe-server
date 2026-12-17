@@ -15,8 +15,8 @@ path = "src/main.rs"
 
 [features]
 # Carry the web UI (P3-01): the `dx bundle` output at SPOOLFRAME_WEB_DIST,
-# as `nix build` makes it.
-embed-web = ["dep:rust-embed"]
+# as `nix build` makes it. The web UI's files are the runtime's (RFC-016).
+embed-web = ["spoolframe-runtime/embed-web"]
 # The stand-ins in `test_support` (a fake catalog, a stand-in ffprobe), and
 # the helpers modules' unit tests share (`store::test_helpers` and the like),
 # for the integration tests: only the crate's own dev-dependency below turns
@@ -32,102 +32,69 @@ test-support = [
   "spoolframe-peering/test-support",
   "spoolframe-services/test-support",
   "spoolframe-alpn-client1/test-support",
+  "spoolframe-http-playback/test-support",
+  "spoolframe-runtime/test-support",
 ]
 
 [dependencies]
 snmalloc-rs.workspace = true
-rust-embed = { workspace = true, optional = true, features = ["mime-guess"] }
-async-trait = { workspace = true }
-axum = { workspace = true }
-# A debug build's proxy to `dx serve` (web/dev_server.rs); unused in release.
-hyper = { workspace = true }
-hyper-util = { workspace = true }
-reqwest = { workspace = true }
-# Installs aws-lc-rs as the process's TLS provider at start.
-rustls = { workspace = true }
 anyhow = { workspace = true }
-argon2 = { workspace = true }
-# A backup's sealing (RFC-012): AES-256-GCM-SIV in chunks.
-aws-lc-rs = { workspace = true }
-# The identity key's recovery phrase (RFC-012): 24 BIP-39 words.
-bip39 = { workspace = true }
-# A backup file: a zip around the sealed part, and the zip inside it.
-zip = { workspace = true }
-# Clears a backup's key, password and phrase once used.
-zeroize = { workspace = true }
-blake3 = { workspace = true }
-# PKCE's S256 (PX-42): SHA-256, as RFC 7636 specifies.
-sha2 = { workspace = true }
-# Salts, nonces, tokens and keys: the OS's random bytes.
-getrandom = { workspace = true }
 clap = { workspace = true }
-image = { workspace = true }
 jsonrpsee = { workspace = true, features = ["server", "ws-client"] }
-rmcp = { workspace = true }
-rpassword = { workspace = true }
-spoolframe-admin-api = { workspace = true, features = ["server", "client"] }
-tower = { workspace = true }
 libc = { workspace = true }
-serde = { workspace = true }
+reqwest = { workspace = true }
+rpassword = { workspace = true }
 serde_json = { workspace = true }
+spoolframe-admin-api = { workspace = true, features = ["server", "client"] }
 spoolframe-catalog = { workspace = true }
-# The lowest layer of the server's crates (RFC-016): the store, keys,
-# files, the clock, admission and the network's facts.
+# The server's crates (RFC-016), lowest first: the kernel (the store, keys,
+# files, the clock, admission and the network's facts), sign-ins, the
+# library, video on demand, assets and downloads, paired servers, the
+# use-case layer, the two handlers (client/1 and HTTP playback) and the
+# runtime that wires them. The binary names each, and this crate's library
+# re-exports them under their old paths for tests/it.
 spoolframe-kernel = { workspace = true }
-# The sign-in layer above it (RFC-016): sessions, passkeys, OAuth, invites.
 spoolframe-session = { workspace = true }
-# The library layer above that (RFC-016): the catalog, playlists, watch
-# state, search, the Plex sync and subtitle downloads.
 spoolframe-library = { workspace = true }
-# The video-on-demand layer above that (RFC-016): playbacks, encoding,
-# optimized copies, subtitles and the work made ahead of time.
 spoolframe-vod = { workspace = true }
-# The assets and downloads layer above that (RFC-016): artwork, faces,
-# previews, the hybrid cache and downloads.
 spoolframe-bulk = { workspace = true }
-# The paired servers' layer above that (RFC-016): the federation and
-# relay access.
 spoolframe-peering = { workspace = true }
-# The use-case layer above that (RFC-016): Services, the contexts,
-# retry deduplication, metrics, telemetry and the uplink.
 spoolframe-services = { workspace = true }
-# The client/1 handler above that (RFC-016): connections, the events
-# stream and the protocol's features.
 spoolframe-alpn-client1 = { workspace = true }
-# The federation/1 handler and pairing (P8-01), over this crate's store.
-spoolframe-federation = { workspace = true }
+spoolframe-http-playback = { workspace = true }
+spoolframe-runtime = { workspace = true }
 spoolframe-media = { workspace = true }
 spoolframe-plex = { workspace = true }
 spoolframe-protocol = { workspace = true }
-# The HTTP playback port (PX-49): the bridge the apps use, without its
-# `sdk` feature, so the server never builds the client SDK.
-spoolframe-hls-bridge = { workspace = true, features = ["http"] }
-# `unstable-net-report`: the net report, for whether the NAT maps ports
-# per destination (`spoolframe_nat_mapping_varies`). Only exports types;
-# outside iroh's semver, so an iroh bump may need a change there.
-iroh = { workspace = true, features = ["unstable-net-report"] }
-# A relay of the operator's own (P6-04), and the relay the relayed
-# connection tests run on loopback (P6-03).
-iroh-relay = { version = "1.5", default-features = false, features = ["server"] }
-# noq's congestion controllers (network.congestion_control); iroh re-exports
-# only the trait, not Cubic or BBR.
-noq-proto = { version = "1.5", default-features = false }
-# The path events of a connection, followed for the log.
-futures-util = { workspace = true }
-iroh-mdns-address-lookup = { workspace = true }
 spoolframe-types = { workspace = true }
-spoolframe-policy = { workspace = true }
-sqlx = { workspace = true }
-thiserror = { workspace = true }
+tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-parking_lot = { workspace = true }
-bytes = { workspace = true }
-tokio = { workspace = true }
-uclicious = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
+# What tests/it names of the runtime's own dependencies, since the modules
+# it tests moved there (RFC-016 step 26).
+async-trait = { workspace = true }
+axum = { workspace = true }
+bip39 = { workspace = true }
+blake3 = { workspace = true }
+futures-util = { workspace = true }
+getrandom = { workspace = true }
+image = { workspace = true }
+iroh = { workspace = true, features = ["unstable-net-report"] }
+iroh-mdns-address-lookup = { workspace = true }
+# The relay the relayed connection tests run on loopback (P6-03).
+iroh-relay = { version = "1.5", default-features = false, features = ["server"] }
+parking_lot = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+sha2 = { workspace = true }
+spoolframe-federation = { workspace = true }
+spoolframe-policy = { workspace = true }
+sqlx = { workspace = true }
+zeroize = { workspace = true }
+zip = { workspace = true }
 # The ids of the MCP tests' stand-in users.
 uuid = { workspace = true }
 # The passkey tests' encodings (tests/it/app_passkeys.rs).

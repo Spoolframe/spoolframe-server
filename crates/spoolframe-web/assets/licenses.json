@@ -7540,6 +7540,21 @@
 ],
 "group": "spoolframe",
 "license": "AGPL-3.0-or-later",
+"name": "spoolframe-http-playback",
+"ships": [
+"server"
+],
+"texts": {
+"AGPL-3.0-or-later": 149
+},
+"version": "0.22.0"
+},
+{
+"copyright": [
+"Copyright (c) Andrey Cherkashin"
+],
+"group": "spoolframe",
+"license": "AGPL-3.0-or-later",
 "name": "spoolframe-kernel",
 "ships": [
 "server"
@@ -7653,6 +7668,21 @@
 "texts": {
 "Apache-2.0": 28,
 "MIT": 150
+},
+"version": "0.22.0"
+},
+{
+"copyright": [
+"Copyright (c) Andrey Cherkashin"
+],
+"group": "spoolframe",
+"license": "AGPL-3.0-or-later",
+"name": "spoolframe-runtime",
+"ships": [
+"server"
+],
+"texts": {
+"AGPL-3.0-or-later": 149
 },
 "version": "0.22.0"
 },

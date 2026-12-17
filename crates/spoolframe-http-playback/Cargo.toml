@@ -1,0 +1,36 @@
+[package]
+name = "spoolframe-http-playback"
+description = "The Spoolframe server's HTTP playback port: a playback's HLS, or its file, over plain HTTP, for an AirPlay receiver."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "AGPL-3.0-or-later"
+publish = false
+
+[features]
+# The stand-ins of the layers below, for the integration tests: only
+# dev-dependencies turn it on, through `spoolframe-server/test-support`,
+# never a release build.
+test-support = ["spoolframe-services/test-support"]
+
+[dependencies]
+bytes = { workspace = true }
+futures-util = { workspace = true }
+libc = { workspace = true }
+parking_lot = { workspace = true }
+# The bridge the apps use, without its `sdk` feature, so the server never
+# builds the client SDK.
+spoolframe-hls-bridge = { workspace = true, features = ["http"] }
+spoolframe-protocol = { workspace = true }
+spoolframe-types = { workspace = true }
+# The layers below (RFC-016): each re-exports nothing of the one under it,
+# so each is named.
+spoolframe-kernel = { workspace = true }
+spoolframe-peering = { workspace = true }
+spoolframe-services = { workspace = true }
+spoolframe-session = { workspace = true }
+spoolframe-vod = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

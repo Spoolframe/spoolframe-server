@@ -13,7 +13,7 @@
 
 pub mod layers;
 pub mod schema;
-pub use crate::secrets;
+pub use spoolframe_kernel::secrets;
 pub mod settings;
 pub mod tree;
 
@@ -640,7 +640,7 @@ pub struct ExperimentalConfig {
     /// start: the endpoint's ALPNs are fixed when it binds.
     #[ucl(default)]
     pub federation: Option<bool>,
-    /// Backdrops are scanned for faces ([`crate::faces`]), and an app that
+    /// Backdrops are scanned for faces ([`spoolframe_bulk::faces`]), and an app that
     /// names `smart-crop` is told where they are. Off if left out: no scan
     /// and no sweep, and nothing changes on the wire. Read at start.
     #[ucl(default)]

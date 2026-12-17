@@ -175,7 +175,7 @@ in {
 
   # The web UI's dev loop (`devenv up`): a debug server without
   # `embed-web` takes every page from dx serve on 127.0.0.1:8080 (the port
-  # crates/spoolframe-server/src/web/dev_server.rs names) and tunnels its
+  # crates/spoolframe-runtime/src/web/dev_server.rs names) and tunnels its
   # hot-reload socket, so the browser only ever opens the admin listener.
   # Tailwind runs beside it: dx does not build the stylesheet.
   processes = {
@@ -336,7 +336,7 @@ in {
           dx bundle --package spoolframe-web --platform web --release --profile wasm-release
         # rust-embed reads the bundle at compile time and cargo does not see
         # it change: without this, a web-only change embeds the old pages.
-        touch crates/spoolframe-server/src/web.rs
+        touch crates/spoolframe-runtime/src/web.rs
         SPOOLFRAME_WEB_DIST="$PWD/target/dx/spoolframe-web/release/web/public" \
           cargo build --release -p spoolframe-server --features embed-web
       '';

@@ -1,0 +1,106 @@
+[package]
+name = "spoolframe-runtime"
+description = "The Spoolframe server's runtime: configuration, the admin API, MCP, backups, logs, the network endpoint, the own relay, the web UI's files and reloads."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "AGPL-3.0-or-later"
+publish = false
+
+[features]
+# Carry the web UI (P3-01): the `dx bundle` output at SPOOLFRAME_WEB_DIST,
+# as `nix build` makes it. spoolframe-server's `embed-web` turns it on.
+embed-web = ["dep:rust-embed"]
+# The stand-ins of the layers below (the library's test_support, the
+# store's test helpers) the integration tests share with this crate's own:
+# only dev-dependencies turn it on, through `spoolframe-server/test-support`,
+# never a release build.
+test-support = [
+  "spoolframe-alpn-client1/test-support",
+  "spoolframe-http-playback/test-support",
+]
+
+[dependencies]
+rust-embed = { workspace = true, optional = true, features = ["mime-guess"] }
+anyhow = { workspace = true }
+argon2 = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+# A debug build's proxy to `dx serve` (web/dev_server.rs); unused in release.
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+reqwest = { workspace = true }
+# Installs aws-lc-rs as the process's TLS provider at start.
+rustls = { workspace = true }
+# A backup's sealing (RFC-012): AES-256-GCM-SIV in chunks.
+aws-lc-rs = { workspace = true }
+# The identity key's recovery phrase (RFC-012): 24 BIP-39 words.
+bip39 = { workspace = true }
+# A backup file: a zip around the sealed part, and the zip inside it.
+zip = { workspace = true }
+# Clears a backup's key, password and phrase once used.
+zeroize = { workspace = true }
+blake3 = { workspace = true }
+# PKCE's S256 (PX-42): SHA-256, as RFC 7636 specifies.
+sha2 = { workspace = true }
+# Salts, nonces, tokens and keys: the OS's random bytes.
+getrandom = { workspace = true }
+image = { workspace = true }
+jsonrpsee = { workspace = true, features = ["server", "ws-client"] }
+rmcp = { workspace = true }
+rpassword = { workspace = true }
+spoolframe-admin-api = { workspace = true, features = ["server", "client"] }
+tower = { workspace = true }
+libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+spoolframe-catalog = { workspace = true }
+# The layers below (RFC-016): each re-exports nothing of the one under it,
+# so each is named.
+spoolframe-kernel = { workspace = true }
+spoolframe-session = { workspace = true }
+spoolframe-library = { workspace = true }
+spoolframe-vod = { workspace = true }
+spoolframe-bulk = { workspace = true }
+spoolframe-peering = { workspace = true }
+spoolframe-services = { workspace = true }
+# The two handlers the endpoint serves: client/1 and HTTP playback.
+spoolframe-alpn-client1 = { workspace = true }
+spoolframe-http-playback = { workspace = true }
+# The federation/1 handler and pairing (P8-01), over the kernel's store.
+spoolframe-federation = { workspace = true }
+spoolframe-media = { workspace = true }
+spoolframe-plex = { workspace = true }
+spoolframe-protocol = { workspace = true }
+# `unstable-net-report`: the net report, for whether the NAT maps ports
+# per destination (`spoolframe_nat_mapping_varies`). Only exports types;
+# outside iroh's semver, so an iroh bump may need a change there.
+iroh = { workspace = true, features = ["unstable-net-report"] }
+# A relay of the operator's own (P6-04), and the relay the relayed
+# connection tests run on loopback (P6-03).
+iroh-relay = { version = "1.5", default-features = false, features = ["server"] }
+# noq's congestion controllers (network.congestion_control); iroh re-exports
+# only the trait, not Cubic or BBR.
+noq-proto = { version = "1.5", default-features = false }
+# The path events of a connection, followed for the log.
+futures-util = { workspace = true }
+iroh-mdns-address-lookup = { workspace = true }
+spoolframe-types = { workspace = true }
+sqlx = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+parking_lot = { workspace = true }
+bytes = { workspace = true }
+tokio = { workspace = true }
+uclicious = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+# Itself, with the stand-ins its unit tests share with the crates below.
+spoolframe-runtime = { path = ".", features = ["test-support"] }
+# The ids of the MCP tests' stand-in users.
+uuid = { workspace = true }
+spoolframe-test-dir = { workspace = true }

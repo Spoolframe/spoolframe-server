@@ -4,9 +4,9 @@
 //! AGPL-3.0-or-later. Clients reach it only over the protocol; they never
 //! link this crate.
 
-// The server's crates (RFC-016 steps 10-15): their modules keep the
-// `crate::` and `spoolframe_server::` paths they had here, for the modules
-// still in this crate and for tests/it, through these re-exports.
+// The server's crates (RFC-016 steps 10-26): their modules keep the
+// `spoolframe_server::` paths they had here, for the binary and for
+// tests/it, through these re-exports.
 
 // The kernel (step 10).
 pub use spoolframe_kernel::{
@@ -29,8 +29,7 @@ pub use spoolframe_library::{
     sharing, shows, subdl, subtitle_downloads, subtitle_sync, tracks, watch,
 };
 
-// The vod layer (step 13); reads privately, as it was private.
-use spoolframe_vod::reads;
+// The vod layer (step 13).
 pub use spoolframe_vod::{
     ahead, encode, index_ahead, ocr_ahead, optimized, planner, playback, subtitle_ahead, subtitles,
     transcode, warm_up,
@@ -42,8 +41,7 @@ pub use spoolframe_bulk::{artwork, downloads, faces, hybrid, previews};
 // The paired servers' layer (step 15).
 pub use spoolframe_peering::{federation, relay_access};
 
-// The use-case layer (step 17); operations privately, as it was private.
-use spoolframe_services::operations;
+// The use-case layer (step 17).
 pub use spoolframe_services::{gpu_status, metrics, playback_debug, services, telemetry, uplink};
 
 // The client/1 handler (step 25). client is public only for
@@ -53,17 +51,11 @@ pub use spoolframe_services::{gpu_status, metrics, playback_debug, services, tel
 pub use spoolframe_alpn_client1::client;
 pub use spoolframe_alpn_client1::protocol_info;
 
-pub mod admin;
-mod admin_http;
-pub mod backup;
-pub mod config;
-pub mod http_playback;
-pub mod libraries;
-pub mod logs;
-pub mod mcp;
-pub mod network;
-pub mod own_relay;
-pub mod plex_sync_seed;
-pub mod relay_nat;
-pub mod runtime;
-mod web;
+// The HTTP playback port (step 26).
+pub use spoolframe_http_playback::http_playback;
+
+// The runtime (step 26); admin_http and web stay private to it.
+pub use spoolframe_runtime::{
+    admin, backup, config, libraries, logs, mcp, network, own_relay, plex_sync_seed, relay_nat,
+    runtime,
+};

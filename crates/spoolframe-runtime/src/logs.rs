@@ -9,7 +9,7 @@
 //! seconds is what the page's other numbers do too.
 
 use parking_lot::{Condvar, Mutex};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -56,7 +56,9 @@ fn split_crate(key: &str) -> String {
 /// segment names that module whole when the path goes on (`playback::x`),
 /// and begins its name when it does not (`playback`, `play`). A target
 /// named in the code is kept, and repeated too where it begins a module's
-/// name: `spoolframe_server::link` reaches `link_stats` today.
+/// name: `spoolframe_server::link` reaches `link_stats` today. Of repeats
+/// with one target, only those from the longest target as given stay, as
+/// that one decided before.
 pub fn split_targets(filter: &str) -> String {
     // The table is the ratchet's and checked by it, and this crate's
     // tests parse it: it cannot fail to read.
@@ -74,23 +76,28 @@ pub fn split_targets(filter: &str) -> String {
         .into_iter()
         .map(|key| (split_crate(&key), names(&split["crates"][key.as_str()])))
         .collect();
-    let mut directives: Vec<String> = Vec::new();
+    // Each directive with what `EnvFilter` tells it apart by, its target
+    // and spans, and how specific it was: a directive as given more than
+    // any repeat, and a repeat as its target as given was.
+    let mut directives: Vec<(String, String, usize)> = Vec::new();
     for directive in filter.split(',') {
-        directives.push(directive.to_owned());
         let trimmed = directive.trim();
         // The target ends where its spans (`[`) or its level (`=`) begin.
         let end = trimmed.find(['[', '=']).unwrap_or(trimmed.len());
         let (target, rest) = trimmed.split_at(end);
+        let spans = rest.rfind(']').map_or("", |last| &rest[..=last]);
+        directives.push((directive.to_owned(), format!("{target}{spans}"), usize::MAX));
+        let mut repeat = |target: String| {
+            let key = format!("{target}{spans}");
+            directives.push((format!("{target}{rest}"), key, end));
+        };
         // A target is a prefix to `EnvFilter`: `spoolframe_serv` reached
         // every line of the server's as `spoolframe_server` did, so it is
         // repeated for each crate it does not reach as given.
         if !target.is_empty() && "spoolframe_server".starts_with(target) {
-            directives.extend(
-                crates
-                    .iter()
-                    .filter(|(c, _)| !c.starts_with(target))
-                    .map(|(c, _)| format!("{c}{rest}")),
-            );
+            for (c, _) in crates.iter().filter(|(c, _)| !c.starts_with(target)) {
+                repeat(c.clone());
+            }
         } else if let Some(path) = target.strip_prefix("spoolframe_server::") {
             let reaches: &dyn Fn(&str) -> bool = match path.split_once("::") {
                 Some((first, _)) => &move |module: &str| module == first,
@@ -98,12 +105,27 @@ pub fn split_targets(filter: &str) -> String {
             };
             for (owner, modules) in &crates {
                 if modules.iter().any(|m| reaches(m)) {
-                    directives.push(format!("{owner}::{path}{rest}"));
+                    repeat(format!("{owner}::{path}"));
                 }
             }
         }
     }
-    directives.join(",")
+    // Two repeats with one target are one directive to `EnvFilter`, and the
+    // later wins; as given, the longer target won, whatever the order
+    // (`spoolframe_server=debug,spoolframe_serv=off`). So only the most
+    // specific of those with one target and spans stays; of equals, every
+    // one, for `EnvFilter` to decide as it did.
+    let mut most: HashMap<&str, usize> = HashMap::new();
+    for (_, key, specific) in &directives {
+        let at = most.entry(key.as_str()).or_default();
+        *at = (*at).max(*specific);
+    }
+    directives
+        .iter()
+        .filter(|(_, key, specific)| most[key.as_str()] == *specific)
+        .map(|(directive, _, _)| directive.as_str())
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Whether stderr's lines are coloured: only at a terminal. Under systemd
@@ -422,14 +444,16 @@ mod tests {
     /// servers' layer's (`spoolframe_peering::relay_access`, an invite's
     /// lookup failing, which `spoolframe_session::invites` logs first), the
     /// use-case layer's (`spoolframe_services::metrics`, the NAT's mapping
-    /// found to vary) and this crate's. None is an ERROR, so a bare `error`
+    /// found to vary), and at the targets of the two handlers' modules
+    /// ([`CLIENT`], [`HTTP_PLAYBACK`], read from their types) and of the
+    /// runtime (this test's own). None is an ERROR, so a bare `error`
     /// passes none of them.
     #[expect(
         clippy::disallowed_methods,
         reason = "test code: a plain test thread, no async worker to block"
     )]
     fn targets_passed(filter: &str) -> Vec<String> {
-        let ring = Arc::new(LogRing::new(10));
+        let ring = Arc::new(LogRing::new(20));
         let subscriber = tracing_subscriber::registry()
             .with(tracing_subscriber::EnvFilter::try_new(filter).unwrap())
             .with(RingLayer(ring.clone()));
@@ -487,7 +511,9 @@ mod tests {
                 .unwrap();
             runtime.block_on(access.tier(&device.to_string(), Some(&invite)));
             crate::metrics::Metrics::default().nat_mapping_varies(Some(true));
-            tracing::info!("a line of the server crate's");
+            tracing::info!(target: CLIENT, "a line of the client/1 handler's");
+            tracing::info!(target: HTTP_PLAYBACK, "a line of the HTTP playback port's");
+            tracing::info!("a line of the runtime's");
             previews
         });
         runtime.block_on(previews.close());
@@ -525,11 +551,13 @@ mod tests {
                 "spoolframe_session::invites",
                 "spoolframe_peering::relay_access",
                 "spoolframe_services::metrics",
-                "spoolframe_server::logs::tests"
+                CLIENT,
+                HTTP_PLAYBACK,
+                "spoolframe_runtime::logs::tests"
             ]
         );
         let unexpanded = targets_passed("error,spoolframe_server=info");
-        assert_eq!(unexpanded, ["spoolframe_server::logs::tests"]);
+        assert_eq!(unexpanded, Vec::<String>::new());
         // A part of the name reached every line of the server's, and does
         // still.
         let abbreviated = targets_passed(&split_targets("error,spoolframe_serv=info"));
@@ -561,6 +589,89 @@ mod tests {
             split_targets("spoolframe_server::playback::x=debug"),
             "spoolframe_server::playback::x=debug,spoolframe_vod::playback::x=debug"
         );
+    }
+
+    /// The module of `T`, which is the target `tracing` gives a line logged
+    /// there: read from the code, not written out.
+    fn module_of<T>() -> &'static str {
+        std::any::type_name::<T>().rsplit_once("::").unwrap().0
+    }
+
+    /// The targets of the client/1 handler's lines, the HTTP playback
+    /// port's and the runtime's logs': written out, as `tracing` takes only
+    /// a constant, and checked against the code by
+    /// [`a_module_directive_reaches_the_crate_the_module_moved_to`].
+    const CLIENT: &str = "spoolframe_alpn_client1::client";
+    const HTTP_PLAYBACK: &str = "spoolframe_http_playback::http_playback";
+    const RUNTIME_LOGS: &str = "spoolframe_runtime::logs";
+
+    /// The texts of the lines `filter` lets through, of a DEBUG line at
+    /// each of [`CLIENT`], [`HTTP_PLAYBACK`] and [`RUNTIME_LOGS`].
+    fn moved_lines_passed(filter: &str) -> Vec<String> {
+        let ring = Arc::new(LogRing::new(10));
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_subscriber::EnvFilter::try_new(filter).unwrap())
+            .with(RingLayer(ring.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!(target: CLIENT, "client");
+            tracing::debug!(target: HTTP_PLAYBACK, "http playback");
+            tracing::debug!(target: RUNTIME_LOGS, "runtime logs");
+        });
+        ring.page(&LogQuery::default())
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect()
+    }
+
+    /// The modules cut in steps 25 and 26 keep their names inside their
+    /// crates (the HTTP playback port's is
+    /// `spoolframe_http_playback::http_playback`, not the crate's root), so
+    /// `spoolframe_server::<module>` still reaches their lines, and the
+    /// directive as given reaches none of them.
+    #[test]
+    fn a_module_directive_reaches_the_crate_the_module_moved_to() {
+        assert_eq!(module_of::<crate::client::ClientProtocol>(), CLIENT);
+        assert_eq!(
+            module_of::<crate::http_playback::HttpPlayback>(),
+            HTTP_PLAYBACK
+        );
+        assert_eq!(module_of::<OffThread>(), RUNTIME_LOGS);
+        let given = "info,spoolframe_server::http_playback=debug,spoolframe_server::logs=debug";
+        assert_eq!(
+            moved_lines_passed(&split_targets(given)),
+            ["http playback", "runtime logs"]
+        );
+        assert_eq!(moved_lines_passed(given), Vec::<String>::new());
+    }
+
+    /// Of two directives for the server whose targets overlap, the longer
+    /// one decided for every line of the server's, as `EnvFilter` takes
+    /// the most specific, in whichever order they were given. Both expand
+    /// to the same crate targets, where the later would win: the one from
+    /// the longer target is kept, so the moved lines are decided as before.
+    #[test]
+    fn the_longer_of_two_overlapping_server_targets_wins_in_either_order() {
+        for filter in [
+            "spoolframe_server=debug,spoolframe_serv=off",
+            "spoolframe_serv=off,spoolframe_server=debug",
+        ] {
+            assert_eq!(
+                moved_lines_passed(&split_targets(filter)),
+                ["client", "http playback", "runtime logs"],
+                "{filter}"
+            );
+        }
+        for filter in [
+            "spoolframe_server=off,spoolframe_serv=debug",
+            "spoolframe_serv=debug,spoolframe_server=off",
+        ] {
+            assert_eq!(
+                moved_lines_passed(&split_targets(filter)),
+                Vec::<String>::new(),
+                "{filter}"
+            );
+        }
     }
 
     /// What `tracing` does with the expanded filter: `playback=off` silences

@@ -7564,6 +7564,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "spoolframe-http-playback"
+version = "0.22.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "libc",
+ "parking_lot 0.13.0",
+ "spoolframe-hls-bridge",
+ "spoolframe-kernel",
+ "spoolframe-peering",
+ "spoolframe-protocol",
+ "spoolframe-services",
+ "spoolframe-session",
+ "spoolframe-types",
+ "spoolframe-vod",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "spoolframe-kernel"
 version = "0.22.0"
 dependencies = [
@@ -7797,7 +7817,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "spoolframe-server"
+name = "spoolframe-runtime"
 version = "0.22.0"
 dependencies = [
  "anyhow",
@@ -7805,15 +7825,9 @@ dependencies = [
  "async-trait",
  "aws-lc-rs",
  "axum",
- "base64 0.23.1",
  "bip39",
  "blake3",
  "bytes",
- "cargo_metadata",
- "chrono",
- "clap",
- "ed25519-dalek",
- "encoding_rs",
  "futures-util",
  "getrandom 0.4.4",
  "hyper",
@@ -7824,17 +7838,78 @@ dependencies = [
  "iroh-relay",
  "jsonrpsee",
  "libc",
- "m3u8-rs",
  "noq-proto",
+ "parking_lot 0.13.0",
+ "reqwest 0.13.5",
+ "rmcp",
+ "rpassword",
+ "rust-embed",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "spoolframe-admin-api",
+ "spoolframe-alpn-client1",
+ "spoolframe-bulk",
+ "spoolframe-catalog",
+ "spoolframe-federation",
+ "spoolframe-http-playback",
+ "spoolframe-kernel",
+ "spoolframe-library",
+ "spoolframe-media",
+ "spoolframe-peering",
+ "spoolframe-plex",
+ "spoolframe-protocol",
+ "spoolframe-runtime",
+ "spoolframe-services",
+ "spoolframe-session",
+ "spoolframe-test-dir",
+ "spoolframe-types",
+ "spoolframe-vod",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "uclicious",
+ "url",
+ "uuid",
+ "zeroize",
+ "zip",
+]
+
+[[package]]
+name = "spoolframe-server"
+version = "0.22.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "bip39",
+ "blake3",
+ "cargo_metadata",
+ "chrono",
+ "clap",
+ "ed25519-dalek",
+ "encoding_rs",
+ "futures-util",
+ "getrandom 0.4.4",
+ "image",
+ "iroh",
+ "iroh-mdns-address-lookup",
+ "iroh-relay",
+ "jsonrpsee",
+ "libc",
+ "m3u8-rs",
  "openidconnect",
  "opentelemetry-proto",
  "p256",
  "parking_lot 0.13.0",
  "rcgen",
  "reqwest 0.13.5",
- "rmcp",
  "rpassword",
- "rust-embed",
  "rustls",
  "serde",
  "serde_json",
@@ -7848,6 +7923,7 @@ dependencies = [
  "spoolframe-client-sdk",
  "spoolframe-federation",
  "spoolframe-hls-bridge",
+ "spoolframe-http-playback",
  "spoolframe-kernel",
  "spoolframe-library",
  "spoolframe-media",
@@ -7856,6 +7932,7 @@ dependencies = [
  "spoolframe-policy",
  "spoolframe-probe",
  "spoolframe-protocol",
+ "spoolframe-runtime",
  "spoolframe-server",
  "spoolframe-services",
  "spoolframe-session",
@@ -7864,12 +7941,9 @@ dependencies = [
  "spoolframe-types",
  "spoolframe-vod",
  "sqlx",
- "thiserror 2.0.21",
  "tokio",
- "tower",
  "tracing",
  "tracing-subscriber",
- "uclicious",
  "url",
  "uuid",
  "webauthn-authenticator-rs",
