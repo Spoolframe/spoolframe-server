@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use iroh::EndpointId;
 use spoolframe_protocol::{SeenPath, SessionId};
+use spoolframe_session::connection_id::ConnectionId;
 use spoolframe_types::{ClientCapabilities, LibraryId, Platform};
 
 use crate::principal::{Principal, Who};
@@ -64,11 +65,10 @@ pub struct Caller {
     pub session: SessionId,
     /// The device's endpoint: what a playback is owned by, with the session.
     pub device: EndpointId,
-    /// The connection the request came on, by an id every handler on the
-    /// endpoint shares (client/1: the connection's `stable_id`): not told
-    /// its own change, and the key the uplink and the paired servers' plays
-    /// know a connection by.
-    pub origin: usize,
+    /// The connection the request came on: not told its own change, and
+    /// the key the uplink and the paired servers' plays know a connection
+    /// by. The [`Seat::connection`] of the same connection.
+    pub origin: ConnectionId,
     /// Its profile is not locked on this connection (P2-08), as the
     /// handler's lock check found it when it let the request in: false
     /// only for the few requests a locked profile may make (who it is,
@@ -120,8 +120,8 @@ pub trait Link: Send + Sync {
 
 /// Only for playback starts and controls: what a playback is held by.
 pub struct Seat<'a> {
-    /// The connection's number, never reused: what its playbacks name it
-    /// by (client/1: `ConnectionState.number`, not its `stable_id`).
-    pub connection: u64,
+    /// The connection, by its id: what its playbacks name it by. The
+    /// [`Caller::origin`] of its requests.
+    pub connection: ConnectionId,
     pub link: &'a dyn Link,
 }

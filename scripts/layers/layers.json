@@ -47,6 +47,7 @@
     "session": [
       "app_passkeys",
       "auth",
+      "connection_id",
       "connection_users",
       "device_sign_in",
       "invites",
@@ -124,6 +125,7 @@
     ],
     "alpn-client1": [
       "client",
+      "connection_registry",
       "content_teller",
       "events",
       "protocol_info"

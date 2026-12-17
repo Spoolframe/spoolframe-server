@@ -164,6 +164,12 @@ impl Dialed {
                 dialed.close();
                 Err(DialError::Refused(reason))
             }
+            // It cannot say what this server is to it now: nothing is
+            // concluded of the pair, and it is dialled again later.
+            PeerReply::Unavailable => {
+                dialed.close();
+                Err(DialError::Unavailable)
+            }
             _ => {
                 dialed.close();
                 Err(DialError::OutOfTurn)

@@ -29,6 +29,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::announce::Network;
+use spoolframe_session::connection_id::ConnectionId;
 
 /// `network.uplink`, `network.lan_prefixes` and `network.wan_prefixes`,
 /// checked.
@@ -80,7 +81,7 @@ impl Admission {
     /// ([`Uplink::lifted_onto_lan`]). A move onto the LAN still pending
     /// lets go of it with the rest once it holds, and one called off keeps
     /// it: a brief flap at the start releases nothing.
-    pub fn started(self, handle: &str, connection: usize, lan_held: bool) {
+    pub fn started(self, handle: &str, connection: ConnectionId, lan_held: bool) {
         self.uplink
             .started(handle, self.class, connection, self.share);
         if lan_held {
@@ -237,7 +238,7 @@ pub fn worth_telling(before: Option<u64>, now: Option<u64>) -> bool {
 struct Stream {
     class: Class,
     /// The connection whose events stream it is told on.
-    connection: usize,
+    connection: ConnectionId,
     /// The share it was planned with, or last told.
     told: Option<u64>,
 }
@@ -252,7 +253,7 @@ pub struct Full {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Told {
     pub handle: String,
-    pub connection: usize,
+    pub connection: ConnectionId,
     pub max_bitrate: Option<u64>,
 }
 
@@ -435,7 +436,13 @@ impl Uplink {
 
     /// A WAN playback opened, planned with `share`: the others' shares
     /// are worked out again shortly.
-    pub fn started(&self, handle: &str, class: Class, connection: usize, share: Option<u64>) {
+    pub fn started(
+        &self,
+        handle: &str,
+        class: Class,
+        connection: ConnectionId,
+        share: Option<u64>,
+    ) {
         self.streams.lock().insert(
             handle.to_owned(),
             Stream {
@@ -486,7 +493,7 @@ impl Uplink {
     /// it), and the Apple TV of 0.22 stayed on an encode for that. A
     /// re-plan that comes out the same restarts nothing. The others'
     /// shares are worked out again too.
-    pub fn moved_onto_lan(&self, connection: usize) {
+    pub fn moved_onto_lan(&self, connection: ConnectionId) {
         let moved: Vec<String> = self
             .streams
             .lock()
@@ -525,7 +532,7 @@ impl Uplink {
     /// `max_streams` if need be (they play already), and a lift not told
     /// yet is not told. Each one's share is worked out with the rest, and
     /// told when there is a budget: it holds none now.
-    pub fn moved_off_lan(&self, connection: usize) {
+    pub fn moved_off_lan(&self, connection: ConnectionId) {
         let back: Vec<(String, Stream)> = self
             .on_lan
             .lock()
@@ -741,6 +748,13 @@ pub fn summarize(rates: &[f64]) -> (f64, u64) {
 mod tests {
     use super::*;
 
+    /// Connection `n` of the tests'.
+    fn c(n: usize) -> ConnectionId {
+        static IDS: std::sync::LazyLock<[ConnectionId; 4]> =
+            std::sync::LazyLock::new(|| std::array::from_fn(|_| ConnectionId::next()));
+        IDS[n]
+    }
+
     /// Download reads (P8-07) have a cap of their own, and neither take a
     /// playback's place nor part of the shares.
     #[test]
@@ -764,7 +778,7 @@ mod tests {
             Ok(Some(8_000_000)),
             "the whole budget"
         );
-        uplink.started("play", Class::Guest, 1, Some(8_000_000));
+        uplink.started("play", Class::Guest, c(1), Some(8_000_000));
         assert_eq!(uplink.wan_streams(), 1);
         drop(slots);
         assert!(uplink.reserve_download().is_ok());
@@ -780,9 +794,9 @@ mod tests {
             max_streams: Some(2),
             ..UplinkSettings::default()
         });
-        uplink.started("home", Class::Owner, 1, Some(4_000_000));
-        uplink.started("away", Class::Owner, 2, Some(4_000_000));
-        uplink.moved_onto_lan(1);
+        uplink.started("home", Class::Owner, c(1), Some(4_000_000));
+        uplink.started("away", Class::Owner, c(2), Some(4_000_000));
+        uplink.moved_onto_lan(c(1));
         assert_eq!(uplink.wan_streams(), 1);
         assert_eq!(uplink.share_of("home"), None);
         assert_eq!(
@@ -790,12 +804,12 @@ mod tests {
             vec![
                 Told {
                     handle: "home".into(),
-                    connection: 1,
+                    connection: c(1),
                     max_bitrate: None,
                 },
                 Told {
                     handle: "away".into(),
-                    connection: 2,
+                    connection: c(2),
                     max_bitrate: Some(8_000_000),
                 },
             ]
@@ -813,19 +827,19 @@ mod tests {
             max_streams: Some(1),
             ..UplinkSettings::default()
         });
-        uplink.started("home", Class::Guest, 1, None);
+        uplink.started("home", Class::Guest, c(1), None);
         assert!(uplink.admit(Class::Guest).is_err());
-        uplink.moved_onto_lan(1);
+        uplink.moved_onto_lan(c(1));
         assert!(uplink.admit(Class::Guest).is_ok());
         assert_eq!(
             uplink.rebalance(),
             vec![Told {
                 handle: "home".into(),
-                connection: 1,
+                connection: c(1),
                 max_bitrate: None,
             }]
         );
-        uplink.moved_onto_lan(1);
+        uplink.moved_onto_lan(c(1));
         assert!(uplink.rebalance().is_empty(), "told once");
     }
 
@@ -839,9 +853,9 @@ mod tests {
             budget: Some(8_000_000),
             ..UplinkSettings::default()
         }));
-        uplink.started("first", Class::Owner, 1, Some(8_000_000));
+        uplink.started("first", Class::Owner, c(1), Some(8_000_000));
         let admission = uplink.reserve(Class::Owner).unwrap();
-        admission.started("late", 1, false);
+        admission.started("late", c(1), false);
         assert_eq!(uplink.wan_streams(), 2);
         assert!(
             uplink.rebalance().iter().all(|t| t.max_bitrate.is_some()),
@@ -856,16 +870,16 @@ mod tests {
     #[test]
     fn a_start_after_the_lan_held_lets_go_of_itself_alone() {
         let uplink = Arc::new(Uplink::new(UplinkSettings::default()));
-        uplink.started("other", Class::Owner, 1, None);
+        uplink.started("other", Class::Owner, c(1), None);
         let admission = uplink.reserve(Class::Owner).unwrap();
-        admission.started("late", 1, true);
+        admission.started("late", c(1), true);
         assert_eq!(uplink.wan_streams(), 1);
         assert_eq!(uplink.share_of("other"), None);
         assert_eq!(
             uplink.rebalance(),
             vec![Told {
                 handle: "late".into(),
-                connection: 1,
+                connection: c(1),
                 max_bitrate: None,
             }]
         );
@@ -880,22 +894,22 @@ mod tests {
             budget: Some(8_000_000),
             ..UplinkSettings::default()
         });
-        uplink.started("home", Class::Owner, 1, Some(8_000_000));
-        uplink.moved_onto_lan(1);
+        uplink.started("home", Class::Owner, c(1), Some(8_000_000));
+        uplink.moved_onto_lan(c(1));
         assert_eq!(uplink.wan_streams(), 0);
-        uplink.moved_off_lan(1);
+        uplink.moved_off_lan(c(1));
         assert_eq!(uplink.wan_streams(), 1);
         assert_eq!(uplink.share_of("home"), Some(8_000_000));
         assert_eq!(
             uplink.rebalance(),
             vec![Told {
                 handle: "home".into(),
-                connection: 1,
+                connection: c(1),
                 max_bitrate: Some(8_000_000),
             }]
         );
         // And a later genuine move onto the LAN finds it again.
-        uplink.moved_onto_lan(1);
+        uplink.moved_onto_lan(c(1));
         assert_eq!(uplink.wan_streams(), 0);
         assert_eq!(uplink.rebalance().len(), 1);
     }
@@ -904,10 +918,10 @@ mod tests {
     #[test]
     fn an_ended_play_is_not_counted_again_off_the_lan() {
         let uplink = Uplink::new(UplinkSettings::default());
-        uplink.started("home", Class::Owner, 1, None);
-        uplink.moved_onto_lan(1);
+        uplink.started("home", Class::Owner, c(1), None);
+        uplink.moved_onto_lan(c(1));
         uplink.ended("home");
-        uplink.moved_off_lan(1);
+        uplink.moved_off_lan(c(1));
         assert_eq!(uplink.wan_streams(), 0);
     }
 
@@ -1081,9 +1095,9 @@ mod tests {
     fn a_new_stream_s_share_counts_itself() {
         let up = uplink(20, None);
         assert_eq!(up.admit(Class::Guest), Ok(Some(20 * MBIT)));
-        up.started("samir", Class::Guest, 1, Some(20 * MBIT));
+        up.started("samir", Class::Guest, c(1), Some(20 * MBIT));
         assert_eq!(up.admit(Class::Guest), Ok(Some(10 * MBIT)));
-        up.started("diana", Class::Guest, 2, Some(10 * MBIT));
+        up.started("diana", Class::Guest, c(2), Some(10 * MBIT));
         assert_eq!(up.admit(Class::Owner), Ok(Some(10 * MBIT)));
     }
 
@@ -1092,13 +1106,13 @@ mod tests {
     #[test]
     fn a_reserved_start_holds_its_place_until_it_starts_or_fails() {
         let up = Arc::new(uplink(20, Some(2)));
-        up.started("a", Class::Guest, 1, Some(20 * MBIT));
+        up.started("a", Class::Guest, c(1), Some(20 * MBIT));
         let first = up.reserve(Class::Guest).unwrap();
         assert_eq!(first.share(), Some(10 * MBIT));
         assert!(matches!(up.reserve(Class::Guest), Err(Full { max: 2 })));
         drop(first);
         let again = up.reserve(Class::Guest).unwrap();
-        again.started("b", 2, false);
+        again.started("b", c(2), false);
         assert_eq!(up.wan_streams(), 2);
         assert!(matches!(up.reserve(Class::Guest), Err(Full { max: 2 })));
     }
@@ -1106,7 +1120,7 @@ mod tests {
     #[test]
     fn one_over_max_streams_is_full() {
         let up = uplink(20, Some(1));
-        up.started("a", Class::Guest, 1, Some(20 * MBIT));
+        up.started("a", Class::Guest, c(1), Some(20 * MBIT));
         assert_eq!(up.admit(Class::Guest), Err(Full { max: 1 }));
         up.ended("a");
         assert!(up.admit(Class::Guest).is_ok());
@@ -1116,25 +1130,25 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(unlimited.admit(Class::Guest), Ok(None));
-        unlimited.started("a", Class::Guest, 1, None);
+        unlimited.started("a", Class::Guest, c(1), None);
         assert_eq!(unlimited.admit(Class::Owner), Err(Full { max: 1 }));
     }
 
     #[test]
     fn a_start_tells_the_others_their_smaller_share() {
         let up = uplink(20, None);
-        up.started("samir", Class::Guest, 1, Some(20 * MBIT));
+        up.started("samir", Class::Guest, c(1), Some(20 * MBIT));
         assert!(up.rebalance().is_empty());
-        up.started("diana", Class::Guest, 2, Some(10 * MBIT));
+        up.started("diana", Class::Guest, c(2), Some(10 * MBIT));
         assert_eq!(
             up.rebalance(),
             [Told {
                 handle: "samir".into(),
-                connection: 1,
+                connection: c(1),
                 max_bitrate: Some(10 * MBIT)
             }]
         );
-        up.started("owner", Class::Owner, 3, Some(10 * MBIT));
+        up.started("owner", Class::Owner, c(3), Some(10 * MBIT));
         let mut told = up.rebalance();
         told.sort_by(|a, b| a.handle.cmp(&b.handle));
         assert_eq!(

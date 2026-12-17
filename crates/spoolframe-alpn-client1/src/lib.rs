@@ -25,11 +25,12 @@ use spoolframe_library::{catalog, playlists, sharing, subtitle_sync, tracks, wat
 use spoolframe_peering::federation;
 use spoolframe_services::{metrics, operations, services, telemetry, uplink};
 use spoolframe_session::{
-    auth, connection_users, invites, pairing_relay, passkeys, remote_sessions,
+    auth, connection_id, connection_users, invites, pairing_relay, passkeys, remote_sessions,
 };
 use spoolframe_vod::{playback, wire_errors};
 
 pub mod client;
+mod connection_registry;
 mod content_teller;
 mod events;
 pub mod protocol_info;

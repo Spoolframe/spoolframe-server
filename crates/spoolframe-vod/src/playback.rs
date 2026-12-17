@@ -20,6 +20,7 @@ use crate::meter::Counter;
 use crate::subtitles::TextState;
 pub use crate::watch::Played;
 use crate::watch::{Observer, Started};
+use spoolframe_session::connection_id::ConnectionId;
 
 /// How long a handle lives unused: no reads, and no request naming it (a
 /// paused client's progress report counts). Long enough for a pause: a
@@ -575,8 +576,8 @@ pub struct Playback {
     /// [`crate::link_stats::EVERY`]: logged when it ends, and its last
     /// interval shown in its detail.
     link: Arc<Mutex<crate::link_stats::Totals>>,
-    /// The connection that started it (a number of the server's own).
-    connection: u64,
+    /// The connection that started it: one opened later has a greater id.
+    connection: ConnectionId,
     last_used: Instant,
     /// When its client last used it ([`READING`]); never at the start, so
     /// a playback prepared and not yet read is not counted as playing.
@@ -609,7 +610,7 @@ impl Playback {
     /// it idles out, after the app is open again; and an app runs one
     /// connection at a time, so a newer one means the older is left. A
     /// reconnect that reads it on (a resume) takes it back.
-    fn left_behind(&self, starting: Option<(u64, Instant)>) -> bool {
+    fn left_behind(&self, starting: Option<(ConnectionId, Instant)>) -> bool {
         self.orphaned()
             || starting.is_some_and(|(connection, opened)| {
                 self.connection < connection && self.last_read.is_none_or(|read| read < opened)
@@ -795,7 +796,7 @@ pub struct Opened {
     /// When its `StartPlayback` came.
     pub requested: Instant,
     /// The connection starting it ([`Playbacks::connection_closed`]).
-    pub connection: u64,
+    pub connection: ConnectionId,
     /// What it plays and for whom, for its observers ([`Observer`]).
     pub played: Played,
 }
@@ -1124,9 +1125,7 @@ pub struct Playbacks {
     /// What idling out and rechecks are timed by (PX-09).
     clock: crate::clock::Clock,
     /// The open connections, by number, and when each opened.
-    connections: Mutex<HashMap<u64, Instant>>,
-    /// The last connection number given out.
-    numbered: std::sync::atomic::AtomicU64,
+    connections: Mutex<HashMap<ConnectionId, Instant>>,
     /// Called with each handle as its playback ends, however it ends:
     /// the uplink's share is given back (PX-46), its HTTP token ends
     /// (PX-49).
@@ -1457,7 +1456,6 @@ impl Playbacks {
             let_go: Mutex::default(),
             clock: crate::clock::Clock::default(),
             connections: Mutex::default(),
-            numbered: Default::default(),
             on_end: parking_lot::RwLock::default(),
             observers: parking_lot::RwLock::default(),
             histograms: std::sync::OnceLock::new(),
@@ -1971,7 +1969,7 @@ impl Playbacks {
     /// [`READING`] is playing and stays, and the new start is then refused
     /// as busy: a track that stops mid-play is worse than a next track
     /// that waits. Returns how many.
-    pub fn end_conversions_on(&self, holder: &Holder, starting: u64) -> usize {
+    pub fn end_conversions_on(&self, holder: &Holder, starting: ConnectionId) -> usize {
         self.end_conversions_on_where(holder, starting, |p| p.conversion.is_some())
     }
 
@@ -1980,7 +1978,7 @@ impl Playbacks {
     fn end_conversions_on_where(
         &self,
         holder: &Holder,
-        starting: u64,
+        starting: ConnectionId,
         holds: impl Fn(&Playback) -> bool,
     ) -> usize {
         let now = self.clock.now();
@@ -1992,7 +1990,7 @@ impl Playbacks {
     }
 
     /// Connection `connection` and when it opened, if it is open.
-    fn opened(&self, connection: u64) -> Option<(u64, Instant)> {
+    fn opened(&self, connection: ConnectionId) -> Option<(ConnectionId, Instant)> {
         self.connections
             .lock()
             .get(&connection)
@@ -2014,7 +2012,11 @@ impl Playbacks {
     /// [`DEVICE_MOST`]: past that the start is refused ([`DeviceFull`]).
     /// Direct play holds no slot, and is left alone. Returns how many
     /// ended.
-    pub fn make_room_for_next(&self, holder: &Holder, starting: u64) -> Result<usize, DeviceFull> {
+    pub fn make_room_for_next(
+        &self,
+        holder: &Holder,
+        starting: ConnectionId,
+    ) -> Result<usize, DeviceFull> {
         self.make_room_for_next_where(holder, starting, |p| p.conversion.is_some())
     }
 
@@ -2023,7 +2025,7 @@ impl Playbacks {
     fn make_room_for_next_where(
         &self,
         holder: &Holder,
-        starting: u64,
+        starting: ConnectionId,
         holds: impl Fn(&Playback) -> bool,
     ) -> Result<usize, DeviceFull> {
         let now = self.clock.now();
@@ -2058,21 +2060,16 @@ impl Playbacks {
         Ok(count)
     }
 
-    /// A connection opened: its number, never another's, which its
-    /// playbacks are started with ([`Opened::connection`]).
-    pub fn connection_opened(&self) -> u64 {
-        let number = self
-            .numbered
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            + 1;
-        self.connections.lock().insert(number, self.clock.now());
-        number
+    /// Connection `connection` opened: its playbacks are started with it
+    /// ([`Opened::connection`]).
+    pub fn connection_opened(&self, connection: ConnectionId) {
+        self.connections.lock().insert(connection, self.clock.now());
     }
 
-    /// The connection numbered `connection` closed: its playbacks are a
+    /// Connection `connection` closed: its playbacks are a
     /// killed app's, unless another connection of the device uses them
     /// again (a reconnect).
-    pub fn connection_closed(&self, connection: u64) {
+    pub fn connection_closed(&self, connection: ConnectionId) {
         let now = self.clock.now();
         self.connections.lock().remove(&connection);
         for p in self.lock().values_mut() {
@@ -2435,6 +2432,13 @@ pub(crate) mod tests {
     use super::*;
     use crate::clock::Clock;
 
+    /// A connection opened on `p`.
+    fn opened(p: &Playbacks) -> ConnectionId {
+        let connection = ConnectionId::next();
+        p.connection_opened(connection);
+        connection
+    }
+
     fn start(p: &Playbacks) -> PlaybackHandle {
         start_on(p, "e")
     }
@@ -2467,11 +2471,11 @@ pub(crate) mod tests {
     }
 
     fn start_on(p: &Playbacks, endpoint: &str) -> PlaybackHandle {
-        start_from(p, endpoint, 0)
+        start_from(p, endpoint, ConnectionId::next())
     }
 
     /// A playback `connection` starts on `endpoint`.
-    fn start_from(p: &Playbacks, endpoint: &str, connection: u64) -> PlaybackHandle {
+    fn start_from(p: &Playbacks, endpoint: &str, connection: ConnectionId) -> PlaybackHandle {
         p.start(
             Playbacks::new_handle(),
             Opened {
@@ -2515,7 +2519,7 @@ pub(crate) mod tests {
                 first_segment: FirstSegment::Direct,
             })),
             requested: Instant::now(),
-            connection: 0,
+            connection: ConnectionId::next(),
             display: None,
             capabilities: None,
             holder: Holder::Endpoint(endpoint.into()),
@@ -2770,8 +2774,11 @@ pub(crate) mod tests {
         let p = Playbacks::default();
         let direct = start_on(&p, "tv");
         // Direct play holds no slot: it stays.
-        assert_eq!(p.end_conversions_on(&device("tv"), 0), 0);
-        assert_eq!(p.make_room_for_next(&device("tv"), 0), Ok(0));
+        assert_eq!(p.end_conversions_on(&device("tv"), ConnectionId::next()), 0);
+        assert_eq!(
+            p.make_room_for_next(&device("tv"), ConnectionId::next()),
+            Ok(0)
+        );
         assert!(
             p.use_handle(&direct, &SessionId("s".into()), "tv", Using::Plays)
                 .is_ok()
@@ -2782,10 +2789,10 @@ pub(crate) mod tests {
     /// Every playback here stands in for a converted one, since a real
     /// conversion needs ffmpeg; tests/it/encode.rs has those.
     fn start_next(p: &Playbacks, endpoint: &str) -> PlaybackHandle {
-        start_next_from(p, endpoint, 0)
+        start_next_from(p, endpoint, ConnectionId::next())
     }
 
-    fn start_next_from(p: &Playbacks, endpoint: &str, connection: u64) -> PlaybackHandle {
+    fn start_next_from(p: &Playbacks, endpoint: &str, connection: ConnectionId) -> PlaybackHandle {
         p.make_room_for_next_where(&device(endpoint), connection, |_| true)
             .expect("room on the device");
         start_from(p, endpoint, connection)
@@ -2839,9 +2846,9 @@ pub(crate) mod tests {
         p.use_handle(&now, &s, "phone", Using::Plays).unwrap();
         clock.advance(Duration::from_secs(1));
         // The next, as StartPlayback starts it with no slot free.
-        p.make_room_for_next_where(&device("phone"), 0, |_| true)
+        p.make_room_for_next_where(&device("phone"), ConnectionId::next(), |_| true)
             .unwrap();
-        p.end_conversions_on_where(&device("phone"), 0, |_| true);
+        p.end_conversions_on_where(&device("phone"), ConnectionId::next(), |_| true);
         let next = start_on(&p, "phone");
         assert!(
             p.use_handle(&now, &s, "phone", Using::Plays).is_ok(),
@@ -2866,7 +2873,7 @@ pub(crate) mod tests {
         let s = SessionId("s".into());
         let start = |session: &str| {
             let holder = Holder::session_holder(&SessionId(session.into()));
-            let connection = p.connection_opened();
+            let connection = opened(&p);
             p.make_room_for_next_where(&holder, connection, |_| true)
                 .expect("room on the session");
             p.end_conversions_on_where(&holder, connection, |_| true);
@@ -2922,13 +2929,13 @@ pub(crate) mod tests {
     fn a_closed_connection_s_playbacks_end_though_read_just_now() {
         let p = Playbacks::default();
         let s = SessionId("s".into());
-        let killed = p.connection_opened();
+        let killed = opened(&p);
         let now = start_next_from(&p, "phone", killed);
         let next = start_next_from(&p, "phone", killed);
         p.use_handle(&now, &s, "phone", Using::Plays).unwrap();
         p.use_handle(&next, &s, "phone", Using::Plays).unwrap();
         p.connection_closed(killed);
-        let relaunched = p.connection_opened();
+        let relaunched = opened(&p);
         assert_eq!(
             p.make_room_for_next_where(&device("phone"), relaunched, |_| true),
             Ok(2)
@@ -2944,11 +2951,11 @@ pub(crate) mod tests {
         let clock = Clock::frozen();
         let p = Playbacks::default().with_clock(clock.clone());
         let s = SessionId("s".into());
-        let killed = p.connection_opened();
+        let killed = opened(&p);
         let now = start_next_from(&p, "phone", killed);
         p.use_handle(&now, &s, "phone", Using::Plays).unwrap();
         clock.advance(Duration::from_millis(1));
-        let relaunched = p.connection_opened();
+        let relaunched = opened(&p);
         assert_eq!(
             p.end_conversions_on_where(&device("phone"), relaunched, |_| true),
             1
@@ -2970,11 +2977,11 @@ pub(crate) mod tests {
         let clock = Clock::frozen();
         let p = Playbacks::default().with_clock(clock.clone());
         let s = SessionId("s".into());
-        let before = p.connection_opened();
+        let before = opened(&p);
         let resumed = start_next_from(&p, "phone", before);
         p.connection_closed(before);
         clock.advance(Duration::from_secs(1));
-        let back = p.connection_opened();
+        let back = opened(&p);
         clock.advance(Duration::from_secs(1));
         p.use_handle(&resumed, &s, "phone", Using::Plays).unwrap();
         let next = start_next_from(&p, "phone", back);
@@ -3006,7 +3013,7 @@ pub(crate) mod tests {
             held.push(h);
         }
         assert_eq!(
-            p.make_room_for_next_where(&device("phone"), 0, |_| true),
+            p.make_room_for_next_where(&device("phone"), ConnectionId::next(), |_| true),
             Err(DeviceFull)
         );
         for h in &held {
@@ -3017,7 +3024,7 @@ pub(crate) mod tests {
         p.use_handle(&held[1], &s, "phone", Using::Plays).unwrap();
         p.use_handle(&held[2], &s, "phone", Using::Plays).unwrap();
         assert_eq!(
-            p.make_room_for_next_where(&device("phone"), 0, |_| true),
+            p.make_room_for_next_where(&device("phone"), ConnectionId::next(), |_| true),
             Ok(1)
         );
     }
@@ -3035,7 +3042,10 @@ pub(crate) mod tests {
         clock.advance(Duration::from_secs(29 * 60));
         p.sweep();
         assert_eq!(p.counts().ended, 0, "ended while paused");
-        assert_eq!(p.end_conversions_on_where(&device("tv"), 0, |_| true), 1);
+        assert_eq!(
+            p.end_conversions_on_where(&device("tv"), ConnectionId::next(), |_| true),
+            1
+        );
         let why: Vec<EndReason> = p.ended().into_iter().map(|e| e.why).collect();
         assert_eq!(why, [EndReason::Replaced]);
     }

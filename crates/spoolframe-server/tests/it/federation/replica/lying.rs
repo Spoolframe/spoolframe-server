@@ -43,8 +43,13 @@ struct AnyPeer;
 
 #[async_trait::async_trait]
 impl Peers for AnyPeer {
-    async fn known(&self, _endpoint: iroh::EndpointId) -> Option<ServerId> {
-        Some(ServerId::parse("bbbbbbbbbbbbbbbb").unwrap())
+    type Error = std::convert::Infallible;
+
+    async fn known(
+        &self,
+        _endpoint: iroh::EndpointId,
+    ) -> Result<Option<ServerId>, std::convert::Infallible> {
+        Ok(Some(ServerId::parse("bbbbbbbbbbbbbbbb").unwrap()))
     }
 
     async fn hello(
@@ -53,7 +58,7 @@ impl Peers for AnyPeer {
         _known: Option<&ServerId>,
         _server_id: &ServerId,
         _name: &str,
-    ) -> Result<Standing, PairingRefused> {
+    ) -> Result<Standing, spoolframe_federation::HelloFailed<std::convert::Infallible>> {
         Ok(Standing::Paired)
     }
 

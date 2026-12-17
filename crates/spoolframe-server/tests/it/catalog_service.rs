@@ -59,7 +59,7 @@ async fn every_catalog_call_enters_the_caller_s_scope_itself() {
         }),
         session: SessionId("session".into()),
         device: iroh::SecretKey::from_bytes(&[7; 32]).public(),
-        origin: 1,
+        origin: spoolframe_server::connection_id::ConnectionId::next(),
         unlocked: true,
         client: ClientInfo {
             platform: Platform::Ios,

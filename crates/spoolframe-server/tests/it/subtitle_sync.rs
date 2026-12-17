@@ -58,11 +58,20 @@ fn srt(cues: &[Span], shift_ms: i64) -> String {
 }
 
 async fn ready(test: &str) -> (TestServer, String) {
+    ready_with(fresh_dir(test).await, None).await
+}
+
+/// [`ready`], its film served from `catalog` when given.
+async fn ready_with(
+    dir: support::StateDir,
+    catalog: Option<std::sync::Arc<spoolframe_server::catalog::LiveCatalog>>,
+) -> (TestServer, String) {
     let server = TestServer::start_with(
-        fresh_dir(test).await,
+        dir,
         ServerOptions {
             real_media: true,
             speech: Some(cues()),
+            catalog,
             ..ServerOptions::default()
         },
     )
@@ -282,6 +291,95 @@ async fn an_offset_one_user_sets_is_what_another_plays() {
     .await;
     let (back, _) = read(&alice, &alice_session, &handle, None).await.unwrap();
     assert_eq!(back, text);
+}
+
+/// The review of 0.22: a connection refused an item's tracks (its
+/// library hidden from its person) is not told when the item's subtitle
+/// timings change, which would tell it the item is there and what its
+/// tracks are. One that was served them is.
+#[tokio::test]
+async fn a_connection_refused_an_items_tracks_is_not_told_its_timing_changes() {
+    use spoolframe_plex::PlexCatalog;
+    use spoolframe_server::catalog::{Composite, LiveCatalog, PlexSource, Served};
+    use std::sync::Arc;
+    // The film in a PMS's section 2, served as a library of its own
+    // (`plex:2`), so it can be shared with alice alone (P9-12).
+    let dir = fresh_dir("subsync-refused").await;
+    let file = dir.join("media").join("movie.mkv");
+    let pms = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::path("/library/metadata/1"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({ "MediaContainer": { "size": 1, "Metadata": [{
+                "ratingKey": "1", "key": "/library/metadata/1", "type": "movie",
+                "title": "Alien", "librarySectionID": 2,
+                "Media": [{ "Part": [{ "file": file.to_str().unwrap() }] }],
+            }]}}),
+        ))
+        .mount(&pms)
+        .await;
+    let plex = PlexCatalog::new(pms.uri().parse().unwrap(), None).unwrap();
+    let source = PlexSource {
+        id: spoolframe_server::config::FIRST_PLEX_SERVER.into(),
+        name: "Tower".into(),
+        named: true,
+        catalog: Arc::new(plex.serving(Some(["2".to_owned()].into()))),
+    };
+    let films: spoolframe_types::LibraryId = "plex:2".parse().unwrap();
+    let served = Served {
+        library: spoolframe_types::Library {
+            id: films.clone(),
+            title: "Films".into(),
+            kind: spoolframe_types::LibraryKind::Movies,
+            server: None,
+            sources: Vec::new(),
+        },
+        server: spoolframe_server::config::FIRST_PLEX_SERVER.into(),
+        section: "2".into(),
+        sync: spoolframe_admin_api::SyncDirection::Off,
+    };
+    let live = Arc::new(LiveCatalog::new(Some(Arc::new(Composite::new(
+        vec![source],
+        Some(vec![served]),
+    )))));
+    let (server, _) = ready_with(dir, Some(live)).await;
+    server.sharing.add_new_sources().await.unwrap();
+    support::shared_only_with(&server, &films, "alice").await;
+    let (alice, alice_session) = app(&server, "alice").await;
+    let mut alices = events(&alice).await;
+    let (bob, bob_session) = app(&server, "bob").await;
+    let mut bobs = events(&bob).await;
+    let id = movie().id().clone();
+    let refused = bob
+        .call(Some(&bob_session), Request::Tracks { id: id.clone() })
+        .await;
+    assert!(
+        matches!(refused, Response::Err(Error::NotFound { .. })),
+        "{refused:?}"
+    );
+    tracks(&alice, &alice_session).await;
+    timing_call(
+        &alice,
+        &alice_session,
+        Request::SetSubtitleOffset {
+            id,
+            track: 0,
+            offset_ms: 1_500,
+        },
+    )
+    .await;
+    let (track, timing) = next_timing(&mut alices).await;
+    assert_eq!((track, timing.offset_ms), (0, 1_500));
+    let told = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Event::SubtitleTimingChanged { .. } =
+                read_frame::<_, Event>(&mut bobs).await.unwrap()
+            {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(told.is_err(), "bob was told of an item hidden from him");
 }
 
 /// A sync runs in the background: the track reads as it was until it is

@@ -64,7 +64,7 @@ use std::time::Duration;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 use spoolframe_catalog::Catalog;
 use spoolframe_federation::{
-    DialError, Dialed, FederationProtocol, Live, Peers, PlayClient, Strangers,
+    DialError, Dialed, FederationProtocol, HelloFailed, Live, Peers, PlayClient, Strangers,
 };
 use spoolframe_protocol::federation::{
     MAX_HINTS, PROTOCOL_VERSION, PairingRefused, PeerHello, PeerInfo, RedeemPairing, Standing,
@@ -1247,21 +1247,17 @@ fn rate_limited(retry_after: std::time::Duration) -> PairingRefused {
 
 #[async_trait::async_trait]
 impl Peers for Federation {
-    async fn known(&self, endpoint: EndpointId) -> Option<ServerId> {
-        let known = match self
+    type Error = StoreError;
+
+    async fn known(&self, endpoint: EndpointId) -> Result<Option<ServerId>, StoreError> {
+        let known = self
             .store()
             .live_peer_by_endpoint(&endpoint.to_string())
-            .await
-        {
-            Ok(peer) => peer.and_then(|p| ServerId::parse(&p.server_id).ok()),
-            Err(e) => {
-                tracing::warn!(error = %e, "cannot look a server's pair up");
-                None
-            }
-        };
+            .await?
+            .and_then(|p| ServerId::parse(&p.server_id).ok());
         #[cfg(test)]
         self.holds.knowing.here().await;
-        known
+        Ok(known)
     }
 
     /// In a `federation hello` span: the identity check of a server that
@@ -1277,7 +1273,7 @@ impl Peers for Federation {
         known: Option<&ServerId>,
         server_id: &ServerId,
         name: &str,
-    ) -> Result<Standing, PairingRefused> {
+    ) -> Result<Standing, HelloFailed<StoreError>> {
         let standing = self.standing(endpoint, known, server_id).await;
         if matches!(standing, Ok(Standing::Paired)) {
             self.hello_named(endpoint, name).await;
@@ -1289,7 +1285,8 @@ impl Peers for Federation {
                 Ok(Standing::KeyHeld) => "key_held",
                 Ok(Standing::Stranger) => "stranger",
                 Ok(_) => "unknown",
-                Err(refused) => refused_kind(refused),
+                Err(HelloFailed::Refused(refused)) => refused_kind(refused),
+                Err(HelloFailed::Lookup(_)) => "store_error",
             },
         );
         standing
@@ -1353,64 +1350,63 @@ impl Federation {
         }
     }
 
-    /// [`Peers::hello`], in its span.
+    /// [`Peers::hello`], in its span. A stranger only when the store said
+    /// there is no pair: a pair told so drops what it cached of this
+    /// server, so a store error is no standing at all.
     async fn standing(
         &self,
         endpoint: EndpointId,
         known: Option<&ServerId>,
         server_id: &ServerId,
-    ) -> Result<Standing, PairingRefused> {
+    ) -> Result<Standing, HelloFailed<StoreError>> {
         if let Some(pinned) = known {
             if pinned == server_id {
                 return Ok(Standing::Paired);
             }
             self.note_identity_refused(&endpoint.to_string()).await;
-            return Err(PairingRefused::ServerIdChanged);
+            return Err(PairingRefused::ServerIdChanged.into());
         }
         let store = self.store();
         let hex = endpoint.to_string();
-        // A store error makes it a stranger, which fails safe: a stranger
-        // reaches only a redemption, which asks the store again.
-        let standing = async {
-            if let Some(paired) = store.live_peer_by_server_id(server_id.as_str()).await? {
-                // Each key has its own count of guesses: this budget is
-                // what keys made by the thousand share.
-                if let Err(wait) = self.auth.stranger_attempt() {
-                    return Ok(Err(rate_limited(wait)));
-                }
-                return Ok(match store.hold_peer_key(&paired.id, &hex).await? {
-                    KeyHold::New => {
-                        tracing::warn!(
-                            peer = %endpoint.fmt_short(),
-                            server_id = %server_id,
-                            name = %paired.display_name,
-                            "a paired server presents a new key: held until an admin confirms it"
-                        );
-                        Ok(Standing::KeyHeld)
-                    }
-                    KeyHold::Held => Ok(Standing::KeyHeld),
-                    KeyHold::Rejected => Err(PairingRefused::KeyRefused),
-                    KeyHold::Full => {
-                        tracing::warn!(
-                            peer = %endpoint.fmt_short(),
-                            server_id = %server_id,
-                            name = %paired.display_name,
-                            "a new key for a paired server is dropped: as many as are held \
-                             wait for an admin already"
-                        );
-                        Err(PairingRefused::KeyRefused)
-                    }
-                    // Unpaired since it was looked up.
-                    KeyHold::NoPeer => Ok(Standing::Stranger),
-                });
+        let Some(paired) = store
+            .live_peer_by_server_id(server_id.as_str())
+            .await
+            .map_err(HelloFailed::Lookup)?
+        else {
+            return Ok(Standing::Stranger);
+        };
+        // Each key has its own count of guesses: this budget is what keys
+        // made by the thousand share.
+        self.auth.stranger_attempt().map_err(rate_limited)?;
+        let held = store
+            .hold_peer_key(&paired.id, &hex)
+            .await
+            .map_err(HelloFailed::Lookup)?;
+        match held {
+            KeyHold::New => {
+                tracing::warn!(
+                    peer = %endpoint.fmt_short(),
+                    server_id = %server_id,
+                    name = %paired.display_name,
+                    "a paired server presents a new key: held until an admin confirms it"
+                );
+                Ok(Standing::KeyHeld)
             }
-            Ok::<_, StoreError>(Ok(Standing::Stranger))
+            KeyHold::Held => Ok(Standing::KeyHeld),
+            KeyHold::Rejected => Err(PairingRefused::KeyRefused.into()),
+            KeyHold::Full => {
+                tracing::warn!(
+                    peer = %endpoint.fmt_short(),
+                    server_id = %server_id,
+                    name = %paired.display_name,
+                    "a new key for a paired server is dropped: as many as are held \
+                     wait for an admin already"
+                );
+                Err(PairingRefused::KeyRefused.into())
+            }
+            // Unpaired since it was looked up.
+            KeyHold::NoPeer => Ok(Standing::Stranger),
         }
-        .await;
-        standing.unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "cannot look a server's pair up");
-            Ok(Standing::Stranger)
-        })
     }
 
     /// [`Peers::redeem`], in its span.

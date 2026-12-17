@@ -19,7 +19,7 @@ use spoolframe_protocol::{ServerId, close};
 use tokio::time::Instant;
 
 use crate::dial::{ARTWORK_WAIT, FIRST_PAGE_WAIT, PAGE_WAIT, REPLY_WAIT, SUBTITLE_WAIT, SYNC_WAIT};
-use crate::{Live, Peers, Shares, Strangers, SyncAnswer, Unshared};
+use crate::{HelloFailed, Live, Peers, Shares, Strangers, SyncAnswer, Unshared};
 
 /// The most a page's items take, encoded: half a frame, so a page with
 /// its envelope always fits in one.
@@ -413,7 +413,7 @@ impl<P: Peers, S: Strangers, H: Shares> FederationProtocol<P, S, H> {
                 // A server never pairs with itself, nor with one that took
                 // its id: refused before the store is asked anything.
                 let standing = if server_id == self.server_id {
-                    Err(PairingRefused::SameServerId)
+                    Err(HelloFailed::Refused(PairingRefused::SameServerId))
                 } else {
                     self.peers
                         .hello(endpoint, state.known.as_ref(), &server_id, &hello.name)
@@ -441,7 +441,19 @@ impl<P: Peers, S: Strangers, H: Shares> FederationProtocol<P, S, H> {
                         };
                         (PeerReply::Info(info), After::Next)
                     }
-                    Err(reason) => {
+                    // No standing said, Stranger least of all: a pair told
+                    // it is a stranger drops what it cached of this server.
+                    // `Unavailable` keeps it, and it dials again later.
+                    Err(HelloFailed::Lookup(e)) => {
+                        tracing::warn!(
+                            peer = %endpoint.fmt_short(),
+                            server_id = %server_id,
+                            error = &e as &dyn std::error::Error,
+                            "cannot look a server's pair up: its hello is unanswered"
+                        );
+                        (PeerReply::Unavailable, After::Next)
+                    }
+                    Err(HelloFailed::Refused(reason)) => {
                         tracing::warn!(
                             peer = %endpoint.fmt_short(),
                             server_id = %server_id,
@@ -884,7 +896,23 @@ impl<P: Peers, S: Strangers, H: Shares> ProtocolHandler for FederationProtocol<P
         // (X8-01): a key confirmed after the lookup finds this connection
         // to close; one confirmed before is what the lookup reads.
         self.live.opened(&connection);
-        let known = self.peers.known(endpoint).await;
+        let known = match self.peers.known(endpoint).await {
+            Ok(known) => known,
+            // Not a stranger's: one taken for a stranger would be told
+            // so at hello, and a pair drops what it cached of this server.
+            // Busy instead: it dials again later.
+            Err(e) => {
+                tracing::warn!(
+                    peer = %endpoint.fmt_short(),
+                    error = &e as &dyn std::error::Error,
+                    "cannot look a server's pair up: turned away as busy"
+                );
+                self.live.closed(&connection);
+                connection.close(VarInt::from_u32(close::BUSY), b"try again later");
+                let _ = tokio::time::timeout(LAST_REPLY_WAIT, connection.closed()).await;
+                return Ok(());
+            }
+        };
         let Some(held) = self.strangers.admit(&connection, known.as_ref()) else {
             // A stranger past the strangers' cap, or a pair past its own.
             tracing::info!(

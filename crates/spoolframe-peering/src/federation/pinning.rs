@@ -973,3 +973,91 @@ async fn a_download_asked_of_the_pair_counts_here_though_its_request_is_dropped(
         Err(Error::QuotaExhausted { .. })
     ));
 }
+
+/// Alice's pairs, unreadable: the store fails every lookup of them.
+async fn pairs_unreadable(store: &Store) {
+    sqlx::query("ALTER TABLE federation_peers RENAME TO federation_peers_gone")
+        .execute(store.pool())
+        .await
+        .unwrap();
+}
+
+/// The review of 0.22: a store error while Alice's server looks Bob's new
+/// key's server id up was answered as a stranger's standing, which Bob's
+/// server takes for an unpairing. It is `Unavailable` instead.
+#[tokio::test]
+async fn a_hello_the_store_cannot_answer_is_no_stranger_s() {
+    let (store, federation, bob_s) = sharing("fed-pin-hello-down").await;
+    let federation = Arc::new(federation);
+    let router = answering(&federation).await;
+    let (looked_up, go) = federation.holds.knowing.next();
+    let unreadable = async {
+        looked_up.await.unwrap();
+        pairs_unreadable(&store).await;
+        go.send(()).unwrap();
+    };
+    let new = keyed(12).await;
+    let (said, ()) = tokio::join!(
+        Dialed::connect(&new, router.endpoint().addr(), bob_s_hello(&bob_s)),
+        unreadable
+    );
+    assert!(
+        matches!(said, Err(DialError::Unavailable)),
+        "{:?}",
+        said.map(|(_, info)| info)
+    );
+    router.shutdown().await.unwrap();
+}
+
+/// The review of 0.22, between two whole federations: Bob's server has
+/// Alice's film cached, and dials her again while her store cannot read
+/// its pairs. Turned away, it keeps the film, as it would with Alice's
+/// server offline; it never hears it is a stranger, which drops the cache.
+#[tokio::test]
+async fn a_pair_whose_store_cannot_say_keeps_the_other_s_cache() {
+    let (alice_store, alice, _) = sharing("fed-pin-cache-kept-sa").await;
+    let alice = Arc::new(alice);
+    let router = answering(&alice).await;
+    let sa = router.endpoint();
+    let store = test_store("fed-pin-cache-kept-sb").await;
+    let bob = Federation::new(
+        Auth::new(store.store.clone()),
+        Arc::new(FakeCatalog::new("/nowhere/movie.mkv".into())),
+        "mzxw6ytbojtg633c".parse().unwrap(),
+        ServerName::new("Bob's server"),
+        ReplicaSettings::in_dir("/nowhere/federation".into()),
+    );
+    let peer = store
+        .add_peer(
+            NewPeer {
+                server_id: SA,
+                endpoint_id: &sa.id().to_string(),
+                display_name: "Alice's server",
+                addrs: &sa
+                    .addr()
+                    .ip_addrs()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>(),
+                relays: &[],
+            },
+            "bob",
+        )
+        .await
+        .unwrap();
+    // The key Alice's server pinned Bob's to.
+    bob.attach_quietly(keyed(11).await);
+    bob.refresh(&peer.id).await.unwrap();
+    let cache = bob.peer_catalog();
+    assert!(cache.item(&alien()).await.is_ok(), "cached");
+    // Its link closed, the next refresh dials again.
+    let link = bob.links.pinned(&peer).unwrap();
+    link.connection().close(0u32.into(), b"gone");
+    pairs_unreadable(&alice_store).await;
+    let refreshed = bob.refresh(&peer.id).await;
+    assert!(
+        matches!(refreshed, Err(ReplicaError::Dial(_))),
+        "{refreshed:?}"
+    );
+    assert!(cache.item(&alien()).await.is_ok(), "still cached");
+    router.shutdown().await.unwrap();
+}

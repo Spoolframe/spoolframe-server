@@ -13,7 +13,7 @@
 //! the last frame a device gets is never older than the one before it.
 
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 use iroh::endpoint::SendStream;
@@ -23,6 +23,10 @@ use spoolframe_protocol::{Event, Feature, Features};
 use crate::announce::{Announced, Told};
 pub(crate) use crate::auth::ProfileNews;
 use crate::auth::{ProfileListener, ProfileTicket};
+use crate::connection_id::ConnectionId;
+#[cfg(test)]
+use crate::connection_registry::Registration;
+use crate::connection_registry::{Entry, Registry};
 use crate::connection_users::ConnectionUsers;
 use crate::connections::Connections;
 use crate::playlists::PlaylistNews;
@@ -37,13 +41,13 @@ use crate::admission::EventStream;
 /// that names that module still matches them.
 const UPLINK_TARGET: &str = "spoolframe_server::uplink";
 
-/// The events stream of each connection that said `Hello`, by the
-/// connection's stable id.
+/// The events stream of each connection that said `Hello`, kept in its
+/// [`Registry`] entry.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct EventStreams(Arc<Mutex<HashMap<usize, Pushing>>>);
+pub(crate) struct EventStreams(Registry);
 
 /// A connection's events stream, and how many events wait for it.
-type Pushing = (EventStream, Arc<Backlog>);
+pub(crate) type Pushing = (EventStream, Arc<Backlog>);
 
 /// The most events waiting for one connection's stream: a client that
 /// never reads its events stream holds every write behind flow control,
@@ -133,36 +137,35 @@ impl Drop for Waiting {
 }
 
 impl EventStreams {
-    /// Keep connection `id`'s stream, `stream`: what is written on it.
-    pub(crate) fn insert(&self, id: usize, stream: SendStream) -> EventStream {
-        let stream = Arc::new(tokio::sync::Mutex::new(stream));
-        self.0.lock().insert(id, (stream.clone(), Arc::default()));
-        stream
+    pub(crate) fn new(registry: Registry) -> Self {
+        Self(registry)
     }
 
-    pub(crate) fn remove(&self, id: usize) {
-        self.0.lock().remove(&id);
+    /// Keep connection `id`'s stream, `stream`: what is written on it.
+    /// `None`, and the stream dropped, once the connection closed.
+    pub(crate) fn insert(&self, id: ConnectionId, stream: SendStream) -> Option<EventStream> {
+        let stream = Arc::new(tokio::sync::Mutex::new(stream));
+        self.0.with(id, |entry| {
+            entry.events = Some((stream.clone(), Arc::default()));
+        })?;
+        Some(stream)
     }
 
     /// Every stream, taken out: nothing more is written on them but what
     /// the taker writes.
     pub(crate) fn drain(&self) -> Vec<EventStream> {
-        self.0
-            .lock()
-            .drain()
-            .map(|(_, (stream, _))| stream)
-            .collect()
+        self.0.take_events()
     }
 
     /// Write `event` on connection `id`'s stream, in the background; a
     /// connection gone gets nothing.
     /// Past [`MAX_WAITING`] events waiting for it, the event is dropped.
-    pub(crate) fn send(&self, id: usize, event: Event) {
+    pub(crate) fn send(&self, id: ConnectionId, event: Event) {
         self.send_holding(id, event, ());
     }
 
     /// As [`Self::send`], keeping `held` until the event is written.
-    pub(crate) fn send_holding(&self, id: usize, event: Event, held: impl Send + 'static) {
+    pub(crate) fn send_holding(&self, id: ConnectionId, event: Event, held: impl Send + 'static) {
         let Some((stream, backlog)) = self.get(id) else {
             return;
         };
@@ -212,12 +215,19 @@ impl EventStreams {
         });
     }
 
-    fn get(&self, id: usize) -> Option<Pushing> {
-        self.0.lock().get(&id).cloned()
+    fn get(&self, id: ConnectionId) -> Option<Pushing> {
+        self.0.with(id, |entry| entry.events.clone()).flatten()
     }
 
-    fn ids(&self) -> Vec<usize> {
-        self.0.lock().keys().copied().collect()
+    /// Connection `id`'s stream and `stable_id`, while it has a stream.
+    fn get_stable(&self, id: ConnectionId) -> Option<(Pushing, usize)> {
+        self.0
+            .with(id, |entry| entry.events.clone().map(|e| (e, entry.stable)))
+            .flatten()
+    }
+
+    fn ids(&self) -> Vec<ConnectionId> {
+        self.0.ids_where(|entry| entry.events.is_some())
     }
 }
 
@@ -230,11 +240,19 @@ pub(crate) struct Addresses {
 }
 
 impl Addresses {
+    /// [`Addresses::tell`] the connection whose `stable_id` is `stable`,
+    /// as the connections' kernel names it.
+    pub(crate) fn tell_stable(&self, stable: usize) {
+        if let Some(id) = self.streams.0.by_stable(stable) {
+            self.tell(id);
+        }
+    }
+
     /// Push the addresses to connection `id`, in the background, if it has
     /// an events stream and is signed in when its turn comes. A connection
     /// signed out, or gone, gets nothing.
-    pub(crate) fn tell(&self, id: usize) {
-        let Some((stream, backlog)) = self.streams.get(id) else {
+    pub(crate) fn tell(&self, id: ConnectionId) {
+        let Some(((stream, backlog), stable)) = self.streams.get_stable(id) else {
             return;
         };
         // The addresses are pushed whole each time: one dropped while the
@@ -246,7 +264,7 @@ impl Addresses {
         tokio::spawn(async move {
             let _waiting = waiting;
             let mut stream = stream.lock().await;
-            if !this.connections.is_signed_in(id) {
+            if !this.connections.is_signed_in(stable) {
                 return;
             }
             let told = this.told.clone();
@@ -351,35 +369,26 @@ pub(crate) async fn tell_watch_news(
 }
 
 /// The connections told of playlist changes (PX-40) to what each user
-/// they act as ([`ConnectionUsers`]) sees, by stable id.
+/// they act as ([`ConnectionUsers`]) sees.
 #[derive(Debug, Clone)]
-pub(crate) struct PlaylistListeners {
-    listening: Arc<Mutex<HashSet<usize>>>,
-    users: ConnectionUsers,
-}
+pub(crate) struct PlaylistListeners(Registry);
 
 impl PlaylistListeners {
-    pub(crate) fn new(users: ConnectionUsers) -> Self {
-        Self {
-            listening: Arc::default(),
-            users,
-        }
+    pub(crate) fn new(registry: Registry) -> Self {
+        Self(registry)
     }
 
-    pub(crate) fn note(&self, id: usize) {
-        self.listening.lock().insert(id);
-    }
-
-    pub(crate) fn remove(&self, id: usize) {
-        self.listening.lock().remove(&id);
+    pub(crate) fn note(&self, id: ConnectionId) {
+        self.0.with(id, |entry| entry.playlists = true);
     }
 
     /// The event of `news` for each listening connection concerned.
-    fn events(&self, news: &PlaylistNews) -> Vec<(usize, Event)> {
-        let listening: Vec<usize> = self.listening.lock().iter().copied().collect();
-        listening
+    fn events(&self, news: &PlaylistNews) -> Vec<(ConnectionId, Event)> {
+        let users = self.0.users();
+        self.0
+            .ids_where(|entry| entry.playlists)
             .into_iter()
-            .filter_map(|id| playlist_event(news, &self.users.who(id)).map(|event| (id, event)))
+            .filter_map(|id| playlist_event(news, &users.who(id)).map(|event| (id, event)))
             .collect()
     }
 }
@@ -430,81 +439,86 @@ pub(crate) async fn tell_playlist_news(
     }
 }
 
-/// The items each connection asked about, by its stable id, newest last,
-/// each with what it was noted with (`P`): at most `CAP` a connection,
-/// the oldest let go.
+/// The items each connection asked about, newest last, each with what it
+/// was noted with (`P`): at most `CAP` a connection, the oldest let go.
+/// Kept in the connection's [`Registry`] entry, in the list `of` picks.
 #[derive(Debug)]
-pub(crate) struct ItemsByConnection<P, const CAP: usize>(Arc<Mutex<HashMap<usize, Noted<P>>>>);
+pub(crate) struct ItemsByConnection<P, const CAP: usize> {
+    registry: Registry,
+    of: fn(&mut Entry) -> &mut Noted<P>,
+}
 
 /// One connection's items, newest last.
-type Noted<P> = VecDeque<(MediaId, P)>;
+pub(crate) type Noted<P> = VecDeque<(MediaId, P)>;
 
 impl<P, const CAP: usize> Clone for ItemsByConnection<P, CAP> {
     fn clone(&self) -> Self {
-        Self(self.0.clone())
-    }
-}
-
-impl<P, const CAP: usize> Default for ItemsByConnection<P, CAP> {
-    fn default() -> Self {
-        Self(Arc::default())
+        Self {
+            registry: self.registry.clone(),
+            of: self.of,
+        }
     }
 }
 
 impl<P: Clone, const CAP: usize> ItemsByConnection<P, CAP> {
-    /// Connection `id` asked about `item`, noted `with`.
-    pub(crate) fn note(&self, id: usize, item: &MediaId, with: P) {
-        let mut all = self.0.lock();
-        let items = all.entry(id).or_default();
-        items.retain(|(i, _)| i != item);
-        if items.len() == CAP {
-            items.pop_front();
-        }
-        items.push_back((item.clone(), with));
+    /// The items kept in the list `of` picks of each entry of `registry`.
+    pub(crate) fn of(registry: Registry, of: fn(&mut Entry) -> &mut Noted<P>) -> Self {
+        Self { registry, of }
     }
 
-    /// Connection `id` closed.
-    pub(crate) fn remove(&self, id: usize) {
-        self.0.lock().remove(&id);
+    /// Connection `id` asked about `item`, noted `with`.
+    pub(crate) fn note(&self, id: ConnectionId, item: &MediaId, with: P) {
+        self.registry.with(id, |entry| {
+            let items = (self.of)(entry);
+            items.retain(|(i, _)| i != item);
+            if items.len() == CAP {
+                items.pop_front();
+            }
+            items.push_back((item.clone(), with));
+        });
     }
 
     /// Forget what each of `ids` asked about.
-    pub(crate) fn forget(&self, ids: impl IntoIterator<Item = usize>) {
-        let mut all = self.0.lock();
+    pub(crate) fn forget(&self, ids: impl IntoIterator<Item = ConnectionId>) {
         for id in ids {
-            all.remove(&id);
+            self.registry.with(id, |entry| (self.of)(entry).clear());
         }
     }
 
     /// Forget what every connection asked about.
     pub(crate) fn forget_all(&self) {
-        self.0.lock().clear();
+        self.registry.each(|_, entry| (self.of)(entry).clear());
     }
 
     /// The connections that asked about `item`.
-    pub(crate) fn of_item(&self, item: &MediaId) -> Vec<usize> {
-        self.0
-            .lock()
-            .iter()
-            .filter(|(_, items)| items.iter().any(|(i, _)| i == item))
-            .map(|(id, _)| *id)
-            .collect()
+    pub(crate) fn of_item(&self, item: &MediaId) -> Vec<ConnectionId> {
+        let mut asked = Vec::new();
+        self.registry.each(|id, entry| {
+            if (self.of)(entry).iter().any(|(i, _)| i == item) {
+                asked.push(id);
+            }
+        });
+        asked
     }
 
     /// What connection `id` asked about, oldest first.
-    pub(crate) fn of_connection(&self, id: usize) -> Vec<(MediaId, P)> {
-        self.0
-            .lock()
-            .get(&id)
-            .map(|items| items.iter().cloned().collect())
+    pub(crate) fn of_connection(&self, id: ConnectionId) -> Vec<(MediaId, P)> {
+        self.registry
+            .with(id, |entry| (self.of)(entry).iter().cloned().collect())
             .unwrap_or_default()
     }
 }
 
 /// The items each connection asked the tracks of or plays (PX-03): who
-/// to tell when one of their subtitles is timed anew. The items it asked
-/// about, it may see.
+/// to tell when one of their subtitles is timed anew. Noted once the
+/// request was served, so the items it asked about, it could see then.
 pub(crate) type SubtitleListeners = ItemsByConnection<(), MAX_WATCHED>;
+
+impl SubtitleListeners {
+    pub(crate) fn new(registry: Registry) -> Self {
+        Self::of(registry, |entry| &mut entry.subtitles)
+    }
+}
 
 /// The most items one connection is told of: a few screens of a browse.
 const MAX_WATCHED: usize = 64;
@@ -530,46 +544,45 @@ pub(crate) async fn tell_subtitle_news(
     }
 }
 
-/// What each connection has on, by stable id: noted once, removed when
-/// it closes.
-#[derive(Debug, Clone)]
-pub(crate) struct ByConnection<T>(Arc<Mutex<HashMap<usize, T>>>);
-
-impl<T> Default for ByConnection<T> {
-    fn default() -> Self {
-        Self(Arc::default())
-    }
-}
-
-impl<T: Copy> ByConnection<T> {
-    pub(crate) fn note(&self, id: usize, value: T) {
-        self.0.lock().insert(id, value);
-    }
-
-    pub(crate) fn remove(&self, id: usize) {
-        self.0.lock().remove(&id);
-    }
-
-    pub(crate) fn get(&self, id: usize) -> Option<T> {
-        self.0.lock().get(&id).copied()
-    }
-
-    fn ids(&self) -> Vec<usize> {
-        self.0.lock().keys().copied().collect()
-    }
-}
-
 /// The connections that named the experimental `federation` feature
 /// (P8-02): told when the paired servers' libraries change.
-pub(crate) type FederationListeners = ByConnection<()>;
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FederationListeners(Registry);
+
+impl FederationListeners {
+    pub(crate) fn new(registry: Registry) -> Self {
+        Self(registry)
+    }
+
+    pub(crate) fn note(&self, id: ConnectionId) {
+        self.0.with(id, |entry| entry.federation = true);
+    }
+
+    fn ids(&self) -> Vec<ConnectionId> {
+        self.0.ids_where(|entry| entry.federation)
+    }
+}
 
 /// The regular features each connection has on: those its `Hello` named
 /// that this server has, agreed once, at the `Hello`.
-pub(crate) type ConnectionFeatures = ByConnection<Features>;
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ConnectionFeatures(Registry);
 
 impl ConnectionFeatures {
+    pub(crate) fn new(registry: Registry) -> Self {
+        Self(registry)
+    }
+
+    pub(crate) fn note(&self, id: ConnectionId, features: Features) {
+        self.0.with(id, |entry| entry.features = Some(features));
+    }
+
+    pub(crate) fn get(&self, id: ConnectionId) -> Option<Features> {
+        self.0.with(id, |entry| entry.features).flatten()
+    }
+
     /// Whether `feature` is on for connection `id`.
-    pub(crate) fn has(&self, id: usize, feature: Feature) -> bool {
+    pub(crate) fn has(&self, id: ConnectionId, feature: Feature) -> bool {
         self.get(id).is_some_and(|on| on.contains(feature))
     }
 }
@@ -610,7 +623,7 @@ pub(crate) async fn tell_sharing_news(
 pub(crate) fn affected_connections(
     affected: &crate::sharing::Affected,
     users: &ConnectionUsers,
-) -> HashSet<usize> {
+) -> HashSet<ConnectionId> {
     use crate::sharing::Affected;
     match affected {
         Affected::Everyone => users.all().into_iter().collect(),
@@ -618,37 +631,26 @@ pub(crate) fn affected_connections(
     }
 }
 
-/// The connections, by stable id, told when a download of a user they act
+/// The connections told when a download of a user they act
 /// as ([`ConnectionUsers`]) moves (PX-38). Only their own: a download is
 /// its user's business. The same are told of their user's likes (PX-51,
 /// [`tell_liked_news`]).
 #[derive(Debug, Clone)]
-pub(crate) struct DownloadListeners {
-    listed: Arc<Mutex<HashSet<usize>>>,
-    users: ConnectionUsers,
-}
+pub(crate) struct DownloadListeners(Registry);
 
 impl DownloadListeners {
-    pub(crate) fn new(users: ConnectionUsers) -> Self {
-        Self {
-            listed: Arc::default(),
-            users,
-        }
+    pub(crate) fn new(registry: Registry) -> Self {
+        Self(registry)
     }
 
-    pub(crate) fn note(&self, id: usize) {
-        self.listed.lock().insert(id);
-    }
-
-    pub(crate) fn remove(&self, id: usize) {
-        self.listed.lock().remove(&id);
+    pub(crate) fn note(&self, id: ConnectionId) {
+        self.0.with(id, |entry| entry.downloads = true);
     }
 
     /// The listening connections that act as `principal`.
-    fn of(&self, principal: &Principal) -> Vec<usize> {
-        let mut ids = self.users.of(principal);
-        let listed = self.listed.lock();
-        ids.retain(|id| listed.contains(id));
+    fn of(&self, principal: &Principal) -> Vec<ConnectionId> {
+        let mut ids = self.0.users().of(principal);
+        ids.retain(|id| self.0.with(*id, |entry| entry.downloads) == Some(true));
         ids
     }
 }
@@ -710,7 +712,7 @@ pub(crate) async fn tell_shares(
         for t in told {
             tracing::info!(
                 target: UPLINK_TARGET,
-                connection = t.connection,
+                connection = %t.connection,
                 max_bitrate = t.max_bitrate,
                 "a WAN playback's share of the uplink changed; telling its device"
             );
@@ -750,7 +752,7 @@ pub(crate) struct ProfileTeller {
 
 /// One connection a [`ProfileReached`] tells, held open until it is.
 struct Reached {
-    id: usize,
+    id: ConnectionId,
     endpoint: Option<iroh::EndpointId>,
     streams: EventStreams,
     _open: Option<crate::admission::Answering>,
@@ -794,14 +796,18 @@ impl ProfileListener for ProfileTeller {
         let principal = Principal::LocalUser(user);
         let mut reached = Vec::new();
         for id in self.users.of(&principal) {
+            // One with no events stream is told nothing.
+            let Some((_, stable)) = self.streams.get_stable(id) else {
+                continue;
+            };
             if !self.features.has(id, Feature::October2026) {
                 continue;
             }
             reached.push(Reached {
                 id,
-                endpoint: self.connections.endpoint(id),
+                endpoint: self.connections.endpoint(stable),
                 streams: self.streams.clone(),
-                _open: self.connections.keep_open(id),
+                _open: self.connections.keep_open(stable),
             });
         }
         Box::new(ProfileReached(reached))
@@ -812,6 +818,13 @@ impl ProfileListener for ProfileTeller {
 mod tests {
     use super::*;
     use spoolframe_protocol::SessionId;
+
+    /// A connection opened on `registry`, kept while its registration
+    /// is.
+    fn open(registry: &Registry) -> (ConnectionId, Registration) {
+        let id = ConnectionId::next();
+        (id, registry.register(id, 0))
+    }
 
     /// The task that tells shares ends once its uplink is dropped, and
     /// does not keep it alive (review 2026-10-11 L45).
@@ -838,19 +851,21 @@ mod tests {
     /// alone, and to none once they close.
     #[test]
     fn download_listeners_hear_of_their_own_user_s_downloads() {
-        let users = ConnectionUsers::default();
-        let listeners = DownloadListeners::new(users.clone());
+        let registry = Registry::default();
+        let listeners = DownloadListeners::new(registry.clone());
         let (alice, bob) = (principal(1), principal(2));
-        users.note(1, &session(1), alice, false);
-        users.note(2, &session(2), bob, false);
-        users.note(2, &session(3), alice, false);
-        users.note(3, &session(4), alice, false);
-        listeners.note(1);
-        listeners.note(2);
+        let ((one, _one), (two, two_open), (three, _three)) =
+            (open(&registry), open(&registry), open(&registry));
+        registry.note_user(one, &session(1), alice, false);
+        registry.note_user(two, &session(2), bob, false);
+        registry.note_user(two, &session(3), alice, false);
+        registry.note_user(three, &session(4), alice, false);
+        listeners.note(one);
+        listeners.note(two);
         let mut of_alice = listeners.of(&alice);
         of_alice.sort();
-        assert_eq!(of_alice, [1, 2], "3 is not listening");
-        listeners.remove(2);
+        assert_eq!(of_alice, [one, two], "three is not listening");
+        drop(two_open);
         assert!(listeners.of(&bob).is_empty());
     }
 
@@ -858,13 +873,14 @@ mod tests {
     /// and in as bob is told neither of alice's playlists nor her pins.
     #[test]
     fn a_connection_signed_out_of_a_user_is_told_none_of_their_playlists() {
-        let users = ConnectionUsers::default();
-        let listeners = PlaylistListeners::new(users.clone());
+        let registry = Registry::default();
+        let listeners = PlaylistListeners::new(registry.clone());
         let (alice, bob) = (principal(1), principal(2));
-        users.note(1, &session(1), alice, false);
-        listeners.note(1);
-        users.forget(&session(1).0);
-        users.note(1, &session(2), bob, false);
+        let (one, _open) = open(&registry);
+        registry.note_user(one, &session(1), alice, false);
+        listeners.note(one);
+        registry.users().forget(&session(1).0);
+        registry.note_user(one, &session(2), bob, false);
         let hers = crate::playlists::Seen::for_tests(alice, false, &[]);
         let changed = PlaylistNews::Playlist {
             id: "p".into(),
@@ -891,20 +907,74 @@ mod tests {
     /// [`MAX_WATCHED`] of them; one that closed, of none.
     #[test]
     fn subtitle_listeners_hear_of_the_items_they_asked_about() {
-        let listeners = SubtitleListeners::default();
-        listeners.note(1, &item(1), ());
-        listeners.note(2, &item(1), ());
-        listeners.note(2, &item(2), ());
-        assert_eq!(listeners.of_item(&item(2)), [2]);
+        let registry = Registry::default();
+        let listeners = SubtitleListeners::new(registry.clone());
+        let ((one, _one), (two, two_open)) = (open(&registry), open(&registry));
+        listeners.note(one, &item(1), ());
+        listeners.note(two, &item(1), ());
+        listeners.note(two, &item(2), ());
+        assert_eq!(listeners.of_item(&item(2)), [two]);
         let mut both = listeners.of_item(&item(1));
         both.sort();
-        assert_eq!(both, [1, 2]);
+        assert_eq!(both, [one, two]);
         for n in 10..10 + MAX_WATCHED as u32 {
-            listeners.note(1, &item(n), ());
+            listeners.note(one, &item(n), ());
         }
-        assert!(listeners.of_item(&item(1)) == [2], "the oldest is let go");
-        listeners.remove(2);
+        assert!(listeners.of_item(&item(1)) == [two], "the oldest is let go");
+        drop(two_open);
         assert!(listeners.of_item(&item(2)).is_empty());
+    }
+
+    /// The review of 0.22: what a request's task notes of its connection
+    /// after the connection closed (its task runs on, detached) brings
+    /// back none of it: not its listeners, features or items, and not who
+    /// it acted as.
+    #[test]
+    fn a_write_after_its_connection_closed_keeps_nothing() {
+        let registry = Registry::default();
+        let alice = principal(1);
+        let (gone, open_until) = open(&registry);
+        drop(open_until);
+        PlaylistListeners::new(registry.clone()).note(gone);
+        DownloadListeners::new(registry.clone()).note(gone);
+        FederationListeners::new(registry.clone()).note(gone);
+        ConnectionFeatures::new(registry.clone()).note(gone, Features::all());
+        SubtitleListeners::new(registry.clone()).note(gone, &item(1), ());
+        registry.note_user(gone, &session(1), alice, false);
+        registry.set_locked(gone, &session(1).0, true);
+        assert!(registry.with(gone, |_| ()).is_none(), "no entry made again");
+        assert!(registry.users().who(gone).is_empty());
+        assert!(registry.users().of(&alice).is_empty());
+    }
+
+    /// The review of 0.22: a connection opened after another closed is
+    /// told nothing of what the other listened to, nor as whom, though a
+    /// late write of the other's landed between them.
+    #[test]
+    fn a_new_connection_sees_none_of_an_old_one_s() {
+        let registry = Registry::default();
+        let alice = principal(1);
+        let playlists = PlaylistListeners::new(registry.clone());
+        let downloads = DownloadListeners::new(registry.clone());
+        let features = ConnectionFeatures::new(registry.clone());
+        let subtitles = SubtitleListeners::new(registry.clone());
+        let (old, old_open) = open(&registry);
+        registry.note_user(old, &session(1), alice, false);
+        playlists.note(old);
+        downloads.note(old);
+        features.note(old, Features::all());
+        subtitles.note(old, &item(1), ());
+        drop(old_open);
+        registry.note_user(old, &session(1), alice, false);
+        playlists.note(old);
+        let (new, _new_open) = open(&registry);
+        assert!(registry.users().who(new).is_empty());
+        assert!(registry.users().of(&alice).is_empty());
+        assert_eq!(features.get(new), None);
+        assert!(downloads.of(&alice).is_empty());
+        assert!(subtitles.of_item(&item(1)).is_empty());
+        let pins = PlaylistNews::Pins { principal: alice };
+        assert!(playlists.events(&pins).is_empty());
     }
 
     /// A stream with [`MAX_WAITING`] events waiting takes no more until

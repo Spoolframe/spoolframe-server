@@ -151,7 +151,7 @@ async fn alice(server: &TestServer) -> Caller {
         }),
         session: SessionId("session".into()),
         device: iroh::SecretKey::from_bytes(&[7; 32]).public(),
-        origin: 1,
+        origin: spoolframe_server::connection_id::ConnectionId::next(),
         unlocked: true,
         client: ClientInfo {
             platform: Platform::Linux,
@@ -210,7 +210,7 @@ async fn playing(server: &TestServer, origin: Arc<Origin>) -> (Caller, PlaybackH
                 first_segment: FirstSegment::Direct,
             })),
             requested: Instant::now(),
-            connection: 1,
+            connection: caller.origin,
             played: Played {
                 principal: Principal::LocalUser(user),
                 item: movie(),
@@ -237,7 +237,7 @@ async fn two_controls_at_once_are_taken_one_after_the_other() {
     let (caller, handle) = playing(&server, origin.clone()).await;
     {
         let seat = Seat {
-            connection: 1,
+            connection: caller.origin,
             link: &OnLan,
         };
         let vod = server.services.vod();
@@ -286,7 +286,7 @@ async fn a_stop_waits_for_a_control_under_way_and_is_held_to_its_revision() {
     let (caller, handle) = playing(&server, origin.clone()).await;
     {
         let seat = Seat {
-            connection: 1,
+            connection: caller.origin,
             link: &OnLan,
         };
         let vod = server.services.vod();
@@ -391,7 +391,7 @@ async fn an_end_during_a_start_s_bookkeeping_is_told_and_nothing_stays_kept() {
     });
     let logging = tracing::subscriber::set_default(subscriber);
     let seat = Seat {
-        connection: 1,
+        connection: caller.origin,
         link: &OnLan,
     };
     let start = spoolframe_services::vod::Start {

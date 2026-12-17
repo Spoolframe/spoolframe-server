@@ -18,8 +18,8 @@ pub use spoolframe_kernel::{
 
 // The session layer (step 11).
 pub use spoolframe_session::{
-    app_passkeys, auth, device_sign_in, invites, oauth, oidc, pairing_relay, passkeys,
-    plex_accounts, portable, remote_sessions, ties,
+    app_passkeys, auth, connection_id, device_sign_in, invites, oauth, oidc, pairing_relay,
+    passkeys, plex_accounts, portable, remote_sessions, ties,
 };
 
 // The library layer (step 12); its stand-ins only where they were built

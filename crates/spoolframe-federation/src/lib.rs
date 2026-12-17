@@ -71,11 +71,15 @@ async fn dial(
 /// The pairs this server keeps: what the handler asks of its store.
 #[async_trait::async_trait]
 pub trait Peers: Send + Sync + 'static {
+    /// Why the pairs could not be looked up: the store's failure.
+    type Error: std::error::Error + Send + Sync + 'static;
+
     /// The server id `endpoint` is a live pair's under, if it is: such a
-    /// connection skips the strangers' cap. Unknown when the store cannot
-    /// say, which treats it as a stranger. Asked once per connection; its
-    /// `hello` is given the answer.
-    async fn known(&self, endpoint: EndpointId) -> Option<ServerId>;
+    /// connection skips the strangers' cap. Asked once per connection; its
+    /// `hello` is given the answer. When the store cannot say, the
+    /// connection is turned away as busy, never taken for a stranger's: a
+    /// pair told it is a stranger drops what it cached of this server.
+    async fn known(&self, endpoint: EndpointId) -> Result<Option<ServerId>, Self::Error>;
 
     /// `endpoint`, the live pair under `known` if [`Peers::known`] said
     /// so, says it is server `server_id`: what it is to this server. A
@@ -84,13 +88,16 @@ pub trait Peers: Send + Sync + 'static {
     /// server id from a new endpoint is [`Standing::KeyHeld`], and the key
     /// is held for an admin to confirm. `name` is what it calls itself now,
     /// as [`PeerHello::within_bounds`] keeps it: a live pair's is kept.
+    /// [`Standing::Stranger`] only when the store said there is no pair:
+    /// when it cannot say, [`HelloFailed::Lookup`], answered
+    /// `Unavailable`.
     async fn hello(
         &self,
         endpoint: EndpointId,
         known: Option<&ServerId>,
         server_id: &ServerId,
         name: &str,
-    ) -> Result<Standing, PairingRefused>;
+    ) -> Result<Standing, HelloFailed<Self::Error>>;
 
     /// Pair stranger `endpoint`, which said `hello` as `server_id`, by
     /// redeeming a `federation` invite: the code is guessed at as an
@@ -312,6 +319,25 @@ pub enum Unshared {
     /// Cannot be answered now: the catalog, or the store, failed.
     #[error("cannot answer now")]
     Unavailable,
+}
+
+/// Why a hello was given no standing.
+#[derive(Debug, thiserror::Error)]
+pub enum HelloFailed<E> {
+    /// Refused: the server that said hello is told why.
+    #[error("refused: {0}")]
+    Refused(PairingRefused),
+    /// The store could not say what the server is here. Not a refusal,
+    /// and not a stranger's standing: it is answered `Unavailable`, and
+    /// the server keeps what it cached and dials again later.
+    #[error("cannot look the server's pair up")]
+    Lookup(#[source] E),
+}
+
+impl<E> From<PairingRefused> for HelloFailed<E> {
+    fn from(refused: PairingRefused) -> Self {
+        Self::Refused(refused)
+    }
 }
 
 #[cfg(test)]

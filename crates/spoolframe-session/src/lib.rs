@@ -14,6 +14,7 @@ use spoolframe_kernel::{
 
 pub mod app_passkeys;
 pub mod auth;
+pub mod connection_id;
 pub mod connection_users;
 pub mod device_sign_in;
 pub mod invites;

@@ -20,7 +20,8 @@ use spoolframe_protocol::{FEDERATION_ALPN, ServerId, close};
 
 use crate::handler::pages;
 use crate::{
-    DialError, Dialed, FederationProtocol, Live, Peers, Shares, Strangers, SyncAnswer, Unshared,
+    DialError, Dialed, FederationProtocol, HelloFailed, Live, Peers, Shares, Strangers, SyncAnswer,
+    Unshared,
 };
 
 const SA_ID: &str = "aaaaaaaaaaaaaaaa";
@@ -33,12 +34,25 @@ struct FakePeers {
     paired: parking_lot::Mutex<HashMap<EndpointId, ServerId>>,
     held: parking_lot::Mutex<HashSet<EndpointId>>,
     unpaired: parking_lot::Mutex<Vec<EndpointId>>,
+    /// The store fails a connection's lookup, or a hello's.
+    known_fails: std::sync::atomic::AtomicBool,
+    hello_fails: std::sync::atomic::AtomicBool,
 }
+
+/// The fake store's failure.
+#[derive(Debug, thiserror::Error)]
+#[error("the store is down")]
+struct Down;
 
 #[async_trait::async_trait]
 impl Peers for FakePeers {
-    async fn known(&self, endpoint: EndpointId) -> Option<ServerId> {
-        self.paired.lock().get(&endpoint).cloned()
+    type Error = Down;
+
+    async fn known(&self, endpoint: EndpointId) -> Result<Option<ServerId>, Down> {
+        if self.known_fails.load(Ordering::Acquire) {
+            return Err(Down);
+        }
+        Ok(self.paired.lock().get(&endpoint).cloned())
     }
 
     async fn hello(
@@ -47,11 +61,14 @@ impl Peers for FakePeers {
         known: Option<&ServerId>,
         server_id: &ServerId,
         _name: &str,
-    ) -> Result<Standing, PairingRefused> {
+    ) -> Result<Standing, HelloFailed<Down>> {
+        if self.hello_fails.load(Ordering::Acquire) {
+            return Err(HelloFailed::Lookup(Down));
+        }
         let paired = self.paired.lock();
         match known {
             Some(pinned) if pinned == server_id => Ok(Standing::Paired),
-            Some(_) => Err(PairingRefused::ServerIdChanged),
+            Some(_) => Err(PairingRefused::ServerIdChanged.into()),
             None if paired.values().any(|id| id == server_id) => {
                 self.held.lock().insert(endpoint);
                 Ok(Standing::KeyHeld)
@@ -478,6 +495,27 @@ async fn a_hello_with_this_server_s_own_id_is_refused() {
         Err(DialError::Refused(PairingRefused::SameServerId))
     ));
     assert!(sa.peers.paired.lock().is_empty());
+}
+
+/// The review of 0.22: a store that cannot say what a dialling server is
+/// gives it no standing. Its connection's lookup failing turns it away as
+/// busy; its hello's failing is answered `Unavailable`. Neither is a
+/// stranger's standing, which a pair takes for an unpairing.
+#[tokio::test]
+async fn a_store_that_cannot_say_gives_no_standing() {
+    let sa = Sa::start().await;
+    let sb = endpoint(Vec::new()).await;
+    sa.pair(&sb, SB_ID);
+    sa.peers.hello_fails.store(true, Ordering::Release);
+    let said = Dialed::connect(&sb, sa.router.endpoint().addr(), hello(SB_ID)).await;
+    assert!(matches!(said, Err(DialError::Unavailable)), "{said:?}");
+    sa.peers.known_fails.store(true, Ordering::Release);
+    let said = Dialed::connect(&sb, sa.router.endpoint().addr(), hello(SB_ID)).await;
+    assert!(matches!(said, Err(DialError::Broken(_))), "{said:?}");
+    sa.peers.known_fails.store(false, Ordering::Release);
+    sa.peers.hello_fails.store(false, Ordering::Release);
+    let (_dialed, standing) = dial(&sa, &sb, SB_ID).await;
+    assert_eq!(standing, Standing::Paired);
 }
 
 /// §28: an unknown endpoint reaches only Hello and redemption; anything

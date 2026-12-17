@@ -670,7 +670,7 @@ pub enum ProfileNews {
     Removed {
         user: LocalUserId,
         device: Option<String>,
-        except: Option<usize>,
+        except: Option<crate::connection_id::ConnectionId>,
     },
     /// `user`'s PIN was set, changed or removed: `required`, whether they
     /// have one now; with `device`, only whether that device asks for it
@@ -679,7 +679,7 @@ pub enum ProfileNews {
         user: LocalUserId,
         required: bool,
         device: Option<String>,
-        except: Option<usize>,
+        except: Option<crate::connection_id::ConnectionId>,
     },
 }
 
@@ -690,7 +690,7 @@ impl ProfileNews {
         }
     }
 
-    pub fn except(&self) -> Option<usize> {
+    pub fn except(&self) -> Option<crate::connection_id::ConnectionId> {
         match self {
             Self::Removed { except, .. } | Self::PinChanged { except, .. } => *except,
         }

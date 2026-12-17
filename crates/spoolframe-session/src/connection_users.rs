@@ -1,5 +1,5 @@
 //! Who each connection acts as: the users of the sessions it made
-//! requests with, by its stable id. A connection carries any number of
+//! requests with, by its [`ConnectionId`]. A connection carries any number of
 //! sessions (§15); each one is noted when a request with it is
 //! authenticated, and let go when it ends (signed out, revoked, or the
 //! user disabled) or the connection closes. Every feature that tells a
@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use spoolframe_protocol::SessionId;
 
+use crate::connection_id::ConnectionId;
 use crate::principal::Principal;
 
 #[derive(Debug, Clone, Default)]
@@ -27,15 +28,15 @@ pub struct ConnectionUsers(Arc<Mutex<Users>>);
 #[derive(Debug, Default)]
 struct Users {
     /// Each connection's sessions, and whose each is.
-    sessions: HashMap<usize, HashMap<String, Principal>>,
+    sessions: HashMap<ConnectionId, HashMap<String, Principal>>,
     /// The connections each user acts on: what is asked most.
-    connections: HashMap<Principal, HashSet<usize>>,
+    connections: HashMap<Principal, HashSet<ConnectionId>>,
     /// The sessions locked on each connection, by connection and token.
-    locked: HashSet<(usize, String)>,
+    locked: HashSet<(ConnectionId, String)>,
 }
 
 impl Users {
-    fn set_locked(&mut self, id: usize, session: &str, locked: bool) {
+    fn set_locked(&mut self, id: ConnectionId, session: &str, locked: bool) {
         if locked {
             self.locked.insert((id, session.to_owned()));
         } else {
@@ -45,7 +46,7 @@ impl Users {
 
     /// Connection `id` no longer acts as `principal` through one session;
     /// it still does if another of its sessions is theirs.
-    fn let_go(&mut self, id: usize, principal: Principal) {
+    fn let_go(&mut self, id: ConnectionId, principal: Principal) {
         let still = self
             .sessions
             .get(&id)
@@ -65,7 +66,7 @@ impl Users {
 impl ConnectionUsers {
     /// Connection `id` made a request with `session`, which is
     /// `principal`'s, locked there or not.
-    pub fn note(&self, id: usize, session: &SessionId, principal: Principal, locked: bool) {
+    pub fn note(&self, id: ConnectionId, session: &SessionId, principal: Principal, locked: bool) {
         let mut users = self.0.lock();
         users.set_locked(id, &session.0, locked);
         let before = users
@@ -80,7 +81,7 @@ impl ConnectionUsers {
     }
 
     /// `session` is now locked on connection `id`, or unlocked.
-    pub fn set_locked(&self, id: usize, session: &str, locked: bool) {
+    pub fn set_locked(&self, id: ConnectionId, session: &str, locked: bool) {
         self.0.lock().set_locked(id, session, locked);
     }
 
@@ -88,7 +89,7 @@ impl ConnectionUsers {
     pub fn forget(&self, session: &str) {
         let mut users = self.0.lock();
         users.locked.retain(|(_, s)| s != session);
-        let gone: Vec<(usize, Principal)> = users
+        let gone: Vec<(ConnectionId, Principal)> = users
             .sessions
             .iter_mut()
             .filter_map(|(id, sessions)| sessions.remove(session).map(|p| (*id, p)))
@@ -99,7 +100,7 @@ impl ConnectionUsers {
     }
 
     /// Connection `id` closed.
-    pub fn remove(&self, id: usize) {
+    pub fn remove(&self, id: ConnectionId) {
         let mut users = self.0.lock();
         users.locked.retain(|(connection, _)| *connection != id);
         let Some(sessions) = users.sessions.remove(&id) else {
@@ -111,7 +112,7 @@ impl ConnectionUsers {
     }
 
     /// The users connection `id` acts as.
-    pub fn who(&self, id: usize) -> Vec<Principal> {
+    pub fn who(&self, id: ConnectionId) -> Vec<Principal> {
         let users = self.0.lock();
         let Some(sessions) = users.sessions.get(&id) else {
             return Vec::new();
@@ -122,7 +123,7 @@ impl ConnectionUsers {
 
     /// The users connection `id` may browse as now: those with a session
     /// there that is not locked.
-    pub fn browsing(&self, id: usize) -> Vec<Principal> {
+    pub fn browsing(&self, id: ConnectionId) -> Vec<Principal> {
         let users = self.0.lock();
         let Some(sessions) = users.sessions.get(&id) else {
             return Vec::new();
@@ -136,12 +137,12 @@ impl ConnectionUsers {
     }
 
     /// Every connection that acts as someone.
-    pub fn all(&self) -> Vec<usize> {
+    pub fn all(&self) -> Vec<ConnectionId> {
         self.0.lock().sessions.keys().copied().collect()
     }
 
     /// The connections that act as `principal`.
-    pub fn of(&self, principal: &Principal) -> Vec<usize> {
+    pub fn of(&self, principal: &Principal) -> Vec<ConnectionId> {
         self.0
             .lock()
             .connections
@@ -197,7 +198,7 @@ mod tests {
         SessionId(format!("session-{n}"))
     }
 
-    fn sorted(mut ids: Vec<usize>) -> Vec<usize> {
+    fn sorted(mut ids: Vec<ConnectionId>) -> Vec<ConnectionId> {
         ids.sort_unstable();
         ids
     }
@@ -206,26 +207,28 @@ mod tests {
     #[test]
     fn a_user_s_connections_are_those_with_a_session_of_theirs() {
         let users = ConnectionUsers::default();
+        let (one, two) = (ConnectionId::next(), ConnectionId::next());
         let (alice, bob) = (principal(1), principal(2));
-        users.note(1, &session(1), alice, false);
-        users.note(2, &session(2), bob, false);
-        users.note(2, &session(3), alice, false);
-        assert_eq!(sorted(users.of(&alice)), [1, 2]);
-        users.remove(2);
-        assert_eq!((users.of(&alice), users.of(&bob)), (vec![1], vec![]));
+        users.note(one, &session(1), alice, false);
+        users.note(two, &session(2), bob, false);
+        users.note(two, &session(3), alice, false);
+        assert_eq!(sorted(users.of(&alice)), [one, two]);
+        users.remove(two);
+        assert_eq!((users.of(&alice), users.of(&bob)), (vec![one], vec![]));
     }
 
     /// A connection signed out as alice and in as bob acts as bob alone.
     #[test]
     fn a_session_that_ended_is_let_go_on_its_connection() {
         let users = ConnectionUsers::default();
+        let one = ConnectionId::next();
         let (alice, bob) = (principal(1), principal(2));
-        users.note(1, &session(1), alice, false);
+        users.note(one, &session(1), alice, false);
         users.forget(&session(1).0);
-        users.note(1, &session(2), bob, false);
+        users.note(one, &session(2), bob, false);
         assert_eq!(
-            (users.of(&alice), users.of(&bob), users.who(1)),
-            (vec![], vec![1], vec![bob])
+            (users.of(&alice), users.of(&bob), users.who(one)),
+            (vec![], vec![one], vec![bob])
         );
     }
 
@@ -234,15 +237,16 @@ mod tests {
     #[test]
     fn a_locked_session_is_not_browsed_as() {
         let users = ConnectionUsers::default();
+        let one = ConnectionId::next();
         let (alice, bob) = (principal(1), principal(2));
-        users.note(1, &session(1), alice, false);
-        users.note(1, &session(2), bob, false);
-        users.set_locked(1, &session(1).0, true);
-        assert_eq!(users.browsing(1), [bob]);
-        assert_eq!(sorted(users.of(&alice)), [1], "still acts as her");
-        users.set_locked(1, &session(1).0, false);
-        assert_eq!(users.browsing(1).len(), 2);
-        users.remove(1);
+        users.note(one, &session(1), alice, false);
+        users.note(one, &session(2), bob, false);
+        users.set_locked(one, &session(1).0, true);
+        assert_eq!(users.browsing(one), [bob]);
+        assert_eq!(sorted(users.of(&alice)), [one], "still acts as her");
+        users.set_locked(one, &session(1).0, false);
+        assert_eq!(users.browsing(one).len(), 2);
+        users.remove(one);
         assert!(users.0.lock().locked.is_empty(), "let go with it");
     }
 
@@ -251,11 +255,12 @@ mod tests {
     #[test]
     fn a_user_is_let_go_with_their_last_session_on_a_connection() {
         let users = ConnectionUsers::default();
+        let one = ConnectionId::next();
         let alice = principal(1);
-        users.note(1, &session(1), alice, false);
-        users.note(1, &session(2), alice, false);
+        users.note(one, &session(1), alice, false);
+        users.note(one, &session(2), alice, false);
         users.forget(&session(1).0);
-        assert_eq!(users.of(&alice), [1]);
+        assert_eq!(users.of(&alice), [one]);
         users.forget(&session(2).0);
         assert!(users.of(&alice).is_empty());
     }

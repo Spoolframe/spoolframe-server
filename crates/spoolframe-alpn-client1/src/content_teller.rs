@@ -39,6 +39,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::catalog::flush::Flush;
 use crate::catalog::{Composite, LiveCatalog, ids};
+use crate::connection_id::ConnectionId;
 use crate::connection_users::ConnectionUsers;
 use crate::events::{ConnectionFeatures, EventStreams, ItemsByConnection, affected_connections};
 use crate::principal::{Actor, Principal};
@@ -53,8 +54,14 @@ const CONTENT_CHANGES_TARGET: &str = "spoolframe_server::content_changes";
 const MOST_NOTED: usize = 256;
 
 /// The `Item` ids each connection was served, with the library each is
-/// in, by stable id, newest last.
+/// in, newest last.
 pub(crate) type ItemListeners = ItemsByConnection<LibraryId, MOST_NOTED>;
+
+impl ItemListeners {
+    pub(crate) fn new(registry: crate::connection_registry::Registry) -> Self {
+        Self::of(registry, |entry| &mut entry.items)
+    }
+}
 
 /// Sharing changed for some people, or everyone: what their
 /// connections were served may now be in a library they no longer see,
@@ -281,7 +288,7 @@ impl Teller {
         };
         // A paired server's session is not pushed, nor nobody's, nor a
         // session locked on its connection.
-        let told: Vec<(usize, Vec<Principal>)> = self
+        let told: Vec<(ConnectionId, Vec<Principal>)> = self
             .users
             .all()
             .into_iter()
@@ -379,6 +386,7 @@ fn serves(composite: &Composite, library: &LibraryId) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connection_registry::Registry;
 
     fn library(server: &str, section: &str) -> Visible {
         let local = LibraryId::new(Namespace::Plex, section).unwrap();
@@ -543,7 +551,7 @@ mod tests {
                 live: std::sync::Arc::downgrade(&live),
                 users: ConnectionUsers::default(),
                 features: ConnectionFeatures::default(),
-                items: ItemListeners::default(),
+                items: ItemListeners::new(Registry::default()),
                 sharing: std::sync::Arc::downgrade(&sharing),
                 store,
                 streams: EventStreams::default(),
@@ -617,22 +625,25 @@ mod tests {
         let sharing = crate::sharing::Sharing::load(store.clone(), Some(live.clone()))
             .await
             .unwrap();
-        let users = ConnectionUsers::default();
-        let features = ConnectionFeatures::default();
+        let registry = Registry::default();
+        let one = ConnectionId::next();
+        let _open = registry.register(one, 0);
+        let users = registry.users().clone();
+        let features = ConnectionFeatures::new(registry.clone());
         let alice = Principal::LocalUser(crate::store::users::LocalUserId::from_uuid(
             uuid::Uuid::from_u128(1),
         ));
         let session = spoolframe_protocol::SessionId("alice".into());
-        users.note(1, &session, alice, false);
-        features.note(1, spoolframe_protocol::Features::all());
+        registry.note_user(one, &session, alice, false);
+        features.note(one, spoolframe_protocol::Features::all());
         let teller = Teller {
             live: std::sync::Arc::downgrade(&live),
             users: users.clone(),
             features,
-            items: ItemListeners::default(),
+            items: ItemListeners::new(registry.clone()),
             sharing: std::sync::Arc::downgrade(&sharing),
             store: store.clone(),
-            streams: EventStreams::default(),
+            streams: EventStreams::new(registry.clone()),
         };
         let edited = batch(&[Tag::section(crate::catalog::FIRST_PLEX_SERVER, "2")]);
         // Every connection of the database held: the admins' read waits.
@@ -644,7 +655,7 @@ mod tests {
         for _ in 0..10 {
             tokio::task::yield_now().await;
         }
-        users.set_locked(1, &session.0, true);
+        users.set_locked(one, &session.0, true);
         drop(held);
         telling.await.unwrap();
         assert_eq!(live.told().counts(), (0, 0), "told as she browsed before");
@@ -652,15 +663,18 @@ mod tests {
 
     #[test]
     fn a_connection_is_told_of_its_newest_items_only() {
-        let listeners = ItemListeners::default();
+        let registry = Registry::default();
+        let listeners = ItemListeners::new(registry.clone());
+        let one = ConnectionId::next();
+        let open = registry.register(one, 0);
         let films = library("plex", "2").id;
         for n in 0..=MOST_NOTED {
-            listeners.note(1, &film(&n.to_string()), films.clone());
+            listeners.note(one, &film(&n.to_string()), films.clone());
         }
-        let noted = listeners.of_connection(1);
+        let noted = listeners.of_connection(one);
         assert_eq!(noted.len(), MOST_NOTED);
         assert_eq!(noted[0], served("1"), "the oldest went");
-        listeners.remove(1);
-        assert!(listeners.of_connection(1).is_empty());
+        drop(open);
+        assert!(listeners.of_connection(one).is_empty());
     }
 }

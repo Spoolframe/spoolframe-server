@@ -21,6 +21,7 @@ use crate::store::watch::{AsOf, TitleRows, TitleSaved, WatchUpdate};
 use crate::store::{Store, StoreError};
 pub use spoolframe_policy::watch::WatchRules;
 use spoolframe_policy::watch::credits_to_end;
+use spoolframe_session::connection_id::ConnectionId;
 
 mod browse;
 mod next_up;
@@ -185,9 +186,9 @@ pub struct WatchChange {
     /// devices are told: a mark, a hide or unhide, an offline sync, a
     /// playback stopped, or progress that turned.
     pub shown: bool,
-    /// The connection (its stable id) it came through, which is not told;
+    /// The connection it came through, which is not told;
     /// `None` from elsewhere (MCP, the web).
-    pub from: Option<usize>,
+    pub from: Option<ConnectionId>,
 }
 
 /// A state written by [`Watch::save_as_of`].
@@ -363,7 +364,7 @@ impl Watch {
         principal: Principal,
         id: &MediaId,
         position: Duration,
-        from: Option<usize>,
+        from: Option<ConnectionId>,
     ) -> Result<(), WatchError> {
         if !tracked(id) {
             return Err(WatchError::NotTracked(id.clone()));
@@ -482,7 +483,7 @@ impl Watch {
         &self,
         principal: Principal,
         entries: Vec<(MediaId, Offline)>,
-        from: Option<usize>,
+        from: Option<ConnectionId>,
     ) -> Result<Vec<Synced>, WatchError> {
         let mut fetched = stream::iter(entries)
             .map(|(id, offline)| async move {
@@ -588,7 +589,7 @@ impl Watch {
         &self,
         principal: Principal,
         id: &MediaId,
-        from: Option<usize>,
+        from: Option<ConnectionId>,
     ) -> Result<(), WatchError> {
         if !tracked(id) {
             return Err(WatchError::NotTracked(id.clone()));
@@ -607,7 +608,7 @@ impl Watch {
         &self,
         principal: Principal,
         id: &MediaId,
-        from: Option<usize>,
+        from: Option<ConnectionId>,
     ) -> Result<(), WatchError> {
         if !tracked(id) {
             return Err(WatchError::NotTracked(id.clone()));
@@ -629,7 +630,7 @@ impl Watch {
         &self,
         principal: Principal,
         id: &MediaId,
-        from: Option<usize>,
+        from: Option<ConnectionId>,
     ) -> Result<(), WatchError> {
         if !tracked(id) {
             return Ok(());
@@ -700,7 +701,7 @@ impl Watch {
         id: &MediaId,
         position: Duration,
         as_of_ms: Option<i64>,
-        from: Option<usize>,
+        from: Option<ConnectionId>,
     ) -> Result<Option<Duration>, WatchError> {
         if !tracked(id) {
             return Err(WatchError::NotTracked(id.clone()));
@@ -758,7 +759,7 @@ impl Watch {
     }
 
     /// Tell that what clients show of `id` changed, no state written.
-    fn shown(&self, principal: Principal, id: &MediaId, from: Option<usize>) {
+    fn shown(&self, principal: Principal, id: &MediaId, from: Option<ConnectionId>) {
         self.tell(WatchChange {
             principal,
             items: vec![id.clone()],
@@ -775,7 +776,7 @@ impl Watch {
         principal: Principal,
         id: &MediaId,
         watched: bool,
-        from: Option<usize>,
+        from: Option<ConnectionId>,
     ) -> Result<(), WatchError> {
         match id.kind() {
             MediaKind::Season | MediaKind::Show => {

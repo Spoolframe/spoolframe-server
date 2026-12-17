@@ -2480,6 +2480,22 @@ const INSIDE_NETNS: &str = "SPOOLFRAME_TEST_PRIVATE_LAN";
 /// host or container has) and taking multicast, and assert that it passed there.
 /// Returns `true` in the copy inside, which then runs the test's body;
 /// `false` in the outer one, which has nothing left to do.
+/// `library` on `server` shared with `user` alone (P9-12): hidden from
+/// everyone else.
+pub async fn shared_only_with(
+    server: &TestServer,
+    library: &spoolframe_types::LibraryId,
+    user: &str,
+) {
+    let user = server.store.user_by_name(user).await.unwrap().unwrap().id;
+    let only: std::collections::BTreeSet<String> = [format!("local:{user}")].into_iter().collect();
+    server
+        .sharing
+        .set(library, false, &only, "root")
+        .await
+        .unwrap();
+}
+
 pub fn private_netns(module: &str, test: &str) -> bool {
     in_netns(module, test, "true", false)
 }

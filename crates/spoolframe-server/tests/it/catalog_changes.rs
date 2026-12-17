@@ -675,20 +675,7 @@ async fn a_film_of_a_library_taken_away_is_not_told() {
 
 /// Library 2 shared with alice alone, on `server`.
 async fn only_alice_sees_library_2(server: &TestServer) {
-    let alice = server
-        .store
-        .user_by_name("alice")
-        .await
-        .unwrap()
-        .unwrap()
-        .id;
-    let only_alice: std::collections::BTreeSet<String> =
-        [format!("local:{alice}")].into_iter().collect();
-    server
-        .sharing
-        .set(&library("2"), false, &only_alice, "root")
-        .await
-        .unwrap();
+    crate::support::shared_only_with(server, &library("2"), "alice").await;
 }
 
 /// An admin made a consumer, their connection left open with no request

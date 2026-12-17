@@ -33,6 +33,8 @@ use crate::announce::Told;
 use crate::artwork::{Artwork, ArtworkError};
 use crate::auth::{LoginError, UnlockError};
 use crate::connected::ConnectedDevice;
+use crate::connection_id::ConnectionId;
+use crate::connection_registry::Registry;
 use crate::connections::{Connections, RemotePlace};
 use crate::events::{Addresses, EventStreams};
 use crate::passkeys::{CeremonyError, SignInError};
@@ -99,8 +101,11 @@ pub struct ClientProtocol {
     /// The HTTP playback port (PX-49), when it is on: what turns the
     /// `http-playback` experimental feature on.
     http_playback: Option<Arc<dyn PlaybackUrls>>,
+    /// Everything kept of each open connection, one entry each, gone as
+    /// its accept loop ends: what every feature's listeners keep.
+    registry: Registry,
     /// Who each connection acts as, by session: what every feature's
-    /// listeners ask.
+    /// listeners ask. The registry's.
     users: crate::connection_users::ConnectionUsers,
     /// The connections told of playlist changes (PX-40).
     playlist_listeners: crate::events::PlaylistListeners,
@@ -129,16 +134,16 @@ pub struct ClientProtocol {
 }
 
 /// [`ClientProtocol::remote_plays`].
-type RemotePlays = Arc<parking_lot::Mutex<HashMap<String, usize>>>;
+type RemotePlays = Arc<parking_lot::Mutex<HashMap<String, ConnectionId>>>;
 
 /// What one connection has said so far.
 #[derive(Debug)]
 struct ConnectionState {
-    /// Its number, never another's: what its playbacks name it by, so
-    /// they are known as a killed app's once it closes or a newer one
-    /// opens. Not the connection's `stable_id`, which a later connection
-    /// may get again.
-    number: u64,
+    /// Its id, never another's: what everything kept of it is keyed by,
+    /// and what its playbacks name it by, so they are known as a killed
+    /// app's once it closes or a newer one opens. Not the connection's
+    /// `stable_id`, which a later connection may get again.
+    id: ConnectionId,
     /// Its limits, and its streams being answered (PX-10).
     peer: Arc<Peer>,
     hello: OnceLock<Hello>,
@@ -192,7 +197,7 @@ impl ConnectionState {
     /// as the vod service takes it: its number, and its link.
     fn seat(&self) -> context::Seat<'_> {
         context::Seat {
-            connection: self.number,
+            connection: self.id,
             link: self,
         }
     }
@@ -249,6 +254,20 @@ impl ConnectionState {
 /// The most paths a connection's log line names: the first few, which
 /// tell how it came to be direct, and the rest left out.
 const LOGGED_PATHS: usize = 8;
+
+/// The item whose subtitle timings a request makes its connection hear
+/// of (PX-03), once the request is served: its tracks asked, or one of
+/// its subtitles played, synced or offset.
+fn subtitle_heard(request: &Request) -> Option<&spoolframe_types::MediaId> {
+    match request {
+        Request::Tracks { id }
+        | Request::StartPlayback { id, .. }
+        | Request::SyncSubtitle { id, .. }
+        | Request::UseOriginalSubtitleTiming { id, .. }
+        | Request::SetSubtitleOffset { id, .. } => Some(id),
+        _ => None,
+    }
+}
 
 /// A request [`spoolframe_protocol::policy::retry_safe`] once called
 /// retry-safe, and now sent with an operation id: one sent without (an
@@ -451,15 +470,14 @@ fn path_now(connection: &iroh::endpoint::Connection, uplink: &crate::uplink::Upl
 ///
 /// A move onto the LAN from a path that was not ([`reached_lan`]), once
 /// it has held [`LAN_HOLD`] ([`LanHold`]), lets go of the WAN places its
-/// playbacks hold, by `stable_id`, the connection the uplink knows them
-/// by; each is told, and its device plans it again for the LAN
+/// playbacks hold, by the connection's id, as the uplink knows them; each
+/// is told, and its device plans it again for the LAN
 /// ([`crate::uplink::Uplink::moved_onto_lan`]). The hold is acted on only
 /// if the path read from the connection then is still on the LAN: iroh can
 /// clear a selection with no event. A move off the LAN counts those plays
 /// off it again ([`crate::uplink::Uplink::moved_off_lan`]).
 async fn log_paths(
     connection: iroh::endpoint::WeakConnectionHandle,
-    stable_id: usize,
     mut events: iroh::endpoint::PathEventStream,
     state: std::sync::Weak<ConnectionState>,
 ) {
@@ -517,14 +535,14 @@ async fn log_paths(
                 state
                     .lan_held
                     .store(false, std::sync::atomic::Ordering::Release);
-                state.uplink.moved_off_lan(stable_id);
+                state.uplink.moved_off_lan(state.id);
             }
         }
         if due_now && hold.held(now) && selected.on_lan() {
             state
                 .lan_held
                 .store(true, std::sync::atomic::Ordering::Release);
-            state.uplink.moved_onto_lan(stable_id);
+            state.uplink.moved_onto_lan(state.id);
         }
         let Some(before) = before else {
             continue;
@@ -825,8 +843,9 @@ impl ClientProtocol {
             told.clone(),
             services.auth.store().clock(),
         ));
+        let registry = Registry::new(crate::connection_users::ConnectionUsers::default());
         let addresses = Addresses {
-            streams: EventStreams::default(),
+            streams: EventStreams::new(registry.clone()),
             connections: connections.clone(),
             told,
         };
@@ -851,20 +870,20 @@ impl ClientProtocol {
         tokio::spawn(crate::uplink::Uplink::keep_subnets(Arc::downgrade(
             &services.uplink,
         )));
-        let users = crate::connection_users::ConnectionUsers::default();
-        let playlist_listeners = crate::events::PlaylistListeners::new(users.clone());
+        let users = registry.users().clone();
+        let playlist_listeners = crate::events::PlaylistListeners::new(registry.clone());
         tokio::spawn(crate::events::tell_playlist_news(
             services.playlists.news(),
             playlist_listeners.clone(),
             addresses.streams.clone(),
         ));
-        let subtitle_listeners = crate::events::SubtitleListeners::default();
+        let subtitle_listeners = crate::events::SubtitleListeners::new(registry.clone());
         tokio::spawn(crate::events::tell_subtitle_news(
             services.subtitle_timings.changes(),
             subtitle_listeners.clone(),
             addresses.streams.clone(),
         ));
-        let download_listeners = crate::events::DownloadListeners::new(users.clone());
+        let download_listeners = crate::events::DownloadListeners::new(registry.clone());
         tokio::spawn(crate::events::tell_download_news(
             services.downloads.subscribe(),
             download_listeners.clone(),
@@ -875,7 +894,7 @@ impl ClientProtocol {
             download_listeners.clone(),
             addresses.streams.clone(),
         ));
-        let federation_listeners = crate::events::FederationListeners::default();
+        let federation_listeners = crate::events::FederationListeners::new(registry.clone());
         if let Some(federation) = &services.federation {
             tokio::spawn(crate::events::tell_libraries_news(
                 federation.libraries_changed(),
@@ -892,7 +911,7 @@ impl ClientProtocol {
             services.auth.clone(),
             users.clone(),
         ));
-        let features = crate::events::ConnectionFeatures::default();
+        let features = crate::events::ConnectionFeatures::new(registry.clone());
         tokio::spawn(crate::events::tell_watch_news(
             services.watch.changes(),
             users.clone(),
@@ -900,7 +919,7 @@ impl ClientProtocol {
             addresses.streams.clone(),
         ));
         // RFC-007: what changed in Plex, to connections with the feature.
-        let item_listeners = crate::content_teller::ItemListeners::default();
+        let item_listeners = crate::content_teller::ItemListeners::new(registry.clone());
         if let Some(live) = &services.live {
             tokio::spawn(
                 crate::content_teller::Teller {
@@ -957,6 +976,7 @@ impl ClientProtocol {
             operations: Arc::new(operations::new(budgets)),
             desk,
             http_playback,
+            registry,
             users,
             playlist_listeners,
             subtitle_listeners,
@@ -1003,14 +1023,12 @@ impl ClientProtocol {
             who: who.clone(),
             session: session.clone(),
             device: connection.remote_id(),
-            origin: connection.stable_id(),
+            origin: state.id,
             unlocked,
             client: client_info(hello),
             negotiated: context::Negotiated {
                 federated: self.federation_for(hello, who).is_some(),
-                meta_libraries: self
-                    .features
-                    .has(connection.stable_id(), Feature::MetaLibraries),
+                meta_libraries: self.features.has(state.id, Feature::MetaLibraries),
                 capabilities: state.capabilities.get().cloned().flatten(),
             },
             hidden: Arc::new(self.services.sharing.hidden_from(&who.actor())),
@@ -1267,8 +1285,7 @@ impl ClientProtocol {
         let encoded = write.in_scope(|| {
             encode_reply(
                 &response,
-                self.features
-                    .has(connection.stable_id(), Feature::RatingSources),
+                self.features.has(state.id, Feature::RatingSources),
             )
         });
         let written = match encoded {
@@ -1600,7 +1617,7 @@ impl ClientProtocol {
                     },
                 );
                 let agreed = hello.features & features();
-                self.features.note(connection.stable_id(), agreed);
+                self.features.note(state.id, agreed);
                 profile_events = agreed.contains(Feature::October2026);
                 // As for the events stream: closed meanwhile, the
                 // accept loop's closed() may have come first.
@@ -1628,9 +1645,9 @@ impl ClientProtocol {
             // server's play connection is not held open to be asked on
             // while it closes.
             let peer = profile_events.then_some(&*state.peer);
-            self.open_events(connection, peer).await;
+            self.open_events(connection, state.id, peer).await;
             // A device that kept a session is signed in already.
-            self.addresses.tell(connection.stable_id());
+            self.addresses.tell(state.id);
         }
         // The features this connection's Hello asked for that are on: from
         // the Hello kept, the first (PX-49).
@@ -1641,10 +1658,7 @@ impl ClientProtocol {
             )
         });
         // And the regular ones it named that this server has.
-        let features = self
-            .features
-            .get(connection.stable_id())
-            .unwrap_or_default();
+        let features = self.features.get(state.id).unwrap_or_default();
         Ok::<_, Error>(Reply::ServerInfo(ServerInfo {
             name: self.name.get(),
             experimental,
@@ -1677,7 +1691,7 @@ impl ClientProtocol {
         // A feature's request is answered only where both named it; to
         // any other connection it is one this server does not know.
         if let Some(feature) = request.feature()
-            && !self.features.has(connection.stable_id(), feature)
+            && !self.features.has(state.id, feature)
         {
             return Response::Err(Error::Unsupported {
                 request: name.to_owned(),
@@ -2014,8 +2028,8 @@ impl ClientProtocol {
                 // Noted under the locks, so a switch of profiles beside
                 // it is never undone by it.
                 if !who.password_change_only() {
-                    self.users.note(
-                        connection.stable_id(),
+                    self.registry.note_user(
+                        state.id,
                         &session,
                         who.principal(),
                         locks.locked(&session),
@@ -2033,10 +2047,9 @@ impl ClientProtocol {
     /// for what its people are told: a profile switched away from is
     /// told nothing until its PIN is entered again. Called with the
     /// locks held, so two changes beside each other are noted in order.
-    fn note_locks(&self, connection: &Connection, locks: &Locks) {
-        let id = connection.stable_id();
+    fn note_locks(&self, id: ConnectionId, locks: &Locks) {
         for session in locks.needs_pin.keys() {
-            self.users
+            self.registry
                 .set_locked(id, session, locks.locked(&SessionId(session.clone())));
         }
     }
@@ -2864,6 +2877,9 @@ impl ClientProtocol {
             Request::Item { id } => Some(id.clone()),
             _ => None,
         };
+        // So is an item whose subtitle timings a request asks after: only
+        // once it was served, or a refused one is told of its timings.
+        let heard = subtitle_heard(&request).cloned();
         // The catalog's and a playback's services enter the scope
         // themselves, from the caller; the requests not yet extracted are
         // served in it here.
@@ -2888,9 +2904,7 @@ impl ClientProtocol {
         // request now, and telling of it later needs none either. One
         // not placed is not noted.
         if let (Some(id), Ok(Reply::Item { .. })) = (&item, &served)
-            && self
-                .features
-                .has(connection.stable_id(), Feature::CatalogChanges)
+            && self.features.has(state.id, Feature::CatalogChanges)
             && let Some(library) = self
                 .services
                 .live
@@ -2898,8 +2912,10 @@ impl ClientProtocol {
                 .and_then(|live| live.composite())
                 .and_then(|composite| composite.known_library_of(id))
         {
-            self.item_listeners
-                .note(connection.stable_id(), id, library);
+            self.item_listeners.note(state.id, id, library);
+        }
+        if let (Some(id), Ok(_)) = (&heard, &served) {
+            self.subtitle_listeners.note(state.id, id, ());
         }
         served
     }
@@ -2936,9 +2952,7 @@ impl ClientProtocol {
         }
         // P9-12: a meta library is only for a client that named the
         // feature; to any other, a `meta:` id names nothing.
-        if !self
-            .features
-            .has(connection.stable_id(), Feature::MetaLibraries)
+        if !self.features.has(state.id, Feature::MetaLibraries)
             && spoolframe_protocol::meta_libraries::names_meta(&request)
         {
             return Err(Error::NotFound {
@@ -2969,18 +2983,10 @@ impl ClientProtocol {
             }
         }
         // Every connection is told of the changes to the playlists each
-        // user it acts as sees, of their downloads and likes, and of the
-        // subtitle timings of the items whose tracks it asks for or plays.
-        self.playlist_listeners.note(connection.stable_id());
-        self.download_listeners.note(connection.stable_id());
-        if let Request::Tracks { id }
-        | Request::StartPlayback { id, .. }
-        | Request::SyncSubtitle { id, .. }
-        | Request::UseOriginalSubtitleTiming { id, .. }
-        | Request::SetSubtitleOffset { id, .. } = &request
-        {
-            self.subtitle_listeners.note(connection.stable_id(), id, ());
-        }
+        // user it acts as sees, and of their downloads and likes (the
+        // subtitle timings: once served, in `serve`).
+        self.playlist_listeners.note(state.id);
+        self.download_listeners.note(state.id);
         // PX-38: downloads only on a platform that has them. A paired
         // server downloading for its user's device (P8-07) names the
         // device's platform with each request instead.
@@ -3017,7 +3023,7 @@ impl ClientProtocol {
             }
         }
         if federation.is_some() {
-            self.federation_listeners.note(connection.stable_id(), ());
+            self.federation_listeners.note(state.id);
         }
         if federation.is_none()
             && matches!(
@@ -3045,7 +3051,7 @@ impl ClientProtocol {
             Request::ActivateProfile => {
                 let mut locks = state.locks.lock();
                 locks.activate(&session);
-                self.note_locks(connection, &locks);
+                self.note_locks(state.id, &locks);
                 Ok(Reply::Done)
             }
             Request::PlaybackProgressSequence { handle } => self
@@ -3105,7 +3111,7 @@ impl ClientProtocol {
                     return Err(Error::ProfileLocked);
                 }
                 locks.unlock(&session);
-                self.note_locks(connection, &locks);
+                self.note_locks(state.id, &locks);
                 Ok(Reply::Done)
             }
             Request::SetPin { pin, proof } => self
@@ -3199,7 +3205,7 @@ impl ClientProtocol {
                         {
                             locks.unlock(&session);
                         }
-                        self.note_locks(connection, &locks);
+                        self.note_locks(state.id, &locks);
                     }
                 };
                 self.session()
@@ -3743,7 +3749,7 @@ impl ClientProtocol {
                     onward_share,
                     source,
                 };
-                self.start(connection, state, &caller, start).await
+                self.start(state, &caller, start).await
             }
             Request::ChangeSubtitle {
                 handle,
@@ -4147,7 +4153,6 @@ impl ClientProtocol {
     /// `playback` span's outcome is the error the device is told.
     async fn start(
         &self,
-        connection: &Connection,
         state: &ConnectionState,
         caller: &context::Caller,
         start: spoolframe_services::vod::Start,
@@ -4156,7 +4161,7 @@ impl ClientProtocol {
         // A paired server's user's: its end but by its own stop told, so
         // kept as soon as it is open, before anything can end it.
         let remote = matches!(caller.who, Who::Remote(_));
-        let device = connection.stable_id();
+        let device = state.id;
         let published = |handle: &PlaybackHandle| {
             if remote {
                 self.remote_plays.lock().insert(handle.0.clone(), device);
@@ -4269,7 +4274,7 @@ impl ClientProtocol {
             .connections
             .signed_in(&connection.remote_id(), user.as_deref(), true)
         {
-            self.addresses.tell(id);
+            self.addresses.tell_stable(id);
         }
     }
 
@@ -4281,7 +4286,7 @@ impl ClientProtocol {
             .connections
             .signed_in(&connection.remote_id(), None, false)
         {
-            self.addresses.tell(id);
+            self.addresses.tell_stable(id);
         }
     }
 
@@ -4296,13 +4301,13 @@ impl ClientProtocol {
             .remote_sessions()
             .endpoint_pairs(&endpoint.to_string());
         for id in self.connections.remote_signed_in(&endpoint, &pairs) {
-            self.addresses.tell(id);
+            self.addresses.tell_stable(id);
         }
     }
 
     /// Open the server→client events stream for `connection`, and tell
     /// `peer` of it, if given.
-    async fn open_events(&self, connection: &Connection, peer: Option<&Peer>) {
+    async fn open_events(&self, connection: &Connection, id: ConnectionId, peer: Option<&Peer>) {
         let opened = async {
             let mut stream = connection.open_uni().await.map_err(std::io::Error::other)?;
             stream.write_u8(uni::EVENTS).await?;
@@ -4314,15 +4319,12 @@ impl ClientProtocol {
         let within = self.connections.admission().first_frame;
         match tokio::time::timeout(within, opened).await {
             Ok(Ok(stream)) => {
-                let id = connection.stable_id();
-                let stream = self.addresses.streams.insert(id, stream);
-                if let Some(peer) = peer {
+                // Closed while the stream opened, it is not kept: its
+                // registration is gone.
+                if let Some(stream) = self.addresses.streams.insert(id, stream)
+                    && let Some(peer) = peer
+                {
                     peer.events_opened(stream);
-                }
-                // Closed while the stream opened: the accept loop's
-                // remove() may have run before this insert.
-                if connection.close_reason().is_some() {
-                    self.addresses.streams.remove(id);
                 }
             }
             Ok(Err(e)) => tracing::debug!(error = %e, "cannot open the events stream"),
@@ -4336,7 +4338,7 @@ impl ClientProtocol {
 
 impl ProtocolHandler for ClientProtocol {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        let id = connection.stable_id();
+        let stable = connection.stable_id();
         // Named by its key in the log: who is signed in on it is a matter
         // of each request's session, not of the connection (P1-12).
         let endpoint = connection.remote_id();
@@ -4398,8 +4400,11 @@ impl ProtocolHandler for ClientProtocol {
         let path_events = connection.path_events();
         let path = path_now(&connection, &self.services.uplink);
         let lan_held = std::sync::atomic::AtomicBool::new(path.on_lan());
+        let id = ConnectionId::next();
+        let registration = self.registry.register(id, stable);
+        self.services.playbacks.connection_opened(id);
         let state = Arc::new(ConnectionState {
-            number: self.services.playbacks.connection_opened(),
+            id,
             peer,
             hello: OnceLock::new(),
             capabilities: OnceLock::new(),
@@ -4423,7 +4428,6 @@ impl ProtocolHandler for ClientProtocol {
         }
         tokio::spawn(log_paths(
             connection.weak_handle(),
-            connection.stable_id(),
             path_events,
             Arc::downgrade(&state),
         ));
@@ -4492,17 +4496,11 @@ impl ProtocolHandler for ClientProtocol {
 
         // What it carried since the last count: the rest of its bytes.
         state.count_link(&connection, false);
-        self.addresses.streams.remove(id);
-        self.playlist_listeners.remove(id);
-        self.subtitle_listeners.remove(id);
-        self.item_listeners.remove(id);
-        self.download_listeners.remove(id);
-        self.federation_listeners.remove(id);
-        self.features.remove(id);
-        self.users.remove(id);
-        self.connections.remove(id);
-        self.services.connected.closed(id);
-        self.services.playbacks.connection_closed(state.number);
+        // Everything kept of it goes, and nothing noted later is kept.
+        drop(registration);
+        self.connections.remove(stable);
+        self.services.connected.closed(stable);
+        self.services.playbacks.connection_closed(id);
         let signed_in = state.peer.was_signed_in();
         if signed_in || !hung_up(&reason) {
             tracing::info!(
@@ -5477,7 +5475,7 @@ async fn follow_remote(
     handle: PlaybackHandle,
     playbacks: Arc<Playbacks>,
     streams: crate::events::EventStreams,
-    device: usize,
+    device: ConnectionId,
 ) {
     use crate::playback::OriginEvent;
     use spoolframe_protocol::Event;
@@ -6193,13 +6191,14 @@ mod tests {
         let at = std::time::Instant::now();
         let before = LinkPath::Unknown;
         assert!(!before.on_lan(), "planned as WAN");
-        uplink.started("play", crate::uplink::Class::Owner, 7, None);
+        let seven = ConnectionId::next();
+        uplink.started("play", crate::uplink::Class::Owner, seven, None);
         let mut hold = LanHold::default();
         let home = lan("192.168.1.7:54983");
         hold.moved(&before, &home, at);
         let mut act = |now| {
             if hold.held(now) && home.on_lan() {
-                uplink.moved_onto_lan(7);
+                uplink.moved_onto_lan(seven);
             }
         };
         act(at + Duration::from_secs(1));
@@ -6210,7 +6209,7 @@ mod tests {
             uplink.rebalance(),
             vec![crate::uplink::Told {
                 handle: "play".into(),
-                connection: 7,
+                connection: seven,
                 max_bitrate: None,
             }]
         );

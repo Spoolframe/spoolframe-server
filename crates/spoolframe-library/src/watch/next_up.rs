@@ -13,6 +13,7 @@ use spoolframe_types::{Item, MediaId};
 
 use super::{CATALOG_FETCHES, NEXT_UP_SHOWS, Watch, WatchError};
 use crate::principal::Principal;
+use spoolframe_session::connection_id::ConnectionId;
 
 /// How long the list of blocked shows waits for the catalog, all of them
 /// together: a show not looked up by then is listed by its id alone, so
@@ -28,7 +29,7 @@ impl Watch {
         &self,
         principal: Principal,
         show: &MediaId,
-        from: Option<usize>,
+        from: Option<ConnectionId>,
     ) -> Result<(), WatchError> {
         let ids = self.served_show_ids(show).await?;
         self.store.keep_show_ids(&show.to_string(), &ids).await?;
@@ -44,7 +45,7 @@ impl Watch {
         &self,
         principal: Principal,
         show: &MediaId,
-        from: Option<usize>,
+        from: Option<ConnectionId>,
     ) -> Result<(), WatchError> {
         self.store
             .unhide_next_up(principal, &show.to_string())
@@ -59,7 +60,7 @@ impl Watch {
         &self,
         principal: Principal,
         show: &MediaId,
-        from: Option<usize>,
+        from: Option<ConnectionId>,
     ) -> Result<(), WatchError> {
         let ids = self.served_show_ids(show).await?;
         self.store.keep_show_ids(&show.to_string(), &ids).await?;
@@ -75,7 +76,7 @@ impl Watch {
         &self,
         principal: Principal,
         show: &MediaId,
-        from: Option<usize>,
+        from: Option<ConnectionId>,
     ) -> Result<(), WatchError> {
         self.store
             .unblock_next_up(principal, &show.to_string())
@@ -228,7 +229,7 @@ impl Watch {
         &self,
         principal: Principal,
         show: &MediaId,
-        from: Option<usize>,
+        from: Option<ConnectionId>,
     ) {
         self.next_up.lock().forget(principal);
         self.shown(principal, show, from);
