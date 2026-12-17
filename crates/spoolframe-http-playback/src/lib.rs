@@ -9,7 +9,7 @@
 
 // The module below keeps its `crate::` paths here, as it had in
 // spoolframe-server, so it moved unchanged.
-use spoolframe_kernel::{announce, clock};
+use spoolframe_kernel::{announce, clock, files};
 use spoolframe_peering::federation;
 use spoolframe_services::{metrics, services};
 use spoolframe_session::auth;

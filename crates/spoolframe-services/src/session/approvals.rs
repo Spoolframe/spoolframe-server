@@ -153,7 +153,7 @@ impl SessionService<'_> {
                     offered_by: hashed(caller),
                 },
             );
-            match offered {
+            match offered.map_err(internal)? {
                 Some(request) => {
                     tracing::info!(
                         user = %user.username,
@@ -229,7 +229,12 @@ impl SessionService<'_> {
                 .desk
                 .ties
                 .begin(&hashed(caller), user.user)
-                .map_err(|_| SessionError::RateLimited(crate::ties::TIE_CHALLENGE_LIFETIME))?;
+                .map_err(|e| match e {
+                    crate::ties::ChallengeError::Full => {
+                        SessionError::RateLimited(crate::ties::TIE_CHALLENGE_LIFETIME)
+                    }
+                    e @ crate::ties::ChallengeError::NoRandomness(_) => internal(e),
+                })?;
             Ok(TieChallenge {
                 nonce,
                 server: *self.server(),

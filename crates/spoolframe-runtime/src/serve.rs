@@ -1777,7 +1777,9 @@ async fn run(
     }
     // Only a server with no users offers setup, and only to someone who
     // can read this log.
-    let setup_code = (auth.store().user_count().await? == 0).then(SetupCode::generate);
+    let setup_code = (auth.store().user_count().await? == 0)
+        .then(SetupCode::generate)
+        .transpose()?;
     let (admin_addr, admin) = admin::serve(
         admin_listen,
         Admin {

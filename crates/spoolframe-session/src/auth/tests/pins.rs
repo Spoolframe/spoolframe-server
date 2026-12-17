@@ -98,6 +98,78 @@ async fn ten_wrong_current_pins_revoke_that_device_s_session() {
     assert!(p.live_on(&p.on_desktop, "desktop").await);
 }
 
+/// A stored PIN hash that cannot be checked refuses each try as an
+/// internal error: none is a wrong PIN, so none counts towards the limit
+/// or towards revoking the device's session.
+#[tokio::test]
+async fn a_pin_that_cannot_be_checked_never_counts_as_wrong() {
+    let p = pins("pin-unreadable").await;
+    p.auth
+        .store()
+        .set_pin(p.alice, "not a hash", PIN.len() as u8)
+        .await
+        .unwrap();
+    for _ in 0..=MAX_WRONG_PINS {
+        let refused = p.auth.check_pin(p.alice, "tv", PIN).await;
+        assert!(
+            matches!(refused, Err(UnlockError::Internal(_))),
+            "{refused:?}"
+        );
+    }
+    assert!(p.live_on(&p.on_tv, "tv").await);
+}
+
+/// A stored PIN hash cut short (no digest, or no salt either) is no
+/// wrong PIN: the right PIN never counts towards revoking the device's
+/// session.
+#[tokio::test]
+async fn a_pin_hash_cut_short_never_counts_as_wrong() {
+    for (n, stored) in [
+        "$argon2id$v=19$m=19456,t=2,p=1",
+        "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let p = pins(&format!("pin-cut-short-{n}")).await;
+        p.auth
+            .store()
+            .set_pin(p.alice, stored, PIN.len() as u8)
+            .await
+            .unwrap();
+        for _ in 0..=MAX_WRONG_PINS {
+            let refused = p.auth.check_pin(p.alice, "tv", PIN).await;
+            assert!(
+                matches!(refused, Err(UnlockError::Internal(_))),
+                "{stored}: {refused:?}"
+            );
+        }
+        assert!(p.live_on(&p.on_tv, "tv").await, "{stored}");
+    }
+}
+
+/// A stored password hash that cannot be checked refuses the sign-in as
+/// an unknown name does: the answer says nothing of an account there.
+#[tokio::test]
+async fn a_password_that_cannot_be_checked_answers_as_an_unknown_name() {
+    let p = pins("password-unreadable").await;
+    p.auth
+        .store()
+        .set_password("alice", "not a hash", None)
+        .await
+        .unwrap();
+    let refused = p.auth.check_password("alice", PASSWORD, Some("tv")).await;
+    assert!(
+        matches!(refused, Err(LoginError::InvalidCredentials)),
+        "{refused:?}"
+    );
+    let unknown = p.auth.check_password("nobody", PASSWORD, Some("tv")).await;
+    assert!(
+        matches!(unknown, Err(LoginError::InvalidCredentials)),
+        "{unknown:?}"
+    );
+}
+
 /// However many wrong passwords, the session stays: a failed sign-in
 /// signs no one out (unlike ten wrong PINs), and the PIN is untouched.
 #[tokio::test]

@@ -18,6 +18,7 @@ use super::{SessionError, SessionService, SignedIn, binding_of, internal, traced
 use crate::auth::Approval;
 use crate::context::Stranger;
 use crate::device_sign_in::{self, Outcome, Waiting};
+use crate::passkeys::PasskeySignedIn;
 use crate::store::sessions::SignedInWith;
 
 /// A device sign-in begun (P3-07): what the device shows while it waits.
@@ -98,7 +99,9 @@ impl SessionService<'_> {
                 // planner reads it; none through a relay.
                 address: stranger.address,
             });
-            let started = started.ok_or(SessionError::RateLimited(device_sign_in::LIFETIME))?;
+            let started = started
+                .map_err(internal)?
+                .ok_or(SessionError::RateLimited(device_sign_in::LIFETIME))?;
             Ok(DeviceSignInStarted {
                 web_url: self.services.public_url.as_deref().map(|origin| {
                     spoolframe_protocol::device_sign_in::web_link(origin, &started.code)
@@ -198,17 +201,16 @@ impl SessionService<'_> {
             user_handle_given(signed)?;
             let endpoint_id = stranger.device.to_string();
             let auth = &self.services.auth;
-            let user = self
+            let binding = binding_of(stranger);
+            // The session is opened with the passkey's use, in one
+            // transaction: a passkey removed, or a user disabled, while
+            // it was checked leaves none.
+            let PasskeySignedIn { user, token } = self
                 .services
                 .app_passkeys
-                .finish_sign_in(auth, &endpoint_id, signed)
+                .finish_sign_in(auth, &endpoint_id, signed, &binding)
                 .await
                 .map_err(SessionError::SignIn)?;
-            let binding = binding_of(stranger);
-            let token = auth
-                .open_session(user.id, &binding, Some(SignedInWith::Passkey))
-                .await
-                .map_err(internal)?;
             let remembered = auth
                 .remembered(&token, &binding, user.id, remember)
                 .await
@@ -296,8 +298,9 @@ impl SessionService<'_> {
                 .portable_sign_ins
                 .begin(&stranger.device.to_string())
             {
-                Some(nonce) => Ok((nonce, lifetime)),
-                None => Err(SessionError::RateLimited(lifetime)),
+                Ok(Some(nonce)) => Ok((nonce, lifetime)),
+                Ok(None) => Err(SessionError::RateLimited(lifetime)),
+                Err(e) => Err(internal(e)),
             }
         })
         .await

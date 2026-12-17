@@ -203,10 +203,8 @@ fn row(r: &sqlx::sqlite::SqliteRow) -> Result<DownloadRow, sqlx::Error> {
 }
 
 /// A new download id: 128 random bits.
-fn new_id() -> String {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).expect("the OS gives random bytes");
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+fn new_id() -> Result<String, crate::files::NoRandomness> {
+    crate::files::random_hex(16)
 }
 
 impl Store {
@@ -287,7 +285,7 @@ impl Store {
                     .await?;
                     displaced = gone.iter().map(row).collect::<Result<_, _>>()?;
                 }
-                let id = new_id();
+                let id = new_id()?;
                 sqlx::query(
                     "INSERT INTO downloads (id, principal, media_id, request, content_key, \
                      state, created_at, carried, stamp, expected_size) \

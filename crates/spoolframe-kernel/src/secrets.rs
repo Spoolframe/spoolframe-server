@@ -174,7 +174,7 @@ impl Secrets {
             .keys
             .key_or_create(&self.state_dir)
             .map_err(std::io::Error::other)?;
-        let wrapped = master.wrap(crate::sealing::SECRET_LABEL, value.as_bytes());
+        let wrapped = master.wrap(crate::sealing::SECRET_LABEL, value.as_bytes())?;
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -225,9 +225,7 @@ impl Secrets {
         if let Some(id) = self.get_blocking(NAME)? {
             return Ok(id);
         }
-        let mut bytes = [0u8; 16];
-        getrandom::fill(&mut bytes).expect("the OS gives random bytes");
-        let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let id = crate::files::random_hex(16)?;
         self.set_blocking(NAME, &id)?;
         Ok(id)
     }

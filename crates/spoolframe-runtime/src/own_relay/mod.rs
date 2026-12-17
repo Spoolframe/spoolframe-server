@@ -1111,8 +1111,10 @@ mod tests {
     async fn the_tls_files_are_read_off_the_async_thread() {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
-        let dir =
-            std::env::temp_dir().join(format!("sf-relay-tls-{}", crate::files::random_hex(4)));
+        let dir = std::env::temp_dir().join(format!(
+            "sf-relay-tls-{}",
+            crate::files::random_hex(4).unwrap()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let cert = dir.join("cert.pem");
         let name = CString::new(cert.as_os_str().as_bytes()).unwrap();

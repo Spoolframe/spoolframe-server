@@ -4,23 +4,25 @@
 //! A login ends at a [`LocalUserId`]; the session does not record how it
 //! was reached (§24B), so other methods (OIDC, P4) plug in beside this one.
 
+use crate::files::NoRandomness;
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use argon2::Argon2;
 use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 
+use secrecy::ExposeSecret as _;
 use spoolframe_types::Role;
 
 use crate::clock::Clock;
 use crate::device_sign_in::{Claim, DeviceSignIns, Handover, Redeeming};
 use crate::refusals::Refusals;
 use crate::store::sessions::{
-    ApiSessionUser, SessionBinding, SessionOwner, SessionUser, SignedInWith,
+    ApiSessionUser, PasswordSessionError, SessionBinding, SessionOwner, SessionUser, SignedInWith,
 };
 use crate::store::trust::{Resumed, TrustedProfile};
 use crate::store::users::{LocalUserId, PasswordLogin, normalize_username};
@@ -68,11 +70,11 @@ pub const ONE_TIME_PASSWORD: Duration = Duration::from_secs(7 * 24 * 3600);
 /// characters (`QW7K-2MFP-XR4T-9HCD`), 80 random bits, typeable from a
 /// note. 256 is a multiple of 32, so one byte a character keeps each as
 /// likely as the next.
-pub fn one_time_password() -> String {
+pub fn one_time_password() -> Result<String, NoRandomness> {
     const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
     let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).expect("the OS gives random bytes");
-    bytes
+    crate::files::fill_random(&mut bytes)?;
+    Ok(bytes
         .chunks(4)
         .map(|group| {
             group
@@ -81,14 +83,13 @@ pub fn one_time_password() -> String {
                 .collect::<String>()
         })
         .collect::<Vec<_>>()
-        .join("-")
+        .join("-"))
 }
 
 impl SessionToken {
-    pub fn generate() -> Self {
-        let mut bytes = [0u8; 32];
-        getrandom::fill(&mut bytes).expect("the OS gives random bytes");
-        Self(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    /// A new token: 256 random bits, hex.
+    pub fn generate() -> Result<Self, NoRandomness> {
+        crate::files::random_hex(32).map(Self)
     }
 
     /// What the database keys the session by.
@@ -208,40 +209,70 @@ async fn hash_secret(secret: &str) -> Result<String, PasswordError> {
     .map_err(|e| PasswordError::Hash(e.to_string()))?
 }
 
-/// Check `password` against a PHC string. Argon2 is slow on purpose, so it
+/// Why a password or PIN could not be checked at all: not a wrong one.
+/// The caller refuses without counting it as a wrong guess.
+#[derive(Debug, thiserror::Error)]
+enum VerifyError {
+    /// The stored hash is not a PHC string this server reads.
+    #[error("the stored hash is not one this server reads")]
+    StoredHash(#[source] argon2::password_hash::phc::Error),
+    /// The stored hash is a PHC string cut short: it has no salt or no
+    /// digest, so there is nothing to compare a password with.
+    #[error("the stored hash has no salt or no digest")]
+    Incomplete,
+    /// Argon2 refused to check it: parameters out of its range, or no
+    /// memory.
+    #[error("Argon2 could not check it")]
+    Argon2(#[source] argon2::password_hash::Error),
+    /// The check on the blocking pool panicked or was cancelled.
+    #[error("the check did not finish")]
+    Worker(#[source] tokio::task::JoinError),
+}
+
+/// Check `password` against a PHC string: `Ok(false)` for a wrong one, an
+/// error when it could not be checked. Argon2 is slow on purpose, so it
 /// runs off the async threads.
-async fn verify_password(password: &str, phc: String) -> bool {
+async fn verify_password(password: &str, phc: String) -> Result<bool, VerifyError> {
     let password = password.to_owned();
     argon2(move || {
-        PasswordHash::new(&phc)
-            .map(|hash| {
-                Argon2::default()
-                    .verify_password(password.as_bytes(), &hash)
-                    .is_ok()
-            })
-            .unwrap_or(false)
+        let hash = PasswordHash::new(&phc).map_err(VerifyError::StoredHash)?;
+        // The parser takes a string cut after its algorithm or salt, and
+        // Argon2 answers `PasswordInvalid` for one, right password or
+        // wrong: that is no wrong password, so it is not one here.
+        if hash.salt.is_none() || hash.hash.is_none() {
+            return Err(VerifyError::Incomplete);
+        }
+        match Argon2::default().verify_password(password.as_bytes(), &hash) {
+            Ok(()) => Ok(true),
+            // A wrong password, or one too long to be any password.
+            Err(argon2::password_hash::Error::PasswordInvalid) => Ok(false),
+            Err(e) => Err(VerifyError::Argon2(e)),
+        }
     })
     .await
-    .unwrap_or_else(|e| {
-        // A panic in the check: refused, as a wrong password is, but not
-        // as one silently.
-        tracing::error!(error = %e, "the password check failed; the sign-in is refused");
-        false
-    })
+    .map_err(VerifyError::Worker)?
 }
 
 /// A hash to verify against when the user does not exist, so an unknown
-/// name takes as long as a wrong password.
-fn decoy_hash() -> String {
-    static DECOY: OnceLock<String> = OnceLock::new();
+/// name takes as long as a wrong password. Made once, with Argon2 on the
+/// blocking pool as any hash is, and over a fixed salt: it guards no
+/// password, so it needs no random bytes, and cannot fail for want of
+/// them.
+async fn decoy_hash() -> Result<String, VerifyError> {
+    static DECOY: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
     DECOY
-        .get_or_init(|| {
-            let hash: PasswordHash = Argon2::default()
-                .hash_password(b"decoy password, never valid")
-                .expect("hashing a fixed password cannot fail");
-            hash.to_string()
+        .get_or_try_init(|| async {
+            argon2(|| {
+                Argon2::default()
+                    .hash_password_with_salt(b"decoy password, never valid", b"spoolframe decoy")
+                    .map(|hash: PasswordHash| hash.to_string())
+                    .map_err(VerifyError::Argon2)
+            })
+            .await
+            .map_err(VerifyError::Worker)?
         })
-        .clone()
+        .await
+        .cloned()
 }
 
 /// The failure limit's keys for a user's PIN from `source`: apart from
@@ -766,6 +797,9 @@ pub struct Auth {
     /// Who is told of a change to a user's profile: the client protocol,
     /// which tells their connections.
     profiles: ProfileListeners,
+    /// Where a test holds a sign-in or a PIN check mid-way.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) holds: Arc<crate::auth_holds::Holds>,
 }
 
 impl Auth {
@@ -793,6 +827,8 @@ impl Auth {
             )),
             profiles: ProfileListeners::default(),
             clock,
+            #[cfg(any(test, feature = "test-support"))]
+            holds: Arc::default(),
         }
     }
 
@@ -858,7 +894,7 @@ impl Auth {
         user: LocalUserId,
         binding: &SessionBinding,
     ) -> Result<Option<SessionToken>, StoreError> {
-        let token = SessionToken::generate();
+        let token = SessionToken::generate()?;
         let resumed = self
             .store
             .resume_session(
@@ -1034,21 +1070,38 @@ impl Auth {
         binding: &SessionBinding,
         signed_in_with: Option<SignedInWith>,
     ) -> Result<SessionToken, StoreError> {
+        let (token, expires_at) = self.new_session(binding)?;
+        self.store
+            .create_session(&token.hash(), user, binding, expires_at, signed_in_with)
+            .await?;
+        Ok(token)
+    }
+
+    /// A token for a session bound as `binding`, not yet recorded, and
+    /// when the session expires.
+    pub(crate) fn new_session(
+        &self,
+        binding: &SessionBinding,
+    ) -> Result<(SessionToken, i64), NoRandomness> {
         let lifetime = match binding {
             SessionBinding::Endpoint { .. } => ENDPOINT_SESSION,
             SessionBinding::Api => API_SESSION_IDLE,
         };
-        let token = SessionToken::generate();
-        self.store
-            .create_session(
-                &token.hash(),
-                user,
-                binding,
-                self.store.now() + lifetime.as_secs() as i64,
-                signed_in_with,
-            )
-            .await?;
-        Ok(token)
+        let token = SessionToken::generate()?;
+        Ok((token, self.store.now() + lifetime.as_secs() as i64))
+    }
+
+    /// Hold the next PIN check once its PIN is verified: what says it is
+    /// held there, and what lets it go on. For tests that race a switch of
+    /// profiles with an unlock.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hold_next_pin_check(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        self.holds.pin_checked.next()
     }
 
     /// Check `pin` as `user`'s, entered on `endpoint`: to unlock their
@@ -1074,10 +1127,27 @@ impl Auth {
             return Err(UnlockError::RateLimited { retry_after });
         }
         let key = (user, endpoint.to_owned());
-        if valid_pin(pin) && verify_password(pin, phc).await {
-            self.limiter.record_success(&what, Some(&from), began);
-            self.wrong_pins.lock().remove(&key);
-            return Ok(());
+        let right = if valid_pin(pin) {
+            verify_password(pin, phc).await
+        } else {
+            Ok(false)
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        self.holds.pin_checked.here().await;
+        match right {
+            Ok(true) => {
+                self.limiter.record_success(&what, Some(&from), began);
+                self.wrong_pins.lock().remove(&key);
+                return Ok(());
+            }
+            Ok(false) => {}
+            // Not a wrong PIN: refused, but neither counted against the
+            // limit nor towards revoking the device's sessions.
+            Err(e) => {
+                self.limiter.take_back(&what, Some(&from), began);
+                tracing::error!(user = %user, endpoint, error = %e, "a PIN could not be checked");
+                return Err(UnlockError::Internal("the PIN could not be checked".into()));
+            }
         }
         let wrong = {
             let mut counts = self.wrong_pins.lock();
@@ -1262,14 +1332,10 @@ impl Auth {
         remember: bool,
     ) -> Result<Login, LoginError> {
         let account = self.check_password(username, password, source).await?;
-        let token = self
-            .open_session(account.id, &binding, Some(SignedInWith::Password))
-            .await?;
-        let hash = token.hash();
-        // A one-time password opens a session that may only change it,
-        // and trusts no device: the next sign-in is with the new one.
+        let token = self.open_password_session(&account, &binding).await?;
+        // A one-time password's session may only change it, and trusts no
+        // device: the next sign-in is with the new one.
         if account.must_change {
-            self.store.restrict_to_password_change(&hash).await?;
             return Ok(Login {
                 user: account.id,
                 role: account.role,
@@ -1288,6 +1354,39 @@ impl Auth {
             remembered,
             password_change_required: false,
         })
+    }
+
+    /// Open a session, bound as `binding`, on the password `account`'s
+    /// login verified, only while it is still the user's: one reset,
+    /// changed or removed while the login was checked opens nothing. A
+    /// one-time password's session may only change it.
+    async fn open_password_session(
+        &self,
+        account: &PasswordLogin,
+        binding: &SessionBinding,
+    ) -> Result<SessionToken, LoginError> {
+        let credential = account.credential().ok_or(LoginError::InvalidCredentials)?;
+        let (token, expires_at) = self
+            .new_session(binding)
+            .map_err(|e| LoginError::Internal(e.to_string()))?;
+        match self
+            .store
+            .create_password_session(&token.hash(), account.id, binding, expires_at, &credential)
+            .await
+        {
+            Ok(()) => Ok(token),
+            // The password typed is no longer theirs: as any wrong one.
+            Err(PasswordSessionError::CredentialChanged) => {
+                tracing::info!(user = %account.id, "the password changed while the login was checked");
+                Err(LoginError::InvalidCredentials)
+            }
+            // As past its expiry when it was checked.
+            Err(PasswordSessionError::Lapsed) => {
+                tracing::info!(user = %account.id, "a one-time password expired while the login was checked");
+                Err(LoginError::InvalidCredentials)
+            }
+            Err(PasswordSessionError::Store(e)) => Err(e.into()),
+        }
     }
 
     /// After a sign-in that opened `token`, bound as `binding`, for `user`:
@@ -1334,14 +1433,22 @@ impl Auth {
             return Err(LoginError::RateLimited { retry_after });
         }
         let account = self.store.password_login(username).await?;
-        let (phc, usable) = match &account {
-            Some(a) => (
-                a.phc.clone().unwrap_or_else(decoy_hash),
-                !a.disabled && a.phc.is_some(),
-            ),
-            None => (decoy_hash(), false),
+        let stored = account.as_ref().and_then(|a| a.phc.as_ref());
+        let usable = account.as_ref().is_some_and(|a| !a.disabled) && stored.is_some();
+        let unchecked = |e: VerifyError| {
+            // The caller is told no more than that the sign-in failed, as
+            // for an unknown name: a stored hash that cannot be read must
+            // not say there is an account. The log has why.
+            tracing::error!(username, error = %e, "a password could not be checked");
+            LoginError::InvalidCredentials
         };
-        let verified = verify_password(password, phc).await;
+        let phc = match stored {
+            Some(phc) => phc.expose_secret().to_owned(),
+            None => decoy_hash().await.map_err(unchecked)?,
+        };
+        let verified = verify_password(password, phc).await.map_err(unchecked)?;
+        #[cfg(any(test, feature = "test-support"))]
+        self.holds.password_verified.here().await;
         // A one-time password past its expiry is a wrong one: only another
         // reset helps, and an attacker learns nothing new from it.
         let lapsed = account.as_ref().is_some_and(|a| {
@@ -1448,7 +1555,7 @@ impl Auth {
         device_name: Option<&str>,
         platform: spoolframe_types::Platform,
     ) -> Result<SessionToken, StoreError> {
-        let token = SessionToken::generate();
+        let token = SessionToken::generate()?;
         self.store
             .create_portable_session(
                 &token.hash(),
@@ -1472,7 +1579,7 @@ impl Auth {
         binding: &SessionBinding,
         credential: &crate::store::grants::CredentialBinding,
     ) -> Result<SessionToken, StoreError> {
-        let token = SessionToken::generate();
+        let token = SessionToken::generate()?;
         self.store
             .create_credential_session(
                 &token.hash(),
@@ -1538,6 +1645,33 @@ mod tests {
         }
     }
 
+    /// A password reset that commits while a login with the old password
+    /// is being checked leaves no session behind: the login is refused,
+    /// as with any password that is not the user's.
+    #[tokio::test]
+    async fn password_reset_during_login_leaves_no_session() {
+        let test = auth_with_alice("reset-during-login").await;
+        let (reached, go) = test.holds.password_verified.next();
+        let logging_in = tokio::spawn({
+            let auth = test.auth.clone();
+            async move { login(&auth, "alice", "correct horse").await }
+        });
+        reached.await.unwrap();
+        let store = test.store();
+        store
+            .reset_password("alice", "one-time", store.now() + 3600)
+            .await
+            .unwrap();
+        go.send(()).unwrap();
+        let login = logging_in.await.unwrap();
+        assert!(
+            matches!(login, Err(LoginError::InvalidCredentials)),
+            "{login:?}"
+        );
+        let alice = store.password_login("alice").await.unwrap().unwrap().id;
+        assert!(store.list_sessions(alice).await.unwrap().is_empty());
+    }
+
     async fn login(auth: &Auth, user: &str, password: &str) -> Result<Login, LoginError> {
         auth.login_password(
             user,
@@ -1555,14 +1689,40 @@ mod tests {
     async fn a_password_hashed_by_argon2_0_5_still_verifies() {
         const MADE_BY_0_5: &str = "$argon2id$v=19$m=19456,t=2,p=1$1Oq9UKzlBnqGF7SwpTKrXw$\
                                    TVfdcOEYRpQvW6w+fbVfTKFhQC7J4lUEJtCk7ueDl38";
-        assert!(verify_password("correct horse", MADE_BY_0_5.into()).await);
-        assert!(!verify_password("battery staple", MADE_BY_0_5.into()).await);
+        assert!(
+            verify_password("correct horse", MADE_BY_0_5.into())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !verify_password("battery staple", MADE_BY_0_5.into())
+                .await
+                .unwrap()
+        );
         let made_now = hash_secret("correct horse").await.unwrap();
         assert!(
             made_now.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"),
             "{made_now}"
         );
-        assert!(verify_password("correct horse", made_now).await);
+        assert!(verify_password("correct horse", made_now).await.unwrap());
+    }
+
+    /// A stored hash this server cannot read, or one Argon2 will not run
+    /// (memory below its least), is an error: not a wrong password.
+    #[tokio::test]
+    async fn a_hash_that_cannot_be_checked_is_an_error_not_a_wrong_password() {
+        let unreadable = verify_password("correct horse", "not a hash".into()).await;
+        assert!(
+            matches!(unreadable, Err(VerifyError::StoredHash(_))),
+            "{unreadable:?}"
+        );
+        const TOO_LITTLE_MEMORY: &str = "$argon2id$v=19$m=1,t=2,p=1$1Oq9UKzlBnqGF7SwpTKrXw$\
+                                         TVfdcOEYRpQvW6w+fbVfTKFhQC7J4lUEJtCk7ueDl38";
+        let refused = verify_password("correct horse", TOO_LITTLE_MEMORY.into()).await;
+        assert!(
+            matches!(refused, Err(VerifyError::Argon2(_))),
+            "{refused:?}"
+        );
     }
 
     #[tokio::test]

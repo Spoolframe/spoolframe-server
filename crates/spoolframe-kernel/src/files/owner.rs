@@ -284,16 +284,65 @@ impl OpenedDir {
 /// stays root, so dropping it comes back, for what root asked to have
 /// written where the owner cannot (a backup file in root's home). glibc
 /// and musl apply each call to every thread of the process.
+///
+/// A process left part way between the owner and root, or root where it
+/// should be the owner with no caller to tell, aborts: it must not carry
+/// on as root believing it is the owner.
 #[derive(Debug)]
 #[must_use]
-pub struct AsOwner(Option<Saved>);
+pub struct AsOwner(Switch<Os>);
 
-#[derive(Debug)]
+impl AsOwner {
+    pub fn enter(state_dir: &Path) -> io::Result<Self> {
+        match other_owner(state_dir)? {
+            Some((uid, gid)) => Switch::enter(Os, uid, gid).map(Self),
+            None => Ok(Self(Switch::idle(Os))),
+        }
+    }
+
+    /// The user it acts as: `Some` only run as root, over a directory
+    /// another user owns.
+    pub fn acting_as(&self) -> Option<u32> {
+        self.0.acting_as()
+    }
+
+    /// `f` run as root, as this process was before it acted as the
+    /// owner; then the owner again, even when `f` unwinds. For what root
+    /// was asked to read or write outside the state directory (a backup
+    /// file). An error, if the owner cannot be acted as again, leaves the
+    /// process as it was before [`AsOwner::enter`], and this acting as
+    /// no one.
+    pub fn as_root<T>(&mut self, f: impl FnOnce() -> T) -> io::Result<T> {
+        self.0.as_root(f)
+    }
+}
+
+/// The ids and groups a process runs with.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Saved {
     uid: [libc::uid_t; 3],
     gid: [libc::gid_t; 3],
     groups: Vec<libc::gid_t>,
 }
+
+/// The process's credentials, as [`Switch`] reads and changes them: the
+/// system calls ([`Os`]), or a test's stand-in that records them.
+trait Credentials {
+    /// The real, effective and saved ids, and the supplementary groups.
+    fn ids(&self) -> io::Result<Saved>;
+    /// The effective user and group ids.
+    fn effective(&self) -> (libc::uid_t, libc::gid_t);
+    fn set_groups(&self, groups: &[libc::gid_t]) -> io::Result<()>;
+    fn set_gids(&self, gid: [libc::gid_t; 3]) -> io::Result<()>;
+    fn set_uids(&self, uid: [libc::uid_t; 3]) -> io::Result<()>;
+    /// The credentials are neither the owner's nor what they were, and no
+    /// caller is told: stop. The process's own never returns.
+    fn fail_stop(&self, why: &str);
+}
+
+/// This process's credentials, by system call.
+#[derive(Debug)]
+struct Os;
 
 fn check(result: libc::c_int) -> io::Result<()> {
     if result == 0 {
@@ -303,97 +352,199 @@ fn check(result: libc::c_int) -> io::Result<()> {
     }
 }
 
-impl AsOwner {
-    pub fn enter(state_dir: &Path) -> io::Result<Self> {
-        match other_owner(state_dir)? {
-            Some((uid, gid)) => Self::enter_ids(uid, gid),
-            None => Ok(Self(None)),
-        }
+impl Credentials for Os {
+    fn ids(&self) -> io::Result<Saved> {
+        let (mut ru, mut eu, mut su) = (0, 0, 0);
+        let (mut rg, mut eg, mut sg) = (0, 0, 0);
+        // SAFETY: each pointer is to a local that outlives the call.
+        check(unsafe { libc::getresuid(&mut ru, &mut eu, &mut su) })?;
+        // SAFETY: as above.
+        check(unsafe { libc::getresgid(&mut rg, &mut eg, &mut sg) })?;
+        // SAFETY: a count of 0 only asks how many there are.
+        let n = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        let mut groups = vec![0; usize::try_from(n).map_err(|_| io::Error::last_os_error())?];
+        // SAFETY: `groups` has room for `n` ids.
+        let n = unsafe { libc::getgroups(n, groups.as_mut_ptr()) };
+        groups.truncate(usize::try_from(n).map_err(|_| io::Error::last_os_error())?);
+        Ok(Saved {
+            uid: [ru, eu, su],
+            gid: [rg, eg, sg],
+            groups,
+        })
     }
 
-    /// The user it acts as: `Some` only run as root, over a directory
-    /// another user owns.
-    pub fn acting_as(&self) -> Option<u32> {
+    fn effective(&self) -> (libc::uid_t, libc::gid_t) {
         // SAFETY: reads only.
-        self.0.as_ref().map(|_| unsafe { libc::geteuid() })
+        unsafe { (libc::geteuid(), libc::getegid()) }
     }
 
-    /// `f` run as root, as this process was before it acted as the
-    /// owner; then the owner again. For what root was asked to read or
-    /// write outside the state directory (a backup file).
-    pub fn as_root<T>(&mut self, f: impl FnOnce() -> T) -> io::Result<T> {
-        if self.0.is_none() {
-            return Ok(f());
-        }
-        // SAFETY: reads only.
-        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-        self.leave();
-        let done = f();
-        *self = Self::enter_ids(uid, gid)?;
-        Ok(done)
+    fn set_groups(&self, groups: &[libc::gid_t]) -> io::Result<()> {
+        // SAFETY: setgroups(2) reads `groups.len()` ids from a slice that
+        // outlives the call; with none it reads no memory.
+        check(unsafe { libc::setgroups(groups.len(), groups.as_ptr()) })
     }
 
-    fn enter_ids(uid: libc::uid_t, gid: libc::gid_t) -> io::Result<Self> {
-        let saved = saved()?;
+    fn set_gids(&self, [r, e, s]: [libc::gid_t; 3]) -> io::Result<()> {
+        // SAFETY: a plain system call on ids; any failure is returned.
+        check(unsafe { libc::setresgid(r, e, s) })
+    }
+
+    fn set_uids(&self, [r, e, s]: [libc::uid_t; 3]) -> io::Result<()> {
+        // SAFETY: a plain system call on ids; any failure is returned.
+        check(unsafe { libc::setresuid(r, e, s) })
+    }
+
+    fn fail_stop(&self, why: &str) {
+        // Straight to stderr: the process aborts next, so a log line
+        // may never be written.
+        say_stopping(io::stderr().lock(), why);
+        std::process::abort();
+    }
+}
+
+/// Say on `out` why the process stops, as best it can: a write that
+/// fails is let go, never a panic, so the caller always reaches
+/// `abort()`. A panic there could unwind to a `catch_unwind` while the
+/// process holds part root's and part another user's credentials.
+fn say_stopping(mut out: impl io::Write, why: &str) {
+    let _ = writeln!(out, "spoolframe: {why}; stopping");
+    let _ = out.flush();
+}
+
+/// Acting as another user while `saved` holds what the process was.
+#[derive(Debug)]
+struct Switch<C: Credentials> {
+    creds: C,
+    saved: Option<Saved>,
+}
+
+impl<C: Credentials> Switch<C> {
+    fn idle(creds: C) -> Self {
+        Self { creds, saved: None }
+    }
+
+    fn enter(creds: C, uid: libc::uid_t, gid: libc::gid_t) -> io::Result<Self> {
+        let mut switch = Self::idle(creds);
+        switch.act_as(uid, gid)?;
+        Ok(switch)
+    }
+
+    fn acting_as(&self) -> Option<u32> {
+        self.saved.as_ref().map(|_| self.creds.effective().0)
+    }
+
+    /// Become user `uid` and group `gid`, keeping what the process was.
+    /// Refused part way, what was changed is put back, and the error
+    /// returned; if it cannot be put back, the process stops. Refused at
+    /// the first change, nothing changed: the error is returned, and
+    /// nothing is put back. Where `setgroups` is denied outright (a user
+    /// namespace), putting back would be refused too, and stop a process
+    /// that is still what it was.
+    fn act_as(&mut self, uid: libc::uid_t, gid: libc::gid_t) -> io::Result<()> {
+        let saved = self.creds.ids()?;
         // Groups first, then the group, then the user: each needs root.
-        // SAFETY: setgroups(2) with no groups reads no memory.
-        check(unsafe { libc::setgroups(0, std::ptr::null()) })?;
-        let mut owner = Self(Some(saved));
-        // SAFETY: plain system calls on ids; any failure is returned, and
-        // `owner` puts back what was changed when dropped.
-        check(unsafe { libc::setresgid(gid, gid, 0) })?;
-        check(unsafe { libc::setresuid(uid, uid, 0) })?;
-        // SAFETY: as above, reads only.
-        if unsafe { libc::geteuid() } != uid || unsafe { libc::getegid() } != gid {
-            owner.leave();
+        self.creds.set_groups(&[])?;
+        self.saved = Some(saved);
+        let entered = self.become_owner(uid, gid);
+        if entered.is_err()
+            && let Err(e) = self.leave()
+        {
+            self.creds.fail_stop(&format!(
+                "could not act as user {uid}, nor go back to the user it ran as: {e}"
+            ));
+        }
+        entered
+    }
+
+    /// The rest of [`Switch::act_as`], the groups dropped.
+    fn become_owner(&self, uid: libc::uid_t, gid: libc::gid_t) -> io::Result<()> {
+        self.creds.set_gids([gid, gid, 0])?;
+        self.creds.set_uids([uid, uid, 0])?;
+        if self.creds.effective() != (uid, gid) {
             return Err(io::Error::other(
                 "cannot act as the state directory's owner",
             ));
         }
-        Ok(owner)
+        Ok(())
     }
 
-    fn leave(&mut self) {
-        let Some(saved) = self.0.take() else {
-            return;
+    /// Back to the ids and groups kept at [`Switch::act_as`]. The saved
+    /// user id is root, so each call is allowed; root first, as only
+    /// root may set the groups. `saved` is let go only once every call
+    /// succeeded.
+    fn leave(&mut self) -> io::Result<()> {
+        let Some(saved) = &self.saved else {
+            return Ok(());
         };
-        // SAFETY: back to the ids read at `enter`; the saved user id is
-        // root, so each is allowed. `groups` outlives the call.
-        unsafe {
-            let [ru, eu, su] = saved.uid;
-            let [rg, eg, sg] = saved.gid;
-            libc::setresuid(0, 0, 0);
-            libc::setresgid(rg, eg, sg);
-            libc::setgroups(saved.groups.len(), saved.groups.as_ptr());
-            libc::setresuid(ru, eu, su);
+        self.creds.set_uids([0, 0, 0])?;
+        self.creds.set_gids(saved.gid)?;
+        self.creds.set_groups(&saved.groups)?;
+        self.creds.set_uids(saved.uid)?;
+        self.saved = None;
+        Ok(())
+    }
+
+    fn as_root<T>(&mut self, f: impl FnOnce() -> T) -> io::Result<T> {
+        if self.saved.is_none() {
+            return Ok(f());
+        }
+        let (uid, gid) = self.creds.effective();
+        if let Err(e) = self.leave() {
+            // The first call back to root was refused: nothing changed,
+            // and the caller hears why. Any later one leaves root with
+            // the owner's groups, or root's with another's ids.
+            if self.creds.effective().0 != uid {
+                self.creds.fail_stop(&format!(
+                    "went part way back from user {uid} to root and no further: {e}"
+                ));
+            }
+            return Err(e);
+        }
+        let mut again = OwnerAgain {
+            switch: self,
+            uid,
+            gid,
+            armed: true,
+        };
+        let done = f();
+        again.armed = false;
+        again.switch.act_as(uid, gid)?;
+        Ok(done)
+    }
+}
+
+impl<C: Credentials> Drop for Switch<C> {
+    fn drop(&mut self) {
+        if let Err(e) = self.leave() {
+            self.creds
+                .fail_stop(&format!("could not go back to the user it ran as: {e}"));
         }
     }
 }
 
-impl Drop for AsOwner {
-    fn drop(&mut self) {
-        self.leave();
-    }
+/// The owner again once [`Switch::as_root`]'s closure unwinds: the code
+/// that catches the panic, or runs `Drop`s on the way, must not run as
+/// root. Disarmed on the way out without a panic, where the caller hears
+/// of a refusal.
+struct OwnerAgain<'a, C: Credentials> {
+    switch: &'a mut Switch<C>,
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+    armed: bool,
 }
 
-/// The ids and groups the process runs with now.
-fn saved() -> io::Result<Saved> {
-    let (mut ru, mut eu, mut su) = (0, 0, 0);
-    let (mut rg, mut eg, mut sg) = (0, 0, 0);
-    // SAFETY: each pointer is to a local that outlives the call.
-    check(unsafe { libc::getresuid(&mut ru, &mut eu, &mut su) })?;
-    check(unsafe { libc::getresgid(&mut rg, &mut eg, &mut sg) })?;
-    // SAFETY: a count of 0 only asks how many there are.
-    let n = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
-    let mut groups = vec![0; usize::try_from(n).map_err(|_| io::Error::last_os_error())?];
-    // SAFETY: `groups` has room for `n` ids.
-    let n = unsafe { libc::getgroups(n, groups.as_mut_ptr()) };
-    groups.truncate(usize::try_from(n).map_err(|_| io::Error::last_os_error())?);
-    Ok(Saved {
-        uid: [ru, eu, su],
-        gid: [rg, eg, sg],
-        groups,
-    })
+impl<C: Credentials> Drop for OwnerAgain<'_, C> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Err(e) = self.switch.act_as(self.uid, self.gid) {
+            self.switch.creds.fail_stop(&format!(
+                "could not act as user {} again after a panic as root: {e}",
+                self.uid
+            ));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -578,8 +729,255 @@ mod tests {
         // SAFETY: reads only.
         let before = unsafe { libc::geteuid() };
         let owner = AsOwner::enter(tmp.as_ref()).unwrap();
-        assert!(owner.0.is_none());
+        assert!(owner.0.saved.is_none());
         // SAFETY: reads only.
         assert_eq!(unsafe { libc::geteuid() }, before);
+    }
+
+    /// A stand-in for the process's credentials, with the kernel's rules
+    /// for who may set which ids, that refuses the calls a test names
+    /// and records a fail-stop instead of aborting.
+    #[derive(Debug, Clone)]
+    struct Fake(std::rc::Rc<FakeState>);
+
+    #[derive(Debug)]
+    struct FakeState {
+        now: std::cell::RefCell<Saved>,
+        /// Refuse the `n`th (from 0) call of this name.
+        refuse: std::cell::RefCell<Vec<(&'static str, usize)>>,
+        calls: std::cell::RefCell<Vec<&'static str>>,
+        stopped: std::cell::RefCell<Vec<String>>,
+    }
+
+    const OWNER: (u32, u32) = (1000, 100);
+
+    fn root() -> Saved {
+        Saved {
+            uid: [0, 0, 0],
+            gid: [0, 0, 0],
+            groups: vec![0, 10],
+        }
+    }
+
+    impl Fake {
+        fn root() -> Self {
+            Self(std::rc::Rc::new(FakeState {
+                now: std::cell::RefCell::new(root()),
+                refuse: std::cell::RefCell::default(),
+                calls: std::cell::RefCell::default(),
+                stopped: std::cell::RefCell::default(),
+            }))
+        }
+
+        fn refusing(self, name: &'static str, nth: usize) -> Self {
+            self.0.refuse.borrow_mut().push((name, nth));
+            self
+        }
+
+        fn now(&self) -> Saved {
+            self.0.now.borrow().clone()
+        }
+
+        fn stopped(&self) -> bool {
+            !self.0.stopped.borrow().is_empty()
+        }
+
+        /// Whether this call may go ahead: not refused by the test, and
+        /// `allowed` by the kernel's rules.
+        fn call(&self, name: &'static str, allowed: bool) -> io::Result<()> {
+            let mut calls = self.0.calls.borrow_mut();
+            let nth = calls.iter().filter(|&&c| c == name).count();
+            calls.push(name);
+            if !allowed || self.0.refuse.borrow().contains(&(name, nth)) {
+                return Err(io::Error::from_raw_os_error(libc::EPERM));
+            }
+            Ok(())
+        }
+    }
+
+    impl Credentials for Fake {
+        fn ids(&self) -> io::Result<Saved> {
+            Ok(self.now())
+        }
+
+        fn effective(&self) -> (libc::uid_t, libc::gid_t) {
+            let now = self.0.now.borrow();
+            (now.uid[1], now.gid[1])
+        }
+
+        fn set_groups(&self, groups: &[libc::gid_t]) -> io::Result<()> {
+            self.call("setgroups", self.effective().0 == 0)?;
+            self.0.now.borrow_mut().groups = groups.to_vec();
+            Ok(())
+        }
+
+        fn set_gids(&self, gid: [libc::gid_t; 3]) -> io::Result<()> {
+            let held = self.now().gid;
+            let allowed = self.effective().0 == 0 || gid.iter().all(|g| held.contains(g));
+            self.call("setresgid", allowed)?;
+            self.0.now.borrow_mut().gid = gid;
+            Ok(())
+        }
+
+        fn set_uids(&self, uid: [libc::uid_t; 3]) -> io::Result<()> {
+            let held = self.now().uid;
+            let allowed = held[1] == 0 || uid.iter().all(|u| held.contains(u));
+            self.call("setresuid", allowed)?;
+            self.0.now.borrow_mut().uid = uid;
+            Ok(())
+        }
+
+        fn fail_stop(&self, why: &str) {
+            self.0.stopped.borrow_mut().push(why.to_owned());
+        }
+    }
+
+    fn owner_ids() -> Saved {
+        Saved {
+            uid: [OWNER.0, OWNER.0, 0],
+            gid: [OWNER.1, OWNER.1, 0],
+            groups: vec![],
+        }
+    }
+
+    /// Entered, the process is the owner with no groups; dropped, it is
+    /// root again with root's groups.
+    #[test]
+    fn acting_as_the_owner_ends_as_root_again_with_root_s_groups() {
+        let fake = Fake::root();
+        let switch = Switch::enter(fake.clone(), OWNER.0, OWNER.1).unwrap();
+        assert_eq!(fake.now(), owner_ids());
+        assert_eq!(switch.acting_as(), Some(OWNER.0));
+        drop(switch);
+        assert_eq!(fake.now(), root());
+        assert!(!fake.stopped());
+    }
+
+    /// Refused its first change, as where `setgroups` is denied outright,
+    /// nothing changed: the caller hears why, and the process, still
+    /// root, does not stop over the groups it cannot put back.
+    #[test]
+    fn a_refused_first_change_is_an_error_and_no_stop() {
+        let fake = Fake::root()
+            .refusing("setgroups", 0)
+            .refusing("setgroups", 1);
+        Switch::enter(fake.clone(), OWNER.0, OWNER.1).unwrap_err();
+        assert_eq!(fake.now(), root());
+        assert!(!fake.stopped());
+    }
+
+    /// Refused as it becomes the owner, the process is root again, with
+    /// root's groups, and the caller hears why.
+    #[test]
+    fn a_refused_entry_puts_root_back_and_says_so() {
+        let fake = Fake::root().refusing("setresuid", 0);
+        Switch::enter(fake.clone(), OWNER.0, OWNER.1).unwrap_err();
+        assert_eq!(fake.now(), root());
+        assert!(!fake.stopped());
+    }
+
+    /// `as_root` runs its closure as root, and the owner again after.
+    #[test]
+    fn as_root_runs_as_root_then_as_the_owner_again() {
+        let fake = Fake::root();
+        let mut switch = Switch::enter(fake.clone(), OWNER.0, OWNER.1).unwrap();
+        let inside = switch.as_root(|| fake.now()).unwrap();
+        assert_eq!(inside, root());
+        assert_eq!(fake.now(), owner_ids());
+        assert_eq!(switch.acting_as(), Some(OWNER.0));
+    }
+
+    /// A closure that panics as root leaves the process the owner again:
+    /// code that catches the panic does not run as root.
+    #[test]
+    fn a_panic_as_root_is_caught_as_the_owner() {
+        let fake = Fake::root();
+        let mut switch = Switch::enter(fake.clone(), OWNER.0, OWNER.1).unwrap();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            switch.as_root(|| panic!("as root")).ok();
+        }));
+        assert!(caught.is_err());
+        assert_eq!(fake.now(), owner_ids());
+        assert_eq!(switch.acting_as(), Some(OWNER.0));
+        assert!(!fake.stopped());
+    }
+
+    /// If the owner cannot be acted as again while a panic unwinds, no
+    /// one is told it is root: the process stops.
+    #[test]
+    fn a_panic_as_root_with_no_way_back_to_the_owner_stops() {
+        // setgroups 0 enters, 1 goes back to root, 2 is the owner again.
+        let fake = Fake::root().refusing("setgroups", 2);
+        let mut switch = Switch::enter(fake.clone(), OWNER.0, OWNER.1).unwrap();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            switch.as_root(|| panic!("as root")).ok();
+        }));
+        assert!(caught.is_err());
+        assert!(fake.stopped());
+    }
+
+    /// If the owner cannot be acted as again after the closure returns,
+    /// the caller hears so, and the process is what it was before it
+    /// acted as anyone.
+    #[test]
+    fn no_way_back_to_the_owner_after_as_root_is_an_error() {
+        let fake = Fake::root().refusing("setresuid", 3);
+        let mut switch = Switch::enter(fake.clone(), OWNER.0, OWNER.1).unwrap();
+        switch.as_root(|| ()).unwrap_err();
+        assert_eq!(fake.now(), root());
+        assert_eq!(switch.acting_as(), None);
+        assert!(!fake.stopped());
+    }
+
+    /// Refused the first step back to root, nothing changed: the caller
+    /// hears so, still as the owner, and nothing runs as root.
+    #[test]
+    fn as_root_refused_at_once_stays_the_owner() {
+        // setresuid 0 enters; 1 is the first back to root.
+        let fake = Fake::root().refusing("setresuid", 1);
+        let mut switch = Switch::enter(fake.clone(), OWNER.0, OWNER.1).unwrap();
+        let mut ran = false;
+        switch.as_root(|| ran = true).unwrap_err();
+        assert!(!ran);
+        assert_eq!(fake.now(), owner_ids());
+        assert!(!fake.stopped());
+    }
+
+    /// Refused part way back to root, the process is root with the
+    /// owner's groups: it stops rather than carry on so.
+    #[test]
+    fn as_root_stuck_part_way_back_stops() {
+        let fake = Fake::root().refusing("setgroups", 1);
+        let mut switch = Switch::enter(fake.clone(), OWNER.0, OWNER.1).unwrap();
+        let mut ran = false;
+        switch.as_root(|| ran = true).unwrap_err();
+        assert!(!ran);
+        assert!(fake.stopped());
+    }
+
+    /// Why it stops is said as best it can: a stderr that cannot be
+    /// written to is no panic on the way to `abort()`.
+    #[test]
+    fn a_stop_said_to_a_closed_stderr_does_not_panic() {
+        struct Closed;
+        impl io::Write for Closed {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from_raw_os_error(libc::EBADF))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::from_raw_os_error(libc::EBADF))
+            }
+        }
+        say_stopping(Closed, "stuck between users");
+    }
+
+    /// Dropped with no way back to root's ids and groups, the process
+    /// stops rather than run on with the wrong ones.
+    #[test]
+    fn dropped_with_no_way_back_stops() {
+        let fake = Fake::root().refusing("setgroups", 1);
+        let switch = Switch::enter(fake.clone(), OWNER.0, OWNER.1).unwrap();
+        drop(switch);
+        assert!(fake.stopped());
     }
 }

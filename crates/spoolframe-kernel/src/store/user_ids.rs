@@ -320,6 +320,8 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .phc
+                .as_ref()
+                .map(|p| secrecy::ExposeSecret::expose_secret(p).to_owned())
                 .as_deref(),
             Some("phc-alice")
         );

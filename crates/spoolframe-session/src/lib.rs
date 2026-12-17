@@ -14,6 +14,8 @@ use spoolframe_kernel::{
 
 pub mod app_passkeys;
 pub mod auth;
+#[cfg(any(test, feature = "test-support"))]
+mod auth_holds;
 pub mod connection_id;
 pub mod connection_users;
 pub mod device_sign_in;

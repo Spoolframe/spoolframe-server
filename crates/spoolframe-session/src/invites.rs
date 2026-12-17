@@ -20,6 +20,7 @@
 //! with a token (P6-08, [`holder_tier`]), guarded as a redemption is: a
 //! token that matches no live invite is a wrong guess at a code.
 
+use crate::files::NoRandomness;
 use spoolframe_protocol::invite::{
     CODE_ALPHABET, CODE_LEN, Invite, InviteLinkKind, MAX_HINTS, display_code, normalize_code,
 };
@@ -48,22 +49,24 @@ impl std::fmt::Debug for InviteCode {
 
 impl InviteCode {
     /// A fresh random code.
-    pub fn generate() -> Self {
+    pub fn generate() -> Result<Self, NoRandomness> {
         let code = (0..CODE_LEN)
             .map(|_| {
                 // 2^32 is not a multiple of 30: drawing again past the
                 // last whole multiple keeps every character as likely.
                 let limit = u32::MAX - u32::MAX % CODE_ALPHABET.len() as u32;
                 let n = loop {
-                    let n = getrandom::u32().expect("the OS gives random bytes");
+                    let mut bytes = [0u8; 4];
+                    crate::files::fill_random(&mut bytes)?;
+                    let n = u32::from_ne_bytes(bytes);
                     if n < limit {
                         break n;
                     }
                 };
-                CODE_ALPHABET[n as usize % CODE_ALPHABET.len()] as char
+                Ok(CODE_ALPHABET[n as usize % CODE_ALPHABET.len()] as char)
             })
-            .collect();
-        Self(code)
+            .collect::<Result<_, NoRandomness>>()?;
+        Ok(Self(code))
     }
 
     /// A code as typed; `None` if it cannot be one.
@@ -173,7 +176,7 @@ pub async fn create(
             "a note is at most {MAX_NOTE_CHARS} characters, on one line"
         )));
     }
-    let code = InviteCode::generate();
+    let code = InviteCode::generate().map_err(|e| InviteError::from(StoreError::from(e)))?;
     let hash = code.hash();
     let expires_at = store.clock().unix_secs() + i64::try_from(expires).unwrap_or(i64::MAX);
     let record = store
@@ -528,9 +531,9 @@ mod tests {
 
     #[test]
     fn a_generated_code_is_a_code_and_reads_back_as_shown() {
-        let code = InviteCode::generate();
+        let code = InviteCode::generate().unwrap();
         assert_eq!(InviteCode::parse(&code.shown()), Some(code.clone()));
-        assert_ne!(InviteCode::generate(), code);
+        assert_ne!(InviteCode::generate().unwrap(), code);
     }
 
     #[test]
@@ -540,7 +543,7 @@ mod tests {
             typed.hash(),
             InviteCode::parse("QW7K2MFPXR4T").unwrap().hash()
         );
-        assert_ne!(typed.hash(), InviteCode::generate().hash());
+        assert_ne!(typed.hash(), InviteCode::generate().unwrap().hash());
     }
 
     /// P6-08: the kind alone says the holder's tier.

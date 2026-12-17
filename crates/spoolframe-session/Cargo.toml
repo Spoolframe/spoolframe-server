@@ -30,6 +30,7 @@ iroh = { workspace = true }
 openidconnect = { workspace = true }
 parking_lot = { workspace = true }
 reqwest = { workspace = true }
+secrecy = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # PKCE's S256 (PX-42): SHA-256, as RFC 7636 specifies.

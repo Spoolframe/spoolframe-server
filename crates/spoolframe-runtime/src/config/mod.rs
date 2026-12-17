@@ -5519,6 +5519,27 @@ mod tests {
         );
     }
 
+    /// A client secret given in the config is read whole, kept as a
+    /// secret, and absent when left out.
+    #[test]
+    fn an_oidc_client_secret_is_read_as_a_secret() {
+        use secrecy::ExposeSecret as _;
+        let config = oidc(
+            r#"{ name = "Pocket ID"; issuer = "https://id.example.org";
+                 client_id = "abc"; client_secret = "s3cr3t-value"; },
+               { name = "Local"; issuer = "http://127.0.0.1:9000/o/"; client_id = "x"; }"#,
+            PUBLIC,
+        )
+        .unwrap();
+        let p = &config.auth.oidc;
+        assert_eq!(
+            p[0].client_secret.as_ref().map(|s| s.expose_secret()),
+            Some("s3cr3t-value")
+        );
+        assert!(p[1].client_secret.is_none());
+        assert!(!format!("{:?}", config.auth).contains("s3cr3t-value"));
+    }
+
     #[test]
     fn an_oidc_provider_that_cannot_work_is_refused() {
         let one = |p: &str| oidc(p, PUBLIC).unwrap_err().to_string();

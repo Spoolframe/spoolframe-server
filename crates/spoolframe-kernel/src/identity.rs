@@ -276,7 +276,7 @@ fn create_server_id(state_dir: &Path, path: &Path) -> Result<ServerId, IdentityE
     };
     crate::files::make_private_dir(state_dir).map_err(failed)?;
     let mut bytes = [0; SERVER_ID_BYTES];
-    getrandom::fill(&mut bytes).expect("the OS gives random bytes");
+    crate::files::fill_random(&mut bytes).map_err(|e| failed(e.into()))?;
     let id = ServerId::from_bytes(bytes);
     // If another process made one in the meantime, fail rather than
     // overwrite it.
@@ -302,7 +302,10 @@ pub fn write_key(
     let path = state_dir.join(file);
     let master = keys.key_or_create(state_dir)?;
     let plain = zeroize::Zeroizing::new(key.to_bytes());
-    write_new(&path, &master.wrap(file, plain.as_ref()))
+    master
+        .wrap(file, plain.as_ref())
+        .map_err(std::io::Error::from)
+        .and_then(|wrapped| write_new(&path, &wrapped))
         .map_err(|source| IdentityError::Create { path, source })
 }
 
@@ -327,7 +330,7 @@ fn write_new_with(
     path: &Path,
     write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    let partial = partial_beside(path);
+    let partial = partial_beside(path)?;
     let mut file = crate::files::create_private(&partial)?;
     let linked = write(&mut file)
         .and_then(|()| file.sync_all())
@@ -426,10 +429,11 @@ fn rename_noreplace(_: &Path, _: &Path) -> std::io::Result<()> {
 
 /// The partial file a new `path` is written to before it takes its
 /// name: `.<name>.<hex>.new` beside it, as [`sweep_partials`] finds it.
-fn partial_beside(path: &Path) -> PathBuf {
-    crate::files::sibling(path, |name| {
-        format!(".{name}.{}.new", crate::files::random_hex(8))
-    })
+fn partial_beside(path: &Path) -> std::io::Result<PathBuf> {
+    let suffix = crate::files::random_hex(8)?;
+    Ok(crate::files::sibling(path, |name| {
+        format!(".{name}.{suffix}.new")
+    }))
 }
 
 /// Remove the files a cut left in `dir`: the hidden `.<name>.<hex>.new`
@@ -481,7 +485,7 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub fn replace_keeping(path: &Path, bytes: &[u8], kept: PathBuf) -> std::io::Result<PathBuf> {
-    let partial = partial_beside(path);
+    let partial = partial_beside(path)?;
     let replaced = (|| {
         write_new_file(&partial, bytes)?;
         let kept = link_beside(path, kept)?;
@@ -509,7 +513,7 @@ fn link_beside(path: &Path, mut kept: PathBuf) -> std::io::Result<PathBuf> {
             Ok(()) => return Ok(kept),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 let mut name = kept.into_os_string();
-                name.push(format!("-{}", crate::files::random_hex(4)));
+                name.push(format!("-{}", crate::files::random_hex(4)?));
                 kept = name.into();
             }
             Err(e) => return Err(e),

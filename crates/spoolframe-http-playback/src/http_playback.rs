@@ -319,7 +319,13 @@ impl HttpPlayback {
                     if let Some((old, _)) = tokens.remove(&handle.0) {
                         self.end(&old);
                     }
-                    let token = self.register(handle, playback, shape);
+                    // No token without OS randomness: the port does not
+                    // serve this playback, and the client streams it over
+                    // the connection instead, as with the port off.
+                    let token = self.register(handle, playback, shape).map_err(|e| {
+                        tracing::error!(error = %e, "cannot make an HTTP playback token");
+                        HttpPlaybackRefusal::Off
+                    })?;
                     tokens.insert(handle.0.clone(), (token.clone(), shape));
                     token
                 }
@@ -339,7 +345,12 @@ impl HttpPlayback {
 
     /// Serve `playback` as `shape` under a new token, made as session
     /// tokens are.
-    fn register(&self, handle: &PlaybackHandle, playback: &Playback, shape: Shape) -> String {
+    fn register(
+        &self,
+        handle: &PlaybackHandle,
+        playback: &Playback,
+        shape: Shape,
+    ) -> Result<String, crate::files::NoRandomness> {
         let source = ServerSource(Arc::new(Inner {
             services: self.services.clone(),
             handle: handle.clone(),
@@ -354,7 +365,7 @@ impl HttpPlayback {
             Shape::Hls => Kind::hls(),
         };
         loop {
-            let token = crate::auth::SessionToken::generate().0;
+            let token = crate::auth::SessionToken::generate()?.0;
             let stream = Stream::new(
                 source.clone(),
                 kind(),
@@ -364,7 +375,7 @@ impl HttpPlayback {
             // Its time first: a request may come as soon as it is served.
             self.asked.lock().insert(token.clone(), self.clock.now());
             if self.bridge.register_as(&token, stream) {
-                return token;
+                return Ok(token);
             }
             self.asked.lock().remove(&token);
         }

@@ -143,6 +143,9 @@ bip39 = { version = "3", default-features = false, features = ["std", "zeroize"]
 getrandom = "0.4"
 # Clears the phrase's words and the seed once used.
 zeroize = "1"
+# Secrets (tokens, client secrets) kept out of Debug and logs, and
+# zeroized when dropped.
+secrecy = "0.10.3"
 
 # Passkeys (P3-05). `conditional-ui` is the feature the username-less
 # (discoverable) sign-in sits behind.

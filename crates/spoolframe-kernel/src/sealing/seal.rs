@@ -229,7 +229,7 @@ fn seal_blocking(
                 }
                 // Nothing wrapped yet: a server that never started, or
                 // one older than RFC-013.
-                None => MasterKey::generate(),
+                None => MasterKey::generate()?,
             },
         };
         // Sealed or kept plain, it would be the key left: one that does
@@ -594,9 +594,8 @@ fn keep_aside(credential: &Path) -> Result<PathBuf, SealingError> {
         if e.kind() != ErrorKind::AlreadyExists {
             return Err(at(&kept)(e));
         }
-        kept = crate::files::sibling(credential, |name| {
-            format!("{name}.{now}-{}.old", crate::files::random_hex(4))
-        });
+        let suffix = crate::files::random_hex(4)?;
+        kept = crate::files::sibling(credential, |name| format!("{name}.{now}-{suffix}.old"));
         fs::hard_link(credential, &kept).map_err(at(&kept))?;
     }
     if let Some(dir) = credential.parent() {
@@ -703,7 +702,7 @@ mod tests {
         fn restore_under(&self, from: &MasterKey, to: &MasterKey) {
             for (path, label) in super::super::secret_files(&self.state).unwrap() {
                 let plain = from.unwrap(label, &fs::read(&path).unwrap()).unwrap();
-                crate::files::replace_private(&path, &to.wrap(label, &plain)).unwrap();
+                crate::files::replace_private(&path, &to.wrap(label, &plain).unwrap()).unwrap();
             }
             let _ = fs::remove_file(self.state.join(MASTER_KEY_FILE));
             super::super::write_plain(&self.state, to).unwrap();
@@ -930,7 +929,7 @@ mod tests {
         let old_sealed = fs::read(&m.credential).unwrap();
         let old = m.start(&sealer).unwrap();
         sealer.clear();
-        let fresh = MasterKey::generate();
+        let fresh = MasterKey::generate().unwrap();
         m.restore_under(&old, &fresh);
         let sealer = Arc::new(FakeSealer::with_tpm2());
         let done = m.seal(Sealing::Host, &sealer).await.unwrap();
@@ -960,7 +959,7 @@ mod tests {
         let sealer = Arc::new(FakeSealer::default());
         m.seal(Sealing::Host, &sealer).await.unwrap();
         let old = m.start(&sealer).unwrap();
-        let fresh = MasterKey::generate();
+        let fresh = MasterKey::generate().unwrap();
         m.restore_under(&old, &fresh);
         let done = m.seal(Sealing::Off, &sealer).await.unwrap();
         let kept = done.kept().expect("the old sealed key is kept").to_owned();
@@ -986,7 +985,7 @@ mod tests {
         let sealer = Arc::new(FakeSealer::with_tpm2());
         m.seal(Sealing::Auto, &sealer).await.unwrap();
         let sealed = fs::read(&m.credential).unwrap();
-        super::super::write_plain(&m.state, &MasterKey::generate()).unwrap();
+        super::super::write_plain(&m.state, &MasterKey::generate().unwrap()).unwrap();
         let stale = fs::read(m.state.join(MASTER_KEY_FILE)).unwrap();
         for mode in [Sealing::Auto, Sealing::Host, Sealing::Off] {
             let err = m.seal(mode, &sealer).await.unwrap_err();

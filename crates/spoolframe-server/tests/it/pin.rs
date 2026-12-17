@@ -218,6 +218,70 @@ async fn switching_to_another_profile_and_back_asks_again() {
     server.stop().await;
 }
 
+/// `session`'s unlock on `tv`, with `during` sent while its PIN check is
+/// held: the unlock reads the locks, checks the PIN, then reads them
+/// again, and `during` lands between the two reads.
+async fn unlock_beside(
+    server: &TestServer,
+    tv: &TestClient,
+    session: &SessionId,
+    during: &[(&SessionId, Request)],
+) -> Response {
+    let (reached, go) = server.auth.hold_next_pin_check();
+    let (unlocked, ()) = tokio::join!(
+        tv.call(Some(session), Request::UnlockProfile { pin: PIN.into() }),
+        async {
+            reached.await.expect("the unlock checks the PIN");
+            for (on, request) in during {
+                ok(tv, on, request.clone()).await;
+            }
+            go.send(()).expect("the unlock is held");
+        },
+    );
+    unlocked
+}
+
+/// An app restarted with a PIN required opens its profile and unlocks it
+/// at once: the first profile chosen on a new connection is no switch,
+/// and the right PIN unlocks it (as the sf-ios app found, refused
+/// `ProfileLocked` until it tried again).
+#[tokio::test]
+async fn opening_the_first_profile_beside_its_unlock_keeps_the_unlock() {
+    let (server, tv, alice) = locked("pin-first-open", ServerOptions::default()).await;
+    let unlocked = unlock_beside(&server, &tv, &alice, &[(&alice, Request::ActivateProfile)]).await;
+    assert_eq!(unlocked, Response::Ok(Reply::Done));
+    ok(&tv, &alice, Request::Libraries).await;
+    tv.close().await;
+    server.stop().await;
+}
+
+/// A switch to another profile and back while the PIN is checked still
+/// leaves the profile locked: its unlock was for before the switch.
+#[tokio::test]
+async fn switching_away_and_back_during_an_unlock_keeps_it_locked() {
+    let (server, tv, alice) = locked("pin-switch-mid-unlock", ServerOptions::default()).await;
+    server.add_user("bob", "battery staple", None).await;
+    let bob = tv.login("bob", "battery staple").await;
+    ok(&tv, &alice, Request::ActivateProfile).await;
+    let unlocked = unlock_beside(
+        &server,
+        &tv,
+        &alice,
+        &[
+            (&bob, Request::ActivateProfile),
+            (&alice, Request::ActivateProfile),
+        ],
+    )
+    .await;
+    assert_eq!(unlocked, Response::Err(Error::ProfileLocked));
+    assert_eq!(
+        err(&tv, &alice, Request::Libraries).await,
+        Error::ProfileLocked
+    );
+    tv.close().await;
+    server.stop().await;
+}
+
 /// A locked session cannot touch the PIN or its switch, not even with
 /// the PIN: it unlocks first (P2-08).
 #[tokio::test]

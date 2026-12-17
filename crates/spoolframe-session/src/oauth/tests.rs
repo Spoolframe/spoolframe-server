@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use secrecy::ExposeSecret as _;
 use spoolframe_types::Role;
 
 use super::*;
@@ -451,8 +452,13 @@ async fn a_code_is_traded_once_by_its_client_with_its_verifier() {
         .exchange(&client, &code, RETURN, VERIFIER)
         .await
         .unwrap();
-    assert!(tokens.access_token.starts_with("sfo_"));
-    let who = w.oauth.access(&tokens.access_token).await.unwrap().unwrap();
+    assert!(tokens.access_token.expose_secret().starts_with("sfo_"));
+    let who = w
+        .oauth
+        .access(tokens.access_token.expose_secret())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(who.user, w.alice);
     assert_eq!(who.client_name, "Claude");
     assert_eq!(who.scopes, "library:read");
@@ -461,7 +467,7 @@ async fn a_code_is_traded_once_by_its_client_with_its_verifier() {
         w.oauth.exchange(&client, &code, RETURN, VERIFIER).await,
         Err(TokenError::InvalidGrant)
     ));
-    assert!(!w.works(&tokens.access_token).await);
+    assert!(!w.works(tokens.access_token.expose_secret()).await);
 }
 
 #[tokio::test]
@@ -482,9 +488,26 @@ async fn an_access_token_lasts_an_hour() {
     let client = w.client().await;
     let tokens = w.tokens(&client).await;
     w.clock.advance(ACCESS_TOKEN - Duration::from_secs(5));
-    assert!(w.works(&tokens.access_token).await);
+    assert!(w.works(tokens.access_token.expose_secret()).await);
     w.clock.advance(Duration::from_secs(5));
-    assert!(!w.works(&tokens.access_token).await);
+    assert!(!w.works(tokens.access_token.expose_secret()).await);
+}
+
+/// A token response prints without its tokens.
+#[tokio::test]
+async fn a_token_response_never_prints_its_tokens() {
+    let w = world("oauth-tokens-debug").await;
+    let client = w.client().await;
+    let tokens = w.tokens(&client).await;
+    let shown = format!("{tokens:?}");
+    assert!(
+        !shown.contains(tokens.access_token.expose_secret()),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains(tokens.refresh_token.expose_secret()),
+        "{shown}"
+    );
 }
 
 #[tokio::test]
@@ -495,24 +518,30 @@ async fn a_refresh_token_is_used_once_and_a_second_use_ends_the_grant() {
     let first = w.tokens(&client).await;
     // Another client's refresh is not this one's.
     assert!(matches!(
-        w.oauth.refresh(&other, &first.refresh_token).await,
+        w.oauth
+            .refresh(&other, first.refresh_token.expose_secret())
+            .await,
         Err(TokenError::InvalidGrant)
     ));
     let second = w
         .oauth
-        .refresh(&client, &first.refresh_token)
+        .refresh(&client, first.refresh_token.expose_secret())
         .await
         .unwrap();
     assert_eq!(second.scope, "library:read");
-    assert!(w.works(&second.access_token).await);
+    assert!(w.works(second.access_token.expose_secret()).await);
     // The first refresh token again: someone else has it.
     assert!(matches!(
-        w.oauth.refresh(&client, &first.refresh_token).await,
+        w.oauth
+            .refresh(&client, first.refresh_token.expose_secret())
+            .await,
         Err(TokenError::InvalidGrant)
     ));
-    assert!(!w.works(&second.access_token).await);
+    assert!(!w.works(second.access_token.expose_secret()).await);
     assert!(matches!(
-        w.oauth.refresh(&client, &second.refresh_token).await,
+        w.oauth
+            .refresh(&client, second.refresh_token.expose_secret())
+            .await,
         Err(TokenError::InvalidGrant)
     ));
 }
@@ -525,18 +554,20 @@ async fn a_refresh_token_lasts_thirty_days_from_its_last_use() {
     w.clock.advance(REFRESH_TOKEN - Duration::from_secs(60));
     let second = w
         .oauth
-        .refresh(&client, &first.refresh_token)
+        .refresh(&client, first.refresh_token.expose_secret())
         .await
         .unwrap();
     w.clock.advance(REFRESH_TOKEN - Duration::from_secs(60));
     let third = w
         .oauth
-        .refresh(&client, &second.refresh_token)
+        .refresh(&client, second.refresh_token.expose_secret())
         .await
         .unwrap();
     w.clock.advance(REFRESH_TOKEN);
     assert!(matches!(
-        w.oauth.refresh(&client, &third.refresh_token).await,
+        w.oauth
+            .refresh(&client, third.refresh_token.expose_secret())
+            .await,
         Err(TokenError::InvalidGrant)
     ));
 }
@@ -547,9 +578,11 @@ async fn a_disabled_user_s_tokens_stop_at_once() {
     let client = w.client().await;
     let tokens = w.tokens(&client).await;
     w.oauth.store().disable_user("alice").await.unwrap();
-    assert!(!w.works(&tokens.access_token).await);
+    assert!(!w.works(tokens.access_token.expose_secret()).await);
     assert!(matches!(
-        w.oauth.refresh(&client, &tokens.refresh_token).await,
+        w.oauth
+            .refresh(&client, tokens.refresh_token.expose_secret())
+            .await,
         Err(TokenError::InvalidGrant)
     ));
 }
@@ -566,9 +599,11 @@ async fn a_new_password_ends_the_user_s_grants() {
         .set_password("alice", "phc2", None)
         .await
         .unwrap();
-    assert!(!w.works(&tokens.access_token).await);
+    assert!(!w.works(tokens.access_token.expose_secret()).await);
     assert!(matches!(
-        w.oauth.refresh(&client, &tokens.refresh_token).await,
+        w.oauth
+            .refresh(&client, tokens.refresh_token.expose_secret())
+            .await,
         Err(TokenError::InvalidGrant)
     ));
 }
@@ -585,7 +620,9 @@ async fn a_password_reset_ends_the_user_s_grants() {
         .await
         .unwrap();
     assert!(matches!(
-        w.oauth.refresh(&client, &tokens.refresh_token).await,
+        w.oauth
+            .refresh(&client, tokens.refresh_token.expose_secret())
+            .await,
         Err(TokenError::InvalidGrant)
     ));
 }
@@ -600,9 +637,11 @@ async fn signing_out_everywhere_else_ends_the_user_s_grants() {
     w.session("here").await;
     let store = w.oauth.store();
     store.revoke_other_sessions(w.alice, "here").await.unwrap();
-    assert!(!w.works(&tokens.access_token).await);
+    assert!(!w.works(tokens.access_token.expose_secret()).await);
     assert!(matches!(
-        w.oauth.refresh(&client, &tokens.refresh_token).await,
+        w.oauth
+            .refresh(&client, tokens.refresh_token.expose_secret())
+            .await,
         Err(TokenError::InvalidGrant)
     ));
     assert!(store.api_session("here").await.unwrap().is_some());
@@ -631,9 +670,11 @@ async fn a_disabled_user_s_grants_stay_ended_once_enabled_again() {
     let tokens = w.tokens(&client).await;
     w.oauth.store().disable_user("alice").await.unwrap();
     w.oauth.store().enable_user("alice").await.unwrap();
-    assert!(!w.works(&tokens.access_token).await);
+    assert!(!w.works(tokens.access_token.expose_secret()).await);
     assert!(matches!(
-        w.oauth.refresh(&client, &tokens.refresh_token).await,
+        w.oauth
+            .refresh(&client, tokens.refresh_token.expose_secret())
+            .await,
         Err(TokenError::InvalidGrant)
     ));
 }
@@ -678,7 +719,12 @@ async fn a_revoked_grant_s_tokens_stop_at_once() {
     let w = world("revoked").await;
     let client = w.client().await;
     let tokens = w.tokens(&client).await;
-    let grant = w.oauth.access(&tokens.access_token).await.unwrap().unwrap();
+    let grant = w
+        .oauth
+        .access(tokens.access_token.expose_secret())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         w.oauth
             .store()
@@ -686,9 +732,11 @@ async fn a_revoked_grant_s_tokens_stop_at_once() {
             .await
             .unwrap()
     );
-    assert!(!w.works(&tokens.access_token).await);
+    assert!(!w.works(tokens.access_token.expose_secret()).await);
     assert!(matches!(
-        w.oauth.refresh(&client, &tokens.refresh_token).await,
+        w.oauth
+            .refresh(&client, tokens.refresh_token.expose_secret())
+            .await,
         Err(TokenError::InvalidGrant)
     ));
 }
@@ -699,8 +747,8 @@ async fn consenting_again_replaces_the_grant() {
     let client = w.client().await;
     let old = w.tokens(&client).await;
     let new = w.tokens(&client).await;
-    assert!(!w.works(&old.access_token).await);
-    assert!(w.works(&new.access_token).await);
+    assert!(!w.works(old.access_token.expose_secret()).await);
+    assert!(w.works(new.access_token.expose_secret()).await);
 }
 
 #[tokio::test]
@@ -708,7 +756,12 @@ async fn calls_today_counts_a_client_s_calls_and_starts_over_the_next_day() {
     let w = world("calls").await;
     let client = w.client().await;
     let tokens = w.tokens(&client).await;
-    let grant = w.oauth.access(&tokens.access_token).await.unwrap().unwrap();
+    let grant = w
+        .oauth
+        .access(tokens.access_token.expose_secret())
+        .await
+        .unwrap()
+        .unwrap();
     let store = w.oauth.store();
     assert_eq!(
         store.oauth_calls(&grant.grant_id).await.unwrap(),

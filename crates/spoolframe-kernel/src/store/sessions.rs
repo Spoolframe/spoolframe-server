@@ -7,6 +7,21 @@ use spoolframe_types::{Platform, Role};
 use super::users::{LocalUserId, role};
 use super::{Store, StoreError};
 
+/// Why a password session was not opened.
+#[derive(Debug, thiserror::Error)]
+pub enum PasswordSessionError {
+    /// The password changed, was removed, or the user was disabled after
+    /// the login read it.
+    #[error("the password changed while the login was checked")]
+    CredentialChanged,
+    /// The password is a one-time one past its expiry, by the clock read
+    /// once the write began.
+    #[error("the one-time password expired while the login was checked")]
+    Lapsed,
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
 /// What a session is bound to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionBinding {
@@ -179,6 +194,70 @@ impl Store {
         )
         .await?;
         tx.commit().await?;
+        Ok(())
+    }
+
+    /// Record a session for `user` signed in with a password, only if
+    /// `credential` is still their password and they are not disabled,
+    /// checked in the same write transaction as the insert. A
+    /// reset, change or removal that committed while the login was
+    /// checked ends the sessions there were, and this refuses the one
+    /// still to come. A one-time password's session may only change it,
+    /// and none is opened once it expired: its expiry is judged by the
+    /// clock after the write began, not when the login was checked.
+    pub async fn create_password_session(
+        &self,
+        token_hash: &str,
+        user: LocalUserId,
+        binding: &SessionBinding,
+        expires_at: i64,
+        credential: &super::users::VerifiedCredential,
+    ) -> Result<(), PasswordSessionError> {
+        use secrecy::ExposeSecret as _;
+        let mut tx = self.begin_write().await.map_err(StoreError::from)?;
+        // After the writer is ours: a login that waited for it past a
+        // one-time password's expiry is judged at the time it writes.
+        let now = self.now();
+        let lapsed: Option<bool> = sqlx::query_scalar(
+            "SELECT p.must_change AND p.expires_at IS NOT NULL AND p.expires_at <= ?4 \
+             FROM password_credentials p JOIN users u ON u.id = p.user_id \
+             WHERE p.user_id = ?1 AND p.phc = ?2 AND p.must_change = ?3 \
+               AND u.disabled_at IS NULL",
+        )
+        .bind(user)
+        .bind(credential.phc.expose_secret())
+        .bind(credential.must_change)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(StoreError::from)?;
+        match lapsed {
+            None => return Err(PasswordSessionError::CredentialChanged),
+            Some(true) => return Err(PasswordSessionError::Lapsed),
+            Some(false) => {}
+        }
+        Self::insert_session(
+            &mut tx,
+            token_hash,
+            user,
+            binding,
+            expires_at,
+            Stamp {
+                now,
+                authenticated_at: now,
+                signed_in_with: Some(SignedInWith::Password),
+            },
+            None,
+        )
+        .await?;
+        if credential.must_change {
+            sqlx::query("UPDATE sessions SET password_change_only = 1 WHERE token_hash = ?1")
+                .bind(token_hash)
+                .execute(&mut *tx)
+                .await
+                .map_err(StoreError::from)?;
+        }
+        tx.commit().await.map_err(StoreError::from)?;
         Ok(())
     }
 
@@ -824,6 +903,94 @@ mod tests {
             .await
             .unwrap();
         (store, id)
+    }
+
+    /// A password session opens on the password the login read, and on
+    /// no other: one reset, changed or removed since is refused, and no
+    /// session is left.
+    #[tokio::test]
+    async fn password_session_refused_after_reset() {
+        let (store, alice) = store_with_alice("password-session").await;
+        let open = |hash: &'static str, credential: super::super::users::VerifiedCredential| {
+            let store = store.clone();
+            async move {
+                store
+                    .create_password_session(
+                        hash,
+                        alice,
+                        &SessionBinding::Api,
+                        now() + 60,
+                        &credential,
+                    )
+                    .await
+            }
+        };
+        let read = || async {
+            store
+                .password_login("alice")
+                .await
+                .unwrap()
+                .unwrap()
+                .credential()
+                .unwrap()
+        };
+        // Unchanged: it opens.
+        open("h0", read().await).await.unwrap();
+        assert!(store.api_session("h0").await.unwrap().is_some());
+        // Reset.
+        let before = read().await;
+        store
+            .reset_password("alice", "one-time", now() + 60)
+            .await
+            .unwrap();
+        let refused = open("h1", before).await;
+        assert!(
+            matches!(refused, Err(PasswordSessionError::CredentialChanged)),
+            "{refused:?}"
+        );
+        assert_eq!(store.api_session("h1").await.unwrap(), None);
+        // The one-time password opens a session that may only change it.
+        open("h4", read().await).await.unwrap();
+        assert!(
+            store
+                .api_session("h4")
+                .await
+                .unwrap()
+                .unwrap()
+                .password_change_only
+        );
+        // A one-time password that expired by the time the session is
+        // written opens none, whatever the login saw.
+        store
+            .reset_password("alice", "lapsed", now() - 1)
+            .await
+            .unwrap();
+        let refused = open("h5", read().await).await;
+        assert!(
+            matches!(refused, Err(PasswordSessionError::Lapsed)),
+            "{refused:?}"
+        );
+        assert_eq!(store.api_session("h5").await.unwrap(), None);
+        // Changed.
+        let before = read().await;
+        store.set_password("alice", "new", None).await.unwrap();
+        assert!(matches!(
+            open("h2", before).await,
+            Err(PasswordSessionError::CredentialChanged)
+        ));
+        assert_eq!(store.api_session("h2").await.unwrap(), None);
+        // Removed (a passkey keeps her a way in).
+        store
+            .add_passkey(alice, "cred", "Key", "{}", "media.example.org")
+            .await
+            .unwrap();
+        let before = read().await;
+        store.remove_password("alice", None).await.unwrap();
+        assert!(matches!(
+            open("h3", before).await,
+            Err(PasswordSessionError::CredentialChanged)
+        ));
+        assert_eq!(store.api_session("h3").await.unwrap(), None);
     }
 
     #[tokio::test]

@@ -31,6 +31,8 @@
 //! place under the download token caps no longer than that.
 
 use std::collections::{HashMap, HashSet};
+
+use crate::files::NoRandomness;
 use std::time::{Duration, Instant};
 
 use spoolframe_protocol::federation::TokenScope;
@@ -237,18 +239,20 @@ impl RemoteSessions {
     /// token's lives [`DOWNLOAD_IDLE`] past each use, a play token's this
     /// store's lifetime. `None` for a play token's past `room`: its pair,
     /// or this server, holds as many as it may (F8-06). A download
-    /// token's is held to the download token limits as it is minted.
+    /// token's is held to the download token limits as it is minted. An
+    /// error, with no session, if the OS gave no random bytes for its
+    /// token.
     pub fn register(
         &self,
         user: RemoteSessionUser,
         endpoint: &str,
         room: PlayRoom,
-    ) -> Option<Pending<'_>> {
+    ) -> Result<Option<Pending<'_>>, NoRandomness> {
         let (lifetime, max_age) = match user.scope {
             TokenScope::Download => (DOWNLOAD_IDLE.max(self.lifetime), Some(DOWNLOAD_MAX_AGE)),
             _ => (self.lifetime, None),
         };
-        let token = SessionToken::generate();
+        let token = SessionToken::generate()?;
         let now = self.clock.now();
         let mut open = self.open.lock();
         open.retain(|_, o| o.until > now);
@@ -261,7 +265,7 @@ impl RemoteSessions {
                     (of_peer + u64::from(o.user.peer == user.peer), total + 1)
                 });
             if of_peer >= room.per_peer || total >= room.total {
-                return None;
+                return Ok(None);
             }
         }
         open.insert(
@@ -276,10 +280,10 @@ impl RemoteSessions {
                 pending: true,
             },
         );
-        Some(Pending {
+        Ok(Some(Pending {
             sessions: self,
             token: Some(token),
-        })
+        }))
     }
 
     /// The user of session `token`, if it is live and bound to `endpoint`:
@@ -487,6 +491,7 @@ mod tests {
         sessions
             .register(user.clone(), endpoint, ROOMY)
             .unwrap()
+            .unwrap()
             .open(user)
             .unwrap()
     }
@@ -609,12 +614,15 @@ mod tests {
     #[test]
     fn a_registered_session_is_counted_and_ended_but_used_by_no_one() {
         let sessions = RemoteSessions::new(Clock::frozen(), Duration::from_secs(60));
-        let pending = sessions.register(user("p", "plex:1"), "ab", ROOMY).unwrap();
+        let pending = sessions
+            .register(user("p", "plex:1"), "ab", ROOMY)
+            .unwrap()
+            .unwrap();
         assert_eq!(sessions.count(|_| true), 1);
         assert!(!sessions.endpoint_has("ab"), "no one's yet");
         assert_eq!(sessions.end_where(|u| u.peer == "p"), 1);
         assert!(pending.open(user("p", "plex:1")).is_none());
-        drop(sessions.register(user("p", "plex:1"), "ab", ROOMY));
+        drop(sessions.register(user("p", "plex:1"), "ab", ROOMY).unwrap());
         assert_eq!(sessions.count(|_| true), 0);
         let token = open(&sessions, user("p", "plex:1"), "ab");
         assert!(sessions.who(&token.0, "ab").is_some());
@@ -646,16 +654,20 @@ mod tests {
         let register = |peer: &str| {
             sessions
                 .register(user(peer, "plex:1"), "ab", room)
+                .unwrap()
                 .map(|pending| pending.open(user(peer, "plex:1")).unwrap())
         };
         let first = register("p").unwrap();
-        let pending = sessions.register(user("p", "plex:1"), "ab", room).unwrap();
+        let pending = sessions
+            .register(user("p", "plex:1"), "ab", room)
+            .unwrap()
+            .unwrap();
         assert!(register("p").is_none(), "the pair's two, one registered");
         let download = RemoteSessionUser {
             scope: TokenScope::Download,
             ..user("p", "plex:1")
         };
-        assert!(sessions.register(download, "ab", room).is_some());
+        assert!(sessions.register(download, "ab", room).unwrap().is_some());
         assert!(register("q").is_some(), "another pair's");
         assert!(register("r").is_none(), "the server's three");
         drop(pending);

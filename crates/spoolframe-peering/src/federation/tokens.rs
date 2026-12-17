@@ -390,7 +390,7 @@ impl Federation {
         #[cfg(test)]
         self.holds.minting.here().await;
         // A bearer as a session's is, kept by its hash alike.
-        let token = SessionToken::generate();
+        let token = SessionToken::generate().map_err(|e| unavailable(&e))?;
         let expires_at =
             store.now() + i64::try_from(PLAY_TOKEN_LIFETIME.as_secs()).unwrap_or(i64::MAX);
         let kept = store

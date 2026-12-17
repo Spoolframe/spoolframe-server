@@ -812,7 +812,8 @@ mod tests {
     /// A fresh directory under the system's temporary one, made without
     /// the async test directory helper: the clearing is blocking.
     fn tempfile_dir(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("{name}-{}", crate::files::random_hex(8)));
+        let dir =
+            std::env::temp_dir().join(format!("{name}-{}", crate::files::random_hex(8).unwrap()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

@@ -183,10 +183,10 @@ pub enum UnwrapError {
 
 impl MasterKey {
     /// A new random master key.
-    pub fn generate() -> Self {
+    pub fn generate() -> Result<Self, crate::files::NoRandomness> {
         let mut key = Zeroizing::new([0u8; KEY_LEN]);
-        getrandom::fill(key.as_mut()).expect("the OS gives random bytes");
-        Self { key, sealed: None }
+        crate::files::fill_random(key.as_mut())?;
+        Ok(Self { key, sealed: None })
     }
 
     /// The same key, whatever it was sealed with.
@@ -203,10 +203,12 @@ impl MasterKey {
         LessSafeKey::new(UnboundKey::new(&AES_256_GCM_SIV, &self.key[..]).expect("a 32-byte key"))
     }
 
-    /// `plain` wrapped as the file `label` names.
-    pub fn wrap(&self, label: &str, plain: &[u8]) -> Vec<u8> {
+    /// `plain` wrapped as the file `label` names. Refused without a
+    /// fresh random nonce: AES-GCM-SIV under a repeated one shows which
+    /// files hold the same bytes.
+    pub fn wrap(&self, label: &str, plain: &[u8]) -> Result<Vec<u8>, crate::files::NoRandomness> {
         let mut nonce = [0u8; NONCE_LEN];
-        getrandom::fill(&mut nonce).expect("the OS gives random bytes");
+        crate::files::fill_random(&mut nonce)?;
         let mut out = Vec::with_capacity(WRAP_HEADER + NONCE_LEN + plain.len() + TAG_LEN);
         out.extend_from_slice(WRAP_MAGIC);
         out.push(WRAP_VERSION);
@@ -220,7 +222,7 @@ impl MasterKey {
             )
             .expect("AES-GCM-SIV seals any length a file has");
         out.extend_from_slice(&sealed);
-        out
+        Ok(out)
     }
 
     /// What [`Self::wrap`] wrapped as `label`: [`UnwrapError::WrongKey`]
@@ -372,6 +374,9 @@ pub enum SealingError {
     Exposed { path: PathBuf, mode: u32, want: u32 },
     #[error("cannot seal the master key: {0}")]
     Seal(String),
+    /// A key, a nonce or a file name could not be made.
+    #[error(transparent)]
+    NoRandomness(#[from] crate::files::NoRandomness),
 }
 
 impl SealingError {
@@ -726,7 +731,7 @@ fn new_key(state_dir: &Path) -> Result<MasterKey, SealingError> {
             ),
         });
     }
-    let made = MasterKey::generate();
+    let made = MasterKey::generate()?;
     write_plain(state_dir, &made)?;
     Ok(made)
 }
@@ -743,7 +748,7 @@ pub fn write_plain(state_dir: &Path, key: &MasterKey) -> Result<(), SealingError
     let path = state_dir.join(MASTER_KEY_FILE);
     let partial = state_dir.join(format!(
         ".{MASTER_KEY_FILE}.{}.new",
-        crate::files::random_hex(8)
+        crate::files::random_hex(8)?
     ));
     let linked = crate::identity::write_new(&partial, &key.payload(None))
         .and_then(|()| fs::hard_link(&partial, &path));
@@ -895,7 +900,8 @@ pub fn mark_own(state_dir: &Path, key: &MasterKey) -> Result<(), SealingError> {
     {
         return Ok(());
     }
-    crate::files::replace_private(&check, &key.wrap(CHECK_LABEL, b"")).map_err(at(&check))
+    let wrapped = key.wrap(CHECK_LABEL, b"")?;
+    crate::files::replace_private(&check, &wrapped).map_err(at(&check))
 }
 
 /// The secret file `path` as it is on disk: one listed by
@@ -946,8 +952,8 @@ pub fn wrap_plain(state_dir: &Path, key: &MasterKey) -> Result<Vec<PathBuf>, Sea
         if label != SECRET_LABEL && bytes.len() != KEY_LEN {
             continue;
         }
-        crate::files::replace_private_unsynced(&path, &key.wrap(label, &bytes))
-            .map_err(at(&path))?;
+        let wrapped_bytes = key.wrap(label, &bytes)?;
+        crate::files::replace_private_unsynced(&path, &wrapped_bytes).map_err(at(&path))?;
         wrapped.push(path);
     }
     // Each directory a file was renamed in, synced once.
@@ -968,7 +974,7 @@ pub fn wrap_plain(state_dir: &Path, key: &MasterKey) -> Result<Vec<PathBuf>, Sea
     reason = "blocking by design (clippy.toml lists it): its callers run it off the async workers"
 )]
 pub fn wrap_under_new_key(dir: &Path) -> Result<MasterKey, SealingError> {
-    let key = MasterKey::generate();
+    let key = MasterKey::generate()?;
     write_plain(dir, &key)?;
     wrap_plain(dir, &key)?;
     Ok(key)
@@ -1102,8 +1108,10 @@ mod tests {
 
     #[test]
     fn a_wrapped_secret_opens_with_its_key_and_label_only() {
-        let key = MasterKey::generate();
-        let wrapped = key.wrap("endpoint.key", b"thirty-two bytes of a secret key");
+        let key = MasterKey::generate().unwrap();
+        let wrapped = key
+            .wrap("endpoint.key", b"thirty-two bytes of a secret key")
+            .unwrap();
         assert!(is_wrapped(&wrapped));
         assert_eq!(
             &key.unwrap("endpoint.key", &wrapped).unwrap()[..],
@@ -1114,7 +1122,9 @@ mod tests {
             Err(UnwrapError::WrongKey)
         );
         assert_eq!(
-            MasterKey::generate().unwrap("endpoint.key", &wrapped),
+            MasterKey::generate()
+                .unwrap()
+                .unwrap("endpoint.key", &wrapped),
             Err(UnwrapError::WrongKey)
         );
         let mut flipped = wrapped.clone();
@@ -1128,13 +1138,16 @@ mod tests {
     /// Each wrap has its own nonce: the same secret twice is two files.
     #[test]
     fn the_same_secret_wraps_differently_each_time() {
-        let key = MasterKey::generate();
-        assert_ne!(key.wrap("secrets", b"token"), key.wrap("secrets", b"token"));
+        let key = MasterKey::generate().unwrap();
+        assert_ne!(
+            key.wrap("secrets", b"token").unwrap(),
+            key.wrap("secrets", b"token").unwrap()
+        );
     }
 
     #[test]
     fn a_master_key_reads_back_as_written() {
-        let key = MasterKey::generate();
+        let key = MasterKey::generate().unwrap();
         let back = MasterKey::from_payload(&key.payload(Some(SealedWith::Tpm2))).unwrap();
         assert!(back.same_key(&key));
         assert_eq!(back.sealed_with(), Some(SealedWith::Tpm2));
@@ -1145,7 +1158,10 @@ mod tests {
     /// RFC-013 reads as its key.
     #[test]
     fn a_wrapped_identity_key_is_not_a_key_an_older_server_reads() {
-        let wrapped = MasterKey::generate().wrap(KEY_FILE, &[7u8; 32]);
+        let wrapped = MasterKey::generate()
+            .unwrap()
+            .wrap(KEY_FILE, &[7u8; 32])
+            .unwrap();
         // What an older server's `identity::load` does.
         let older: Result<[u8; 32], _> = wrapped.as_slice().try_into();
         assert!(older.is_err(), "{} bytes", wrapped.len());
@@ -1246,7 +1262,7 @@ mod tests {
         let (_tmp, dir) = state_dir("wrong").await;
         crate::identity::load_or_create(&dir, &Keyring::default()).unwrap();
         fs::remove_file(dir.join(MASTER_KEY_FILE)).unwrap();
-        write_plain(&dir, &MasterKey::generate()).unwrap();
+        write_plain(&dir, &MasterKey::generate().unwrap()).unwrap();
         assert!(matches!(
             prepare(&dir, &Delivery::Absent),
             Err(SealingError::WrongKey { .. })
@@ -1301,7 +1317,11 @@ mod tests {
     async fn a_plain_key_other_than_the_sealed_one_wins() {
         let (_tmp, dir) = state_dir("sealed-stale").await;
         crate::identity::load_or_create(&dir, &Keyring::default()).unwrap();
-        let stale = MasterKey::from_payload(&MasterKey::generate().payload(Some(SealedWith::Host)));
+        let stale = MasterKey::from_payload(
+            &MasterKey::generate()
+                .unwrap()
+                .payload(Some(SealedWith::Host)),
+        );
         assert_eq!(prepare_given(&dir, stale).unwrap().sealed_with(), None);
         assert!(dir.join(MASTER_KEY_FILE).exists());
     }
@@ -1363,8 +1383,8 @@ mod tests {
 
     #[test]
     fn a_newer_format_does_not_unwrap_as_another_key() {
-        let key = MasterKey::generate();
-        let mut wrapped = key.wrap(KEY_FILE, &[1u8; 32]);
+        let key = MasterKey::generate().unwrap();
+        let mut wrapped = key.wrap(KEY_FILE, &[1u8; 32]).unwrap();
         wrapped[WRAP_MAGIC.len()] = WRAP_VERSION + 1;
         assert_eq!(
             key.unwrap(KEY_FILE, &wrapped),

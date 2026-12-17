@@ -347,13 +347,38 @@ pub fn sibling(path: &Path, name: impl FnOnce(&str) -> String) -> std::path::Pat
     path.with_file_name(name(&own))
 }
 
+/// The OS gave no random bytes. Nothing secret or unique is made
+/// without them: the operation that asked is refused.
+#[derive(Debug, thiserror::Error)]
+#[error("the OS gave no random bytes")]
+pub struct NoRandomness(#[source] getrandom::Error);
+
+impl From<NoRandomness> for std::io::Error {
+    fn from(e: NoRandomness) -> Self {
+        Self::other(e)
+    }
+}
+
+/// `buf` filled with random bytes from the OS.
+pub fn fill_random(buf: &mut [u8]) -> Result<(), NoRandomness> {
+    fill_from(getrandom::fill, buf)
+}
+
+/// `buf` filled by `source`: the OS's, or a test's that fails.
+fn fill_from(
+    source: impl FnOnce(&mut [u8]) -> Result<(), getrandom::Error>,
+    buf: &mut [u8],
+) -> Result<(), NoRandomness> {
+    source(buf).map_err(NoRandomness)
+}
+
 /// `bytes` random bytes from the OS, as hex: a name or a secret no one
 /// can guess. In `files`, not at the crate root: lib.rs declares only
 /// modules, so every path to an item is a module edge (layers.py).
-pub fn random_hex(bytes: usize) -> String {
+pub fn random_hex(bytes: usize) -> Result<String, NoRandomness> {
     let mut buf = vec![0u8; bytes];
-    getrandom::fill(&mut buf).expect("the OS gives random bytes");
-    buf.iter().map(|b| format!("{b:02x}")).collect()
+    fill_random(&mut buf)?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// `bytes` in place as `path`, mode 0600: written beside it and renamed
@@ -379,7 +404,8 @@ pub fn replace_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 )]
 pub fn replace_private_unsynced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
-    let partial = sibling(path, |name| format!(".{name}.{}.new", random_hex(8)));
+    let suffix = random_hex(8)?;
+    let partial = sibling(path, |name| format!(".{name}.{suffix}.new"));
     let written = (|| {
         let mut file = create_private(&partial)?;
         file.write_all(bytes)?;
@@ -501,6 +527,19 @@ pub fn hash_parts(parts: &[String]) -> blake3::Hash {
 )]
 mod tests {
     use super::*;
+
+    /// An OS that gives no random bytes is an error, not a panic, and the
+    /// error keeps why the OS said no, through an `io::Error` too.
+    #[test]
+    fn no_random_bytes_is_an_error_with_its_cause() {
+        let mut buf = [0u8; 8];
+        let refused = fill_from(|_| Err(getrandom::Error::UNSUPPORTED), &mut buf).unwrap_err();
+        let io = std::io::Error::from(refused);
+        let ours = io.get_ref().expect("our error inside");
+        assert_eq!(ours.to_string(), "the OS gave no random bytes");
+        let cause = ours.source().expect("the OS's cause");
+        assert_eq!(cause.to_string(), getrandom::Error::UNSUPPORTED.to_string());
+    }
 
     /// Root makes nothing in a directory another user owns; anyone else,
     /// and root in its own, may.

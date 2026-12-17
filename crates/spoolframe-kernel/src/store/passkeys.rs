@@ -20,6 +20,34 @@ pub struct PasskeyRecord {
     pub last_used_at: Option<i64>,
 }
 
+/// What keeping a passkey's use came to ([`Store::passkey_used`],
+/// [`Store::passkey_session`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum PasskeyUse {
+    Recorded,
+    /// Removed, or used by another sign-in, since it was read.
+    Changed,
+    /// Its user was disabled since it was read.
+    Disabled,
+}
+
+/// A passkey's use to keep: its credential as it is now, written only
+/// over the one the sign-in read and checked.
+#[derive(Debug, Clone, Copy)]
+pub struct UsedPasskey<'a, F> {
+    pub credential_id: &'a str,
+    /// Whose the sign-in found it to be.
+    pub user: LocalUserId,
+    /// Whether the credential stored now is still the one checked. The
+    /// caller judges by what webauthn-rs keeps stable (its signature
+    /// counter), not by the stored text: what one version wrote, another
+    /// writes back differently.
+    pub unchanged: F,
+    /// The credential to keep, its counter moved.
+    pub now_is: &'a str,
+}
+
 /// A passkey with whose it is, for the log.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct OwnedPasskey {
@@ -240,22 +268,60 @@ impl Store {
         Ok(())
     }
 
-    /// A passkey signed its user in: keep the credential as it is now (its
-    /// signature counter moved) and when.
-    pub async fn passkey_used(
+    /// A passkey confirmed its user: keep `used` and when, if the passkey
+    /// is still theirs, unchanged, and they are not disabled, all judged
+    /// in one write transaction. Otherwise nothing is written: a counter
+    /// never goes back, and a removed passkey confirms no one.
+    pub async fn passkey_used<F>(&self, used: UsedPasskey<'_, F>) -> Result<PasskeyUse, StoreError>
+    where
+        F: FnOnce(&str) -> bool + Send,
+    {
+        let mut tx = self.begin_write().await?;
+        let kept = keep_use(&mut tx, used, self.now()).await?;
+        if kept == PasskeyUse::Recorded {
+            tx.commit().await?;
+        }
+        Ok(kept)
+    }
+
+    /// A passkey signed its user in: keep `used`, as
+    /// [`Store::passkey_used`] does, and record a session for them,
+    /// expiring at `expires_at`, in the same write transaction. A passkey
+    /// removed, or a user disabled and their sessions revoked, while the
+    /// sign-in was checked leaves no session behind.
+    pub async fn passkey_session<F>(
         &self,
-        credential_id: &str,
-        credential: &str,
-    ) -> Result<(), StoreError> {
-        sqlx::query(
-            "UPDATE passkeys SET credential = ?2, last_used_at = ?3 WHERE credential_id = ?1",
+        used: UsedPasskey<'_, F>,
+        token_hash: &str,
+        binding: &super::sessions::SessionBinding,
+        expires_at: i64,
+    ) -> Result<PasskeyUse, StoreError>
+    where
+        F: FnOnce(&str) -> bool + Send,
+    {
+        let user = used.user;
+        let mut tx = self.begin_write().await?;
+        let now = self.now();
+        let kept = keep_use(&mut tx, used, now).await?;
+        if kept != PasskeyUse::Recorded {
+            return Ok(kept);
+        }
+        Self::insert_session(
+            &mut tx,
+            token_hash,
+            user,
+            binding,
+            expires_at,
+            super::sessions::Stamp {
+                now,
+                authenticated_at: now,
+                signed_in_with: Some(super::sessions::SignedInWith::Passkey),
+            },
+            None,
         )
-        .bind(credential_id)
-        .bind(credential)
-        .bind(self.now())
-        .execute(&self.pool)
         .await?;
-        Ok(())
+        tx.commit().await?;
+        Ok(PasskeyUse::Recorded)
     }
 
     /// The passkeys made under neither `rp_id`, the web UI's relying
@@ -325,10 +391,47 @@ pub(super) async fn insert_passkey_in(
     Ok(())
 }
 
+/// [`Store::passkey_used`] inside `tx`, at `now`.
+async fn keep_use<F>(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    used: UsedPasskey<'_, F>,
+    now: i64,
+) -> Result<PasskeyUse, StoreError>
+where
+    F: FnOnce(&str) -> bool + Send,
+{
+    let stored: Option<(String, bool)> = sqlx::query_as(
+        "SELECT p.credential, u.disabled_at IS NOT NULL \
+         FROM passkeys p JOIN users u ON u.id = p.user_id \
+         WHERE p.credential_id = ?1 AND p.user_id = ?2",
+    )
+    .bind(used.credential_id)
+    .bind(used.user)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((stored, disabled)) = stored else {
+        return Ok(PasskeyUse::Changed);
+    };
+    if disabled {
+        return Ok(PasskeyUse::Disabled);
+    }
+    if !(used.unchanged)(&stored) {
+        return Ok(PasskeyUse::Changed);
+    }
+    sqlx::query("UPDATE passkeys SET credential = ?2, last_used_at = ?3 WHERE credential_id = ?1")
+        .bind(used.credential_id)
+        .bind(used.now_is)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+    Ok(PasskeyUse::Recorded)
+}
+
 #[cfg(test)]
 mod tests {
     use spoolframe_types::Role;
 
+    use super::super::sessions::SessionBinding;
     use super::super::test_helpers::{TestStore, test_store};
     use super::*;
 
@@ -531,13 +634,109 @@ mod tests {
     async fn a_use_keeps_the_credential_and_the_time() {
         let (store, alice) = store_with_alice("passkey-used").await;
         add(&store, alice, "cred-1").await;
-        store
-            .passkey_used("cred-1", r#"{"counter":2}"#)
-            .await
-            .unwrap();
+        assert_eq!(
+            store
+                .passkey_used(used(alice, |_: &str| true, r#"{"counter":2}"#))
+                .await
+                .unwrap(),
+            PasskeyUse::Recorded
+        );
         let used = store.passkey("cred-1").await.unwrap().unwrap();
         assert_eq!(used.credential, r#"{"counter":2}"#);
         assert!(used.last_used_at.is_some());
+    }
+
+    fn used<'a>(
+        user: LocalUserId,
+        unchanged: impl FnOnce(&str) -> bool + Send,
+        now_is: &'a str,
+    ) -> UsedPasskey<'a, impl FnOnce(&str) -> bool + Send> {
+        UsedPasskey {
+            credential_id: "cred-1",
+            user,
+            unchanged,
+            now_is,
+        }
+    }
+
+    /// A use written over a credential another use moved on, or over a
+    /// removed passkey or another user's, writes nothing: the counter
+    /// never goes back.
+    #[tokio::test]
+    async fn passkey_used_refuses_a_stale_credential() {
+        let (store, alice) = store_with_alice("passkey-used-stale").await;
+        add(&store, alice, "cred-1").await;
+        let (one, two) = (r#"{"counter":1}"#, r#"{"counter":2}"#);
+        let is = |was: &'static str| move |now: &str| now == was;
+        assert_eq!(
+            store
+                .passkey_used(used(alice, is("{}"), two))
+                .await
+                .unwrap(),
+            PasskeyUse::Recorded
+        );
+        assert_eq!(
+            store
+                .passkey_used(used(alice, is("{}"), one))
+                .await
+                .unwrap(),
+            PasskeyUse::Changed
+        );
+        assert_eq!(
+            store.passkey("cred-1").await.unwrap().unwrap().credential,
+            two
+        );
+        // Another user's: not hers to use.
+        let bob = store
+            .add_user("bob", None, "phc", Role::Consumer)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.passkey_used(used(bob, is(two), one)).await.unwrap(),
+            PasskeyUse::Changed
+        );
+        // Removed: there is nothing to write over. alice keeps her
+        // password, so it is not her last way to sign in.
+        store.remove_passkey(alice, "cred-1").await.unwrap();
+        assert_eq!(
+            store.passkey_used(used(alice, is(two), one)).await.unwrap(),
+            PasskeyUse::Changed
+        );
+    }
+
+    /// A passkey sign-in's session is recorded with its use, and only
+    /// while the passkey is unchanged and its user enabled: removed, or
+    /// the user disabled and their sessions revoked, while the sign-in
+    /// was checked, no session is left behind.
+    #[tokio::test]
+    async fn a_passkey_session_opens_only_on_a_live_passkey_of_an_enabled_user() {
+        let (store, alice) = store_with_alice("passkey-session").await;
+        add(&store, alice, "cred-1").await;
+        let open = |hash: &'static str, unchanged: bool| {
+            let store = store.clone();
+            async move {
+                store
+                    .passkey_session(
+                        used(alice, move |_: &str| unchanged, "{}"),
+                        hash,
+                        &SessionBinding::Api,
+                        store.now() + 60,
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(open("h0", true).await, PasskeyUse::Recorded);
+        assert!(store.api_session("h0").await.unwrap().is_some());
+        assert_eq!(open("h1", false).await, PasskeyUse::Changed);
+        assert_eq!(store.api_session("h1").await.unwrap(), None);
+        store.disable_user("alice").await.unwrap();
+        assert_eq!(open("h2", true).await, PasskeyUse::Disabled);
+        assert_eq!(store.api_session("h2").await.unwrap(), None);
+        store.enable_user("alice").await.unwrap();
+        store.remove_passkey(alice, "cred-1").await.unwrap();
+        assert_eq!(open("h3", true).await, PasskeyUse::Changed);
+        assert_eq!(store.api_session("h3").await.unwrap(), None);
     }
 
     #[tokio::test]

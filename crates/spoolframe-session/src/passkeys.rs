@@ -35,7 +35,8 @@ use webauthn_rs_proto::{
 use spoolframe_protocol::ServerId;
 
 use crate::auth::{Auth, SessionToken};
-use crate::store::passkeys::{PasskeyError, PasskeyRecord, passkey_name};
+use crate::store::passkeys::{PasskeyError, PasskeyRecord, PasskeyUse, UsedPasskey, passkey_name};
+use crate::store::sessions::SessionBinding;
 use crate::store::users::{LocalUserId, UserRecord};
 use crate::store::{Store, StoreError};
 
@@ -163,18 +164,49 @@ impl RelyingParty {
     }
 
     /// The user `signed` signs in, if it is a passkey of theirs made for
-    /// this relying party and signed for the ceremony `begun` gives:
-    /// `begun` is handed the passkey's credential id (base64url) and
-    /// takes the ceremony's state, or says why there is none. A failure
-    /// counts in `auth`'s limit on failed logins, under the passkey's user
-    /// and `source`, and the log has its reason.
+    /// this relying party and signed for the ceremony `begun` gives,
+    /// with a session bound as `binding`. `begun` is handed the passkey's
+    /// credential id (base64url) and takes the ceremony's state, or says
+    /// why there is none. A failure counts in `auth`'s limit on failed
+    /// logins, under the passkey's user and `source`, and the log has its
+    /// reason.
     pub(crate) async fn sign_in(
+        &self,
+        auth: &Auth,
+        signed: &PublicKeyCredential,
+        source: Option<&str>,
+        binding: &SessionBinding,
+        begun: impl FnOnce(&str) -> Result<DiscoverableAuthentication, &'static str>,
+    ) -> Result<PasskeySignedIn, SignInError> {
+        let (user, token) = self
+            .check(auth, signed, source, Some(binding), begun)
+            .await?;
+        let token = token.ok_or_else(|| SignInError::Internal("no session was opened".into()))?;
+        Ok(PasskeySignedIn { user, token })
+    }
+
+    /// The user `signed` is, as [`Self::sign_in`] finds them, without a
+    /// session: to confirm who is signed in already.
+    pub(crate) async fn confirm(
         &self,
         auth: &Auth,
         signed: &PublicKeyCredential,
         source: Option<&str>,
         begun: impl FnOnce(&str) -> Result<DiscoverableAuthentication, &'static str>,
     ) -> Result<UserRecord, SignInError> {
+        let (user, _) = self.check(auth, signed, source, None, begun).await?;
+        Ok(user)
+    }
+
+    /// [`Self::sign_in`], with a session if `binding` is given.
+    async fn check(
+        &self,
+        auth: &Auth,
+        signed: &PublicKeyCredential,
+        source: Option<&str>,
+        binding: Option<&SessionBinding>,
+        begun: impl FnOnce(&str) -> Result<DiscoverableAuthentication, &'static str>,
+    ) -> Result<(UserRecord, Option<SessionToken>), SignInError> {
         let store = auth.store();
         let id = URL_SAFE_NO_PAD.encode(signed.get_credential_id());
         let record = store.passkey(&id).await?;
@@ -239,13 +271,72 @@ impl RelyingParty {
         else {
             return Err(refused("the user is disabled"));
         };
+        let read_counter = stored_counter(&record.credential)
+            .map_err(|e| SignInError::Internal(format!("a stored credential: {e}")))?;
         passkey.update_credential(&verified);
         let json = serde_json::to_string(&passkey)
             .map_err(|e| SignInError::Internal(format!("a credential as JSON: {e}")))?;
-        store.passkey_used(&record.credential_id, &json).await?;
+        // Kept only over the credential read and checked, judged by its
+        // counter: what an older webauthn-rs stored is written back
+        // differently, and two sign-ins of a synced passkey (counter 0)
+        // at once both pass. Removed, moved on by another sign-in, or its
+        // user disabled since, it signs no one in, and its counter never
+        // goes back. The session is recorded in the same transaction.
+        let used = UsedPasskey {
+            credential_id: &record.credential_id,
+            user: record.user,
+            unchanged: move |now: &str| stored_counter(now).ok() == Some(read_counter),
+            now_is: &json,
+        };
+        let session = binding
+            .map(|binding| auth.new_session(binding).map(|made| (binding, made)))
+            .transpose()
+            .map_err(|e| SignInError::Internal(e.to_string()))?;
+        #[cfg(any(test, feature = "test-support"))]
+        auth.holds.passkey_verified.here().await;
+        let (kept, token) = match session {
+            Some((binding, (token, expires_at))) => (
+                store
+                    .passkey_session(used, &token.hash(), binding, expires_at)
+                    .await?,
+                Some(token),
+            ),
+            None => (store.passkey_used(used).await?, None),
+        };
+        match kept {
+            PasskeyUse::Recorded => {}
+            PasskeyUse::Changed => {
+                return Err(refused("the passkey changed while it was checked"));
+            }
+            PasskeyUse::Disabled => return Err(refused("the user is disabled")),
+        }
         auth.attempt_succeeded(&what, source, began);
-        Ok(user)
+        Ok((user, token))
     }
+}
+
+/// A passkey sign-in: whom it signed in, and the session it opened.
+#[derive(Debug)]
+pub struct PasskeySignedIn {
+    pub user: UserRecord,
+    pub token: SessionToken,
+}
+
+/// A stored credential's signature counter: what a sign-in's use is
+/// kept over ([`RelyingParty::sign_in`]). Read from the stored JSON, as
+/// every webauthn-rs version that wrote one lays it out, so a credential
+/// one version wrote and another wrote back with the same counter is the
+/// same.
+fn stored_counter(json: &str) -> Result<u32, serde_json::Error> {
+    #[derive(serde::Deserialize)]
+    struct Stored {
+        cred: Counted,
+    }
+    #[derive(serde::Deserialize)]
+    struct Counted {
+        counter: u32,
+    }
+    serde_json::from_str::<Stored>(json).map(|stored| stored.cred.counter)
 }
 
 /// A sign-in begun: its state, when it is over, and the source that
@@ -430,7 +521,9 @@ impl Passkeys {
         // Not counted as sign-ins are: only who has the setup code begins
         // one.
         setups.retain(|_, (_, expires_at)| *expires_at > now);
-        let ceremony = SessionToken::generate().0;
+        let ceremony = SessionToken::generate()
+            .map_err(|e| CeremonyError::Internal(e.to_string()))?
+            .0;
         let setup = Setup {
             state,
             username: username.to_owned(),
@@ -501,7 +594,9 @@ impl Passkeys {
                 retry_after: CEREMONY_LIFETIME,
             });
         }
-        let ceremony = SessionToken::generate().0;
+        let ceremony = SessionToken::generate()
+            .map_err(|e| SignInError::Internal(e.to_string()))?
+            .0;
         sign_ins.insert(
             ceremony.clone(),
             (state, now + CEREMONY_LIFETIME, source.map(str::to_owned)),
@@ -510,29 +605,56 @@ impl Passkeys {
     }
 
     /// Finish the sign-in `ceremony` with what the browser's passkey
-    /// signed: the user it signs in. A failure counts in `auth`'s limit on
-    /// failed logins, under the passkey's user and `source`.
+    /// signed: the user it signs in, and their admin API session. A
+    /// failure counts in `auth`'s limit on failed logins, under the
+    /// passkey's user and `source`.
     pub async fn finish_sign_in(
         &self,
         auth: &Auth,
         ceremony: &str,
         signed: &PublicKeyCredential,
         source: Option<&str>,
-    ) -> Result<UserRecord, SignInError> {
-        let party = self
-            .party
-            .as_ref()
-            .map_err(|why| SignInError::Unavailable(why.clone()))?;
+    ) -> Result<PasskeySignedIn, SignInError> {
+        let party = self.party_to_sign_in()?;
         party
-            .sign_in(auth, signed, source, |_| {
-                self.sign_ins
-                    .lock()
-                    .remove(ceremony)
-                    .filter(|(_, expires_at, _)| *expires_at > Instant::now())
-                    .map(|(state, _, _)| state)
-                    .ok_or("the sign-in was not begun, or is over")
+            .sign_in(auth, signed, source, &SessionBinding::Api, |_| {
+                self.ceremony(ceremony)
             })
             .await
+    }
+
+    /// Finish the sign-in `ceremony` as a confirmation: the user the
+    /// browser's passkey is, which the caller compares with the
+    /// session's. No session is opened. A failure counts as
+    /// [`Self::finish_sign_in`]'s does.
+    pub async fn finish_confirm(
+        &self,
+        auth: &Auth,
+        ceremony: &str,
+        signed: &PublicKeyCredential,
+        source: Option<&str>,
+    ) -> Result<UserRecord, SignInError> {
+        let party = self.party_to_sign_in()?;
+        party
+            .confirm(auth, signed, source, |_| self.ceremony(ceremony))
+            .await
+    }
+
+    fn party_to_sign_in(&self) -> Result<&RelyingParty, SignInError> {
+        self.party
+            .as_ref()
+            .map_err(|why| SignInError::Unavailable(why.clone()))
+    }
+
+    /// The state of the sign-in `ceremony`, taken: a ceremony is tried
+    /// once.
+    fn ceremony(&self, ceremony: &str) -> Result<DiscoverableAuthentication, &'static str> {
+        self.sign_ins
+            .lock()
+            .remove(ceremony)
+            .filter(|(_, expires_at, _)| *expires_at > Instant::now())
+            .map(|(state, _, _)| state)
+            .ok_or("the sign-in was not begun, or is over")
     }
 
     /// Say in the log which stored passkeys this server's host no longer
@@ -676,6 +798,163 @@ mod tests {
 
         assert_eq!(id, fixture["passkey"]["credential_id"].as_str().unwrap());
         assert_eq!(json, fixture["passkey"]["credential"].as_str().unwrap());
+    }
+
+    /// alice, with a password and the fixture's passkey as webauthn-rs
+    /// 0.5.5 stored it, and a sign-in with it held once it is checked:
+    /// `meanwhile` runs there, and the sign-in then finishes. What it
+    /// came to, and alice's sessions after, once `after` ran.
+    async fn signed_in_after<F, Fut>(
+        test: &str,
+        meanwhile: F,
+        after: Option<&str>,
+    ) -> (
+        Result<PasskeySignedIn, SignInError>,
+        Vec<crate::store::sessions::SessionRecord>,
+    )
+    where
+        F: FnOnce(Store, LocalUserId, String) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let (fixture, party) = fixture();
+        let dir = crate::store::test_helpers::state_dir(test).await;
+        let store = Store::open(dir.as_ref()).await.unwrap();
+        // A password too, so the passkey is not her last way in.
+        let alice = store
+            .add_user("alice", None, "phc", spoolframe_types::Role::Consumer)
+            .await
+            .unwrap();
+        store
+            .passkey_user_handle(alice, fixture["user_handle"].as_str().unwrap())
+            .await
+            .unwrap();
+        let id = fixture["passkey"]["credential_id"].as_str().unwrap();
+        store
+            .add_passkey(
+                alice,
+                id,
+                "Key",
+                fixture["passkey"]["credential"].as_str().unwrap(),
+                fixture["rp_id"].as_str().unwrap(),
+            )
+            .await
+            .unwrap();
+        let auth = Auth::new(store.clone());
+        let signed: PublicKeyCredential = from(&fixture["sign_in"]["signed"]);
+        let state: DiscoverableAuthentication = from(&fixture["sign_in"]["state"]);
+        let (reached, go) = auth.holds.passkey_verified.next();
+        let signing = tokio::spawn({
+            let auth = auth.clone();
+            async move {
+                party
+                    .sign_in(&auth, &signed, None, &SessionBinding::Api, |_| Ok(state))
+                    .await
+            }
+        });
+        reached.await.unwrap();
+        meanwhile(store.clone(), alice, id.to_owned()).await;
+        go.send(()).unwrap();
+        let signed_in = signing.await.unwrap();
+        if let Some(enabled) = after {
+            store.enable_user(enabled).await.unwrap();
+        }
+        let sessions = store.list_sessions(alice).await.unwrap();
+        (signed_in, sessions)
+    }
+
+    /// A passkey removed while its sign-in is checked signs no one in,
+    /// and leaves no session.
+    #[tokio::test]
+    async fn removed_passkey_does_not_sign_in() {
+        let (signed_in, sessions) = signed_in_after(
+            "passkey-removed",
+            |store, alice, id| async move {
+                store.remove_passkey(alice, &id).await.unwrap();
+            },
+            None,
+        )
+        .await;
+        assert!(
+            matches!(signed_in, Err(SignInError::Refused)),
+            "{signed_in:?}"
+        );
+        assert!(sessions.is_empty(), "{sessions:?}");
+    }
+
+    /// A user disabled, and their sessions revoked, while their passkey's
+    /// sign-in is checked gets no session: none to come back to once they
+    /// are enabled again.
+    #[tokio::test]
+    async fn a_user_disabled_during_a_passkey_sign_in_gets_no_session() {
+        let disabled = |store: Store, _, _| async move {
+            store.disable_user("alice").await.unwrap();
+        };
+        let (signed_in, sessions) =
+            signed_in_after("passkey-disabled", disabled, Some("alice")).await;
+        assert!(
+            matches!(signed_in, Err(SignInError::Refused)),
+            "{signed_in:?}"
+        );
+        assert!(sessions.is_empty(), "{sessions:?}");
+    }
+
+    /// The passkey written back while its sign-in is checked, as another
+    /// sign-in of a synced passkey does (counter still 0), in other text
+    /// than webauthn-rs 0.5.5 stored: still the credential checked, so the
+    /// sign-in passes with its session.
+    #[tokio::test]
+    async fn a_passkey_written_back_with_its_counter_still_signs_in() {
+        let (signed_in, sessions) = signed_in_after(
+            "passkey-rewritten",
+            |store, alice, id| async move {
+                let stored = store.passkey(&id).await.unwrap().unwrap().credential;
+                let rewritten = serde_json::to_string_pretty(
+                    &serde_json::from_str::<serde_json::Value>(&stored).unwrap(),
+                )
+                .unwrap();
+                assert_ne!(rewritten, stored);
+                write_back(&store, alice, &id, &rewritten).await;
+            },
+            None,
+        )
+        .await;
+        assert!(signed_in.is_ok(), "{signed_in:?}");
+        assert_eq!(sessions.len(), 1);
+    }
+
+    /// The passkey's counter moved on while its sign-in is checked: the
+    /// sign-in is refused, with no session, and the counter stays.
+    #[tokio::test]
+    async fn a_passkey_whose_counter_moved_on_does_not_sign_in() {
+        let (signed_in, sessions) = signed_in_after(
+            "passkey-moved-on",
+            |store, alice, id| async move {
+                let stored = store.passkey(&id).await.unwrap().unwrap().credential;
+                let mut moved: serde_json::Value = serde_json::from_str(&stored).unwrap();
+                moved["cred"]["counter"] = 7.into();
+                write_back(&store, alice, &id, &moved.to_string()).await;
+            },
+            None,
+        )
+        .await;
+        assert!(
+            matches!(signed_in, Err(SignInError::Refused)),
+            "{signed_in:?}"
+        );
+        assert!(sessions.is_empty(), "{sessions:?}");
+    }
+
+    async fn write_back(store: &Store, user: LocalUserId, id: &str, credential: &str) {
+        let used = UsedPasskey {
+            credential_id: id,
+            user,
+            unchanged: |_: &str| true,
+            now_is: credential,
+        };
+        assert_eq!(
+            store.passkey_used(used).await.unwrap(),
+            PasskeyUse::Recorded
+        );
     }
 
     #[test]

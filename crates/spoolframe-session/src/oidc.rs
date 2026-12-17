@@ -40,6 +40,7 @@ use openidconnect::{
     DiscoveryError, IssuerUrl, JwsSigningAlgorithm, Nonce, PkceCodeChallenge, PkceCodeVerifier,
     ProviderMetadata, RedirectUrl, RequestTokenError, Scope, TokenResponse,
 };
+use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
 use uclicious::Uclicious;
 use url::Url;
@@ -191,10 +192,13 @@ pub enum OidcError {
     /// Too many flows begun and not finished.
     #[error("too many sign-ins in progress; try again in a few minutes")]
     Busy,
+    /// The OS gave no random bytes for the flow's browser binding.
+    #[error(transparent)]
+    NoRandomness(#[from] crate::files::NoRandomness),
 }
 
 /// One configured provider.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 struct Provider {
     name: String,
     issuer: String,
@@ -216,7 +220,7 @@ struct Provider {
 enum SecretSource {
     /// Read at each sign-in: it may have been changed or renewed.
     File(PathBuf),
-    Value(String),
+    Value(SecretString),
     /// The secret pasted in the web UI: wrapped under the master key
     /// (RFC-013), so opened through [`Secrets::get`], never read as text.
     Stored {
@@ -224,29 +228,6 @@ enum SecretSource {
         name: String,
     },
 }
-
-impl PartialEq for SecretSource {
-    /// A stored secret is the same as another of the same file.
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (SecretSource::File(a), SecretSource::File(b)) => a == b,
-            (SecretSource::Value(a), SecretSource::Value(b)) => a == b,
-            (
-                SecretSource::Stored {
-                    secrets: a,
-                    name: x,
-                },
-                SecretSource::Stored {
-                    secrets: b,
-                    name: y,
-                },
-            ) => a.path(x) == b.path(y),
-            _ => false,
-        }
-    }
-}
-
-impl Eq for SecretSource {}
 
 impl std::fmt::Debug for SecretSource {
     /// The path, never the secret.
@@ -279,7 +260,7 @@ impl SecretSource {
     /// and a stored secret opened, off the async threads: either may be
     /// on a slow disk, and opening one may ask the TPM for the master key.
     /// The blocking task not finishing is an error, not "no secret".
-    async fn read(&self) -> Result<Option<String>, tokio::task::JoinError> {
+    async fn read(&self) -> Result<Option<SecretString>, tokio::task::JoinError> {
         let source = self.clone();
         tokio::task::spawn_blocking(move || source.read_now()).await
     }
@@ -289,7 +270,7 @@ impl SecretSource {
         clippy::disallowed_methods,
         reason = "called only inside spawn_blocking (SecretSource::read)"
     )]
-    fn read_now(&self) -> Option<String> {
+    fn read_now(&self) -> Option<SecretString> {
         let text = match self {
             SecretSource::File(path) => match std::fs::read_to_string(path) {
                 Ok(text) => text,
@@ -305,7 +286,7 @@ impl SecretSource {
                     return None;
                 }
             },
-            SecretSource::Value(value) => value.clone(),
+            SecretSource::Value(value) => value.expose_secret().to_owned(),
             SecretSource::Stored { secrets, name } => match secrets.get_blocking(name) {
                 Ok(secret) => secret?,
                 Err(e) => {
@@ -318,7 +299,8 @@ impl SecretSource {
                 }
             },
         };
-        Some(text.trim().to_owned()).filter(|s| !s.is_empty())
+        let text = text.trim();
+        (!text.is_empty()).then(|| SecretString::from(text))
     }
 
     /// Where to put one, for the log.
@@ -794,7 +776,7 @@ impl Oidc {
         let client = CoreClient::from_provider_metadata(
             metadata.clone(),
             ClientId::new(provider.client_id.clone()),
-            Some(ClientSecret::new(secret)),
+            Some(ClientSecret::new(secret.expose_secret().to_owned())),
         )
         .set_auth_type(auth)
         .set_redirect_uri(redirect);
@@ -983,7 +965,7 @@ impl Oidc {
             request
         };
         let (url, state, nonce) = request.url();
-        let browser = crate::auth::SessionToken::generate().0;
+        let browser = crate::auth::SessionToken::generate()?.0;
         let mut flows = self.flows.lock();
         let now = Instant::now();
         flows.retain(|_, f| now.duration_since(f.began) < self.lifetime);
@@ -1293,8 +1275,9 @@ fn error_chain(e: &dyn std::error::Error) -> String {
 
 /// One OpenID Connect provider (P3-04): Pocket ID, Authentik, Kanidm,
 /// Keycloak, Google, …. Spoolframe is its confidential client, with PKCE,
-/// and the callback `<admin.public_url>/auth/oidc/callback`.
-#[derive(Debug, Clone, PartialEq, Eq, Uclicious)]
+/// and the callback `<admin.public_url>/auth/oidc/callback`. Its `Debug`
+/// never shows the client secret.
+#[derive(Debug, Clone, Uclicious)]
 #[ucl(skip_builder, deny_unknown_fields)]
 pub struct OidcConfig {
     /// What the buttons say: "Continue with \<name\>". Unique.
@@ -1312,12 +1295,21 @@ pub struct OidcConfig {
     /// nothing else, and the provided file is plain text. Without either,
     /// the secret pasted in the web UI, kept as `secrets/oidc-<name>`
     /// under the state directory.
-    #[ucl(default)]
-    pub client_secret: Option<String>,
+    #[ucl(default, map = "client_secret_of")]
+    pub client_secret: Option<SecretString>,
     /// The scopes asked for; `openid profile email` if left out. `openid`
     /// is asked for whether it is listed or not.
     #[ucl(default)]
     pub scopes: Option<Vec<String>>,
+}
+
+/// `auth.oidc.client_secret` as the config gives it: a string, kept as a
+/// secret from the moment it is read.
+fn client_secret_of(
+    src: uclicious::ObjectRef,
+) -> Result<Option<SecretString>, uclicious::ObjectError> {
+    let secret: String = uclicious::FromObject::try_from(src)?;
+    Ok(Some(SecretString::from(secret)))
 }
 
 /// Whether `url`'s host is this machine: `localhost` or a loopback
@@ -1503,31 +1495,38 @@ mod tests {
             client_secret: Some("from-env".into()),
             scopes: None,
         };
-        assert_eq!(
+        assert!(matches!(
             SecretSource::of(&p, Some(&secrets)),
-            SecretSource::File("/run/secrets/oidc".into())
-        );
+            SecretSource::File(path) if path == std::path::Path::new("/run/secrets/oidc")
+        ));
         p.client_secret_file = None;
-        assert_eq!(
-            SecretSource::of(&p, Some(&secrets))
-                .read()
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("from-env")
-        );
+        let read = SecretSource::of(&p, Some(&secrets)).read().await.unwrap();
+        assert_eq!(read.as_ref().map(|s| s.expose_secret()), Some("from-env"));
         p.client_secret = None;
-        assert_eq!(
+        assert!(matches!(
             SecretSource::of(&p, Some(&secrets)),
-            SecretSource::Stored {
-                secrets: secrets.clone(),
-                name: "oidc-pocket-id".into()
-            }
-        );
+            SecretSource::Stored { secrets: there, name }
+                if there.path(&name) == secrets.path("oidc-pocket-id")
+        ));
         assert_eq!(
             format!("{:?}", SecretSource::Value("s3cret".into())),
             "Value(..)"
         );
+    }
+
+    /// A provider's settings print without its client secret.
+    #[test]
+    fn a_provider_s_settings_never_print_its_client_secret() {
+        let p = OidcConfig {
+            name: "Pocket ID".into(),
+            issuer: "https://id.example.org".into(),
+            client_id: "x".into(),
+            client_secret_file: None,
+            client_secret: Some("hunter2-client-secret".into()),
+            scopes: None,
+        };
+        let shown = format!("{p:?}");
+        assert!(!shown.contains("hunter2"), "{shown}");
     }
 
     /// Review 2026-10-11 M38: flows begun from one discovery document
@@ -1735,14 +1734,8 @@ mod tests {
             scopes: None,
         };
         secrets.set(&p.secret_name(), "s3cret").await.unwrap();
-        assert_eq!(
-            SecretSource::of(&p, Some(&secrets))
-                .read()
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("s3cret")
-        );
+        let read = SecretSource::of(&p, Some(&secrets)).read().await.unwrap();
+        assert_eq!(read.as_ref().map(|s| s.expose_secret()), Some("s3cret"));
     }
 
     #[test]

@@ -66,7 +66,7 @@ use crate::libraries::{self, LibraryError};
 use crate::network::ServerName;
 use crate::oauth::DecideError;
 use crate::oidc::{Begun, Identity, Oidc, OidcError, Purpose, ReturnTo};
-use crate::passkeys::{CeremonyError, Passkeys, SignInError};
+use crate::passkeys::{CeremonyError, PasskeySignedIn, Passkeys, SignInError};
 use crate::plex_accounts::{Link, LinkError, Linking, PlexAccounts};
 use crate::plex_sync::{SyncError, WatchSync};
 use crate::principal::Principal;
@@ -201,8 +201,10 @@ impl std::fmt::Display for SetupCode {
 impl SetupCode {
     /// A fresh random code (about 59 bits), of an invite code's class
     /// (`invite::CODE_ALPHABET`: no 0/O, 1/I/L or U, nothing to misread).
-    pub fn generate() -> Self {
-        Self(crate::invites::InviteCode::generate().as_str().to_owned())
+    pub fn generate() -> Result<Self, crate::files::NoRandomness> {
+        Ok(Self(
+            crate::invites::InviteCode::generate()?.as_str().to_owned(),
+        ))
     }
 
     /// A code as given; dashes, spaces and case do not matter.
@@ -1840,6 +1842,7 @@ impl IntoRpc for OidcError {
             OidcError::NoFlow | OidcError::Refused { .. } => {
                 error(error_code::INVALID_INPUT, self.to_string())
             }
+            OidcError::NoRandomness(_) => internal(self),
         }
     }
 }
@@ -1884,9 +1887,10 @@ fn failed(page: &str, e: &OidcError) -> SsoOutcome {
         OidcError::Unavailable { provider, .. } => back(page, "unavailable", Some(provider)),
         OidcError::NoFlow => back(page, "expired", None),
         OidcError::Refused { provider, .. } => back(page, "failed", Some(provider)),
-        OidcError::NoSuchProvider(_) | OidcError::NotConfigured(_) | OidcError::Busy => {
-            back(page, "failed", None)
-        }
+        OidcError::NoSuchProvider(_)
+        | OidcError::NotConfigured(_)
+        | OidcError::Busy
+        | OidcError::NoRandomness(_) => back(page, "failed", None),
     }
 }
 
@@ -2533,16 +2537,13 @@ impl MeApiServer for AdminApi {
                 format!("not what a browser's passkey signs: {e}"),
             )
         })?;
-        let user = self
+        // The API session is opened with the passkey's use, in one
+        // transaction.
+        let PasskeySignedIn { user, token } = self
             .passkeys
             .finish_sign_in(&self.auth, &ceremony, &signed, source.as_deref())
             .await
             .map_err(IntoRpc::into_rpc)?;
-        let token = self
-            .auth
-            .open_api_session(user.id, SignedInWith::Passkey)
-            .await
-            .map_err(internal)?;
         tracing::info!(
             username = %user.username,
             peer = ?ext.get::<Peer>().and_then(|p| p.0),
@@ -2882,7 +2883,7 @@ impl MeApiServer for AdminApi {
         })?;
         let signer = self
             .passkeys
-            .finish_sign_in(&self.auth, &ceremony, &signed, source.as_deref())
+            .finish_confirm(&self.auth, &ceremony, &signed, source.as_deref())
             .await
             .map_err(IntoRpc::into_rpc)?;
         if signer.id != user.user {
@@ -3545,7 +3546,7 @@ impl AdminApiServer for AdminApi {
                 "change your own password in My profile",
             ));
         }
-        let password = crate::auth::one_time_password();
+        let password = crate::auth::one_time_password().map_err(internal)?;
         let phc = hash_password(&password).await.map_err(IntoRpc::into_rpc)?;
         let expires_at = self.auth.store().now() + crate::auth::ONE_TIME_PASSWORD.as_secs() as i64;
         let reset = self
@@ -6487,6 +6488,7 @@ mod tests {
                 requested_at: crate::store::now(),
                 remember: false,
             })
+            .unwrap()
             .unwrap();
         let error = api
             .device_sign_in_approve(&ext, started.code.clone(), false)
@@ -6802,14 +6804,14 @@ mod tests {
 
     #[test]
     fn generated_codes_use_the_unambiguous_alphabet() {
-        let code = SetupCode::generate();
+        let code = SetupCode::generate().unwrap();
         assert_eq!(code.0.len(), spoolframe_protocol::invite::CODE_LEN);
         assert!(
             code.0
                 .bytes()
                 .all(|b| spoolframe_protocol::invite::CODE_ALPHABET.contains(&b))
         );
-        assert_ne!(SetupCode::generate(), code);
+        assert_ne!(SetupCode::generate().unwrap(), code);
     }
 }
 

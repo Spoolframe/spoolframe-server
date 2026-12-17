@@ -46,11 +46,15 @@ struct Pending {
     began: Instant,
 }
 
-/// Why a tie challenge was not answered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Why a tie challenge was not begun.
+#[derive(Debug, thiserror::Error)]
 pub enum ChallengeError {
     /// The server holds as many as it takes.
+    #[error("the server holds as many tie challenges as it takes")]
     Full,
+    /// The OS gave no random bytes for its nonce.
+    #[error(transparent)]
+    NoRandomness(#[from] crate::files::NoRandomness),
 }
 
 impl TieChallenges {
@@ -73,7 +77,7 @@ impl TieChallenges {
     ) -> Result<([u8; 32], Duration), ChallengeError> {
         let now = self.clock.now();
         let mut nonce = [0u8; 32];
-        getrandom::fill(&mut nonce).expect("the OS gives random bytes");
+        crate::files::fill_random(&mut nonce)?;
         let mut pending = self.pending.lock();
         pending.retain(|_, p| now.duration_since(p.began) < self.lifetime);
         pending.remove(session);

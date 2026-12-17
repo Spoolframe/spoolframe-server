@@ -22,10 +22,31 @@ use spoolframe_protocol::SessionId;
 use crate::connection_id::ConnectionId;
 use crate::principal::Principal;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ConnectionUsers(Arc<Mutex<Users>>);
 
-#[derive(Debug, Default)]
+/// How many connections, users and sessions it holds: never a session's
+/// token, which is the bearer credential itself.
+impl std::fmt::Debug for ConnectionUsers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut out = f.debug_struct("ConnectionUsers");
+        // Not waited for: a Debug inside a held lock would deadlock.
+        match self.0.try_lock() {
+            Some(users) => out
+                .field("connections", &users.sessions.len())
+                .field("users", &users.connections.len())
+                .field(
+                    "sessions",
+                    &users.sessions.values().map(HashMap::len).sum::<usize>(),
+                )
+                .field("locked", &users.locked.len())
+                .finish(),
+            None => out.finish_non_exhaustive(),
+        }
+    }
+}
+
+#[derive(Default)]
 struct Users {
     /// Each connection's sessions, and whose each is.
     sessions: HashMap<ConnectionId, HashMap<String, Principal>>,
@@ -196,6 +217,21 @@ mod tests {
 
     fn session(n: u8) -> SessionId {
         SessionId(format!("session-{n}"))
+    }
+
+    /// Its Debug counts sessions, and never shows a session's token.
+    #[test]
+    fn debug_shows_counts_not_session_tokens() {
+        let users = ConnectionUsers::default();
+        let (one, two) = (ConnectionId::next(), ConnectionId::next());
+        users.note(one, &SessionId("tok-secret-1".into()), principal(1), true);
+        users.note(two, &SessionId("tok-secret-2".into()), principal(1), false);
+        let shown = format!("{users:?}");
+        assert!(!shown.contains("tok-secret"), "{shown}");
+        assert_eq!(
+            shown,
+            "ConnectionUsers { connections: 2, users: 1, sessions: 2, locked: 1 }"
+        );
     }
 
     fn sorted(mut ids: Vec<ConnectionId>) -> Vec<ConnectionId> {

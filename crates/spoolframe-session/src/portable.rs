@@ -41,19 +41,20 @@ impl SignInNonces {
     }
 
     /// A new nonce for `endpoint`, replacing any it had; `None` when the
-    /// server holds as many as it takes.
-    pub fn begin(&self, endpoint: &str) -> Option<[u8; 32]> {
+    /// server holds as many as it takes. An error, with nothing begun or
+    /// replaced, if the OS gave no random bytes.
+    pub fn begin(&self, endpoint: &str) -> Result<Option<[u8; 32]>, crate::files::NoRandomness> {
         let now = self.clock.now();
         let mut nonce = [0u8; 32];
-        getrandom::fill(&mut nonce).expect("the OS gives random bytes");
+        crate::files::fill_random(&mut nonce)?;
         let mut pending = self.pending.lock();
         pending.retain(|_, (_, began)| now.duration_since(*began) < SIGN_IN_NONCE_LIFETIME);
         pending.remove(endpoint);
         if pending.len() >= MAX_SIGN_IN_NONCES {
-            return None;
+            return Ok(None);
         }
         pending.insert(endpoint.to_owned(), (nonce, now));
-        Some(nonce)
+        Ok(Some(nonce))
     }
 
     /// `endpoint`'s nonce, used up; `None` if it has none, or it is over.

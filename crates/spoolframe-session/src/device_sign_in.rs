@@ -21,6 +21,7 @@
 //! Pending sign-ins are only in memory: a restart drops them, and the TV
 //! begins again.
 
+use crate::files::NoRandomness;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -67,12 +68,23 @@ pub const MAX_PENDING: usize = 256;
 /// [`MAX_PENDING`] with offers to keys of their choosing.
 pub const MAX_OFFERS_PER_USER: usize = spoolframe_protocol::phone_sign_in::MAX_OFFERS;
 
-/// A sign-in that was begun.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A sign-in that was begun. Its request id is what the device waits
+/// with, and its code what an approver types: neither is in its `Debug`.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Started {
     pub request: String,
     pub code: String,
     pub expires_in: Duration,
+}
+
+impl std::fmt::Debug for Started {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Started")
+            .field("request", &"<redacted>")
+            .field("code", &"<redacted>")
+            .field("expires_in", &self.expires_in)
+            .finish()
+    }
 }
 
 /// The device behind a code, for the approver to confirm.
@@ -205,8 +217,9 @@ pub fn device_address(ip: IpAddr) -> DeviceAddress {
 }
 
 /// A code taken for approval: the session goes to `endpoint`, then
-/// [`DeviceSignIns::fulfil`] hands it over.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// [`DeviceSignIns::fulfil`] hands it over. Its request id is not in its
+/// `Debug`.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Claim {
     pub request: String,
     pub endpoint: String,
@@ -214,6 +227,18 @@ pub struct Claim {
     pub platform: Platform,
     /// The device asked to be trusted (P4-01).
     pub remember: bool,
+}
+
+impl std::fmt::Debug for Claim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Claim")
+            .field("request", &"<redacted>")
+            .field("endpoint", &self.endpoint)
+            .field("device_name", &self.device_name)
+            .field("platform", &self.platform)
+            .field("remember", &self.remember)
+            .finish()
+    }
 }
 
 /// What an approved device is handed.
@@ -307,7 +332,6 @@ impl State {
 /// between two waits.
 const HANDOVER: Duration = AWAIT;
 
-#[derive(Debug)]
 struct Pending {
     waiting: Waiting,
     /// `None` for an offer, which no code names.
@@ -326,7 +350,7 @@ impl Pending {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Inner {
     by_request: HashMap<String, Pending>,
     /// Codes that can still be claimed, to their request: those `Waiting`.
@@ -364,16 +388,17 @@ impl Inner {
         }
     }
 
-    /// Keep a new pending sign-in for `waiting`, in `state`, until
-    /// `expires_at`; its request id.
+    /// Keep a new pending sign-in for `waiting`, as `request`, in
+    /// `state`, until `expires_at`; its request id.
     fn insert_pending(
         &mut self,
+        request: SessionToken,
         waiting: Waiting,
         code: Option<String>,
         state: State,
         expires_at: Instant,
     ) -> String {
-        let request = SessionToken::generate().0;
+        let request = request.0;
         if let Some(code) = &code {
             self.by_code.insert(code.clone(), request.clone());
         }
@@ -407,12 +432,28 @@ impl Inner {
     }
 }
 
-#[derive(Debug)]
 pub struct DeviceSignIns {
     inner: Mutex<Inner>,
     lifetime: Duration,
     /// What codes expire by (PX-09).
     clock: Clock,
+}
+
+/// How many sign-ins are pending: never a code or a request id, each a
+/// credential while it lives.
+impl std::fmt::Debug for DeviceSignIns {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut out = f.debug_struct("DeviceSignIns");
+        out.field("lifetime", &self.lifetime);
+        // Not waited for: a Debug inside a held lock would deadlock.
+        match self.inner.try_lock() {
+            Some(inner) => out
+                .field("pending", &inner.by_request.len())
+                .field("codes", &inner.by_code.len())
+                .finish(),
+            None => out.finish_non_exhaustive(),
+        }
+    }
 }
 
 impl Default for DeviceSignIns {
@@ -450,28 +491,48 @@ impl DeviceSignIns {
 
     /// Begin a sign-in for `waiting.endpoint`, in place of its codes still
     /// waiting; `None` if it already has [`MAX_PENDING_PER_DEVICE`] being
-    /// approved, or the server [`MAX_PENDING`].
-    pub fn begin(&self, waiting: Waiting) -> Option<Started> {
+    /// approved, or the server [`MAX_PENDING`]. An error, with nothing
+    /// begun, if the OS gave no random bytes for its code or request.
+    pub fn begin(&self, waiting: Waiting) -> Result<Option<Started>, NoRandomness> {
+        let request = SessionToken::generate()?;
+        self.begin_with(request, waiting, new_code)
+    }
+
+    /// [`Self::begin`] with `request`, and its code from `draw`. Every
+    /// code is drawn before the device's old ones go: one the OS gives no
+    /// bytes for leaves the device's waiting codes as they were.
+    fn begin_with<E>(
+        &self,
+        request: SessionToken,
+        waiting: Waiting,
+        mut draw: impl FnMut() -> Result<String, E>,
+    ) -> Result<Option<Started>, E> {
+        let mut code = draw()?;
         let mut inner = self.lock();
+        // Unused by any code, the device's own old ones too: they go
+        // below, and a code is never one that was on screen.
+        while inner.by_code.contains_key(&code) {
+            code = draw()?;
+        }
         // Its old codes left on screen each time someone looked at the
         // ways to sign in, and three used up the device for 5 minutes.
         inner.replace_waiting(&waiting.endpoint);
         if !inner.has_room_for(&waiting.endpoint, None) {
-            return None;
+            return Ok(None);
         }
-        let code = loop {
-            let code = new_code();
-            if !inner.by_code.contains_key(&code) {
-                break code;
-            }
-        };
         let expires_at = self.clock.now() + self.lifetime;
-        let request = inner.insert_pending(waiting, Some(code.clone()), State::Waiting, expires_at);
-        Some(Started {
+        let request = inner.insert_pending(
+            request,
+            waiting,
+            Some(code.clone()),
+            State::Waiting,
+            expires_at,
+        );
+        Ok(Some(Started {
             request,
             code,
             expires_in: self.lifetime,
-        })
+        }))
     }
 
     /// Offer `waiting.endpoint` a sign-in as `grant` says, approved in
@@ -480,13 +541,22 @@ impl DeviceSignIns {
     /// [`MAX_OFFERS_PER_DEVICE`] offers pending, the offering user
     /// [`MAX_OFFERS_PER_USER`] offers not yet redeemed, or the server
     /// [`MAX_PENDING`]. The request id, which lives [`Self::lifetime`].
-    pub fn offer(&self, waiting: Waiting, grant: Grant) -> Option<String> {
+    /// An error, with nothing offered, if the OS gave no random bytes for
+    /// the request id.
+    pub fn offer(&self, waiting: Waiting, grant: Grant) -> Result<Option<String>, NoRandomness> {
+        let request = SessionToken::generate()?;
         let mut inner = self.lock();
         if !inner.has_room_for(&waiting.endpoint, Some(grant.user)) {
-            return None;
+            return Ok(None);
         }
         let expires_at = self.clock.now() + self.lifetime;
-        Some(inner.insert_pending(waiting, None, State::Offered(grant), expires_at))
+        Ok(Some(inner.insert_pending(
+            request,
+            waiting,
+            None,
+            State::Offered(grant),
+            expires_at,
+        )))
     }
 
     /// The device waiting on `code`, if it can still be approved.
@@ -655,18 +725,18 @@ impl DeviceSignIns {
 
 /// [`CODE_LEN`] letters of [`ALPHABET`], each uniform: bytes past the last
 /// whole multiple of its length are drawn again.
-fn new_code() -> String {
+fn new_code() -> Result<String, NoRandomness> {
     let limit = 256 - 256 % ALPHABET.len();
     let mut code = String::with_capacity(CODE_LEN);
     while code.len() < CODE_LEN {
         let mut byte = [0u8];
-        getrandom::fill(&mut byte).expect("the OS gives random bytes");
+        crate::files::fill_random(&mut byte)?;
         let b = usize::from(byte[0]);
         if b < limit {
             code.push(char::from(ALPHABET[b % ALPHABET.len()]));
         }
     }
-    code
+    Ok(code)
 }
 
 #[cfg(test)]
@@ -692,6 +762,23 @@ mod tests {
         }
     }
 
+    /// Neither a begun sign-in, a claim nor the pending list prints a
+    /// code or a request id.
+    #[test]
+    fn codes_and_request_ids_are_never_printed() {
+        let sign_ins = DeviceSignIns::default();
+        let started = sign_ins.begin(tv("tv")).unwrap().unwrap();
+        let claim = sign_ins.claim(&started.code, None).unwrap();
+        for shown in [
+            format!("{started:?}"),
+            format!("{claim:?}"),
+            format!("{sign_ins:?}"),
+        ] {
+            assert!(!shown.contains(&started.code), "{shown}");
+            assert!(!shown.contains(&started.request), "{shown}");
+        }
+    }
+
     #[test]
     fn the_approver_learns_whether_the_device_asked_to_be_remembered() {
         let sign_ins = DeviceSignIns::default();
@@ -701,8 +788,9 @@ mod tests {
                 remember: true,
                 ..tv("tv")
             })
+            .unwrap()
             .unwrap();
-        let did_not = sign_ins.begin(tv("laptop")).unwrap();
+        let did_not = sign_ins.begin(tv("laptop")).unwrap().unwrap();
         assert!(sign_ins.lookup(&asked.code).unwrap().remember);
         assert!(sign_ins.claim(&asked.code, None).unwrap().remember);
         assert!(!sign_ins.claim(&did_not.code, None).unwrap().remember);
@@ -723,7 +811,7 @@ mod tests {
     async fn an_offer_is_redeemed_by_its_device_once() {
         let sign_ins = DeviceSignIns::default();
         let grant = grant();
-        let request = sign_ins.offer(tv("tv"), grant.clone()).unwrap();
+        let request = sign_ins.offer(tv("tv"), grant.clone()).unwrap().unwrap();
         let Outcome::Offered(redeeming) = sign_ins.wait(&request, "tv", AWAIT).await else {
             panic!("not offered");
         };
@@ -741,7 +829,7 @@ mod tests {
     #[tokio::test]
     async fn only_the_device_offered_to_redeems_an_offer() {
         let sign_ins = DeviceSignIns::default();
-        let request = sign_ins.offer(tv("tv"), grant()).unwrap();
+        let request = sign_ins.offer(tv("tv"), grant()).unwrap().unwrap();
         assert_eq!(
             sign_ins.wait(&request, "elsewhere", AWAIT).await,
             Outcome::Expired
@@ -757,9 +845,9 @@ mod tests {
     #[tokio::test]
     async fn an_offer_has_no_code_and_outlives_the_device_s_own_codes() {
         let sign_ins = DeviceSignIns::default();
-        let request = sign_ins.offer(tv("tv"), grant()).unwrap();
-        sign_ins.begin(tv("tv")).unwrap();
-        sign_ins.begin(tv("tv")).unwrap();
+        let request = sign_ins.offer(tv("tv"), grant()).unwrap().unwrap();
+        sign_ins.begin(tv("tv")).unwrap().unwrap();
+        sign_ins.begin(tv("tv")).unwrap().unwrap();
         assert_eq!(sign_ins.lookup(""), None);
         assert_eq!(sign_ins.claim("", None), Err(ClaimError::Unknown));
         assert!(!sign_ins.deny(""));
@@ -774,10 +862,10 @@ mod tests {
     fn a_device_holds_few_offers() {
         let sign_ins = DeviceSignIns::default();
         for _ in 0..MAX_OFFERS_PER_DEVICE {
-            assert!(sign_ins.offer(tv("tv"), grant()).is_some());
+            assert!(sign_ins.offer(tv("tv"), grant()).unwrap().is_some());
         }
-        assert!(sign_ins.offer(tv("tv"), grant()).is_none());
-        assert!(sign_ins.offer(tv("other tv"), grant()).is_some());
+        assert!(sign_ins.offer(tv("tv"), grant()).unwrap().is_none());
+        assert!(sign_ins.offer(tv("other tv"), grant()).unwrap().is_some());
     }
 
     /// Offers left unredeemed (turned down on the TV, its screen closed)
@@ -787,9 +875,9 @@ mod tests {
     fn offers_never_lock_a_device_out_of_its_own_code() {
         let sign_ins = DeviceSignIns::default();
         for _ in 0..MAX_PENDING_PER_DEVICE {
-            assert!(sign_ins.offer(tv("tv"), grant()).is_some());
+            assert!(sign_ins.offer(tv("tv"), grant()).unwrap().is_some());
         }
-        assert!(sign_ins.begin(tv("tv")).is_some());
+        assert!(sign_ins.begin(tv("tv")).unwrap().is_some());
     }
 
     /// One user holds few offers, whichever devices they are for; another
@@ -802,11 +890,17 @@ mod tests {
             assert!(
                 sign_ins
                     .offer(tv(&format!("tv-{i}")), alice.clone())
+                    .unwrap()
                     .is_some()
             );
         }
-        assert!(sign_ins.offer(tv("one more tv"), alice).is_none());
-        assert!(sign_ins.offer(tv("one more tv"), grant()).is_some());
+        assert!(sign_ins.offer(tv("one more tv"), alice).unwrap().is_none());
+        assert!(
+            sign_ins
+                .offer(tv("one more tv"), grant())
+                .unwrap()
+                .is_some()
+        );
     }
 
     /// Never redeemed, an offer runs out with nothing made.
@@ -814,7 +908,7 @@ mod tests {
     async fn an_offer_not_redeemed_expires() {
         let clock = Clock::frozen();
         let sign_ins = DeviceSignIns::default().with_clock(clock.clone());
-        let request = sign_ins.offer(tv("tv"), grant()).unwrap();
+        let request = sign_ins.offer(tv("tv"), grant()).unwrap().unwrap();
         clock.advance(LIFETIME);
         assert_eq!(sign_ins.wait(&request, "tv", AWAIT).await, Outcome::Expired);
         assert!(sign_ins.lock().by_request.is_empty());
@@ -826,7 +920,7 @@ mod tests {
     async fn an_offer_whose_session_is_made_too_late_is_not_handed_over() {
         let clock = Clock::frozen();
         let sign_ins = DeviceSignIns::default().with_clock(clock.clone());
-        let request = sign_ins.offer(tv("tv"), grant()).unwrap();
+        let request = sign_ins.offer(tv("tv"), grant()).unwrap().unwrap();
         assert!(matches!(
             sign_ins.wait(&request, "tv", AWAIT).await,
             Outcome::Offered(_)
@@ -839,7 +933,7 @@ mod tests {
     #[test]
     fn codes_are_of_the_alphabet() {
         for _ in 0..100 {
-            let code = new_code();
+            let code = new_code().unwrap();
             assert_eq!(
                 spoolframe_protocol::device_sign_in::normalize(&code).as_deref(),
                 Some(code.as_str())
@@ -850,7 +944,7 @@ mod tests {
     #[tokio::test]
     async fn an_approved_sign_in_is_handed_over_once() {
         let sign_ins = DeviceSignIns::default();
-        let started = sign_ins.begin(tv("tv")).unwrap();
+        let started = sign_ins.begin(tv("tv")).unwrap().unwrap();
         let claim = sign_ins.claim(&started.code, Some("phone")).unwrap();
         assert_eq!(claim.endpoint, "tv");
         // The session made for it is on a device of the platform it said.
@@ -876,7 +970,7 @@ mod tests {
     #[tokio::test]
     async fn only_the_device_that_began_it_may_wait() {
         let sign_ins = DeviceSignIns::default();
-        let started = sign_ins.begin(tv("tv")).unwrap();
+        let started = sign_ins.begin(tv("tv")).unwrap().unwrap();
         assert_eq!(
             sign_ins.wait(&started.request, "elsewhere", AWAIT).await,
             Outcome::Expired
@@ -886,7 +980,7 @@ mod tests {
     #[test]
     fn a_device_cannot_approve_itself() {
         let sign_ins = DeviceSignIns::default();
-        let started = sign_ins.begin(tv("tv")).unwrap();
+        let started = sign_ins.begin(tv("tv")).unwrap().unwrap();
         assert_eq!(
             sign_ins.claim(&started.code, Some("tv")),
             Err(ClaimError::SameDevice)
@@ -900,26 +994,38 @@ mod tests {
     #[test]
     fn a_device_beginning_again_replaces_its_waiting_code() {
         let sign_ins = DeviceSignIns::default();
-        let first = sign_ins.begin(tv("tv")).unwrap();
+        let first = sign_ins.begin(tv("tv")).unwrap().unwrap();
         let mut last = None;
         for _ in 0..=MAX_PENDING_PER_DEVICE {
-            last = sign_ins.begin(tv("tv"));
+            last = sign_ins.begin(tv("tv")).unwrap();
         }
         let last = last.expect("a code each time");
         assert!(sign_ins.lookup(&first.code).is_none());
         assert!(sign_ins.lookup(&last.code).is_some());
-        assert!(sign_ins.begin(tv("other tv")).is_some());
+        assert!(sign_ins.begin(tv("other tv")).unwrap().is_some());
         assert!(
             sign_ins.lookup(&last.code).is_some(),
             "another's is its own"
         );
     }
 
+    /// A begin the OS gives no random bytes for leaves the device's code
+    /// still waiting: nothing is replaced by nothing.
+    #[test]
+    fn a_begin_with_no_code_keeps_the_waiting_one() {
+        let sign_ins = DeviceSignIns::default();
+        let first = sign_ins.begin(tv("tv")).unwrap().unwrap();
+        let request = SessionToken::generate().unwrap();
+        let refused = sign_ins.begin_with(request, tv("tv"), || Err("no random bytes"));
+        assert!(matches!(refused, Err("no random bytes")));
+        assert!(sign_ins.lookup(&first.code).is_some());
+    }
+
     #[tokio::test]
     async fn a_device_waiting_on_a_replaced_code_is_told_it_expired() {
         let sign_ins = DeviceSignIns::default();
-        let first = sign_ins.begin(tv("tv")).unwrap();
-        sign_ins.begin(tv("tv")).unwrap();
+        let first = sign_ins.begin(tv("tv")).unwrap().unwrap();
+        sign_ins.begin(tv("tv")).unwrap().unwrap();
         assert_eq!(
             sign_ins.wait(&first.request, "tv", AWAIT).await,
             Outcome::Expired
@@ -933,11 +1039,11 @@ mod tests {
         let sign_ins = DeviceSignIns::default();
         let mut claimed = Vec::new();
         for _ in 0..MAX_PENDING_PER_DEVICE {
-            let started = sign_ins.begin(tv("tv")).unwrap();
+            let started = sign_ins.begin(tv("tv")).unwrap().unwrap();
             sign_ins.claim(&started.code, None).unwrap();
             claimed.push(started.request);
         }
-        assert!(sign_ins.begin(tv("tv")).is_none());
+        assert!(sign_ins.begin(tv("tv")).unwrap().is_none());
         let inner = sign_ins.lock();
         assert!(claimed.iter().all(|r| inner.by_request.contains_key(r)));
     }
@@ -946,16 +1052,16 @@ mod tests {
     fn the_server_holds_few_pending_sign_ins_in_all() {
         let sign_ins = DeviceSignIns::default();
         for i in 0..MAX_PENDING {
-            assert!(sign_ins.begin(tv(&format!("tv-{i}"))).is_some());
+            assert!(sign_ins.begin(tv(&format!("tv-{i}"))).unwrap().is_some());
         }
-        assert!(sign_ins.begin(tv("one more tv")).is_none());
+        assert!(sign_ins.begin(tv("one more tv")).unwrap().is_none());
     }
 
     /// Approvers on many threads at once: one claim, whatever the order.
     #[test]
     fn one_code_is_claimed_once_by_concurrent_approvers() {
         let sign_ins = std::sync::Arc::new(DeviceSignIns::default());
-        let started = sign_ins.begin(tv("tv")).unwrap();
+        let started = sign_ins.begin(tv("tv")).unwrap().unwrap();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
         let claims: Vec<_> = (0..16)
             .map(|i| {
@@ -980,7 +1086,7 @@ mod tests {
     fn a_code_is_approved_or_denied_never_both() {
         for _ in 0..200 {
             let sign_ins = std::sync::Arc::new(DeviceSignIns::default());
-            let started = sign_ins.begin(tv("tv")).unwrap();
+            let started = sign_ins.begin(tv("tv")).unwrap().unwrap();
             let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
             let approve = {
                 let (sign_ins, barrier, code) =
@@ -1005,7 +1111,7 @@ mod tests {
         // Shorter than the handover, which then keeps it.
         let lifetime = HANDOVER / 2;
         let sign_ins = DeviceSignIns::with_lifetime(lifetime).with_clock(clock.clone());
-        let started = sign_ins.begin(tv("tv")).unwrap();
+        let started = sign_ins.begin(tv("tv")).unwrap().unwrap();
         let claim = sign_ins.claim(&started.code, Some("phone")).unwrap();
         assert!(sign_ins.fulfil(&claim.request, Some(handover("t"))));
         clock.advance(lifetime * 3 / 2);
@@ -1021,7 +1127,7 @@ mod tests {
     async fn an_approval_after_expiry_is_not_handed_over() {
         let clock = Clock::frozen();
         let sign_ins = DeviceSignIns::default().with_clock(clock.clone());
-        let started = sign_ins.begin(tv("tv")).unwrap();
+        let started = sign_ins.begin(tv("tv")).unwrap().unwrap();
         let claim = sign_ins.claim(&started.code, Some("phone")).unwrap();
         clock.advance(LIFETIME);
         assert_eq!(
@@ -1035,7 +1141,7 @@ mod tests {
     #[tokio::test]
     async fn two_waits_get_one_session() {
         let sign_ins = std::sync::Arc::new(DeviceSignIns::default());
-        let started = sign_ins.begin(tv("tv")).unwrap();
+        let started = sign_ins.begin(tv("tv")).unwrap().unwrap();
         let waits: Vec<_> = (0..2)
             .map(|_| {
                 let (sign_ins, request) = (sign_ins.clone(), started.request.clone());
@@ -1062,7 +1168,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_newer_wait_ends_the_one_before_it() {
         let sign_ins = std::sync::Arc::new(DeviceSignIns::default());
-        let started = sign_ins.begin(tv("tv")).unwrap();
+        let started = sign_ins.begin(tv("tv")).unwrap().unwrap();
         let first = {
             let (sign_ins, request) = (sign_ins.clone(), started.request.clone());
             tokio::spawn(async move { sign_ins.wait(&request, "tv", AWAIT).await })
@@ -1086,7 +1192,7 @@ mod tests {
     async fn waiting_is_pending_until_decided_and_expired_after() {
         let clock = Clock::frozen();
         let sign_ins = DeviceSignIns::default().with_clock(clock.clone());
-        let started = sign_ins.begin(tv("tv")).unwrap();
+        let started = sign_ins.begin(tv("tv")).unwrap().unwrap();
         assert_eq!(
             sign_ins
                 .wait(&started.request, "tv", Duration::from_millis(50))

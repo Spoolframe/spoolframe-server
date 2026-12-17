@@ -117,6 +117,9 @@ pub enum StoreError {
     },
     #[error("database error: {0}")]
     Db(#[source] sqlx::Error),
+    /// A new row's random id could not be made; nothing was written.
+    #[error(transparent)]
+    NoRandomness(#[from] crate::files::NoRandomness),
 }
 
 impl From<sqlx::Error> for StoreError {

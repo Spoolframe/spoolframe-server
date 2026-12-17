@@ -3,6 +3,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use secrecy::SecretString;
 use spoolframe_types::Role;
 use sqlx::Row;
 use sqlx::encode::IsNull;
@@ -109,18 +110,40 @@ pub struct UserRecord {
 }
 
 /// What a password login needs about a user.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct PasswordLogin {
     pub id: LocalUserId,
     pub role: Role,
     pub disabled: bool,
-    /// `None` when the user has no password credential.
-    pub phc: Option<String>,
+    /// `None` when the user has no password credential. A hash, not the
+    /// password, but one that can be cracked offline: kept out of `Debug`.
+    pub phc: Option<SecretString>,
     /// The password is a one-time one an admin reset to: signing in with
     /// it gives a session that may only change it.
     pub must_change: bool,
     /// When a one-time password stops working (Unix seconds).
     pub expires_at: Option<i64>,
+}
+
+impl PasswordLogin {
+    /// The password a session opened on this login rests on: the hash
+    /// that was read (a PHC string's salt makes each one unique), and
+    /// whether it was a one-time one. `None` with no password.
+    pub fn credential(&self) -> Option<VerifiedCredential> {
+        self.phc.clone().map(|phc| VerifiedCredential {
+            phc,
+            must_change: self.must_change,
+        })
+    }
+}
+
+/// The password credential a login verified ([`PasswordLogin::credential`]):
+/// a session is opened on it only while it is still the user's
+/// ([`Store::create_password_session`]).
+#[derive(Debug, Clone)]
+pub struct VerifiedCredential {
+    pub(super) phc: SecretString,
+    pub(super) must_change: bool,
 }
 
 /// What resetting a password ended.
@@ -666,7 +689,9 @@ impl Store {
                 id: row.try_get("id")?,
                 role: role(row.try_get("role")?),
                 disabled: row.try_get("disabled")?,
-                phc: row.try_get("phc")?,
+                phc: row
+                    .try_get::<Option<String>, _>("phc")?
+                    .map(SecretString::from),
                 must_change: row.try_get("must_change")?,
                 expires_at: row.try_get("expires_at")?,
             })
@@ -1304,13 +1329,16 @@ mod tests {
             .unwrap();
         store.set_password("alice", "new", None).await.unwrap();
         let login = store.password_login("alice").await.unwrap().unwrap();
-        assert_eq!(login.phc.as_deref(), Some("new"));
+        assert_eq!(
+            login.phc.as_ref().map(secrecy::ExposeSecret::expose_secret),
+            Some("new")
+        );
     }
 
     #[tokio::test]
     async fn an_unknown_user_has_no_login() {
         let store = store("unknown").await;
-        assert_eq!(store.password_login("nobody").await.unwrap(), None);
+        assert!(store.password_login("nobody").await.unwrap().is_none());
         assert!(matches!(
             store.set_password("nobody", "x", None).await,
             Err(UserError::NoSuchUser(_))

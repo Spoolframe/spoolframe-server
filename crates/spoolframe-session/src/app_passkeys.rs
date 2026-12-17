@@ -48,6 +48,7 @@
 //! username: those would tell anyone a user's credential ids. Passkeys are
 //! made discoverable, so the platform finds them.
 
+use crate::files::NoRandomness;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -68,10 +69,12 @@ use webauthn_rs_proto::{AuthenticatorAssertionResponseRaw, AuthenticatorAttestat
 
 use crate::auth::Auth;
 use crate::passkeys::{
-    CEREMONY_LIFETIME, CeremonyError, MAX_SIGN_INS, RelyingParty, SignInError, credential,
+    CEREMONY_LIFETIME, CeremonyError, MAX_SIGN_INS, PasskeySignedIn, RelyingParty, SignInError,
+    credential,
 };
 use crate::store::Store;
 use crate::store::passkeys::{PasskeyRecord, passkey_name};
+use crate::store::sessions::SessionBinding;
 use crate::store::users::{LocalUserId, UserRecord, normalize_username};
 
 /// The apps' relying party, and the ceremonies begun with it.
@@ -204,7 +207,7 @@ impl AppPasskeys {
             .webauthn
             .start_passkey_registration(handle, user_name, display_name, exclude)
             .map_err(|e| e.to_string())?;
-        let nonce = nonce();
+        let nonce = nonce().map_err(|e| e.to_string())?;
         let state = with_challenge(state, "rs", &app_passkey_challenge(server, &nonce))?;
         Ok(Started {
             user_id: options.public_key.user.id.to_vec(),
@@ -417,7 +420,7 @@ impl AppPasskeys {
             .webauthn
             .start_discoverable_authentication()
             .map_err(|e| SignInError::Internal(e.to_string()))?;
-        let nonce = nonce();
+        let nonce = nonce().map_err(|e| SignInError::Internal(e.to_string()))?;
         let state = with_challenge(state, "ast", &app_passkey_challenge(server, &nonce))
             .map_err(SignInError::Internal)?;
         let mut sign_ins = self.sign_ins.lock();
@@ -434,16 +437,18 @@ impl AppPasskeys {
     }
 
     /// Finish the sign-in `endpoint` began with what the passkey signed:
-    /// the user it signs in. A failure counts in `auth`'s limit on failed
-    /// logins, under the passkey's user and the endpoint.
+    /// the user it signs in, and their session bound as `binding`. A
+    /// failure counts in `auth`'s limit on failed logins, under the
+    /// passkey's user and the endpoint.
     pub async fn finish_sign_in(
         &self,
         auth: &Auth,
         endpoint: &str,
         signed: &FinishPasskeySignIn,
-    ) -> Result<UserRecord, SignInError> {
+        binding: &SessionBinding,
+    ) -> Result<PasskeySignedIn, SignInError> {
         self.party
-            .sign_in(auth, &asserted(signed), Some(endpoint), |id| {
+            .sign_in(auth, &asserted(signed), Some(endpoint), binding, |id| {
                 let (sign_in, _) = self
                     .sign_ins
                     .lock()
@@ -492,7 +497,7 @@ impl AppPasskeys {
             .webauthn
             .start_discoverable_authentication()
             .map_err(|e| SignInError::Internal(e.to_string()))?;
-        let nonce = nonce();
+        let nonce = nonce().map_err(|e| SignInError::Internal(e.to_string()))?;
         let state = with_challenge(state, "ast", &app_passkey_challenge(server, &nonce))
             .map_err(SignInError::Internal)?;
         let mut confirms = self.confirms.lock();
@@ -522,7 +527,7 @@ impl AppPasskeys {
         signed: &FinishPasskeySignIn,
     ) -> Result<UserRecord, SignInError> {
         self.party
-            .sign_in(auth, &asserted(signed), Some(endpoint), |id| {
+            .confirm(auth, &asserted(signed), Some(endpoint), |id| {
                 let (confirm, _) = self
                     .confirms
                     .lock()
@@ -541,10 +546,10 @@ impl AppPasskeys {
 }
 
 /// A fresh nonce for a ceremony.
-fn nonce() -> Vec<u8> {
+fn nonce() -> Result<Vec<u8>, NoRandomness> {
     let mut nonce = vec![0; NONCE_LEN];
-    getrandom::fill(&mut nonce).expect("the OS gives random bytes");
-    nonce
+    crate::files::fill_random(&mut nonce)?;
+    Ok(nonce)
 }
 
 /// A ceremony's `state` from webauthn-rs, with `challenge` in the place of
@@ -643,7 +648,7 @@ mod tests {
             .webauthn
             .start_passkey_registration(handle, "alice", "Alice", None)
             .unwrap();
-        let challenge = app_passkey_challenge(&SERVER, &nonce());
+        let challenge = app_passkey_challenge(&SERVER, &nonce().unwrap());
         let unchanged = copy(&state);
         let state = with_challenge(state, "rs", &challenge).unwrap();
         let mut options = creation.public_key;
@@ -665,7 +670,7 @@ mod tests {
 
         // Sign-in: the same, with the discoverable ceremony's state.
         let (_, state) = party.webauthn.start_discoverable_authentication().unwrap();
-        let challenge = app_passkey_challenge(&SERVER, &nonce());
+        let challenge = app_passkey_challenge(&SERVER, &nonce().unwrap());
         let unchanged = copy(&state);
         let state = with_challenge(state, "ast", &challenge).unwrap();
         let options = serde_json::from_value(json!({

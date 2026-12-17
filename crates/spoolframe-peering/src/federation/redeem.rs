@@ -152,6 +152,7 @@ impl Federation {
             .auth
             .remote_sessions()
             .register(session_user.clone(), endpoint, room)
+            .map_err(StoreError::from)?
             .ok_or(PlayTokenError::Busy)?;
         // Where the item is now, not where it was at mint (F8-04): moved
         // out of its library, it opens nothing. Asked once registered, so

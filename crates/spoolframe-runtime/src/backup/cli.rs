@@ -632,13 +632,13 @@ fn write_identity(
     let master = match master {
         Some(master) => master,
         None => {
-            let made = crate::sealing::MasterKey::generate();
+            let made = crate::sealing::MasterKey::generate()?;
             crate::sealing::write_plain(state_dir, &made)?;
             made
         }
     };
     let plain = Zeroizing::new(key.to_bytes());
-    let key_bytes = master.wrap(KEY_FILE, plain.as_ref());
+    let key_bytes = master.wrap(KEY_FILE, plain.as_ref())?;
     let mut writes = vec![(KEY_FILE, key_bytes)];
     if let Some(server_id) = server_id {
         writes.push((SERVER_ID_FILE, server_id.as_str().as_bytes().to_vec()));

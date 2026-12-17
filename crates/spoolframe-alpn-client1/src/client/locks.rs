@@ -5,8 +5,9 @@ use super::*;
 
 /// Which sessions on one connection need their user's PIN, and which are
 /// unlocked (P2-08). Kept per connection: a new connection starts locked,
-/// whatever an earlier one unlocked.
-#[derive(Debug, Default)]
+/// whatever an earlier one unlocked. Its keys are session tokens, so its
+/// `Debug` shows only how many of each it holds.
+#[derive(Default)]
 pub(super) struct Locks {
     /// Each session looked up on this connection: whether its device asks
     /// for its user's PIN.
@@ -15,7 +16,21 @@ pub(super) struct Locks {
     /// The explicitly selected foreground profile. Background requests
     /// never change it or invalidate its PIN unlock.
     pub(super) active: Option<String>,
+    /// How many times the foreground profile was switched from one to
+    /// another: an unlock or a PIN switch that began before a switch does
+    /// not count after it.
     pub(super) generation: u64,
+}
+
+impl std::fmt::Debug for Locks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Locks")
+            .field("sessions", &self.needs_pin.len())
+            .field("unlocked", &self.unlocked.len())
+            .field("active", &self.active.is_some())
+            .field("generation", &self.generation)
+            .finish()
+    }
 }
 
 impl Locks {
@@ -39,9 +54,14 @@ impl Locks {
         Ok(())
     }
 
+    /// Make `session` the foreground profile. Only a switch from another
+    /// profile is a new generation: the first one opened on a connection
+    /// takes no profile away, so an unlock it beside still counts.
     pub(super) fn activate(&mut self, session: &SessionId) {
         if self.active.as_deref() != Some(session.0.as_str()) {
-            self.generation += 1;
+            if self.active.is_some() {
+                self.generation += 1;
+            }
             self.unlocked.retain(|unlocked| unlocked == &session.0);
             self.active = Some(session.0.clone());
         }
@@ -79,5 +99,31 @@ mod tests {
         assert!(!locks.knows(&session));
         assert!(locks.needs_pin.is_empty() && locks.unlocked.is_empty());
         assert_eq!(locks.active, None);
+    }
+
+    /// The first profile opened on a connection leaves no other: an unlock
+    /// begun before it still counts. A switch from one profile to another
+    /// is a new generation.
+    #[test]
+    fn only_a_switch_from_another_profile_is_a_new_generation() {
+        let mut locks = Locks::default();
+        let (alice, bob) = (SessionId("a".into()), SessionId("b".into()));
+        locks.activate(&alice);
+        assert_eq!(locks.generation, 0);
+        locks.activate(&bob);
+        assert_eq!(locks.generation, 1);
+    }
+
+    /// A connection's state, locks and all, can be logged without its
+    /// sessions' tokens.
+    #[test]
+    fn the_locks_debug_names_no_session() {
+        let mut locks = Locks::default();
+        let session = SessionId("token-0123456789".into());
+        locks.learn(&session, true);
+        locks.activate(&session);
+        locks.unlock(&session);
+        let shown = format!("{locks:?}");
+        assert!(!shown.contains("token-0123456789"), "{shown}");
     }
 }

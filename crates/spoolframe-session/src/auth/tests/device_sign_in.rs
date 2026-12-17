@@ -55,6 +55,7 @@ impl Approvals {
                 requested_at: self.auth.store().now(),
                 remember: false,
             })
+            .unwrap()
             .expect("room for a sign-in")
     }
 

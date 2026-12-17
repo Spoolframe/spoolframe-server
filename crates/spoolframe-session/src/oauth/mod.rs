@@ -14,6 +14,8 @@
 //! sent to any address: a redirect there would vouch for it. The HTTP side
 //! is the admin listener's; this is the rules, with no HTTP in them.
 
+use crate::files::NoRandomness;
+use secrecy::SecretString;
 use sha2::Digest;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -226,7 +228,7 @@ pub fn return_host(redirect_uri: &str) -> String {
 }
 
 /// A random secret: 32 bytes, hex.
-fn secret() -> String {
+fn secret() -> Result<String, NoRandomness> {
     crate::files::random_hex(32)
 }
 
@@ -389,11 +391,13 @@ impl TokenError {
     }
 }
 
-/// A token response's contents.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A token response's contents. Its tokens are bearer credentials: kept
+/// as secrets, out of `Debug` and logs, and read with `expose_secret`
+/// where the response is written.
+#[derive(Debug, Clone)]
 pub struct Tokens {
-    pub access_token: String,
-    pub refresh_token: String,
+    pub access_token: SecretString,
+    pub refresh_token: SecretString,
     pub expires_in: u64,
     /// Space-separated.
     pub scope: String,
@@ -410,16 +414,16 @@ struct Pair {
 }
 
 impl Pair {
-    fn new(now: i64) -> Self {
-        let access = format!("{TOKEN_PREFIX}{}", secret());
-        let refresh = format!("{TOKEN_PREFIX}{}", secret());
-        Self {
+    fn new(now: i64) -> Result<Self, NoRandomness> {
+        let access = format!("{TOKEN_PREFIX}{}", secret()?);
+        let refresh = format!("{TOKEN_PREFIX}{}", secret()?);
+        Ok(Self {
             access_hash: hash(&access),
             refresh_hash: hash(&refresh),
             access,
             refresh,
             now,
-        }
+        })
     }
 
     fn stored(&self) -> NewTokens<'_> {
@@ -433,8 +437,8 @@ impl Pair {
 
     fn tokens(self, scope: String) -> Tokens {
         Tokens {
-            access_token: self.access,
-            refresh_token: self.refresh,
+            access_token: SecretString::from(self.access),
+            refresh_token: SecretString::from(self.refresh),
             expires_in: ACCESS_TOKEN.as_secs(),
             scope,
         }
@@ -540,7 +544,7 @@ impl OAuth {
                 message: NOT_ALLOWED.into(),
             });
         }
-        let id = secret();
+        let id = secret().map_err(StoreError::from)?;
         self.store
             .add_oauth_client(&id, &name, redirect_uris)
             .await?;
@@ -597,7 +601,7 @@ impl OAuth {
         if pending.len() >= MAX_PENDING {
             return broken("Too many sign-ins are waiting; try again in a few minutes.");
         }
-        let id = secret();
+        let id = secret().map_err(StoreError::from)?;
         pending.insert(
             id.clone(),
             Pending {
@@ -697,7 +701,7 @@ impl OAuth {
             }
             return Ok(to);
         };
-        let code = secret();
+        let code = secret().map_err(StoreError::from)?;
         let scopes = scope_string(&granted);
         let kept = self
             .store
@@ -741,6 +745,10 @@ impl OAuth {
                 "code_verifier is not a PKCE verifier".into(),
             ));
         }
+        // Made before the code is spent: an OS that gives no random bytes
+        // refuses the exchange and leaves the code to be tried again,
+        // where a retry of a spent one would revoke its grant.
+        let pair = Pair::new(self.store.now()).map_err(StoreError::from)?;
         let (grant_id, scopes) = match self.store.redeem_oauth_code(&hash(code)).await? {
             Redeemed::Fresh {
                 grant_id,
@@ -763,7 +771,6 @@ impl OAuth {
             }
             _ => return Err(TokenError::InvalidGrant),
         };
-        let pair = Pair::new(self.store.now());
         self.store
             .add_oauth_tokens(&grant_id, pair.stored())
             .await?;
@@ -776,7 +783,7 @@ impl OAuth {
         if self.store.oauth_client(client_id).await?.is_none() {
             return Err(TokenError::InvalidClient);
         }
-        let pair = Pair::new(self.store.now());
+        let pair = Pair::new(self.store.now()).map_err(StoreError::from)?;
         match self
             .store
             .refresh_oauth(&hash(refresh), client_id, pair.stored())

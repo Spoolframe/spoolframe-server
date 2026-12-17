@@ -27,6 +27,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post, post_service};
 use axum::{Extension, Router};
 use jsonrpsee::types::ErrorObjectOwned;
+use secrecy::ExposeSecret as _;
 use serde_json::json;
 use spoolframe_admin_api::error_code;
 
@@ -658,10 +659,10 @@ async fn token(State(api): State<AdminApi>, body: axum::body::Bytes) -> Response
     match issued.await {
         Ok(tokens) => {
             let mut response = axum::Json(json!({
-                "access_token": tokens.access_token,
+                "access_token": tokens.access_token.expose_secret(),
                 "token_type": "Bearer",
                 "expires_in": tokens.expires_in,
-                "refresh_token": tokens.refresh_token,
+                "refresh_token": tokens.refresh_token.expose_secret(),
                 "scope": tokens.scope,
             }))
             .into_response();

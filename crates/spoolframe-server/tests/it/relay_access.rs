@@ -157,7 +157,7 @@ async fn a_portable_user_s_device_is_a_friend_s() {
 /// A live `create-user` invite with `role`, `uses` times: its code and
 /// id.
 async fn invite(server: &TestServer, role: Role, uses: u32) -> (InviteCode, String) {
-    let code = InviteCode::generate();
+    let code = InviteCode::generate().unwrap();
     let made = server
         .store
         .create_invite(NewInvite {
@@ -178,7 +178,7 @@ async fn invite(server: &TestServer, role: Role, uses: u32) -> (InviteCode, Stri
 /// A live `portable-account` invite (P7), put in the database by hand:
 /// the server refuses to make one until P7. Its code.
 async fn portable_invite(server: &TestServer) -> InviteCode {
-    let code = InviteCode::generate();
+    let code = InviteCode::generate().unwrap();
     crate::app_passkeys::sql(
         server,
         "INSERT INTO invites (id, kind, capability_hash, role, uses, uses_left, expires_at, \
@@ -254,7 +254,7 @@ async fn wrong_tokens_count_as_wrong_codes() {
 
     let (relay, conn) = relay_to(&server, key).await;
     for _ in 0..spoolframe_server::auth::MAX_FAILURES {
-        let wrong = InviteCode::generate();
+        let wrong = InviteCode::generate().unwrap();
         assert_eq!(
             ask_with(&conn, me.to_string(), token(&wrong, &me)).await,
             Tier::Stranger

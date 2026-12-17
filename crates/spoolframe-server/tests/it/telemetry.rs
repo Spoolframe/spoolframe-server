@@ -280,7 +280,7 @@ async fn the_setup_code_is_never_exported() {
     let collector = Collector::http().await;
     let (telemetry, subscriber) = telemetry(Arc::new(Metrics::default()), timings());
     telemetry.apply(Some(settings(collector.endpoint(), Protocol::Http)));
-    let code = spoolframe_server::admin::SetupCode::generate();
+    let code = spoolframe_server::admin::SetupCode::generate().unwrap();
     tracing::subscriber::with_default(subscriber, || {
         spoolframe_server::admin::log_setup_code(&["http://127.0.0.1:7421/".into()], &code);
         activity();
