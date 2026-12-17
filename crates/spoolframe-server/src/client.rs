@@ -5,7 +5,6 @@
 //! Only the pre-auth requests are served without a session.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -13,7 +12,6 @@ use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointId};
 use spoolframe_catalog::CatalogError;
-use spoolframe_media::{MediaDescriptor, SubtitleSource, SubtitleStream};
 use spoolframe_protocol::close;
 use spoolframe_protocol::codec::{self, write_frame};
 use spoolframe_protocol::resource::{ResourceMetadata, ResourceRequest, ResourceResponse};
@@ -22,16 +20,12 @@ use spoolframe_protocol::rpc::{
 };
 use spoolframe_protocol::streams::{bi, reset, uni};
 use spoolframe_protocol::trace::TraceParent;
-use spoolframe_protocol::{
-    ArtworkRequest, BitmapSubtitles, ChosenTracks, ConvertedSubtitle, MAX_READ, MediaRead,
-    MediaReadReply, PlaybackHandle, PlaybackPlan, Selection,
-};
+use spoolframe_protocol::{ArtworkRequest, MAX_READ, MediaRead, PlaybackHandle};
 use spoolframe_protocol::{
     AuthMethod, Error, Event, Hello, PinProof, Reply, Request, Response, ServerInfo, SessionId,
 };
-use spoolframe_types::{ArtworkId, MediaId, MediaKind, SubtitleFormat};
+use spoolframe_types::{ArtworkId, MediaKind, SubtitleFormat};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::watch;
 
 use crate::admission::{Peer, SIGN_OUT_DRAIN};
 use crate::announce::ServerName;
@@ -40,36 +34,24 @@ use crate::artwork::{Artwork, ArtworkError};
 use crate::auth::{LoginError, UnlockError};
 use crate::connected::ConnectedDevice;
 use crate::connections::{Connections, RemotePlace};
-use crate::encode::job::JobError;
-use crate::encode::{Conversion, ConversionSource};
 use crate::events::{Addresses, EventStreams};
 use crate::passkeys::{CeremonyError, SignInError};
-use crate::planner;
-use crate::playback::{
-    Changed, CopyUse, FileId, FirstSegment, Holder, KeyframesFrom, Opened, Playback, Playbacks,
-    Restart, RestartTimes, Sidecar, Source, StartTimes, Using,
-};
+use crate::playback::{OriginEnd, OriginError, PlaybackError, Playbacks, Refusal};
 use crate::principal::Who;
-use crate::reads::{
-    RangeOf, converted_range, direct_range, subtitle_segment_of, use_playback_checked,
-};
-use crate::reads::{conversion_error, end_for_software, playback_refusal, read_text};
 use crate::refusals::{self, Channel, Kind};
 use crate::remote_sessions::{Reach, RemoteAsk};
 use crate::services::{PlaybackUrls, Services};
 use crate::store::passkeys::PasskeyError;
-use crate::subtitles::TextState;
-use crate::tracks::{self, TrackOverride};
 use crate::watch::WatchError;
 use crate::wire_errors::{catalog_error, download_error, internal};
 
 mod operations;
-use spoolframe_protocol::{ConvertedVideo, Feature, Features};
-use spoolframe_services::body::{Body, Holds};
+use spoolframe_protocol::{Feature, Features};
+use spoolframe_services::body::Body;
 use spoolframe_services::catalog_service::Searched;
 use spoolframe_services::context;
 use spoolframe_services::session::{self, SessionError};
-use spoolframe_types::Delivery;
+use spoolframe_services::vod::{Control, Controlled, Replan, VodError};
 
 /// The regular features this server has: what it names, of those a
 /// client's `Hello` named. A feature not here is off for every
@@ -146,18 +128,6 @@ pub(crate) struct ClientProtocol {
     remote_plays: RemotePlays,
 }
 
-/// What [`ClientProtocol::next_up`] says will likely be played next.
-enum NextUpOf {
-    /// This item, whose details are open, with what a track override
-    /// for it applies to, from the item the details show.
-    Item { id: MediaId, scope: String },
-    /// The show's next episode after this one, whose playback started.
-    NextAfter(crate::optimized::ahead::Played),
-    /// The show's next episode after this one, playing, whose series
-    /// pick changed mid-play: read from the catalog in the background.
-    NextAfterPicked(MediaId),
-}
-
 /// [`ClientProtocol::remote_plays`].
 type RemotePlays = Arc<parking_lot::Mutex<HashMap<String, usize>>>;
 
@@ -216,6 +186,15 @@ impl ConnectionState {
     /// ([`ConnectionState::lan_held`]).
     fn lan_held(&self) -> bool {
         self.lan_held.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// What holds a playback started or controlled on this connection,
+    /// as the vod service takes it: its number, and its link.
+    fn seat(&self) -> context::Seat<'_> {
+        context::Seat {
+            connection: self.number,
+            link: self,
+        }
     }
 
     /// Its packets go by `path` now: an attempt to punch a hole, or its
@@ -377,14 +356,15 @@ impl LinkPath {
         }
     }
 
-    /// A reply's `wan` on the wire: whether the path is off the LAN, as
-    /// the planner and the per-stream cap take it. Not whether the
-    /// playback holds a share: one that started on the LAN and moved off
-    /// it holds none, and is planned off the LAN all the same. A request
-    /// reads the path once and makes this, its `seen_path`, its admission
-    /// and its plan of that one reading, so they never disagree.
-    fn wan(&self) -> Option<bool> {
-        Some(!self.on_lan())
+    /// The path as a request reads it once, and plans, admits and answers
+    /// with: its reply's `wan` ([`context::LinkReading::wan`]) and
+    /// `seen_path` are of this one reading, so they never disagree.
+    fn reading(&self) -> context::LinkReading {
+        context::LinkReading {
+            on_lan: self.on_lan(),
+            seen: self.seen(),
+            shown: self.to_string(),
+        }
     }
 }
 
@@ -405,12 +385,7 @@ impl std::fmt::Display for LinkPath {
 /// its path now, as a request plans, admits and answers with.
 impl context::Link for ConnectionState {
     fn reading(&self) -> context::LinkReading {
-        let path = self.path();
-        context::LinkReading {
-            on_lan: path.on_lan(),
-            seen: path.seen(),
-            shown: path.to_string(),
-        }
+        self.path().reading()
     }
 
     fn lan_held(&self) -> bool {
@@ -455,11 +430,6 @@ fn path_of(
             _ => None,
         })
         .unwrap_or(LinkPath::Unknown)
-}
-
-/// The device's language, as this connection's `Hello` says it (BCP 47).
-fn device_language(state: &ConnectionState) -> Option<&str> {
-    state.hello.get().and_then(|h| h.language.as_deref())
 }
 
 /// [`path_of`] `connection` now.
@@ -952,7 +922,7 @@ impl ClientProtocol {
                 device,
                 spoolframe_protocol::Event::PlaybackEnded {
                     handle: PlaybackHandle(handle.to_owned()),
-                    error: playbacks.gone_error(handle),
+                    error: playback_refusal(playbacks.gone(handle)),
                 },
             );
         }));
@@ -2296,52 +2266,30 @@ impl ClientProtocol {
             ResourceRequest::Media {
                 request, revision, ..
             } => {
+                let vod = self.services.vod();
+                let device = connection.remote_id();
+                // Its playback, then its session's lock; an HLS segment
+                // refused at either is logged, as one the service fails to
+                // read is.
                 let checked = self
                     .checked_read(connection, state, &request, revision)
                     .await;
-                if let Ok(RangeOf {
-                    remote: Some(remote),
-                    ..
-                }) = &checked
-                {
-                    return self
-                        .relay_range(connection, &request, revision, remote.as_ref())
-                        .await;
-                }
-                let result = match checked {
-                    Ok(range) => self.open_range(&range, &request).await,
-                    Err(e) => Err(e),
-                };
-                if let (Some(n), Err(error)) = (request.segment, &result) {
-                    tracing::warn!(id = %self.played(&request.handle), endpoint = %connection.remote_id().fmt_short(),
+                if let (Some(n), Err(error)) = (request.segment, &checked) {
+                    tracing::warn!(id = %vod.played(&request.handle), endpoint = %device.fmt_short(),
                         segment = n, %error, "an HLS segment read failed");
                 }
-                let (file, reply) = result?;
-                // Seeking can replace the encode while a read waits. Check
-                // again after preparation, outside that wait, before labelling
-                // the pinned file with this revision.
-                let _control = self
-                    .hold_revision(connection, &request.handle, &request.session, revision)
-                    .await?;
-                // On its chart in playback debug (P3-15).
-                self.services.playbacks.read(
-                    &request.handle,
-                    request.offset,
-                    reply.sent,
-                    request.segment,
-                );
+                let checked = checked?;
+                let revision = checked.revision();
+                let read = vod.open_read(checked).await.map_err(vod_error)?;
                 Ok((
                     ResourceMetadata::Media {
-                        size: reply.size,
-                        complete: reply.complete,
-                        epoch: reply.epoch,
+                        size: read.size,
+                        complete: read.complete,
+                        epoch: read.epoch,
                         revision,
                     },
-                    reply.sent,
-                    Body::File {
-                        file,
-                        holds: Holds::default(),
-                    },
+                    read.length,
+                    read.body,
                 ))
             }
             request => {
@@ -2390,8 +2338,12 @@ impl ClientProtocol {
                     .await?;
                 state.locks.lock().use_session(&session)?;
                 // A stale revision is refused before any work.
-                self.check_revision(connection, &handle, &session, revision)
-                    .await?;
+                let device = connection.remote_id();
+                self.services
+                    .vod()
+                    .check_revision(&device, &handle, &session, revision)
+                    .await
+                    .map_err(vod_error)?;
                 // The text is found, or waited for (up to READ_WAIT while
                 // OCR runs), holding no lock: a seek, a subtitle change, a
                 // stop or a progress report on this playback goes on
@@ -2412,8 +2364,11 @@ impl ClientProtocol {
                     )
                     .await?;
                 let _control = self
-                    .hold_revision(connection, &handle, &session, revision)
-                    .await?;
+                    .services
+                    .vod()
+                    .hold_revision(&device, &handle, &session, revision)
+                    .await
+                    .map_err(vod_error)?;
                 let (format, bytes, total, version) = match reply {
                     Reply::SubtitleChunk {
                         format,
@@ -2652,95 +2607,6 @@ impl ClientProtocol {
         self.services.assets().faces(id).await
     }
 
-    /// The playback behind `handle`, if `session` on this connection's
-    /// endpoint may use it. The session itself is checked again at most
-    /// every `playback::RECHECK`, so reads stay off the database, and
-    /// whether its item is still served with it: the backstop to ending
-    /// playbacks when sessions end or the catalog changes (B-10).
-    async fn use_playback(
-        &self,
-        connection: &Connection,
-        handle: &PlaybackHandle,
-        session: &SessionId,
-    ) -> Result<Playback, Error> {
-        self.use_playback_as(connection, handle, session, Using::Plays)
-            .await
-    }
-
-    /// [`Self::use_playback`], used `how`: a progress report, which a
-    /// paused client sends too, keeps it alive without playing it.
-    async fn use_playback_as(
-        &self,
-        connection: &Connection,
-        handle: &PlaybackHandle,
-        session: &SessionId,
-        how: Using,
-    ) -> Result<Playback, Error> {
-        self.use_playback_with(connection, handle, session, how, Playback::clone)
-            .await
-    }
-
-    /// Refuse with `RevisionConflict` unless `handle` is still at
-    /// `revision`.
-    async fn check_revision(
-        &self,
-        connection: &Connection,
-        handle: &PlaybackHandle,
-        session: &SessionId,
-        revision: u64,
-    ) -> Result<(), Error> {
-        let now = self
-            .use_playback_with(connection, handle, session, Using::Plays, |p| p.revision)
-            .await?;
-        if now != revision {
-            return Err(Error::RevisionConflict { revision: now });
-        }
-        Ok(())
-    }
-
-    /// Take `handle`'s control lock, then check `revision` again under it:
-    /// a result prepared without the lock is never labelled with a
-    /// revision replaced meanwhile. The lock is held while the guard is.
-    async fn hold_revision(
-        &self,
-        connection: &Connection,
-        handle: &PlaybackHandle,
-        session: &SessionId,
-        revision: u64,
-    ) -> Result<crate::keyed_locks::Guard, Error> {
-        let control = self
-            .services
-            .playbacks
-            .control(handle, session, &connection.remote_id().to_string())
-            .await
-            .map_err(playback_refusal)?;
-        self.check_revision(connection, handle, session, revision)
-            .await?;
-        Ok(control)
-    }
-
-    /// [`Self::use_playback_as`], taking only what `read` reads of the
-    /// playback (review 2026-10-11 M10).
-    async fn use_playback_with<T>(
-        &self,
-        connection: &Connection,
-        handle: &PlaybackHandle,
-        session: &SessionId,
-        how: Using,
-        read: impl FnOnce(&Playback) -> T,
-    ) -> Result<T, Error> {
-        let endpoint = connection.remote_id().to_string();
-        use_playback_checked(
-            self.services.checks(),
-            handle,
-            session,
-            &endpoint,
-            how,
-            read,
-        )
-        .await
-    }
-
     /// Log that the request in `frame` was refused with `error`, if that
     /// is a refusal (finding 46) and the log is not full for this device
     /// ([`crate::refusals`]). The frame is read again, and whose session
@@ -2868,54 +2734,21 @@ impl ClientProtocol {
         }
     }
 
-    /// What `handle` plays, for the log; the handle itself is never logged.
-    fn played(&self, handle: &PlaybackHandle) -> String {
-        self.services
-            .playbacks
-            .item(handle)
-            .map_or_else(|| "(no open playback)".to_owned(), |id| id.to_string())
-    }
-
-    /// WebVTT segment `n` of `handle`'s subtitle rendition (P2-07).
-    async fn subtitle_segment(
-        &self,
-        connection: &Connection,
-        session: &SessionId,
-        handle: &PlaybackHandle,
-        n: u32,
-    ) -> Result<Reply, Error> {
-        let playback = self.use_playback(connection, handle, session).await?;
-        Ok(Reply::Subtitle {
-            format: SubtitleFormat::WebVtt,
-            bytes: subtitle_segment_of(playback.conversion.as_deref(), playback.subtitle, n)
-                .await?,
-        })
-    }
-
-    /// The file positioned for `read`, and the reply that will precede it.
     /// `read`'s playback, checked as every read is: its session's and
-    /// endpoint's, at `revision`, and the session's lock.
+    /// endpoint's, at `revision` (the service's); then the session's lock.
     async fn checked_read(
         &self,
         connection: &Connection,
         state: &ConnectionState,
         read: &MediaRead,
         revision: u64,
-    ) -> Result<RangeOf, Error> {
-        let playback = self
-            .use_playback_with(
-                connection,
-                &read.handle,
-                &read.session,
-                Using::Plays,
-                RangeOf::of,
-            )
-            .await?;
-        if playback.revision != revision {
-            return Err(Error::RevisionConflict {
-                revision: playback.revision,
-            });
-        }
+    ) -> Result<spoolframe_services::vod::ReadCheck, Error> {
+        let checked = self
+            .services
+            .vod()
+            .check_read(&connection.remote_id(), read, revision)
+            .await
+            .map_err(vod_error)?;
         // The lock, in memory, on every read. A session this connection
         // has not looked up yet (a playback started before a reconnect) is
         // looked up first, so a new connection does not skip its lock.
@@ -2925,57 +2758,7 @@ impl ClientProtocol {
                 .await?;
         }
         state.locks.lock().use_session(&read.session)?;
-        Ok(playback)
-    }
-
-    /// `read` of `playback`, checked: its file open where the bytes start.
-    async fn open_range(
-        &self,
-        playback: &RangeOf,
-        read: &MediaRead,
-    ) -> Result<(tokio::fs::File, MediaReadReply), Error> {
-        if let Some(conversion) = &playback.conversion {
-            let keep_alive = || self.services.playbacks.touch(&read.handle);
-            let range = converted_range(conversion, read, &keep_alive).await;
-            if matches!(range, Err(Error::PlaybackExpired)) {
-                end_for_software(&self.services.playbacks, &read.handle);
-            }
-            return range;
-        }
-        direct_range(playback, read).await
-    }
-
-    /// A range of a playback played from a paired server through this one
-    /// (P8-04), checked here as any read is: read from there, its bytes
-    /// passed on as they arrive.
-    async fn relay_range(
-        &self,
-        connection: &Connection,
-        read: &MediaRead,
-        revision: u64,
-        remote: &dyn crate::playback::RemoteOrigin,
-    ) -> Result<(ResourceMetadata, u64, Body), Error> {
-        let relayed = self.remote_answered(&read.handle, remote.read(read).await)?;
-        let _control = self
-            .hold_revision(connection, &read.handle, &read.session, revision)
-            .await?;
-        self.services
-            .playbacks
-            .read(&read.handle, read.offset, relayed.length, read.segment);
-        Ok((
-            ResourceMetadata::Media {
-                size: relayed.size,
-                complete: relayed.complete,
-                epoch: relayed.epoch,
-                revision,
-            },
-            relayed.length,
-            Body::Relayed {
-                read: relayed.stream,
-                hold: None,
-                counted: Some(relayed.relayed),
-            },
-        ))
+        Ok(checked)
     }
 
     /// Keep an app's diagnostics for the admins (`SendDiagnostics`): a
@@ -3060,9 +2843,11 @@ impl ClientProtocol {
             Request::Item { id } => Some(id.clone()),
             _ => None,
         };
-        // The catalog's service enters the scope itself, from the caller;
-        // the requests not yet extracted are served in it here.
-        let scope = (!catalog_request(&request)).then(|| caller.hidden.clone());
+        // The catalog's and a playback's services enter the scope
+        // themselves, from the caller; the requests not yet extracted are
+        // served in it here.
+        let scope =
+            (!catalog_request(&request) && !vod_request(&request)).then(|| caller.hidden.clone());
         // Boxed: the requests' future is large, and the scope holds it.
         let serving = Box::pin(self.serve_scoped(
             connection,
@@ -3113,10 +2898,8 @@ impl ClientProtocol {
         request: Request,
         expected_revision: Option<u64>,
     ) -> Result<Reply, Error> {
-        let catalog = &self.services.catalog;
         let catalog_service = self.services.catalog_service();
         let download = self.services.download();
-        let principal = who.principal();
         // Experimental (P8-02): a paired server's libraries, items and
         // `fed:` ids only for a client that named the feature, and only for
         // this server's own accounts; a portable account, or a client that
@@ -3237,137 +3020,6 @@ impl ClientProtocol {
         {
             trace.mark(&tracing::Span::current());
         }
-        // Hold across preparation and publication, and re-read the handle
-        // inside the handler. QUIC requests may arrive concurrently.
-        let _control = match &request {
-            Request::UpdatePlaybackProgress { handle, .. }
-            | Request::ChangeSubtitle { handle, .. }
-            | Request::ChangeAudio { handle, .. }
-            | Request::ChangeQuality { handle, .. }
-            | Request::SeekPlayback { handle, .. }
-            | Request::StopPlayback { handle } => Some(
-                self.services
-                    .playbacks
-                    .control(handle, &session, &connection.remote_id().to_string())
-                    .await
-                    .map_err(playback_refusal)?,
-            ),
-            _ => None,
-        };
-        if let Request::ChangeSubtitle { handle, .. }
-        | Request::ChangeAudio { handle, .. }
-        | Request::ChangeQuality { handle, .. }
-        | Request::SeekPlayback { handle, .. }
-        | Request::StopPlayback { handle } = &request
-        {
-            // Only the session and endpoint that started it may control or
-            // end it; and only at the revision the client expects.
-            let revision = self
-                .use_playback_with(connection, handle, &session, Using::Plays, |p| p.revision)
-                .await?;
-            if expected_revision != Some(revision) {
-                return Err(Error::RevisionConflict { revision });
-            }
-        }
-        // A playback played from a paired server through this one (P8-04):
-        // its re-plans and its reads are that server's, passed through.
-        // Its progress is kept here too, and its stop ends it here, which
-        // stops it there.
-        if let Request::ChangeSubtitle { handle, .. }
-        | Request::ChangeAudio { handle, .. }
-        | Request::ChangeQuality { handle, .. }
-        | Request::SeekPlayback { handle, .. }
-        | Request::GetManifest { handle, .. }
-        | Request::ReadSubtitle { handle, .. }
-        | Request::ReadSubtitleSegment { handle, .. } = &request
-            && let Some(remote) = self
-                .use_playback_with(connection, handle, &session, Using::Plays, |p| {
-                    p.remote.clone()
-                })
-                .await?
-        {
-            let handle = handle.clone();
-            let moves = matches!(
-                request,
-                Request::ChangeSubtitle { .. }
-                    | Request::ChangeAudio { .. }
-                    | Request::SeekPlayback { .. }
-            );
-            let mut request = request;
-            if let Request::ChangeSubtitle { onward_share, .. }
-            | Request::ChangeAudio { onward_share, .. }
-            | Request::ChangeQuality { onward_share, .. } = &mut request
-            {
-                // SA plans within this server's share of its uplink as
-                // well as its own, as it is now (PX-46).
-                *onward_share = self.services.uplink.share_of(&handle.0);
-            }
-            let before = remote.revision();
-            let asked = request.clone();
-            let answered = remote.control_wire(request).await;
-            let mut answered = self.remote_answered(&handle, answered);
-            // SA's is of this server's link to it, as at the start.
-            if let Ok(Reply::PlaybackChanged {
-                wan,
-                seen_path: seen,
-                ..
-            }) = &mut answered
-            {
-                let link = state.path();
-                *wan = link.wan();
-                *seen = Some(link.seen());
-            }
-            // A re-plan is kept here as SA made it: the Playback page and
-            // the HTTP port read this server's playback.
-            if let Ok(Reply::PlaybackChanged { plan, size, .. }) = &answered {
-                self.services.playbacks.relayed(&handle, |p| {
-                    p.planned = plan.clone();
-                    p.size = *size;
-                    let display = match &asked {
-                        Request::ChangeQuality {
-                            quality, display, ..
-                        } => {
-                            p.quality = *quality;
-                            display
-                        }
-                        Request::ChangeSubtitle {
-                            subtitle, display, ..
-                        } => {
-                            p.selection.subtitle = *subtitle;
-                            display
-                        }
-                        Request::ChangeAudio { audio, display, .. } => {
-                            p.selection.audio = Some(*audio);
-                            display
-                        }
-                        _ => &None,
-                    };
-                    if display.is_some() {
-                        p.display = display.clone();
-                    }
-                });
-            }
-            // Its revision here moves as the rpc layer tells the device:
-            // always for a subtitle or a seek, for a quality as SA's did.
-            if answered.is_ok() && (moves || remote.revision() != before) {
-                self.services.playbacks.revised(&handle);
-            }
-            return answered;
-        }
-        if let Request::UpdatePlaybackProgress { handle, .. } = &request
-            && let Ok(Some(remote)) = self
-                .use_playback_with(connection, handle, &session, Using::Reports, |p| {
-                    p.remote.clone()
-                })
-                .await
-        {
-            // What keeps SA's session and playback while the device is
-            // paused: once checked here, as below.
-            let forwarded = request.clone();
-            tokio::spawn(async move {
-                let _ = remote.control_wire(forwarded).await;
-            });
-        }
         match request {
             Request::ActivateProfile => {
                 let mut locks = state.locks.lock();
@@ -3375,18 +3027,20 @@ impl ClientProtocol {
                 self.note_locks(connection, &locks);
                 Ok(Reply::Done)
             }
-            Request::PlaybackProgressSequence { handle } => Ok(Reply::PlaybackProgressSequence {
-                sequence: self
-                    .use_playback_with(connection, &handle, &session, Using::Plays, |p| {
-                        p.progress_sequence
-                    })
-                    .await?,
-            }),
-            Request::PlaybackRevision { handle } => Ok(Reply::PlaybackRevision {
-                revision: self
-                    .use_playback_with(connection, &handle, &session, Using::Plays, |p| p.revision)
-                    .await?,
-            }),
+            Request::PlaybackProgressSequence { handle } => self
+                .services
+                .vod()
+                .progress_sequence(&caller, &handle)
+                .await
+                .map(|sequence| Reply::PlaybackProgressSequence { sequence })
+                .map_err(vod_error),
+            Request::PlaybackRevision { handle } => self
+                .services
+                .vod()
+                .revision(&caller, &handle)
+                .await
+                .map(|revision| Reply::PlaybackRevision { revision })
+                .map_err(vod_error),
             Request::WhoAmI => self
                 .session()
                 .who_am_i(&caller)
@@ -3633,26 +3287,12 @@ impl ClientProtocol {
                     {
                         return;
                     }
-                    let link = state.path();
-                    let caps = PlayCaps::resolve(
-                        state,
+                    let link = context::Link::reading(state);
+                    self.services.vod().read_ahead_details(
+                        &caller,
                         &link,
-                        None,
-                        None,
-                        self.stream_cap(&link, &who),
-                        None,
-                        None,
-                    );
-                    let of = NextUpOf::Item {
-                        id: id.clone(),
-                        scope: crate::tracks::scope_of(item),
-                    };
-                    self.next_up(
-                        state,
-                        &who,
-                        of,
-                        &caps,
-                        spoolframe_protocol::Quality::default(),
+                        id.clone(),
+                        crate::tracks::scope_of(item),
                     );
                 };
                 let details = catalog_service
@@ -3856,38 +3496,12 @@ impl ClientProtocol {
                 sequence,
                 position_ms,
             } => {
-                // Alive, not played: a paused client reports on (once a
-                // minute, PROTOCOL.md) and must not hold its slot against
-                // its own device's next start.
-                let item = self
-                    .use_playback_with(connection, &handle, &session, Using::Reports, |p| {
-                        p.item.clone()
-                    })
-                    .await?;
-                let _progress = self
-                    .services
-                    .playbacks
-                    .progress_control(&session, &item)
-                    .await;
-                self.services.playbacks.check_progress(&handle, sequence)?;
-                let position = Duration::from_millis(position_ms);
-                // Its observers first: they need no catalog, so a Plex that
-                // is down does not stop them.
-                self.services.playbacks.progressed(&handle, position);
-                // A track has no watch state, only its plays (PX-52). A
-                // paired server's user keeps theirs at home (P8-03): the
-                // report only keeps the playback alive here.
-                if crate::watch::tracked(&item) && !matches!(who, Who::Remote(_)) {
-                    self.services
-                        .watch
-                        .progress(principal, &item, position, Some(connection.stable_id()))
-                        .await
-                        .map_err(watch_error)?;
-                }
-                self.services
-                    .playbacks
-                    .record_progress(&handle, sequence, position_ms);
-                Ok(Reply::Done)
+                let control = Control::Progress {
+                    sequence,
+                    position_ms,
+                };
+                self.control(&caller, state, &handle, expected_revision, control)
+                    .await
             }
             // Experimental (P8-03): a paired server's item plays from
             // there, and its progress comes here, to the user's home.
@@ -4063,38 +3677,13 @@ impl ClientProtocol {
                 selection,
                 bitmap,
                 display,
-            } => {
-                // Capabilities belong to the connection: they came with
-                // Hello, the screen's over them when the request says
-                // (PGPU-06).
-                let caps = capabilities(state, display.as_ref());
-                if caps.is_none() {
-                    // No file needs reading to know the answer.
-                    return Ok(Reply::PlaybackPlan {
-                        plan: planner::plan_without_capabilities(),
-                        chosen: None,
-                    });
-                }
-                let (_, descriptor) = self.describe(&id).await?;
-                let (selection, chosen) = self
-                    .selection(state, &who, &id, &descriptor, selection)
-                    .await?;
-                let bitmap = self.bitmap(&who, bitmap).await?;
-                Ok(Reply::PlaybackPlan {
-                    plan: planner::plan(
-                        &descriptor,
-                        caps.as_ref(),
-                        selection,
-                        bitmap,
-                        &crate::encode::planning_encoders(
-                            &self.services.jobs,
-                            &self.services.transcoding.detected(),
-                        ),
-                        self.services.subtitles.ocr(),
-                    ),
-                    chosen,
-                })
-            }
+            } => self
+                .services
+                .vod()
+                .plan_only(&caller, &id, selection, bitmap, display.as_ref())
+                .await
+                .map(|(plan, chosen)| Reply::PlaybackPlan { plan, chosen })
+                .map_err(vod_error),
             Request::StartPlayback {
                 id,
                 selection,
@@ -4102,303 +3691,22 @@ impl ClientProtocol {
                 bitmap,
                 quality,
                 display,
-                capabilities: device,
+                capabilities,
                 onward_share,
                 source,
             } => {
-                // What the playback will be held by, as services take it
-                // (RFC-016 §3.2). Not used yet.
-                let _seat = context::Seat {
-                    connection: state.number,
-                    link: state,
+                let start = spoolframe_services::vod::Start {
+                    id,
+                    selection,
+                    start_ms,
+                    bitmap,
+                    quality,
+                    display,
+                    capabilities,
+                    onward_share,
+                    source,
                 };
-                // A paired server's item the device could not reach it
-                // for: played from there through this server (P8-04).
-                if id.remote().is_some() {
-                    let federation = federation.ok_or_else(|| Error::NotFound {
-                        what: id.to_string(),
-                    })?;
-                    return self
-                        .start_proxied(
-                            connection,
-                            state,
-                            federation,
-                            (&session, &who),
-                            crate::federation::ProxyStart {
-                                item: id,
-                                selection,
-                                start_ms,
-                                bitmap,
-                                quality,
-                                display,
-                                capabilities: capabilities_over(state, device.as_ref(), None),
-                                onward_share: None,
-                                device: connection.remote_id(),
-                            },
-                            source,
-                        )
-                        .await;
-                }
-                // Its spans link to its `playback` span, a root that ends as
-                // this start does, and this request's does too.
-                let (trace, span) = crate::playback::PlaybackTrace::begin();
-                trace.mark(&tracing::Span::current());
-                let started = async {
-                    // The start's breakdown is timed from here (PX-24).
-                    let requested = std::time::Instant::now();
-                    // Read once: its admission, its cap, its plan and its
-                    // reply's `wan` and `seen_path` are all of it.
-                    let link = state.path();
-                    let admission = self.reserve_uplink(&link, &who)?;
-                    let caps = PlayCaps::resolve(
-                        state,
-                        &link,
-                        device.as_ref(),
-                        display.as_ref(),
-                        self.stream_cap(&link, &who),
-                        admission.as_ref().and_then(|a| a.share()),
-                        onward_share,
-                    );
-                    let (path, descriptor) = self.describe(&id).await?;
-                    let (selection, chosen) = self
-                        .selection(state, &who, &id, &descriptor, selection)
-                        .await?;
-                    let bitmap = self.bitmap(&who, bitmap).await?;
-                    let planned = self
-                        .planned(
-                            (&path, &descriptor),
-                            &caps,
-                            quality,
-                            selection,
-                            bitmap,
-                        )
-                        .await;
-                    let plan = planned.plan.clone();
-                    let planned_in = requested.elapsed();
-                    // The item's markers go with the playback (P2-10), so a
-                    // player needs no second request for them.
-                    let found = catalog.item(&id).await.map_err(catalog_error)?;
-                    let credits = spoolframe_policy::watch::credits_to_end(&found.markers);
-                    let title_key = self.services.watch.title_key(&found).await;
-                    let markers = found.markers;
-                    // One length for the Playback page, the play and its
-                    // watch state.
-                    let duration = crate::watch::length(descriptor.duration, &found.item);
-                    let shown = crate::playback::Shown::of(&found.item, descriptor.duration);
-                    let viewer = viewer(&who, Some(hello));
-                    let handle = Playbacks::new_handle();
-                    // A device keeps "now + next": the one playing and this
-                    // one, which may be the next track it prepares while that
-                    // plays (iOS gapless audio). Its other encodes, not read
-                    // lately, are abandoned: free their slots before this one
-                    // takes one. One still read is never ended for it.
-                    let endpoint = connection.remote_id().to_string();
-                    // A paired server's proxied plays share its one endpoint:
-                    // each of its users' sessions counts as a device of its
-                    // own (P8-04).
-                    let holder = match &who {
-                        Who::Remote(remote) if remote.proxied => Holder::session_holder(&session),
-                        _ => Holder::Endpoint(endpoint.clone()),
-                    };
-                    match self
-                        .services
-                        .playbacks
-                        .make_room_for_next(&holder, state.number)
-                    {
-                        Ok(_) => {}
-                        Err(crate::playback::DeviceFull) => {
-                            tracing::info!(
-                                %endpoint,
-                                "a device reading all its conversions is refused another"
-                            );
-                            return Err(Error::Busy);
-                        }
-                    }
-                    let start = start_ms.map(Duration::from_millis);
-                    let prepared = match self
-                        .prepare(&handle, &id, &planned, &plan, quality, start, None, &trace)
-                        .await
-                    {
-                        // No slot free, and the device holds one it does not
-                        // read: what it starts now comes before that, as it did
-                        // before "now + next" (one slot, a film started again).
-                        // One it reads plays on, and this start is busy.
-                        // Another device's slot is never taken.
-                        Err(Error::Busy)
-                            if self
-                                .services
-                                .playbacks
-                                .end_conversions_on(&holder, state.number)
-                                > 0 =>
-                        {
-                            self.prepare(
-                                &handle, &id, &planned, &plan, quality, start, None, &trace,
-                            )
-                            .await
-                        }
-                        prepared => prepared,
-                    };
-                    let (subtitle, (size, file), conversion, keyframes) = prepared?;
-                    let start_times = Arc::new(parking_lot::Mutex::new(StartTimes {
-                        plan: planned_in,
-                        keyframes,
-                        first_segment: if conversion.is_some() {
-                            FirstSegment::Waiting
-                        } else {
-                            FirstSegment::Direct
-                        },
-                    }));
-                    // The first encode's progress, to time its first segment.
-                    let first_run = conversion
-                        .as_ref()
-                        .map(|c| (c.job().progress(), c.delivery == Delivery::Hls));
-                    // Its previews next, if it has none yet: the player asks
-                    // for them as soon as it shows a seek bar.
-                    self.services.previews.played(&id);
-                    let _progress = self
-                        .services
-                        .playbacks
-                        .progress_control(&session, &id)
-                        .await;
-                    // An episode's next one may be made ahead (PX-37).
-                    let binge = match &found.item {
-                        spoolframe_types::Item::Episode(episode) => {
-                            Some(crate::optimized::ahead::Played::from(episode))
-                        }
-                        _ => None,
-                    };
-                    // The next episode's subtitles, read ahead on this
-                    // device's plan while this one plays.
-                    if let Some(episode) = &binge {
-                        self.next_up(
-                            state,
-                            &who,
-                            NextUpOf::NextAfter(episode.clone()),
-                            &caps,
-                            quality,
-                        );
-                    }
-                    let handle = self.services.playbacks.start(
-                        handle,
-                        Opened {
-                            trace: trace.clone(),
-                            viewer,
-                            shown,
-                            planned: plan.clone(),
-                            session,
-                            endpoint,
-                            item: id.clone(),
-                            selection,
-                            path,
-                            size,
-                            file,
-                            subtitle,
-                            conversion,
-                            quality,
-                            display,
-                            capabilities: device,
-                            holder,
-                            remote: None,
-                            video_size: planned
-                                .descriptor
-                                .video
-                                .as_ref()
-                                .map(|v| (v.width, v.height)),
-                            source: planned.source,
-                            start: start_times.clone(),
-                            requested,
-                            connection: state.number,
-                            played: crate::playback::Played {
-                                principal,
-                                item: found.item,
-                                title_key,
-                                duration,
-                                credits,
-                                from: start.unwrap_or_default(),
-                                source,
-                            },
-                        },
-                    );
-                    // Counted off the LAN from now (PX-46): the others' shares
-                    // follow once starts settle.
-                    if let Some(admission) = admission {
-                        admission.started(&handle.0, connection.stable_id(), state.lan_held());
-                    }
-                    if let Who::Remote(_) = &who {
-                        self.remote_plays
-                            .lock()
-                            .insert(handle.0.clone(), connection.stable_id());
-                    }
-                    if let (Some(pool), Some(episode), true) =
-                        (&self.services.optimized, binge, self.services.binge_ahead)
-                    {
-                        crate::optimized::ahead::spawn(
-                            pool,
-                            &self.services.playbacks,
-                            self.services.catalog.clone(),
-                            handle.clone(),
-                            principal.to_string(),
-                            episode,
-                        );
-                    }
-                    // What was decided, so a playback that then goes quiet
-                    // can be read from the log; the endpoint as the
-                    // connection lines print it.
-                    let decided = planner::summary(&plan);
-                    span.record("playback.plan", decided.kind);
-                    span.record(
-                        "playback.delivery",
-                        tracing::field::display(decided.delivery),
-                    );
-                    span.record("playback.start_ms", start_ms.unwrap_or(0) as i64);
-                    tracing::info!(
-                        %id,
-                        user = %who.log_name(),
-                        endpoint = %connection.remote_id().fmt_short(),
-                        plan = %decided.kind,
-                        delivery = %decided.delivery,
-                        video = %decided.video,
-                        source_codec = plan.source_codec().unwrap_or("unknown"),
-                        audio = %decided.audio,
-                        subtitle = %decided.subtitle,
-                        subtitle_track = %tracks::subtitle_logged(&planned.descriptor.subtitles, selection.subtitle),
-                        audio_track = %tracks::audio_logged(&planned.descriptor.audio, selection.audio),
-                        start_ms = start_ms.unwrap_or(0),
-                        ?quality,
-                        path = %link,
-                        wan = !link.on_lan(),
-                        share = caps.share,
-                        "playback started"
-                    );
-                    // Then how long it took: for direct play now, for a
-                    // conversion once its first segment is ready.
-                    match first_run {
-                        Some((progress, hls)) => {
-                            tokio::spawn(crate::playback::time_first_segment(
-                                start_times,
-                                requested,
-                                progress,
-                                hls,
-                                id.clone(),
-                            ));
-                        }
-                        None => start_times.lock().log(&id),
-                    }
-                    Ok::<_, Error>(Reply::PlaybackStarted {
-                        handle,
-                        plan,
-                        size,
-                        chosen,
-                        epoch: 0,
-                        markers: markers.into(),
-                        duration,
-                        wan: link.wan(),
-                        seen_path: Some(link.seen()),
-                    })
-                }
-                .await;
-                span.record("outcome", crate::telemetry::outcome(&started));
-                started
+                self.start(connection, state, &caller, start).await
             }
             Request::ChangeSubtitle {
                 handle,
@@ -4408,15 +3716,14 @@ impl ClientProtocol {
                 display,
                 onward_share,
             } => {
-                let asked = ChangeTrack {
-                    handle,
-                    change: TrackChange::Subtitle(subtitle),
+                let replan = Replan {
                     bitmap,
                     position_ms,
                     display,
                     onward_share,
                 };
-                self.change_track(connection, state, &session, &who, asked)
+                let control = Control::Subtitle { subtitle, replan };
+                self.control(&caller, state, &handle, expected_revision, control)
                     .await
             }
             Request::ChangeAudio {
@@ -4427,15 +3734,14 @@ impl ClientProtocol {
                 display,
                 onward_share,
             } => {
-                let asked = ChangeTrack {
-                    handle,
-                    change: TrackChange::Audio(audio),
+                let replan = Replan {
                     bitmap,
                     position_ms,
                     display,
                     onward_share,
                 };
-                self.change_track(connection, state, &session, &who, asked)
+                let control = Control::Audio { audio, replan };
+                self.control(&caller, state, &handle, expected_revision, control)
                     .await
             }
             Request::ChangeQuality {
@@ -4446,263 +3752,97 @@ impl ClientProtocol {
                 display,
                 onward_share,
             } => {
-                // Its breakdown is timed from here, as a start's is (GH #5).
-                let requested = std::time::Instant::now();
-                let playback = self.use_playback(connection, &handle, &session).await?;
-                let display = playback.display_for(display);
-                // Its share now (PX-46): a re-plan after `PlaybackShare`
-                // takes the one the event told. The path read once, for
-                // the plan and the reply both.
-                let link = state.path();
-                let caps = PlayCaps::resolve(
-                    state,
-                    &link,
-                    playback.capabilities.as_ref(),
-                    display.as_ref(),
-                    self.stream_cap(&link, &who),
-                    self.services.uplink.share_of(&handle.0),
+                let replan = Replan {
+                    bitmap,
+                    position_ms,
+                    display,
                     onward_share,
-                );
-                let (path, descriptor) = self.describe(&playback.item).await?;
-                let selection = playback.selection;
-                let bitmap = self.bitmap(&who, bitmap).await?;
-                let planned = self
-                    .planned((&path, &descriptor), &caps, quality, selection, bitmap)
-                    .await;
-                let plan = planned.plan.clone();
-                let epoch_now = playback.conversion.as_ref().map_or(0, |c| c.job().epoch);
-                // The same plan of the same file: a copy's plan may read as
-                // the film's would (PX-37).
-                let same_copy = planned.source.copy_id() == playback.source.copy_id();
-                if plan == playback.planned && same_copy {
-                    // The same plan: nothing to restart. The quality and
-                    // the screen are kept for the next re-plan all the same.
-                    self.services
-                        .playbacks
-                        .set_quality(&handle, quality, display);
-                    return Ok(Reply::PlaybackChanged {
-                        plan,
-                        size: playback.size,
-                        epoch: epoch_now,
-                        wan: link.wan(),
-                        seen_path: Some(link.seen()),
-                    });
-                }
-                let planned_in = requested.elapsed();
-                // A plan nothing plays under is `CannotPlay` from here, and
-                // the playback goes on as it was, as slow as the link is.
-                let (subtitle, (size, file), conversion, keyframes) = self
-                    .prepare(
-                        &handle,
-                        &playback.item,
-                        &planned,
-                        &plan,
-                        quality,
-                        Some(Duration::from_millis(position_ms)),
-                        Some(&playback),
-                        &playback.traced,
-                    )
-                    .await?;
-                let epoch = conversion.as_ref().map_or(0, |c| c.job().epoch);
-                crate::playback::time_restart(
-                    RestartTimes::new(Restart::Quality, position_ms, Some(planned_in), keyframes),
-                    requested,
-                    conversion.as_deref(),
-                    playback.item.clone(),
-                );
-                let replaced = self.services.playbacks.change(
-                    &handle,
-                    Changed {
-                        planned: plan.clone(),
-                        selection,
-                        size,
-                        file,
-                        subtitle,
-                        conversion,
-                        source: planned.source,
-                        quality,
-                        display,
-                    },
-                );
-                drop(replaced);
-                let decided = planner::summary(&plan);
-                tracing::info!(
-                    id = %playback.item,
-                    epoch,
-                    ?quality,
-                    plan = %decided.kind,
-                    delivery = %decided.delivery,
-                    video = %decided.video,
-                    source_codec = plan.source_codec().unwrap_or("unknown"),
-                    "playback planned again for its quality"
-                );
-                Ok(Reply::PlaybackChanged {
-                    plan,
-                    size,
-                    epoch,
-                    wan: link.wan(),
-                    seen_path: Some(link.seen()),
-                })
+                };
+                let control = Control::Quality { quality, replan };
+                self.control(&caller, state, &handle, expected_revision, control)
+                    .await
             }
             Request::StopPlayback { handle } => {
-                // Its session and endpoint were checked above, with its
-                // revision. Its own stop is not told back (P8-04).
-                let item = self
-                    .use_playback_with(connection, &handle, &session, Using::Plays, |p| {
-                        p.item.clone()
-                    })
-                    .await?;
-                self.remote_plays.lock().remove(&handle.0);
-                self.services
-                    .playbacks
-                    .end(&handle, crate::playback::EndReason::Finished);
-                // A paired server's user keeps their state at home (P8-03).
-                // The playback is over whatever the write does: a failed
-                // one is logged, and the stop still answered.
-                if !matches!(who, Who::Remote(_))
-                    && let Err(error) = self
-                        .services
-                        .watch
-                        .stopped(principal, &item, Some(connection.stable_id()))
-                        .await
-                {
-                    tracing::warn!(%error, %item, "the stop's last position was not saved");
-                }
-                Ok(Reply::Done)
+                // Its own stop is not told back (P8-04): forgotten once the
+                // stop is let through, before the playback ends.
+                let remote_plays = &self.remote_plays;
+                let stopped = &handle.0;
+                let control = Control::Stop {
+                    before_end: Box::new(move || {
+                        remote_plays.lock().remove(stopped);
+                    }),
+                };
+                self.control(&caller, state, &handle, expected_revision, control)
+                    .await
             }
             // Converted playback only; served from P2-04 and P2-05.
             Request::SeekPlayback {
                 handle,
                 position_ms,
             } => {
-                // Its breakdown is timed from here, as a start's is (GH #5).
-                let requested = std::time::Instant::now();
-                let playback = self.use_playback(connection, &handle, &session).await?;
-                let Some(conversion) = playback.conversion else {
-                    // A direct-play client seeks by reading elsewhere.
-                    return Err(Error::NotFound {
-                        what: "a conversion in this playback".into(),
-                    });
-                };
-                let epoch = conversion
-                    .seek(Duration::from_millis(position_ms))
+                let control = Control::Seek { position_ms };
+                self.control(&caller, state, &handle, expected_revision, control)
                     .await
-                    .map_err(conversion_error)?;
-                tracing::debug!(epoch, position_ms, "conversion restarted at a seek");
-                crate::playback::time_restart(
-                    RestartTimes::new(Restart::Seek, position_ms, None, None),
-                    requested,
-                    Some(&conversion),
-                    playback.item.clone(),
-                );
-                self.services.playbacks.revised(&handle);
-                Ok(Reply::PlaybackSeeked { epoch })
             }
             Request::GetManifest {
                 handle,
                 kind,
                 variant,
-            } => {
-                let playback = self.use_playback(connection, &handle, &session).await?;
-                if let (spoolframe_protocol::ManifestKind::Multivariant, Some(conversion)) =
-                    (kind, &playback.conversion)
-                {
-                    conversion.read_codec_strings().await;
-                }
-                playback
-                    .conversion
-                    .and_then(|c| c.manifest(kind, variant))
-                    .map(|text| Reply::Manifest { text })
-                    .ok_or_else(|| Error::NotFound {
-                        what: "an HLS conversion in this playback".into(),
-                    })
-            }
+            } => self
+                .services
+                .vod()
+                .manifest(&caller, &handle, kind, variant)
+                .await
+                .map(|text| Reply::Manifest { text })
+                .map_err(vod_error),
             Request::ReadSubtitle {
                 handle,
                 offset,
                 version,
-            } => {
-                let playback = self.use_playback(connection, &handle, &session).await?;
-                let (path, format) = match playback.subtitle {
-                    None => {
-                        return Err(Error::NotFound {
-                            what: "an external subtitle in this playback".into(),
-                        });
-                    }
-                    // A playback that began before the track was synced
-                    // or offset (PX-03) reads what it is served as now.
-                    Some(Sidecar::File { path, format }) => {
-                        (self.services.subtitle_timings.resolve(&path).await, format)
-                    }
-                    Some(Sidecar::Made { state, format }) => (read_text(state).await?, format),
-                };
-                let (bytes, total, version) = read_subtitle(&path, offset, version).await?;
-                self.services.metrics.subtitle_reads.inc();
-                Ok(Reply::SubtitleChunk {
-                    format,
-                    bytes,
-                    total,
-                    version,
+            } => self
+                .services
+                .vod()
+                .subtitle(&caller, &handle, offset, version)
+                .await
+                .map(|chunk| Reply::SubtitleChunk {
+                    format: chunk.format,
+                    bytes: chunk.bytes,
+                    total: chunk.total,
+                    version: chunk.version,
                 })
-            }
-            Request::ReadSubtitleSegment { handle, n } => {
-                let read = self
-                    .subtitle_segment(connection, &session, &handle, n)
-                    .await;
-                // As for a segment read (`media_read`). Not ready yet is
-                // not a failure: the client asks again.
-                if let Err(error) = &read
-                    && !matches!(error, Error::SubtitleNotReady { .. })
-                {
-                    tracing::warn!(
-                        id = %self.played(&handle),
-                        endpoint = %connection.remote_id().fmt_short(),
-                        subtitle_segment = n,
-                        %error,
-                        "an HLS subtitle segment read failed"
-                    );
-                }
-                if read.is_ok() {
-                    self.services.metrics.subtitle_reads.inc();
-                }
-                read
-            }
+                .map_err(vod_error),
+            Request::ReadSubtitleSegment { handle, n } => self
+                .services
+                .vod()
+                .subtitle_segment(&caller, &handle, n)
+                .await
+                .map(|bytes| Reply::Subtitle {
+                    format: SubtitleFormat::WebVtt,
+                    bytes,
+                })
+                .map_err(vod_error),
             // Experimental (PX-49): only when this connection's Hello
             // named it and the port is on.
             Request::HttpPlaybackUrl { handle } => {
                 use spoolframe_protocol::experimental::{HTTP_PLAYBACK, HttpPlaybackRefusal};
-                let refused = |reason| Ok(Reply::HttpPlaybackRefused { reason });
                 let asked = hello.experimental.iter().any(|n| n == HTTP_PLAYBACK);
                 let Some(http) = self.http_playback.as_ref().filter(|_| asked) else {
-                    return refused(HttpPlaybackRefusal::Off);
+                    return Ok(Reply::HttpPlaybackRefused {
+                        reason: HttpPlaybackRefusal::Off,
+                    });
                 };
-                let playback = match self.use_playback(connection, &handle, &session).await {
-                    Ok(playback) => playback,
-                    Err(
-                        Error::PlaybackExpired | Error::PlaybackStopped | Error::Unauthenticated,
-                    ) => return refused(HttpPlaybackRefusal::NoSuchPlayback),
-                    Err(e) => return Err(e),
-                };
-                let lan = lan_address(connection, state).await;
-                // Read on the blocking pool, and only for a LAN client,
-                // the only one whose URL names an interface's address.
-                let interfaces = match lan {
-                    Some(_) => tokio::task::spawn_blocking(crate::announce::interfaces)
-                        .await
-                        .unwrap_or_default(),
-                    None => Vec::new(),
-                };
-                match http.url(&handle, &playback, lan, &interfaces) {
-                    Ok(url) => {
-                        tracing::info!(
-                            id = %playback.item,
-                            endpoint = %connection.remote_id().fmt_short(),
-                            lan = lan.is_some(),
-                            "a playback is served over HTTP"
-                        );
-                        Ok(Reply::HttpPlaybackUrl { url })
-                    }
-                    Err(reason) => refused(reason),
+                // Looked for only once the playback is found the caller's,
+                // as before the service.
+                let lan = lan_address(connection, state);
+                match self
+                    .services
+                    .vod()
+                    .http_url(&caller, &handle, http.as_ref(), lan)
+                    .await
+                    .map_err(vod_error)?
+                {
+                    Ok(url) => Ok(Reply::HttpPlaybackUrl { url }),
+                    Err(reason) => Ok(Reply::HttpPlaybackRefused { reason }),
                 }
             }
             // Experimental (P8-04): a paired server's item, played from
@@ -4965,956 +4105,94 @@ impl ClientProtocol {
         self.services.auth.store()
     }
 
-    /// `stream` of the file at `path` as `to` text: reading it starts now
-    /// (or is joined, or is cached) and the client fetches it when done.
-    async fn read_as_text(
-        &self,
-        path: &Path,
-        stream: &SubtitleStream,
-        to: SubtitleFormat,
-    ) -> Sidecar {
-        let state = self.text_of(path, stream, to).await;
-        Sidecar::Made { state, format: to }
-    }
-
-    /// [`ClientProtocol::read_as_text`]'s text, being made or made.
-    async fn text_of(
-        &self,
-        path: &Path,
-        stream: &SubtitleStream,
-        to: SubtitleFormat,
-    ) -> watch::Receiver<TextState> {
-        self.services.media().text_of(path, stream, to).await
-    }
-
-    /// Tell the work done ahead of a play ([`crate::next_up`]) that `of`
-    /// will likely be played next by `who` on this connection, planned
-    /// with `caps` and `quality`: in the background, never waited on.
-    fn next_up(
-        &self,
-        state: &ConnectionState,
-        who: &Who,
-        of: NextUpOf,
-        caps: &PlayCaps,
-        quality: spoolframe_protocol::Quality,
-    ) {
-        let hook = self.services.next_up.clone();
-        // Every job off: not even the next episode looked up.
-        if !hook.on() {
-            return;
-        }
-        let catalog = self.services.catalog.clone();
-        let viewer = crate::next_up::Viewer {
-            principal: who.principal(),
-            preferences: match who {
-                Who::Remote(remote) => Some(remote.preferences.clone().unwrap_or_default()),
-                _ => None,
-            },
-            device_language: device_language(state).map(str::to_owned),
-            caps: caps.caps.clone(),
-            share: caps.share,
-            wan: caps.wan,
-            quality,
-            encoders: crate::encode::planning_encoders(
-                &self.services.jobs,
-                &self.services.transcoding.detected(),
-            ),
-        };
-        // Served the catalog as the person's request is (P9-12).
-        tokio::spawn(crate::catalog::scope::carry(async move {
-            let played = match of {
-                NextUpOf::Item { id, scope } => {
-                    let target = crate::next_up::Target {
-                        id,
-                        scope,
-                        for_: crate::subtitles::AheadFor::Details,
-                    };
-                    hook.fire(crate::next_up::NextUp::new(viewer, target, catalog))
-                        .await;
-                    return;
-                }
-                NextUpOf::NextAfter(played) => played,
-                NextUpOf::NextAfterPicked(id) => match catalog.item(&id).await {
-                    Ok(found) => match found.item {
-                        spoolframe_types::Item::Episode(episode) => {
-                            crate::optimized::ahead::Played::from(&episode)
-                        }
-                        _ => return,
-                    },
-                    Err(e) => {
-                        tracing::debug!(%id, error = %e, "no episode to work ahead after");
-                        return;
-                    }
-                },
-            };
-            let target = match crate::optimized::ahead::next_episode(catalog.as_ref(), &played)
-                .await
-            {
-                // An episode's pick is the show's, which is known.
-                Ok(Some(next)) => crate::next_up::Target {
-                    id: next,
-                    scope: played.show_id.to_string(),
-                    for_: crate::subtitles::AheadFor::NextEpisode,
-                },
-                Ok(None) => return,
-                Err(e) => {
-                    tracing::debug!(episode = %played.id, error = %e, "no next episode to work ahead for");
-                    return;
-                }
-            };
-            hook.fire(crate::next_up::NextUp::new(viewer, target, catalog))
-                .await;
-        }));
-    }
-
-    /// The plan for a playback on this connection: off the LAN or not as
-    /// its path is now, with `encoders` ([`crate::encode::planning_encoders`])
-    /// and OCR as this server has them.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the call sites name each part; a struct would only repeat them"
-    )]
-    fn plan(
-        &self,
-        wan: bool,
-        descriptor: &spoolframe_media::MediaDescriptor,
-        caps: Option<&spoolframe_types::ClientCapabilities>,
-        quality: spoolframe_protocol::Quality,
-        share: Option<u64>,
-        selection: Selection,
-        bitmap: planner::Bitmap,
-        encoders: &spoolframe_media::encoders::Encoders,
-    ) -> PlaybackPlan {
-        planner::plan_for(
-            descriptor,
-            caps,
-            quality,
-            share,
-            wan,
-            selection,
-            bitmap,
-            encoders,
-            self.services.subtitles.ocr(),
-        )
-    }
-
-    /// [`Self::plan`] of `descriptor`, the film at `path`, or of an
-    /// optimized copy of it in its place, or with a copy's audio (PX-37,
-    /// [`crate::optimized::play`]): what plays, lent for the playback.
-    async fn planned(
-        &self,
-        (path, descriptor): (&Path, &Arc<MediaDescriptor>),
-        caps: &PlayCaps,
-        quality: spoolframe_protocol::Quality,
-        selection: Selection,
-        bitmap: planner::Bitmap,
-    ) -> Planned {
-        let (share, wan, caps) = (caps.share, caps.wan, caps.caps.as_ref());
-        // Once for the film and every copy planned in its place.
-        let encoders = crate::encode::planning_encoders(
-            &self.services.jobs,
-            &self.services.transcoding.detected(),
-        );
-        let plan = self.plan(
-            wan, descriptor, caps, quality, share, selection, bitmap, &encoders,
-        );
-        let film = |plan| Planned {
-            plan,
-            film: path.to_path_buf(),
-            descriptor: descriptor.clone(),
-            source: Source::Film,
-        };
-        // Only a plan that encodes has anything to gain.
-        let Some(pool) = self
-            .services
-            .optimized
-            .as_ref()
-            .filter(|_| planner::Kind::of(&plan) == planner::Kind::Transcode)
-        else {
-            return film(plan);
-        };
-        let copies = self.ready_copies(pool, path, descriptor, &plan).await;
-        if copies.is_empty() {
-            return film(plan);
-        }
-        let described: Vec<&MediaDescriptor> = copies.iter().map(|(_, d)| d).collect();
-        let chosen = crate::optimized::play::choose(
-            descriptor,
-            &plan,
-            selection,
-            &described,
-            |d, selection| self.plan(wan, d, caps, quality, share, selection, bitmap, &encoders),
-        );
-        let (at, chosen_plan, chosen_descriptor, whole) = match chosen {
-            crate::optimized::play::Choice::Source => return film(plan),
-            crate::optimized::play::Choice::Copy {
-                copy,
-                plan,
-                descriptor,
-            } => (copy, plan, descriptor, true),
-            crate::optimized::play::Choice::Audio {
-                copy,
-                plan,
-                descriptor,
-            } => (copy, plan, descriptor, false),
-        };
-        let row = &copies[at].0;
-        // Gone since it was described (evicted, deleted): the film.
-        let lease = match pool.lease(&row.id).await {
-            Ok(Some(lease)) => lease,
-            Ok(None) => return film(plan),
-            Err(e) => {
-                tracing::warn!(copy = row.id, error = %e, "cannot lend an optimized copy");
-                return film(plan);
-            }
-        };
-        // The film's stream the picked audio is, which a stored track of
-        // the copy may stand in for.
-        let audio_stream = match &chosen_plan {
-            PlaybackPlan::Converted {
-                audio: Some(audio), ..
-            } => descriptor.audio.get(audio.index as usize).map(|t| t.index),
-            _ => None,
-        };
-        let used = CopyUse::new(lease, &row.target, whole, audio_stream);
-        let source = if whole {
-            Source::WholeCopy(used)
-        } else {
-            Source::AudioFrom(used)
-        };
-        tracing::info!(
-            copy = row.id,
-            media = %path.display(),
-            whole = matches!(source, Source::WholeCopy(_)),
-            plan = planner::Kind::of(&chosen_plan).as_str(),
-            "a playback plays from an optimized copy"
-        );
-        Planned {
-            plan: chosen_plan,
-            film: path.to_path_buf(),
-            descriptor: Arc::new(chosen_descriptor),
-            source,
-        }
-    }
-
-    /// The ready copies of the film at `path` (described as `source`) made
-    /// from it as it is now that may play `plan` or lend it their audio
-    /// ([`crate::optimized::play::worth_describing`]), each described as
-    /// the planner sees it: the film with its stored tracks in their
-    /// streams' places ([`crate::optimized::play::built`]), each track
-    /// read at once. One that cannot be read is passed over, and the film
-    /// plays as planned.
-    async fn ready_copies(
-        &self,
-        pool: &crate::optimized::Pool,
-        path: &Path,
-        source: &MediaDescriptor,
-        plan: &PlaybackPlan,
-    ) -> Vec<(crate::store::optimized::CopyRow, MediaDescriptor)> {
-        let store = self.store();
-        let rows = match store.ready_optimized_copies(&path.to_string_lossy()).await {
-            Ok(rows) => rows,
-            Err(e) => {
-                tracing::warn!(media = %path.display(), error = %e, "cannot list the optimized copies");
-                return Vec::new();
-            }
-        };
-        if rows.is_empty() {
-            return Vec::new();
-        }
-        // A copy of the file as it was is not the file now.
-        let Ok(stamp) = crate::files::stamp_text(path).await else {
-            return Vec::new();
-        };
-        let described = rows
-            .into_iter()
-            .filter(|r| {
-                r.source_stamp == stamp
-                    && crate::optimized::play::worth_describing(plan, source, &r.video)
-            })
-            .map(|row| async move {
-                let files = pool.files_of(&row.tracks);
-                let id = &row.id;
-                let describe = |file: PathBuf| async move {
-                    match self.services.prober.describe(&file).await {
-                        Ok(described) => Some(described),
-                        Err(e) => {
-                            tracing::warn!(copy = id, error = %e, "cannot describe an optimized copy's track");
-                            None
-                        }
-                    }
-                };
-                let video = match files.video.clone() {
-                    Some(file) => Some(describe(file).await?),
-                    None => None,
-                };
-                let mut audio = Vec::new();
-                for (stream, file) in &files.audio {
-                    audio.push((*stream, describe(file.clone()).await?));
-                }
-                let audio: Vec<(u32, &MediaDescriptor)> =
-                    audio.iter().map(|(s, d)| (*s, &**d)).collect();
-                let built = crate::optimized::play::built(source, video.as_deref(), &audio)?;
-                Some((row, built))
-            });
-        futures_util::future::join_all(described)
-            .await
-            .into_iter()
-            .flatten()
-            .collect()
-    }
-
-    /// What `plan` of `planned` needs to play as `handle`: the subtitle the client
-    /// fetches beside it, the size of what it reads (0 while a conversion
-    /// writes it) with the file read for direct play, the conversion,
-    /// started at `start`, and how long its keyframes took to read and
-    /// where from, if it needed them (PX-24). `replaces` is the playback as it was, when this
-    /// is a subtitle change: direct play goes on reading the file it began
-    /// with, or none. `trace` is the playback's, which its conversion's
-    /// spans link to.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the call sites name each part; a struct would only repeat them"
-    )]
-    async fn prepare(
-        &self,
-        handle: &PlaybackHandle,
-        id: &MediaId,
-        planned: &Planned,
-        plan: &PlaybackPlan,
-        quality: spoolframe_protocol::Quality,
-        start: Option<Duration>,
-        replaces: Option<&Playback>,
-        trace: &crate::playback::PlaybackTrace,
-    ) -> Result<
-        (
-            Option<Sidecar>,
-            (u64, Option<FileId>),
-            Option<Arc<Conversion>>,
-            Option<(Duration, KeyframesFrom)>,
-        ),
-        Error,
-    > {
-        let (path, descriptor) = (planned.read_path(), &planned.descriptor);
-        let video_from = planned.source.video_from();
-        let audio_from = planned.source.audio_from();
-        Ok(match plan {
-            PlaybackPlan::Direct { subtitle, .. } => {
-                let subtitle = match subtitle {
-                    Some(planned) => {
-                        let stream = &descriptor.subtitles[planned.index as usize];
-                        // Planned as another format than its own: read
-                        // as text (P2-07).
-                        if let Some((_, to)) = crate::subtitle_ahead::read_as_text(plan, descriptor)
-                        {
-                            Some(self.read_as_text(path, stream, to).await)
-                        } else if let SubtitleSource::External { path } = &stream.source {
-                            Some(Sidecar::File {
-                                // Synced or offset (PX-03), what it is
-                                // served as.
-                                path: self.services.subtitle_timings.resolve(path).await,
-                                format: planned.format,
-                            })
-                        } else {
-                            None
-                        }
-                    }
-                    None => None,
-                };
-                let metadata = tokio::fs::metadata(path).await.map_err(|e| {
-                    tracing::warn!(%id, error = %e, "cannot stat a media file");
-                    Error::Unavailable {
-                        message: "the media file could not be read".into(),
-                    }
-                })?;
-                let file = FileId::of(&metadata);
-                // The file it began with, if it reads the same one: a
-                // re-plan may move it to or from an optimized copy (PX-37).
-                if replaces
-                    .filter(|p| p.read_path() == path)
-                    .and_then(|p| p.file)
-                    .is_some_and(|began| began != file)
-                {
-                    tracing::warn!(%id, "a media file was replaced during its playback");
-                    return Err(Error::Unavailable {
-                        message: "the media file changed during playback".into(),
-                    });
-                }
-                (subtitle, (metadata.len(), Some(file)), None, None)
-            }
-            PlaybackPlan::Converted {
-                delivery,
-                video,
-                audio,
-                subtitle,
-                ..
-            } => {
-                // Frame previews made ahead wait while the playback is
-                // prepared (PX-25): its subtitle read, its keyframes read
-                // (a whole file, when its index will not do), until its
-                // conversion, which counts itself, has started.
-                let _preparing = self.services.jobs.encoding().begin();
-                // Text the client fetches beside the stream: read from
-                // pictures; or, for HLS, any text, as the WebVTT of
-                // its subtitle rendition (P2-07).
-                let text = match crate::subtitle_ahead::read_as_text(plan, descriptor) {
-                    Some((index, to)) => Some(
-                        self.read_as_text(path, &descriptor.subtitles[index as usize], to)
-                            .await,
-                    ),
-                    None => None,
-                };
-                // HLS of a copied video is cut at its keyframes: from the
-                // file's index where it lists them all (PX-25).
-                let mut keyframes_read = None;
-                let keyframes = match (delivery, video) {
-                    (Delivery::Hls, Some(ConvertedVideo::Copy { .. })) => {
-                        let reading = std::time::Instant::now();
-                        let (keyframes, from) = self
-                            .services
-                            .prober
-                            .keyframes_from(video_from.unwrap_or(path))
-                            .await
-                            .map_err(|e| {
-                                tracing::warn!(%id, error = %e, "cannot list keyframes");
-                                Error::PlaybackFailed {
-                                    reason: "the file's keyframes could not be read".into(),
-                                }
-                            })?;
-                        tracing::debug!(%id, ?from, count = keyframes.len(), "keyframes");
-                        keyframes_read = Some((reading.elapsed(), KeyframesFrom::of(&from)));
-                        Some(keyframes)
-                    }
-                    _ => None,
-                };
-                // An AC-3 or E-AC-3 track in fMP4 needs a packet before
-                // the first cut: where its first one is, read up to it. A
-                // read that fails leaves the conversion as planned.
-                let audio_first_ms = match (delivery, audio) {
-                    (Delivery::Hls, Some(a))
-                        if crate::encode::sample_entry_from_packets(a.action) =>
-                    {
-                        match descriptor.audio.get(a.index as usize) {
-                            Some(stream) => self
-                                .services
-                                .prober
-                                .first_packet_ms(audio_from.unwrap_or(path), stream.index)
-                                .await
-                                .inspect_err(|e| {
-                                    tracing::warn!(%id, error = %e, "cannot read where the audio starts");
-                                })
-                                .ok()
-                                .flatten(),
-                            None => None,
-                        }
-                    }
-                    _ => None,
-                };
-                // A new conversion's first epoch is past the old one's, so
-                // reads of the old one are told to start over. The old one
-                // runs until the new one has started, so the new one takes
-                // no slot of its own: it shares the old one's, or, weighing
-                // more or less (a subtitle burned in, or no longer), counts
-                // the old one's share as free.
-                let replaced = replaces
-                    .and_then(|p| p.conversion.as_ref())
-                    .map(|c| c.job());
-                let first_epoch = match replaces {
-                    Some(_) => replaced.as_ref().map_or(0, |job| job.epoch) + 1,
-                    None => 0,
-                };
-                let transcoding = &self.services.transcoding;
-                // A subtitle file carried into the conversion is carried as
-                // it is served: synced or offset (PX-03), a download synced
-                // (PX-02).
-                let carried = match subtitle {
-                    Some(ConvertedSubtitle { index, .. }) => self.served(descriptor, *index).await,
-                    None => descriptor.clone(),
-                };
-                let conversion = Conversion::start(
-                    self.services.jobs.clone(),
-                    ConversionSource {
-                        handle: &handle.0,
-                        path,
-                        video_from,
-                        audio_from,
-                        descriptor: carried,
-                        plan,
-                        gpus: transcoding.detected(),
-                        keyframes,
-                        audio_first_ms,
-                        first_epoch,
-                        slot: replaced.and_then(|job| job.slot()),
-                        start_rung: planner::start_rung(plan, quality),
-                        trace: trace.clone(),
-                    },
-                    start,
-                )
-                .await
-                .map_err(|e| {
-                    if !matches!(e, JobError::Busy) {
-                        tracing::warn!(%id, error = %e, "cannot start a conversion");
-                    }
-                    conversion_error(e)
-                })?;
-                (text, (0, None), Some(conversion), keyframes_read)
-            }
-            PlaybackPlan::Unsupported { reasons } => {
-                return Err(Error::CannotPlay {
-                    reasons: reasons.clone(),
-                });
-            }
-            other => {
-                return Err(Error::CannotPlay {
-                    reasons: vec![format!("{other:?} is not served yet")],
-                });
-            }
-        })
-    }
-
-    /// Off the LAN, a playback takes a share of the uplink (PX-46), and
-    /// may be one too many: its place, held from here, so a start that
-    /// fails on the way gives it back when the admission is dropped. None
-    /// on the LAN.
-    fn reserve_uplink(
-        &self,
-        link: &LinkPath,
-        who: &Who,
-    ) -> Result<Option<crate::uplink::Admission>, Error> {
-        if link.on_lan() {
-            return Ok(None);
-        }
-        self.services
-            .uplink
-            .reserve(uplink_class(who))
-            .map(Some)
-            .map_err(|full| Error::WanStreamsFull {
-                max: u32::try_from(full.max).unwrap_or(u32::MAX),
-            })
-    }
-
-    /// The per-stream cap (`network.uplink.per_stream`) on `who`'s
-    /// playback over `state`'s connection: off the LAN, unless it spares
-    /// this server's own accounts and `who` has one.
-    fn stream_cap(&self, link: &LinkPath, who: &Who) -> Option<u64> {
-        if link.on_lan() {
-            return None;
-        }
-        let account = match who {
-            Who::Local(_) => crate::uplink::Account::Local,
-            _ => crate::uplink::Account::Guest,
-        };
-        self.services.uplink.settings().stream_cap(account)
-    }
-
-    /// `StartPlayback` of a paired server's item, played from there
-    /// through this server (proxy mode, P8-04): SA plans and serves it for
-    /// the device, and this server keeps a playback of its own for the
-    /// device with no file and no conversion, whose controls and reads
-    /// pass through. Nothing of it is written here.
-    async fn start_proxied(
+    /// `StartPlayback` on this connection (RFC-016 §3.5): the service's
+    /// start, held by the connection; then whom its end is told to. The
+    /// `playback` span's outcome is the error the device is told.
+    async fn start(
         &self,
         connection: &Connection,
         state: &ConnectionState,
-        federation: &Arc<crate::federation::Federation>,
-        (session, who): (&SessionId, &Who),
-        mut start: crate::federation::ProxyStart,
-        // Where its play was started, kept here with it: the paired server
-        // knows nothing of this server's playlists.
-        source: Option<spoolframe_protocol::recently_played::PlaySource>,
+        caller: &context::Caller,
+        start: spoolframe_services::vod::Start,
     ) -> Result<Reply, Error> {
-        let requested = std::time::Instant::now();
-        let id = start.item.clone();
-        // Only an item this server serves the user now.
-        let found = self
-            .services
-            .catalog
-            .item(&id)
-            .await
-            .map_err(catalog_error)?;
-        // The leg to the device is this server's uplink, as any play's
-        // (PX-46); SA plans within this server's share as well as its own.
-        // Read once, as a local start's is.
-        let link = state.path();
-        let admission = self.reserve_uplink(&link, who)?;
-        // The per-stream cap goes to SA as part of the share: SA holds
-        // Auto to it, and a quality the viewer chose there is SA's to cap.
-        let share = admission.as_ref().and_then(|a| a.share());
-        start.onward_share = share.into_iter().chain(self.stream_cap(&link, who)).min();
-        let from = Duration::from_millis(start.start_ms.unwrap_or(0));
-        let (quality, display, capabilities) = (
-            start.quality,
-            start.display.clone(),
-            start.capabilities.clone(),
-        );
-        let crate::federation::ProxyStarted {
-            remote,
-            plan,
-            size,
-            chosen,
-            epoch,
-            markers,
-            duration,
-        } = federation
-            .start_proxy(who, start)
-            .await
-            .map_err(proxy_error)?;
-        // Held as the playbacks hold it: what follows it holds a `Weak`.
-        let remote: Arc<dyn crate::playback::RemoteOrigin> = remote;
-        let (trace, _span) = crate::playback::PlaybackTrace::begin();
-        let principal = who.principal();
-        let title_key = self.services.watch.title_key(&found).await;
-        // SA probed the file; this server's catalog has only its listing.
-        let duration = duration.or_else(|| crate::watch::length(None, &found.item));
-        let hello = state.hello.get();
-        let handle = self.services.playbacks.start(
-            Playbacks::new_handle(),
-            Opened {
-                trace,
-                viewer: viewer(who, hello),
-                shown: crate::playback::Shown::of(&found.item, None),
-                planned: plan.clone(),
-                session: session.clone(),
-                endpoint: connection.remote_id().to_string(),
-                item: id.clone(),
-                selection: chosen.as_ref().map(|c| c.selection).unwrap_or_default(),
-                path: PathBuf::new(),
-                size,
-                file: None,
-                subtitle: None,
-                conversion: None,
-                source: crate::playback::Source::Film,
-                quality,
-                display,
-                capabilities,
-                holder: Holder::Endpoint(connection.remote_id().to_string()),
-                remote: Some(remote.clone()),
-                video_size: None,
-                start: Arc::new(parking_lot::Mutex::new(StartTimes {
-                    plan: requested.elapsed(),
-                    keyframes: None,
-                    first_segment: FirstSegment::Direct,
-                })),
-                requested,
-                connection: state.number,
-                played: crate::playback::Played {
-                    principal,
-                    item: found.item,
-                    title_key,
-                    duration,
-                    credits: spoolframe_policy::watch::credits_to_end(&found.markers),
-                    from,
-                    source,
-                },
-            },
-        );
-        if let Some(admission) = admission {
-            admission.started(&handle.0, connection.stable_id(), state.lan_held());
-        }
-        tokio::spawn(follow_remote(
-            Arc::downgrade(&remote),
-            handle.clone(),
-            self.services.playbacks.clone(),
-            self.addresses.streams.clone(),
-            connection.stable_id(),
-        ));
-        tracing::info!(
-            %id,
-            user = %who.log_name(),
-            endpoint = %connection.remote_id().fmt_short(),
-            plan = %planner::summary(&plan).kind,
-            "playback started through this server"
-        );
-        Ok(Reply::PlaybackStarted {
-            handle,
-            plan,
-            size,
-            chosen,
-            epoch,
-            markers: markers.into(),
-            duration,
-            // Of the device's link to this server, the one it can see. SA's
-            // answer is of this server's link to SA.
-            wan: link.wan(),
-            seen_path: Some(link.seen()),
-        })
-    }
-
-    /// `answered`, by the paired server a playback plays from (P8-04): a
-    /// playback that server ended ends here too.
-    fn remote_answered<T>(
-        &self,
-        handle: &PlaybackHandle,
-        answered: Result<T, Error>,
-    ) -> Result<T, Error> {
-        if let Err(
-            e @ (Error::PlaybackExpired
-            | Error::PlaybackStopped
-            | Error::Unauthenticated
-            | Error::OriginOffline),
-        ) = &answered
-        {
-            tracing::info!(handle = %handle.0, error = %e, "the paired server ended a playback; it ends");
-            self.services.playbacks.end(
-                handle,
-                crate::playback::EndReason::Failed(ORIGIN_GONE.into()),
-            );
-        }
-        answered
-    }
-
-    /// `id`'s media file and Spoolframe's description of it.
-    async fn describe(&self, id: &MediaId) -> Result<(PathBuf, Arc<MediaDescriptor>), Error> {
-        self.services
-            .media()
-            .describe(id)
-            .await
-            .map_err(media_error)
-    }
-
-    /// `descriptor` with its subtitle `index`, when a file, as what it is
-    /// served as (PX-03): its synced or offset copy, when it has one.
-    async fn served(&self, descriptor: &Arc<MediaDescriptor>, index: u32) -> Arc<MediaDescriptor> {
-        let Some(SubtitleStream {
-            source: SubtitleSource::External { path },
-            ..
-        }) = descriptor.subtitles.get(index as usize)
-        else {
-            return descriptor.clone();
+        let seat = state.seat();
+        // A paired server's user's: its end but by its own stop told, so
+        // kept as soon as it is open, before anything can end it.
+        let remote = matches!(caller.who, Who::Remote(_));
+        let device = connection.stable_id();
+        let published = |handle: &PlaybackHandle| {
+            if remote {
+                self.remote_plays.lock().insert(handle.0.clone(), device);
+            }
         };
-        let resolved = self.services.subtitle_timings.resolve(path).await;
-        if &resolved == path {
-            return descriptor.clone();
-        }
-        let mut served = (**descriptor).clone();
-        served.subtitles[index as usize].source = SubtitleSource::External { path: resolved };
-        Arc::new(served)
-    }
-
-    /// The tracks to plan with: the client's, or, when it sent none, the
-    /// ones the principal's preferences and override choose (P1-20).
-    async fn selection(
-        &self,
-        state: &ConnectionState,
-        who: &Who,
-        id: &MediaId,
-        descriptor: &MediaDescriptor,
-        selection: Option<Selection>,
-    ) -> Result<(Selection, Option<ChosenTracks>), Error> {
-        if let Some(selection) = selection {
-            return Ok((selection, None));
-        }
-        let store = self.store();
-        let preferences = self.track_preferences(who).await?;
-        let scope = self.override_scope(id).await?;
-        let override_ = store
-            .track_override(who.principal(), &scope)
-            .await
-            .map_err(internal)?;
-        let chosen = tracks::choose(
-            &descriptor.tracks(),
-            &preferences,
-            override_.as_ref(),
-            device_language(state),
-        );
-        Ok((chosen.selection, Some(chosen)))
-    }
-
-    /// How a picked bitmap subtitle is shown: as the client asked, or, for
-    /// `Auto`, as the principal's preferences say.
-    async fn bitmap(
-        &self,
-        who: &Who,
-        requested: BitmapSubtitles,
-    ) -> Result<planner::Bitmap, Error> {
-        if let Some(asked) = planner::Bitmap::asked(requested) {
-            return Ok(asked);
-        }
-        let preferences = self.track_preferences(who).await?;
-        Ok(planner::Bitmap::Preferred(
-            self.services
-                .subtitles
-                .preference(preferences.subtitles.bitmap),
-        ))
-    }
-
-    /// `who`'s track preferences ([`spoolframe_services::media`]).
-    async fn track_preferences(
-        &self,
-        who: &Who,
-    ) -> Result<spoolframe_types::TrackPreferences, Error> {
-        self.services
-            .media()
-            .track_preferences(who)
-            .await
-            .map_err(media_error)
-    }
-
-    /// `ChangeSubtitle` and `ChangeAudio`: the playback planned again
-    /// with the track asked for, restarted where the viewer is, and the
-    /// pick kept for the series or movie.
-    async fn change_track(
-        &self,
-        connection: &Connection,
-        state: &ConnectionState,
-        session: &SessionId,
-        who: &Who,
-        asked: ChangeTrack,
-    ) -> Result<Reply, Error> {
-        let ChangeTrack {
-            handle,
-            change,
-            bitmap,
-            position_ms,
-            display,
-            onward_share,
-        } = asked;
-        // Its breakdown is timed from here, as a start's is (GH #5).
-        let requested = std::time::Instant::now();
-        let playback = self.use_playback(connection, &handle, session).await?;
-        let display = playback.display_for(display);
-        // Read once, for the plan and the reply both.
-        let link = state.path();
-        let caps = PlayCaps::resolve(
-            state,
-            &link,
-            playback.capabilities.as_ref(),
-            display.as_ref(),
-            self.stream_cap(&link, who),
-            self.services.uplink.share_of(&handle.0),
-            onward_share,
-        );
-        let quality = playback.quality;
-        let (path, descriptor) = self.describe(&playback.item).await?;
-        let (selection, restart) = change.applied(playback.selection, &descriptor)?;
-        // The SDK asks again for the track already playing when its
-        // timing changes; that re-plan is no pick of the viewer's.
-        let picked = selection != playback.selection;
-        let bitmap = self.bitmap(who, bitmap).await?;
-        let planned = self
-            .planned((&path, &descriptor), &caps, quality, selection, bitmap)
+        let (started, span) = self
+            .services
+            .vod()
+            .start(caller, &seat, start, published)
             .await;
-        let plan = planned.plan.clone();
-        let planned_in = requested.elapsed();
-        let (subtitle, (size, file), conversion, keyframes) = self
-            .prepare(
-                &handle,
-                &playback.item,
-                &planned,
-                &plan,
-                quality,
-                Some(Duration::from_millis(position_ms)),
-                Some(&playback),
-                &playback.traced,
-            )
-            .await?;
-        let epoch = conversion.as_ref().map_or(0, |c| c.job().epoch);
-        crate::playback::time_restart(
-            RestartTimes::new(restart, position_ms, Some(planned_in), keyframes),
-            requested,
-            conversion.as_deref(),
-            playback.item.clone(),
-        );
-        let replaced = self.services.playbacks.change(
-            &handle,
-            Changed {
-                planned: plan.clone(),
-                selection,
-                size,
-                file,
-                subtitle,
-                conversion,
-                source: planned.source,
-                quality: playback.quality,
-                display,
-            },
-        );
-        drop(replaced);
-        tracing::info!(
-            id = %playback.item,
-            epoch,
-            subtitle_track = %tracks::subtitle_logged(&descriptor.subtitles, selection.subtitle),
-            audio_track = %tracks::audio_logged(&descriptor.audio, selection.audio),
-            "playback's {} changed",
-            restart.as_str()
-        );
-        // The next episode was looked at with the pick before: again,
-        // with this one.
-        if picked
-            && self
-                .remember_pick(who, &playback.item, &descriptor, change, selection)
-                .await
-            && playback.item.kind() == MediaKind::Episode
-        {
-            self.next_up(
-                state,
-                who,
-                NextUpOf::NextAfterPicked(playback.item.clone()),
-                &caps,
-                quality,
-            );
+        let started = started.map_err(vod_error);
+        if let Some(span) = span {
+            span.record("outcome", crate::telemetry::outcome(&started));
         }
-        Ok(Reply::PlaybackChanged {
-            plan,
-            size,
-            epoch,
-            wan: link.wan(),
-            seen_path: Some(link.seen()),
+        let started = started?;
+        // Played from a paired server: its share and its end told.
+        if let Some(origin) = &started.follow {
+            tokio::spawn(follow_remote(
+                origin.clone(),
+                started.handle.clone(),
+                self.services.playbacks.clone(),
+                self.addresses.streams.clone(),
+                device,
+            ));
+        }
+        Ok(Reply::PlaybackStarted {
+            handle: started.handle,
+            plan: started.plan,
+            size: started.size,
+            chosen: started.chosen,
+            epoch: started.epoch,
+            markers: started.markers.into(),
+            duration: started.duration,
+            wan: started.wan,
+            seen_path: Some(started.seen_path),
         })
     }
 
-    /// A track picked mid-play (`ChangeSubtitle`, `ChangeAudio`) is the
-    /// person's pick for the item's series or movie, as
-    /// `SetTrackOverride` saves it, so a resume or the next episode keeps
-    /// it: a subtitle ("off" when turned off) or an audio track, the
-    /// other part of their pick staying as it was. A paired server's
-    /// user, who may not set a pick here, has none saved. Failing to save
-    /// is logged: the change itself is done. Whether a new pick was saved.
-    async fn remember_pick(
+    /// `control` of `handle` on this connection, which the device expects
+    /// at `expected_revision` (RFC-016 §3.5): the service's transaction,
+    /// held by the connection.
+    async fn control(
         &self,
-        who: &Who,
-        id: &MediaId,
-        descriptor: &MediaDescriptor,
-        change: TrackChange,
-        selection: Selection,
-    ) -> bool {
-        if matches!(who, Who::Remote(_)) {
-            return false;
-        }
-        let principal = who.principal();
-        let remembered = async {
-            let scope = self.override_scope(id).await?;
-            let picked = TrackOverride::from_selection(&descriptor.tracks(), selection);
-            // Read and written as one: a subtitle and an audio pick at
-            // once each keep the other's.
-            self.store()
-                .change_track_override(principal, &scope, |kept| match change {
-                    TrackChange::Subtitle(_) => TrackOverride {
-                        subtitle: picked.subtitle,
-                        ..kept.clone()
-                    },
-                    TrackChange::Audio(_) => TrackOverride {
-                        audio: picked.audio,
-                        ..kept.clone()
-                    },
-                })
-                .await
-                .map_err(internal)
-        };
-        remembered.await.unwrap_or_else(|e| {
-            tracing::warn!(%id, error = ?e, "cannot remember a track picked mid-play");
-            false
-        })
-    }
-
-    /// What a track override for `id` applies to
-    /// ([`spoolframe_services::media`]).
-    async fn override_scope(&self, id: &MediaId) -> Result<String, Error> {
-        self.services
-            .media()
-            .override_scope(id)
+        caller: &context::Caller,
+        state: &ConnectionState,
+        handle: &PlaybackHandle,
+        expected_revision: Option<u64>,
+        control: Control<'_>,
+    ) -> Result<Reply, Error> {
+        let seat = state.seat();
+        let controlled = self
+            .services
+            .vod()
+            .control(caller, &seat, handle, expected_revision, control)
             .await
-            .map_err(media_error)
+            .map_err(vod_error)?;
+        Ok(match controlled {
+            Controlled::Done => Reply::Done,
+            Controlled::Changed {
+                plan,
+                size,
+                epoch,
+                wan,
+                seen_path,
+            } => Reply::PlaybackChanged {
+                plan,
+                size,
+                epoch,
+                wan,
+                seen_path: Some(seen_path),
+            },
+            Controlled::Seeked { epoch } => Reply::PlaybackSeeked { epoch },
+        })
     }
 
     /// A sign-in's answer: done, the connection told it is signed in (as
@@ -6739,29 +5017,6 @@ fn login_error(e: LoginError) -> Error {
     }
 }
 
-/// Who plays a playback, on the device that said `hello`.
-fn viewer(who: &Who, hello: Option<&spoolframe_protocol::Hello>) -> crate::playback::Viewer {
-    crate::playback::Viewer {
-        user_id: who.principal().to_string(),
-        username: who.log_name(),
-        display_name: who.display_name().to_owned(),
-        device_name: hello.and_then(|h| h.device_name.clone()),
-        client_name: hello.map(|h| h.client_name.clone()).unwrap_or_default(),
-        platform: hello.map_or(spoolframe_types::Platform::Unknown, |h| h.platform),
-    }
-}
-
-/// Whose share of the uplink a playback off the LAN takes (PX-46): an
-/// admin's is the owner's.
-fn uplink_class(who: &Who) -> crate::uplink::Class {
-    match who {
-        Who::Local(user) if user.role == spoolframe_types::Role::Admin => {
-            crate::uplink::Class::Owner
-        }
-        _ => crate::uplink::Class::Guest,
-    }
-}
-
 /// `session` and `who`, unless a one-time password opened it.
 fn unrestricted(session: SessionId, who: Who) -> Result<(SessionId, Who), Error> {
     if who.password_change_only() {
@@ -6929,58 +5184,15 @@ fn pin_error(e: UnlockError) -> Error {
     }
 }
 
-/// A track a playing playback is changed to.
-#[derive(Debug, Clone, Copy)]
-enum TrackChange {
-    /// `ChangeSubtitle`'s; `None` turns subtitles off.
-    Subtitle(Option<u32>),
-    /// `ChangeAudio`'s.
-    Audio(u32),
-}
-
-impl TrackChange {
-    /// The playback's `current` selection with this track in it, and the
-    /// restart it times as; an audio track the item lacks is refused.
-    fn applied(
-        self,
-        current: Selection,
-        descriptor: &MediaDescriptor,
-    ) -> Result<(Selection, Restart), Error> {
-        match self {
-            Self::Subtitle(subtitle) => Ok((
-                Selection {
-                    subtitle,
-                    ..current
-                },
-                Restart::Subtitle,
-            )),
-            Self::Audio(audio) => {
-                if descriptor.audio.get(audio as usize).is_none() {
-                    return Err(Error::InvalidInput {
-                        message: format!("the item has no audio track {audio}"),
-                    });
-                }
-                Ok((
-                    Selection {
-                        audio: Some(audio),
-                        ..current
-                    },
-                    Restart::Audio,
-                ))
-            }
-        }
-    }
-}
-
-/// A `ChangeSubtitle` or `ChangeAudio`, as [`ClientProtocol::change_track`]
-/// takes it.
-struct ChangeTrack {
-    handle: PlaybackHandle,
-    change: TrackChange,
-    bitmap: BitmapSubtitles,
-    position_ms: u64,
-    display: Option<spoolframe_types::DisplayCapabilities>,
-    onward_share: Option<u64>,
+/// Whether `request` is a playback's (RFC-016 §3.9), whose service
+/// enters the person's catalog scope itself: the arms that call
+/// [`spoolframe_services::vod`].
+fn vod_request(request: &Request) -> bool {
+    playback_of(request).is_some()
+        || matches!(
+            request,
+            Request::StartPlayback { .. } | Request::PlaybackPlan { .. }
+        )
 }
 
 /// The playback `request` is about, if it is about one.
@@ -6999,34 +5211,6 @@ fn playback_of(request: &Request) -> Option<&PlaybackHandle> {
         | Request::ReadSubtitleSegment { handle, .. }
         | Request::HttpPlaybackUrl { handle } => Some(handle),
         _ => None,
-    }
-}
-
-/// One chunk of a subtitle file (P2-11)
-/// ([`spoolframe_services::media::read_subtitle`]).
-async fn read_subtitle(
-    path: &Path,
-    offset: u64,
-    version: Option<u64>,
-) -> Result<(Vec<u8>, u64, u64), Error> {
-    spoolframe_services::media::read_subtitle(path, offset, version)
-        .await
-        .map_err(media_error)
-}
-
-/// What a playback plays (PX-37): `plan`, of what `source` reads (the
-/// film at `film`, or a copy) described as `descriptor`.
-struct Planned {
-    plan: PlaybackPlan,
-    film: PathBuf,
-    descriptor: Arc<MediaDescriptor>,
-    source: Source,
-}
-
-impl Planned {
-    /// The file it reads.
-    fn read_path(&self) -> &Path {
-        self.source.read_path(&self.film)
     }
 }
 
@@ -7263,7 +5447,7 @@ async fn follow_remote(
         return;
     }
     tracing::info!(handle = %handle.0, %error, "the paired server a playback plays from ended it; it ends");
-    let why = crate::playback::EndReason::Failed(ORIGIN_GONE.into());
+    let why = crate::playback::EndReason::Failed(spoolframe_services::vod::ORIGIN_GONE.into());
     // Stopped there is stopped here: the device does not start it again.
     if stopped {
         playbacks.end_stopped(&handle, why);
@@ -7273,15 +5457,11 @@ async fn follow_remote(
     streams.send(
         device,
         Event::PlaybackEnded {
-            error: playbacks.gone_error(&handle.0),
+            error: playback_refusal(playbacks.gone(&handle.0)),
             handle,
         },
     );
 }
-
-/// Why a playback played from a paired server ended when that server's
-/// connection closed (P8-04).
-const ORIGIN_GONE: &str = "the paired server it plays from is gone";
 
 /// Why a paired server's item could not play through this server (P8-04).
 fn proxy_error(e: crate::federation::ProxyError) -> Error {
@@ -7289,6 +5469,68 @@ fn proxy_error(e: crate::federation::ProxyError) -> Error {
     match e {
         ProxyError::Assert(e) => assert_error(e),
         ProxyError::Origin(e) => e,
+    }
+}
+
+/// Why a playback's request was refused or failed, on the wire.
+fn vod_error(e: VodError) -> Error {
+    match e {
+        VodError::Playback(e) => playback_error(e),
+        VodError::RevisionConflict(revision) => Error::RevisionConflict { revision },
+        VodError::DeviceFull => Error::Busy,
+        VodError::WanStreamsFull { max } => Error::WanStreamsFull { max },
+        VodError::CannotPlay(reasons) => Error::CannotPlay { reasons },
+        VodError::Invalid(message) => Error::InvalidInput { message },
+        VodError::NotFound(what) => Error::NotFound { what },
+        VodError::Media(e) => media_error(e),
+        VodError::Catalog(e) => catalog_error(e),
+        VodError::Watch(e) => watch_error(e),
+        VodError::Store(e) => internal(e),
+        VodError::Proxy(e) => proxy_error(e),
+        VodError::Origin(e) => origin_error(&e),
+    }
+}
+
+/// A playback, or a read of it, refused, on the wire.
+fn playback_error(e: PlaybackError) -> Error {
+    match e {
+        PlaybackError::Refused(refusal) => playback_refusal(refusal),
+        PlaybackError::StaleProgress => Error::StaleProgress,
+        PlaybackError::Restarted { epoch } => Error::PlaybackRestarted { epoch },
+        PlaybackError::Failed(reason) => Error::PlaybackFailed { reason },
+        PlaybackError::NotFound(what) => Error::NotFound { what },
+        PlaybackError::Unavailable(message) => Error::Unavailable { message },
+        PlaybackError::Busy => Error::Busy,
+        PlaybackError::TextNotReady { done_percent } => Error::SubtitleNotReady { done_percent },
+        PlaybackError::Internal => Error::Internal,
+    }
+}
+
+/// Why a handle cannot be used, on the wire.
+fn playback_refusal(refusal: Refusal) -> Error {
+    match refusal {
+        Refusal::Expired => Error::PlaybackExpired,
+        Refusal::Stopped => Error::PlaybackStopped,
+        Refusal::SignedOut | Refusal::NotYours => Error::Unauthenticated,
+    }
+}
+
+/// What the paired server a playback plays from answered (P8-04), as the
+/// device is told it: the paired server's own error, which it said in
+/// this protocol, unchanged. An origin that is no client/1 server is
+/// told by how its playback ended, or as unavailable.
+fn origin_error(e: &OriginError) -> Error {
+    if let Some(answered) = e.detail::<Error>() {
+        return answered.clone();
+    }
+    match e.ended {
+        Some(OriginEnd::Expired) => Error::PlaybackExpired,
+        Some(OriginEnd::Stopped) => Error::PlaybackStopped,
+        Some(OriginEnd::Unauthenticated) => Error::Unauthenticated,
+        Some(OriginEnd::Offline) => Error::OriginOffline,
+        None => Error::Unavailable {
+            message: e.to_string(),
+        },
     }
 }
 
@@ -7346,7 +5588,7 @@ fn download_service_error(e: spoolframe_services::download::DownloadError) -> Er
         DownloadError::Playlists(e) => playlists_error(e),
         DownloadError::Watch(e) => watch_error(e),
         DownloadError::Store(e) => internal(e),
-        DownloadError::Read(e) => e,
+        DownloadError::Read(e) => playback_error(e),
     }
 }
 
@@ -7470,73 +5712,6 @@ fn catalog_service_error(e: spoolframe_services::catalog_service::CatalogService
         },
         CatalogServiceError::Remote(e) => e,
     }
-}
-
-/// What a playback is planned for: the device's capabilities, and the
-/// share of the uplink it plays within (PX-46).
-struct PlayCaps {
-    caps: Option<spoolframe_types::ClientCapabilities>,
-    share: Option<u64>,
-    /// Planned off the LAN: of the request's one reading of its path.
-    wan: bool,
-}
-
-impl PlayCaps {
-    /// The device's capabilities (`over`, else its Hello's) with
-    /// `display`, held to `cap`, the per-stream cap off the LAN, as the
-    /// device's own limit is: every quality, Original too. And `share`, or
-    /// `onward`, the share a paired server plays it on to its own device
-    /// over (P8-04), if smaller: the play fits both legs.
-    fn resolve(
-        state: &ConnectionState,
-        link: &LinkPath,
-        over: Option<&spoolframe_types::ClientCapabilities>,
-        display: Option<&spoolframe_types::DisplayCapabilities>,
-        cap: Option<u64>,
-        share: Option<u64>,
-        onward: Option<u64>,
-    ) -> Self {
-        let caps = capabilities_over(state, over, display).map(|mut caps| {
-            caps.max_bitrate = caps.max_bitrate.into_iter().chain(cap).min();
-            caps
-        });
-        Self {
-            caps,
-            share: share.into_iter().chain(onward).min(),
-            wan: !link.on_lan(),
-        }
-    }
-}
-
-/// What a playback plans for (P8-04): `over`, the device's own when a
-/// paired server plays on to it, else Hello's; the screen's over them.
-/// Every plan's capabilities are formed here, through
-/// [`ClientCapabilities::with_display`](spoolframe_types::ClientCapabilities::with_display)
-/// even with no display, so the planner never reads a 0 height or frame
-/// rate.
-fn capabilities_over(
-    state: &ConnectionState,
-    over: Option<&spoolframe_types::ClientCapabilities>,
-    display: Option<&spoolframe_types::DisplayCapabilities>,
-) -> Option<spoolframe_types::ClientCapabilities> {
-    match over {
-        Some(caps) => Some(caps.with_display(display)),
-        None => capabilities(state, display),
-    }
-}
-
-/// The connection's capabilities from Hello, with `display` over their
-/// HDR formats and bit depth (PGPU-06); `None` before a Hello that gave
-/// any.
-fn capabilities(
-    state: &ConnectionState,
-    display: Option<&spoolframe_types::DisplayCapabilities>,
-) -> Option<spoolframe_types::ClientCapabilities> {
-    state
-        .hello
-        .get()
-        .and_then(|h| h.capabilities.as_ref())
-        .map(|caps| caps.with_display(display))
 }
 
 #[cfg(test)]
@@ -7760,7 +5935,7 @@ mod tests {
             LinkPath::LanOpen("192.168.1.7:54983".parse().unwrap())
         );
         assert!(!path.on_lan());
-        assert_eq!(path.wan(), Some(true));
+        assert_eq!(path.reading().wan(), Some(true));
         assert_eq!(path.kind(), crate::link_stats::PathKind::Unknown);
         // Its name says it was not selected.
         assert_eq!(path.to_string(), "lan 192.168.1.7:54983 (open)");
@@ -7846,7 +6021,7 @@ mod tests {
             LinkPath::Other("custom".into()),
         ] {
             assert_eq!(
-                path.wan() == Some(false),
+                path.reading().wan() == Some(false),
                 path.seen().kind == SeenPathKind::Lan,
                 "{path}"
             );

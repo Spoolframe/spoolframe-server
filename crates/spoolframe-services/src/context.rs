@@ -99,6 +99,16 @@ pub struct LinkReading {
     pub shown: String,
 }
 
+impl LinkReading {
+    /// A reply's `wan`: whether the path is off the LAN, as the planner
+    /// and the per-stream cap take it. Not whether the playback holds a
+    /// share: one that started on the LAN and moved off it holds none,
+    /// and is planned off the LAN all the same.
+    pub fn wan(&self) -> Option<bool> {
+        Some(!self.on_lan)
+    }
+}
+
 /// The connection's link, asked when needed: its answer changes while a
 /// start is prepared.
 pub trait Link: Send + Sync {

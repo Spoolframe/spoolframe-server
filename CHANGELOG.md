@@ -571,9 +571,10 @@
   a release build), and a subtitle shifted by 3.2 s or by 1.75 s was
   put back to within 0.1 s, as with 1.2.
 - Changed, server: the client protocol's pictures, downloads, catalog
-  requests, sign-ins and account requests, and retried requests log under
-  `spoolframe_services::assets`, `::download`, `::catalog_service`,
-  `::session` and `::operations`. A filter for the
+  requests, sign-ins and account requests, playback starts and controls,
+  and retried requests log under `spoolframe_services::assets`,
+  `::download`, `::catalog_service`, `::session`, `::vod` and
+  `::operations`. A filter for the
   handler's module, such as `spoolframe_server::client=debug`, no longer
   reaches these lines; `spoolframe_server=debug` still does.
 

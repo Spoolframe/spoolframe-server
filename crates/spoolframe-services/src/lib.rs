@@ -13,8 +13,8 @@
 // spoolframe-server, so the modules moved unchanged.
 use spoolframe_bulk::{artwork, downloads, faces, previews};
 use spoolframe_kernel::{
-    announce, clock, connected, connections, files, ifaddrs, link_stats, media_sandbox, meter,
-    principal, store, subtitle_site, wan,
+    announce, clock, connected, connections, files, ifaddrs, keyed_locks, link_stats,
+    media_sandbox, meter, principal, store, subtitle_site, wan,
 };
 // Only the unit tests name them.
 #[cfg(test)]
@@ -50,3 +50,4 @@ pub mod session;
 pub mod telemetry;
 mod traced;
 pub mod uplink;
+pub mod vod;

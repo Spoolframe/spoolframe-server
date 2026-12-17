@@ -41,7 +41,10 @@ use super::stats::Proxying;
 use super::{AssertError, Federation, peer_addr};
 use crate::keyed_locks::KeyedLocks;
 use crate::meter::Counter;
-use crate::playback::{OriginEvent, OriginEvents, OriginRead, OriginStream, RemoteOrigin};
+use crate::playback::{
+    OriginChanged, OriginCommand, OriginEnd, OriginError, OriginEvent, OriginEvents, OriginRead,
+    OriginStream, OriginSubtitle, RemoteOrigin,
+};
 use crate::principal::Who;
 use crate::store::federation::PeerRecord;
 
@@ -419,6 +422,33 @@ impl RemotePlay {
         }
     }
 
+    /// SA's chunk of its external subtitle from `offset`.
+    pub async fn subtitle(
+        &self,
+        offset: u64,
+        version: Option<u64>,
+    ) -> Result<OriginSubtitle, Error> {
+        let request = Request::ReadSubtitle {
+            handle: self.handle.clone(),
+            offset,
+            version,
+        };
+        match self.control(request).await? {
+            Reply::SubtitleChunk {
+                format,
+                bytes,
+                total,
+                version,
+            } => Ok(OriginSubtitle {
+                format,
+                bytes,
+                total,
+                version,
+            }),
+            other => Err(answered_with("a subtitle", &other)),
+        }
+    }
+
     /// SA's subtitle segment `n`.
     pub async fn subtitle_segment(&self, n: u32) -> Result<Vec<u8>, Error> {
         let request = Request::ReadSubtitleSegment {
@@ -580,19 +610,44 @@ impl RemoteOrigin for RemotePlay {
         RemotePlay::revision(self)
     }
 
-    async fn control_wire(&self, request: Request) -> Result<Reply, Error> {
-        RemotePlay::control(self, request).await
+    async fn control(&self, command: OriginCommand) -> Result<OriginChanged, OriginError> {
+        let request = command_request(self.handle.clone(), command);
+        match RemotePlay::control(self, request)
+            .await
+            .map_err(origin_failure)?
+        {
+            Reply::PlaybackChanged {
+                plan, size, epoch, ..
+            } => Ok(OriginChanged::Changed { plan, size, epoch }),
+            Reply::PlaybackSeeked { epoch } => Ok(OriginChanged::Seeked { epoch }),
+            Reply::Done => Ok(OriginChanged::Done),
+            other => Err(origin_failure(answered_with("a control", &other))),
+        }
     }
 
-    async fn manifest(&self, kind: ManifestKind, variant: u32) -> Result<String, Error> {
-        RemotePlay::manifest(self, kind, variant).await
+    async fn manifest(&self, kind: ManifestKind, variant: u32) -> Result<String, OriginError> {
+        RemotePlay::manifest(self, kind, variant)
+            .await
+            .map_err(origin_failure)
     }
 
-    async fn subtitle_segment(&self, n: u32) -> Result<Vec<u8>, Error> {
-        RemotePlay::subtitle_segment(self, n).await
+    async fn subtitle(
+        &self,
+        offset: u64,
+        version: Option<u64>,
+    ) -> Result<OriginSubtitle, OriginError> {
+        RemotePlay::subtitle(self, offset, version)
+            .await
+            .map_err(origin_failure)
     }
 
-    async fn read(&self, read: &MediaRead) -> Result<OriginRead, Error> {
+    async fn subtitle_segment(&self, n: u32) -> Result<Vec<u8>, OriginError> {
+        RemotePlay::subtitle_segment(self, n)
+            .await
+            .map_err(origin_failure)
+    }
+
+    async fn read(&self, read: &MediaRead) -> Result<OriginRead, OriginError> {
         let RelayedRead {
             length,
             size,
@@ -601,7 +656,7 @@ impl RemoteOrigin for RemotePlay {
             stream,
             revision,
             relayed,
-        } = RemotePlay::read(self, read).await?;
+        } = RemotePlay::read(self, read).await.map_err(origin_failure)?;
         Ok(OriginRead {
             length,
             size,
@@ -621,6 +676,62 @@ impl RemoteOrigin for RemotePlay {
             ended: self.ended.clone(),
         })
     }
+}
+
+/// `command`, a control of SB's playback, as the client protocol asks it
+/// of SA's playback `handle`.
+fn command_request(handle: PlaybackHandle, command: OriginCommand) -> Request {
+    match command {
+        OriginCommand::Subtitle { subtitle, replan } => Request::ChangeSubtitle {
+            handle,
+            subtitle,
+            bitmap: replan.bitmap,
+            position_ms: replan.position_ms,
+            display: replan.display,
+            onward_share: replan.onward_share,
+        },
+        OriginCommand::Audio { audio, replan } => Request::ChangeAudio {
+            handle,
+            audio,
+            bitmap: replan.bitmap,
+            position_ms: replan.position_ms,
+            display: replan.display,
+            onward_share: replan.onward_share,
+        },
+        OriginCommand::Quality { quality, replan } => Request::ChangeQuality {
+            handle,
+            quality,
+            bitmap: replan.bitmap,
+            position_ms: replan.position_ms,
+            display: replan.display,
+            onward_share: replan.onward_share,
+        },
+        OriginCommand::Seek { position_ms } => Request::SeekPlayback {
+            handle,
+            position_ms,
+        },
+        OriginCommand::Progress {
+            sequence,
+            position_ms,
+        } => Request::UpdatePlaybackProgress {
+            handle,
+            sequence,
+            position_ms,
+        },
+    }
+}
+
+/// SA's answer `error`, as the playbacks take it: whether it says SA's
+/// playback is gone, and the answer itself, whole, for the device.
+fn origin_failure(error: Error) -> OriginError {
+    let ended = match error {
+        Error::PlaybackExpired => Some(OriginEnd::Expired),
+        Error::PlaybackStopped => Some(OriginEnd::Stopped),
+        Error::Unauthenticated => Some(OriginEnd::Unauthenticated),
+        Error::OriginOffline => Some(OriginEnd::Offline),
+        _ => None,
+    };
+    OriginError::new(ended, error)
 }
 
 impl Drop for RemotePlay {
@@ -926,6 +1037,33 @@ mod tests {
                 message: "the paired server cannot be reached now".into()
             }
         );
+    }
+
+    /// SA's refusal goes to the playbacks whole, whatever it is, and says
+    /// SA's playback is gone only when it is.
+    #[test]
+    fn sa_s_answer_is_kept_whole_and_tells_only_its_end() {
+        let answers = [
+            (Error::PlaybackExpired, Some(OriginEnd::Expired)),
+            (Error::PlaybackStopped, Some(OriginEnd::Stopped)),
+            (Error::Unauthenticated, Some(OriginEnd::Unauthenticated)),
+            (Error::OriginOffline, Some(OriginEnd::Offline)),
+            (Error::Busy, None),
+            (Error::RevisionConflict { revision: 7 }, None),
+            (
+                Error::InvalidInput {
+                    message: "the item has no audio track 9".into(),
+                },
+                None,
+            ),
+            (Error::SubtitleNotReady { done_percent: 40 }, None),
+        ];
+        for (answer, ended) in answers {
+            let failed = origin_failure(answer.clone());
+            assert_eq!(failed.ended, ended, "{answer:?}");
+            assert_eq!(failed.detail::<Error>(), Some(&answer));
+            assert_eq!(failed.to_string(), answer.to_string());
+        }
     }
 
     fn read_of(offset: u64, length: u64) -> MediaRead {

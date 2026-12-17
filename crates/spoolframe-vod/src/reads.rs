@@ -1,27 +1,24 @@
 //! Range reads of a playback (P2-04, P2-05, P2-07): a direct playback's
 //! file, a conversion's progressive output or HLS segments, and the
 //! WebVTT segments of its subtitle rendition. client/1's `MediaRead` and
-//! the HTTP playback port (PX-49) both read through these.
-//!
-//! They still answer with the client protocol's `Error`; the reads take
-//! the playback's own error once the playback service owns them.
+//! the HTTP playback port (PX-49) both read through these, and each tells
+//! their [`PlaybackError`] in its own words.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use spoolframe_catalog::Catalog;
-use spoolframe_protocol::{Error, MAX_READ, MediaRead, MediaReadReply, PlaybackHandle, SessionId};
+use spoolframe_protocol::{MAX_READ, MediaRead, MediaReadReply, PlaybackHandle, SessionId};
 use tokio::io::AsyncSeekExt;
 use tokio::sync::watch;
 
 use crate::auth::Auth;
 use crate::encode::job::{EncodeJob, JobError, Progress};
 use crate::encode::{Conversion, Init, hls};
-use crate::playback::{FileId, Playback, Playbacks, Refusal, Sidecar, Using};
+use crate::playback::{FileId, Playback, PlaybackError, Playbacks, Sidecar, Using};
 use crate::sharing::Sharing;
 use crate::subtitles::TextState;
-use crate::wire_errors::internal;
 
 /// The target of the lines `client` logged before RFC-016 moved
 /// their code here, so a `SPOOLFRAME_LOG` filter or the admin Logs page
@@ -40,9 +37,9 @@ pub struct PlaybackChecks<'a> {
 }
 
 /// `handle`'s playback, as `session` on `endpoint` uses it `how`, taking
-/// only what `read` reads of it: what client/1's `use_playback_with`
-/// does for a request, and the HTTP playback port (PX-49) for the
-/// playback's own session and device. The session is checked again at
+/// only what `read` reads of it: what the vod service checks for a
+/// request, and for the HTTP playback port (PX-49) with the playback's
+/// own session and device. The session is checked again at
 /// most every `playback::RECHECK`, and whether its item is still served
 /// with it (B-10).
 pub async fn use_playback_checked<T>(
@@ -52,20 +49,21 @@ pub async fn use_playback_checked<T>(
     endpoint: &str,
     how: Using,
     read: impl FnOnce(&Playback) -> T,
-) -> Result<T, Error> {
+) -> Result<T, PlaybackError> {
     let playbacks = services.playbacks;
-    let using = playbacks
-        .use_handle_with(handle, session, endpoint, how, read)
-        .map_err(playback_refusal)?;
+    let using = playbacks.use_handle_with(handle, session, endpoint, how, read)?;
     if using.recheck {
         let live = services
             .auth
             .endpoint_who(&session.0, endpoint)
             .await
-            .map_err(internal)?;
+            .map_err(|e| {
+                tracing::error!(target: CLIENT_TARGET, error = %e, "request failed");
+                PlaybackError::Internal
+            })?;
         let Some(live) = live else {
             playbacks.end_session(session);
-            return Err(Error::Unauthenticated);
+            return Err(crate::playback::Refusal::SignedOut.into());
         };
         // Beside the read, not before it: a Plex that is slow or down
         // must not hold up a file this server reads on its own.
@@ -96,14 +94,6 @@ pub async fn use_playback_checked<T>(
     Ok(using.playback)
 }
 
-pub fn playback_refusal(refusal: Refusal) -> Error {
-    match refusal {
-        Refusal::Expired => Error::PlaybackExpired,
-        Refusal::Stopped => Error::PlaybackStopped,
-        Refusal::SignedOut | Refusal::NotYours => Error::Unauthenticated,
-    }
-}
-
 /// How long a read past what an encode has written waits for more.
 pub(crate) const READ_WAIT: Duration = spoolframe_protocol::policy::wait::READ;
 
@@ -113,13 +103,13 @@ pub async fn converted_range(
     conversion: &Arc<Conversion>,
     read: &MediaRead,
     keep_alive: &(dyn Fn() + Sync),
-) -> Result<(tokio::fs::File, MediaReadReply), Error> {
+) -> Result<(tokio::fs::File, MediaReadReply), PlaybackError> {
     if let Some(n) = read.segment {
         return segment_range(conversion, n, read, keep_alive).await;
     }
     let job = conversion.job();
     if read.epoch != job.epoch {
-        return Err(Error::PlaybackRestarted { epoch: job.epoch });
+        return Err(PlaybackError::Restarted { epoch: job.epoch });
     }
     // Asking for bytes ahead is reading: it may let a paused encode go on.
     job.read_to(read.offset);
@@ -134,11 +124,9 @@ pub async fn converted_range(
         // SDK starts an expired playback again at its own position, and
         // that start decodes the film in software.
         if conversion.gpu_decode_failed_mid_film(&job) {
-            return Err(Error::PlaybackExpired);
+            return Err(crate::playback::Refusal::Expired.into());
         }
-        return Err(Error::PlaybackFailed {
-            reason: reason.for_client().to_owned(),
-        });
+        return Err(PlaybackError::Failed(reason.for_client().to_owned()));
     }
     let size = now.bytes;
     let sent = read
@@ -149,9 +137,7 @@ pub async fn converted_range(
     let file = job.dir().join("out.mkv");
     let unreadable = |e: std::io::Error| {
         tracing::warn!(target: CLIENT_TARGET, path = %file.display(), error = %e, "cannot read an encode's output");
-        Error::PlaybackFailed {
-            reason: "the conversion's output could not be read".into(),
-        }
+        PlaybackError::Failed("the conversion's output could not be read".into())
     };
     let handle = open_at(&file, read.offset, sent)
         .await
@@ -168,7 +154,7 @@ pub async fn converted_range(
 }
 
 /// End `handle`'s playback, whose read [`converted_range`] answered
-/// `PlaybackExpired`: its GPU decode failed mid-film. Its client starts it
+/// expired: its GPU decode failed mid-film. Its client starts it
 /// again where it is, as it does any playback the server ended, and finds
 /// its slot free; the new start decodes in software.
 pub fn end_for_software(playbacks: &crate::playback::Playbacks, handle: &PlaybackHandle) {
@@ -241,12 +227,10 @@ async fn kept_init(
     file: &Path,
     read: &MediaRead,
     epoch: u32,
-) -> Result<(tokio::fs::File, MediaReadReply), Error> {
+) -> Result<(tokio::fs::File, MediaReadReply), PlaybackError> {
     let unreadable = |e: std::io::Error| {
         tracing::warn!(target: CLIENT_TARGET, path = %file.display(), error = %e, "cannot read a kept init segment");
-        Error::PlaybackFailed {
-            reason: "a segment of the conversion could not be read".into(),
-        }
+        PlaybackError::Failed("a segment of the conversion could not be read".into())
     };
     let mut handle = tokio::fs::File::open(file).await.map_err(unreadable)?;
     let size = handle.metadata().await.map_err(unreadable)?.len();
@@ -277,23 +261,22 @@ async fn segment_range(
     n: u32,
     read: &MediaRead,
     keep_alive: &(dyn Fn() + Sync),
-) -> Result<(tokio::fs::File, MediaReadReply), Error> {
-    let segments = conversion.segments().ok_or_else(|| Error::NotFound {
-        what: "an HLS conversion in this playback".into(),
-    })?;
+) -> Result<(tokio::fs::File, MediaReadReply), PlaybackError> {
+    let segments = conversion
+        .segments()
+        .ok_or_else(|| PlaybackError::NotFound("an HLS conversion in this playback".into()))?;
     if n > segments.count() {
-        return Err(Error::NotFound {
-            what: format!("segment {n}"),
-        });
+        return Err(PlaybackError::NotFound(format!("segment {n}")));
     }
     // Not a failure of the conversion: a rung of a plan replaced since (a
     // ladder planned again as one encode, by `ChangeQuality` or Auto),
     // asked for by a player still on that plan's playlist; or no rung at
     // all. Its media playlist is not found either.
     if !conversion.has_rung(read.variant) {
-        return Err(Error::NotFound {
-            what: format!("rung {} of this playback's plan", read.variant),
-        });
+        return Err(PlaybackError::NotFound(format!(
+            "rung {} of this playback's plan",
+            read.variant
+        )));
     }
     let job = if n == 0 {
         match conversion
@@ -327,9 +310,7 @@ async fn segment_range(
     })
     .await;
     if let Some(Err(reason)) = &now.done {
-        return Err(Error::PlaybackFailed {
-            reason: reason.for_client().to_owned(),
-        });
+        return Err(PlaybackError::Failed(reason.for_client().to_owned()));
     }
     // Not a segment removed meanwhile to make room: asked for again, the
     // encode restarts there.
@@ -343,9 +324,7 @@ async fn segment_range(
     let file = job.dir().join(name);
     let unreadable = |e: std::io::Error| {
         tracing::warn!(target: CLIENT_TARGET, path = %file.display(), error = %e, "cannot read a segment");
-        Error::PlaybackFailed {
-            reason: "a segment of the conversion could not be read".into(),
-        }
+        PlaybackError::Failed("a segment of the conversion could not be read".into())
     };
     // Opened first and measured through the handle: a segment can be
     // removed after the check above (for room, or with all the job's
@@ -360,9 +339,7 @@ async fn segment_range(
             // unless the job has failed by now.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if let Some(Err(reason)) = &job.progress().borrow().done {
-                    return Err(Error::PlaybackFailed {
-                        reason: reason.for_client().to_owned(),
-                    });
+                    return Err(PlaybackError::Failed(reason.for_client().to_owned()));
                 }
                 None
             }
@@ -408,21 +385,19 @@ pub async fn subtitle_segment_of(
     conversion: Option<&Conversion>,
     subtitle: Option<Sidecar>,
     n: u32,
-) -> Result<Vec<u8>, Error> {
+) -> Result<Vec<u8>, PlaybackError> {
     let span = conversion
         .filter(|c| c.subtitle_rendition().is_some())
         .and_then(|c| c.segment_span(n));
     let (Some((start_ms, end_ms)), Some(Sidecar::Made { state, .. })) = (span, subtitle) else {
-        return Err(Error::NotFound {
-            what: format!("subtitle segment {n} in this playback"),
-        });
+        return Err(PlaybackError::NotFound(format!(
+            "subtitle segment {n} in this playback"
+        )));
     };
     let path = read_text(state).await?;
     let vtt = tokio::fs::read_to_string(&path).await.map_err(|e| {
         tracing::warn!(target: CLIENT_TARGET, path = %path.display(), error = %e, "cannot read a subtitle");
-        Error::Unavailable {
-            message: "the subtitle file could not be read".into(),
-        }
+        PlaybackError::Unavailable("the subtitle file could not be read".into())
     })?;
     Ok(hls::subtitle_segment(&vtt, start_ms, end_ms).into_bytes())
 }
@@ -433,7 +408,7 @@ pub async fn subtitle_segment_of(
 pub async fn direct_range(
     playback: &RangeOf,
     read: &MediaRead,
-) -> Result<(tokio::fs::File, MediaReadReply), Error> {
+) -> Result<(tokio::fs::File, MediaReadReply), PlaybackError> {
     let size = playback.size;
     let sent = read
         .length
@@ -441,9 +416,7 @@ pub async fn direct_range(
         .min(size.saturating_sub(read.offset));
     let unreadable = |e: std::io::Error| {
         tracing::warn!(target: CLIENT_TARGET, path = %playback.path.display(), error = %e, "cannot read a media file");
-        Error::Unavailable {
-            message: "the media file could not be read".into(),
-        }
+        PlaybackError::Unavailable("the media file could not be read".into())
     };
     let mut file = crate::files::open_nonblocking(&playback.path)
         .await
@@ -453,9 +426,9 @@ pub async fn direct_range(
     let now = FileId::of(&file.metadata().await.map_err(unreadable)?);
     if playback.file != Some(now) {
         tracing::warn!(target: CLIENT_TARGET, path = %playback.path.display(), "a media file was replaced during its playback");
-        return Err(Error::Unavailable {
-            message: "the media file changed during playback".into(),
-        });
+        return Err(PlaybackError::Unavailable(
+            "the media file changed during playback".into(),
+        ));
     }
     if sent > 0 {
         file.seek(std::io::SeekFrom::Start(read.offset))
@@ -500,29 +473,29 @@ impl RangeOf {
 /// A conversion that could not start or restart, as the client is told:
 /// a failure to run ffmpeg names where it is, so only the log has it
 /// (PX-09 finding 23).
-pub fn conversion_error(e: JobError) -> Error {
+pub fn conversion_error(e: JobError) -> PlaybackError {
     match e {
-        JobError::Busy => Error::Busy,
-        JobError::Prepare(reason) => Error::PlaybackFailed { reason },
+        JobError::Busy => PlaybackError::Busy,
+        JobError::Prepare(reason) => PlaybackError::Failed(reason),
         JobError::Spawn(reason) => {
             tracing::warn!(target: CLIENT_TARGET, reason, "cannot run ffmpeg");
-            Error::PlaybackFailed {
-                reason: crate::encode::job::SPAWN_FAILED.into(),
-            }
+            PlaybackError::Failed(crate::encode::job::SPAWN_FAILED.into())
         }
     }
 }
 
-pub async fn read_text(mut state: watch::Receiver<TextState>) -> Result<PathBuf, Error> {
+/// The text a subtitle is read as, once ready: waited for up to
+/// [`READ_WAIT`], else how far it has got.
+pub async fn read_text(mut state: watch::Receiver<TextState>) -> Result<PathBuf, PlaybackError> {
     let _ = tokio::time::timeout(READ_WAIT, state.wait_for(TextState::finished)).await;
     let now = state.borrow().clone();
     match now {
         TextState::Ready(path) => Ok(path),
         // The reason is in the log.
-        TextState::Failed(_) => Err(Error::Unavailable {
-            message: "the subtitle could not be read as text".into(),
-        }),
-        TextState::Waiting => Err(Error::SubtitleNotReady { done_percent: 0 }),
-        TextState::Reading { done_percent } => Err(Error::SubtitleNotReady { done_percent }),
+        TextState::Failed(_) => Err(PlaybackError::Unavailable(
+            "the subtitle could not be read as text".into(),
+        )),
+        TextState::Waiting => Err(PlaybackError::TextNotReady { done_percent: 0 }),
+        TextState::Reading { done_percent } => Err(PlaybackError::TextNotReady { done_percent }),
     }
 }

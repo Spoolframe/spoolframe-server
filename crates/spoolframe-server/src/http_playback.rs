@@ -40,10 +40,11 @@ use tokio::task::JoinHandle;
 use crate::clock::Clock;
 use crate::encode::Conversion;
 use crate::federation::{ORIGIN_STALL, Stalling};
-use crate::playback::{OriginRead, Playback, RemoteOrigin, Sidecar, Using};
-use crate::reads::{
-    RangeOf, converted_range, direct_range, subtitle_segment_of, use_playback_checked,
+use crate::playback::{
+    OriginEnd, OriginError, OriginRead, Playback, PlaybackError, Refusal, RemoteOrigin, Sidecar,
+    Using,
 };
+use crate::reads::{RangeOf, direct_range};
 use crate::services::{PlaybackUrls, Services};
 
 /// How long a token lives with no request (PX-49): as long as an idle
@@ -454,16 +455,18 @@ impl ServerSource {
     /// What a read uses of the playback, as its client's own read would.
     async fn using<T>(&self, read: impl FnOnce(&Playback) -> (u64, T)) -> Result<T, BridgeError> {
         let inner = &self.0;
-        let (revision, read) = use_playback_checked(
-            inner.services.checks(),
-            &inner.handle,
-            &inner.session,
-            &inner.endpoint,
-            Using::Plays,
-            read,
-        )
-        .await
-        .map_err(bridge_error)?;
+        let (revision, read) = inner
+            .services
+            .vod()
+            .checked(
+                &inner.handle,
+                &inner.session,
+                &inner.endpoint,
+                Using::Plays,
+                read,
+            )
+            .await
+            .map_err(bridge_error)?;
         inner.revision.send_if_modified(|seen| {
             let moved = seen.0 != revision;
             seen.0 = revision;
@@ -544,7 +547,7 @@ impl ServerSource {
                 stream,
                 revision,
                 relayed,
-            } = remote.read(&read).await.map_err(bridge_error)?;
+            } = remote.read(&read).await.map_err(origin_bridge_error)?;
             self.answered_at(revision);
             // A segment is held whole before it goes on: counted so.
             relayed.add(length);
@@ -563,8 +566,11 @@ impl ServerSource {
             });
         }
         let conversion = self.conversion().await?;
-        let keep_alive = || playbacks.touch(&self.0.handle);
-        let (file, reply) = converted_range(&conversion, &read, &keep_alive)
+        let (file, reply) = self
+            .0
+            .services
+            .vod()
+            .converted_range(&conversion, &read)
             .await
             .map_err(bridge_error)?;
         playbacks.read(&self.0.handle, offset, reply.sent, Some(n));
@@ -618,7 +624,7 @@ impl Source for ServerSource {
         let read = self.media_read(offset, length, None, 0);
         let (file, sent, counted): (Box<dyn tokio::io::AsyncRead + Send + Unpin>, u64, _) =
             if let Some(remote) = self.remote().await? {
-                let relayed = remote.read(&read).await.map_err(bridge_error)?;
+                let relayed = remote.read(&read).await.map_err(origin_bridge_error)?;
                 self.answered_at(relayed.revision);
                 (
                     Box::new(Stalling::new(relayed.stream, ORIGIN_STALL)),
@@ -652,14 +658,14 @@ impl Source for ServerSource {
             ManifestKind::Subtitles => spoolframe_protocol::ManifestKind::Subtitles,
         };
         if let Some(remote) = self.remote().await? {
-            return remote.manifest(kind, variant).await.map_err(bridge_error);
+            return remote
+                .manifest(kind, variant)
+                .await
+                .map_err(origin_bridge_error);
         }
         let conversion = self.conversion().await?;
-        if kind == spoolframe_protocol::ManifestKind::Multivariant {
-            conversion.read_codec_strings().await;
-        }
-        conversion
-            .manifest(kind, variant)
+        spoolframe_services::vod::local_manifest(Some(&conversion), kind, variant)
+            .await
             .ok_or(BridgeError::NotFound)
     }
 
@@ -693,15 +699,19 @@ impl Source for ServerSource {
 
     async fn read_subtitle_segment(&self, n: u32) -> Result<Subtitle, BridgeError> {
         if let Some(remote) = self.remote().await? {
-            let bytes = remote.subtitle_segment(n).await.map_err(bridge_error)?;
+            let bytes = remote
+                .subtitle_segment(n)
+                .await
+                .map_err(origin_bridge_error)?;
             return Ok(Subtitle { bytes });
         }
         let (conversion, subtitle): (Option<Arc<Conversion>>, Option<Sidecar>) = self
             .using(|p| (p.revision, (p.conversion.clone(), p.subtitle.clone())))
             .await?;
-        let bytes = subtitle_segment_of(conversion.as_deref(), subtitle, n)
-            .await
-            .map_err(bridge_error)?;
+        let bytes =
+            spoolframe_services::vod::local_subtitle_segment(conversion.as_deref(), subtitle, n)
+                .await
+                .map_err(bridge_error)?;
         Ok(Subtitle { bytes })
     }
 }
@@ -870,7 +880,40 @@ fn origin_moved(seen: &mut Option<u64>, now: u64) -> bool {
 /// What the HTTP side makes of a read's error: a player is told a
 /// playback is gone (`410`), not there (`404`), not ready (`503`), or the
 /// rest (`502`).
-fn bridge_error(error: Error) -> BridgeError {
+fn bridge_error(error: PlaybackError) -> BridgeError {
+    match error {
+        PlaybackError::Restarted { epoch } => BridgeError::Restarted { epoch },
+        PlaybackError::TextNotReady { done_percent } => BridgeError::NotReady { done_percent },
+        PlaybackError::Refused(Refusal::Stopped) => BridgeError::Stopped,
+        // Its session ended: as gone for this token as an idled-out one.
+        PlaybackError::Refused(Refusal::Expired | Refusal::SignedOut | Refusal::NotYours) => {
+            BridgeError::Expired
+        }
+        PlaybackError::NotFound(_) => BridgeError::NotFound,
+        // The media file changed: asking again would only hear it again.
+        PlaybackError::Unavailable(message) => BridgeError::Unavailable(message),
+        other => BridgeError::Other(other.to_string()),
+    }
+}
+
+/// [`bridge_error`] of what a paired server answered (P8-04): its own
+/// error, said in the client protocol, as that would be told; else as its
+/// playback there ended.
+fn origin_bridge_error(error: OriginError) -> BridgeError {
+    if let Some(answered) = error.detail::<Error>() {
+        return wire_bridge_error(answered.clone());
+    }
+    match error.ended {
+        Some(OriginEnd::Stopped) => BridgeError::Stopped,
+        Some(OriginEnd::Expired | OriginEnd::Unauthenticated | OriginEnd::Offline) => {
+            BridgeError::Expired
+        }
+        None => BridgeError::Other(error.to_string()),
+    }
+}
+
+/// [`bridge_error`] of a paired server's error in the client protocol.
+fn wire_bridge_error(error: Error) -> BridgeError {
     match error {
         Error::PlaybackRestarted { epoch } => BridgeError::Restarted { epoch },
         Error::SubtitleNotReady { done_percent } => BridgeError::NotReady { done_percent },

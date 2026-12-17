@@ -119,7 +119,8 @@
       "session",
       "telemetry",
       "traced",
-      "uplink"
+      "uplink",
+      "vod"
     ],
     "alpn-client1": [
       "client",

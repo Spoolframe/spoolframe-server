@@ -117,6 +117,7 @@ mod tone_map;
 mod tracks;
 mod trust;
 mod uplink;
+mod vod_control;
 mod wan;
 mod watch;
 mod watch_events;

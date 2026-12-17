@@ -7962,6 +7962,55 @@ mod replica {
             pair.stop().await;
         }
 
+        /// SA's refusal of a control passed on through SB reaches the
+        /// device as SA said it: its kind and its words, not SB's account
+        /// of it. SA did not end its playback, so neither does SB.
+        #[tokio::test]
+        async fn sa_s_refusal_of_a_control_through_sb_reaches_the_device_unchanged() {
+            let pair = Pair::start("fed-media-proxy-refused").await;
+            shared(&pair).await;
+            let device = pair.sb.client().await;
+            let hello = spoolframe_protocol::Hello {
+                protocol_version: spoolframe_protocol::PROTOCOL_VERSION,
+                client_name: "test".into(),
+                client_version: "0".into(),
+                platform: spoolframe_types::Platform::Linux,
+                device_name: None,
+                capabilities: Some(mkv_capabilities()),
+                experimental: vec![FEDERATION.into()],
+                features: spoolframe_protocol::Feature::ChangeAudio.into(),
+                language: None,
+            };
+            let hello = device.call(None, Request::Hello(hello)).await;
+            assert!(
+                matches!(hello, Response::Ok(Reply::ServerInfo(_))),
+                "{hello:?}"
+            );
+            let bob = device.login("bob", "correct horse").await;
+            let handle = proxied(&pair, &device, &bob).await;
+            let refused = device
+                .call(
+                    Some(&bob),
+                    Request::ChangeAudio {
+                        handle,
+                        audio: 99,
+                        bitmap: Default::default(),
+                        position_ms: 1_000,
+                        display: None,
+                        onward_share: None,
+                    },
+                )
+                .await;
+            assert_eq!(
+                refused,
+                Response::Err(spoolframe_protocol::Error::InvalidInput {
+                    message: "the item has no audio track 99".into(),
+                })
+            );
+            assert_eq!(pair.sb.debug.list().open.len(), 1);
+            pair.stop().await;
+        }
+
         /// A device granted a token that could not reach SA with it plays
         /// the item through SB: one play, as SA counts it, not two on SB.
         #[tokio::test]

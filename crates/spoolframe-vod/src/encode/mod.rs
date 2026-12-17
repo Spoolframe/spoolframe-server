@@ -2545,7 +2545,8 @@ pub(crate) mod tests {
     /// a failure as before: no start again for ever.
     #[tokio::test]
     async fn a_progressive_gpu_decode_that_failed_mid_film_is_started_again_in_software() {
-        use spoolframe_protocol::{Error, MediaRead, PlaybackHandle, SessionId};
+        use crate::playback::{PlaybackError, Refusal};
+        use spoolframe_protocol::{MediaRead, PlaybackHandle, SessionId};
 
         // Each run writes its first bytes. On the GPU it then fails as
         // VA-API does at the 4:2:2 change; in software, after a while.
@@ -2581,7 +2582,7 @@ pub(crate) mod tests {
             "no output before it failed"
         );
         let answer = crate::reads::converted_range(&conversion, &read("h1"), &|| {}).await;
-        assert_eq!(answer.err(), Some(Error::PlaybackExpired));
+        assert_eq!(answer.err(), Some(PlaybackError::Refused(Refusal::Expired)));
 
         // The client's start again, at its position: in software.
         drop(conversion);
@@ -2595,7 +2596,7 @@ pub(crate) mod tests {
         job.progress().wait_for(|p| p.done.is_some()).await.unwrap();
         let answer = crate::reads::converted_range(&again, &read("h2"), &|| {}).await;
         assert!(
-            matches!(answer, Err(Error::PlaybackFailed { .. })),
+            matches!(answer, Err(PlaybackError::Failed(_))),
             "{:?}",
             answer.map(|(_, reply)| reply)
         );

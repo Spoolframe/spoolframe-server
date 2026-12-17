@@ -9,7 +9,6 @@
 // still in this crate and for tests/it, through these re-exports.
 
 // The kernel (step 10).
-use spoolframe_kernel::keyed_locks;
 pub use spoolframe_kernel::{
     admission, announce, clock, connected, connections, files, identity, link_stats, log_ring,
     media_sandbox, meter, principal, refusals, sealing, secrets, store, subtitle_site, tls, wan,

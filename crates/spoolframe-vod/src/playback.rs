@@ -806,39 +806,151 @@ pub struct Opened {
 /// `Arc`; what follows it holds a `Weak`, so dropping the playback still
 /// drops the origin's, which stops it there and ends its session.
 ///
-/// Its controls are still the client protocol's requests and replies
-/// (RFC-016 §3.6, stage one): the paired server is answered in its own
-/// words, which the device is told.
+/// Its controls are neutral (RFC-016 §3.6, stage two): commands in,
+/// what changed out. What the origin refuses comes back opaque
+/// ([`OriginError`]), so the handler that speaks the origin's protocol
+/// tells the device the origin's own words.
 #[async_trait::async_trait]
 pub trait RemoteOrigin: Send + Sync + std::fmt::Debug {
     /// The pair's row here.
     fn peer(&self) -> &str;
     /// The origin playback's revision, as its last answer said.
     fn revision(&self) -> u64;
-    /// `request`, a control of this server's playback, on the origin's:
-    /// its handle and revision the origin's, and the origin's answer.
-    async fn control_wire(
-        &self,
-        request: spoolframe_protocol::Request,
-    ) -> Result<spoolframe_protocol::Reply, spoolframe_protocol::Error>;
+    /// `command` on the origin's playback, and what it answered.
+    async fn control(&self, command: OriginCommand) -> Result<OriginChanged, OriginError>;
     /// The origin's manifest of `kind` for `variant`.
     async fn manifest(
         &self,
         kind: spoolframe_protocol::ManifestKind,
         variant: u32,
-    ) -> Result<String, spoolframe_protocol::Error>;
-    /// The origin's subtitle segment `n`.
-    async fn subtitle_segment(&self, n: u32) -> Result<Vec<u8>, spoolframe_protocol::Error>;
+    ) -> Result<String, OriginError>;
+    /// The origin's chunk of its external subtitle from `offset`, of
+    /// `version` if the reader has one.
+    async fn subtitle(
+        &self,
+        offset: u64,
+        version: Option<u64>,
+    ) -> Result<OriginSubtitle, OriginError>;
+    /// The origin's subtitle segment `n` (WebVTT).
+    async fn subtitle_segment(&self, n: u32) -> Result<Vec<u8>, OriginError>;
     /// `read` of this server's playback, from the origin's: its bytes to
     /// follow on.
-    async fn read(
-        &self,
-        read: &spoolframe_protocol::MediaRead,
-    ) -> Result<OriginRead, spoolframe_protocol::Error>;
+    async fn read(&self, read: &spoolframe_protocol::MediaRead) -> Result<OriginRead, OriginError>;
     /// The origin playback's events, from now. They hold no strong
     /// reference to the origin, and end once it is dropped here.
     fn events(&self) -> Box<dyn OriginEvents>;
 }
+
+/// A control of the origin's playback: what the device asked of this
+/// server's, with this server's share of its uplink in it.
+#[derive(Debug, Clone)]
+pub enum OriginCommand {
+    /// Its subtitle changed (`None`: off), planned again.
+    Subtitle {
+        subtitle: Option<u32>,
+        replan: OriginReplan,
+    },
+    /// Its audio track changed, planned again.
+    Audio { audio: u32, replan: OriginReplan },
+    /// Its quality changed, planned again.
+    Quality {
+        quality: Quality,
+        replan: OriginReplan,
+    },
+    /// Its conversion restarted at `position_ms`.
+    Seek { position_ms: u64 },
+    /// A progress report: what keeps the origin's session and playback
+    /// while the device is paused.
+    Progress { sequence: u64, position_ms: u64 },
+}
+
+/// What a re-plan on the origin is made with.
+#[derive(Debug, Clone)]
+pub struct OriginReplan {
+    pub bitmap: spoolframe_protocol::BitmapSubtitles,
+    pub position_ms: u64,
+    pub display: Option<DisplayCapabilities>,
+    /// This server's share of its uplink for the play on to the device
+    /// (PX-46), as it is now: the origin plans within it as well.
+    pub onward_share: Option<u64>,
+}
+
+/// What the origin answered a control with.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OriginChanged {
+    /// Planned again. The origin's `wan` and `seen_path` are of this
+    /// server's link to it, which the device is never told: not kept.
+    Changed {
+        plan: PlaybackPlan,
+        size: u64,
+        epoch: u32,
+    },
+    /// Its conversion restarted at a seek: its epoch now.
+    Seeked { epoch: u32 },
+    /// Taken, and nothing to tell.
+    Done,
+}
+
+/// A chunk of the origin's external subtitle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OriginSubtitle {
+    pub format: SubtitleFormat,
+    pub bytes: Vec<u8>,
+    pub total: u64,
+    pub version: u64,
+}
+
+/// How the origin's playback is gone, when its answer says it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OriginEnd {
+    /// Unknown there, or idled out.
+    Expired,
+    /// Stopped there: not to be started again.
+    Stopped,
+    /// Its session there ended.
+    Unauthenticated,
+    /// The origin cannot be reached.
+    Offline,
+}
+
+/// The origin refused or failed. `ended` is all this server decides on (a
+/// gone origin ends the playback here too); what the device is told is
+/// the origin's own answer, carried opaque for the handler that speaks
+/// the origin's protocol: it may be any of that protocol's errors, with
+/// their fields and words, and a neutral enum would lose some.
+#[derive(Debug, Clone)]
+pub struct OriginError {
+    pub ended: Option<OriginEnd>,
+    detail: Arc<dyn std::any::Any + Send + Sync>,
+    shown: String,
+}
+
+impl OriginError {
+    /// The origin's answer `detail`, gone as `ended` says.
+    pub fn new<E>(ended: Option<OriginEnd>, detail: E) -> Self
+    where
+        E: std::any::Any + Send + Sync + std::fmt::Display,
+    {
+        Self {
+            ended,
+            shown: detail.to_string(),
+            detail: Arc::new(detail),
+        }
+    }
+
+    /// The origin's answer, if it is an `E`.
+    pub fn detail<E: std::any::Any>(&self) -> Option<&E> {
+        self.detail.downcast_ref()
+    }
+}
+
+impl std::fmt::Display for OriginError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.shown)
+    }
+}
+
+impl std::error::Error for OriginError {}
 
 /// A read the origin answered: its bytes follow on `stream`.
 pub struct OriginRead {
@@ -914,6 +1026,56 @@ pub enum Refusal {
     Stopped,
     /// Its session ended (B-10): the client must sign in again.
     SignedOut,
+}
+
+/// Why a playback, or a read of it, could not be served (RFC-016 step
+/// 22): said in no protocol's words, so each handler tells it in its
+/// own. The texts are the ones client/1 tells, so a log line reads the
+/// same whichever names it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PlaybackError {
+    /// The handle is gone, or not the asker's.
+    #[error("{}", refused_text(*.0))]
+    Refused(Refusal),
+    /// A progress report older than one kept.
+    #[error("progress belongs to an older playback or sequence")]
+    StaleProgress,
+    /// The conversion was replaced at a seek: its epoch now.
+    #[error("the playback restarted at a seek (epoch {epoch})")]
+    Restarted { epoch: u32 },
+    /// The conversion failed; why, for the client.
+    #[error("the conversion failed: {0}")]
+    Failed(String),
+    /// Not in this playback: what.
+    #[error("{0} not found")]
+    NotFound(String),
+    /// What the read needs cannot be had now; why, for the client.
+    #[error("unavailable: {0}")]
+    Unavailable(String),
+    /// No conversion slot free.
+    #[error("the server is busy converting; try again later")]
+    Busy,
+    /// The subtitle is still being read as text.
+    #[error("the subtitle is still being read ({done_percent}% done)")]
+    TextNotReady { done_percent: u8 },
+    /// A failure the client cannot act on, logged where it happened.
+    #[error("internal server error")]
+    Internal,
+}
+
+impl From<Refusal> for PlaybackError {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refused(refusal)
+    }
+}
+
+/// A refusal, as client/1 words it.
+fn refused_text(refusal: Refusal) -> &'static str {
+    match refusal {
+        Refusal::Expired => "the playback has expired; start it again",
+        Refusal::Stopped => "the playback was stopped on the server",
+        Refusal::SignedOut | Refusal::NotYours => "not authenticated",
+    }
 }
 
 /// How a client uses a handle.
@@ -1361,17 +1523,9 @@ impl Playbacks {
     }
 
     /// Why `handle`, which is not open, cannot be used: an admin stopped
-    /// it, its session ended, or it is unknown or idled out.
-    /// What a client using `handle`, which has ended, is told.
-    pub fn gone_error(&self, handle: &str) -> spoolframe_protocol::Error {
-        match self.gone(handle) {
-            Refusal::Stopped => spoolframe_protocol::Error::PlaybackStopped,
-            Refusal::SignedOut => spoolframe_protocol::Error::Unauthenticated,
-            _ => spoolframe_protocol::Error::PlaybackExpired,
-        }
-    }
-
-    fn gone(&self, handle: &str) -> Refusal {
+    /// it, its session ended, or it is unknown or idled out. What a
+    /// client using it is told, in its protocol's words.
+    pub fn gone(&self, handle: &str) -> Refusal {
         let mut let_go = self.let_go.lock();
         let now = self.clock.now();
         let_go.retain(|_, (at, _)| now.saturating_duration_since(*at) < self.idle);
@@ -1753,14 +1907,14 @@ impl Playbacks {
         &self,
         handle: &PlaybackHandle,
         sequence: u64,
-    ) -> Result<(), spoolframe_protocol::Error> {
+    ) -> Result<(), PlaybackError> {
         let handles = self.lock();
         let Some(playback) = handles.get(&handle.0) else {
             drop(handles);
-            return Err(self.gone_error(&handle.0));
+            return Err(self.gone(&handle.0).into());
         };
         if playback.progress_superseded || sequence <= playback.progress_sequence {
-            return Err(spoolframe_protocol::Error::StaleProgress);
+            return Err(PlaybackError::StaleProgress);
         }
         Ok(())
     }
@@ -2930,7 +3084,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             p.check_progress(&h, 1).unwrap_err(),
-            spoolframe_protocol::Error::Unauthenticated
+            PlaybackError::Refused(Refusal::SignedOut)
         );
         assert!(
             p.use_handle(&other, &SessionId("other".into()), "laptop", Using::Plays)
@@ -2955,7 +3109,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             p.check_progress(&h, 1).unwrap_err(),
-            spoolframe_protocol::Error::PlaybackStopped
+            PlaybackError::Refused(Refusal::Stopped)
         );
         // Any other gone handle is still merely expired.
         assert_eq!(

@@ -64,9 +64,8 @@ pub enum DownloadError {
     #[error(transparent)]
     Store(#[from] StoreError),
     /// A subtitle's text could not be had, as the range reads refuse it.
-    /// Wire-typed until the reads' errors are neutral (RFC-016 step 22).
-    #[error("{0:?}")]
-    Read(spoolframe_protocol::Error),
+    #[error(transparent)]
+    Read(crate::playback::PlaybackError),
 }
 
 impl crate::traced::Outcome for DownloadError {
