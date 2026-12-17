@@ -72,7 +72,7 @@ impl CatalogService<'_> {
     /// this server's own, for a client that names them, and what the
     /// paired servers share.
     pub async fn libraries(&self, caller: &Caller) -> Result<Vec<Library>, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "libraries", async {
             let mut libraries = self.services.catalog.libraries().await?;
             // P9-12: the meta libraries, each with its sources this
             // person may see, for a client that names them.
@@ -99,7 +99,7 @@ impl CatalogService<'_> {
         sort: Option<spoolframe_types::ItemSort>,
         filter: Option<ItemFilter>,
     ) -> Result<ItemsPage, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "items", async {
             let catalog = &self.services.catalog;
             let principal = caller.principal();
             let federation = self.federation(caller);
@@ -189,7 +189,7 @@ impl CatalogService<'_> {
         library: LibraryId,
         scope: Option<MetaScope>,
     ) -> Result<ItemFilterValues, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "item_filter_values", async {
             let federation = self.federation(caller);
             let metrics = &self.services.metrics;
             let mut library = metrics
@@ -237,7 +237,7 @@ impl CatalogService<'_> {
         mode: NextMode,
         specials: bool,
     ) -> Result<Option<Item>, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "next_episode", async {
             if item.kind() != MediaKind::Episode {
                 return Err(CatalogServiceError::Invalid(format!(
                     "{item} is not an episode"
@@ -261,7 +261,7 @@ impl CatalogService<'_> {
         caller: &Caller,
         show: MediaId,
     ) -> Result<Option<Item>, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "show_next", async {
             not_a_show(&show)?;
             let principal = caller.principal();
             let next = self.services.watch.show_next(principal, &show).await?;
@@ -276,7 +276,7 @@ impl CatalogService<'_> {
         caller: &Caller,
         show: MediaId,
     ) -> Result<EpisodeOrder, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "episode_order", async {
             not_a_show(&show)?;
             Ok(self
                 .services
@@ -294,7 +294,7 @@ impl CatalogService<'_> {
         caller: &Caller,
         show: MediaId,
     ) -> Result<ShowEpisodes, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "show_episodes", async {
             not_a_show(&show)?;
             let principal = caller.principal();
             let ((mut episodes, plex), order) = futures_util::future::try_join(
@@ -356,7 +356,7 @@ impl CatalogService<'_> {
         id: MediaId,
         on_found: impl FnOnce(&Item),
     ) -> Result<ItemDetails, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "item", async {
             let catalog = &self.services.catalog;
             let principal = caller.principal();
             let actor = self.actor(caller);
@@ -455,7 +455,7 @@ impl CatalogService<'_> {
         offset: u32,
         limit: u32,
     ) -> Result<ItemsPage, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "person_items", async {
             // A person is in few items: the catalog lists them all,
             // and the page is cut here.
             let all = self.services.catalog.person_items(&person).await?;
@@ -478,7 +478,7 @@ impl CatalogService<'_> {
         caller: &Caller,
         mut search: SearchRequest,
     ) -> Result<Searched, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "search", async {
             let catalog = &self.services.catalog;
             let principal = caller.principal();
             search.limit = search.limit.min(MAX_PAGE);
@@ -676,7 +676,7 @@ pub(crate) async fn set_episode_order(
     show: MediaId,
     order: EpisodeOrder,
 ) -> Result<(), CatalogServiceError> {
-    scoped(caller, async {
+    scoped(caller, "set_episode_order", async {
         not_a_show(&show)?;
         if order == EpisodeOrder::Unknown {
             return Err(CatalogServiceError::Invalid("unknown episode order".into()));

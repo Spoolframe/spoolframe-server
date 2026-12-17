@@ -17,7 +17,7 @@ impl CatalogService<'_> {
         &self,
         caller: &Caller,
     ) -> Result<(Vec<PlaylistSummary>, Vec<PinNote>), CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "list_playlists", async {
             Ok(self.services.playlists.list(&self.actor(caller)).await?)
         })
         .await
@@ -31,7 +31,7 @@ impl CatalogService<'_> {
         offset: u32,
         limit: u32,
     ) -> Result<PlaylistPage, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "playlist", async {
             Ok(self
                 .services
                 .playlists
@@ -48,7 +48,7 @@ impl CatalogService<'_> {
         kinds: spoolframe_protocol::playlists::Kinds,
         visibility: spoolframe_protocol::playlists::Visibility,
     ) -> Result<PlaylistSummary, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "create_playlist", async {
             Ok(self
                 .services
                 .playlists
@@ -64,7 +64,7 @@ impl CatalogService<'_> {
         id: &str,
         update: PlaylistUpdate,
     ) -> Result<PlaylistSummary, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "update_playlist", async {
             Ok(self
                 .services
                 .playlists
@@ -83,7 +83,7 @@ impl CatalogService<'_> {
         revision: u64,
         edits: Vec<PlaylistEdit>,
     ) -> Result<(u64, Vec<EntryId>), CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "edit_playlist", async {
             Ok(self
                 .services
                 .playlists
@@ -98,7 +98,7 @@ impl CatalogService<'_> {
         caller: &Caller,
         id: &str,
     ) -> Result<PlaylistSummary, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "remove_playlist_art", async {
             Ok(self
                 .services
                 .playlists
@@ -113,7 +113,7 @@ impl CatalogService<'_> {
         caller: &Caller,
         id: &str,
     ) -> Result<(), CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "delete_playlist", async {
             Ok(self
                 .services
                 .playlists
@@ -129,7 +129,7 @@ impl CatalogService<'_> {
         id: &str,
         position: u32,
     ) -> Result<(), CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "pin_playlist", async {
             Ok(self
                 .services
                 .playlists
@@ -144,7 +144,7 @@ impl CatalogService<'_> {
         caller: &Caller,
         id: &str,
     ) -> Result<(), CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "unpin_playlist", async {
             Ok(self
                 .services
                 .playlists
@@ -163,7 +163,7 @@ impl CatalogService<'_> {
         from: Option<EntryId>,
         settings: PlaySettings,
     ) -> Result<Option<PlaylistNext>, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "play_playlist", async {
             Ok(self
                 .services
                 .playlists
@@ -180,7 +180,7 @@ impl CatalogService<'_> {
         id: &str,
         after: EntryId,
     ) -> Result<Option<PlaylistNext>, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "next_in_playlist", async {
             Ok(self
                 .services
                 .playlists
@@ -196,7 +196,7 @@ impl CatalogService<'_> {
         id: &str,
         limit: u32,
     ) -> Result<Vec<PlaylistEntry>, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "upcoming_in_playlist", async {
             Ok(self
                 .services
                 .playlists
@@ -212,7 +212,7 @@ impl CatalogService<'_> {
         id: &str,
         settings: PlaySettings,
     ) -> Result<(), CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "set_playlist_settings", async {
             Ok(self
                 .services
                 .playlists
@@ -229,7 +229,7 @@ impl CatalogService<'_> {
         caller: &Caller,
         dry_run: bool,
     ) -> Result<PlexImport, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "import_plex_playlists", async {
             let user = caller
                 .who
                 .local()
@@ -252,7 +252,7 @@ impl CatalogService<'_> {
     }
 
     pub async fn dismiss_pin_notes(&self, caller: &Caller) -> Result<(), CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "dismiss_pin_notes", async {
             Ok(self
                 .services
                 .playlists
@@ -268,7 +268,7 @@ impl CatalogService<'_> {
         caller: &Caller,
         items: &[MediaId],
     ) -> Result<PlaylistSummary, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "like", async {
             Ok(self
                 .services
                 .playlists
@@ -283,7 +283,7 @@ impl CatalogService<'_> {
         caller: &Caller,
         items: &[MediaId],
     ) -> Result<PlaylistSummary, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "unlike", async {
             Ok(self
                 .services
                 .playlists
@@ -303,7 +303,7 @@ impl CatalogService<'_> {
         offset: u32,
         limit: u32,
     ) -> Result<ShareCandidatePage, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "share_candidates", async {
             Ok(self
                 .services
                 .playlists
@@ -319,7 +319,7 @@ impl CatalogService<'_> {
         caller: &Caller,
         limit: u32,
     ) -> Result<Vec<spoolframe_protocol::recently_played::RecentCard>, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "recently_played_row", async {
             Ok(self
                 .services
                 .playlists

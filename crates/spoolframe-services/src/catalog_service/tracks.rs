@@ -20,7 +20,7 @@ impl CatalogService<'_> {
         caller: &Caller,
         id: MediaId,
     ) -> Result<MediaTracks, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "tracks", async {
             let media = self.services.media();
             let (_, descriptor) = media.describe(&id).await?;
             Ok(media.item_tracks(&id, &descriptor, &caller.who).await?)
@@ -36,7 +36,7 @@ impl CatalogService<'_> {
         id: MediaId,
         language: Option<String>,
     ) -> Result<SubtitleSearch, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "search_subtitles", async {
             if let Some(federation) = self.origin_of(caller, &id) {
                 return federation
                     .search_subtitles_of(&caller.who, &id, language.as_deref())
@@ -60,7 +60,7 @@ impl CatalogService<'_> {
         id: MediaId,
         result: String,
     ) -> Result<SubtitleDownloaded, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "download_subtitle", async {
             if let Some(federation) = self.origin_of(caller, &id) {
                 return federation
                     .download_subtitle_of(&caller.who, &id, &result)
@@ -88,7 +88,7 @@ impl CatalogService<'_> {
         id: MediaId,
         download: String,
     ) -> Result<(), CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "remove_subtitle_download", async {
             if let Some(federation) = self.origin_of(caller, &id) {
                 return federation
                     .remove_subtitle_download_of(&caller.who, &id, &download)
@@ -111,7 +111,7 @@ impl CatalogService<'_> {
         id: MediaId,
         track: u32,
     ) -> Result<SubtitleTiming, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "sync_subtitle", async {
             let track = self.subtitle_track(&id, track).await?;
             Ok(self.services.subtitle_timings.sync(track).await?)
         })
@@ -125,7 +125,7 @@ impl CatalogService<'_> {
         id: MediaId,
         track: u32,
     ) -> Result<SubtitleTiming, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "use_original_subtitle_timing", async {
             let track = self.subtitle_track(&id, track).await?;
             Ok(self.services.subtitle_timings.use_original(track).await?)
         })
@@ -140,7 +140,7 @@ impl CatalogService<'_> {
         track: u32,
         offset_ms: i64,
     ) -> Result<SubtitleTiming, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "set_subtitle_offset", async {
             let track = self.subtitle_track(&id, track).await?;
             let who = &caller.who;
             Ok(self
@@ -162,7 +162,7 @@ impl CatalogService<'_> {
         &self,
         caller: &Caller,
     ) -> Result<TrackPreferencesInfo, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "track_preferences", async {
             let preferences = self
                 .services
                 .auth
@@ -189,7 +189,7 @@ impl CatalogService<'_> {
         caller: &Caller,
         preferences: &TrackPreferences,
     ) -> Result<(), CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "set_track_preferences", async {
             Ok(self
                 .services
                 .auth
@@ -208,7 +208,7 @@ impl CatalogService<'_> {
         id: MediaId,
         selection: Selection,
     ) -> Result<(), CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "set_track_override", async {
             let media = self.services.media();
             let (_, descriptor) = media.describe(&id).await?;
             let override_ = TrackOverride::from_selection(&descriptor.tracks(), selection);
@@ -228,7 +228,7 @@ impl CatalogService<'_> {
         caller: &Caller,
         id: MediaId,
     ) -> Result<(), CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "clear_track_override", async {
             let scope = self.services.media().override_scope(&id).await?;
             Ok(self
                 .services

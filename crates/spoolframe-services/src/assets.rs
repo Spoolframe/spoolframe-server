@@ -43,6 +43,21 @@ pub enum AssetError {
     NoPreviews,
 }
 
+impl crate::traced::Outcome for AssetError {
+    fn outcome(&self) -> &'static str {
+        match self {
+            Self::NotFound(_) => "not_found",
+            Self::Catalog(_) => "catalog",
+            Self::BadSize(_) => "bad_size",
+            Self::Artwork(_) => "artwork",
+            Self::Playlists(_) => "playlists",
+            Self::ImageTooLarge => "image_too_large",
+            Self::PreviewsNotReady { .. } => "previews_not_ready",
+            Self::NoPreviews => "no_previews",
+        }
+    }
+}
+
 /// Pictures, as the use cases serve them.
 pub struct Assets<'a> {
     services: &'a Services,
@@ -64,47 +79,50 @@ impl Assets<'_> {
         caller: &Caller,
         request: ArtworkRequest,
     ) -> Result<Artwork, AssetError> {
-        // A mosaic's parts are inside its id: one of a paired server's
-        // posters is that server's image as much as its own id is.
-        let federated = spoolframe_protocol::federation::names_federated(&request)
-            || matches!(
+        crate::traced::call("assets", "artwork", async move {
+            // A mosaic's parts are inside its id: one of a paired server's
+            // posters is that server's image as much as its own id is.
+            let federated = spoolframe_protocol::federation::names_federated(&request)
+                || matches!(
+                    crate::covers::local(&request.id),
+                    Some(crate::covers::Local::Mosaic(parts)) if parts.iter().any(|p| p.remote().is_some())
+                );
+            let who = &caller.who;
+            // A paired server's image only for who is shown its items: not a
+            // portable account (`federation_for`).
+            if federated && !caller.negotiated.federated {
+                return Err(AssetError::NotFound("a paired server's item".into()));
+            }
+            // An uploaded cover (PX-53) is a user's photo: only for who sees a
+            // playlist that has it.
+            if matches!(
                 crate::covers::local(&request.id),
-                Some(crate::covers::Local::Mosaic(parts)) if parts.iter().any(|p| p.remote().is_some())
-            );
-        let who = &caller.who;
-        // A paired server's image only for who is shown its items: not a
-        // portable account (`federation_for`).
-        if federated && !caller.negotiated.federated {
-            return Err(AssetError::NotFound("a paired server's item".into()));
-        }
-        // An uploaded cover (PX-53) is a user's photo: only for who sees a
-        // playlist that has it.
-        if matches!(
-            crate::covers::local(&request.id),
-            Some(crate::covers::Local::Cover(_))
-        ) && !self
-            .services
-            .playlists
-            .sees_art(&who.actor(), &request.id)
-            .await?
-        {
-            return Err(AssetError::NotFound(request.id.to_string()));
-        }
-        // P9-12: a hidden source's image is not served to them, nor its
-        // film's preview sheets.
-        let hidden = caller.hidden.clone();
-        if request.id.namespace() == Namespace::Preview {
-            return crate::catalog::scope::within_shared(
+                Some(crate::covers::Local::Cover(_))
+            ) && !self
+                .services
+                .playlists
+                .sees_art(&who.actor(), &request.id)
+                .await?
+            {
+                return Err(AssetError::NotFound(request.id.to_string()));
+            }
+            // P9-12: a hidden source's image is not served to them, nor its
+            // film's preview sheets.
+            let hidden = caller.hidden.clone();
+            if request.id.namespace() == Namespace::Preview {
+                return crate::catalog::scope::within_shared(
+                    hidden,
+                    self.preview_sheet(&request.id, request.size),
+                )
+                .await;
+            }
+            Ok(crate::catalog::scope::within_shared(
                 hidden,
-                self.preview_sheet(&request.id, request.size),
+                self.services.artwork.get(&request.id, request.size),
             )
-            .await;
-        }
-        Ok(crate::catalog::scope::within_shared(
-            hidden,
-            self.services.artwork.get(&request.id, request.size),
-        )
-        .await?)
+            .await?)
+        })
+        .await
     }
 
     /// What is known of the faces in backdrop `id` (PX-64), for a caller
@@ -156,13 +174,16 @@ impl Assets<'_> {
         &self,
         id: &MediaId,
     ) -> Result<spoolframe_protocol::Previews, AssetError> {
-        match self.services.previews.state(id).await? {
-            PreviewState::Ready { key, meta } => Ok(previews::reply(&key, &meta)),
-            PreviewState::Making { done_percent } => {
-                Err(AssetError::PreviewsNotReady { done_percent })
+        crate::traced::call("assets", "previews", async move {
+            match self.services.previews.state(id).await? {
+                PreviewState::Ready { key, meta } => Ok(previews::reply(&key, &meta)),
+                PreviewState::Making { done_percent } => {
+                    Err(AssetError::PreviewsNotReady { done_percent })
+                }
+                PreviewState::None => Err(AssetError::NoPreviews),
             }
-            PreviewState::None => Err(AssetError::NoPreviews),
-        }
+        })
+        .await
     }
 
     /// The first phase of setting playlist `id`'s cover (PX-53): who may,
@@ -177,7 +198,10 @@ impl Assets<'_> {
         id: &str,
         length: u64,
     ) -> Result<ArtUpload, AssetError> {
-        ArtUpload::begin(&self.services.playlists, caller, id, length).await
+        crate::traced::call("assets", "begin_art_upload", async move {
+            ArtUpload::begin(&self.services.playlists, caller, id, length).await
+        })
+        .await
     }
 }
 
@@ -218,7 +242,10 @@ impl ArtUpload {
     /// `bytes`, the picture read, decoded and kept as the cover: the
     /// playlist as it is now. The turn is given back after.
     pub async fn finish(self, bytes: &[u8]) -> Result<PlaylistSummary, AssetError> {
-        Ok(self.playlists.set_art(&self.actor, &self.id, bytes).await?)
+        crate::traced::call("assets", "finish_art_upload", async move {
+            Ok(self.playlists.set_art(&self.actor, &self.id, bytes).await?)
+        })
+        .await
     }
 }
 

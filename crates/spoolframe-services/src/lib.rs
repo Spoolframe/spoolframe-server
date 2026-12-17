@@ -44,4 +44,5 @@ pub mod operations;
 pub mod playback_debug;
 pub mod services;
 pub mod telemetry;
+mod traced;
 pub mod uplink;

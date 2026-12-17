@@ -69,6 +69,15 @@ impl Pool {
         !matches!(self, Self::SignedIn)
     }
 
+    /// Its name, as a span records it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SignedIn => "signed_in",
+            Self::SignIn => "sign_in",
+            Self::Device => "device",
+        }
+    }
+
     fn index(self) -> usize {
         match self {
             Self::SignedIn => 0,
@@ -124,6 +133,19 @@ pub enum Refusal {
     Invalid,
     /// Its pool, or its owners' shares of it, have no room.
     Full,
+}
+
+impl Refusal {
+    /// Its name, as a span records it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Conflict => "conflict",
+            Self::Restarted => "restarted",
+            Self::Expired => "expired",
+            Self::Invalid => "invalid",
+            Self::Full => "full",
+        }
+    }
 }
 
 /// Who an operation is counted against: the endpoint it came from, and
@@ -336,8 +358,41 @@ impl<O: Clone + Send + Sync + 'static> Operations<O> {
     }
 
     /// Admit `operation` for `owner`, in its class's pool, reserving what
-    /// its class does for its outcome.
+    /// its class does for its outcome. In an `operation` span, whose
+    /// outcome is `begun`, `joined` (one begun before, running or done) or
+    /// the refusal: never the endpoint, user or id.
+    #[tracing::instrument(
+        name = "operation",
+        level = "debug",
+        skip_all,
+        fields(
+            protocol = self.protocol,
+            call = "begin",
+            pool = class.pool.as_str(),
+            outcome = tracing::field::Empty,
+        )
+    )]
     pub fn begin(
+        &self,
+        owner: Owner<'_>,
+        instance: &str,
+        operation: OperationId<'_>,
+        fingerprint: [u8; 32],
+        class: Class,
+        now: u64,
+    ) -> Result<Invocation<O>, Refusal> {
+        let begun = self.admit(owner, instance, operation, fingerprint, class, now);
+        let outcome = match &begun {
+            Ok(invocation) if invocation.execute.is_some() => "begun",
+            Ok(_) => "joined",
+            Err(refusal) => refusal.as_str(),
+        };
+        tracing::Span::current().record("outcome", outcome);
+        begun
+    }
+
+    /// [`Operations::begin`], in its span.
+    fn admit(
         &self,
         owner: Owner<'_>,
         instance: &str,
@@ -419,7 +474,19 @@ impl<O: Clone + Send + Sync + 'static> Operations<O> {
     /// The outcome of `ticket`'s operation is `completion`, at `now`. It
     /// is kept at its own size, which may be more than was reserved for
     /// it, up to [`MAX_OUTCOME`], while the pool and its owners' shares
-    /// still have room for that; otherwise it is not kept.
+    /// still have room for that; otherwise it is not kept. In an
+    /// `operation` span, whose outcome is `kept`, `dropped` or `expired`.
+    #[tracing::instrument(
+        name = "operation",
+        level = "debug",
+        skip_all,
+        fields(
+            protocol = self.protocol,
+            call = "finish",
+            pool = ticket.pool.as_str(),
+            outcome = tracing::field::Empty,
+        )
+    )]
     pub fn finish(&self, ticket: Ticket<O>, completion: Completion<O>, now: u64) {
         let Ticket {
             pool,
@@ -430,6 +497,8 @@ impl<O: Clone + Send + Sync + 'static> Operations<O> {
         let ledger = self.budgets.ledger(pool);
         let key = self.key(&endpoint, &id);
         let mut charges = ledger.charges.lock();
+        // Expired and pruned while it ran: nothing to keep it in.
+        let expired = !charges.contains_key(&key);
         let dropped = match charges.get_mut(&key) {
             None => false,
             Some(charge) => match charge.kept_ms.or(ledger.kept_ms) {
@@ -457,6 +526,12 @@ impl<O: Clone + Send + Sync + 'static> Operations<O> {
         if dropped {
             charges.remove(&key);
         }
+        let outcome = match (expired, dropped) {
+            (true, _) => "expired",
+            (false, true) => "dropped",
+            (false, false) => "kept",
+        };
+        tracing::Span::current().record("outcome", outcome);
         send.send_replace(Some(completion.outcome));
     }
 }

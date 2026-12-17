@@ -297,7 +297,25 @@ impl Federation {
     /// as SA says now for one still being made, else as SA last said. One
     /// no longer available says so; one SA no longer has is gone. Ids that
     /// are not such downloads of `who`'s are left out of both.
+    /// In a `federation download` span, which names no pair (the ids may
+    /// be of several) and never the user.
+    #[tracing::instrument(
+        name = "federation download",
+        skip_all,
+        fields(request = "statuses", outcome = tracing::field::Empty)
+    )]
     pub async fn download_statuses(
+        &self,
+        who: &Who,
+        ids: &[String],
+    ) -> Result<RemoteStatuses, ProxyError> {
+        let statuses = self.remote_statuses(who, ids).await;
+        super::record_outcome(&statuses, ProxyError::kind);
+        statuses
+    }
+
+    /// [`Federation::download_statuses`], in its span.
+    async fn remote_statuses(
         &self,
         who: &Who,
         ids: &[String],
@@ -364,8 +382,21 @@ impl Federation {
     /// Cancel `who`'s download `id` of a paired server's item, as the
     /// device does once it has the file: SA is told, and lets its file go
     /// and its tokens for it end; the record here goes, told or not.
-    /// Whether it was such a download of `who`'s.
+    /// Whether it was such a download of `who`'s. In a `federation
+    /// download` span, which never names the user.
+    #[tracing::instrument(
+        name = "federation download",
+        skip_all,
+        fields(request = "cancel", outcome = tracing::field::Empty)
+    )]
     pub async fn cancel_download(&self, who: &Who, id: &str) -> Result<bool, ProxyError> {
+        let cancelled = self.cancel_remote_download(who, id).await;
+        super::record_outcome(&cancelled, ProxyError::kind);
+        cancelled
+    }
+
+    /// [`Federation::cancel_download`], in its span.
+    async fn cancel_remote_download(&self, who: &Who, id: &str) -> Result<bool, ProxyError> {
         let principal = who.principal().to_string();
         let Some(row) = self
             .store()

@@ -18,7 +18,7 @@ impl CatalogService<'_> {
         caller: &Caller,
         target: &FlushTarget,
     ) -> Result<(), CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "flush", async {
             let Some(live) = &self.services.live else {
                 return Err(CatalogServiceError::NotSetUp);
             };

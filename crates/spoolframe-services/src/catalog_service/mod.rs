@@ -98,6 +98,33 @@ pub enum CatalogServiceError {
     Remote(spoolframe_protocol::Error),
 }
 
+impl crate::traced::Outcome for CatalogServiceError {
+    fn outcome(&self) -> &'static str {
+        match self {
+            Self::Invalid(_) => "invalid",
+            Self::NotFound(_) => "not_found",
+            Self::Unsupported(_) => "unsupported",
+            Self::NotSetUp => "not_set_up",
+            Self::AdminRequired => "admin_required",
+            Self::NotForPortableUsers => "not_for_portable_users",
+            Self::RateLimited(_) => "rate_limited",
+            Self::Unavailable(_) => "unavailable",
+            Self::Catalog(_) => "catalog",
+            Self::FlushLookup(_) => "flush_lookup",
+            Self::Watch(_) => "watch",
+            Self::Playlists(_) => "playlists",
+            Self::Store(_) => "store",
+            Self::Media(_) => "media",
+            Self::SubtitleDownload(_) => "subtitle_download",
+            Self::Timing(_) => "timing",
+            Self::PlayFrom(_) => "play_from",
+            Self::ServerRow(_) => "server_row",
+            Self::PlexImport(_) => "plex_import",
+            Self::Remote(_) => "remote",
+        }
+    }
+}
+
 /// The catalog's requests, as the use cases serve them.
 pub struct CatalogService<'a> {
     services: &'a Services,
@@ -110,13 +137,21 @@ impl Services {
     }
 }
 
-/// `f`, served the catalog without what is hidden from `caller`.
-///
-/// Boxed here, as it is made: a request's handler awaits one of these per
-/// arm, and an unoptimized build gives each arm's future its own stack
-/// slot in the handler's poll, which inline bodies would overflow.
-fn scoped<'a, F: Future + 'a>(caller: &Caller, f: F) -> impl Future<Output = F::Output> + 'a {
-    crate::catalog::scope::within_shared(caller.hidden.clone(), Box::pin(f))
+/// `f`, the catalog service's `call`, served the catalog without what is
+/// hidden from `caller`, in its span ([`crate::traced::call`], which also
+/// boxes it).
+fn scoped<'a, T, F>(
+    caller: &Caller,
+    call: &'static str,
+    f: F,
+) -> impl Future<Output = Result<T, CatalogServiceError>> + 'a
+where
+    F: Future<Output = Result<T, CatalogServiceError>> + 'a,
+{
+    crate::catalog::scope::within_shared(
+        caller.hidden.clone(),
+        crate::traced::call("catalog", call, f),
+    )
 }
 
 impl CatalogService<'_> {

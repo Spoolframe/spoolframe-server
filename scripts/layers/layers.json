@@ -117,6 +117,7 @@
       "playback_debug",
       "services",
       "telemetry",
+      "traced",
       "uplink"
     ],
     "alpn-client1": [

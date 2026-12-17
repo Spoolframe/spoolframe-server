@@ -69,6 +69,25 @@ pub enum DownloadError {
     Read(spoolframe_protocol::Error),
 }
 
+impl crate::traced::Outcome for DownloadError {
+    fn outcome(&self) -> &'static str {
+        match self {
+            Self::Invalid(_) => "invalid",
+            Self::NotOffered(_) => "not_offered",
+            Self::NoSuchDownload => "no_such_download",
+            Self::Unavailable(_) => "unavailable",
+            Self::Media(_) => "media",
+            Self::Catalog(_) => "catalog",
+            Self::Downloads(_) => "downloads",
+            Self::Proxy(_) => "proxy",
+            Self::Playlists(_) => "playlists",
+            Self::Watch(_) => "watch",
+            Self::Store(_) => "store",
+            Self::Read(_) => "read",
+        }
+    }
+}
+
 /// The class a device of `platform` downloads for (PX-38), if its
 /// platform has downloads.
 pub fn offered(platform: Platform) -> Result<DeviceClass, DownloadError> {
@@ -121,14 +140,17 @@ impl Download<'_> {
         id: &MediaId,
         device: Option<&DownloadDevice>,
     ) -> Result<DownloadOptionsInfo, DownloadError> {
-        if let Some(federation) = origin_of(self.federation(caller), id) {
-            downloadable(id)?;
-            self.services.catalog.item(id).await?;
-            return Ok(federation
-                .download_options(&caller.who, id, device_of(caller))
-                .await?);
-        }
-        self.local_options(caller, id, device).await
+        crate::traced::call("download", "options", async move {
+            if let Some(federation) = origin_of(self.federation(caller), id) {
+                downloadable(id)?;
+                self.services.catalog.item(id).await?;
+                return Ok(federation
+                    .download_options(&caller.who, id, device_of(caller))
+                    .await?);
+            }
+            self.local_options(caller, id, device).await
+        })
+        .await
     }
 
     /// [`Self::options`] of this server's own item.
@@ -227,14 +249,17 @@ impl Download<'_> {
         tracks: DownloadTracks,
         device: Option<&DownloadDevice>,
     ) -> Result<DownloadInfo, DownloadError> {
-        if let Some(federation) = origin_of(self.federation(caller), id) {
-            downloadable(id)?;
-            self.services.catalog.item(id).await?;
-            return Ok(federation
-                .prepare_download(&caller.who, id, source, tracks, device_of(caller))
-                .await?);
-        }
-        self.prepare_local(caller, id, source, tracks, device).await
+        crate::traced::call("download", "prepare", async move {
+            if let Some(federation) = origin_of(self.federation(caller), id) {
+                downloadable(id)?;
+                self.services.catalog.item(id).await?;
+                return Ok(federation
+                    .prepare_download(&caller.who, id, source, tracks, device_of(caller))
+                    .await?);
+            }
+            self.prepare_local(caller, id, source, tracks, device).await
+        })
+        .await
     }
 
     /// [`Self::prepare`] of this server's own item.
@@ -364,44 +389,47 @@ impl Download<'_> {
         caller: &Caller,
         id: &MediaId,
     ) -> Result<DownloadAddonOptions, DownloadError> {
-        use crate::downloads::addon;
-        use spoolframe_protocol::downloads::{AddonAudio, AddonSubtitle};
-        addon_item(id)?;
-        let (_, descriptor) = self.services.media().describe(id).await?;
-        let tracks = self
-            .services
-            .media()
-            .item_tracks(id, &descriptor, &caller.who)
-            .await?;
-        // The class does not change a size: a converted track's rate is
-        // the same on both.
-        let audio = (0..descriptor.audio.len() as u32)
-            .map(|track| {
-                let size = addon::audio(&descriptor, DeviceClass::Apple, track)
-                    .ok()
-                    .and_then(|plan| addon::estimate(&descriptor, track, &plan.decision));
-                AddonAudio {
-                    track,
-                    size,
-                    left_out: None,
-                }
+        crate::traced::call("download", "addon_options", async move {
+            use crate::downloads::addon;
+            use spoolframe_protocol::downloads::{AddonAudio, AddonSubtitle};
+            addon_item(id)?;
+            let (_, descriptor) = self.services.media().describe(id).await?;
+            let tracks = self
+                .services
+                .media()
+                .item_tracks(id, &descriptor, &caller.who)
+                .await?;
+            // The class does not change a size: a converted track's rate is
+            // the same on both.
+            let audio = (0..descriptor.audio.len() as u32)
+                .map(|track| {
+                    let size = addon::audio(&descriptor, DeviceClass::Apple, track)
+                        .ok()
+                        .and_then(|plan| addon::estimate(&descriptor, track, &plan.decision));
+                    AddonAudio {
+                        track,
+                        size,
+                        left_out: None,
+                    }
+                })
+                .collect();
+            let ocr = self.services.subtitles.ocr();
+            let subtitles = descriptor
+                .subtitles
+                .iter()
+                .enumerate()
+                .map(|(track, stream)| AddonSubtitle {
+                    track: track as u32,
+                    left_out: addon::subtitle_left_out(stream, ocr),
+                })
+                .collect();
+            Ok(DownloadAddonOptions {
+                tracks,
+                audio,
+                subtitles,
             })
-            .collect();
-        let ocr = self.services.subtitles.ocr();
-        let subtitles = descriptor
-            .subtitles
-            .iter()
-            .enumerate()
-            .map(|(track, stream)| AddonSubtitle {
-                track: track as u32,
-                left_out: addon::subtitle_left_out(stream, ocr),
-            })
-            .collect();
-        Ok(DownloadAddonOptions {
-            tracks,
-            audio,
-            subtitles,
         })
+        .await
     }
 
     /// One chunk of subtitle `subtitle` of film or episode `id` as WebVTT
@@ -418,41 +446,44 @@ impl Download<'_> {
         offset: u64,
         version: Option<u64>,
     ) -> Result<(Vec<u8>, u64, u64), DownloadError> {
-        let class = offered(caller.client.platform)?;
-        addon_item(id)?;
-        let (path, descriptor) = self.services.media().describe(id).await?;
-        let stream = descriptor
-            .subtitles
-            .get(subtitle as usize)
-            .ok_or_else(|| DownloadError::Invalid(format!("subtitle {subtitle}: no such track")))?;
-        if let Some(reason) =
-            crate::downloads::addon::subtitle_left_out(stream, self.services.subtitles.ocr())
-        {
-            return Err(DownloadError::Invalid(reason));
-        }
-        let text = crate::reads::read_text(
-            self.services
-                .media()
-                .text_of(&path, stream, SubtitleFormat::WebVtt)
-                .await,
-        )
+        crate::traced::call("download", "read_track_subtitle", async move {
+            let class = offered(caller.client.platform)?;
+            addon_item(id)?;
+            let (path, descriptor) = self.services.media().describe(id).await?;
+            let stream = descriptor.subtitles.get(subtitle as usize).ok_or_else(|| {
+                DownloadError::Invalid(format!("subtitle {subtitle}: no such track"))
+            })?;
+            if let Some(reason) =
+                crate::downloads::addon::subtitle_left_out(stream, self.services.subtitles.ocr())
+            {
+                return Err(DownloadError::Invalid(reason));
+            }
+            let text = crate::reads::read_text(
+                self.services
+                    .media()
+                    .text_of(&path, stream, SubtitleFormat::WebVtt)
+                    .await,
+            )
+            .await
+            .map_err(DownloadError::Read)?;
+            let start = match class {
+                DeviceClass::Apple => {
+                    self.services
+                        .subtitles
+                        .start_time(&path)
+                        .await
+                        .map_err(|e| {
+                            tracing::warn!(%id, error = %e, "cannot read a film's start");
+                            DownloadError::Unavailable("the media file could not be read".into())
+                        })?
+                }
+                DeviceClass::Linux => Duration::ZERO,
+            };
+            let read = media::read_moved_subtitle(&text, offset, version, start).await?;
+            self.services.metrics.subtitle_reads.inc();
+            Ok(read)
+        })
         .await
-        .map_err(DownloadError::Read)?;
-        let start = match class {
-            DeviceClass::Apple => self
-                .services
-                .subtitles
-                .start_time(&path)
-                .await
-                .map_err(|e| {
-                    tracing::warn!(%id, error = %e, "cannot read a film's start");
-                    DownloadError::Unavailable("the media file could not be read".into())
-                })?,
-            DeviceClass::Linux => Duration::ZERO,
-        };
-        let read = media::read_moved_subtitle(&text, offset, version, start).await?;
-        self.services.metrics.subtitle_reads.inc();
-        Ok(read)
     }
 
     /// Prepare `caller`'s audio track `audio` of film or episode `id` as a
@@ -464,24 +495,27 @@ impl Download<'_> {
         id: &MediaId,
         audio: u32,
     ) -> Result<DownloadInfo, DownloadError> {
-        let class = offered(caller.client.platform)?;
-        addon_item(id)?;
-        let (path, descriptor) = self.services.media().describe(id).await?;
-        let media_id = id.to_string();
-        let prepared = self
-            .services
-            .downloads
-            .prepare_audio_addon(crate::downloads::AddonRequest {
-                principal: caller.principal(),
-                media_id: &media_id,
-                media: &path,
-                descriptor: &descriptor,
-                class,
-                audio,
-            })
-            .await;
-        self.record_download_source(&prepared, &media_id).await;
-        prepared_info(prepared, class)
+        crate::traced::call("download", "prepare_audio_addon", async move {
+            let class = offered(caller.client.platform)?;
+            addon_item(id)?;
+            let (path, descriptor) = self.services.media().describe(id).await?;
+            let media_id = id.to_string();
+            let prepared = self
+                .services
+                .downloads
+                .prepare_audio_addon(crate::downloads::AddonRequest {
+                    principal: caller.principal(),
+                    media_id: &media_id,
+                    media: &path,
+                    descriptor: &descriptor,
+                    class,
+                    audio,
+                })
+                .await;
+            self.record_download_source(&prepared, &media_id).await;
+            prepared_info(prepared, class)
+        })
+        .await
     }
 
     /// How `caller`'s downloads `ids` are. Each id is answered alone: one
@@ -492,90 +526,96 @@ impl Download<'_> {
         caller: &Caller,
         ids: Vec<String>,
     ) -> Result<Statuses, DownloadError> {
-        if ids.len() > spoolframe_protocol::downloads::MAX_ASKED {
-            return Err(DownloadError::Invalid(format!(
-                "at most {} downloads are asked about at once",
-                spoolframe_protocol::downloads::MAX_ASKED
-            )));
-        }
-        let who = &caller.who;
-        let statuses = self
-            .services
-            .downloads
-            .statuses(&caller.principal(), &ids)
-            .await?;
-        let hidden = self.hidden_downloads(who, statuses.keys()).await;
-        // P8-07: those of a paired server's items, as it says.
-        let mut remote = match self.federation(caller) {
-            Some(federation) if !matches!(who, Who::Remote(_)) => {
-                federation.download_statuses(who, &ids).await?
+        crate::traced::call("download", "statuses", async move {
+            if ids.len() > spoolframe_protocol::downloads::MAX_ASKED {
+                return Err(DownloadError::Invalid(format!(
+                    "at most {} downloads are asked about at once",
+                    spoolframe_protocol::downloads::MAX_ASKED
+                )));
             }
-            _ => Default::default(),
-        };
-        let mut downloads = Vec::with_capacity(ids.len());
-        let mut gone = Vec::new();
-        for id in ids {
-            if let Some(info) = remote.found.remove(&id) {
-                downloads.push(info);
-                continue;
-            }
-            // A download token's session (P8-07) sees its own item's.
-            let status = statuses.get(&id).cloned().filter(|status| match who {
-                Who::Remote(remote) => {
-                    crate::remote_sessions::reaches_download(remote, &id, &status.media_id)
+            let who = &caller.who;
+            let statuses = self
+                .services
+                .downloads
+                .statuses(&caller.principal(), &ids)
+                .await?;
+            let hidden = self.hidden_downloads(who, statuses.keys()).await;
+            // P8-07: those of a paired server's items, as it says.
+            let mut remote = match self.federation(caller) {
+                Some(federation) if !matches!(who, Who::Remote(_)) => {
+                    federation.download_statuses(who, &ids).await?
                 }
-                _ => true,
-            });
-            match status {
-                Some(status) => {
-                    let mut info = download_info(
-                        id,
-                        &status.state,
-                        status.class,
-                        status.carried,
-                        status.expected_size,
-                    );
-                    // P9-12: of a source no longer shared with them.
-                    if hidden.contains(&info.id) {
-                        no_longer_shared(&mut info);
-                    }
+                _ => Default::default(),
+            };
+            let mut downloads = Vec::with_capacity(ids.len());
+            let mut gone = Vec::new();
+            for id in ids {
+                if let Some(info) = remote.found.remove(&id) {
                     downloads.push(info);
+                    continue;
                 }
-                None => gone.push(id),
+                // A download token's session (P8-07) sees its own item's.
+                let status = statuses.get(&id).cloned().filter(|status| match who {
+                    Who::Remote(remote) => {
+                        crate::remote_sessions::reaches_download(remote, &id, &status.media_id)
+                    }
+                    _ => true,
+                });
+                match status {
+                    Some(status) => {
+                        let mut info = download_info(
+                            id,
+                            &status.state,
+                            status.class,
+                            status.carried,
+                            status.expected_size,
+                        );
+                        // P9-12: of a source no longer shared with them.
+                        if hidden.contains(&info.id) {
+                            no_longer_shared(&mut info);
+                        }
+                        downloads.push(info);
+                    }
+                    None => gone.push(id),
+                }
             }
-        }
-        Ok(Statuses { downloads, gone })
+            Ok(Statuses { downloads, gone })
+        })
+        .await
     }
 
     /// Cancel `caller`'s download `id`.
     pub async fn cancel(&self, caller: &Caller, id: &str) -> Result<(), DownloadError> {
-        let who = &caller.who;
-        let principal = caller.principal();
-        // P8-07: a paired server's item's, told to that server.
-        if let Some(federation) = self.federation(caller)
-            && !matches!(who, Who::Remote(_))
-            && federation.cancel_download(who, id).await?
-        {
-            return Ok(());
-        }
-        // A download token's session cancels its own item's, and ends
-        // with it: its download's tokens end at its cancel.
-        if let Who::Remote(remote) = who {
-            let status = self.services.downloads.status(&principal, id).await?;
-            if !status.is_some_and(|status| {
-                crate::remote_sessions::reaches_download(remote, id, &status.media_id)
-            }) {
-                return Err(DownloadError::NoSuchDownload);
+        crate::traced::call("download", "cancel", async move {
+            let who = &caller.who;
+            let principal = caller.principal();
+            // P8-07: a paired server's item's, told to that server.
+            if let Some(federation) = self.federation(caller)
+                && !matches!(who, Who::Remote(_))
+                && federation.cancel_download(who, id).await?
+            {
+                return Ok(());
             }
-        }
-        if self.services.downloads.cancel(&principal, id).await? {
+            // A download token's session cancels its own item's, and ends
+            // with it: its download's tokens end at its cancel.
             if let Who::Remote(remote) = who {
-                self.end_download_sessions(remote, id);
+                let status = self.services.downloads.status(&principal, id).await?;
+                if !status.is_some_and(|status| {
+                    crate::remote_sessions::reaches_download(remote, id, &status.media_id)
+                }) {
+                    return Err(DownloadError::NoSuchDownload);
+                }
             }
-            Ok(())
-        } else {
-            Err(DownloadError::NoSuchDownload)
-        }
+            if self.services.downloads.cancel(&principal, id).await? {
+                if let Who::Remote(remote) = who {
+                    self.end_download_sessions(remote, id);
+                }
+                Ok(())
+            } else {
+                Err(DownloadError::NoSuchDownload)
+            }
+        })
+        .await
     }
 
     /// A download token's session (P8-07) cancelled download `id`: the
@@ -606,38 +646,41 @@ impl Download<'_> {
         device_now: i64,
         entries: Vec<OfflineWatch>,
     ) -> Result<Vec<crate::watch::Synced>, DownloadError> {
-        use spoolframe_protocol::downloads::MAX_ASKED;
-        if entries.len() > MAX_ASKED {
-            return Err(DownloadError::Invalid(format!(
-                "at most {MAX_ASKED} entries are synced at once"
-            )));
-        }
-        if let Some(empty) = entries
-            .iter()
-            .find(|e| e.position_ms.is_none() && e.watched.is_none())
-        {
-            return Err(DownloadError::Invalid(format!(
-                "the entry for {} has no position and no watched",
-                empty.id
-            )));
-        }
-        let entries: Vec<_> = entries
-            .into_iter()
-            .map(|entry| {
-                let offline = crate::watch::Offline {
-                    position: entry.position_ms.map(Duration::from_millis),
-                    watched: entry.watched,
-                    at: entry.at,
-                    device_now,
-                };
-                (entry.id, offline)
-            })
-            .collect();
-        Ok(self
-            .services
-            .watch
-            .offline(caller.principal(), entries, Some(caller.origin))
-            .await?)
+        crate::traced::call("download", "sync_offline_watch", async move {
+            use spoolframe_protocol::downloads::MAX_ASKED;
+            if entries.len() > MAX_ASKED {
+                return Err(DownloadError::Invalid(format!(
+                    "at most {MAX_ASKED} entries are synced at once"
+                )));
+            }
+            if let Some(empty) = entries
+                .iter()
+                .find(|e| e.position_ms.is_none() && e.watched.is_none())
+            {
+                return Err(DownloadError::Invalid(format!(
+                    "the entry for {} has no position and no watched",
+                    empty.id
+                )));
+            }
+            let entries: Vec<_> = entries
+                .into_iter()
+                .map(|entry| {
+                    let offline = crate::watch::Offline {
+                        position: entry.position_ms.map(Duration::from_millis),
+                        watched: entry.watched,
+                        at: entry.at,
+                        device_now,
+                    };
+                    (entry.id, offline)
+                })
+                .collect();
+            Ok(self
+                .services
+                .watch
+                .offline(caller.principal(), entries, Some(caller.origin))
+                .await?)
+        })
+        .await
     }
 
     /// What changed, since `since`, of the music `caller` follows offline
@@ -650,14 +693,17 @@ impl Download<'_> {
         liked: bool,
         since: Option<&str>,
     ) -> Result<(Vec<FollowedChange>, String), DownloadError> {
-        music_changes(
-            &self.services.playlists,
-            caller,
-            artists,
-            playlists,
-            liked,
-            since,
-        )
+        crate::traced::call("download", "music_changes", async move {
+            music_changes(
+                &self.services.playlists,
+                caller,
+                artists,
+                playlists,
+                liked,
+                since,
+            )
+            .await
+        })
         .await
     }
 
@@ -670,45 +716,48 @@ impl Download<'_> {
         plays: Vec<OfflinePlay>,
         liked: Vec<OfflineLike>,
     ) -> Result<(Vec<crate::watch::Synced>, Vec<crate::watch::Synced>), DownloadError> {
-        use spoolframe_protocol::downloads::MAX_ASKED;
-        if plays.len() + liked.len() > MAX_ASKED {
-            return Err(DownloadError::Invalid(format!(
-                "at most {MAX_ASKED} plays and likes are synced at once"
-            )));
-        }
-        let principal = caller.principal();
-        let actor = actor(caller);
-        let endpoint = caller.device.to_string();
-        let mut played = Vec::with_capacity(plays.len());
-        for play in plays {
-            let synced = self
-                .services
-                .watch
-                .offline_play(
-                    principal,
-                    &play.track,
-                    crate::watch::OfflinePlay {
-                        at: play.at,
-                        device_now,
-                        played: Duration::from_millis(play.played_ms),
-                        endpoint_id: Some(&endpoint),
-                        device_name: caller.client.device_name.as_deref(),
-                        source: play.source.as_ref(),
-                    },
-                )
-                .await?;
-            played.push(synced);
-        }
-        let mut likes = Vec::with_capacity(liked.len());
-        for like in liked {
-            let synced = self
-                .services
-                .playlists
-                .offline_like(&actor, &like.track, like.liked, like.at, device_now)
-                .await?;
-            likes.push(synced);
-        }
-        Ok((played, likes))
+        crate::traced::call("download", "sync_offline_plays", async move {
+            use spoolframe_protocol::downloads::MAX_ASKED;
+            if plays.len() + liked.len() > MAX_ASKED {
+                return Err(DownloadError::Invalid(format!(
+                    "at most {MAX_ASKED} plays and likes are synced at once"
+                )));
+            }
+            let principal = caller.principal();
+            let actor = actor(caller);
+            let endpoint = caller.device.to_string();
+            let mut played = Vec::with_capacity(plays.len());
+            for play in plays {
+                let synced = self
+                    .services
+                    .watch
+                    .offline_play(
+                        principal,
+                        &play.track,
+                        crate::watch::OfflinePlay {
+                            at: play.at,
+                            device_now,
+                            played: Duration::from_millis(play.played_ms),
+                            endpoint_id: Some(&endpoint),
+                            device_name: caller.client.device_name.as_deref(),
+                            source: play.source.as_ref(),
+                        },
+                    )
+                    .await?;
+                played.push(synced);
+            }
+            let mut likes = Vec::with_capacity(liked.len());
+            for like in liked {
+                let synced = self
+                    .services
+                    .playlists
+                    .offline_like(&actor, &like.track, like.liked, like.at, device_now)
+                    .await?;
+                likes.push(synced);
+            }
+            Ok((played, likes))
+        })
+        .await
     }
 
     /// A read of `caller`'s download `id`'s file (PX-38): at most `length`

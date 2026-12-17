@@ -23,7 +23,7 @@ impl CatalogService<'_> {
         title: MediaId,
         from: Option<String>,
     ) -> Result<(), CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "set_play_from", async {
             let Some(federation) = self.federation(caller) else {
                 return Err(CatalogServiceError::Unsupported("Play from".into()));
             };
@@ -45,7 +45,7 @@ impl CatalogService<'_> {
         offset: u32,
         limit: u32,
     ) -> Result<ItemsPage, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "recently_played", async {
             let (items, total, unavailable) = self
                 .services
                 .watch
@@ -75,7 +75,7 @@ impl CatalogService<'_> {
         id: MediaId,
         position_ms: u64,
     ) -> Result<Option<Played>, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "update_watch_progress", async {
             if id.namespace() != spoolframe_types::Namespace::Federated {
                 return Err(CatalogServiceError::Invalid(format!(
                     "{id} is not a paired server's item"
@@ -117,7 +117,7 @@ impl CatalogService<'_> {
         id: MediaId,
         position_ms: u64,
     ) -> Result<(), CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "save_position", async {
             // A paired server's user keeps their state at home (P8-03),
             // as their playback's reports and stop do. Its sessions'
             // tokens do not allow this request (`Unauthenticated`
@@ -156,7 +156,7 @@ impl CatalogService<'_> {
         id: MediaId,
         watched: bool,
     ) -> Result<(), CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "mark", async {
             self.services
                 .watch
                 .mark(caller.principal(), &id, watched, Some(caller.origin))
@@ -173,7 +173,7 @@ impl CatalogService<'_> {
         server_id: String,
         shown: bool,
     ) -> Result<(), CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "set_server_row", async {
             let Some(federation) = self.federation(caller) else {
                 return Err(CatalogServiceError::Unsupported("server rows".into()));
             };
@@ -192,7 +192,7 @@ impl CatalogService<'_> {
         id: MediaId,
         hidden: bool,
     ) -> Result<(), CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "hide_from_continue_watching", async {
             let watch = &self.services.watch;
             let (principal, origin) = (caller.principal(), Some(caller.origin));
             if hidden {
@@ -212,7 +212,7 @@ impl CatalogService<'_> {
         show: MediaId,
         hidden: bool,
     ) -> Result<(), CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "hide_show_from_next_up", async {
             not_a_show(&show)?;
             let watch = &self.services.watch;
             let (principal, origin) = (caller.principal(), Some(caller.origin));
@@ -233,7 +233,7 @@ impl CatalogService<'_> {
         show: MediaId,
         blocked: bool,
     ) -> Result<(), CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "block_show_from_next_up", async {
             not_a_show(&show)?;
             let watch = &self.services.watch;
             let (principal, origin) = (caller.principal(), Some(caller.origin));
@@ -252,7 +252,7 @@ impl CatalogService<'_> {
         &self,
         caller: &Caller,
     ) -> Result<Vec<BlockedShow>, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "shows_blocked_from_next_up", async {
             Ok(self
                 .services
                 .watch
@@ -264,7 +264,7 @@ impl CatalogService<'_> {
 
     /// Home's rows, with each paired server's own.
     pub async fn home(&self, caller: &Caller) -> Result<HomeScreen, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "home", async {
             let principal = caller.principal();
             let federation = self.federation(caller);
             let mut home = self
@@ -298,7 +298,7 @@ impl CatalogService<'_> {
         &self,
         caller: &Caller,
     ) -> Result<RecentlyPlayedPreferences, CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "recently_played_preferences", async {
             Ok(self
                 .services
                 .auth
@@ -314,7 +314,7 @@ impl CatalogService<'_> {
         caller: &Caller,
         preferences: &RecentlyPlayedPreferences,
     ) -> Result<(), CatalogServiceError> {
-        scoped(caller, async {
+        scoped(caller, "set_recently_played_preferences", async {
             Ok(self
                 .services
                 .auth
