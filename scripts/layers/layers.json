@@ -105,8 +105,12 @@
       "relay_access"
     ],
     "services": [
+      "assets",
+      "body",
       "context",
+      "download",
       "gpu_status",
+      "media",
       "metrics",
       "operations",
       "playback_debug",

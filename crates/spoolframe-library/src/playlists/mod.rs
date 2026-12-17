@@ -2702,6 +2702,17 @@ impl Playlists {
         Ok(covers.upload_turn().await?)
     }
 
+    /// [`Self::upload_turn`], owned ([`Covers::upload_turn_owned`]): held
+    /// across the picture's read by a caller that borrows nothing of this.
+    pub async fn upload_turn_owned(
+        &self,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, PlaylistsError> {
+        let covers = self.covers.as_ref().ok_or_else(|| {
+            PlaylistsError::Unavailable("this server keeps no playlist covers".into())
+        })?;
+        Ok(covers.upload_turn_owned().await?)
+    }
+
     /// Take playlist `id`'s uploaded cover away: its mosaic again.
     pub async fn remove_art(
         &self,

@@ -98,7 +98,9 @@ pub struct Covers {
     ffmpeg: Tool,
     limits: DecodeLimits,
     decodes: tokio::sync::Semaphore,
-    uploads: tokio::sync::Semaphore,
+    /// Shared, so a turn can outlive the borrow it was taken through
+    /// ([`Self::upload_turn_owned`]).
+    uploads: std::sync::Arc<tokio::sync::Semaphore>,
     /// Held across a cover's file being kept and a playlist taking it,
     /// and across finding a cover unused and deleting its file
     /// ([`Self::refs`]). Shared, so an unlink under way holds it to the
@@ -136,7 +138,7 @@ impl Covers {
             ffmpeg,
             limits: DecodeLimits::DEFAULT,
             decodes: tokio::sync::Semaphore::new(DECODES),
-            uploads: tokio::sync::Semaphore::new(UPLOADS),
+            uploads: std::sync::Arc::new(tokio::sync::Semaphore::new(UPLOADS)),
             refs: std::sync::Arc::default(),
             #[cfg(test)]
             unlink_pause: parking_lot::Mutex::default(),
@@ -168,6 +170,17 @@ impl Covers {
     pub async fn upload_turn(&self) -> Result<tokio::sync::SemaphorePermit<'_>, CoverError> {
         self.uploads
             .acquire()
+            .await
+            .map_err(|e| CoverError::Io(std::io::Error::other(e)))
+    }
+
+    /// [`Self::upload_turn`], owned: for a caller that holds it across
+    /// awaits of its own, the picture's read between taking it and
+    /// keeping the cover. Dropping it gives the turn back.
+    pub async fn upload_turn_owned(&self) -> Result<tokio::sync::OwnedSemaphorePermit, CoverError> {
+        self.uploads
+            .clone()
+            .acquire_owned()
             .await
             .map_err(|e| CoverError::Io(std::io::Error::other(e)))
     }

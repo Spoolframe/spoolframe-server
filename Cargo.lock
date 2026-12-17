@@ -7852,7 +7852,9 @@ dependencies = [
 name = "spoolframe-services"
 version = "0.22.0"
 dependencies = [
+ "blake3",
  "bytes",
+ "futures-util",
  "iroh",
  "libc",
  "opentelemetry",

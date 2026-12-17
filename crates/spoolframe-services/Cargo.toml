@@ -17,7 +17,11 @@ publish = false
 test-support = ["spoolframe-peering/test-support"]
 
 [dependencies]
+# A subtitle chunk's version (`media`).
+blake3 = { workspace = true }
 bytes = { workspace = true }
+# The statuses of several downloads asked at once.
+futures-util = { workspace = true }
 # The device a context names: its endpoint.
 iroh = { workspace = true }
 libc = { workspace = true }

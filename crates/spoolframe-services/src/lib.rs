@@ -11,7 +11,7 @@
 
 // The modules below keep their `crate::` paths here, as they had in
 // spoolframe-server, so the modules moved unchanged.
-use spoolframe_bulk::{artwork, downloads, previews};
+use spoolframe_bulk::{artwork, downloads, faces, previews};
 use spoolframe_kernel::{
     announce, connected, connections, files, ifaddrs, link_stats, media_sandbox, meter, principal,
     store, subtitle_site, wan,
@@ -22,17 +22,22 @@ use spoolframe_kernel::log_ring;
 #[cfg(test)]
 use spoolframe_library::test_support;
 use spoolframe_library::{
-    catalog, next_up, playlists, plex_sync, sharing, subtitle_downloads, subtitle_sync, watch,
+    catalog, covers, next_up, playlists, plex_sync, sharing, subtitle_downloads, subtitle_sync,
+    tracks, watch,
 };
 use spoolframe_peering::federation;
-use spoolframe_session::{app_passkeys, auth, plex_accounts};
+use spoolframe_session::{app_passkeys, auth, plex_accounts, remote_sessions};
 use spoolframe_vod::{
     encode, index_ahead, ocr_ahead, optimized, planner, playback, reads, subtitle_ahead, subtitles,
     transcode, warm_up,
 };
 
+pub mod assets;
+pub mod body;
 pub mod context;
+pub mod download;
 pub mod gpu_status;
+pub mod media;
 pub mod metrics;
 pub mod operations;
 pub mod playback_debug;

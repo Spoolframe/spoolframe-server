@@ -4,7 +4,7 @@
 //! request must be `Hello`; after it the server opens the events stream.
 //! Only the pre-auth requests are served without a session.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -27,8 +27,8 @@ use spoolframe_protocol::rpc::{
 use spoolframe_protocol::streams::{bi, reset, uni};
 use spoolframe_protocol::trace::TraceParent;
 use spoolframe_protocol::{
-    ArtworkRequest, ArtworkSize, BitmapSubtitles, ChosenTracks, ConvertedSubtitle, MAX_READ,
-    MediaRead, MediaReadReply, PlaybackHandle, PlaybackPlan, SUBTITLE_CHUNK, Selection,
+    ArtworkRequest, BitmapSubtitles, ChosenTracks, ConvertedSubtitle, MAX_READ, MediaRead,
+    MediaReadReply, PlaybackHandle, PlaybackPlan, Selection,
 };
 use spoolframe_protocol::{
     AuthMethod, DeviceInfo, DeviceSignInRequest, Error, Event, FinishPasskeySignIn, Hello,
@@ -37,8 +37,8 @@ use spoolframe_protocol::{
     ServerInfo, SessionId, SessionInfo, TrackPreferencesInfo, TrustedProfile, UserSummary,
     WhoAmIReply, is_app_rp_id,
 };
-use spoolframe_types::{ArtworkId, MediaId, MediaKind, Namespace, SubtitleFormat};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use spoolframe_types::{ArtworkId, MediaId, MediaKind, SubtitleFormat};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
 
 use crate::admission::{Peer, SIGN_OUT_DRAIN};
@@ -60,7 +60,6 @@ use crate::playback::{
     Restart, RestartTimes, Sidecar, Source, StartTimes, Using,
 };
 use crate::plex_accounts::Link;
-use crate::previews::{self, PreviewState};
 use crate::principal::Principal;
 use crate::principal::Who;
 use crate::reads::{
@@ -74,7 +73,7 @@ use crate::store::passkeys::{PasskeyError, PasskeyRecord};
 use crate::store::pins::PinError;
 use crate::store::sessions::{SessionBinding, SessionUser, SignedInWith};
 use crate::store::trust::TrustError;
-use crate::subtitles::{TextSource, TextState};
+use crate::subtitles::TextState;
 use crate::tracks::{self, TrackOverride};
 use crate::watch::WatchError;
 use crate::wire_errors::{catalog_error, download_error, internal};
@@ -82,6 +81,7 @@ use crate::wire_errors::{catalog_error, download_error, internal};
 mod operations;
 use spoolframe_admin_api::PlexSyncRun;
 use spoolframe_protocol::{ConvertedVideo, Feature, Features};
+use spoolframe_services::body::{Body, Holds};
 use spoolframe_services::context;
 use spoolframe_types::Delivery;
 
@@ -788,28 +788,6 @@ struct Locks {
     /// never change it or invalidate its PIN unlock.
     active: Option<String>,
     generation: u64,
-}
-
-enum ResourceBody {
-    Bytes(Vec<u8>),
-    /// A file, and for a download's (PX-38) what keeps it there while it
-    /// is sent: the area removes no file being read; and for a paired
-    /// server's user's read off the LAN (P8-07), its place among the
-    /// download reads.
-    File(
-        tokio::fs::File,
-        Option<crate::downloads::DownloadRead>,
-        Option<crate::uplink::DownloadSlot>,
-    ),
-    /// A paired server's answer, as it arrives (P8-04): a playback played
-    /// from there through this server, or a download of its item's (P8-07)
-    /// read there, with its hold on the pair's connection.
-    Relayed(
-        Box<dyn crate::playback::OriginStream>,
-        Option<crate::federation::DownloadHold>,
-        /// Where a playback's relayed bytes are counted as they are sent on.
-        Option<Arc<crate::metrics::Counter>>,
-    ),
 }
 
 impl Locks {
@@ -2111,9 +2089,6 @@ impl ClientProtocol {
                     };
                     match allowed {
                         Ok(()) => {
-                            // What services will take (RFC-016 §3.2). Not
-                            // used yet.
-                            let _caller = self.caller(connection, state, hello, &session, &who);
                             self.serve(
                                 connection,
                                 state,
@@ -2348,19 +2323,23 @@ impl ClientProtocol {
                     // are whole, and not counted as media reads.
                     tracing::Span::current().record("bytes", length);
                     let copied: Option<u64> = match body {
-                        ResourceBody::Bytes(bytes) => {
+                        Body::Bytes(bytes) => {
                             let longest = send_unless_stalled(&mut send, &bytes, stall).await?;
                             tracing::Span::current()
                                 .record("stalled_ms", longest.as_millis() as u64);
                             None
                         }
-                        ResourceBody::File(file, reading, slot) => {
+                        Body::File { file, holds } => {
                             let copied =
                                 copy_unless_stalled(file.take(length), &mut send, stall).await?;
-                            drop((reading, slot));
+                            drop(holds);
                             Some(copied)
                         }
-                        ResourceBody::Relayed(stream, hold, counted) => {
+                        Body::Relayed {
+                            read: stream,
+                            hold,
+                            counted,
+                        } => {
                             let relayed = relay_unless_stalled(
                                 stream,
                                 length,
@@ -2416,7 +2395,7 @@ impl ClientProtocol {
         state: &ConnectionState,
         request: ResourceRequest,
         recv: RecvStream,
-    ) -> Result<(ResourceMetadata, u64, ResourceBody), Error> {
+    ) -> Result<(ResourceMetadata, u64, Body), Error> {
         let Some(hello) = state.hello.get() else {
             return Err(Error::HandshakeRequired);
         };
@@ -2448,12 +2427,12 @@ impl ClientProtocol {
                 length,
             } => {
                 let artwork = self
-                    .set_playlist_art(connection, state, session, &id, length, recv)
+                    .set_playlist_art(connection, state, hello, session, &id, length, recv)
                     .await?;
                 Ok((
                     ResourceMetadata::PlaylistArt { artwork },
                     0,
-                    ResourceBody::Bytes(Vec::new()),
+                    Body::Bytes(Vec::new()),
                 ))
             }
             ResourceRequest::Artwork { request, max_bytes } => {
@@ -2470,7 +2449,7 @@ impl ClientProtocol {
                         faces: self.faces_for(hello, &id).await,
                     },
                     length,
-                    ResourceBody::Bytes(image.bytes),
+                    Body::Bytes(image.bytes),
                 ))
             }
             ResourceRequest::Media {
@@ -2518,7 +2497,10 @@ impl ClientProtocol {
                         revision,
                     },
                     reply.sent,
-                    ResourceBody::File(file, None, None),
+                    Body::File {
+                        file,
+                        holds: Holds::default(),
+                    },
                 ))
             }
             request => {
@@ -2607,7 +2589,7 @@ impl ClientProtocol {
                         revision,
                     },
                     length,
-                    ResourceBody::Bytes(bytes),
+                    Body::Bytes(bytes),
                 ))
             }
         }
@@ -2663,7 +2645,7 @@ impl ClientProtocol {
         id: &str,
         offset: u64,
         length: u64,
-    ) -> Result<(ResourceMetadata, u64, ResourceBody), Error> {
+    ) -> Result<(ResourceMetadata, u64, Body), Error> {
         let (session, who) = self
             .authenticate_unrestricted_or_remote(connection, state, Some(session))
             .await?;
@@ -2705,63 +2687,17 @@ impl ClientProtocol {
                 None
             }
         };
-        // P9-12: a download of a source no longer shared with them is not
-        // read, so it is not renewed either: it goes a day after its last
-        // read, as any download does. Its source was recorded when it was
-        // prepared, so no read asks the catalog.
-        let hidden = self.services.sharing.hidden_from(&who.actor());
-        if !hidden.is_empty() && !self.download_shown(&who, id, &hidden).await {
-            return Err(no_such_download());
-        }
-        let read = match self
+        let caller = self.caller(connection, state, hello, &session, &who);
+        let read = self
             .services
-            .downloads
-            .open_read(&who.principal(), id)
+            .download()
+            .open(&caller, id, offset, length, slot)
             .await
-        {
-            Ok(read) => read,
-            // P8-07: not one of this server's own, so perhaps a paired
-            // server's item's, read there and relayed. Asked only once this
-            // server has none: its own downloads' reads cost nothing more.
-            Err(crate::downloads::DownloadError::NotFound)
-                if let Some(federation) = self.federation_for(hello, &who)
-                    && !matches!(who, Who::Remote(_)) =>
-            {
-                let read = federation
-                    .read_download(&who, id, offset, length.min(MAX_READ))
-                    .await
-                    .map_err(proxy_error)?
-                    .ok_or_else(no_such_download)?;
-                return Ok((
-                    ResourceMetadata::Download { size: read.size },
-                    read.length,
-                    ResourceBody::Relayed(
-                        Box::new(crate::federation::Relay(read.stream)),
-                        Some(read.hold),
-                        None,
-                    ),
-                ));
-            }
-            Err(e) => return Err(downloads_error(e)),
-        };
-        let sent = length.min(MAX_READ).min(read.size.saturating_sub(offset));
-        self.services.downloads.sending(sent);
-        let unreadable = |e: std::io::Error| {
-            tracing::warn!(path = %read.path.display(), error = %e, "cannot read a download's file");
-            Error::Unavailable {
-                message: "the download's file could not be read".into(),
-            }
-        };
-        let mut file = tokio::fs::File::from_std(read.file.try_clone().map_err(unreadable)?);
-        if sent > 0 {
-            file.seek(std::io::SeekFrom::Start(offset))
-                .await
-                .map_err(unreadable)?;
-        }
+            .map_err(download_service_error)?;
         Ok((
             ResourceMetadata::Download { size: read.size },
-            sent,
-            ResourceBody::File(file, Some(read), slot),
+            read.length,
+            read.body,
         ))
     }
 
@@ -2773,6 +2709,7 @@ impl ClientProtocol {
         &self,
         connection: &Connection,
         state: &ConnectionState,
+        hello: &Hello,
         session: SessionId,
         id: &str,
         length: u64,
@@ -2782,19 +2719,16 @@ impl ClientProtocol {
             .authenticate_unrestricted(connection, state, Some(session))
             .await?;
         state.locks.lock().use_session(&session)?;
-        let actor = who.actor();
-        let playlists = &self.services.playlists;
-        playlists
-            .may_set_art(&actor, id)
+        let caller = self.caller(connection, state, hello, &session, &who);
+        // Who may, and how large, checked; a turn taken before the picture
+        // is read, held until it is kept: how many pictures are held at
+        // once is bounded, however many streams carry them.
+        let upload = self
+            .services
+            .assets()
+            .begin_art_upload(&caller, id, length)
             .await
-            .map_err(playlists_error)?;
-        if length > spoolframe_protocol::playlists::MAX_ART_BYTES {
-            return Err(image_too_large());
-        }
-        // Taken before the picture is read, held until it is kept: how
-        // many pictures are held at once is bounded, however many streams
-        // carry them.
-        let _turn = playlists.upload_turn().await.map_err(playlists_error)?;
+            .map_err(asset_error)?;
         let stall = self.connections.admission().stalled_read;
         // Held as it arrives: one that says 20 MB and sends little holds
         // little.
@@ -2823,10 +2757,7 @@ impl ClientProtocol {
             }
             bytes.extend_from_slice(&chunk[..read]);
         }
-        let summary = playlists
-            .set_art(&actor, id, &bytes)
-            .await
-            .map_err(playlists_error)?;
+        let summary = upload.finish(&bytes).await.map_err(asset_error)?;
         summary.artwork.ok_or(Error::Internal)
     }
 
@@ -2837,67 +2768,23 @@ impl ClientProtocol {
         hello: &Hello,
         request: ArtworkRequest,
     ) -> Result<Artwork, Error> {
-        // A mosaic's parts are inside its id: one of a paired server's
-        // posters is that server's image as much as its own id is.
-        let federated = spoolframe_protocol::federation::names_federated(&request)
-            || matches!(
-                crate::covers::local(&request.id),
-                Some(crate::covers::Local::Mosaic(parts)) if parts.iter().any(|p| p.remote().is_some())
-            );
         // A session a one-time password opened may only choose a new
         // password: no image, preview sheets included, as no other
         // content either.
         let (session, who) = self
-            .authenticate_unrestricted(connection, state, Some(request.session))
+            .authenticate_unrestricted(connection, state, Some(request.session.clone()))
             .await?;
         state.locks.lock().use_session(&session)?;
-        // A paired server's image only for who is shown its items: not a
-        // portable account (`federation_for`).
-        if federated && self.federation_for(hello, &who).is_none() {
-            return Err(Error::NotFound {
-                what: "a paired server's item".into(),
-            });
-        }
-        // An uploaded cover (PX-53) is a user's photo: only for who sees a
-        // playlist that has it.
-        if matches!(
-            crate::covers::local(&request.id),
-            Some(crate::covers::Local::Cover(_))
-        ) && !self
-            .services
-            .playlists
-            .sees_art(&who.actor(), &request.id)
+        let caller = self.caller(connection, state, hello, &session, &who);
+        self.services
+            .assets()
+            .artwork(&caller, request)
             .await
-            .map_err(playlists_error)?
-        {
-            return Err(Error::NotFound {
-                what: request.id.to_string(),
-            });
-        }
-        // P9-12: a hidden source's image is not served to them, nor its
-        // film's preview sheets.
-        let hidden = self.services.sharing.hidden_from(&who.actor());
-        if request.id.namespace() == Namespace::Preview {
-            return crate::catalog::scope::within(
-                hidden,
-                self.preview_sheet(&request.id, request.size),
-            )
-            .await;
-        }
-        crate::catalog::scope::within(hidden, self.services.artwork.get(&request.id, request.size))
-            .await
-            .map_err(|e| match e {
-                ArtworkError::Catalog(e) => catalog_error(e),
-                ArtworkError::BadSize(size) => Error::Malformed {
-                    message: format!("artwork size {} is not served", size.as_str()),
-                },
-                other => internal(other),
-            })
+            .map_err(asset_error)
     }
 
     /// What is known of the faces in backdrop `id`, for a connection that
-    /// named `smart-crop` (PX-64). Asks the database, so only for a
-    /// backdrop: a grid of posters costs no reads.
+    /// named `smart-crop` (PX-64).
     async fn faces_for(
         &self,
         hello: &Hello,
@@ -2907,46 +2794,10 @@ impl ClientProtocol {
             .experimental
             .iter()
             .any(|n| n == spoolframe_protocol::experimental::SMART_CROP);
-        let faces = self
-            .services
-            .artwork
-            .faces()
-            .filter(|_| named && crate::faces::is_backdrop(id))?;
-        faces.known(id).await
-    }
-
-    /// A sheet of frame previews (P3-13), from the previews cache rather
-    /// than the catalog's. A size below the sheet's scales it whole; the
-    /// client scales the tile rectangles to match.
-    async fn preview_sheet(&self, id: &ArtworkId, size: ArtworkSize) -> Result<Artwork, Error> {
-        let not_found = || Error::NotFound {
-            what: id.to_string(),
-        };
-        let (key, n) = previews::sheet_of(id).ok_or_else(not_found)?;
-        let etag = format!("{key}-{n}-{}", size.as_str());
-        let width = match size {
-            ArtworkSize::Unknown => {
-                return Err(Error::Malformed {
-                    message: format!("artwork size {} is not served", size.as_str()),
-                });
-            }
-            size => size.width(),
-        };
-        let bytes = match width {
-            None => self.services.previews.sheet(key, n).await,
-            Some(width) => self
-                .services
-                .previews
-                .sheet_at(key, n, width)
-                .await
-                .map(|b| b.as_ref().clone()),
+        if !named {
+            return None;
         }
-        .ok_or_else(not_found)?;
-        Ok(Artwork {
-            bytes,
-            content_type: "image/jpeg".into(),
-            etag,
-        })
+        self.services.assets().faces(id).await
     }
 
     /// The playback behind `handle`, if `session` on this connection's
@@ -3251,7 +3102,7 @@ impl ClientProtocol {
         read: &MediaRead,
         revision: u64,
         remote: &dyn crate::playback::RemoteOrigin,
-    ) -> Result<(ResourceMetadata, u64, ResourceBody), Error> {
+    ) -> Result<(ResourceMetadata, u64, Body), Error> {
         let relayed = self.remote_answered(&read.handle, remote.read(read).await)?;
         let _control = self
             .hold_revision(connection, &read.handle, &read.session, revision)
@@ -3267,7 +3118,11 @@ impl ClientProtocol {
                 revision,
             },
             relayed.length,
-            ResourceBody::Relayed(relayed.stream, None, Some(relayed.relayed)),
+            Body::Relayed {
+                read: relayed.stream,
+                hold: None,
+                counted: Some(relayed.relayed),
+            },
         ))
     }
 
@@ -3445,106 +3300,6 @@ impl ClientProtocol {
             .map_err(watch_error)
     }
 
-    /// Whether `who`'s download `id` is of a source not in `hidden`, by
-    /// the source recorded when it was prepared. One from before that was
-    /// kept is placed now and recorded; one that cannot be placed is held
-    /// hidden (fails closed). Not `who`'s, or gone: shown, for the read to
-    /// say so.
-    async fn download_shown(
-        &self,
-        who: &Who,
-        id: &str,
-        hidden: &std::collections::BTreeSet<spoolframe_types::LibraryId>,
-    ) -> bool {
-        let downloads = &self.services.downloads;
-        let source = match downloads.source(id).await {
-            Ok(Some(source)) => source,
-            Ok(None) => {
-                let Ok(Some(status)) = self.services.downloads.status(&who.principal(), id).await
-                else {
-                    return true;
-                };
-                match self.source_of_item(&status.media_id).await {
-                    Some(source) => {
-                        if let Err(e) = downloads.set_source(id, &source).await {
-                            tracing::warn!(error = %e, download = id, "cannot record a download's source");
-                        }
-                        source
-                    }
-                    None => return false,
-                }
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, download = id, "cannot read a download's source");
-                return false;
-            }
-        };
-        !hidden.iter().any(|h| h.to_string() == source)
-    }
-
-    /// The source item `media_id` (as written) is in, by the whole
-    /// catalog; `None` when it cannot be placed now.
-    async fn source_of_item(&self, media_id: &str) -> Option<String> {
-        let id: MediaId = media_id.parse().ok()?;
-        let catalog = &self.services.catalog;
-        match crate::catalog::scope::whole(
-            "a download's source is placed by the whole catalog, hidden or not",
-            async { catalog.library_of(&id).await },
-        )
-        .await
-        {
-            Ok(Some(library)) => Some(library.to_string()),
-            _ => None,
-        }
-    }
-
-    /// Record the source of a download just prepared (P9-12), for its
-    /// reads to check without the catalog.
-    async fn record_download_source(
-        &self,
-        prepared: &Result<crate::downloads::Prepared, crate::downloads::DownloadError>,
-        media_id: &str,
-    ) {
-        let Ok(prepared) = prepared else {
-            return;
-        };
-        if let Some(source) = self.source_of_item(media_id).await
-            && let Err(e) = self
-                .services
-                .downloads
-                .set_source(&prepared.id, &source)
-                .await
-        {
-            tracing::warn!(error = %e, download = prepared.id, "cannot record a download's source");
-        }
-    }
-
-    /// Of `who`'s downloads `ids`, those of a source hidden from them
-    /// (P9-12), by the source recorded when each was prepared, as a read
-    /// of it is ([`Self::download_shown`]): Plex not answering never shows
-    /// one hidden as available, and one from before sources were recorded
-    /// that cannot be placed now is held hidden. To work served nothing,
-    /// every one is.
-    async fn hidden_downloads<'a>(
-        &self,
-        who: &Who,
-        ids: impl Iterator<Item = &'a String>,
-    ) -> HashSet<String> {
-        use crate::catalog::scope::{Seen, seen_now};
-        let hidden = match seen_now() {
-            Seen::Everything => return HashSet::new(),
-            Seen::Nothing => return ids.cloned().collect(),
-            Seen::Without(hidden) => hidden,
-        };
-        let shown = ids
-            .map(|id| async { (!self.download_shown(who, id, &hidden).await).then(|| id.clone()) });
-        futures_util::future::join_all(shown)
-            .await
-            .into_iter()
-            .flatten()
-            .collect()
-    }
-
     /// A request in a checked session, served the catalog without the
     /// sources hidden from its person (P9-12, [`crate::catalog::scope`]).
     #[expect(
@@ -3624,6 +3379,8 @@ impl ClientProtocol {
         // this server's own accounts; a portable account, or a client that
         // did not name it, sees this server as if it had no pairs.
         let federation = self.federation_for(hello, &who);
+        // What the services extracted so far take (RFC-016 §3.2).
+        let caller = self.caller(connection, state, hello, &session, &who);
         // One boundary for every request (L1): a client that did not name
         // the feature, or a portable account, never reaches a paired server's item, library or
         // image by its id either, whatever the request.
@@ -5368,23 +5125,13 @@ impl ClientProtocol {
                     .map(Reply::SubtitleTiming)
                     .map_err(timing_error)
             }
-            Request::GetPreviews { id } => {
-                match self
-                    .services
-                    .previews
-                    .state(&id)
-                    .await
-                    .map_err(catalog_error)?
-                {
-                    PreviewState::Ready { key, meta } => {
-                        Ok(Reply::Previews(previews::reply(&key, &meta)))
-                    }
-                    PreviewState::Making { done_percent } => {
-                        Err(Error::PreviewsNotReady { done_percent })
-                    }
-                    PreviewState::None => Err(Error::NoPreviews),
-                }
-            }
+            Request::GetPreviews { id } => self
+                .services
+                .assets()
+                .previews(&id)
+                .await
+                .map(Reply::Previews)
+                .map_err(asset_error),
             Request::GetTrackPreferences => {
                 let preferences = self
                     .store()
@@ -6481,164 +6228,73 @@ impl ClientProtocol {
             }
             // P8-07: a paired server's item is planned and made there, for
             // this device; this server keeps the record.
-            Request::DownloadOptions { id, .. }
-                if let Some(federation) = origin_of(federation, &id) =>
-            {
-                downloadable(&id)?;
-                catalog.item(&id).await.map_err(catalog_error)?;
-                federation
-                    .download_options(&who, &id, device_of(hello))
-                    .await
-                    .map(Reply::DownloadOptions)
-                    .map_err(proxy_error)
-            }
-            Request::PrepareDownload {
-                id, source, tracks, ..
-            } if let Some(federation) = origin_of(federation, &id) => {
-                downloadable(&id)?;
-                catalog.item(&id).await.map_err(catalog_error)?;
-                federation
-                    .prepare_download(&who, &id, source, tracks, device_of(hello))
-                    .await
-                    .map(Reply::Download)
-                    .map_err(proxy_error)
-            }
-            Request::DownloadAddonOptions { id } => self
-                .download_addon_options(&who, &id)
-                .await
-                .map(Reply::DownloadAddonOptions),
-            Request::ReadTrackSubtitle {
-                id,
-                subtitle,
-                offset,
-                version,
-            } => {
-                let reply = self
-                    .read_track_subtitle(hello, &id, subtitle, offset, version)
-                    .await;
-                if reply.is_ok() {
-                    self.services.metrics.subtitle_reads.inc();
-                }
-                reply
-            }
-            Request::PrepareAudioAddon { id, audio } => self
-                .prepare_audio_addon(hello, &who, &id, audio)
-                .await
-                .map(Reply::Download),
             Request::DownloadOptions { id, device } => self
-                .download_options(state, hello, &who, &id, device.as_ref())
+                .services
+                .download()
+                .options(&caller, &id, device.as_ref())
                 .await
-                .map(Reply::DownloadOptions),
+                .map(Reply::DownloadOptions)
+                .map_err(download_service_error),
             Request::PrepareDownload {
                 id,
                 source,
                 tracks,
                 device,
             } => self
-                .prepare_download(state, hello, &who, &id, source, tracks, device.as_ref())
+                .services
+                .download()
+                .prepare(&caller, &id, source, tracks, device.as_ref())
                 .await
-                .map(Reply::Download),
-            Request::DownloadStatus { ids } => {
-                if ids.len() > spoolframe_protocol::downloads::MAX_ASKED {
-                    return Err(Error::InvalidInput {
-                        message: format!(
-                            "at most {} downloads are asked about at once",
-                            spoolframe_protocol::downloads::MAX_ASKED
-                        ),
-                    });
-                }
-                // Each id answered alone: one not the user's (or no
-                // longer kept) is gone, and never fails the rest.
-                let statuses = self
-                    .services
-                    .downloads
-                    .statuses(&principal, &ids)
-                    .await
-                    .map_err(downloads_error)?;
-                let hidden = self.hidden_downloads(&who, statuses.keys()).await;
-                // P8-07: those of a paired server's items, as it says.
-                let mut remote = match federation {
-                    Some(federation) if !matches!(who, Who::Remote(_)) => federation
-                        .download_statuses(&who, &ids)
-                        .await
-                        .map_err(proxy_error)?,
-                    _ => Default::default(),
-                };
-                let mut downloads = Vec::with_capacity(ids.len());
-                let mut gone = Vec::new();
-                for id in ids {
-                    if let Some(info) = remote.found.remove(&id) {
-                        downloads.push(info);
-                        continue;
-                    }
-                    // A download token's session (P8-07) sees its own item's.
-                    let status = statuses.get(&id).cloned().filter(|status| match &who {
-                        Who::Remote(remote) => {
-                            crate::remote_sessions::reaches_download(remote, &id, &status.media_id)
-                        }
-                        _ => true,
-                    });
-                    match status {
-                        Some(status) => {
-                            let mut info = download_info(
-                                id,
-                                &status.state,
-                                status.class,
-                                status.carried,
-                                status.expected_size,
-                            );
-                            // P9-12: of a source no longer shared with them.
-                            if hidden.contains(&info.id) {
-                                no_longer_shared(&mut info);
-                            }
-                            downloads.push(info);
-                        }
-                        None => gone.push(id),
-                    }
-                }
-                Ok(Reply::Downloads { downloads, gone })
-            }
-            Request::CancelDownload { id } => {
-                // P8-07: a paired server's item's, told to that server.
-                if let Some(federation) = federation
-                    && !matches!(who, Who::Remote(_))
-                    && federation
-                        .cancel_download(&who, &id)
-                        .await
-                        .map_err(proxy_error)?
-                {
-                    return Ok(Reply::Done);
-                }
-                // A download token's session cancels its own item's, and
-                // ends with it: its download's tokens end at its cancel.
-                if let Who::Remote(remote) = &who {
-                    let status = self
-                        .services
-                        .downloads
-                        .status(&principal, &id)
-                        .await
-                        .map_err(downloads_error)?;
-                    if !status.is_some_and(|status| {
-                        crate::remote_sessions::reaches_download(remote, &id, &status.media_id)
-                    }) {
-                        return Err(no_such_download());
-                    }
-                }
-                if self
-                    .services
-                    .downloads
-                    .cancel(&principal, &id)
-                    .await
-                    .map_err(downloads_error)?
-                {
-                    if let Who::Remote(remote) = &who {
-                        self.end_download_sessions(remote, &id);
-                    }
-                    Ok(Reply::Done)
-                } else {
-                    Err(no_such_download())
-                }
-            }
+                .map(Reply::Download)
+                .map_err(download_service_error),
+            Request::DownloadAddonOptions { id } => self
+                .services
+                .download()
+                .addon_options(&caller, &id)
+                .await
+                .map(Reply::DownloadAddonOptions)
+                .map_err(download_service_error),
+            Request::ReadTrackSubtitle {
+                id,
+                subtitle,
+                offset,
+                version,
+            } => self
+                .services
+                .download()
+                .read_track_subtitle(&caller, &id, subtitle, offset, version)
+                .await
+                .map(|(bytes, total, version)| Reply::SubtitleChunk {
+                    format: SubtitleFormat::WebVtt,
+                    bytes,
+                    total,
+                    version,
+                })
+                .map_err(download_service_error),
+            Request::PrepareAudioAddon { id, audio } => self
+                .services
+                .download()
+                .prepare_audio_addon(&caller, &id, audio)
+                .await
+                .map(Reply::Download)
+                .map_err(download_service_error),
+            Request::DownloadStatus { ids } => self
+                .services
+                .download()
+                .statuses(&caller, ids)
+                .await
+                .map(|statuses| Reply::Downloads {
+                    downloads: statuses.downloads,
+                    gone: statuses.gone,
+                })
+                .map_err(download_service_error),
+            Request::CancelDownload { id } => self
+                .services
+                .download()
+                .cancel(&caller, &id)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(download_service_error),
             Request::SendDiagnostics { report } => {
                 self.keep_diagnostics(connection, hello, &session, &who, report)
                     .await
@@ -6646,125 +6302,41 @@ impl ClientProtocol {
             Request::SyncOfflineWatch {
                 device_now,
                 entries,
-            } => {
-                use spoolframe_protocol::downloads::MAX_ASKED;
-                if entries.len() > MAX_ASKED {
-                    return Err(Error::InvalidInput {
-                        message: format!("at most {MAX_ASKED} entries are synced at once"),
-                    });
-                }
-                if let Some(empty) = entries
-                    .iter()
-                    .find(|e| e.position_ms.is_none() && e.watched.is_none())
-                {
-                    return Err(Error::InvalidInput {
-                        message: format!(
-                            "the entry for {} has no position and no watched",
-                            empty.id
-                        ),
-                    });
-                }
-                let entries: Vec<_> = entries
-                    .into_iter()
-                    .map(|entry| {
-                        let offline = crate::watch::Offline {
-                            position: entry.position_ms.map(Duration::from_millis),
-                            watched: entry.watched,
-                            at: entry.at,
-                            device_now,
-                        };
-                        (entry.id, offline)
-                    })
-                    .collect();
-                let synced = self
-                    .services
-                    .watch
-                    .offline(principal, entries, Some(connection.stable_id()))
-                    .await
-                    .map_err(watch_error)?;
-                Ok(Reply::OfflineWatchSynced {
+            } => self
+                .services
+                .download()
+                .sync_offline_watch(&caller, device_now, entries)
+                .await
+                .map(|synced| Reply::OfflineWatchSynced {
                     outcomes: synced.into_iter().map(Into::into).collect(),
                 })
-            }
+                .map_err(download_service_error),
             Request::MusicDownloadChanges {
                 artists,
                 playlists,
                 liked,
                 since,
-            } => {
-                use crate::playlists::Followed;
-                use spoolframe_protocol::downloads::MAX_FOLLOWED;
-                if artists.len() + playlists.len() > MAX_FOLLOWED {
-                    return Err(Error::InvalidInput {
-                        message: format!(
-                            "at most {MAX_FOLLOWED} artists and playlists are asked about at once"
-                        ),
-                    });
-                }
-                let followed: Vec<Followed> = artists
-                    .into_iter()
-                    .map(Followed::Artist)
-                    .chain(playlists.into_iter().map(Followed::Playlist))
-                    .chain(liked.then_some(Followed::Liked))
-                    .collect();
-                let (changes, cursor) = crate::downloads::followed::changes(
-                    &self.services.playlists,
-                    &actor,
-                    &followed,
-                    since.as_deref(),
-                )
+            } => self
+                .services
+                .download()
+                .music_changes(&caller, artists, playlists, liked, since.as_deref())
                 .await
-                .map_err(playlists_error)?;
-                Ok(Reply::MusicDownloadChanges { changes, cursor })
-            }
+                .map(|(changes, cursor)| Reply::MusicDownloadChanges { changes, cursor })
+                .map_err(download_service_error),
             Request::SyncOfflinePlays {
                 device_now,
                 plays,
                 liked,
-            } => {
-                use spoolframe_protocol::downloads::MAX_ASKED;
-                if plays.len() + liked.len() > MAX_ASKED {
-                    return Err(Error::InvalidInput {
-                        message: format!("at most {MAX_ASKED} plays and likes are synced at once"),
-                    });
-                }
-                let endpoint = connection.remote_id().to_string();
-                let mut played = Vec::with_capacity(plays.len());
-                for play in plays {
-                    let synced = self
-                        .services
-                        .watch
-                        .offline_play(
-                            principal,
-                            &play.track,
-                            crate::watch::OfflinePlay {
-                                at: play.at,
-                                device_now,
-                                played: Duration::from_millis(play.played_ms),
-                                endpoint_id: Some(&endpoint),
-                                device_name: hello.device_name.as_deref(),
-                                source: play.source.as_ref(),
-                            },
-                        )
-                        .await
-                        .map_err(watch_error)?;
-                    played.push(synced.into());
-                }
-                let mut likes = Vec::with_capacity(liked.len());
-                for like in liked {
-                    let synced = self
-                        .services
-                        .playlists
-                        .offline_like(&actor, &like.track, like.liked, like.at, device_now)
-                        .await
-                        .map_err(playlists_error)?;
-                    likes.push(synced.into());
-                }
-                Ok(Reply::OfflinePlaysSynced {
-                    plays: played,
-                    liked: likes,
+            } => self
+                .services
+                .download()
+                .sync_offline_plays(&caller, device_now, plays, liked)
+                .await
+                .map(|(plays, liked)| Reply::OfflinePlaysSynced {
+                    plays: plays.into_iter().map(Into::into).collect(),
+                    liked: liked.into_iter().map(Into::into).collect(),
                 })
-            }
+                .map_err(download_service_error),
             // The pre-auth requests (Hello, AuthMethods, the sign-ins,
             // pairing, RedeemPlayToken), and those this server does not
             // know, are answered before the session check. One added
@@ -7708,24 +7280,7 @@ impl ClientProtocol {
         stream: &SubtitleStream,
         to: SubtitleFormat,
     ) -> watch::Receiver<TextState> {
-        // A synced or offset subtitle (PX-03) is made from what it is
-        // served as.
-        let served;
-        let stream = match &stream.source {
-            SubtitleSource::External { path } => {
-                let resolved = self.services.subtitle_timings.resolve(path).await;
-                served = SubtitleStream {
-                    source: SubtitleSource::External { path: resolved },
-                    ..stream.clone()
-                };
-                &served
-            }
-            SubtitleSource::Embedded { .. } => stream,
-        };
-        self.services
-            .subtitles
-            .text(TextSource { path, stream, to })
-            .await
+        self.services.media().text_of(path, stream, to).await
     }
 
     /// Tell the work done ahead of a play ([`crate::next_up`]) that `of`
@@ -8213,401 +7768,18 @@ impl ClientProtocol {
         })
     }
 
-    /// A download token's session (P8-07) cancelled download `id`: the
-    /// sessions download tokens opened for it end, its user's server's own
-    /// for the item and a device's for that download alike. A download of
-    /// SA's ends at its cancel.
-    fn end_download_sessions(&self, remote: &crate::remote_sessions::RemoteSessionUser, id: &str) {
-        use spoolframe_protocol::federation::TokenScope;
-        let principal = remote.principal();
-        let ended = self.services.auth.remote_sessions().end_where(|u| {
-            u.scope == TokenScope::Download
-                && u.principal() == principal
-                && u.item == remote.item
-                && u.download.as_deref().is_none_or(|one| one == id)
-        });
-        tracing::debug!(
-            download = id,
-            ended,
-            "a paired server's download is cancelled"
-        );
-    }
-
-    /// What `who`'s device may download of `id` (PX-38): the device
-    /// `device` names for a paired server's user (P8-07), else this
-    /// connection's.
-    async fn download_options(
-        &self,
-        state: &ConnectionState,
-        hello: &spoolframe_protocol::Hello,
-        who: &Who,
-        id: &MediaId,
-        device: Option<&spoolframe_protocol::downloads::DownloadDevice>,
-    ) -> Result<spoolframe_protocol::downloads::DownloadOptionsInfo, Error> {
-        use crate::downloads::plan::{self, Decision, Subtitle, Tracks};
-        use spoolframe_protocol::downloads::{
-            DownloadOptionsInfo, DownloadTracks, LeftOutSubtitle, OriginalDownload,
-        };
-        let principal = who.principal();
-        let (class, device_caps) = download_class(hello, who, device)?;
-        let kind = downloadable(id)?;
-        let (path, descriptor) = self.describe(id).await?;
-        if kind == Downloadable::Track {
-            return music_download_options(&descriptor, class);
-        }
-        let store = self.store();
-        let preferences = self.track_preferences(who).await?;
-        let scope = self.override_scope(id).await?;
-        let override_ = store
-            .track_override(principal, &scope)
-            .await
-            .map_err(internal)?;
-        let preferred = DownloadTracks::from(plan::preferred(
-            &descriptor,
-            &preferences,
-            override_.as_ref(),
-            device_language(state),
-        ));
-        let caps = device_caps
-            .or_else(|| capabilities(state, None))
-            .unwrap_or_else(|| class.capabilities());
-        let every: Vec<u32> = (0..descriptor.subtitles.len() as u32).collect();
-        let ways = plan::subtitles(
-            &descriptor,
-            class,
-            &every,
-            self.services
-                .subtitles
-                .preference(preferences.subtitles.bitmap),
-            self.services.subtitles.ocr(),
-        );
-        let decision = plan::original(&descriptor, class, &caps, &Tracks::All).map_err(|e| {
-            Error::InvalidInput {
-                message: e.to_string(),
-            }
-        })?;
-        // As the download would be: not as it is with a subtitle left out
-        // or read as text.
-        let settled = plan::settled(decision, &ways);
-        let original = match settled.clone() {
-            Decision::AsIs => OriginalDownload::AsIs,
-            Decision::Remux => OriginalDownload::Remux,
-            Decision::Convert { video, audio, .. } => OriginalDownload::Convert {
-                video: !video.copied,
-                // Stream indexes, as the copy names them, to places.
-                audio: (0..descriptor.audio.len() as u32)
-                    .filter(|&at| audio.contains(&descriptor.audio[at as usize].index))
-                    .collect(),
-            },
-        };
-        let left_out = ways
-            .into_iter()
-            .filter_map(|(subtitle, way)| match way {
-                Subtitle::LeftOut(reason) => Some(LeftOutSubtitle { subtitle, reason }),
-                Subtitle::Written | Subtitle::ReadAsText => None,
-            })
-            .collect();
-        let played: Vec<_> = store
-            .optimized_profiles()
-            .await
-            .map_err(internal)?
-            .into_iter()
-            .filter(|p| plan::plays(&caps, p))
-            .collect();
-        let estimates = self
-            .services
-            .downloads
-            .estimates(&path, &descriptor, settled, &played, &caps)
-            .await
-            .map_err(downloads_error)?;
-        Ok(DownloadOptionsInfo {
-            tracks: descriptor.tracks(),
-            preferred,
-            profiles: played.into_iter().map(|p| p.name).collect(),
-            original,
-            left_out,
-            estimates,
-        })
-    }
-
-    /// Prepare `who`'s download of `id` (PX-38), with their PX-13 choice
-    /// for picture subtitles, for the device `device` names for a paired
-    /// server's user (P8-07), else this connection's.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the request's parts, named at the one call site"
-    )]
-    async fn prepare_download(
-        &self,
-        state: &ConnectionState,
-        hello: &spoolframe_protocol::Hello,
-        who: &Who,
-        id: &MediaId,
-        source: spoolframe_protocol::downloads::DownloadSource,
-        tracks: spoolframe_protocol::downloads::DownloadTracks,
-        device: Option<&spoolframe_protocol::downloads::DownloadDevice>,
-    ) -> Result<spoolframe_protocol::downloads::DownloadInfo, Error> {
-        use crate::downloads::plan::{Source, Tracks, UnknownTracks};
-        use spoolframe_protocol::downloads::DownloadSource;
-        let principal = who.principal();
-        let (class, device_caps) = download_class(hello, who, device)?;
-        if downloadable(id)? == Downloadable::Track {
-            return self
-                .prepare_track_download(principal, id, class, source)
-                .await;
-        }
-        let source = match source {
-            DownloadSource::Original => Source::Original,
-            DownloadSource::Profile { name } => Source::Profile(name),
-            DownloadSource::Aac256 => {
-                return Err(Error::InvalidInput {
-                    message: "only a track is downloaded as AAC 256".into(),
-                });
-            }
-            _ => {
-                return Err(Error::InvalidInput {
-                    message: "a download source this server does not know".into(),
-                });
-            }
-        };
-        let tracks = Tracks::try_from(tracks).map_err(|UnknownTracks| Error::InvalidInput {
-            message: "a choice of tracks this server does not know".into(),
-        })?;
-        let (path, descriptor) = self.describe(id).await?;
-        let preferences = self.track_preferences(who).await?;
-        let scope = self.override_scope(id).await?;
-        let override_ = self
-            .store()
-            .track_override(principal, &scope)
-            .await
-            .map_err(internal)?;
-        let default_subtitle = crate::tracks::choose(
-            &descriptor.tracks(),
-            &preferences,
-            override_.as_ref(),
-            device_language(state),
-        )
-        .selection
-        .subtitle;
-        let caps = device_caps.or_else(|| capabilities(state, None));
-        let media_id = id.to_string();
-        let prepared = self
-            .services
-            .downloads
-            .prepare(crate::downloads::PrepareRequest {
-                principal,
-                media_id: &media_id,
-                media: &path,
-                descriptor: &descriptor,
-                class,
-                capabilities: caps.as_ref(),
-                source,
-                tracks,
-                bitmap: self
-                    .services
-                    .subtitles
-                    .preference(preferences.subtitles.bitmap),
-                default_subtitle,
-            })
-            .await;
-        self.record_download_source(&prepared, &media_id).await;
-        prepared_info(prepared, class)
-    }
-
-    /// Item `id`'s tracks, as `Tracks` answers: `descriptor`'s, each
-    /// subtitle with its timing (PX-03) and, for `who`, where it was
-    /// downloaded from (PX-02).
+    /// Item `id`'s tracks, as `Tracks` answers ([`spoolframe_services::media`]).
     async fn item_tracks(
         &self,
         id: &MediaId,
         descriptor: &MediaDescriptor,
         who: &Who,
     ) -> Result<spoolframe_types::MediaTracks, Error> {
-        let mut tracks = descriptor.tracks();
-        let timings = self.services.subtitle_timings.timings(descriptor).await;
-        for (track, timing) in tracks.subtitles.iter_mut().zip(timings) {
-            track.timing = timing;
-        }
-        let downloads = self
-            .services
-            .subtitle_downloads
-            .downloads(id, descriptor, &who.actor())
+        self.services
+            .media()
+            .item_tracks(id, descriptor, who)
             .await
-            .map_err(internal)?;
-        for (track, download) in tracks.subtitles.iter_mut().zip(downloads) {
-            track.download = download;
-        }
-        Ok(tracks)
-    }
-
-    /// What `who` may add to a download of film or episode `id`
-    /// (`spoolframe:download-addons`): each audio track with its file's
-    /// size, and each subtitle, with why one cannot be read as WebVTT.
-    async fn download_addon_options(
-        &self,
-        who: &Who,
-        id: &MediaId,
-    ) -> Result<spoolframe_protocol::downloads::DownloadAddonOptions, Error> {
-        use crate::downloads::addon;
-        use spoolframe_protocol::downloads::{AddonAudio, AddonSubtitle, DownloadAddonOptions};
-        addon_item(id)?;
-        let (_, descriptor) = self.describe(id).await?;
-        let tracks = self.item_tracks(id, &descriptor, who).await?;
-        // The class does not change a size: a converted track's rate is
-        // the same on both.
-        let audio = (0..descriptor.audio.len() as u32)
-            .map(|track| {
-                let size = addon::audio(&descriptor, crate::downloads::DeviceClass::Apple, track)
-                    .ok()
-                    .and_then(|plan| addon::estimate(&descriptor, track, &plan.decision));
-                AddonAudio {
-                    track,
-                    size,
-                    left_out: None,
-                }
-            })
-            .collect();
-        let ocr = self.services.subtitles.ocr();
-        let subtitles = descriptor
-            .subtitles
-            .iter()
-            .enumerate()
-            .map(|(track, stream)| AddonSubtitle {
-                track: track as u32,
-                left_out: addon::subtitle_left_out(stream, ocr),
-            })
-            .collect();
-        Ok(DownloadAddonOptions {
-            tracks,
-            audio,
-            subtitles,
-        })
-    }
-
-    /// One chunk of subtitle `subtitle` of film or episode `id` as WebVTT
-    /// (`spoolframe:download-addons`), as `ReadSubtitle` reads one: made
-    /// as a playback's would be (converted, read as it is served, or read
-    /// as text from pictures), and on an Apple device moved later by the
-    /// film's start, onto the timeline of its MP4, which keeps the
-    /// film's timestamps.
-    async fn read_track_subtitle(
-        &self,
-        hello: &spoolframe_protocol::Hello,
-        id: &MediaId,
-        subtitle: u32,
-        offset: u64,
-        version: Option<u64>,
-    ) -> Result<Reply, Error> {
-        let class = downloads_offered(hello)?;
-        addon_item(id)?;
-        let (path, descriptor) = self.describe(id).await?;
-        let stream =
-            descriptor
-                .subtitles
-                .get(subtitle as usize)
-                .ok_or_else(|| Error::InvalidInput {
-                    message: format!("subtitle {subtitle}: no such track"),
-                })?;
-        if let Some(reason) =
-            crate::downloads::addon::subtitle_left_out(stream, self.services.subtitles.ocr())
-        {
-            return Err(Error::InvalidInput { message: reason });
-        }
-        let text = read_text(self.text_of(&path, stream, SubtitleFormat::WebVtt).await).await?;
-        let start = match class {
-            crate::downloads::DeviceClass::Apple => self
-                .services
-                .subtitles
-                .start_time(&path)
-                .await
-                .map_err(|e| {
-                    tracing::warn!(%id, error = %e, "cannot read a film's start");
-                    Error::Unavailable {
-                        message: "the media file could not be read".into(),
-                    }
-                })?,
-            crate::downloads::DeviceClass::Linux => Duration::ZERO,
-        };
-        let (bytes, total, version) = read_moved_subtitle(&text, offset, version, start).await?;
-        Ok(Reply::SubtitleChunk {
-            format: SubtitleFormat::WebVtt,
-            bytes,
-            total,
-            version,
-        })
-    }
-
-    /// Prepare `who`'s audio track `audio` of film or episode `id` as a
-    /// file of its own (`spoolframe:download-addons`): a download like any
-    /// other, for this connection's device.
-    async fn prepare_audio_addon(
-        &self,
-        hello: &spoolframe_protocol::Hello,
-        who: &Who,
-        id: &MediaId,
-        audio: u32,
-    ) -> Result<spoolframe_protocol::downloads::DownloadInfo, Error> {
-        let class = downloads_offered(hello)?;
-        addon_item(id)?;
-        let (path, descriptor) = self.describe(id).await?;
-        let media_id = id.to_string();
-        let prepared = self
-            .services
-            .downloads
-            .prepare_audio_addon(crate::downloads::AddonRequest {
-                principal: who.principal(),
-                media_id: &media_id,
-                media: &path,
-                descriptor: &descriptor,
-                class,
-                audio,
-            })
-            .await;
-        self.record_download_source(&prepared, &media_id).await;
-        prepared_info(prepared, class)
-    }
-
-    /// Prepare `principal`'s download of track `id` from `source`
-    /// (PX-51).
-    async fn prepare_track_download(
-        &self,
-        principal: Principal,
-        id: &MediaId,
-        class: crate::downloads::DeviceClass,
-        source: spoolframe_protocol::downloads::DownloadSource,
-    ) -> Result<spoolframe_protocol::downloads::DownloadInfo, Error> {
-        use crate::downloads::music::MusicQuality;
-        use spoolframe_protocol::downloads::DownloadSource;
-        let quality = match source {
-            DownloadSource::Original => MusicQuality::Original,
-            DownloadSource::Aac256 => MusicQuality::Aac256,
-            DownloadSource::Profile { .. } => {
-                return Err(Error::InvalidInput {
-                    message: "a track is downloaded in original or aac256, not a profile".into(),
-                });
-            }
-            _ => {
-                return Err(Error::InvalidInput {
-                    message: "a download source this server does not know".into(),
-                });
-            }
-        };
-        let (path, descriptor) = self.describe(id).await?;
-        let media_id = id.to_string();
-        let prepared = self
-            .services
-            .downloads
-            .prepare_music(crate::downloads::MusicRequest {
-                principal,
-                media_id: &media_id,
-                media: &path,
-                descriptor: &descriptor,
-                class,
-                quality,
-            })
-            .await;
-        self.record_download_source(&prepared, &media_id).await;
-        prepared_info(prepared, class)
+            .map_err(media_error)
     }
 
     /// Off the LAN, a playback takes a share of the uplink (PX-46), and
@@ -8803,19 +7975,11 @@ impl ClientProtocol {
 
     /// `id`'s media file and Spoolframe's description of it.
     async fn describe(&self, id: &MediaId) -> Result<(PathBuf, Arc<MediaDescriptor>), Error> {
-        let path = self
-            .services
-            .catalog
-            .media_path(id)
+        self.services
+            .media()
+            .describe(id)
             .await
-            .map_err(catalog_error)?;
-        let descriptor = self.services.prober.describe(&path).await.map_err(|e| {
-            tracing::warn!(%id, error = %e, "cannot describe a media file");
-            Error::Unavailable {
-                message: "the media file could not be read".into(),
-            }
-        })?;
-        Ok((path, descriptor))
+            .map_err(media_error)
     }
 
     /// `descriptor` with its subtitle `index`, when a file, as what it is
@@ -8899,21 +8063,16 @@ impl ClientProtocol {
         ))
     }
 
-    /// `who`'s track preferences: a paired server's user's as their own
-    /// server gave them with the play token (P8-04), this server having
-    /// none of theirs; anyone else's as kept here.
+    /// `who`'s track preferences ([`spoolframe_services::media`]).
     async fn track_preferences(
         &self,
         who: &Who,
     ) -> Result<spoolframe_types::TrackPreferences, Error> {
-        match who {
-            Who::Remote(remote) => Ok(remote.preferences.clone().unwrap_or_default()),
-            _ => self
-                .store()
-                .track_preferences(who.principal())
-                .await
-                .map_err(internal),
-        }
+        self.services
+            .media()
+            .track_preferences(who)
+            .await
+            .map_err(media_error)
     }
 
     /// `ChangeSubtitle` and `ChangeAudio`: the playback planned again
@@ -9073,12 +8232,14 @@ impl ClientProtocol {
         })
     }
 
-    /// What a track override for `id` applies to: its show for an episode,
-    /// so a pick carries to the rest of the series; else `id` itself.
+    /// What a track override for `id` applies to
+    /// ([`spoolframe_services::media`]).
     async fn override_scope(&self, id: &MediaId) -> Result<String, Error> {
-        tracks::override_scope(self.services.catalog.as_ref(), id)
+        self.services
+            .media()
+            .override_scope(id)
             .await
-            .map_err(catalog_error)
+            .map_err(media_error)
     }
 
     /// A sign-in done: the connection told it is signed in, and the reply
@@ -9846,12 +9007,7 @@ impl Asked {
 fn downloads_offered(
     hello: &spoolframe_protocol::Hello,
 ) -> Result<crate::downloads::DeviceClass, Error> {
-    crate::downloads::DeviceClass::of(hello.platform).ok_or_else(|| Error::Unsupported {
-        request: format!(
-            "downloads on {}: only an iPhone, iPad, Mac or Linux client downloads",
-            hello.platform.as_str()
-        ),
-    })
+    spoolframe_services::download::offered(hello.platform).map_err(download_service_error)
 }
 
 /// Federation (P8-01) for `request`, if this server has it on and the
@@ -9879,168 +9035,9 @@ fn origin_of<'f>(
     federation.filter(|_| id.remote().is_some())
 }
 
-/// The class `who`'s download is made for, and what its device plays when
-/// it says: the device `device` names, for a paired server's user (P8-07),
-/// else the connection's, as [`downloads_offered`] says.
-fn download_class(
-    hello: &spoolframe_protocol::Hello,
-    who: &Who,
-    device: Option<&spoolframe_protocol::downloads::DownloadDevice>,
-) -> Result<
-    (
-        crate::downloads::DeviceClass,
-        Option<spoolframe_types::ClientCapabilities>,
-    ),
-    Error,
-> {
-    let (Who::Remote(_), Some(device)) = (who, device) else {
-        return Ok((downloads_offered(hello)?, None));
-    };
-    let class =
-        crate::downloads::DeviceClass::of(device.platform).ok_or_else(|| Error::Unsupported {
-            request: format!(
-                "downloads on {}: only an iPhone, iPad, Mac or Linux client downloads",
-                device.platform.as_str()
-            ),
-        })?;
-    Ok((class, device.capabilities.clone()))
-}
-
-/// The device a paired server's item is downloaded for (P8-07): this
-/// connection's, as its `Hello` says.
-fn device_of(hello: &spoolframe_protocol::Hello) -> spoolframe_protocol::downloads::DownloadDevice {
-    spoolframe_protocol::downloads::DownloadDevice {
-        platform: hello.platform,
-        capabilities: hello.capabilities.clone(),
-    }
-}
-
-/// What a `class` device may download of a track (PX-51): its one audio
-/// track, no profiles, and what original quality would be.
-fn music_download_options(
-    descriptor: &MediaDescriptor,
-    class: crate::downloads::DeviceClass,
-) -> Result<spoolframe_protocol::downloads::DownloadOptionsInfo, Error> {
-    use crate::downloads::music::{MusicQuality, plan};
-    use crate::downloads::plan::Decision;
-    use spoolframe_protocol::downloads::{DownloadOptionsInfo, DownloadTracks, OriginalDownload};
-    let planned =
-        plan(descriptor, class, MusicQuality::Original).map_err(|e| Error::InvalidInput {
-            message: e.to_string(),
-        })?;
-    Ok(DownloadOptionsInfo {
-        tracks: descriptor.tracks(),
-        preferred: DownloadTracks::Chosen {
-            audio: vec![0],
-            subtitles: Vec::new(),
-        },
-        profiles: Vec::new(),
-        original: match planned.decision {
-            Decision::AsIs => OriginalDownload::AsIs,
-            Decision::Remux => OriginalDownload::Remux,
-            Decision::Convert { .. } => OriginalDownload::Convert {
-                video: false,
-                audio: vec![0],
-            },
-        },
-        left_out: Vec::new(),
-        // Films and episodes only.
-        estimates: Vec::new(),
-    })
-}
-
-/// What a download of an item is: a film's or an episode's (PX-38), or
-/// a track's (PX-51).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Downloadable {
-    Film,
-    Track,
-}
-
-/// Films and episodes are downloaded (PX-38), and tracks (PX-51);
-/// nothing else.
-fn downloadable(id: &MediaId) -> Result<Downloadable, Error> {
-    if crate::watch::tracked(id) {
-        return Ok(Downloadable::Film);
-    }
-    if id.kind() != MediaKind::Track {
-        return Err(Error::InvalidInput {
-            message: "only films, episodes and tracks are downloaded".into(),
-        });
-    }
-    Ok(Downloadable::Track)
-}
-
-/// A film or an episode has add-ons (`spoolframe:download-addons`);
-/// nothing else.
-fn addon_item(id: &MediaId) -> Result<(), Error> {
-    match downloadable(id)? {
-        Downloadable::Film => Ok(()),
-        Downloadable::Track => Err(Error::InvalidInput {
-            message: "only films and episodes have download add-ons".into(),
-        }),
-    }
-}
-
 fn no_such_download() -> Error {
     Error::NotFound {
         what: "download".into(),
-    }
-}
-
-/// What a device is told of a download just prepared, as `class`'s.
-fn prepared_info(
-    prepared: Result<crate::downloads::Prepared, crate::downloads::DownloadError>,
-    class: crate::downloads::DeviceClass,
-) -> Result<spoolframe_protocol::downloads::DownloadInfo, Error> {
-    let prepared = prepared.map_err(downloads_error)?;
-    Ok(download_info(
-        prepared.id,
-        &prepared.state,
-        Some(class),
-        Some(prepared.carried),
-        prepared.expected_size,
-    ))
-}
-
-/// A download on the wire (PX-38), with the size it is expected to be
-/// when just prepared.
-fn download_info(
-    id: String,
-    state: &crate::downloads::DownloadState,
-    class: Option<crate::downloads::DeviceClass>,
-    carried: Option<crate::downloads::Carried>,
-    expected_size: Option<u64>,
-) -> spoolframe_protocol::downloads::DownloadInfo {
-    use spoolframe_protocol::downloads::{DownloadFile, DownloadInfo, FileTracks};
-    DownloadInfo {
-        id,
-        state: state.to_wire(),
-        file: class.zip(carried).map(|(class, carried)| DownloadFile {
-            container: carried.container.unwrap_or_else(|| class.container()),
-            tracks: FileTracks {
-                audio: carried.audio,
-                subtitles: carried.subtitles,
-            },
-        }),
-        expected_size,
-        no_longer_available: false,
-    }
-}
-
-/// A download of a source no longer shared with its user (P9-12), as a
-/// paired server's no longer shared is (P8-07): one made stays `Ready`,
-/// marked so, for the device to keep; one not made failed.
-fn no_longer_shared(info: &mut spoolframe_protocol::downloads::DownloadInfo) {
-    use spoolframe_protocol::downloads::{DownloadFailure, DownloadState};
-    match info.state {
-        DownloadState::Ready { .. } => info.no_longer_available = true,
-        _ => {
-            info.state = DownloadState::Failed {
-                reason: "it is no longer shared with you".into(),
-                cause: DownloadFailure::NoLongerAvailable,
-            }
-        }
     }
 }
 
@@ -10528,131 +9525,16 @@ fn not_a_show(show: &MediaId) -> Result<(), Error> {
     })
 }
 
-/// One chunk of a subtitle file (P2-11): at most [`SUBTITLE_CHUNK`] bytes
-/// from `offset`, the file's length and its version. At or past the end
-/// that is no bytes, so a client's loop ends. Only the chunk is read,
-/// however large the file.
-///
-/// With the `version` of an earlier chunk, a file that is not that one
-/// any more is `SubtitleChanged`, and none of it is read.
+/// One chunk of a subtitle file (P2-11)
+/// ([`spoolframe_services::media::read_subtitle`]).
 async fn read_subtitle(
     path: &Path,
     offset: u64,
     version: Option<u64>,
 ) -> Result<(Vec<u8>, u64, u64), Error> {
-    let (mut file, metadata, now) = open_versioned(path, version, None).await?;
-    let unreadable = |e: std::io::Error| {
-        tracing::warn!(path = %path.display(), error = %e, "cannot read a subtitle");
-        Error::Unavailable {
-            message: "the subtitle file could not be read".into(),
-        }
-    };
-    let total = metadata.len();
-    let mut bytes = Vec::new();
-    if offset < total {
-        file.seek(std::io::SeekFrom::Start(offset))
-            .await
-            .map_err(unreadable)?;
-        let mut chunk = file.take(SUBTITLE_CHUNK);
-        chunk.read_to_end(&mut bytes).await.map_err(unreadable)?;
-    }
-    Ok((bytes, total, now))
-}
-
-/// Open subtitle file `path` and say its version: of the open file, not
-/// of the path, so it is of the file the bytes come from, whatever the
-/// path names by then. It is taken before the bytes, so a write during
-/// the read gives the next chunk's request a version that no longer
-/// holds. `moved_by` (ms) is a move of the cues, which is part of the
-/// version. With the `version` of an earlier chunk, a file that is not
-/// that one any more is `SubtitleChanged`, and none of it is read.
-async fn open_versioned(
-    path: &Path,
-    version: Option<u64>,
-    moved_by: Option<i64>,
-) -> Result<(tokio::fs::File, std::fs::Metadata, u64), Error> {
-    let unreadable = |e: std::io::Error| {
-        tracing::warn!(path = %path.display(), error = %e, "cannot read a subtitle");
-        Error::Unavailable {
-            message: "the subtitle file could not be read".into(),
-        }
-    };
-    let file = crate::files::open_regular(path).await.map_err(unreadable)?;
-    let metadata = file.metadata().await.map_err(unreadable)?;
-    let mut now = subtitle_version(&metadata);
-    if let Some(by_ms) = moved_by {
-        now = hash_u64(&[now, by_ms as u64]);
-    }
-    if version.is_some_and(|read| read != now) {
-        return Err(Error::SubtitleChanged);
-    }
-    Ok((file, metadata, now))
-}
-
-/// One chunk of WebVTT file `path` as [`read_subtitle`] reads it, every
-/// cue moved later by `by` (a film's start, for a download's MP4). The
-/// file is read whole, as a subtitle is small, and moved; the version is
-/// the file's and the move's, so a film whose start is read otherwise
-/// later is another file to the client.
-async fn read_moved_subtitle(
-    path: &Path,
-    offset: u64,
-    version: Option<u64>,
-    by: Duration,
-) -> Result<(Vec<u8>, u64, u64), Error> {
-    if by.is_zero() {
-        return read_subtitle(path, offset, version).await;
-    }
-    let unreadable = |e: String| {
-        tracing::warn!(path = %path.display(), error = %e, "cannot read a subtitle");
-        Error::Unavailable {
-            message: "the subtitle file could not be read".into(),
-        }
-    };
-    let by_ms = i64::try_from(by.as_millis()).unwrap_or(i64::MAX);
-    let (mut file, _, now) = open_versioned(path, version, Some(by_ms)).await?;
-    let mut text = Vec::new();
-    file.read_to_end(&mut text)
+    spoolframe_services::media::read_subtitle(path, offset, version)
         .await
-        .map_err(|e| unreadable(e.to_string()))?;
-    let moved = spoolframe_media::subsync::shift(
-        &text,
-        spoolframe_media::subsync::TextFormat::WebVtt,
-        by_ms,
-    )
-    .map_err(|e| unreadable(e.to_string()))?;
-    let total = moved.len() as u64;
-    let from = usize::try_from(offset.min(total)).unwrap_or(moved.len());
-    let to = from
-        .saturating_add(SUBTITLE_CHUNK as usize)
-        .min(moved.len());
-    Ok((moved[from..to].to_vec(), total, now))
-}
-
-/// The first eight bytes of the hash of `parts`, each as its bytes.
-fn hash_u64(parts: &[u64]) -> u64 {
-    let mut hash = blake3::Hasher::new();
-    for part in parts {
-        hash.update(&part.to_le_bytes());
-    }
-    let mut first = [0; 8];
-    first.copy_from_slice(&hash.finalize().as_bytes()[..8]);
-    u64::from_le_bytes(first)
-}
-
-/// A value that names a subtitle file as it is now: another one once the
-/// file is written again (its length or its modification time changes) or
-/// replaced (another inode). A hash, so that a client learns nothing of
-/// the server's disk from it.
-fn subtitle_version(metadata: &std::fs::Metadata) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    hash_u64(&[
-        metadata.dev(),
-        metadata.ino(),
-        metadata.len(),
-        metadata.mtime() as u64,
-        metadata.mtime_nsec() as u64,
-    ])
+        .map_err(media_error)
 }
 
 /// What a playback plays (PX-37): `plan`, of what `source` reads (the
@@ -10868,6 +9750,64 @@ fn proxy_error(e: crate::federation::ProxyError) -> Error {
     match e {
         ProxyError::Assert(e) => assert_error(e),
         ProxyError::Origin(e) => e,
+    }
+}
+
+/// An item's media, or a subtitle's text, not had, on the wire.
+fn media_error(e: spoolframe_services::media::MediaError) -> Error {
+    use spoolframe_services::media::MediaError;
+    match e {
+        MediaError::Catalog(e) => catalog_error(e),
+        MediaError::Unreadable => Error::Unavailable {
+            message: "the media file could not be read".into(),
+        },
+        MediaError::Store(e) => internal(e),
+        MediaError::SubtitleUnreadable => Error::Unavailable {
+            message: "the subtitle file could not be read".into(),
+        },
+        MediaError::SubtitleChanged => Error::SubtitleChanged,
+    }
+}
+
+/// A picture, or an item's previews, not had or kept, on the wire.
+fn asset_error(e: spoolframe_services::assets::AssetError) -> Error {
+    use spoolframe_services::assets::AssetError;
+    match e {
+        AssetError::NotFound(what) => Error::NotFound { what },
+        AssetError::Catalog(e) => catalog_error(e),
+        AssetError::BadSize(size) | AssetError::Artwork(ArtworkError::BadSize(size)) => {
+            Error::Malformed {
+                message: format!("artwork size {} is not served", size.as_str()),
+            }
+        }
+        AssetError::Artwork(ArtworkError::Catalog(e)) => catalog_error(e),
+        AssetError::Artwork(other) => internal(other),
+        AssetError::Playlists(e) => playlists_error(e),
+        AssetError::ImageTooLarge => image_too_large(),
+        AssetError::PreviewsNotReady { done_percent } => Error::PreviewsNotReady { done_percent },
+        AssetError::NoPreviews => Error::NoPreviews,
+    }
+}
+
+/// A download, or an offline sync, refused or failed, on the wire
+/// (PX-38).
+fn download_service_error(e: spoolframe_services::download::DownloadError) -> Error {
+    use spoolframe_services::download::DownloadError;
+    match e {
+        DownloadError::Invalid(message) => Error::InvalidInput { message },
+        e @ DownloadError::NotOffered(_) => Error::Unsupported {
+            request: e.to_string(),
+        },
+        DownloadError::NoSuchDownload => no_such_download(),
+        DownloadError::Unavailable(message) => Error::Unavailable { message },
+        DownloadError::Media(e) => media_error(e),
+        DownloadError::Catalog(e) => catalog_error(e),
+        DownloadError::Downloads(e) => downloads_error(e),
+        DownloadError::Proxy(e) => proxy_error(e),
+        DownloadError::Playlists(e) => playlists_error(e),
+        DownloadError::Watch(e) => watch_error(e),
+        DownloadError::Store(e) => internal(e),
+        DownloadError::Read(e) => e,
     }
 }
 
