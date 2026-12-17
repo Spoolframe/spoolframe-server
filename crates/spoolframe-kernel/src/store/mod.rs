@@ -404,6 +404,11 @@ impl Store {
         self.clock.unix_secs()
     }
 
+    /// Milliseconds since the Unix epoch by its clock.
+    pub fn now_ms(&self) -> i64 {
+        self.clock.unix_ms()
+    }
+
     /// When a device with no server did something at `at` by its own
     /// clock, by this one: moved by how far the device's clock
     /// (`device_now`, read as it sent `at`) is from now, and kept no later

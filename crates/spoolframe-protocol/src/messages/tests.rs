@@ -400,6 +400,12 @@ fn every_request_round_trips() {
         Request::SavePosition {
             id: MediaId::new(Namespace::Plex, MediaKind::Episode, "70").unwrap(),
             position_ms: 149_858,
+            ago_ms: None,
+        },
+        Request::SavePosition {
+            id: MediaId::new(Namespace::Plex, MediaKind::Episode, "70").unwrap(),
+            position_ms: 149_858,
+            ago_ms: Some(90_000),
         },
         Request::MarkWatched {
             id: MediaId::new(Namespace::Plex, MediaKind::Movie, "1").unwrap(),

@@ -458,6 +458,7 @@ fn a_saved_position_is_kept_briefly_as_progress() {
     let save = Request::SavePosition {
         id: media(),
         position_ms: 1,
+        ago_ms: None,
     };
     assert_eq!(kept_ms(&save), Some(KEPT_BRIEFLY_MS));
 }

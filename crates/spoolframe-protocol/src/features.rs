@@ -284,6 +284,7 @@ mod tests {
         let save = crate::Request::SavePosition {
             id: "plex:movie:1".parse().unwrap(),
             position_ms: 1,
+            ago_ms: None,
         };
         assert_eq!(
             (Feature::of("spoolframe:save-position"), save.feature()),

@@ -496,6 +496,7 @@ impl On<SavePosition> {
         let request = Request::SavePosition {
             id: item.clone(),
             position_ms: u64::try_from(position.as_millis()).unwrap_or(u64::MAX),
+            ago_ms: None,
         };
         match self.session.call(request).await? {
             Reply::Done => Ok(()),

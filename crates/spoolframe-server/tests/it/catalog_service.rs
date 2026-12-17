@@ -223,7 +223,7 @@ async fn every_catalog_call_enters_the_caller_s_scope_itself() {
         ),
         (
             "save_position",
-            ignore(service.save_position(caller, film.clone(), 1_000)),
+            ignore(service.save_position(caller, film.clone(), 1_000, 0)),
         ),
         ("mark", ignore(service.mark(caller, film.clone(), true))),
         (

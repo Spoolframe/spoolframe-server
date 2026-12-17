@@ -617,6 +617,7 @@ fn save(key: u32, secs: u64) -> Request {
     Request::SavePosition {
         id: episode(key),
         position_ms: secs * 1000,
+        ago_ms: None,
     }
 }
 
@@ -643,6 +644,34 @@ async fn a_saved_position_lands_in_continue_watching() {
     assert_eq!(continue_watching(&bobs_tv, &bob).await, ids(&[]));
     tv.close().await;
     bobs_tv.close().await;
+    server.stop().await;
+}
+
+/// FD-107: a position saved late, with how long ago the person was there,
+/// is not written over one saved since; with no newer state, it is.
+#[tokio::test]
+async fn a_saved_position_older_than_the_state_there_is_is_done_and_not_written() {
+    let (server, _pms) = server("save-position-late").await;
+    let (tv, alice) = saving_positions(&server, "alice").await;
+    let at = |home: spoolframe_protocol::HomeScreen| {
+        home.continue_watching.iter().find_map(|item| match item {
+            spoolframe_types::Item::Episode(e) => e.playback.position,
+            _ => None,
+        })
+    };
+    let late = |secs: u64, ago_ms: u64| Request::SavePosition {
+        id: episode(211),
+        position_ms: secs * 1000,
+        ago_ms: Some(ago_ms),
+    };
+    // As of an hour ago, with nothing saved yet: written.
+    done(&tv, &alice, late(100, 3_600_000)).await;
+    assert_eq!(at(home(&tv, &alice).await), Some(Duration::from_secs(100)));
+    done(&tv, &alice, save(211, 600)).await;
+    // As of a minute ago, with the one just saved: kept.
+    done(&tv, &alice, late(200, 60_000)).await;
+    assert_eq!(at(home(&tv, &alice).await), Some(Duration::from_secs(600)));
+    tv.close().await;
     server.stop().await;
 }
 

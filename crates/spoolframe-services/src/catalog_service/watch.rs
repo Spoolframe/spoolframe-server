@@ -82,7 +82,6 @@ impl CatalogService<'_> {
                 )));
             }
             let principal = caller.principal();
-            let found = self.services.catalog.item(&id).await?;
             let position = Duration::from_millis(position_ms);
             // A track has no watch state, only its plays (PX-52).
             if crate::watch::tracked(&id) {
@@ -91,32 +90,55 @@ impl CatalogService<'_> {
                     .progress(principal, &id, position, Some(caller.origin))
                     .await?;
             }
-            let played = Played {
-                principal,
-                duration: crate::watch::length(None, &found.item),
-                credits: spoolframe_policy::watch::credits_to_end(&found.markers),
-                title_key: self.services.watch.title_key(&found).await,
-                item: found.item,
-                from: position,
-                // A paired server's report says nothing of it.
-                source: None,
-            };
-            // Played through this server (P8-04), its playback keeps
-            // its play.
-            Ok((!self.services.playbacks.playing(&principal.to_string(), &id)).then_some(played))
+            self.remote_play(caller, &id, position).await
         })
         .await
+    }
+
+    /// The play a paired server's item's progress at `position` is
+    /// reported to, unless a playback through this server keeps it
+    /// already (P8-04).
+    async fn remote_play(
+        &self,
+        caller: &Caller,
+        id: &MediaId,
+        position: Duration,
+    ) -> Result<Option<Played>, CatalogServiceError> {
+        let principal = caller.principal();
+        let found = self.services.catalog.item(id).await?;
+        let played = Played {
+            principal,
+            duration: crate::watch::length(None, &found.item),
+            credits: spoolframe_policy::watch::credits_to_end(&found.markers),
+            title_key: self.services.watch.title_key(&found).await,
+            item: found.item,
+            from: position,
+            // A paired server's report says nothing of it.
+            source: None,
+        };
+        Ok((!self.services.playbacks.playing(&principal.to_string(), id)).then_some(played))
     }
 
     /// Feature `spoolframe:save-position`: a playback's last report
     /// and its stop, for one the server ended, with no playback
     /// started to take them. An item they may not see is `NotFound`.
+    /// `ago_ms` is how long ago they were there: a state saved since is
+    /// kept (FD-107), and 0 is now.
+    ///
+    /// Written, a paired server's item's save is also the last word of
+    /// its play here, as the report it stands in for was (a direct
+    /// play's end sends no last report to a server that saves by item):
+    /// the play to report it to, and where, as
+    /// [`Self::update_watch_progress`] gives it. A film that reaches
+    /// watched only at its end is counted so. Nothing for a save not
+    /// written, or of this server's own item, which counts no play.
     pub async fn save_position(
         &self,
         caller: &Caller,
         id: MediaId,
         position_ms: u64,
-    ) -> Result<(), CatalogServiceError> {
+        ago_ms: u64,
+    ) -> Result<Option<(Played, Duration)>, CatalogServiceError> {
         scoped(caller, "save_position", async {
             // A paired server's user keeps their state at home (P8-03),
             // as their playback's reports and stop do. Its sessions'
@@ -128,6 +150,9 @@ impl CatalogService<'_> {
                     "a position saved on a paired server".into(),
                 ));
             }
+            // When the person was there, fixed as the request comes: what
+            // is saved while this waits its turn below is newer than it.
+            let as_of = self.services.watch.as_of(Duration::from_millis(ago_ms));
             // In turn with the reports of a playback of it on this
             // session, as each report is.
             let _progress = self
@@ -135,16 +160,32 @@ impl CatalogService<'_> {
                 .playbacks
                 .progress_control(&caller.session, &id)
                 .await;
-            self.services
+            let written = self
+                .services
                 .watch
                 .save_position(
                     caller.principal(),
                     &id,
                     Duration::from_millis(position_ms),
+                    as_of,
                     Some(caller.origin),
                 )
                 .await?;
-            Ok(())
+            let Some(position) =
+                written.filter(|_| id.namespace() == spoolframe_types::Namespace::Federated)
+            else {
+                return Ok(None);
+            };
+            // The save is made: a play that cannot be placed now does
+            // not fail it.
+            let played = match self.remote_play(caller, &id, position).await {
+                Ok(played) => played,
+                Err(error) => {
+                    tracing::debug!(%id, %error, "a saved position's play is not kept");
+                    None
+                }
+            };
+            Ok(played.map(|played| (played, position)))
         })
         .await
     }

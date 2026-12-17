@@ -17,7 +17,7 @@ use spoolframe_types::{Item, MediaId, MediaKind, Namespace, PlaybackState};
 
 use crate::principal::Principal;
 use crate::store::plays::PlayedKind;
-use crate::store::watch::WatchUpdate;
+use crate::store::watch::{AsOf, TitleRows, TitleSaved, WatchUpdate};
 use crate::store::{Store, StoreError};
 pub use spoolframe_policy::watch::WatchRules;
 use spoolframe_policy::watch::credits_to_end;
@@ -36,6 +36,10 @@ pub enum WatchError {
     Catalog(#[from] CatalogError),
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// The item's state was not written: its title's rows kept changing
+    /// under the write. Nothing was done; asked again, it is.
+    #[error("the watch state of {0} is being changed; try again")]
+    Busy(MediaId),
 }
 
 impl WatchError {
@@ -45,6 +49,7 @@ impl WatchError {
     fn from_shared(shared: Arc<WatchError>) -> WatchError {
         Arc::try_unwrap(shared).unwrap_or_else(|shared| match &*shared {
             WatchError::NotTracked(id) => WatchError::NotTracked(id.clone()),
+            WatchError::Busy(id) => WatchError::Busy(id.clone()),
             WatchError::Catalog(e) => WatchError::Catalog(e.copied()),
             WatchError::Store(e) => {
                 WatchError::Store(StoreError::Db(sqlx::Error::Protocol(e.to_string())))
@@ -60,6 +65,10 @@ const SAME_ITEM_CACHE: Duration = Duration::from_secs(60);
 
 /// How long a show's external ids are kept for its episodes' title keys.
 const SHOW_IDS_CACHE: Duration = Duration::from_secs(10 * 60);
+
+/// How many times a title's rows are read again when a write of them
+/// finds them changed since ([`Watch::save_as_of`]).
+const TITLE_TRIES: usize = 3;
 
 const ROW: usize = 20;
 const NEXT_UP_SHOWS: u32 = 20;
@@ -122,6 +131,10 @@ pub struct Watch {
     /// playback ([`Watch::save_position`]). Without it, a stop that took
     /// its held report before the save could write it after.
     ends: crate::keyed_locks::KeyedLocks,
+    /// How many of the next title writes find their rows moved, whatever
+    /// the store says: what no test can time.
+    #[cfg(test)]
+    moves: Mutex<usize>,
 }
 
 /// Where a device got to in an item while it had no server (PX-38).
@@ -201,8 +214,22 @@ struct Written {
     /// The last report the throttle skipped since: written at the stop
     /// ([`Watch::stopped`]), so a play shorter than the throttle, or the
     /// tail of a longer one, is not lost. Kept past the throttle until then.
-    held: Option<Duration>,
+    held: Option<Held>,
 }
+
+/// A report the throttle skipped: where, and when it came (Unix ms), for
+/// a position saved as of a time to be judged against
+/// ([`Watch::save_position`]).
+#[derive(Debug, Clone, Copy)]
+struct Held {
+    position: Duration,
+    at_ms: i64,
+}
+
+/// The oldest a position saved as of a time is taken to be
+/// ([`Watch::as_of`]): one that says it is older is written as of this
+/// long ago, so a device's wrong count never dates a state years back.
+const OLDEST_SAVE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 impl std::fmt::Debug for Watch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -277,6 +304,8 @@ impl Watch {
             changed: tokio::sync::broadcast::Sender::new(CHANGES),
             walks: Arc::default(),
             ends: crate::keyed_locks::KeyedLocks::default(),
+            #[cfg(test)]
+            moves: Mutex::new(0),
         }
     }
 
@@ -365,13 +394,14 @@ impl Watch {
                 // Not written, but played: it is back in Continue watching
                 // (P1-22). The stop writes it.
                 self.store.clear_hidden(principal, &written.row).await?;
+                let at_ms = self.store.now_ms();
                 if let Some(written) = self.written.lock().get_mut(&key) {
-                    written.held = Some(position);
+                    written.held = Some(Held { position, at_ms });
                 }
                 return Ok(());
             }
         }
-        let saved = self.write_progress(principal, id, position).await?;
+        let saved = self.write_progress(principal, id, position, None).await?;
         self.tell(WatchChange {
             principal,
             items: vec![id.clone()],
@@ -384,31 +414,33 @@ impl Watch {
 
     /// Write `position` in `id` for `principal`, throttle or not, and
     /// start the throttle from it. Not told: the caller tells.
+    ///
+    /// With `as_of_ms` (Unix ms), as of then, and only when no state of
+    /// the title is newer: `None` when it was not written, and then the
+    /// throttle and the report it holds are the newer playback's, and
+    /// stay. Written, a report held meanwhile that came after `as_of_ms`
+    /// is kept too.
     async fn write_progress(
         &self,
         principal: Principal,
         id: &MediaId,
         position: Duration,
+        as_of_ms: Option<i64>,
     ) -> Result<Option<Saved>, WatchError> {
         let key = (principal, id.to_string());
         let found = self.catalog.item(id).await?;
         let duration = self.duration(id, &found.item).await;
         let credits = credits_to_end(&found.markers);
         let watched = self.rules().is_watched(position, duration, credits);
+        // The rows' times are whole seconds: the play's own last report
+        // may be of the same second, so only a newer state refuses it.
+        let at = as_of_ms.map_or(AsOf::Now, |ms| AsOf::NotOlder(ms.div_euclid(1000)));
         let saved = self
-            .save_as_of(
-                principal,
-                id,
-                &found,
-                Some(position),
-                duration,
-                watched,
-                None,
-            )
+            .save_as_of(principal, id, &found, Some(position), duration, watched, at)
             .await?;
-        let row = saved
-            .as_ref()
-            .map_or_else(|| key.1.clone(), |saved| saved.row.clone());
+        let Some(saved) = saved else {
+            return Ok(None);
+        };
         // Writes older than the throttle judge nothing more: let them go,
         // so the map holds what is being played now, not every item ever
         // played since the server started. One holding a report waits for
@@ -416,16 +448,22 @@ impl Watch {
         let throttle = self.rules().throttle;
         let mut written = self.written.lock();
         written.retain(|_, w| w.held.is_some() || self.since(w.at) < throttle);
+        // A report held while this was written, after the time it was
+        // written as of, is newer than it.
+        let held = written
+            .get(&key)
+            .and_then(|w| w.held)
+            .filter(|held| as_of_ms.is_some_and(|as_of| held.at_ms > as_of));
         written.insert(
             key,
             Written {
                 at: self.now(),
                 credits,
-                row,
-                held: None,
+                row: saved.row.clone(),
+                held,
             },
         );
-        Ok(saved)
+        Ok(Some(saved))
     }
 
     /// Take in where `principal` got to in `id` on a device with no
@@ -511,7 +549,15 @@ impl Watch {
             (None, None) => return Ok(Synced::Older),
         };
         let written = self
-            .save_as_of(principal, id, found, position, duration, watched, Some(at))
+            .save_as_of(
+                principal,
+                id,
+                found,
+                position,
+                duration,
+                watched,
+                AsOf::Newer(at),
+            )
             .await?;
         Ok(if written.is_some() {
             Synced::Applied
@@ -595,7 +641,10 @@ impl Watch {
             .get_mut(&(principal, id.to_string()))
             .and_then(|written| written.held.take());
         let saved = match held {
-            Some(position) => self.write_progress(principal, id, position).await,
+            Some(held) => {
+                self.write_progress(principal, id, held.position, None)
+                    .await
+            }
             None => Ok(None),
         };
         self.tell(WatchChange {
@@ -627,27 +676,85 @@ impl Watch {
     /// again. A save that fails (the item is not the person's to see)
     /// changes nothing. It runs in turn with [`Watch::stopped`] for the
     /// same principal and item.
+    ///
+    /// `as_of_ms` is when the person was there ([`Watch::as_of`], FD-107):
+    /// the end of a playback can come late (its app dropped it and the
+    /// link stalled), after the item played again, here or on another
+    /// device. The position is then written as of that time, and only
+    /// when no state of the title is newer: a later report's write, a
+    /// stop, a mark, Plex's (PX-04), an offline sync (PX-38). The store
+    /// judges it in the write's own transaction, by the rows' own times
+    /// (whole seconds), so a restart changes nothing of it. A report the
+    /// throttle holds that came after that time is newer too: it is
+    /// written in this position's place, as a stop writes it. A card
+    /// removed from Continue watching after that time stays removed. Not
+    /// written, nothing else changes either: the throttle and the report
+    /// it holds are the newer playback's, and nothing is told. With
+    /// `None` it is written now, whatever state there is.
+    ///
+    /// The position written, this one or that report's: `None` when
+    /// nothing was.
     pub async fn save_position(
         &self,
         principal: Principal,
         id: &MediaId,
         position: Duration,
+        as_of_ms: Option<i64>,
         from: Option<usize>,
-    ) -> Result<(), WatchError> {
+    ) -> Result<Option<Duration>, WatchError> {
         if !tracked(id) {
             return Err(WatchError::NotTracked(id.clone()));
         }
         let _end = self.ends.lock(&format!("{principal}:{id}")).await;
-        // Writes, then replaces the throttle's entry, held report and all.
-        let saved = self.write_progress(principal, id, position).await?;
+        // A report the throttle holds that came after the time this is
+        // saved as of is newer than it, whichever playback sent it: this
+        // playback's own last report, sent after the player got to where
+        // it stopped, or another's since. It is written in this position's
+        // place, as of when it came: a mark or a hide made after it stays.
+        // It is the throttle's until that write is made (which lets go of
+        // it, and of no report that came later still): one that fails
+        // leaves it for a stop.
+        let newer = as_of_ms.and_then(|as_of| {
+            let written = self.written.lock();
+            let entry = written.get(&(principal, id.to_string()))?;
+            entry.held.filter(|held| held.at_ms > as_of)
+        });
+        let (position, as_of_ms) = match newer {
+            Some(held) => (held.position, Some(held.at_ms)),
+            None => (position, as_of_ms),
+        };
+        let saved = self
+            .write_progress(principal, id, position, as_of_ms)
+            .await?;
         self.tell(WatchChange {
             principal,
             items: vec![id.clone()],
             written: saved.is_some(),
-            shown: true,
+            shown: saved.is_some(),
             from,
         });
-        Ok(())
+        Ok(saved.map(|_| position))
+    }
+
+    /// Whether this title write finds its rows moved, as a test asked.
+    #[cfg(test)]
+    fn moved_in_test(&self) -> bool {
+        let mut left = self.moves.lock();
+        let moved = *left > 0;
+        *left = left.saturating_sub(1);
+        moved
+    }
+
+    /// The time (Unix ms) a position is saved as of, for one the person
+    /// was at `ago`: `None` for now. Read when the request comes, before
+    /// it waits its turn behind anything, so a state saved while it waits
+    /// is newer than it. Never before [`OLDEST_SAVE`] ago.
+    pub fn as_of(&self, ago: Duration) -> Option<i64> {
+        if ago.is_zero() {
+            return None;
+        }
+        let ago = i64::try_from(ago.min(OLDEST_SAVE).as_millis()).unwrap_or(i64::MAX);
+        Some(self.store.now_ms().saturating_sub(ago).max(0))
     }
 
     /// Tell that what clients show of `id` changed, no state written.
@@ -753,7 +860,7 @@ impl Watch {
         duration: Option<Duration>,
         watched: bool,
     ) -> Result<(), WatchError> {
-        self.save_as_of(principal, id, found, position, duration, watched, None)
+        self.save_as_of(principal, id, found, position, duration, watched, AsOf::Now)
             .await
             .map(|_| ())
     }
@@ -771,7 +878,7 @@ impl Watch {
         position: Option<Duration>,
         duration: Option<Duration>,
         watched: bool,
-        at: Option<i64>,
+        at: AsOf,
     ) -> Result<Option<Saved>, WatchError> {
         let media_id = id.to_string();
         let title = self.title_key(found).await;
@@ -789,43 +896,67 @@ impl Watch {
             }
             _ => Vec::new(),
         };
-        // One state per title (P8-03): a paired server's copy writes the
-        // state of this server's own copy, when the user has one; the
-        // title's other states on paired servers' keys are folded into
-        // the one written. This server's own copies keep theirs.
-        let rows = self.store.title_rows(principal, &title).await?;
-        let into = match rows.iter().find(|row| !remote(row)) {
-            Some(own) if id.namespace() == Namespace::Federated => own.clone(),
-            _ => media_id.clone(),
-        };
-        let folded: Vec<String> = rows
-            .into_iter()
-            .chain(std::iter::once(media_id.clone()))
-            .filter(|row| remote(row) && *row != into)
-            .collect();
         let show_id = match &found.item {
             Item::Episode(e) => Some(e.show_id.to_string()),
             _ => None,
         };
-        let own = into == media_id;
-        let update = WatchUpdate {
-            media_id: &into,
-            // Another copy's row keeps its own show, length and ids: what
-            // a paired server says of its copy changes nothing of it.
-            show_id: show_id.as_deref().filter(|_| own),
-            external_ids: if own { &title } else { &[] },
-            show_ids: &show_ids,
-            position_ms: position.map(ms),
-            duration_ms: duration.map(ms).filter(|_| own),
-            watched,
-            unhide: true,
-        };
-        let Some(before) = self
-            .store
-            .save_title_watch(principal, update, &folded, at)
-            .await?
-        else {
-            return Ok(None);
+        // The row is chosen from the title's rows, read here, and written
+        // in a transaction of its own that reads them again: when another
+        // write changed them between the two, they are read once more.
+        let mut tries = 0;
+        let (into, before) = loop {
+            // One state per title (P8-03): a paired server's copy writes
+            // the state of this server's own copy, when the user has one;
+            // the title's other states on paired servers' keys are folded
+            // into the one written. This server's own copies keep theirs.
+            let rows = self.store.title_rows(principal, &title).await?;
+            let into = match rows.iter().find(|row| !remote(row)) {
+                Some(own) if id.namespace() == Namespace::Federated => own.clone(),
+                _ => media_id.clone(),
+            };
+            let folded: Vec<String> = rows
+                .iter()
+                .cloned()
+                .chain(std::iter::once(media_id.clone()))
+                .filter(|row| remote(row) && *row != into)
+                .collect();
+            let own = into == media_id;
+            let update = WatchUpdate {
+                media_id: &into,
+                // Another copy's row keeps its own show, length and ids:
+                // what a paired server says of its copy changes nothing of
+                // it.
+                show_id: show_id.as_deref().filter(|_| own),
+                external_ids: if own { &title } else { &[] },
+                show_ids: &show_ids,
+                position_ms: position.map(ms),
+                duration_ms: duration.map(ms).filter(|_| own),
+                watched,
+                unhide: true,
+            };
+            let resolved = TitleRows {
+                ids: &title,
+                rows: &rows,
+            };
+            #[cfg(test)]
+            let moved = self.moved_in_test();
+            #[cfg(not(test))]
+            let moved = false;
+            let saved = if moved {
+                TitleSaved::Moved
+            } else {
+                self.store
+                    .save_title_watch(principal, update, &folded, Some(resolved), at)
+                    .await?
+            };
+            match saved {
+                TitleSaved::Written(before) => break (into, before),
+                TitleSaved::Older => return Ok(None),
+                TitleSaved::Moved if tries < TITLE_TRIES => tries += 1,
+                // Not `None`: that says the state there is is newer, and
+                // a mark would be answered as made.
+                TitleSaved::Moved => return Err(WatchError::Busy(id.clone())),
+            }
         };
         // What is next up may have changed, and what a filter by watch
         // state keeps.

@@ -104,6 +104,62 @@ pub struct WatchUpdate<'a> {
     pub unhide: bool,
 }
 
+/// When a title's state is saved as of ([`Store::save_title_watch`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsOf {
+    /// Now, whatever state there is.
+    Now,
+    /// Then (Unix seconds), only when newer than the state there is: an
+    /// entry written once is older the second time (PX-38).
+    Newer(i64),
+    /// Then, unless the state there is is newer: where a playback ended
+    /// (FD-107), which the same second's own report does not refuse.
+    NotOlder(i64),
+}
+
+/// [`Store::title_rows`]: principal, then the title's ids as a JSON array.
+const TITLE_ROWS: &str = "SELECT DISTINCT media_id FROM watch_state_ids \
+     WHERE principal = ?1 AND external_id IN (SELECT value FROM json_each(?2)) \
+     ORDER BY media_id";
+
+/// A title's rows as the caller of [`Store::save_title_watch`] read them
+/// ([`Store::title_rows`] of `ids`), which it chose the row to write and
+/// the rows to fold from.
+#[derive(Debug, Clone, Copy)]
+pub struct TitleRows<'a> {
+    pub ids: &'a [String],
+    pub rows: &'a [String],
+}
+
+/// What [`Store::save_title_watch`] did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TitleSaved {
+    /// Written: the row under its key before, if there was one.
+    Written(Option<WatchRow>),
+    /// Not written: the state there is is newer ([`AsOf`]).
+    Older,
+    /// Not written: the title's rows are no longer those the caller
+    /// chose from (another write folded or moved one since). It reads
+    /// them again.
+    Moved,
+}
+
+impl TitleSaved {
+    /// The row before, when it was written.
+    pub fn written(self) -> Option<Option<WatchRow>> {
+        match self {
+            TitleSaved::Written(before) => Some(before),
+            TitleSaved::Older | TitleSaved::Moved => None,
+        }
+    }
+}
+
+impl From<Option<i64>> for AsOf {
+    fn from(at: Option<i64>) -> Self {
+        at.map_or(AsOf::Now, AsOf::Newer)
+    }
+}
+
 impl Store {
     /// Save one item's state, with its external ids.
     pub async fn save_watch(
@@ -188,18 +244,43 @@ impl Store {
     /// Save one title's state (P8-03): `update`, now, or as of `at` and
     /// only when newer than the state under its key; and `folded`, the
     /// title's other rows on paired servers' keys, go in the same
-    /// transaction, as this one is its newest state. `None` when it was
-    /// not written; else the row under its key before, read in the same
-    /// transaction, if there was one.
+    /// transaction, as this one is its newest state.
+    ///
+    /// The row and `folded` were chosen from the title's rows as read
+    /// before this transaction (`resolved`): they are read again in it,
+    /// and when they differ nothing is written ([`TitleSaved::Moved`]).
+    /// Else a write between the two that folded a paired server's row
+    /// into this server's own would leave an as-of write nothing newer to
+    /// find under the key it chose, and the old state written back.
+    ///
+    /// A write as of a time clears a hide (`update.unhide`) only when the
+    /// hide is no newer than that time: the card was removed after the
+    /// person was there.
     pub async fn save_title_watch(
         &self,
         principal: Principal,
         update: WatchUpdate<'_>,
         folded: &[String],
-        at: Option<i64>,
-    ) -> Result<Option<Option<WatchRow>>, StoreError> {
+        resolved: Option<TitleRows<'_>>,
+        at: impl Into<AsOf>,
+    ) -> Result<TitleSaved, StoreError> {
+        let at = at.into();
         let principal = principal.to_string();
         let mut tx = self.begin_write().await?;
+        if let Some(resolved) = resolved {
+            let rows: Vec<String> = if resolved.ids.is_empty() {
+                Vec::new()
+            } else {
+                sqlx::query_scalar(TITLE_ROWS)
+                    .bind(&principal)
+                    .bind(serde_json::to_string(resolved.ids).expect("strings serialize"))
+                    .fetch_all(&mut *tx)
+                    .await?
+            };
+            if rows != resolved.rows {
+                return Ok(TitleSaved::Moved);
+            }
+        }
         let before: Option<WatchRow> = sqlx::query_as(
             "SELECT media_id, show_id, position_ms, duration_ms, watched, updated_at \
              FROM watch_state WHERE principal = ?1 AND media_id = ?2",
@@ -222,11 +303,34 @@ impl Store {
         .bind(serde_json::to_string(folded).expect("strings serialize"))
         .fetch_optional(&mut *tx)
         .await?;
-        if let Some(at) = at
-            && newest.is_some_and(|(updated_at, _)| updated_at >= at)
-        {
-            return Ok(None);
+        let refused = match (at, newest) {
+            (AsOf::Newer(at), Some((updated_at, _))) => updated_at >= at,
+            (AsOf::NotOlder(at), Some((updated_at, _))) => updated_at > at,
+            _ => false,
+        };
+        if refused {
+            return Ok(TitleSaved::Older);
         }
+        let at = match at {
+            AsOf::Now => None,
+            AsOf::Newer(at) | AsOf::NotOlder(at) => Some(at),
+        };
+        // A hide newer than the time written as of stays.
+        if let (Some(at), true) = (at, update.unhide) {
+            sqlx::query(
+                "DELETE FROM continue_hidden WHERE principal = ?1 AND media_id = ?2 \
+                 AND hidden_at <= ?3",
+            )
+            .bind(&principal)
+            .bind(update.media_id)
+            .bind(at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let update = WatchUpdate {
+            unhide: update.unhide && at.is_none(),
+            ..update
+        };
         write_watch(
             &mut tx,
             &principal,
@@ -247,7 +351,7 @@ impl Store {
             .await?;
         }
         tx.commit().await?;
-        Ok(Some(before))
+        Ok(TitleSaved::Written(before))
     }
 
     /// The keys `principal`'s state of a title with one of `title_ids`
@@ -260,15 +364,11 @@ impl Store {
         if title_ids.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(sqlx::query_scalar(
-            "SELECT DISTINCT media_id FROM watch_state_ids \
-             WHERE principal = ?1 AND external_id IN (SELECT value FROM json_each(?2)) \
-             ORDER BY media_id",
-        )
-        .bind(principal.to_string())
-        .bind(serde_json::to_string(title_ids).expect("strings serialize"))
-        .fetch_all(&self.pool)
-        .await?)
+        Ok(sqlx::query_scalar(TITLE_ROWS)
+            .bind(principal.to_string())
+            .bind(serde_json::to_string(title_ids).expect("strings serialize"))
+            .fetch_all(&self.pool)
+            .await?)
     }
 
     /// [`Store::title_rows`] for many titles at once (P8-05): each key
@@ -902,6 +1002,7 @@ mod tests {
                 ALICE,
                 at("plex:movie:1", 1_000, &[]),
                 &[remote.to_owned()],
+                None,
                 Some(200),
             )
             .await
@@ -912,8 +1013,84 @@ mod tests {
             .unwrap();
         assert_eq!(
             (written, kept.get(remote).and_then(|row| row.position_ms)),
-            (None, Some(5_000))
+            (TitleSaved::Older, Some(5_000))
         );
+    }
+
+    /// FD-107: the row to write was chosen from the title's rows as they
+    /// were read. A write since folded the paired server's row into this
+    /// server's own: under the key chosen nothing newer is left to find,
+    /// so the write is not made, and the caller reads the rows again.
+    #[tokio::test]
+    async fn a_title_write_chosen_from_rows_that_moved_since_is_not_made() {
+        let store = store("title-moved").await;
+        let remote = "fed:movie:aaaaaaaaaaaaaaaa:plex:movie:1";
+        let own = "plex:movie:1";
+        let ids = ["tmdb://1".to_owned()];
+        // As the caller read them: the paired server's row alone.
+        let read = [remote.to_owned()];
+        // Since: this server's own copy played, newer, and the title's ids
+        // are its row's.
+        store
+            .save_watch_at(ALICE, at(own, 600_000, &ids), 300)
+            .await
+            .unwrap();
+        let resolved = TitleRows {
+            ids: &ids,
+            rows: &read,
+        };
+        let written = store
+            .save_title_watch(
+                ALICE,
+                at(remote, 184_000, &[]),
+                &[],
+                Some(resolved),
+                AsOf::NotOlder(200),
+            )
+            .await
+            .unwrap();
+        let rows = store
+            .watch_states(ALICE, &[remote.to_owned(), own.to_owned()])
+            .await
+            .unwrap();
+        assert_eq!(
+            (written, rows.len(), rows[own].position_ms),
+            (TitleSaved::Moved, 1, Some(600_000))
+        );
+    }
+
+    /// FD-107: a write as of a time puts the card back in Continue
+    /// watching only when it was removed no later than that time.
+    #[tokio::test]
+    async fn a_write_as_of_a_time_keeps_a_hide_newer_than_it() {
+        let store = store("as-of-hide").await;
+        let id = "plex:movie:1";
+        let hide_at = |at: i64| {
+            sqlx::query(
+                "INSERT INTO continue_hidden (principal, media_id, hidden_at) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT (principal, media_id) DO UPDATE SET hidden_at = excluded.hidden_at",
+            )
+            .bind(ALICE.to_string())
+            .bind(id)
+            .bind(at)
+            .execute(&store.pool)
+        };
+        let played = || WatchUpdate {
+            unhide: true,
+            ..at(id, 1_000, &[])
+        };
+        hide_at(300).await.unwrap();
+        store
+            .save_title_watch(ALICE, played(), &[], None, AsOf::NotOlder(200))
+            .await
+            .unwrap();
+        let kept = store.hidden(ALICE).await.unwrap().contains(id);
+        store
+            .save_title_watch(ALICE, played(), &[], None, AsOf::NotOlder(300))
+            .await
+            .unwrap();
+        let cleared = !store.hidden(ALICE).await.unwrap().contains(id);
+        assert_eq!((kept, cleared), (true, true));
     }
 
     /// PX-42: the most recently changed first, a page at a time, the

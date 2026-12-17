@@ -719,6 +719,18 @@ pub enum Request {
     SavePosition {
         id: MediaId,
         position_ms: u64,
+        /// How long ago the user was there, counted by the device (a
+        /// duration, so its clock need not be right). The end of a
+        /// playback can be sent late; with an age, the position is saved
+        /// as of then (the server's time as the request arrives, less
+        /// the age), and only when the item's watch state has not
+        /// changed since (it played again, on any device; it was
+        /// marked): else nothing is written, and the answer is `Done`
+        /// all the same. A card removed from Continue watching since
+        /// stays removed. An age over 30 days counts as 30 days. Absent:
+        /// now, whatever state there is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ago_ms: Option<u64>,
     },
     MarkWatched {
         id: MediaId,

@@ -250,7 +250,7 @@ async fn a_refused_saved_position_keeps_the_held_report() {
         h.catalog.move_to(&id, hidden.clone());
         let save = h
             .watch
-            .save_position(h.alice, &id, Duration::from_secs(2400), None);
+            .save_position(h.alice, &id, Duration::from_secs(2400), None, None);
         assert!(
             crate::catalog::scope::within([hidden].into(), save)
                 .await
@@ -1646,4 +1646,341 @@ async fn a_paired_server_s_block_is_listed_only_to_a_federated_connection() {
         assert_eq!(listed(true).await, [the_show_s_fed_copy()]);
     })
     .await
+}
+
+/// FD-107: the end of a playback from a paired server, saved home by
+/// item as of when the player was there ([`Watch::save_position`]'s
+/// `ago`).
+mod fd107 {
+    use super::*;
+
+    const S: fn(u64) -> Duration = Duration::from_secs;
+
+    impl Harness {
+        async fn end(&self, id: &MediaId, at: u64, ago: u64) {
+            let as_of = self.watch.as_of(S(ago));
+            self.watch
+                .save_position(self.alice, id, S(at), as_of, None)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// The bug: reports alone leave the tail in the throttle, with no
+    /// stop to write it. The end save writes it.
+    #[tokio::test]
+    async fn the_end_of_a_direct_play_saves_what_the_throttle_held() {
+        crate::catalog::scope::as_person(async move {
+            let h = harness("fd107-tail").await;
+            let theirs = fed_copy().id().clone();
+            h.progress(h.alice, &theirs, 175).await;
+            h.clock.advance(S(9));
+            h.progress(h.alice, &theirs, 184).await;
+            let held = title_state_of(&h, h.alice, &theirs).await.position;
+            assert_eq!(held, Some(S(175)), "the bug, with reports alone");
+            h.end(&theirs, 184, 0).await;
+            assert_eq!(
+                title_state_of(&h, h.alice, &theirs).await.position,
+                Some(S(184))
+            );
+        })
+        .await
+    }
+
+    /// A play, dropped with its end stalled; a newer play of the title
+    /// (of this server's own copy, on any device); then the end, late.
+    async fn late_end_after_a_newer_play(name: &str, ago: u64) -> Option<Duration> {
+        let h = harness(name).await;
+        let theirs = fed_copy().id().clone();
+        let own = movie().id().clone();
+        h.progress(h.alice, &theirs, 175).await;
+        h.clock.advance(S(9));
+        h.progress(h.alice, &theirs, 184).await;
+        // Its end stalls. A minute on, the film plays elsewhere.
+        h.clock.advance(S(60));
+        h.progress(h.alice, &own, 600).await;
+        h.clock.advance(S(30));
+        h.end(&theirs, 184, ago).await;
+        h.state_of(h.alice, &own).await.position
+    }
+
+    /// What the age is for: the same late end with none is written now,
+    /// over the newer play.
+    #[tokio::test]
+    async fn a_late_end_with_no_age_writes_over_a_newer_play() {
+        crate::catalog::scope::as_person(async move {
+            let naive = late_end_after_a_newer_play("fd107-naive", 0).await;
+            assert_eq!(naive, Some(S(184)));
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_late_end_never_writes_over_a_newer_play() {
+        crate::catalog::scope::as_person(async move {
+            let aged = late_end_after_a_newer_play("fd107-aged", 90).await;
+            assert_eq!(aged, Some(S(600)));
+        })
+        .await
+    }
+
+    /// A newer play's report that the throttle only holds is newer than a
+    /// late end all the same: nothing in the store says so. It is written
+    /// in the end's place, not dropped with the throttle's entry.
+    #[tokio::test]
+    async fn a_late_end_never_writes_over_a_newer_report_the_throttle_holds() {
+        crate::catalog::scope::as_person(async move {
+            let h = harness("fd107-newer-held").await;
+            let theirs = fed_copy().id().clone();
+            h.progress(h.alice, &theirs, 100).await;
+            // The player stops at 184 s here; its end stalls.
+            h.clock.advance(S(2));
+            // Another device plays on, within the throttle.
+            h.clock.advance(S(3));
+            h.progress(h.alice, &theirs, 500).await;
+            h.clock.advance(S(2));
+            h.end(&theirs, 184, 5).await;
+            let after_end = title_state_of(&h, h.alice, &theirs).await.position;
+            h.watch.stopped(h.alice, &theirs, None).await.unwrap();
+            let after_stop = title_state_of(&h, h.alice, &theirs).await.position;
+            assert_eq!((after_end, after_stop), (Some(S(500)), Some(S(500))));
+        })
+        .await
+    }
+
+    /// The held report written in a late end's place is written as of
+    /// when it came, not now: a mark made after it stays.
+    #[tokio::test]
+    async fn a_held_report_written_for_a_late_end_never_undoes_a_mark_since() {
+        crate::catalog::scope::as_person(async move {
+            let h = harness("fd107-held-mark").await;
+            let id = movie().id().clone();
+            h.progress(h.alice, &id, 100).await;
+            h.clock.advance(S(3));
+            h.progress(h.alice, &id, 500).await;
+            h.clock.advance(S(2));
+            h.mark(h.alice, &id, true).await;
+            h.clock.advance(S(2));
+            h.end(&id, 184, 6).await;
+            let state = h.state_of(h.alice, &id).await;
+            assert_eq!((state.watched, state.position), (true, None));
+        })
+        .await
+    }
+
+    /// Nor does it put back a card removed after it came.
+    #[tokio::test]
+    async fn a_held_report_written_for_a_late_end_keeps_a_card_removed_since() {
+        crate::catalog::scope::as_person(async move {
+            let h = harness("fd107-held-hide").await;
+            let id = movie().id().clone();
+            h.progress(h.alice, &id, 100).await;
+            h.clock.advance(S(3));
+            h.progress(h.alice, &id, 500).await;
+            h.clock.advance(S(2));
+            h.watch.hide(h.alice, &id, None).await.unwrap();
+            h.clock.advance(S(2));
+            h.end(&id, 184, 6).await;
+            let home = h.watch.home_as(h.alice, false).await.unwrap();
+            assert_eq!(ids(&home.continue_watching), Vec::<String>::new());
+            assert_eq!(h.state_of(h.alice, &id).await.position, Some(S(500)));
+        })
+        .await
+    }
+
+    /// The held report is the throttle's until it is written: a late end
+    /// that fails (the item is in a library now hidden from the person)
+    /// leaves it for a stop.
+    #[tokio::test]
+    async fn a_late_end_that_fails_leaves_the_held_report_for_a_stop() {
+        crate::catalog::scope::as_person(async move {
+            let h = harness("fd107-held-kept").await;
+            let id = movie().id().clone();
+            h.progress(h.alice, &id, 100).await;
+            h.clock.advance(S(3));
+            h.progress(h.alice, &id, 500).await;
+            h.clock.advance(S(2));
+            let hidden = spoolframe_types::LibraryId::new(Namespace::Plex, "9").unwrap();
+            h.catalog.move_to(&id, hidden.clone());
+            let as_of = h.watch.as_of(S(4));
+            let save = h.watch.save_position(h.alice, &id, S(184), as_of, None);
+            assert!(
+                crate::catalog::scope::within([hidden].into(), save)
+                    .await
+                    .is_err()
+            );
+            h.watch.stopped(h.alice, &id, None).await.unwrap();
+            assert_eq!(h.state_of(h.alice, &id).await.position, Some(S(500)));
+        })
+        .await
+    }
+
+    /// A write whose title's rows keep changing under it fails, to be
+    /// asked again: it is not answered as made, nor as older than what is
+    /// there. One that finds them still after a few reads is made.
+    #[tokio::test]
+    async fn a_mark_whose_rows_keep_moving_fails_and_is_not_made() {
+        crate::catalog::scope::as_person(async move {
+            let h = harness("fd107-busy").await;
+            let id = movie().id().clone();
+            *h.watch.moves.lock() = TITLE_TRIES + 1;
+            let failed = h.watch.mark(h.alice, &id, true, None).await;
+            let unmade = !h.state_of(h.alice, &id).await.watched;
+            *h.watch.moves.lock() = TITLE_TRIES;
+            let made = h.watch.mark(h.alice, &id, true, None).await;
+            assert!(
+                matches!(failed, Err(WatchError::Busy(_))) && unmade && made.is_ok(),
+                "{failed:?} {unmade} {made:?}"
+            );
+            assert!(h.state_of(h.alice, &id).await.watched);
+        })
+        .await
+    }
+
+    /// The play's own last report, held, came after the player got to
+    /// where it stopped (it was sent a moment later): the end as of then
+    /// writes it, the same place, rather than lose the tail.
+    #[tokio::test]
+    async fn an_end_older_than_its_own_held_report_writes_that_report() {
+        crate::catalog::scope::as_person(async move {
+            let h = harness("fd107-own-held").await;
+            let theirs = fed_copy().id().clone();
+            h.progress(h.alice, &theirs, 175).await;
+            h.clock.advance(S(9));
+            h.progress(h.alice, &theirs, 184).await;
+            h.clock.advance(S(1));
+            h.end(&theirs, 184, 3).await;
+            assert_eq!(
+                title_state_of(&h, h.alice, &theirs).await.position,
+                Some(S(184))
+            );
+        })
+        .await
+    }
+
+    /// A card removed from Continue watching after the player stopped is
+    /// not put back by that play's late end; one removed before it is.
+    #[tokio::test]
+    async fn a_late_end_keeps_a_card_removed_since_out_of_continue_watching() {
+        crate::catalog::scope::as_person(async move {
+            let h = harness("fd107-hide").await;
+            let id = movie().id().clone();
+            h.progress(h.alice, &id, 175).await;
+            h.clock.advance(S(10));
+            h.watch.hide(h.alice, &id, None).await.unwrap();
+            h.clock.advance(S(10));
+            h.end(&id, 184, 15).await;
+            let kept = h.watch.home_as(h.alice, false).await.unwrap();
+            h.end(&id, 190, 5).await;
+            let back = h.watch.home_as(h.alice, false).await.unwrap();
+            assert_eq!(
+                (ids(&kept.continue_watching), ids(&back.continue_watching)),
+                (Vec::<String>::new(), vec![id.to_string()])
+            );
+        })
+        .await
+    }
+
+    /// The time a save is as of is fixed when its request comes: a mark
+    /// made while it waits its turn is newer than it.
+    #[tokio::test]
+    async fn a_mark_made_while_a_save_waits_its_turn_is_newer_than_it() {
+        crate::catalog::scope::as_person(async move {
+            let h = harness("fd107-receipt").await;
+            let id = movie().id().clone();
+            h.progress(h.alice, &id, 175).await;
+            h.clock.advance(S(10));
+            let as_of = h.watch.as_of(S(2));
+            h.clock.advance(S(5));
+            h.mark(h.alice, &id, true).await;
+            h.clock.advance(S(5));
+            h.watch
+                .save_position(h.alice, &id, S(184), as_of, None)
+                .await
+                .unwrap();
+            assert!(h.state_of(h.alice, &id).await.watched);
+        })
+        .await
+    }
+
+    /// The age is bounded, and counted in milliseconds.
+    #[tokio::test]
+    async fn an_absurd_age_is_the_oldest_save_s() {
+        crate::catalog::scope::as_person(async move {
+            let h = harness("fd107-cap").await;
+            let now = h.watch.store.now_ms();
+            let oldest = i64::try_from(OLDEST_SAVE.as_millis()).unwrap();
+            assert_eq!(
+                (
+                    h.watch.as_of(Duration::ZERO),
+                    h.watch.as_of(Duration::from_millis(1_500)),
+                    h.watch.as_of(Duration::MAX),
+                ),
+                (None, Some(now - 1_500), Some(now - oldest))
+            );
+        })
+        .await
+    }
+
+    /// Refused, it leaves the newer play's throttle alone: the report it
+    /// holds is still its stop's to write.
+    #[tokio::test]
+    async fn a_late_end_refused_keeps_the_newer_play_s_held_report() {
+        crate::catalog::scope::as_person(async move {
+            let h = harness("fd107-held").await;
+            let theirs = fed_copy().id().clone();
+            h.progress(h.alice, &theirs, 175).await;
+            h.clock.advance(S(60));
+            h.progress(h.alice, &theirs, 600).await;
+            h.clock.advance(S(5));
+            h.progress(h.alice, &theirs, 605).await;
+            h.end(&theirs, 184, 65).await;
+            h.watch.stopped(h.alice, &theirs, None).await.unwrap();
+            assert_eq!(
+                title_state_of(&h, h.alice, &theirs).await.position,
+                Some(S(605))
+            );
+        })
+        .await
+    }
+
+    /// A mark since is newer state too, and the store judges it after a
+    /// restart as before one (nothing is kept in memory).
+    #[tokio::test]
+    async fn a_late_end_never_undoes_a_mark() {
+        crate::catalog::scope::as_person(async move {
+            let h = harness("fd107-mark").await;
+            let theirs = fed_copy().id().clone();
+            h.progress(h.alice, &theirs, 175).await;
+            h.clock.advance(S(60));
+            h.mark(h.alice, &theirs, true).await;
+            h.clock.advance(S(30));
+            h.end(&theirs, 184, 90).await;
+            let state = title_state_of(&h, h.alice, &theirs).await;
+            assert_eq!((state.watched, state.position), (true, None));
+        })
+        .await
+    }
+
+    /// The play's own report in the same second as its end does not
+    /// refuse it, and a play that never reported is saved.
+    #[tokio::test]
+    async fn an_end_in_the_second_of_its_own_report_and_a_first_one_are_saved() {
+        crate::catalog::scope::as_person(async move {
+            let h = harness("fd107-tie").await;
+            let theirs = fed_copy().id().clone();
+            h.progress(h.alice, &theirs, 175).await;
+            h.clock.advance(S(2));
+            h.end(&theirs, 1200, 2).await;
+            assert_eq!(
+                title_state_of(&h, h.alice, &theirs).await.position,
+                Some(S(1200))
+            );
+            let never = episode("12", "11", 1, 1).id().clone();
+            h.progress(h.alice, &movie().id().clone(), 1).await;
+            h.end(&never, 300, 40).await;
+            assert_eq!(h.state_of(h.alice, &never).await.position, Some(S(300)));
+        })
+        .await
+    }
 }

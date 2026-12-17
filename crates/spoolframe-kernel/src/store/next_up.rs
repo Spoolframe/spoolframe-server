@@ -613,6 +613,7 @@ mod tests {
                 ALICE,
                 episode("plex:episode:72", true),
                 &[remote.to_owned()],
+                None,
                 Some(now + 5),
             )
             .await
@@ -644,6 +645,7 @@ mod tests {
                 ALICE,
                 episode("plex:episode:72", true),
                 &[remote.to_owned()],
+                None,
                 Some(now + 5),
             )
             .await

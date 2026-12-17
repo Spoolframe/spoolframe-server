@@ -80,6 +80,14 @@ impl Clock {
             .unwrap_or(0)
     }
 
+    /// Milliseconds since the Unix epoch.
+    pub fn unix_ms(&self) -> i64 {
+        (self.base.map_or_else(SystemTime::now, |(_, at)| at) + self.ahead())
+            .duration_since(UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+            .unwrap_or(0)
+    }
+
     fn ahead(&self) -> Duration {
         Duration::from_nanos(self.ahead.load(Ordering::Relaxed))
     }

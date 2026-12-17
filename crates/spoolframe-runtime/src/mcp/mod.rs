@@ -704,6 +704,7 @@ impl From<crate::watch::WatchError> for ToolError {
             crate::watch::WatchError::NotTracked(id) => {
                 ToolError(format!("{id} has no watched state"))
             }
+            busy @ crate::watch::WatchError::Busy(_) => ToolError(busy.to_string()),
             crate::watch::WatchError::Store(e) => {
                 tracing::error!(error = %e, "an MCP tool");
                 ToolError("internal error".into())

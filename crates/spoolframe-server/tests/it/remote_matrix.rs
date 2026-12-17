@@ -366,6 +366,7 @@ fn samples(id: &MediaId) -> Vec<Request> {
         Request::SavePosition {
             id: id(),
             position_ms: 0,
+            ago_ms: None,
         },
         Request::MarkWatched { id: id() },
         Request::MarkUnwatched { id: id() },

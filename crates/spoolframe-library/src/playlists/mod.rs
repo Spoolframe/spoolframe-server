@@ -150,6 +150,10 @@ impl From<crate::watch::WatchError> for PlaylistsError {
             crate::watch::WatchError::Catalog(e) => PlaylistsError::Catalog(e),
             crate::watch::WatchError::Store(e) => PlaylistsError::Store(e),
             crate::watch::WatchError::NotTracked(id) => PlaylistsError::NoItem(id),
+            // No playlist request writes a watch state.
+            busy @ crate::watch::WatchError::Busy(_) => PlaylistsError::Store(
+                crate::store::StoreError::Db(sqlx::Error::Protocol(busy.to_string())),
+            ),
         }
     }
 }

@@ -3545,11 +3545,27 @@ impl ClientProtocol {
             // and its stop, for one the server ended, with no playback
             // started to take them. Run in the person's scope as every
             // request is: an item they may not see is `NotFound`.
-            Request::SavePosition { id, position_ms } => catalog_service
-                .save_position(&caller, id, position_ms)
-                .await
-                .map(|()| Reply::Done)
-                .map_err(catalog_service_error),
+            Request::SavePosition {
+                id,
+                position_ms,
+                ago_ms,
+            } => {
+                let played = catalog_service
+                    .save_position(&caller, id, position_ms, ago_ms.unwrap_or(0))
+                    .await
+                    .map_err(catalog_service_error)?;
+                // A paired server's item's end, written: its play's last
+                // word, as its last report was.
+                if let Some((played, position)) = played {
+                    self.plays.remote_progressed(
+                        &played,
+                        position,
+                        connection.remote_id().to_string(),
+                        hello.device_name.clone(),
+                    );
+                }
+                Ok(Reply::Done)
+            }
             Request::MarkWatched { id } => catalog_service
                 .mark(&caller, id, true)
                 .await
@@ -5422,6 +5438,9 @@ fn watch_error(e: WatchError) -> Error {
         },
         WatchError::Catalog(e) => catalog_error(e),
         WatchError::Store(e) => internal(e),
+        WatchError::Busy(_) => Error::Unavailable {
+            message: e.to_string(),
+        },
     }
 }
 

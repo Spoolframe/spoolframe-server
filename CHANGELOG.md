@@ -8,7 +8,33 @@
   `Request::SavePosition { id, position_ms }`, answered `Done`: where
   the person stopped in a movie or an episode, saved with no playback,
   as a playback's last report and its stop would save it. An item they
-  may not see is `NotFound`.
+  may not see is `NotFound`. The request has an optional `ago_ms`, how
+  long ago the person was there, counted by the device: the position is
+  then saved as of that time, and only when the item's watch state has
+  not changed since. Absent, it is saved now.
+- Added, server: a `SavePosition` sent late (the end of a playback
+  whose app dropped it on a stalled link) is not written over newer
+  watch state of the item: a later playback's progress on any device, a
+  mark, Plex's own change, an offline sync. The answer is `Done`
+  either way.
+  - The time it is saved as of is fixed when the request arrives, in
+    milliseconds, and compared with the row's own time, in whole
+    seconds: it holds across a server restart. An age over 30 days
+    counts as 30 days.
+  - A progress report the server still holds unwritten, which came
+    after that time, is newer too: it is written instead, as of when it
+    came.
+  - A paired server's item's save, once written, is also the last word
+    of its play in the history, as its last progress report was.
+  - A watch state write (a mark, a save, an offline entry) whose title's
+    rows keep changing under it is answered `Unavailable`, to be asked
+    again, not as made.
+  - A card removed from Continue watching after that time stays
+    removed. The same now holds for an offline sync's entry older than
+    the removal.
+  - Limits: a save delayed on the wire looks younger by the delay. A
+    device whose clock was set forward while it slept sends an older age
+    than the true one, which only leaves the server's state alone.
 - Added, SDK: `On<SavePosition>::save_position(item, position)`, and
   `PlaybackBackend::save_position`, whose default is `FeatureOff`.
   FFI: `SpoolSession.save_position_api()` gives `SavePositionApi` with
