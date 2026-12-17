@@ -900,6 +900,11 @@ pub async fn start_with_own_relay(
 /// A running server on loopback, with its database at hand.
 pub struct TestServer {
     pub server: Server,
+    /// What its handlers serve from: a test of a service calls it here,
+    /// with no handler before it. Boxed in an Arc: held inline, the start
+    /// future carried a second `Services` across its awaits, and tests
+    /// that start a server deep in their body overflowed their stack.
+    pub services: Arc<Services>,
     /// Its server id, kept in its state directory.
     pub server_id: spoolframe_protocol::ServerId,
     /// What its store, logins, sign-in codes, playbacks and app passkeys
@@ -1324,9 +1329,11 @@ impl TestServer {
             wan: options.wan.clone(),
             congestion: Default::default(),
         };
+        let kept = Arc::new(services.clone());
         let server = Server::start(key, &endpoint, &name, services).await?;
         Ok(Self {
             server,
+            services: kept,
             server_id,
             clock,
             name,

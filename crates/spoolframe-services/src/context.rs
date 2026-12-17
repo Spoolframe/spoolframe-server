@@ -3,12 +3,13 @@
 //! and the session it authenticated; nothing here names a connection or an
 //! envelope type, so a second handler can build them from its own.
 
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::sync::Arc;
 
 use iroh::EndpointId;
 use spoolframe_protocol::{SeenPath, SessionId};
-use spoolframe_types::{ClientCapabilities, Platform};
+use spoolframe_types::{ClientCapabilities, LibraryId, Platform};
 
 use crate::principal::{Principal, Who};
 
@@ -29,6 +30,9 @@ pub struct Negotiated {
     /// A paired server's items are reachable: the handshake asked for it
     /// and the account is not portable (client/1's `federation_for`).
     pub federated: bool,
+    /// The meta libraries (P9-12) are listed and named: the handshake
+    /// asked for them.
+    pub meta_libraries: bool,
     /// The device's capabilities from the handshake, before any request's
     /// own or the screen's. Shared: the handler holds them for the
     /// connection, and each request's caller points at them.
@@ -62,6 +66,9 @@ pub struct Caller {
     pub origin: usize,
     pub client: ClientInfo,
     pub negotiated: Negotiated,
+    /// The libraries hidden from the person asking (P9-12): every catalog
+    /// read a service makes for this request is served without them.
+    pub hidden: Arc<BTreeSet<LibraryId>>,
 }
 
 impl Caller {

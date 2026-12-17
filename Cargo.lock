@@ -7870,6 +7870,7 @@ dependencies = [
  "spoolframe-media",
  "spoolframe-peering",
  "spoolframe-plex",
+ "spoolframe-policy",
  "spoolframe-protocol",
  "spoolframe-services",
  "spoolframe-session",

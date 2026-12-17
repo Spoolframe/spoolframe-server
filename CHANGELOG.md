@@ -570,6 +570,11 @@
   test speech it is about seven times faster (0.024 s, from 0.178 s, in
   a release build), and a subtitle shifted by 3.2 s or by 1.75 s was
   put back to within 0.1 s, as with 1.2.
+- Changed, server: the client protocol's pictures, downloads, catalog
+  requests and retried requests log under `spoolframe_services::assets`,
+  `::download`, `::catalog_service` and `::operations`. A filter for the
+  handler's module, such as `spoolframe_server::client=debug`, no longer
+  reaches these lines; `spoolframe_server=debug` still does.
 
 ## 0.21.3 (2026-12-13)
 

@@ -92,15 +92,15 @@ impl Assets<'_> {
         }
         // P9-12: a hidden source's image is not served to them, nor its
         // film's preview sheets.
-        let hidden = self.services.sharing.hidden_from(&who.actor());
+        let hidden = caller.hidden.clone();
         if request.id.namespace() == Namespace::Preview {
-            return crate::catalog::scope::within(
+            return crate::catalog::scope::within_shared(
                 hidden,
                 self.preview_sheet(&request.id, request.size),
             )
             .await;
         }
-        Ok(crate::catalog::scope::within(
+        Ok(crate::catalog::scope::within_shared(
             hidden,
             self.services.artwork.get(&request.id, request.size),
         )
@@ -288,6 +288,7 @@ pub(crate) mod tests {
                 language: None,
             },
             negotiated: Negotiated::default(),
+            hidden: Arc::default(),
         };
         (playlists, caller, dir)
     }

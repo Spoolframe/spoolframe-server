@@ -12,7 +12,7 @@ use std::time::Duration;
 use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointId};
-use spoolframe_catalog::{CatalogError, Page};
+use spoolframe_catalog::CatalogError;
 use spoolframe_media::{MediaDescriptor, SubtitleSource, SubtitleStream};
 use spoolframe_protocol::close;
 use spoolframe_protocol::codec::{self, write_frame};
@@ -34,8 +34,7 @@ use spoolframe_protocol::{
     AuthMethod, DeviceInfo, DeviceSignInRequest, Error, Event, FinishPasskeySignIn, Hello,
     InviteLookupOutcome, LoginPassword, LookupInvite, PasskeyInfo, PinProof, PinState, PlexLink,
     PlexSyncSummary, PortableSignIn, RedeemInvite, RedeemPortableInvite, Reply, Request, Response,
-    ServerInfo, SessionId, SessionInfo, TrackPreferencesInfo, TrustedProfile, UserSummary,
-    WhoAmIReply, is_app_rp_id,
+    ServerInfo, SessionId, SessionInfo, TrustedProfile, UserSummary, WhoAmIReply, is_app_rp_id,
 };
 use spoolframe_types::{ArtworkId, MediaId, MediaKind, SubtitleFormat};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -52,7 +51,6 @@ use crate::device_sign_in::{self, ClaimError, Grant, Outcome, Waiting};
 use crate::encode::job::JobError;
 use crate::encode::{Conversion, ConversionSource};
 use crate::events::{Addresses, EventStreams};
-use crate::metrics::stage::Stage;
 use crate::passkeys::{CeremonyError, SignInError};
 use crate::planner;
 use crate::playback::{
@@ -60,7 +58,6 @@ use crate::playback::{
     Restart, RestartTimes, Sidecar, Source, StartTimes, Using,
 };
 use crate::plex_accounts::Link;
-use crate::principal::Principal;
 use crate::principal::Who;
 use crate::reads::{
     RangeOf, converted_range, direct_range, subtitle_segment_of, use_playback_checked,
@@ -82,6 +79,7 @@ mod operations;
 use spoolframe_admin_api::PlexSyncRun;
 use spoolframe_protocol::{ConvertedVideo, Feature, Features};
 use spoolframe_services::body::{Body, Holds};
+use spoolframe_services::catalog_service::Searched;
 use spoolframe_services::context;
 use spoolframe_types::Delivery;
 
@@ -1003,167 +1001,6 @@ impl ClientProtocol {
         }
     }
 
-    /// Federation (P8-01), if this server has it on and `hello` named it.
-    /// Library `id` as the client sees it listed: this server's, or, with
-    /// `federation`, a paired server's from the cache. Not listed is
-    /// `NotFound`, as `Items` of it is.
-    async fn library_named(
-        &self,
-        federation: Option<&Arc<crate::federation::Federation>>,
-        id: &spoolframe_types::LibraryId,
-    ) -> Result<spoolframe_types::Library, Error> {
-        // P9-12: a meta library, while it has a source they may see.
-        if id.meta_kind().is_some() {
-            let own = self
-                .services
-                .catalog
-                .libraries()
-                .await
-                .map_err(catalog_error)?;
-            return self
-                .meta_libraries(&own)
-                .await
-                .into_iter()
-                .find(|l| l.id == *id)
-                .ok_or_else(|| Error::NotFound {
-                    what: id.to_string(),
-                });
-        }
-        let mut libraries = if id.namespace() == spoolframe_types::Namespace::Federated {
-            match federation {
-                Some(federation) => federation.libraries().await.map_err(catalog_error)?,
-                None => Vec::new(),
-            }
-        } else {
-            self.services
-                .catalog
-                .libraries()
-                .await
-                .map_err(catalog_error)?
-        };
-        let at = libraries
-            .iter()
-            .position(|l| l.id == *id)
-            .ok_or_else(|| Error::NotFound {
-                what: id.to_string(),
-            })?;
-        Ok(libraries.swap_remove(at))
-    }
-
-    /// The meta libraries of `own`, the libraries of this server's a
-    /// person may see (P9-12): Movies, Shows and Music, each listing its
-    /// sources, one with none left out.
-    async fn meta_libraries(
-        &self,
-        own: &[spoolframe_types::Library],
-    ) -> Vec<spoolframe_types::Library> {
-        use spoolframe_types::{Library, LibraryId, LibraryKind, LibrarySource};
-        let sharing = &self.services.sharing;
-        let (names, first) =
-            futures_util::future::join(sharing.server_names(), sharing.first_server_name()).await;
-        let first = first.unwrap_or_default();
-        [LibraryKind::Movies, LibraryKind::Shows, LibraryKind::Music]
-            .into_iter()
-            .filter_map(|kind| {
-                let sources: Vec<LibrarySource> = crate::catalog::meta::sources(own, kind)
-                    .into_iter()
-                    .map(|source| {
-                        let server = names
-                            .get(&source.id)
-                            .cloned()
-                            .unwrap_or_else(|| first.clone());
-                        LibrarySource::of(source, server)
-                    })
-                    .collect();
-                (!sources.is_empty()).then(|| Library {
-                    id: LibraryId::meta(kind),
-                    title: crate::catalog::meta::title(kind).to_owned(),
-                    kind,
-                    server: None,
-                    sources,
-                })
-            })
-            .collect()
-    }
-
-    /// Meta library `meta` as `scope` takes it in (follow-up to P9-12):
-    /// its own sources in Home (or `None`), the paired servers' libraries
-    /// of its kind in Federated, both in All, each named with its
-    /// server. Federated and All need the client to have named
-    /// federation, and to be one of this server's own accounts.
-    async fn meta_in_scope(
-        &self,
-        mut meta: spoolframe_types::Library,
-        scope: Option<spoolframe_types::MetaScope>,
-        federation: Option<&Arc<crate::federation::Federation>>,
-    ) -> Result<spoolframe_types::Library, Error> {
-        use spoolframe_types::{LibrarySource, MetaScope};
-        let scope = scope.unwrap_or_default();
-        if scope == MetaScope::Home {
-            return Ok(meta);
-        }
-        if scope == MetaScope::Unknown {
-            return Err(Error::InvalidInput {
-                message: "unknown scope in the filter".into(),
-            });
-        }
-        let Some(federation) = federation else {
-            return Err(Error::InvalidInput {
-                message: "a meta library's Federated and All scopes need federation".into(),
-            });
-        };
-        let theirs = federation
-            .libraries()
-            .await
-            .map_err(catalog_error)?
-            .into_iter()
-            .filter(|l| l.kind == meta.kind)
-            .map(|mut l| {
-                let server = l.server.take().map(|s| s.name).unwrap_or_default();
-                LibrarySource::of(l, server)
-            });
-        if scope == MetaScope::Federated {
-            meta.sources.clear();
-        }
-        meta.sources.extend(theirs);
-        Ok(meta)
-    }
-
-    /// `Items` on meta library `library` as the catalog takes it
-    /// (follow-up to P9-12): the person's library in `filter`'s scope,
-    /// and `filter` with its scope gone and its sources resolved once
-    /// ([`crate::catalog::meta::resolve_sources`]); an empty filter is
-    /// none. `None` when it keeps no source: an empty page.
-    async fn scope_meta_request(
-        &self,
-        library: &spoolframe_types::LibraryId,
-        mut filter: Option<spoolframe_types::ItemFilter>,
-        federation: Option<&Arc<crate::federation::Federation>>,
-    ) -> Result<
-        Option<(
-            spoolframe_types::Library,
-            Option<spoolframe_types::ItemFilter>,
-        )>,
-        Error,
-    > {
-        use crate::catalog::meta::{SourceSel, resolve_sources};
-        let meta = self.library_named(federation, library).await?;
-        let scope = filter.as_ref().and_then(|f| f.scope);
-        let meta = self.meta_in_scope(meta, scope, federation).await?;
-        if let Some(f) = filter.as_mut() {
-            let scoped = f
-                .scope
-                .take()
-                .is_some_and(|s| s != spoolframe_types::MetaScope::Home);
-            match resolve_sources(&meta.sources, scoped, &f.sources) {
-                SourceSel::All => {}
-                SourceSel::Only(ids) if ids.is_empty() => return Ok(None),
-                SourceSel::Only(ids) => f.sources = ids,
-            }
-        }
-        Ok(Some((meta, filter.filter(|f| !f.is_empty()))))
-    }
-
     /// Federation for `who`'s requests on a connection that said `hello`:
     /// only when the Hello named the experimental feature, and only for
     /// this server's own accounts. A portable account is a guest here, and
@@ -1201,8 +1038,12 @@ impl ClientProtocol {
             client: client_info(hello),
             negotiated: context::Negotiated {
                 federated: self.federation_for(hello, who).is_some(),
+                meta_libraries: self
+                    .features
+                    .has(connection.stable_id(), Feature::MetaLibraries),
                 capabilities: state.capabilities.get().cloned().flatten(),
             },
+            hidden: Arc::new(self.services.sharing.hidden_from(&who.actor())),
         }
     }
 
@@ -3180,128 +3021,10 @@ impl ClientProtocol {
         }
     }
 
-    /// `FlushCatalog` (RFC-007): drop what the server kept from Plex of
-    /// `target`, once the person may: an item or a library they see,
-    /// everything if an admin, once in ten seconds. Counted by target and
-    /// outcome; a flush of everything goes in the audit list. Neither
-    /// counts nor logs name what was flushed.
-    async fn flush_catalog(
-        &self,
-        who: &Who,
-        target: &spoolframe_protocol::FlushTarget,
-    ) -> Result<Reply, Error> {
-        use crate::catalog::flush::{Flush, Outcome, Target};
-        let Some(live) = &self.services.live else {
-            return Err(Error::NotSetUp);
-        };
-        let flushes = live.flushes();
-        let flush = match Flush::try_from(target) {
-            Ok(flush) => flush,
-            Err(e) => {
-                flushes.count(Target::Other, Outcome::Invalid);
-                return Err(Error::InvalidInput {
-                    message: e.to_string(),
-                });
-            }
-        };
-        let kind = flush.target();
-        let refused = |outcome: Outcome, error: Error| {
-            flushes.count(kind, outcome);
-            Err(error)
-        };
-        let actor = who.actor();
-        if flush == Flush::Everything && !actor.admin {
-            return refused(Outcome::AdminRequired, Error::AdminRequired);
-        }
-        // Admitted before the lookup below, which may ask Plex: a flush
-        // too soon reads nothing.
-        let account = actor.principal.to_string();
-        let turn = match flushes.admit(&account) {
-            Ok(turn) => turn,
-            Err(wait) => return refused(Outcome::RateLimited, rate_limited(wait)),
-        };
-        // Whether they see it, in the scope of this request. An item is
-        // looked up: Plex is asked only if it was not kept, and what that
-        // read keeps goes out of date with the flush below.
-        let look_up = |id| async move {
-            self.services
-                .catalog
-                .item(id)
-                .await
-                .map(drop)
-                .map_err(flush_lookup_error)
-        };
-        // Whether Plex was asked past what was kept: such a flush keeps
-        // its turn, found or not, so no loop of them reads Plex unpaced.
-        let mut asked_plex = false;
-        let seen = match &flush {
-            Flush::Everything => Ok(()),
-            Flush::Library(id) => self.library_named(None, id).await.map(drop),
-            Flush::Item(id) => match look_up(id).await {
-                // Not found may be a miss kept a minute, of an item back
-                // in Plex since with no event: the stale state a flush is
-                // for. Plex is asked again past it. No tag changes until
-                // the item is found and seen: a flush of what they cannot
-                // see changes nothing anyone else is served.
-                Err(Error::NotFound { .. }) => {
-                    asked_plex = true;
-                    crate::catalog::replies::fresh_only(look_up(id)).await
-                }
-                seen => seen,
-            },
-        };
-        if let Err(e) = seen {
-            // Unavailable may be Plex failing to answer the first lookup,
-            // with nothing kept: the turn is kept as well, so flushes at
-            // once do not ask a failing Plex again (review of PR #87).
-            let upstream = asked_plex || matches!(e, Error::Unavailable { .. });
-            if !upstream {
-                flushes.release(&account, turn);
-            }
-            let outcome = match e {
-                Error::NotFound { .. } => Outcome::NotFound,
-                _ => Outcome::Failed,
-            };
-            return refused(outcome, e);
-        }
-        live.flush(&flush);
-        if flush == Flush::Everything {
-            self.services.artwork.forget_authorized();
-            let event = crate::store::audit::NewAuditEvent {
-                actor: &account,
-                client: "app",
-                action: "catalog.flush",
-                target: Some(kind.as_str()),
-                outcome: "ok",
-            };
-            if let Err(e) = self.store().record_audit(event).await {
-                tracing::error!(error = %e, "cannot record a flush in the audit list");
-            }
-        }
-        flushes.count(kind, Outcome::Done);
-        tracing::info!(
-            target = kind.as_str(),
-            "what was kept from Plex was flushed"
-        );
-        Ok(Reply::Done)
-    }
-
-    /// Fill in `principal`'s watch state on `items`, in one lookup.
-    async fn fill(
-        &self,
-        principal: Principal,
-        items: impl Iterator<Item = &mut spoolframe_types::Item>,
-    ) -> Result<(), Error> {
-        let mut items: Vec<_> = items.collect();
-        self.services
-            .watch
-            .fill(principal, &mut items)
-            .await
-            .map_err(watch_error)
-    }
-
     /// A request in a checked session, served the catalog without the
-    /// sources hidden from its person (P9-12, [`crate::catalog::scope`]).
+    /// sources hidden from its person (P9-12, [`crate::catalog::scope`]):
+    /// the catalog's requests by their service, which enters that scope
+    /// from the caller, and the rest in the scope entered here.
     #[expect(
         clippy::too_many_arguments,
         reason = "the call sites name each part; a struct would only repeat them"
@@ -3316,7 +3039,9 @@ impl ClientProtocol {
         request: Request,
         expected_revision: Option<u64>,
     ) -> Result<Reply, Error> {
-        let hidden = self.services.sharing.hidden_from(&who.actor());
+        // What services take (RFC-016 §3.2), with the sources hidden from
+        // its person.
+        let caller = self.caller(connection, state, hello, &session, &who);
         // RFC-007: an item the connection is told of when it changes in
         // Plex, once it was served: one refused (a library hidden from
         // its person) is not, or its changes would tell what it is.
@@ -3324,20 +3049,24 @@ impl ClientProtocol {
             Request::Item { id } => Some(id.clone()),
             _ => None,
         };
+        // The catalog's service enters the scope itself, from the caller;
+        // the requests not yet extracted are served in it here.
+        let scope = (!catalog_request(&request)).then(|| caller.hidden.clone());
         // Boxed: the requests' future is large, and the scope holds it.
-        let served = crate::catalog::scope::within(
-            hidden,
-            Box::pin(self.serve_scoped(
-                connection,
-                state,
-                hello,
-                session,
-                who,
-                request,
-                expected_revision,
-            )),
-        )
-        .await;
+        let serving = Box::pin(self.serve_scoped(
+            connection,
+            state,
+            hello,
+            caller,
+            session,
+            who,
+            request,
+            expected_revision,
+        ));
+        let served = match scope {
+            Some(hidden) => crate::catalog::scope::within_shared(hidden, serving).await,
+            None => serving.await,
+        };
         // Noted with its library, as the read just made placed it: no
         // request now, and telling of it later needs none either. One
         // not placed is not noted.
@@ -3367,20 +3096,21 @@ impl ClientProtocol {
         connection: &Connection,
         state: &ConnectionState,
         hello: &spoolframe_protocol::Hello,
+        caller: context::Caller,
         session: SessionId,
         who: Who,
         request: Request,
         expected_revision: Option<u64>,
     ) -> Result<Reply, Error> {
         let catalog = &self.services.catalog;
+        let catalog_service = self.services.catalog_service();
+        let download = self.services.download();
         let principal = who.principal();
         // Experimental (P8-02): a paired server's libraries, items and
         // `fed:` ids only for a client that named the feature, and only for
         // this server's own accounts; a portable account, or a client that
         // did not name it, sees this server as if it had no pairs.
         let federation = self.federation_for(hello, &who);
-        // What the services extracted so far take (RFC-016 §3.2).
-        let caller = self.caller(connection, state, hello, &session, &who);
         // One boundary for every request (L1): a client that did not name
         // the feature, or a portable account, never reaches a paired server's item, library or
         // image by its id either, whatever the request.
@@ -3410,14 +3140,18 @@ impl ClientProtocol {
         if let Who::Remote(remote) = &who {
             match crate::remote_sessions::allows(remote, &request) {
                 None => return Err(Error::Unauthenticated),
-                Some(Reach::Item) => self.still_placed(&session, remote).await?,
+                // In the person's scope whatever the request: a catalog
+                // request's is entered only by its service.
+                Some(Reach::Item) => {
+                    crate::catalog::scope::within_shared(
+                        caller.hidden.clone(),
+                        self.still_placed(&session, remote),
+                    )
+                    .await?
+                }
                 Some(Reach::Held) => {}
             }
         }
-        let actor = crate::principal::Actor {
-            federated: federation.is_some(),
-            ..who.actor()
-        };
         // Every connection is told of the changes to the playlists each
         // user it acts as sees, of their downloads and likes, and of the
         // subtitle timings of the items whose tracks it asks for or plays.
@@ -4131,263 +3865,69 @@ impl ClientProtocol {
                     .collect();
                 Ok(Reply::Sessions { sessions })
             }
-            Request::Libraries => {
-                let mut libraries = catalog.libraries().await.map_err(catalog_error)?;
-                // P9-12: the meta libraries, each with its sources this
-                // person may see, for a client that names them.
-                if self
-                    .features
-                    .has(connection.stable_id(), Feature::MetaLibraries)
-                {
-                    libraries = self.meta_libraries(&libraries).await;
-                }
-                // Experimental (P8-02): what the paired servers share, from
-                // the cache, each with its server.
-                if let Some(federation) = federation {
-                    libraries.extend(federation.libraries().await.map_err(catalog_error)?);
-                }
-                Ok(Reply::Libraries { libraries })
-            }
+            Request::Libraries => catalog_service
+                .libraries(&caller)
+                .await
+                .map(|libraries| Reply::Libraries { libraries })
+                .map_err(catalog_service_error),
             Request::Items {
                 library,
                 offset,
                 limit,
                 sort,
                 filter,
-            } => {
-                let page = Page {
-                    offset,
-                    limit: limit.min(MAX_PAGE),
-                };
-                // A meta library none of whose sources they may see is
-                // not one (P9-12).
-                let mut filter = filter;
-                // The sources a request names, limited as any other part
-                // of a filter; a scope fills in more on the server.
-                if filter
-                    .as_ref()
-                    .is_some_and(|f| f.sources.len() > spoolframe_types::browse::MAX_FILTER_VALUES)
-                {
-                    return Err(Error::InvalidInput {
-                        message: spoolframe_types::browse::BrowseError::TooMany("sources")
-                            .to_string(),
-                    });
-                }
-                let metrics = &self.services.metrics;
-                let meta = match library.meta_kind() {
-                    Some(_) => match metrics
-                        .stage(
-                            Stage::Scope,
-                            self.scope_meta_request(&library, filter, federation),
-                        )
-                        .await?
-                    {
-                        Some((meta, scoped)) => {
-                            filter = scoped;
-                            Some(meta)
-                        }
-                        // It keeps no source: an empty page.
-                        None => {
-                            return Ok(Reply::Items {
-                                items: Vec::new(),
-                                total: 0,
-                                unavailable: Vec::new(),
-                                unavailable_sources: Vec::new(),
-                            });
-                        }
-                    },
-                    None => None,
-                };
-                let mut page = if sort.is_none() && filter.is_none() {
-                    metrics
-                        .stage(Stage::Page, catalog.items(&library, page))
-                        .await
-                        .map_err(catalog_error)?
-                } else {
-                    let named;
-                    let library = match &meta {
-                        Some(meta) => meta,
-                        None => {
-                            named = metrics
-                                .stage(Stage::Library, self.library_named(federation, &library))
-                                .await?;
-                            &named
-                        }
-                    };
-                    metrics
-                        .stage(
-                            Stage::Browse,
-                            self.services
-                                .watch
-                                .browse(principal, library, sort, filter, page),
-                        )
-                        .await
-                        .map_err(watch_error)?
-                };
-                metrics
-                    .stage(Stage::Fill, self.fill(principal, page.items.iter_mut()))
-                    .await?;
-                // The sources left out because their server is down, as
-                // the meta library lists them to this person.
-                let unavailable_sources = meta
-                    .map(|meta| meta.sources)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|source| page.left_out.contains(&source.id))
-                    .collect();
-                Ok(Reply::Items {
-                    items: page.items,
-                    total: page.total,
-                    unavailable: Vec::new(),
-                    unavailable_sources,
-                })
-            }
-            Request::ItemFilterValues { library, scope } => {
-                let metrics = &self.services.metrics;
-                let mut library = metrics
-                    .stage(Stage::Library, self.library_named(federation, &library))
-                    .await?;
-                let meta = library.id.meta_kind().is_some();
-                if meta {
-                    library = metrics
-                        .stage(Stage::Scope, self.meta_in_scope(library, scope, federation))
-                        .await?;
-                } else if scope.is_some() {
-                    return Err(Error::InvalidInput {
-                        message: "only a meta library has a scope".into(),
-                    });
-                }
-                // A scope that takes in no source (Federated with no
-                // paired library of its kind) has no values, as its page
-                // has no items: the catalog gives none for a meta library
-                // listing no source.
-                let mut values = metrics
-                    .stage(
-                        Stage::FilterValues,
-                        self.services.watch.filter_values(&library),
-                    )
-                    .await
-                    .map_err(watch_error)?;
-                // A meta library's Source part: the sources it lists to
-                // them, so only those they may see.
-                values.sources = library.sources;
-                // Home, Federated and All, where there are pairs to take
-                // in (follow-up to P9-12).
-                if meta && federation.is_some() {
-                    values.filters.push(spoolframe_types::FilterPart::Scope);
-                }
-                Ok(Reply::ItemFilterValues { values })
-            }
+            } => catalog_service
+                .items(&caller, library, offset, limit, sort, filter)
+                .await
+                .map(items_reply)
+                .map_err(catalog_service_error),
+            Request::ItemFilterValues { library, scope } => catalog_service
+                .item_filter_values(&caller, library, scope)
+                .await
+                .map(|values| Reply::ItemFilterValues { values })
+                .map_err(catalog_service_error),
             Request::NextEpisode {
                 item,
                 mode,
                 specials,
-            } => {
-                if item.kind() != MediaKind::Episode {
-                    return Err(Error::InvalidInput {
-                        message: format!("{item} is not an episode"),
-                    });
-                }
-                let unwatched = mode == spoolframe_protocol::NextMode::FirstUnwatched;
-                let next = self
-                    .services
-                    .watch
-                    .episode_after(principal, &item, unwatched, specials)
-                    .await
-                    .map_err(watch_error)?;
-                self.next_episode(principal, &actor, next).await
-            }
-            Request::ShowNext { show } => {
-                not_a_show(&show)?;
-                let next = self
-                    .services
-                    .watch
-                    .show_next(principal, &show)
-                    .await
-                    .map_err(watch_error)?;
-                self.next_episode(principal, &actor, next).await
-            }
-            Request::EpisodeOrder { show } => {
-                not_a_show(&show)?;
-                let order = self
-                    .store()
-                    .episode_order(principal, &show)
-                    .await
-                    .map_err(internal)?;
-                Ok(Reply::EpisodeOrder { order })
-            }
-            Request::ShowEpisodes { show } => {
-                not_a_show(&show)?;
-                let ((mut episodes, plex), order) = futures_util::future::try_join(
-                    async {
-                        catalog
-                            .numbered_episodes(&show)
-                            .await
-                            .map_err(catalog_error)
-                    },
-                    async {
-                        self.store()
-                            .episode_order(principal, &show)
-                            .await
-                            .map_err(internal)
-                    },
-                )
-                .await?;
-                self.fill(principal, episodes.iter_mut()).await?;
-                let (absolute, numbered_by) = crate::shows::absolute_numbers(&episodes, &plex);
-                Ok(Reply::ShowEpisodes(spoolframe_types::ShowEpisodes {
-                    episodes,
-                    absolute,
-                    numbered_by,
-                    order,
-                }))
-            }
-            Request::SetEpisodeOrder { show, order } => {
-                not_a_show(&show)?;
-                if order == spoolframe_types::EpisodeOrder::Unknown {
-                    return Err(Error::InvalidInput {
-                        message: "unknown episode order".into(),
-                    });
-                }
-                // Only a show they see: no row is written for an id of
-                // anything else, or one hidden from them (review of PR
-                // #80).
-                catalog.item(&show).await.map_err(catalog_error)?;
-                self.store()
-                    .set_episode_order(principal, &show, order)
-                    .await
-                    .map_err(internal)?;
-                Ok(Reply::Done)
-            }
+            } => catalog_service
+                .next_episode(&caller, item, mode, specials)
+                .await
+                .map(|item| Reply::NextEpisode { item })
+                .map_err(catalog_service_error),
+            Request::ShowNext { show } => catalog_service
+                .show_next(&caller, show)
+                .await
+                .map(|item| Reply::NextEpisode { item })
+                .map_err(catalog_service_error),
+            Request::EpisodeOrder { show } => catalog_service
+                .episode_order(&caller, show)
+                .await
+                .map(|order| Reply::EpisodeOrder { order })
+                .map_err(catalog_service_error),
+            Request::ShowEpisodes { show } => catalog_service
+                .show_episodes(&caller, show)
+                .await
+                .map(Reply::ShowEpisodes)
+                .map_err(catalog_service_error),
+            Request::SetEpisodeOrder { show, order } => catalog_service
+                .set_episode_order(&caller, show, order)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(catalog_service_error),
             Request::Item { id } => {
-                // A show's type, for a client that lists it so (follow-up
-                // to P9-12), read beside the item.
-                let typed = id.is_show()
-                    && self
-                        .features
-                        .has(connection.stable_id(), Feature::MetaLibraries);
-                let (mut found, show_type) = futures_util::future::try_join(
-                    async { catalog.item(&id).await.map_err(catalog_error) },
-                    async {
-                        if typed {
-                            self.store()
-                                .show_type(&id)
-                                .await
-                                .map(Some)
-                                .map_err(internal)
-                        } else {
-                            Ok(None)
-                        }
-                    },
-                )
-                .await?;
                 // A film or episode whose details are open may be played
-                // next: its subtitles read ahead for this device.
-                // Every ahead job off: not even the caps resolved.
-                if matches!(id.kind(), MediaKind::Movie | MediaKind::Episode)
-                    && id.remote().is_none()
-                    && self.services.next_up.on()
-                {
+                // next: its subtitles read ahead for this device, from
+                // when it is found, whatever else its details then need.
+                // Every ahead job off: not even the caps resolved. Called
+                // in the request's scope, which the work it spawns carries.
+                let read_ahead = |item: &spoolframe_types::Item| {
+                    if !(matches!(id.kind(), MediaKind::Movie | MediaKind::Episode)
+                        && id.remote().is_none()
+                        && self.services.next_up.on())
+                    {
+                        return;
+                    }
                     let link = state.path();
                     let caps = PlayCaps::resolve(
                         state,
@@ -4398,131 +3938,63 @@ impl ClientProtocol {
                         None,
                         None,
                     );
+                    let of = NextUpOf::Item {
+                        id: id.clone(),
+                        scope: crate::tracks::scope_of(item),
+                    };
                     self.next_up(
                         state,
                         &who,
-                        NextUpOf::Item {
-                            id: id.clone(),
-                            scope: crate::tracks::scope_of(&found.item),
-                        },
+                        of,
                         &caps,
                         spoolframe_protocol::Quality::default(),
                     );
-                }
-                // The one place a client looks at a single item: bring over
-                // any state it had under an earlier key.
-                let title = self.services.watch.title_key(&found).await;
-                self.services
-                    .watch
-                    .relink(principal, &id, &title)
-                    .await
-                    .map_err(watch_error)?;
-                self.fill(
-                    principal,
-                    std::iter::once(&mut found.item).chain(found.children.iter_mut()),
-                )
-                .await?;
-                // Where the title was left, whichever server's copy played.
-                if federation.is_some() {
-                    self.services
-                        .watch
-                        .fill_title(principal, &mut found.item, &title)
-                        .await
-                        .map_err(watch_error)?;
-                }
-                {
-                    let mut items: Vec<&mut spoolframe_types::Item> =
-                        std::iter::once(&mut found.item)
-                            .chain(found.children.iter_mut())
-                            .collect();
-                    self.services
-                        .watch
-                        .fill_last_viewed(principal, &mut items)
-                        .await
-                        .map_err(watch_error)?;
-                    self.services
-                        .watch
-                        .fill_plays(principal, &mut items)
-                        .await
-                        .map_err(watch_error)?;
-                }
-                let playlists = self
-                    .services
-                    .playlists
-                    .holding(&actor, &found.item, &found.children)
-                    .await
-                    .map_err(playlists_error)?;
-                // PX-43: the hearts.
-                let (liked, liked_children) = self
-                    .services
-                    .playlists
-                    .liked(&actor, &found.item, &found.children)
-                    .await
-                    .map_err(playlists_error)?;
-                // P8-05: the title's copies, for a client that takes them.
-                let copies = match federation {
-                    Some(federation) => Some(
-                        federation
-                            .viewer(principal)
-                            .await
-                            .map_err(internal)?
-                            .item_copies(catalog.as_ref(), &found, &title)
-                            .await
-                            .map_err(internal)?,
-                    ),
-                    None => None,
                 };
+                let details = catalog_service
+                    .item(&caller, id.clone(), read_ahead)
+                    .await
+                    .map_err(catalog_service_error)?;
                 Ok(Reply::Item {
-                    item: found.item,
-                    children: found.children,
-                    markers: found.markers.into(),
-                    playlists,
-                    liked,
-                    liked_children: liked_children.unwrap_or_default(),
-                    copies,
-                    show_type,
+                    item: details.item,
+                    children: details.children,
+                    markers: details.markers,
+                    playlists: details.playlists,
+                    liked: details.liked,
+                    liked_children: details.liked_children,
+                    copies: details.copies,
+                    show_type: details.show_type,
                 })
             }
-            Request::ListPlaylists => {
-                let (playlists, pin_notes) = self
-                    .services
-                    .playlists
-                    .list(&actor)
-                    .await
-                    .map_err(playlists_error)?;
-                Ok(Reply::Playlists {
+            Request::ListPlaylists => catalog_service
+                .list_playlists(&caller)
+                .await
+                .map(|(playlists, pin_notes)| Reply::Playlists {
                     playlists,
                     pin_notes,
                 })
-            }
-            Request::GetPlaylist { id, offset, limit } => self
-                .services
-                .playlists
-                .get(&actor, &id, offset, limit)
+                .map_err(catalog_service_error),
+            Request::GetPlaylist { id, offset, limit } => catalog_service
+                .playlist(&caller, &id, offset, limit)
                 .await
                 .map(Reply::Playlist)
-                .map_err(playlists_error),
+                .map_err(catalog_service_error),
             Request::CreatePlaylist {
                 name,
                 kinds,
                 visibility,
-            } => self
-                .services
-                .playlists
-                .create(&actor, &name, kinds, visibility)
+            } => catalog_service
+                .create_playlist(&caller, &name, kinds, visibility)
                 .await
                 .map(Reply::PlaylistInfo)
-                .map_err(playlists_error),
+                .map_err(catalog_service_error),
             Request::UpdatePlaylist {
                 id,
                 name,
                 kinds,
                 visibility,
-            } => self
-                .services
-                .playlists
-                .update(
-                    &actor,
+            } => catalog_service
+                .update_playlist(
+                    &caller,
                     &id,
                     crate::playlists::PlaylistUpdate {
                         name,
@@ -4532,60 +4004,48 @@ impl ClientProtocol {
                 )
                 .await
                 .map(Reply::PlaylistInfo)
-                .map_err(playlists_error),
+                .map_err(catalog_service_error),
             Request::EditPlaylist {
                 id,
                 revision,
                 edits,
-            } => self
-                .services
-                .playlists
-                .edit(&actor, &id, revision, edits)
+            } => catalog_service
+                .edit_playlist(&caller, &id, revision, edits)
                 .await
                 .map(|(revision, added)| Reply::PlaylistEdited {
                     revision,
                     added: Some(added),
                 })
-                .map_err(playlists_error),
-            Request::RemovePlaylistArt { id } => self
-                .services
-                .playlists
-                .remove_art(&actor, &id)
+                .map_err(catalog_service_error),
+            Request::RemovePlaylistArt { id } => catalog_service
+                .remove_playlist_art(&caller, &id)
                 .await
                 .map(Reply::PlaylistInfo)
-                .map_err(playlists_error),
-            Request::DeletePlaylist { id } => self
-                .services
-                .playlists
-                .delete(&actor, &id)
+                .map_err(catalog_service_error),
+            Request::DeletePlaylist { id } => catalog_service
+                .delete_playlist(&caller, &id)
                 .await
                 .map(|()| Reply::Done)
-                .map_err(playlists_error),
-            Request::PinPlaylist { id, position } => self
-                .services
-                .playlists
-                .pin(&actor, &id, position)
+                .map_err(catalog_service_error),
+            Request::PinPlaylist { id, position } => catalog_service
+                .pin_playlist(&caller, &id, position)
                 .await
                 .map(|()| Reply::Done)
-                .map_err(playlists_error),
-            Request::UnpinPlaylist { id } => self
-                .services
-                .playlists
-                .unpin(&actor, &id)
+                .map_err(catalog_service_error),
+            Request::UnpinPlaylist { id } => catalog_service
+                .unpin_playlist(&caller, &id)
                 .await
                 .map(|()| Reply::Done)
-                .map_err(playlists_error),
+                .map_err(catalog_service_error),
             Request::PlayPlaylist {
                 id,
                 from,
                 shuffle,
                 repeat,
                 skip_watched,
-            } => self
-                .services
-                .playlists
-                .play(
-                    &actor,
+            } => catalog_service
+                .play_playlist(
+                    &caller,
                     &id,
                     from,
                     spoolframe_protocol::playlists::PlaySettings {
@@ -4596,31 +4056,25 @@ impl ClientProtocol {
                 )
                 .await
                 .map(playing)
-                .map_err(playlists_error),
-            Request::NextInPlaylist { id, after } => self
-                .services
-                .playlists
-                .next(&actor, &id, after)
+                .map_err(catalog_service_error),
+            Request::NextInPlaylist { id, after } => catalog_service
+                .next_in_playlist(&caller, &id, after)
                 .await
                 .map(playing)
-                .map_err(playlists_error),
-            Request::UpcomingInPlaylist { id, limit } => self
-                .services
-                .playlists
-                .upcoming(&actor, &id, limit)
+                .map_err(catalog_service_error),
+            Request::UpcomingInPlaylist { id, limit } => catalog_service
+                .upcoming_in_playlist(&caller, &id, limit)
                 .await
                 .map(|entries| Reply::PlaylistUpcoming { entries })
-                .map_err(playlists_error),
+                .map_err(catalog_service_error),
             Request::SetPlaylistSettings {
                 id,
                 shuffle,
                 repeat,
                 skip_watched,
-            } => self
-                .services
-                .playlists
-                .set_settings(
-                    &actor,
+            } => catalog_service
+                .set_playlist_settings(
+                    &caller,
                     &id,
                     spoolframe_protocol::playlists::PlaySettings {
                         shuffle,
@@ -4630,177 +4084,68 @@ impl ClientProtocol {
                 )
                 .await
                 .map(|()| Reply::Done)
-                .map_err(playlists_error),
-            Request::ImportPlexPlaylists { dry_run } => {
-                let user = local(&who)?;
-                let Some(sync) = &self.services.plex_sync else {
-                    return Err(Error::NotFound {
-                        what: "a linked Plex account".into(),
-                    });
-                };
-                crate::playlists::plex_import::import(
-                    &self.services.playlists,
-                    sync,
-                    &actor,
-                    user.user,
-                    dry_run,
-                )
+                .map_err(catalog_service_error),
+            Request::ImportPlexPlaylists { dry_run } => catalog_service
+                .import_plex_playlists(&caller, dry_run)
                 .await
                 .map(Reply::PlexImport)
-                .map_err(|e| match e {
-                    crate::playlists::plex_import::ImportError::NotLinked => Error::NotFound {
-                        what: "a linked Plex account".into(),
-                    },
-                    crate::playlists::plex_import::ImportError::Playlists(e) => playlists_error(e),
-                    crate::playlists::plex_import::ImportError::Sync(e) => {
-                        tracing::warn!(error = %e, "a Plex playlist import failed");
-                        Error::Unavailable {
-                            message: "Plex could not be read".into(),
-                        }
-                    }
-                })
-            }
-            Request::DismissPinNotes => self
-                .services
-                .playlists
-                .dismiss_pin_notes(&actor)
+                .map_err(catalog_service_error),
+            Request::DismissPinNotes => catalog_service
+                .dismiss_pin_notes(&caller)
                 .await
                 .map(|()| Reply::Done)
-                .map_err(playlists_error),
-            Request::Like { items } => self
-                .services
-                .playlists
-                .like(&actor, &items)
+                .map_err(catalog_service_error),
+            Request::Like { items } => catalog_service
+                .like(&caller, &items)
                 .await
                 .map(Reply::PlaylistInfo)
-                .map_err(playlists_error),
-            Request::Unlike { items } => self
-                .services
-                .playlists
-                .unlike(&actor, &items)
+                .map_err(catalog_service_error),
+            Request::Unlike { items } => catalog_service
+                .unlike(&caller, &items)
                 .await
                 .map(Reply::PlaylistInfo)
-                .map_err(playlists_error),
+                .map_err(catalog_service_error),
             Request::ListShareCandidates {
                 id,
                 query,
                 offset,
                 limit,
-            } => self
-                .services
-                .playlists
-                .share_candidates(&actor, &id, &query, offset, limit)
+            } => catalog_service
+                .share_candidates(&caller, &id, &query, offset, limit)
                 .await
                 .map(Reply::ShareCandidates)
-                .map_err(playlists_error),
-            Request::Search(mut search) => {
-                search.limit = search.limit.min(MAX_PAGE);
-                let Some(federation) = federation else {
-                    let mut results = crate::search::search(
-                        catalog.as_ref(),
-                        &search,
-                        crate::search::this_year(),
-                    )
-                    .await
-                    .map_err(catalog_error)?;
-                    self.fill(principal, crate::search::items_mut(&mut results))
-                        .await?;
-                    crate::search::log_found(&search, &results);
-                    return Ok(Reply::Search(results));
-                };
-                // Experimental (P8-02, P8-05): the paired servers' cache
-                // too, a title on several servers one hit.
-                let viewer = federation.viewer(principal).await.map_err(internal)?;
-                let cache = federation.peer_catalog();
-                let peers = crate::search::Peers {
-                    cache: cache.as_ref(),
-                    preferred: &viewer,
-                };
-                let mut searched = crate::search::search_with(
-                    catalog.as_ref(),
-                    Some(&peers),
-                    &search,
-                    crate::search::this_year(),
-                )
+                .map_err(catalog_service_error),
+            Request::Search(search) => catalog_service
+                .search(&caller, search)
                 .await
-                .map_err(catalog_error)?;
-                self.fill(principal, crate::search::items_mut(&mut searched.results))
-                    .await?;
-                crate::search::log_found(&search, &searched.results);
-                viewer
-                    .fill_titles(&self.services.watch, &mut searched)
-                    .await
-                    .map_err(watch_error)?;
-                Ok(Reply::SearchHits(viewer.hits(searched)))
-            }
-            Request::SetPlayFrom { title, from } => {
-                let Some(federation) = federation else {
-                    return Err(Error::Unsupported {
-                        request: "Play from".into(),
-                    });
-                };
-                let found = catalog.item(&title).await.map_err(catalog_error)?;
-                let key = self.services.watch.title_key(&found).await;
-                federation
-                    .set_play_from(principal, &title, &key, from.as_deref())
-                    .await
-                    .map_err(|e| match e {
-                        crate::federation::PlayFromError::NoTitle(_) => Error::InvalidInput {
-                            message: e.to_string(),
-                        },
-                        crate::federation::PlayFromError::NoSuchServer(_) => Error::NotFound {
-                            what: e.to_string(),
-                        },
-                        crate::federation::PlayFromError::Store(e) => internal(e),
-                    })?;
-                Ok(Reply::Done)
-            }
+                .map(|searched| match searched {
+                    Searched::Results(results) => Reply::Search(results),
+                    Searched::Hits(hits) => Reply::SearchHits(hits),
+                })
+                .map_err(catalog_service_error),
+            Request::SetPlayFrom { title, from } => catalog_service
+                .set_play_from(&caller, title, from)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(catalog_service_error),
             Request::RecentlyPlayed {
                 kinds,
                 offset,
                 limit,
-            } => {
-                let (items, total, unavailable) = self
-                    .services
-                    .watch
-                    .recently_played(
-                        principal,
-                        kinds,
-                        offset,
-                        limit.min(MAX_PAGE),
-                        federation.is_some(),
-                    )
-                    .await
-                    .map_err(watch_error)?;
-                Ok(Reply::Items {
-                    items,
-                    total,
-                    unavailable,
-                    unavailable_sources: Vec::new(),
-                })
-            }
+            } => catalog_service
+                .recently_played(&caller, kinds, offset, limit)
+                .await
+                .map(items_reply)
+                .map_err(catalog_service_error),
             Request::PersonItems {
                 person,
                 offset,
                 limit,
-            } => {
-                // A person is in few items: the catalog lists them all,
-                // and the page is cut here.
-                let all = catalog.person_items(&person).await.map_err(catalog_error)?;
-                let total = u32::try_from(all.len()).unwrap_or(u32::MAX);
-                let mut items: Vec<_> = all
-                    .into_iter()
-                    .skip(usize::try_from(offset).unwrap_or(usize::MAX))
-                    .take(usize::try_from(limit.min(MAX_PAGE)).unwrap_or(usize::MAX))
-                    .collect();
-                self.fill(principal, items.iter_mut()).await?;
-                Ok(Reply::Items {
-                    items,
-                    total,
-                    unavailable: Vec::new(),
-                    unavailable_sources: Vec::new(),
-                })
-            }
+            } => catalog_service
+                .person_items(&caller, person, offset, limit)
+                .await
+                .map(items_reply)
+                .map_err(catalog_service_error),
             Request::UpdatePlaybackProgress {
                 handle,
                 sequence,
@@ -4842,37 +4187,14 @@ impl ClientProtocol {
             // Experimental (P8-03): a paired server's item plays from
             // there, and its progress comes here, to the user's home.
             Request::UpdateWatchProgress { id, position_ms } => {
-                if id.namespace() != spoolframe_types::Namespace::Federated {
-                    return Err(Error::InvalidInput {
-                        message: format!("{id} is not a paired server's item"),
-                    });
-                }
-                let found = catalog.item(&id).await.map_err(catalog_error)?;
-                let position = Duration::from_millis(position_ms);
-                // A track has no watch state, only its plays (PX-52).
-                if crate::watch::tracked(&id) {
-                    self.services
-                        .watch
-                        .progress(principal, &id, position, Some(connection.stable_id()))
-                        .await
-                        .map_err(watch_error)?;
-                }
-                let played = crate::playback::Played {
-                    principal,
-                    duration: crate::watch::length(None, &found.item),
-                    credits: spoolframe_policy::watch::credits_to_end(&found.markers),
-                    title_key: self.services.watch.title_key(&found).await,
-                    item: found.item,
-                    from: position,
-                    // A paired server's report says nothing of it.
-                    source: None,
-                };
-                // Played through this server (P8-04), its playback keeps
-                // its play: a report besides opens no second one.
-                if !self.services.playbacks.playing(&principal.to_string(), &id) {
+                let played = catalog_service
+                    .update_watch_progress(&caller, id, position_ms)
+                    .await
+                    .map_err(catalog_service_error)?;
+                if let Some(played) = played {
                     self.plays.remote_progressed(
                         &played,
-                        position,
+                        Duration::from_millis(position_ms),
                         connection.remote_id().to_string(),
                         hello.device_name.clone(),
                     );
@@ -4883,248 +4205,107 @@ impl ClientProtocol {
             // and its stop, for one the server ended, with no playback
             // started to take them. Run in the person's scope as every
             // request is: an item they may not see is `NotFound`.
-            Request::SavePosition { id, position_ms } => {
-                // A paired server's user keeps their state at home (P8-03),
-                // as their playback's reports and stop do. Its sessions'
-                // tokens do not allow this request (`Unauthenticated`
-                // before here, `remote_sessions::allows`): this is a
-                // backstop should one ever.
-                if matches!(who, Who::Remote(_)) {
-                    return Err(Error::Unsupported {
-                        request: "a position saved on a paired server".into(),
-                    });
-                }
-                // In turn with the reports of a playback of it on this
-                // session, as each report is.
-                let _progress = self
-                    .services
-                    .playbacks
-                    .progress_control(&session, &id)
-                    .await;
-                self.services
-                    .watch
-                    .save_position(
-                        principal,
-                        &id,
-                        Duration::from_millis(position_ms),
-                        Some(connection.stable_id()),
-                    )
-                    .await
-                    .map_err(watch_error)?;
-                Ok(Reply::Done)
-            }
-            Request::MarkWatched { id } => {
-                self.services
-                    .watch
-                    .mark(principal, &id, true, Some(connection.stable_id()))
-                    .await
-                    .map_err(watch_error)?;
-                Ok(Reply::Done)
-            }
-            Request::MarkUnwatched { id } => {
-                self.services
-                    .watch
-                    .mark(principal, &id, false, Some(connection.stable_id()))
-                    .await
-                    .map_err(watch_error)?;
-                Ok(Reply::Done)
-            }
-            Request::SetServerRow { server_id, shown } => {
-                let Some(federation) = federation else {
-                    return Err(Error::Unsupported {
-                        request: "server rows".into(),
-                    });
-                };
-                federation
-                    .set_server_row(&principal.to_string(), &server_id, shown)
-                    .await
-                    .map_err(|e| match e {
-                        crate::federation::ServerRowError::NoSuchServer(_) => Error::NotFound {
-                            what: e.to_string(),
-                        },
-                        crate::federation::ServerRowError::Store(e) => internal(e),
-                    })?;
-                Ok(Reply::Done)
-            }
-            Request::HideFromContinueWatching { id } => {
-                self.services
-                    .watch
-                    .hide(principal, &id, Some(connection.stable_id()))
-                    .await
-                    .map_err(watch_error)?;
-                Ok(Reply::Done)
-            }
-            Request::UnhideFromContinueWatching { id } => {
-                self.services
-                    .watch
-                    .unhide(principal, &id, Some(connection.stable_id()))
-                    .await
-                    .map_err(watch_error)?;
-                Ok(Reply::Done)
-            }
-            Request::HideShowFromNextUp { show } => {
-                not_a_show(&show)?;
-                self.services
-                    .watch
-                    .hide_show(principal, &show, Some(connection.stable_id()))
-                    .await
-                    .map_err(watch_error)?;
-                Ok(Reply::Done)
-            }
-            Request::UnhideShowFromNextUp { show } => {
-                not_a_show(&show)?;
-                self.services
-                    .watch
-                    .unhide_show(principal, &show, Some(connection.stable_id()))
-                    .await
-                    .map_err(watch_error)?;
-                Ok(Reply::Done)
-            }
-            Request::BlockShowFromNextUp { show } => {
-                not_a_show(&show)?;
-                self.services
-                    .watch
-                    .block_show(principal, &show, Some(connection.stable_id()))
-                    .await
-                    .map_err(watch_error)?;
-                Ok(Reply::Done)
-            }
-            Request::UnblockShowFromNextUp { show } => {
-                not_a_show(&show)?;
-                self.services
-                    .watch
-                    .unblock_show(principal, &show, Some(connection.stable_id()))
-                    .await
-                    .map_err(watch_error)?;
-                Ok(Reply::Done)
-            }
-            Request::ShowsBlockedFromNextUp => Ok(Reply::ShowsBlockedFromNextUp {
-                shows: self
-                    .services
-                    .watch
-                    .blocked_shows(principal, federation.is_some())
-                    .await
-                    .map_err(watch_error)?,
-            }),
-            Request::Home => {
-                let mut home = self
-                    .services
-                    .watch
-                    .home_as(principal, federation.is_some())
-                    .await
-                    .map_err(watch_error)?;
-                // Experimental (P8-02): each paired server's own row.
-                if let Some(federation) = federation {
-                    home.servers = federation
-                        .home_rows(&principal.to_string())
-                        .await
-                        .map_err(internal)?;
-                    let rows = home.servers.iter_mut().flat_map(|row| row.items.iter_mut());
-                    self.fill(principal, rows).await?;
-                }
-                {
-                    let mut rows: Vec<&mut spoolframe_types::Item> = home
-                        .continue_watching
-                        .iter_mut()
-                        .chain(home.next_up.iter_mut())
-                        .collect();
-                    self.services
-                        .watch
-                        .fill_last_viewed(principal, &mut rows)
-                        .await
-                        .map_err(watch_error)?;
-                }
-                Ok(Reply::Home(home))
-            }
-            Request::Tracks { id } => {
-                let (_, descriptor) = self.describe(&id).await?;
-                self.item_tracks(&id, &descriptor, &who)
-                    .await
-                    .map(Reply::Tracks)
-            }
-            // A paired server's item: its server searches and keeps the
-            // file, as it plans the play (P8-07).
-            Request::SearchSubtitles { id, language }
-                if let Some(federation) = origin_of(federation, &id) =>
-            {
-                federation
-                    .search_subtitles_of(&who, &id, language.as_deref())
-                    .await
-                    .map(Reply::SubtitleResults)
-            }
-            Request::DownloadSubtitle { id, result }
-                if let Some(federation) = origin_of(federation, &id) =>
-            {
-                federation
-                    .download_subtitle_of(&who, &id, &result)
-                    .await
-                    .map(Reply::SubtitleDownloaded)
-            }
-            Request::RemoveSubtitleDownload { id, download }
-                if let Some(federation) = origin_of(federation, &id) =>
-            {
-                federation
-                    .remove_subtitle_download_of(&who, &id, &download)
-                    .await
-                    .map(|()| Reply::Done)
-            }
-            Request::SearchSubtitles { id, language } => self
-                .services
-                .subtitle_downloads
-                .search(&id, language.as_deref(), &who.actor())
-                .await
-                .map(Reply::SubtitleResults)
-                .map_err(download_error),
-            Request::DownloadSubtitle { id, result } => {
-                let asker = crate::subtitle_downloads::Asker {
-                    actor: who.actor(),
-                    name: who.display_name().to_owned(),
-                };
-                self.services
-                    .subtitle_downloads
-                    .download(&id, &result, &asker)
-                    .await
-                    .map(Reply::SubtitleDownloaded)
-                    .map_err(download_error)
-            }
-            Request::RemoveSubtitleDownload { id, download } => self
-                .services
-                .subtitle_downloads
-                .remove(&id, &download, &who.actor())
+            Request::SavePosition { id, position_ms } => catalog_service
+                .save_position(&caller, id, position_ms)
                 .await
                 .map(|()| Reply::Done)
-                .map_err(download_error),
-            Request::SyncSubtitle { id, track } => {
-                let track = self.subtitle_track(&id, track).await?;
-                let timings = &self.services.subtitle_timings;
-                timings
-                    .sync(track)
-                    .await
-                    .map(Reply::SubtitleTiming)
-                    .map_err(timing_error)
-            }
-            Request::UseOriginalSubtitleTiming { id, track } => {
-                let track = self.subtitle_track(&id, track).await?;
-                self.services
-                    .subtitle_timings
-                    .use_original(track)
-                    .await
-                    .map(Reply::SubtitleTiming)
-                    .map_err(timing_error)
-            }
+                .map_err(catalog_service_error),
+            Request::MarkWatched { id } => catalog_service
+                .mark(&caller, id, true)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(catalog_service_error),
+            Request::MarkUnwatched { id } => catalog_service
+                .mark(&caller, id, false)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(catalog_service_error),
+            Request::SetServerRow { server_id, shown } => catalog_service
+                .set_server_row(&caller, server_id, shown)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(catalog_service_error),
+            Request::HideFromContinueWatching { id } => catalog_service
+                .hide_from_continue_watching(&caller, id, true)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(catalog_service_error),
+            Request::UnhideFromContinueWatching { id } => catalog_service
+                .hide_from_continue_watching(&caller, id, false)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(catalog_service_error),
+            Request::HideShowFromNextUp { show } => catalog_service
+                .hide_show_from_next_up(&caller, show, true)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(catalog_service_error),
+            Request::UnhideShowFromNextUp { show } => catalog_service
+                .hide_show_from_next_up(&caller, show, false)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(catalog_service_error),
+            Request::BlockShowFromNextUp { show } => catalog_service
+                .block_show_from_next_up(&caller, show, true)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(catalog_service_error),
+            Request::UnblockShowFromNextUp { show } => catalog_service
+                .block_show_from_next_up(&caller, show, false)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(catalog_service_error),
+            Request::ShowsBlockedFromNextUp => catalog_service
+                .shows_blocked_from_next_up(&caller)
+                .await
+                .map(|shows| Reply::ShowsBlockedFromNextUp { shows })
+                .map_err(catalog_service_error),
+            Request::Home => catalog_service
+                .home(&caller)
+                .await
+                .map(Reply::Home)
+                .map_err(catalog_service_error),
+            Request::Tracks { id } => catalog_service
+                .tracks(&caller, id)
+                .await
+                .map(Reply::Tracks)
+                .map_err(catalog_service_error),
+            // A paired server's item: its server searches and keeps the
+            // file, as it plans the play (P8-07).
+            Request::SearchSubtitles { id, language } => catalog_service
+                .search_subtitles(&caller, id, language)
+                .await
+                .map(Reply::SubtitleResults)
+                .map_err(catalog_service_error),
+            Request::DownloadSubtitle { id, result } => catalog_service
+                .download_subtitle(&caller, id, result)
+                .await
+                .map(Reply::SubtitleDownloaded)
+                .map_err(catalog_service_error),
+            Request::RemoveSubtitleDownload { id, download } => catalog_service
+                .remove_subtitle_download(&caller, id, download)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(catalog_service_error),
+            Request::SyncSubtitle { id, track } => catalog_service
+                .sync_subtitle(&caller, id, track)
+                .await
+                .map(Reply::SubtitleTiming)
+                .map_err(catalog_service_error),
+            Request::UseOriginalSubtitleTiming { id, track } => catalog_service
+                .use_original_subtitle_timing(&caller, id, track)
+                .await
+                .map(Reply::SubtitleTiming)
+                .map_err(catalog_service_error),
             Request::SetSubtitleOffset {
                 id,
                 track,
                 offset_ms,
-            } => {
-                let track = self.subtitle_track(&id, track).await?;
-                self.services
-                    .subtitle_timings
-                    .set_offset(track, offset_ms, &principal.to_string(), who.display_name())
-                    .await
-                    .map(Reply::SubtitleTiming)
-                    .map_err(timing_error)
-            }
+            } => catalog_service
+                .set_subtitle_offset(&caller, id, track, offset_ms)
+                .await
+                .map(Reply::SubtitleTiming)
+                .map_err(catalog_service_error),
             Request::GetPreviews { id } => self
                 .services
                 .assets()
@@ -5132,77 +4313,46 @@ impl ClientProtocol {
                 .await
                 .map(Reply::Previews)
                 .map_err(asset_error),
-            Request::GetTrackPreferences => {
-                let preferences = self
-                    .store()
-                    .track_preferences(principal)
-                    .await
-                    .map_err(internal)?;
-                let subtitles = &self.services.subtitles;
-                let ocr_offered = !subtitles.ocr().languages().is_empty();
-                Ok(Reply::TrackPreferences(TrackPreferencesInfo {
-                    bitmap_in_effect: Some(if ocr_offered {
-                        subtitles.preference(preferences.subtitles.bitmap)
-                    } else {
-                        spoolframe_types::BitmapPreference::Pictures
-                    }),
-                    preferences,
-                    ocr_offered,
-                }))
-            }
-            Request::SetTrackPreferences { preferences } => {
-                self.store()
-                    .set_track_preferences(principal, &preferences)
-                    .await
-                    .map_err(internal)?;
-                Ok(Reply::Done)
-            }
-            Request::RecentlyPlayedRow { limit } => {
-                let cards = self
-                    .services
-                    .playlists
-                    .recently_played_row(
-                        &actor,
-                        limit.min(spoolframe_protocol::recently_played::MAX_ROW),
-                        federation.is_some(),
-                    )
-                    .await
-                    .map_err(playlists_error)?;
-                Ok(Reply::RecentlyPlayedRow { cards })
-            }
-            Request::RecentlyPlayedPreferences => Ok(Reply::RecentlyPlayedPreferences {
-                preferences: self
-                    .store()
-                    .recently_played_preferences(principal)
-                    .await
-                    .map_err(internal)?,
-            }),
-            Request::SetRecentlyPlayedPreferences { preferences } => {
-                self.store()
-                    .set_recently_played_preferences(principal, &preferences)
-                    .await
-                    .map_err(internal)?;
-                Ok(Reply::Done)
-            }
-            Request::FlushCatalog { target } => self.flush_catalog(&who, &target).await,
-            Request::SetTrackOverride { id, selection } => {
-                let (_, descriptor) = self.describe(&id).await?;
-                let override_ = TrackOverride::from_selection(&descriptor.tracks(), selection);
-                let scope = self.override_scope(&id).await?;
-                self.store()
-                    .set_track_override(principal, &scope, &override_)
-                    .await
-                    .map_err(internal)?;
-                Ok(Reply::Done)
-            }
-            Request::ClearTrackOverride { id } => {
-                let scope = self.override_scope(&id).await?;
-                self.store()
-                    .clear_track_override(principal, &scope)
-                    .await
-                    .map_err(internal)?;
-                Ok(Reply::Done)
-            }
+            Request::GetTrackPreferences => catalog_service
+                .track_preferences(&caller)
+                .await
+                .map(Reply::TrackPreferences)
+                .map_err(catalog_service_error),
+            Request::SetTrackPreferences { preferences } => catalog_service
+                .set_track_preferences(&caller, &preferences)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(catalog_service_error),
+            Request::RecentlyPlayedRow { limit } => catalog_service
+                .recently_played_row(&caller, limit)
+                .await
+                .map(|cards| Reply::RecentlyPlayedRow { cards })
+                .map_err(catalog_service_error),
+            Request::RecentlyPlayedPreferences => catalog_service
+                .recently_played_preferences(&caller)
+                .await
+                .map(|preferences| Reply::RecentlyPlayedPreferences { preferences })
+                .map_err(catalog_service_error),
+            Request::SetRecentlyPlayedPreferences { preferences } => catalog_service
+                .set_recently_played_preferences(&caller, &preferences)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(catalog_service_error),
+            Request::FlushCatalog { target } => catalog_service
+                .flush(&caller, &target)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(catalog_service_error),
+            Request::SetTrackOverride { id, selection } => catalog_service
+                .set_track_override(&caller, id, selection)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(catalog_service_error),
+            Request::ClearTrackOverride { id } => catalog_service
+                .clear_track_override(&caller, id)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(catalog_service_error),
             Request::PlaybackPlan {
                 id,
                 selection,
@@ -6228,9 +5378,7 @@ impl ClientProtocol {
             }
             // P8-07: a paired server's item is planned and made there, for
             // this device; this server keeps the record.
-            Request::DownloadOptions { id, device } => self
-                .services
-                .download()
+            Request::DownloadOptions { id, device } => download
                 .options(&caller, &id, device.as_ref())
                 .await
                 .map(Reply::DownloadOptions)
@@ -6240,16 +5388,12 @@ impl ClientProtocol {
                 source,
                 tracks,
                 device,
-            } => self
-                .services
-                .download()
+            } => download
                 .prepare(&caller, &id, source, tracks, device.as_ref())
                 .await
                 .map(Reply::Download)
                 .map_err(download_service_error),
-            Request::DownloadAddonOptions { id } => self
-                .services
-                .download()
+            Request::DownloadAddonOptions { id } => download
                 .addon_options(&caller, &id)
                 .await
                 .map(Reply::DownloadAddonOptions)
@@ -6259,9 +5403,7 @@ impl ClientProtocol {
                 subtitle,
                 offset,
                 version,
-            } => self
-                .services
-                .download()
+            } => download
                 .read_track_subtitle(&caller, &id, subtitle, offset, version)
                 .await
                 .map(|(bytes, total, version)| Reply::SubtitleChunk {
@@ -6271,16 +5413,12 @@ impl ClientProtocol {
                     version,
                 })
                 .map_err(download_service_error),
-            Request::PrepareAudioAddon { id, audio } => self
-                .services
-                .download()
+            Request::PrepareAudioAddon { id, audio } => download
                 .prepare_audio_addon(&caller, &id, audio)
                 .await
                 .map(Reply::Download)
                 .map_err(download_service_error),
-            Request::DownloadStatus { ids } => self
-                .services
-                .download()
+            Request::DownloadStatus { ids } => download
                 .statuses(&caller, ids)
                 .await
                 .map(|statuses| Reply::Downloads {
@@ -6288,9 +5426,7 @@ impl ClientProtocol {
                     gone: statuses.gone,
                 })
                 .map_err(download_service_error),
-            Request::CancelDownload { id } => self
-                .services
-                .download()
+            Request::CancelDownload { id } => download
                 .cancel(&caller, &id)
                 .await
                 .map(|()| Reply::Done)
@@ -6302,9 +5438,7 @@ impl ClientProtocol {
             Request::SyncOfflineWatch {
                 device_now,
                 entries,
-            } => self
-                .services
-                .download()
+            } => download
                 .sync_offline_watch(&caller, device_now, entries)
                 .await
                 .map(|synced| Reply::OfflineWatchSynced {
@@ -6316,9 +5450,7 @@ impl ClientProtocol {
                 playlists,
                 liked,
                 since,
-            } => self
-                .services
-                .download()
+            } => download
                 .music_changes(&caller, artists, playlists, liked, since.as_deref())
                 .await
                 .map(|(changes, cursor)| Reply::MusicDownloadChanges { changes, cursor })
@@ -6327,9 +5459,7 @@ impl ClientProtocol {
                 device_now,
                 plays,
                 liked,
-            } => self
-                .services
-                .download()
+            } => download
                 .sync_offline_plays(&caller, device_now, plays, liked)
                 .await
                 .map(|(plays, liked)| Reply::OfflinePlaysSynced {
@@ -6433,22 +5563,6 @@ impl ClientProtocol {
             "an account was made with an invite"
         );
         Ok(self.logged_in(connection, token, false, false).await)
-    }
-
-    /// `NextEpisode`'s answer of `next`: filled as `Item`'s children are,
-    /// and none for an episode `actor` may not see.
-    async fn next_episode(
-        &self,
-        principal: Principal,
-        actor: &crate::principal::Actor,
-        next: Option<spoolframe_types::Item>,
-    ) -> Result<Reply, Error> {
-        let Some(mut item) = next.filter(|item| self.services.playlists.may_see(actor, item))
-        else {
-            return Ok(Reply::NextEpisode { item: None });
-        };
-        self.fill(principal, std::iter::once(&mut item)).await?;
-        Ok(Reply::NextEpisode { item: Some(item) })
     }
 
     /// Begin making an account with an invite and an app passkey
@@ -7768,20 +6882,6 @@ impl ClientProtocol {
         })
     }
 
-    /// Item `id`'s tracks, as `Tracks` answers ([`spoolframe_services::media`]).
-    async fn item_tracks(
-        &self,
-        id: &MediaId,
-        descriptor: &MediaDescriptor,
-        who: &Who,
-    ) -> Result<spoolframe_types::MediaTracks, Error> {
-        self.services
-            .media()
-            .item_tracks(id, descriptor, who)
-            .await
-            .map_err(media_error)
-    }
-
     /// Off the LAN, a playback takes a share of the uplink (PX-46), and
     /// may be one too many: its place, held from here, so a start that
     /// fails on the way gives it back when the admission is dropped. None
@@ -7999,21 +7099,6 @@ impl ClientProtocol {
         let mut served = (**descriptor).clone();
         served.subtitles[index as usize].source = SubtitleSource::External { path: resolved };
         Arc::new(served)
-    }
-
-    /// Subtitle `track` of item `id`, to retime (PX-03).
-    async fn subtitle_track(
-        &self,
-        id: &MediaId,
-        track: u32,
-    ) -> Result<crate::subtitle_sync::TrackRef, Error> {
-        let (media, descriptor) = self.describe(id).await?;
-        Ok(crate::subtitle_sync::TrackRef {
-            id: id.clone(),
-            media,
-            descriptor,
-            index: track,
-        })
     }
 
     /// The tracks to plan with: the client's, or, when it sent none, the
@@ -8805,9 +7890,6 @@ async fn delivered(send: &SendStream) {
     let _ = tokio::time::timeout(SIGN_OUT_DRAIN, send.stopped()).await;
 }
 
-/// The most items one page or search returns, whatever the client asks.
-const MAX_PAGE: u32 = 500;
-
 /// A user's Plex link and their last sync run, as a client sees them: what
 /// My profile shows (`Link::shown`), and never the token.
 fn plex_link(
@@ -9023,16 +8105,6 @@ fn federation_required<'f>(
             spoolframe_protocol::experimental::FEDERATION
         ),
     })
-}
-
-/// Where a request about `id` goes when it is a paired server's item: that
-/// server, through `federation` (P8-07), for a client that named the
-/// feature. `None` for this server's own items, served here as ever.
-fn origin_of<'f>(
-    federation: Option<&'f Arc<crate::federation::Federation>>,
-    id: &MediaId,
-) -> Option<&'f Arc<crate::federation::Federation>> {
-    federation.filter(|_| id.remote().is_some())
 }
 
 fn no_such_download() -> Error {
@@ -9515,16 +8587,6 @@ fn playback_of(request: &Request) -> Option<&PlaybackHandle> {
     }
 }
 
-/// `InvalidInput` for an item that is not a show.
-fn not_a_show(show: &MediaId) -> Result<(), Error> {
-    if show.is_show() {
-        return Ok(());
-    }
-    Err(Error::InvalidInput {
-        message: format!("{show} is not a show"),
-    })
-}
-
 /// One chunk of a subtitle file (P2-11)
 /// ([`spoolframe_services::media::read_subtitle`]).
 async fn read_subtitle(
@@ -9610,6 +8672,84 @@ fn encode_reply<T: serde::Serialize>(
 }
 
 pub(crate) use crate::catalog::unserved;
+
+/// Whether `request` is the catalog's (RFC-016 §3.9), whose service
+/// enters the person's catalog scope itself: the arms that call
+/// [`spoolframe_services::catalog_service`].
+fn catalog_request(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Libraries
+            | Request::Items { .. }
+            | Request::ItemFilterValues { .. }
+            | Request::NextEpisode { .. }
+            | Request::ShowNext { .. }
+            | Request::EpisodeOrder { .. }
+            | Request::ShowEpisodes { .. }
+            | Request::SetEpisodeOrder { .. }
+            | Request::Item { .. }
+            | Request::ListPlaylists
+            | Request::GetPlaylist { .. }
+            | Request::CreatePlaylist { .. }
+            | Request::UpdatePlaylist { .. }
+            | Request::EditPlaylist { .. }
+            | Request::RemovePlaylistArt { .. }
+            | Request::DeletePlaylist { .. }
+            | Request::PinPlaylist { .. }
+            | Request::UnpinPlaylist { .. }
+            | Request::PlayPlaylist { .. }
+            | Request::NextInPlaylist { .. }
+            | Request::UpcomingInPlaylist { .. }
+            | Request::SetPlaylistSettings { .. }
+            | Request::ImportPlexPlaylists { .. }
+            | Request::DismissPinNotes
+            | Request::Like { .. }
+            | Request::Unlike { .. }
+            | Request::ListShareCandidates { .. }
+            | Request::Search(_)
+            | Request::SetPlayFrom { .. }
+            | Request::RecentlyPlayed { .. }
+            | Request::PersonItems { .. }
+            | Request::UpdateWatchProgress { .. }
+            | Request::SavePosition { .. }
+            | Request::MarkWatched { .. }
+            | Request::MarkUnwatched { .. }
+            | Request::SetServerRow { .. }
+            | Request::HideFromContinueWatching { .. }
+            | Request::UnhideFromContinueWatching { .. }
+            | Request::HideShowFromNextUp { .. }
+            | Request::UnhideShowFromNextUp { .. }
+            | Request::BlockShowFromNextUp { .. }
+            | Request::UnblockShowFromNextUp { .. }
+            | Request::ShowsBlockedFromNextUp
+            | Request::Home
+            | Request::Tracks { .. }
+            | Request::SearchSubtitles { .. }
+            | Request::DownloadSubtitle { .. }
+            | Request::RemoveSubtitleDownload { .. }
+            | Request::SyncSubtitle { .. }
+            | Request::UseOriginalSubtitleTiming { .. }
+            | Request::SetSubtitleOffset { .. }
+            | Request::GetTrackPreferences
+            | Request::SetTrackPreferences { .. }
+            | Request::RecentlyPlayedRow { .. }
+            | Request::RecentlyPlayedPreferences
+            | Request::SetRecentlyPlayedPreferences { .. }
+            | Request::FlushCatalog { .. }
+            | Request::SetTrackOverride { .. }
+            | Request::ClearTrackOverride { .. }
+    )
+}
+
+/// A page of items, as a client is told it.
+fn items_reply(page: spoolframe_services::catalog_service::ItemsPage) -> Reply {
+    Reply::Items {
+        items: page.items,
+        total: page.total,
+        unavailable: page.unavailable,
+        unavailable_sources: page.unavailable_sources,
+    }
+}
 
 /// What plays next, as a client is told it.
 fn playing(next: Option<spoolframe_protocol::playlists::PlaylistNext>) -> Reply {
@@ -9811,6 +8951,59 @@ fn download_service_error(e: spoolframe_services::download::DownloadError) -> Er
     }
 }
 
+/// A catalog request refused or failed, on the wire: each as the arm
+/// that served it before the service answered it.
+fn catalog_service_error(e: spoolframe_services::catalog_service::CatalogServiceError) -> Error {
+    use crate::playlists::plex_import::ImportError;
+    use spoolframe_services::catalog_service::CatalogServiceError;
+    match e {
+        CatalogServiceError::Invalid(message) => Error::InvalidInput { message },
+        CatalogServiceError::NotFound(what) => Error::NotFound { what },
+        CatalogServiceError::Unsupported(request) => Error::Unsupported { request },
+        CatalogServiceError::NotSetUp => Error::NotSetUp,
+        CatalogServiceError::AdminRequired => Error::AdminRequired,
+        CatalogServiceError::NotForPortableUsers => Error::NotForPortableUsers,
+        CatalogServiceError::RateLimited(wait) => rate_limited(wait),
+        CatalogServiceError::Unavailable(message) => Error::Unavailable { message },
+        CatalogServiceError::Catalog(e) => catalog_error(e),
+        CatalogServiceError::FlushLookup(e) => flush_lookup_error(e),
+        CatalogServiceError::Watch(e) => watch_error(e),
+        CatalogServiceError::Playlists(e) => playlists_error(e),
+        CatalogServiceError::Store(e) => internal(e),
+        CatalogServiceError::Media(e) => media_error(e),
+        CatalogServiceError::SubtitleDownload(e) => download_error(e),
+        CatalogServiceError::Timing(e) => timing_error(e),
+        CatalogServiceError::PlayFrom(e) => match e {
+            crate::federation::PlayFromError::NoTitle(_) => Error::InvalidInput {
+                message: e.to_string(),
+            },
+            crate::federation::PlayFromError::NoSuchServer(_) => Error::NotFound {
+                what: e.to_string(),
+            },
+            crate::federation::PlayFromError::Store(e) => internal(e),
+        },
+        CatalogServiceError::ServerRow(e) => match e {
+            crate::federation::ServerRowError::NoSuchServer(_) => Error::NotFound {
+                what: e.to_string(),
+            },
+            crate::federation::ServerRowError::Store(e) => internal(e),
+        },
+        CatalogServiceError::PlexImport(e) => match e {
+            ImportError::NotLinked => Error::NotFound {
+                what: "a linked Plex account".into(),
+            },
+            ImportError::Playlists(e) => playlists_error(e),
+            ImportError::Sync(e) => {
+                tracing::warn!(error = %e, "a Plex playlist import failed");
+                Error::Unavailable {
+                    message: "Plex could not be read".into(),
+                }
+            }
+        },
+        CatalogServiceError::Remote(e) => e,
+    }
+}
+
 /// What a playback is planned for: the device's capabilities, and the
 /// share of the uplink it plays within (PX-46).
 struct PlayCaps {
@@ -9881,6 +9074,93 @@ fn capabilities(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One of each catalog error. The match names every variant, so a new
+    /// one does not build until it is sampled here too.
+    fn every_catalog_error() -> Vec<CatalogError> {
+        let id = crate::test_support::movie().id().clone();
+        let every = vec![
+            CatalogError::NotFound("x".into()),
+            CatalogError::ForeignId("x".into()),
+            CatalogError::NotPlayable(id.clone()),
+            CatalogError::MediaFileUnavailable(Box::new(spoolframe_catalog::UnavailableFile {
+                id,
+                reported: "/a".into(),
+                mapping: None,
+                local: "/b".into(),
+                reason: "gone".into(),
+            })),
+            CatalogError::Unreachable {
+                url: "u".into(),
+                call: "c".into(),
+                source: "down".into(),
+            },
+            CatalogError::Backend {
+                url: "u".into(),
+                call: "c".into(),
+                item: None,
+                message: "m".into(),
+            },
+            CatalogError::NotSetUp,
+            CatalogError::NotServed("x".into()),
+            CatalogError::TooLarge {
+                what: "x".into(),
+                items: 1,
+                bytes: 1,
+            },
+            CatalogError::CannotBrowse("x".into()),
+        ];
+        for e in &every {
+            match e {
+                CatalogError::NotFound(_)
+                | CatalogError::ForeignId(_)
+                | CatalogError::NotPlayable(_)
+                | CatalogError::MediaFileUnavailable(_)
+                | CatalogError::Unreachable { .. }
+                | CatalogError::Backend { .. }
+                | CatalogError::NotSetUp
+                | CatalogError::NotServed(_)
+                | CatalogError::TooLarge { .. }
+                | CatalogError::CannotBrowse(_) => {}
+            }
+        }
+        every
+    }
+
+    /// A flush counts the outcome the client is told (RFC-007): for every
+    /// catalog error its lookup or its library's can fail with, the
+    /// service's not found and unavailable are the wire's.
+    #[test]
+    fn a_flush_counts_what_its_failure_tells_the_client() {
+        use spoolframe_services::catalog_service::{
+            CatalogServiceError, told_not_found, told_unavailable,
+        };
+        let failures = every_catalog_error()
+            .into_iter()
+            .map(CatalogServiceError::Catalog)
+            .chain(
+                every_catalog_error()
+                    .into_iter()
+                    .map(CatalogServiceError::FlushLookup),
+            )
+            .chain([CatalogServiceError::NotFound("a library".into())]);
+        let mismatched: Vec<String> = failures
+            .filter_map(|e| {
+                let counted = (told_not_found(&e), told_unavailable(&e));
+                let shown = format!("{e:?}");
+                let told = match catalog_service_error(e) {
+                    Error::NotFound { .. } => (true, false),
+                    Error::Unavailable { .. } => (false, true),
+                    _ => (false, false),
+                };
+                (counted != told).then_some(shown)
+            })
+            .collect();
+        assert!(
+            mismatched.is_empty(),
+            "counted unlike what the client is told: {mismatched:?}"
+        );
+    }
 
     /// Home's rows nest items two levels down: a film there loses whose
     /// its ratings are for a connection without the feature, and keeps

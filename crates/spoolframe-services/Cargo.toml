@@ -41,6 +41,8 @@ spoolframe-library = { workspace = true }
 spoolframe-media = { workspace = true }
 spoolframe-peering = { workspace = true }
 spoolframe-plex = { workspace = true }
+# The credits of a paired server's item whose progress is kept here.
+spoolframe-policy = { workspace = true }
 spoolframe-protocol = { workspace = true }
 spoolframe-session = { workspace = true }
 # The OTLP export (P3-14), over HTTP (its default) and gRPC.

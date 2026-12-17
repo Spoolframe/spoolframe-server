@@ -732,8 +732,8 @@ impl Download<'_> {
         // read, so it is not renewed either: it goes a day after its last
         // read, as any download does. Its source was recorded when it was
         // prepared, so no read asks the catalog.
-        let hidden = self.services.sharing.hidden_from(&who.actor());
-        if !hidden.is_empty() && !self.download_shown(who, id, &hidden).await {
+        let hidden = &caller.hidden;
+        if !hidden.is_empty() && !self.download_shown(who, id, hidden).await {
             return Err(DownloadError::NoSuchDownload);
         }
         let read = match self

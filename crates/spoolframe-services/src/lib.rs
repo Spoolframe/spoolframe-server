@@ -22,8 +22,8 @@ use spoolframe_kernel::log_ring;
 #[cfg(test)]
 use spoolframe_library::test_support;
 use spoolframe_library::{
-    catalog, covers, next_up, playlists, plex_sync, sharing, subtitle_downloads, subtitle_sync,
-    tracks, watch,
+    catalog, covers, next_up, playlists, plex_sync, search, sharing, shows, subtitle_downloads,
+    subtitle_sync, tracks, watch,
 };
 use spoolframe_peering::federation;
 use spoolframe_session::{app_passkeys, auth, plex_accounts, remote_sessions};
@@ -34,6 +34,7 @@ use spoolframe_vod::{
 
 pub mod assets;
 pub mod body;
+pub mod catalog_service;
 pub mod context;
 pub mod download;
 pub mod gpu_status;

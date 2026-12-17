@@ -107,6 +107,7 @@
     "services": [
       "assets",
       "body",
+      "catalog_service",
       "context",
       "download",
       "gpu_status",

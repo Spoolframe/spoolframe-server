@@ -58,9 +58,24 @@ const STRICT: bool = cfg!(any(debug_assertions, feature = "test-support"));
 
 /// Run `f` with `hidden` hidden from every catalog call it makes; none
 /// hidden runs it on the whole catalog.
-pub async fn within<F: Future>(hidden: BTreeSet<LibraryId>, f: F) -> F::Output {
+///
+/// Not an `async fn`, nor is [`within_shared`]: each would be one more
+/// state machine holding `f`, and an unoptimized build gives each its own
+/// copy of `f` on the stack when polled. A test's whole body runs in one
+/// of these, and the copies overflowed its thread's stack.
+pub fn within<F: Future>(hidden: BTreeSet<LibraryId>, f: F) -> impl Future<Output = F::Output> {
     let hidden = (!hidden.is_empty()).then(|| Arc::new(hidden));
-    SCOPE.scope(Scope::Person(hidden), f).await
+    SCOPE.scope(Scope::Person(hidden), f)
+}
+
+/// [`within`], of sources a request already holds shared: a service's
+/// caller carries them from one request's start to each call it makes.
+pub fn within_shared<F: Future>(
+    hidden: Arc<BTreeSet<LibraryId>>,
+    f: F,
+) -> impl Future<Output = F::Output> {
+    let hidden = (!hidden.is_empty()).then_some(hidden);
+    SCOPE.scope(Scope::Person(hidden), f)
 }
 
 /// Run `f` on the whole catalog, whoever's request it is in: for the

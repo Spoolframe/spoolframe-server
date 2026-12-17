@@ -18,6 +18,7 @@ mod artwork;
 mod backup;
 mod catalog;
 mod catalog_changes;
+mod catalog_service;
 mod cli;
 mod confirm;
 mod connection_log;
