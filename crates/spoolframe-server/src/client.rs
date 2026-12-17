@@ -80,6 +80,7 @@ use crate::watch::WatchError;
 use crate::wire_errors::{catalog_error, download_error, internal};
 use spoolframe_admin_api::PlexSyncRun;
 use spoolframe_protocol::{ConvertedVideo, Feature, Features};
+use spoolframe_services::context;
 use spoolframe_types::Delivery;
 
 /// The regular features this server has: what it names, of those a
@@ -187,6 +188,9 @@ struct ConnectionState {
     /// Its limits, and its streams being answered (PX-10).
     peer: Arc<Peer>,
     hello: OnceLock<Hello>,
+    /// The Hello's capabilities, shared: each request's
+    /// [`context::Negotiated`] holds them without copying them.
+    capabilities: OnceLock<Option<Arc<spoolframe_types::ClientCapabilities>>>,
     /// Profile locks (P2-08).
     locks: parking_lot::Mutex<Locks>,
     /// The paths its packets went by, as the log names them (`lan`,
@@ -410,6 +414,33 @@ impl std::fmt::Display for LinkPath {
             Self::Relay(url) => write!(f, "relay {url}"),
             Self::Other(other) => f.write_str(other),
         }
+    }
+}
+
+/// The connection's link as services ask it (RFC-016 §3.2): one reading of
+/// its path now, as a request plans, admits and answers with.
+impl context::Link for ConnectionState {
+    fn reading(&self) -> context::LinkReading {
+        let path = self.path();
+        context::LinkReading {
+            on_lan: path.on_lan(),
+            seen: path.seen(),
+            shown: path.to_string(),
+        }
+    }
+
+    fn lan_held(&self) -> bool {
+        ConnectionState::lan_held(self)
+    }
+}
+
+/// What the device said of itself in `hello`, as services take it.
+fn client_info(hello: &Hello) -> context::ClientInfo {
+    context::ClientInfo {
+        platform: hello.platform,
+        device_name: hello.device_name.clone(),
+        client_name: hello.client_name.clone(),
+        language: hello.language.clone(),
     }
 }
 
@@ -1166,6 +1197,30 @@ impl ClientProtocol {
         }
     }
 
+    /// A request of `who`'s in `session`, checked, as services take it
+    /// (RFC-016 §3.2): built once per request, after its session is
+    /// authenticated and its locks allow it.
+    fn caller(
+        &self,
+        connection: &Connection,
+        state: &ConnectionState,
+        hello: &Hello,
+        session: &SessionId,
+        who: &Who,
+    ) -> context::Caller {
+        context::Caller {
+            who: who.clone(),
+            session: session.clone(),
+            device: connection.remote_id(),
+            origin: connection.stable_id(),
+            client: client_info(hello),
+            negotiated: context::Negotiated {
+                federated: self.federation_for(hello, who).is_some(),
+                capabilities: state.capabilities.get().cloned().flatten(),
+            },
+        }
+    }
+
     /// Federation, if the Hello named the experimental feature, whoever
     /// asks: for what is checked before any session is known.
     fn federation_named(&self, hello: &Hello) -> Option<&Arc<crate::federation::Federation>> {
@@ -1701,6 +1756,11 @@ impl ClientProtocol {
         tracing::debug!(?hello, "hello");
         let platform = hello.platform;
         if state.hello.set(hello).is_ok() {
+            if let Some(hello) = state.hello.get() {
+                let _ = state
+                    .capabilities
+                    .set(hello.capabilities.clone().map(Arc::new));
+            }
             // A device signed in before platforms were kept gets
             // one now; a failure costs only the label.
             let endpoint = connection.remote_id().to_string();
@@ -2041,6 +2101,9 @@ impl ClientProtocol {
                     };
                     match allowed {
                         Ok(()) => {
+                            // What services will take (RFC-016 §3.2). Not
+                            // used yet.
+                            let _caller = self.caller(connection, state, hello, &session, &who);
                             self.serve(
                                 connection,
                                 state,
@@ -5431,6 +5494,12 @@ impl ClientProtocol {
                 onward_share,
                 source,
             } => {
+                // What the playback will be held by, as services take it
+                // (RFC-016 §3.2). Not used yet.
+                let _seat = context::Seat {
+                    connection: state.number,
+                    link: state,
+                };
                 // A paired server's item the device could not reach it
                 // for: played from there through this server (P8-04).
                 if id.remote().is_some() {
@@ -9168,6 +9237,7 @@ impl ProtocolHandler for ClientProtocol {
             number: self.services.playbacks.connection_opened(),
             peer,
             hello: OnceLock::new(),
+            capabilities: OnceLock::new(),
             locks: parking_lot::Mutex::default(),
             paths: parking_lot::Mutex::new(
                 (path != LinkPath::Unknown)

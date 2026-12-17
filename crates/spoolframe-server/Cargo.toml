@@ -30,6 +30,7 @@ test-support = [
   "spoolframe-vod/test-support",
   "spoolframe-bulk/test-support",
   "spoolframe-peering/test-support",
+  "spoolframe-services/test-support",
 ]
 
 [dependencies]
@@ -86,6 +87,9 @@ spoolframe-bulk = { workspace = true }
 # The paired servers' layer above that (RFC-016): the federation and
 # relay access.
 spoolframe-peering = { workspace = true }
+# The use-case layer above that (RFC-016): Services, the contexts,
+# retry deduplication, metrics, telemetry and the uplink.
+spoolframe-services = { workspace = true }
 # The federation/1 handler and pairing (P8-01), over this crate's store.
 spoolframe-federation = { workspace = true }
 spoolframe-media = { workspace = true }
@@ -113,10 +117,6 @@ sqlx = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-opentelemetry = { workspace = true }
-tracing-opentelemetry = { workspace = true }
-# The OTLP export (P3-14), over HTTP (its default) and gRPC.
-spoolframe-telemetry = { workspace = true, features = ["grpc"] }
 parking_lot = { workspace = true }
 bytes = { workspace = true }
 tokio = { workspace = true }

@@ -705,7 +705,7 @@ pub(crate) fn tone_mapper(mapper: ToneMapper) -> api::ToneMapper {
 }
 
 /// The tone maps each GPU runs (PGPU-04), for the transcoding status.
-pub(crate) fn gpu_tone_maps(encoders: &Encoders) -> Vec<api::GpuToneMap> {
+pub fn gpu_tone_maps(encoders: &Encoders) -> Vec<api::GpuToneMap> {
     [Hardware::Vaapi, Hardware::Nvenc]
         .into_iter()
         .flat_map(|family| {

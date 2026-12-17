@@ -1,0 +1,56 @@
+[package]
+name = "spoolframe-services"
+description = "The Spoolframe server's use-case layer: the services a protocol handler calls, the contexts it calls them with, retry deduplication, the metrics, telemetry, the uplink and the playback debug and GPU pages."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "AGPL-3.0-or-later"
+publish = false
+
+[features]
+# The stand-ins of the layers below (the library's test_support, the
+# store's test helpers) the integration tests share with this crate's own:
+# only dev-dependencies turn it on, through `spoolframe-server/test-support`,
+# never a release build.
+test-support = ["spoolframe-peering/test-support"]
+
+[dependencies]
+bytes = { workspace = true }
+# The device a context names: its endpoint.
+iroh = { workspace = true }
+libc = { workspace = true }
+opentelemetry = { workspace = true }
+parking_lot = { workspace = true }
+# The uplink's measurement against the relay.
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+spoolframe-admin-api = { workspace = true }
+# The layers below (RFC-016): each re-exports nothing of the one under it,
+# so each is named.
+spoolframe-bulk = { workspace = true }
+spoolframe-catalog = { workspace = true }
+spoolframe-kernel = { workspace = true }
+spoolframe-library = { workspace = true }
+spoolframe-media = { workspace = true }
+spoolframe-peering = { workspace = true }
+spoolframe-plex = { workspace = true }
+spoolframe-protocol = { workspace = true }
+spoolframe-session = { workspace = true }
+# The OTLP export (P3-14), over HTTP (its default) and gRPC.
+spoolframe-telemetry = { workspace = true, features = ["grpc"] }
+spoolframe-types = { workspace = true }
+spoolframe-vod = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-opentelemetry = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+# Itself, with the stand-ins its unit tests share with the crates above.
+spoolframe-services = { path = ".", features = ["test-support"] }
+# A stand-in Plex, whose libraries the metrics count.
+wiremock = { workspace = true }

@@ -9,11 +9,11 @@
 // still in this crate and for tests/it, through these re-exports.
 
 // The kernel (step 10).
+use spoolframe_kernel::keyed_locks;
 pub use spoolframe_kernel::{
     admission, announce, clock, connected, connections, files, identity, link_stats, log_ring,
     media_sandbox, meter, principal, refusals, sealing, secrets, store, subtitle_site, tls, wan,
 };
-use spoolframe_kernel::{ifaddrs, keyed_locks};
 
 // The session layer (step 11).
 use spoolframe_session::connection_users;
@@ -45,6 +45,10 @@ pub use spoolframe_bulk::{artwork, downloads, faces, hybrid, previews};
 // The paired servers' layer (step 15).
 pub use spoolframe_peering::{federation, relay_access};
 
+// The use-case layer (step 17); operations privately, as it was private.
+use spoolframe_services::operations;
+pub use spoolframe_services::{gpu_status, metrics, playback_debug, services, telemetry, uplink};
+
 pub mod admin;
 mod admin_http;
 pub mod backup;
@@ -52,21 +56,14 @@ mod client;
 pub mod config;
 mod content_teller;
 mod events;
-pub mod gpu_status;
 pub mod http_playback;
 pub mod libraries;
 pub mod logs;
 pub mod mcp;
-pub mod metrics;
 pub mod network;
-mod operations;
 pub mod own_relay;
-pub mod playback_debug;
 pub mod plex_sync_seed;
 pub mod protocol_info;
 pub mod relay_nat;
 pub mod runtime;
-pub mod services;
-pub mod telemetry;
-pub mod uplink;
 mod web;

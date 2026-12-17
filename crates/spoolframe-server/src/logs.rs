@@ -420,9 +420,10 @@ mod tests {
     /// (`spoolframe_vod::playback`, a start's times), the assets layer's
     /// (`spoolframe_bulk::hybrid`, a new previews cache), the paired
     /// servers' layer's (`spoolframe_peering::relay_access`, an invite's
-    /// lookup failing, which `spoolframe_session::invites` logs first) and
-    /// this crate's. None is an ERROR, so a bare
-    /// `error` passes none of them.
+    /// lookup failing, which `spoolframe_session::invites` logs first), the
+    /// use-case layer's (`spoolframe_services::metrics`, the NAT's mapping
+    /// found to vary) and this crate's. None is an ERROR, so a bare `error`
+    /// passes none of them.
     #[expect(
         clippy::disallowed_methods,
         reason = "test code: a plain test thread, no async worker to block"
@@ -485,6 +486,7 @@ mod tests {
                 ))
                 .unwrap();
             runtime.block_on(access.tier(&device.to_string(), Some(&invite)));
+            crate::metrics::Metrics::default().nat_mapping_varies(Some(true));
             tracing::info!("a line of the server crate's");
             previews
         });
@@ -522,6 +524,7 @@ mod tests {
                 "spoolframe_bulk::hybrid",
                 "spoolframe_session::invites",
                 "spoolframe_peering::relay_access",
+                "spoolframe_services::metrics",
                 "spoolframe_server::logs::tests"
             ]
         );

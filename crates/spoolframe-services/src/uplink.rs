@@ -348,7 +348,7 @@ impl Uplink {
 
     /// Keep this host's subnets for `uplink`, read now and every
     /// [`SUBNETS_FOR`] after, until it is dropped.
-    pub(crate) async fn keep_subnets(uplink: std::sync::Weak<Uplink>) {
+    pub async fn keep_subnets(uplink: std::sync::Weak<Uplink>) {
         loop {
             let Some(this) = uplink.upgrade() else {
                 return;
@@ -623,7 +623,7 @@ async fn settled(changed: &tokio::sync::Notify) {
 /// Wait for the shares to change, and settle ([`settled`]), and what each
 /// playback is to be told of its share then ([`Uplink::rebalance`]); none
 /// once `uplink` is dropped.
-pub(crate) async fn next_shares(uplink: &std::sync::Weak<Uplink>) -> Option<Vec<Told>> {
+pub async fn next_shares(uplink: &std::sync::Weak<Uplink>) -> Option<Vec<Told>> {
     // The wait holds the notify, not the uplink: holding it across an
     // indefinite wait kept it alive, and the task waiting with it, after
     // its server was gone (review 2026-10-11 L45).

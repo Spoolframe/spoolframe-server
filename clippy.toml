@@ -177,7 +177,7 @@ disallowed-methods = [
   { path = "spoolframe_vod::subtitles::Subtitles::new", reason = "does blocking I/O by design: call it inside tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
   { path = "spoolframe_library::subtitle_sync::SubtitleTimings::new", reason = "does blocking I/O by design: call it inside tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
   { path = "spoolframe_vod::encode::job::Jobs::new", reason = "does blocking I/O by design: call it inside tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
-  { path = "spoolframe_server::metrics::Metrics::families", reason = "does blocking I/O by design: call it inside tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
+  { path = "spoolframe_services::metrics::Metrics::families", reason = "does blocking I/O by design: call it inside tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
   { path = "spoolframe_kernel::secrets::Secrets::get_blocking", reason = "does blocking I/O by design: call it inside tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
   { path = "spoolframe_kernel::secrets::Secrets::get_kept_blocking", reason = "does blocking I/O by design: call it inside tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },
   { path = "spoolframe_kernel::secrets::Secrets::is_set_blocking", reason = "does blocking I/O by design: call it inside tokio::task::spawn_blocking (MAINTAINER.md, Blocking I/O)" },

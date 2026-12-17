@@ -1,0 +1,99 @@
+//! The contexts a service is called with (RFC-016 §3.2). A protocol
+//! handler (client/1 today) builds them from its connection, its handshake
+//! and the session it authenticated; nothing here names a connection or an
+//! envelope type, so a second handler can build them from its own.
+
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use iroh::EndpointId;
+use spoolframe_protocol::{SeenPath, SessionId};
+use spoolframe_types::{ClientCapabilities, Platform};
+
+use crate::principal::{Principal, Who};
+
+/// What the device said of itself when it connected (client/1: `Hello`).
+#[derive(Debug, Clone)]
+pub struct ClientInfo {
+    pub platform: Platform,
+    pub device_name: Option<String>,
+    pub client_name: String,
+    /// BCP 47; picks tracks when the request names none.
+    pub language: Option<String>,
+}
+
+/// What the handshake agreed, as values: a handler fills it from its own
+/// handshake, and services see only the result of its gating.
+#[derive(Debug, Clone, Default)]
+pub struct Negotiated {
+    /// A paired server's items are reachable: the handshake asked for it
+    /// and the account is not portable (client/1's `federation_for`).
+    pub federated: bool,
+    /// The device's capabilities from the handshake, before any request's
+    /// own or the screen's. Shared: the handler holds them for the
+    /// connection, and each request's caller points at them.
+    pub capabilities: Option<Arc<ClientCapabilities>>,
+}
+
+/// Before a session: who asks to sign in, redeem an invite or pair. Built
+/// by a handler's arm for those requests alone, when it calls their
+/// service (RFC-016 step 21), not for every request.
+#[derive(Debug, Clone)]
+pub struct Stranger {
+    /// The device's endpoint.
+    pub device: EndpointId,
+    /// The device's address, when its path is a known IP path: none
+    /// through a relay, which hides it, and while not known.
+    pub address: Option<IpAddr>,
+    pub client: ClientInfo,
+}
+
+/// An authenticated request.
+#[derive(Debug, Clone)]
+pub struct Caller {
+    pub who: Who,
+    pub session: SessionId,
+    /// The device's endpoint: what a playback is owned by, with the session.
+    pub device: EndpointId,
+    /// The connection the request came on, by an id every handler on the
+    /// endpoint shares (client/1: the connection's `stable_id`): not told
+    /// its own change, and the key the uplink and the paired servers' plays
+    /// know a connection by.
+    pub origin: usize,
+    pub client: ClientInfo,
+    pub negotiated: Negotiated,
+}
+
+impl Caller {
+    pub fn principal(&self) -> Principal {
+        self.who.principal()
+    }
+}
+
+/// One reading of the device's path, as a request plans, admits and
+/// answers with.
+#[derive(Debug, Clone)]
+pub struct LinkReading {
+    pub on_lan: bool,
+    /// What the reply's `seen_path` tells the device.
+    pub seen: SeenPath,
+    /// How the log names the path.
+    pub shown: String,
+}
+
+/// The connection's link, asked when needed: its answer changes while a
+/// start is prepared.
+pub trait Link: Send + Sync {
+    fn reading(&self) -> LinkReading;
+    /// On the LAN and held there: a WAN admission that starts only now is
+    /// let go of at once.
+    fn lan_held(&self) -> bool;
+}
+
+/// Only for playback starts and controls: what a playback is held by.
+pub struct Seat<'a> {
+    /// The connection's number, never reused: what its playbacks name it
+    /// by (client/1: `ConnectionState.number`, not its `stable_id`).
+    pub connection: u64,
+    pub link: &'a dyn Link,
+}

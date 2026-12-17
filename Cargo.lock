@@ -7796,7 +7796,6 @@ dependencies = [
  "m3u8-rs",
  "noq-proto",
  "openidconnect",
- "opentelemetry",
  "opentelemetry-proto",
  "p256",
  "parking_lot 0.13.0",
@@ -7826,6 +7825,7 @@ dependencies = [
  "spoolframe-probe",
  "spoolframe-protocol",
  "spoolframe-server",
+ "spoolframe-services",
  "spoolframe-session",
  "spoolframe-telemetry",
  "spoolframe-test-dir",
@@ -7836,7 +7836,6 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
- "tracing-opentelemetry",
  "tracing-subscriber",
  "uclicious",
  "url",
@@ -7847,6 +7846,40 @@ dependencies = [
  "wiremock",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "spoolframe-services"
+version = "0.22.0"
+dependencies = [
+ "bytes",
+ "iroh",
+ "libc",
+ "opentelemetry",
+ "parking_lot 0.13.0",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "spoolframe-admin-api",
+ "spoolframe-bulk",
+ "spoolframe-catalog",
+ "spoolframe-kernel",
+ "spoolframe-library",
+ "spoolframe-media",
+ "spoolframe-peering",
+ "spoolframe-plex",
+ "spoolframe-protocol",
+ "spoolframe-services",
+ "spoolframe-session",
+ "spoolframe-telemetry",
+ "spoolframe-types",
+ "spoolframe-vod",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
+ "wiremock",
 ]
 
 [[package]]

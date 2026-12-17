@@ -41,7 +41,7 @@ const KEPT_BRIEFLY_MS: u64 = 30_000;
 /// and a report held to its expiry counts against everything else its
 /// user does; the next one says the same and more, and its sequence keeps
 /// one from applying twice, so only a retry after a lost reply needs it.
-pub(crate) fn kept_ms(request: &Request) -> Option<u64> {
+pub fn kept_ms(request: &Request) -> Option<u64> {
     matches!(
         request,
         Request::UpdatePlaybackProgress { .. }
@@ -66,7 +66,7 @@ fn changed_nothing(reply: &RpcReply) -> bool {
 
 /// What the outcome of `request` may take, reserved while it runs.
 /// Playback replies carry a plan and its tracks, and may be a whole frame.
-pub(crate) fn reservation(request: &Request) -> usize {
+pub fn reservation(request: &Request) -> usize {
     match request {
         Request::StartPlayback { .. }
         | Request::ChangeSubtitle { .. }
@@ -98,14 +98,14 @@ pub(crate) fn reservation(request: &Request) -> usize {
 ///   `AwaitDeviceSignIn`, `ResumeProfile`, `CollectPairing`), held by what
 ///   they wait on: a
 ///   device's few pending sign-ins, each waited on once at a time
-///   ([`crate::device_sign_in::DeviceSignIns::wait`]), and a trusted
+///   ([`spoolframe_session::device_sign_in::DeviceSignIns::wait`]), and a trusted
 ///   device's resume.
 ///
 /// Endpoint ids are free, so an endpoint's share alone does not keep
 /// strangers from filling a pool between them; this keeps a flood of the
 /// one kind from taking the other's room.
 #[derive(Debug, Clone)]
-pub(crate) struct Pools {
+pub struct Pools {
     signed_in: Arc<Operations>,
     sign_in: Arc<Operations>,
     device: Arc<Operations>,
@@ -178,7 +178,7 @@ struct Entry {
 }
 
 #[derive(Debug)]
-pub(crate) struct Operations {
+pub struct Operations {
     entries: Mutex<HashMap<(String, String), Entry>>,
     max_operations: usize,
     max_bytes: usize,
@@ -198,7 +198,7 @@ impl Default for Operations {
     }
 }
 
-pub(crate) struct Invocation {
+pub struct Invocation {
     pub outcome: watch::Receiver<Option<RpcReply>>,
     pub execute: Option<watch::Sender<Option<RpcReply>>>,
 }
@@ -206,7 +206,7 @@ pub(crate) struct Invocation {
 /// Who an operation is counted against: the endpoint it came from, and
 /// for a signed-in request the user of its session.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Owner<'a> {
+pub struct Owner<'a> {
     pub endpoint: &'a str,
     pub user: Option<&'a str>,
 }
@@ -429,7 +429,7 @@ impl Operations {
     }
 }
 
-pub(crate) fn now_ms() -> u64 {
+pub fn now_ms() -> u64 {
     // Wall-clock corrections must not make an expired and evicted ID valid
     // again. Anchor once, then advance only with the monotonic process clock.
     static CLOCK: std::sync::OnceLock<(u64, std::time::Instant)> = std::sync::OnceLock::new();

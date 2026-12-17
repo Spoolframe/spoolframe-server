@@ -102,7 +102,7 @@ pub struct Services {
 impl Services {
     /// What a range read checks its playback against
     /// ([`crate::reads::use_playback_checked`]).
-    pub(crate) fn checks(&self) -> crate::reads::PlaybackChecks<'_> {
+    pub fn checks(&self) -> crate::reads::PlaybackChecks<'_> {
         crate::reads::PlaybackChecks {
             playbacks: &self.playbacks,
             auth: &self.auth,
