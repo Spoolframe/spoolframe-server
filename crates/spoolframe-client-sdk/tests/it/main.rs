@@ -15,6 +15,7 @@ mod leave;
 mod noting;
 mod one_time_password;
 mod paired_dial;
+mod paired_stop;
 mod pin_required;
 mod playlists;
 mod reachability;

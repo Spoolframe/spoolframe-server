@@ -2284,14 +2284,18 @@ impl Client {
     /// One request to `server` in `session`, within its time limit
     /// ([`Timeouts`]); see [`Client::on_connection`] for a connection
     /// that fails under it. The server's error is an [`SdkError`]
-    /// ([`SdkError::from_server`]); [`Client::respond`] has it as sent.
-    pub(crate) async fn call(
-        &self,
+    /// ([`SdkError::from_server`]); [`Client::respond_aged`] has it as sent.
+    // A plain fn that hands on `call_until`'s future, as `respond_aged`
+    // is below: a forwarding `async fn` is one more future around every
+    // request, and the SDK's deepest chains are near the query depth
+    // rustc 1.98 and 1.99 allow.
+    pub(crate) fn call<'a>(
+        &'a self,
         server: EndpointId,
-        session: Option<&SessionId>,
+        session: Option<&'a SessionId>,
         request: Request,
-    ) -> Result<Reply, SdkError> {
-        self.call_until(server, session, request, None).await
+    ) -> impl Future<Output = Result<Reply, SdkError>> + Send + 'a {
+        self.call_until(server, session, request, None)
     }
 
     /// [`Client::call`], asked again until `retry_until` as
@@ -2304,7 +2308,7 @@ impl Client {
         retry_until: Option<tokio::time::Instant>,
     ) -> Result<Reply, SdkError> {
         match self
-            .respond_until(server, session, request, retry_until)
+            .respond_until(server, session, request, retry_until, None)
             .await?
         {
             Response::Ok(reply) => Ok(reply),
@@ -2313,17 +2317,22 @@ impl Client {
     }
 
     /// [`Client::call`], the server's error as it sent it: for a caller
-    /// that acts on it first.
-    pub(crate) async fn respond(
-        &self,
+    /// that acts on it first. With `aged`, where the player was and since
+    /// when, for a `SavePosition`: its `ago_ms` is read as the request
+    /// goes out, once the server's connection is there. A wait for the link (a
+    /// reconnect, a dial) is time the player's place got older in, and
+    /// what was watched elsewhere meanwhile must stay newer than it.
+    pub(crate) fn respond_aged<'a>(
+        &'a self,
         server: EndpointId,
-        session: Option<&SessionId>,
+        session: Option<&'a SessionId>,
         request: Request,
-    ) -> Result<Response, SdkError> {
-        self.respond_until(server, session, request, None).await
+        aged: Option<crate::Place>,
+    ) -> impl Future<Output = Result<Response, SdkError>> + Send + 'a {
+        self.respond_until(server, session, request, None, aged)
     }
 
-    /// [`Client::respond`], asked again on a new connection, with the same
+    /// [`Client::respond_aged`], asked again on a new connection, with the same
     /// operation id, each time a connection fails under it, until
     /// `retry_until` (rather than once): the server runs it once, and
     /// replays its answer to every ask after. Past `retry_until`, the
@@ -2345,9 +2354,12 @@ impl Client {
         session: Option<&SessionId>,
         request: Request,
         retry_until: Option<tokio::time::Instant>,
+        aged: Option<crate::Place>,
     ) -> Result<Response, SdkError> {
         let mut outcome = crate::perf::Outcome::of_current();
-        let answered = self.ask_until(server, session, request, retry_until).await;
+        let answered = self
+            .ask_until(server, session, request, retry_until, aged)
+            .await;
         outcome.set(match &answered {
             Ok(Response::Err(_)) => "server_error",
             Ok(_) => "ok",
@@ -2369,8 +2381,9 @@ impl Client {
         &self,
         server: EndpointId,
         session: Option<&SessionId>,
-        request: Request,
+        mut request: Request,
         retry_until: Option<tokio::time::Instant>,
+        aged: Option<crate::Place>,
     ) -> Result<Response, SdkError> {
         // Asked here, in this call's span: an app's source answers with
         // it, so the server's span is its child. And before the revision
@@ -2401,6 +2414,11 @@ impl Client {
         let link = self.link(server);
         self.not_signed_out(&link, session)?;
         let conn = link.connection(self).await?;
+        // The place's age now that there is a connection to send it on.
+        if let (Some(place), Request::SavePosition { ago_ms, .. }) = (aged, &mut request) {
+            let ago = u64::try_from(place.ago().as_millis()).unwrap_or(u64::MAX);
+            *ago_ms = Some(ago).filter(|ago| *ago > 0);
+        }
         let feature = request.feature();
         // Sent again on a new connection only where the server answers it
         // as it did the first: not one of the 0.22 operation ids to an

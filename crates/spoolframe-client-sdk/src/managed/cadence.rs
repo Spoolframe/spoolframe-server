@@ -37,7 +37,7 @@ impl PlayerState {
 
 /// What a tick sends.
 enum Tick {
-    Report(Duration),
+    Report(super::Place),
     ReadByte,
 }
 
@@ -73,7 +73,10 @@ impl ManagedPlayback {
         }
         let before = state.player.replace(player);
         let pos = player.position();
-        state.position = Some(pos);
+        match (before, player) {
+            (Some(PlayerState::Paused { .. }), PlayerState::Paused { .. }) => state.stay(pos),
+            _ => state.set_position(pos),
+        }
         state.moved += 1;
         let report = match (before, player) {
             (Some(PlayerState::Paused { .. }), PlayerState::Paused { .. }) => false,
@@ -93,7 +96,7 @@ impl ManagedPlayback {
             PlayerState::Paused { .. } => state.playing_since = None,
         }
         if report {
-            state.pending = Some(pos);
+            state.pending = state.place;
             state.report_now = true;
             self.0.notify.notify_one();
         }
@@ -107,13 +110,35 @@ impl ManagedPlayback {
         self.0.state.lock().keepalive_needed = needed;
     }
 
+    /// The tick an idle playback gets once [`Self::KEEP_ALIVE`] has
+    /// passed unused, now, rather than wait a minute of real time on
+    /// links a paused clock would break. This crate's own tests only.
+    #[cfg(test)]
+    pub(crate) async fn keep_alive_now(&self) {
+        {
+            let mut state = self.0.state.lock();
+            if let Some(idle) = Instant::now().checked_sub(Self::KEEP_ALIVE) {
+                state.contact = idle;
+                state.read_at = idle;
+                // The player has been where it is that long too.
+                if let Some(place) = state.place.as_mut() {
+                    place.since = idle;
+                }
+            }
+        }
+        self.on_tick().await;
+    }
+
     /// Report where the player is, then stop: after every report queued
     /// before it. A [`Self::close`] at the last position known: it never
     /// starts a playback, and the playback is closed whatever the server
     /// answers ([`PlayerSession`](super::PlayerSession)'s `end` and the
     /// end of the playback before a `start`).
     pub async fn flush_and_close(&self) -> Result<(), SdkError> {
-        let at = self.0.state.lock().position;
+        let at = {
+            let state = self.0.state.lock();
+            state.position.map(|at| state.place_of(at))
+        };
         self.close_at(at, super::Ending::Close).await
     }
 
@@ -145,10 +170,10 @@ impl ManagedPlayback {
                     && progressive
                     && now.duration_since(state.read_at) >= Self::KEEP_ALIVE
                 {
-                    state.pending = Some(pos);
+                    state.pending = Some(state.place_of(pos));
                     return Some(Tick::ReadByte);
                 }
-                Some(Tick::Report(pos))
+                Some(Tick::Report(state.place_of(pos)))
             }
             PlayerState::Paused { pos } => {
                 // Ended under the pause: nothing keeps it alive, and
@@ -169,10 +194,14 @@ impl ManagedPlayback {
                 // A paired server's item reports home, not to the
                 // server that plays it: that one is kept by a read.
                 if self.0.backend.route().is_some() {
-                    state.pending = Some(pos);
+                    // The latest place, not the pause's: a report since
+                    // (`report_position`) may have moved it, and the read
+                    // may find the playback ended, saving this.
+                    let at = state.position.unwrap_or(pos);
+                    state.pending = Some(state.place_of(at));
                     return Some(Tick::ReadByte);
                 }
-                Some(Tick::Report(pos))
+                Some(Tick::Report(state.place_of(pos)))
             }
         }
     }

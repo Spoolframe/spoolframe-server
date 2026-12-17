@@ -31,7 +31,8 @@ struct State {
     stalled: Mutex<HashSet<String>>,
     /// Each request's type and the connection (from 0) it came on.
     requests: Mutex<Vec<(usize, String)>>,
-    invocations: Mutex<Vec<(String, spoolframe_protocol::rpc::RpcRequest)>>,
+    /// Each request's type, its place in [`ARRIVALS`], and the request.
+    invocations: Mutex<Vec<(String, u64, spoolframe_protocol::rpc::RpcRequest)>>,
     /// The length advertised by binary replies and the bytes actually sent.
     body: Mutex<(u64, Vec<u8>)>,
     /// Binary replies' bytes go out this many at a time, this far apart:
@@ -93,6 +94,23 @@ struct State {
     paired: Mutex<Option<spoolframe_protocol::federation::RemoteHints>>,
     /// How many play tokens `RemoteGrant` gave.
     grants: std::sync::atomic::AtomicUsize,
+    /// Playbacks it ended, as an idle expiry does: a read of one is
+    /// `PlaybackExpired`.
+    ended: Mutex<HashSet<String>>,
+    /// Requests of these types are refused, as a server error.
+    refused: Mutex<HashSet<String>>,
+    /// The place in [`ARRIVALS`] of each read of an ended playback.
+    expired_reads: Mutex<Vec<u64>>,
+    /// The size of the file each playback started plays, when not 1000.
+    playback_size: Mutex<Option<u64>>,
+}
+
+/// The order requests arrived in, across every stub: what came after
+/// what, between two servers.
+static ARRIVALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn arrived() -> u64 {
+    ARRIVALS.fetch_add(1, Ordering::SeqCst)
 }
 
 pub struct Stub {
@@ -392,6 +410,28 @@ impl Stub {
         self.state.grants.load(Ordering::SeqCst)
     }
 
+    /// End every playback it holds, as the server's idle expiry does: a
+    /// read of one is `PlaybackExpired` from now on.
+    // Only the crate's own tests (src/managed/routed_tests.rs, which
+    // includes this file) ask it.
+    #[allow(dead_code)]
+    pub fn end_playbacks(&self) {
+        let held: Vec<String> = self.state.playbacks.lock().0.drain().collect();
+        self.state.ended.lock().extend(held);
+    }
+
+    /// Refuse every request of type `kind` (`"save_position"`) from now
+    /// on, as a server that failed at it.
+    pub fn refuse(&self, kind: &str) {
+        self.state.refused.lock().insert(kind.to_owned());
+    }
+
+    /// Start each playback from now on on a file of `size` bytes: another
+    /// file than before, which a resume does not swap in.
+    pub fn playback_size(&self, size: u64) {
+        *self.state.playback_size.lock() = Some(size);
+    }
+
     /// How many playbacks were started.
     pub fn playbacks_started(&self) -> usize {
         self.state.playbacks.lock().1
@@ -417,13 +457,28 @@ impl Stub {
     }
 
     pub fn invocations(&self, kind: &str) -> Vec<spoolframe_protocol::rpc::RpcRequest> {
+        self.stamped(kind).into_iter().map(|(_, r)| r).collect()
+    }
+
+    /// Each request of type `kind` with its place in the order requests
+    /// arrived in, across every stub.
+    pub fn stamped(&self, kind: &str) -> Vec<(u64, spoolframe_protocol::rpc::RpcRequest)> {
         self.state
             .invocations
             .lock()
             .iter()
-            .filter(|(name, _)| name == kind)
-            .map(|(_, request)| request.clone())
+            .filter(|(name, _, _)| name == kind)
+            .map(|(_, at, request)| (*at, request.clone()))
             .collect()
+    }
+
+    /// The place, in the order requests arrived in, of each read of a
+    /// playback it ended ([`Stub::end_playbacks`]).
+    // Only the crate's own tests (src/managed/routed_tests.rs, which
+    // includes this file) ask it.
+    #[allow(dead_code)]
+    pub fn expired_reads(&self) -> Vec<u64> {
+        self.state.expired_reads.lock().clone()
     }
 
     /// The connection (from 0) each request of type `kind` arrived on.
@@ -542,6 +597,19 @@ async fn stream(
     if stream_kind == bi::RESOURCE {
         use spoolframe_protocol::resource::{ResourceMetadata, ResourceRequest, ResourceResponse};
         let request: ResourceRequest = decode(&bytes).unwrap();
+        if let ResourceRequest::Media { request: read, .. } = &request
+            && state.ended.lock().contains(&read.handle.0)
+        {
+            state.expired_reads.lock().push(arrived());
+            let expired = ResourceResponse::Error {
+                error: Error::PlaybackExpired,
+            };
+            if write_frame(&mut send, &expired).await.is_ok() {
+                let _ = send.finish();
+            }
+            let _ = send.stopped().await;
+            return;
+        }
         let (length, bytes) = state.body.lock().clone();
         let metadata = match request {
             ResourceRequest::Media { revision, .. } => ResourceMetadata::Media {
@@ -587,7 +655,10 @@ async fn stream(
     let kind = request_type(&spoolframe_protocol::codec::encode(&wire.envelope).unwrap())
         .unwrap_or_default();
     state.requests.lock().push((index, kind.clone()));
-    state.invocations.lock().push((kind.clone(), wire.clone()));
+    state
+        .invocations
+        .lock()
+        .push((kind.clone(), arrived(), wire.clone()));
     if kind == "await_device_sign_in" {
         let operation = wire.operation.as_ref().map(|o| o.id.clone());
         let decided = {
@@ -682,7 +753,12 @@ async fn stream(
             id: id.to_string(),
             time_ms: 1_000_000,
         },
-        reply: answer(id, &state, wire.envelope).into(),
+        reply: if state.refused.lock().contains(&kind) {
+            Response::Err(Error::Internal)
+        } else {
+            answer(id, &state, wire.envelope)
+        }
+        .into(),
     };
     if spoolframe_protocol::codec::write_reply(&mut send, &response)
         .await
@@ -867,7 +943,7 @@ fn answer(
                     subtitle: None,
                     source_codec: None,
                 },
-                size: 1000,
+                size: state.playback_size.lock().unwrap_or(1000),
                 chosen: None,
                 epoch: 0,
                 markers: Default::default(),
@@ -911,6 +987,9 @@ fn answer(
             state.playbacks.lock().0.remove(&handle.0);
             Reply::Done
         }
+        // A paired server's item's progress, and a position saved with no
+        // playback, both taken as given.
+        Request::UpdateWatchProgress { .. } | Request::SavePosition { .. } => Reply::Done,
         _ => {
             return Response::Err(Error::Unsupported {
                 request: "not in the stub".into(),

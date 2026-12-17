@@ -61,7 +61,7 @@ impl ManagedPlayback {
                     },
                 )
                 .await?;
-                this.0.state.lock().position = Some(position);
+                this.0.state.lock().set_position(position);
                 Ok(this.snapshot())
             }))
             .await

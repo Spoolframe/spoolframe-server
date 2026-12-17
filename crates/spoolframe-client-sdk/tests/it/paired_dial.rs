@@ -22,7 +22,7 @@ use crate::stub::Stub;
 const HANG: Duration = Duration::from_secs(60);
 
 /// `test`, failing instead of hanging.
-async fn within<T>(test: impl Future<Output = T>) -> T {
+pub(crate) async fn within<T>(test: impl Future<Output = T>) -> T {
     tokio::time::timeout(HANG, test)
         .await
         .expect("the test hung")
@@ -30,13 +30,13 @@ async fn within<T>(test: impl Future<Output = T>) -> T {
 
 /// The film paired server `server_id` shares, as the user's own server
 /// names it.
-fn film(server_id: &str) -> MediaId {
+pub(crate) fn film(server_id: &str) -> MediaId {
     MediaId::federated(server_id, &"plex:movie:1".parse().unwrap()).unwrap()
 }
 
 /// What the user's own server tells of the paired server `id`, known as
 /// `server_id`: dialled at `addrs`, with no relays, and online to it.
-fn hints(id: &str, server_id: &str, addrs: &[SocketAddr]) -> RemoteHints {
+pub(crate) fn hints(id: &str, server_id: &str, addrs: &[SocketAddr]) -> RemoteHints {
     RemoteHints {
         server_id: server_id.to_owned(),
         endpoint_id: id.to_owned(),
@@ -53,13 +53,13 @@ fn silent() -> UdpSocket {
 }
 
 /// A device of Alice's, naming federation, signed in to `home`.
-async fn signed_in(home: &Stub) -> (Client, Session) {
+pub(crate) async fn signed_in(home: &Stub) -> (Client, Session) {
     signed_in_with(home, Timeouts::default()).await
 }
 
 /// [`signed_in`], whose requests wait as `timeouts` say: a dial a start
 /// stopped waiting for goes on for `timeouts.request`.
-async fn signed_in_with(home: &Stub, timeouts: Timeouts) -> (Client, Session) {
+pub(crate) async fn signed_in_with(home: &Stub, timeouts: Timeouts) -> (Client, Session) {
     let options = ClientOptions {
         timeouts,
         experimental: Experimental {

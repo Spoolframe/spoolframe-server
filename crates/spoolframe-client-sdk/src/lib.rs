@@ -251,9 +251,9 @@ pub mod tracks;
 mod unreached;
 pub use managed::seek_gate::SeekGate;
 pub use managed::{
-    ManagedPlayback, PlaybackBackend, PlaybackEvent, PlaybackShare, PlaybackStopped, PlayerSession,
-    PlayerState, Reacquire, Replan, RestartCause, SegmentStream, ShareWatch, SubtitleFile,
-    WeakPlayback, moves_player,
+    Ended, ManagedPlayback, Place, PlaybackBackend, PlaybackEvent, PlaybackShare, PlaybackStopped,
+    PlayerSession, PlayerState, Reacquire, Replan, RestartCause, SegmentStream, ShareWatch,
+    SubtitleFile, WeakPlayback, moves_player,
 };
 pub mod driver;
 pub use driver::{LocalController, LocalSpawn, PlaybackController, PlaybackDriver};

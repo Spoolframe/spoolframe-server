@@ -984,7 +984,24 @@ impl Session {
 
     /// One request in this session. A session the server no longer knows
     /// is forgotten here, and the caller gets [`SdkError::SignInRequired`].
-    pub(crate) async fn call(&self, request: Request) -> Result<Reply, SdkError> {
+    // Not an `async fn` of its own: every request of the SDK goes through
+    // here, and one more future around each made the deepest chains (a
+    // catalog view's) overflow the query depth of rustc 1.98 and 1.99.
+    pub(crate) fn call(
+        &self,
+        request: Request,
+    ) -> impl Future<Output = Result<Reply, SdkError>> + Send + '_ {
+        self.call_aged(request, None)
+    }
+
+    /// [`Session::call`] of a `SavePosition` for `aged`: its `ago_ms` is
+    /// that place's age as the request goes out
+    /// ([`crate::Client::respond_aged`]).
+    pub(crate) async fn call_aged(
+        &self,
+        request: Request,
+        aged: Option<crate::Place>,
+    ) -> Result<Reply, SdkError> {
         // A change clears what it touches before it is sent (a read
         // meanwhile asks the server) and after, whatever the answer: one
         // that timed out may still have been made.
@@ -992,14 +1009,18 @@ impl Session {
         if let Some(clear) = &clear {
             self.clear_catalog(clear);
         }
-        let answer = self.call_uncached(request).await;
+        let answer = self.call_uncached(request, aged).await;
         if let Some(clear) = &clear {
             self.clear_catalog(clear);
         }
         answer
     }
 
-    async fn call_uncached(&self, request: Request) -> Result<Reply, SdkError> {
+    async fn call_uncached(
+        &self,
+        request: Request,
+        aged: Option<crate::Place>,
+    ) -> Result<Reply, SdkError> {
         if matches!(
             request,
             Request::ReadSubtitle { .. } | Request::ReadSubtitleSegment { .. }
@@ -1008,7 +1029,7 @@ impl Session {
         }
         let answer = self
             .client
-            .respond(self.server, Some(&self.token), request)
+            .respond_aged(self.server, Some(&self.token), request, aged)
             .await
             .inspect_err(|e| {
                 if *e == SdkError::SignInRequired {

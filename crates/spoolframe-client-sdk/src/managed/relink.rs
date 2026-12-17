@@ -99,7 +99,11 @@ impl ManagedPlayback {
         let Some((old, at)) = self.playing() else {
             return;
         };
-        self.0.state.lock().pending.get_or_insert(at);
+        {
+            let mut state = self.0.state.lock();
+            let place = state.place_of(at);
+            state.pending.get_or_insert(place);
+        }
         match self.flush_locked().await {
             Ok(()) => tracing::debug!(handle = %old.0, "the server still holds the playback"),
             Err(SdkError::PlaybackExpired) => {

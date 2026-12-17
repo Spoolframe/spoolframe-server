@@ -35,10 +35,15 @@
   - Limits: a save delayed on the wire looks younger by the delay. A
     device whose clock was set forward while it slept sends an older age
     than the true one, which only leaves the server's state alone.
-- Added, SDK: `On<SavePosition>::save_position(item, position)`, and
-  `PlaybackBackend::save_position`, whose default is `FeatureOff`.
-  FFI: `SpoolSession.save_position_api()` gives `SavePositionApi` with
-  `save_position(item, position)`.
+- Added, SDK: `On<SavePosition>::save_position(item, position)`,
+  `On<SavePosition>::save_position_as_of(item, position, ago)` and
+  `On<SavePosition>::save_place(item, place)` for a save that may come
+  late, and `PlaybackBackend::save_position(item, place)`, whose default
+  is `FeatureOff`. `Place` is where the player was and since when
+  (`Place::now(position)`, `position()`, `ago()`); its age counts the
+  time the device slept, and `save_place` reads it as the request goes
+  out, after any wait for the connection. A playback's own saves by
+  item (its end on a server that ended it, a pause's) carry that age.
 - Fixed, SDK: ending a playback the server had ended (it restarted, or
   the playback idled out) no longer starts it again only to save the
   position. `finish`, `close`, `flush_and_close`, `PlayerSession`'s
@@ -76,6 +81,34 @@
   `Client::resume`, or after the paired server's address changes, dials
   and waits again. A reachable paired server is still played from
   directly.
+- Fixed, SDK (experimental `federation`): a paired server's film or
+  episode played directly from that server keeps its exact stop
+  position, where the player was, on a home server with
+  `spoolframe:save-position`, also when that server ended the playback
+  under a pause. A stop near the end now marks the item watched, as it
+  does for the home server's own items. A home server without it is
+  sent that position as a report at the end, when the last report was
+  older. The save says how long ago the player got there, so one that
+  comes late (the app dropped the playback and its stop stalled) is not
+  written over a newer play of the item, on this device or another. A
+  player that stays where it is (a pause) has been there since it
+  arrived. On a home server with `spoolframe:save-position`, the last
+  position of a `close`, a `finish` or a dropped playback goes home as
+  that save only, never as a last progress report, and nothing of the
+  save fails the end or leaves a `finish` open: the stop's answer is
+  the end's. A stop sent again later goes to the server its own handle
+  played on. Limits: a home server without the feature is still sent a
+  plain report at the end; a paused direct play's keep-alive still
+  reports its place home once a minute; when the play's own last
+  report reaches the home server over a second later than the time its
+  end is saved as of, the end is not written and the place stays at
+  that report.
+- Added, SDK: `PlaybackBackend::end(handle, last)`, the app's own end of
+  a playback (a close, a finish, a drop), with the player's last
+  `Place`, answering `Ended { stopped, saved }`. Its default is `stop`,
+  saving nothing. `PlaybackBackend::end_saves(handle)` says whether
+  that end saves the last place itself, so no last report is sent
+  first; `false` by default.
 
 - **BREAKING, FFI (Kotlin imports; Swift builds add a fifth module):** the payloads the protocol's
   messages carry (plans, playlists, search results, downloads, passkeys,

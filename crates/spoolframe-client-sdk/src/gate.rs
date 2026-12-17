@@ -493,14 +493,53 @@ impl On<SavePosition> {
         item: &MediaId,
         position: std::time::Duration,
     ) -> Result<(), SdkError> {
+        self.save_position_as_of(item, position, std::time::Duration::ZERO)
+            .await
+    }
+
+    /// [`Self::save_position`] of where the user was `ago`, counted on
+    /// this device: for a save that may come late (a playback's end, sent
+    /// after the link was away). The server saves it as of then, and only
+    /// when the item's watch state has not changed since (it played
+    /// again, on any device; it was marked); else it writes nothing, and
+    /// this is `Ok` all the same. The age is as given: time this call
+    /// waits for a connection is not added ([`Self::save_place`] adds it).
+    pub async fn save_position_as_of(
+        &self,
+        item: &MediaId,
+        position: std::time::Duration,
+        ago: std::time::Duration,
+    ) -> Result<(), SdkError> {
         let request = Request::SavePosition {
             id: item.clone(),
-            position_ms: u64::try_from(position.as_millis()).unwrap_or(u64::MAX),
+            position_ms: ms(position),
+            ago_ms: Some(ms(ago)).filter(|ago| *ago > 0),
+        };
+        self.saved(self.session.call(request).await?)
+    }
+
+    /// [`Self::save_position_as_of`] of `place`, a position with when the
+    /// player got there ([`crate::Place`]): its age is read as the request
+    /// goes out, once the server's connection is there, so a wait for the
+    /// link counts toward it.
+    pub async fn save_place(&self, item: &MediaId, place: crate::Place) -> Result<(), SdkError> {
+        let request = Request::SavePosition {
+            id: item.clone(),
+            position_ms: ms(place.position()),
             ago_ms: None,
         };
-        match self.session.call(request).await? {
+        self.saved(self.session.call_aged(request, Some(place)).await?)
+    }
+
+    fn saved(&self, reply: Reply) -> Result<(), SdkError> {
+        match reply {
             Reply::Done => Ok(()),
             other => Err(crate::session::unexpected(other)),
         }
     }
+}
+
+/// `d` in milliseconds, as the wire says it.
+fn ms(d: std::time::Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }

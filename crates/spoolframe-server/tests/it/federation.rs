@@ -6138,6 +6138,136 @@ mod replica {
             pair.stop().await;
         }
 
+        /// Where SB has Bob in SA's film: Continue watching's position.
+        async fn place(
+            bob: &spoolframe_client_sdk::Session,
+            alien: &spoolframe_types::MediaId,
+        ) -> Option<std::time::Duration> {
+            let screen = bob.home().await.unwrap();
+            screen
+                .continue_watching
+                .iter()
+                .find(|i| i.id() == alien)
+                .and_then(|i| match i {
+                    spoolframe_types::Item::Movie(m) => m.playback.position,
+                    _ => None,
+                })
+        }
+
+        /// Bob playing SA's film from SA, with SB's own answers.
+        async fn playing_directly(
+            pair: &Pair,
+        ) -> (
+            spoolframe_client_sdk::Client,
+            spoolframe_client_sdk::Session,
+            spoolframe_client_sdk::ManagedPlayback,
+        ) {
+            use spoolframe_client_sdk::{PlaybackOptions, RemoteMode};
+            shared(pair).await;
+            let (client, bob) =
+                super::super::app::signed_in(&pair.sb, "bob", super::super::app::FEDERATION).await;
+            let playback = bob
+                .open_any_playback(
+                    &pair.fed(movie().id()),
+                    Some(Selection::default()),
+                    PlaybackOptions::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(playback.route(), Some(RemoteMode::Direct));
+            (client, bob, playback)
+        }
+
+        /// FD-107, both servers real: a direct play's last seconds, which
+        /// SB's throttle holds with no stop to write them, are saved at
+        /// its close. sf-ios stopped at 184.2 s and read back 175.0 s.
+        #[tokio::test]
+        async fn a_direct_play_s_close_saves_where_it_stopped() {
+            let pair = Pair::start("fed-media-fd107").await;
+            let (client, bob, playback) = playing_directly(&pair).await;
+            let alien = pair.fed(movie().id());
+            playback
+                .report_position(std::time::Duration::from_secs(175))
+                .unwrap();
+            playback.flush().await.unwrap();
+            playback
+                .report_position(std::time::Duration::from_millis(184_200))
+                .unwrap();
+            playback.flush().await.unwrap();
+            assert_eq!(
+                place(&bob, &alien).await,
+                Some(std::time::Duration::from_secs(175)),
+                "held by the throttle"
+            );
+            playback.close().await.unwrap();
+            assert_eq!(
+                place(&bob, &alien).await,
+                Some(std::time::Duration::from_millis(184_200))
+            );
+            client.close().await;
+            pair.stop().await;
+        }
+
+        /// FD-107, both servers real: a direct play that sent no report
+        /// before its end still has its play at SB. Its end's save, the
+        /// only word SB gets of it (no last report goes with it), is its
+        /// play's too.
+        #[tokio::test]
+        async fn a_direct_play_s_end_alone_is_a_play_at_sb() {
+            let pair = Pair::start("fed-media-fd107-play").await;
+            let (client, _bob, playback) = playing_directly(&pair).await;
+            let alien = pair.fed(movie().id());
+            playback
+                .finish(std::time::Duration::from_secs(600))
+                .await
+                .unwrap();
+            let bob_id = pair.sb.store.user_by_name("bob").await.unwrap().unwrap().id;
+            let principal = spoolframe_server::principal::Principal::LocalUser(bob_id);
+            let mut plays = Vec::new();
+            for _ in 0..200 {
+                plays = pair.sb.store.all_plays(principal).await.unwrap();
+                if !plays.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let played: Vec<_> = plays.iter().map(|play| play.media_id.clone()).collect();
+            assert_eq!(played, [alien.to_string()]);
+            client.close().await;
+            pair.stop().await;
+        }
+
+        /// FD-107, both servers real: a direct play's end that comes after
+        /// the film was left somewhere else (another play's end, here by
+        /// item) is not written over it. The player was at 184.2 s two
+        /// seconds before the other place was saved; whole seconds are
+        /// what SB compares.
+        #[tokio::test]
+        async fn a_direct_play_s_late_close_is_not_written_over_a_newer_place() {
+            use spoolframe_client_sdk::gate::SavePosition;
+            let pair = Pair::start("fed-media-fd107-late").await;
+            let (client, bob, playback) = playing_directly(&pair).await;
+            let alien = pair.fed(movie().id());
+            playback
+                .report_position(std::time::Duration::from_millis(184_200))
+                .unwrap();
+            playback.flush().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            bob.feature::<SavePosition>()
+                .unwrap()
+                .save_position(&alien, std::time::Duration::from_secs(600))
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            playback.close().await.unwrap();
+            assert_eq!(
+                place(&bob, &alien).await,
+                Some(std::time::Duration::from_secs(600))
+            );
+            client.close().await;
+            pair.stop().await;
+        }
+
         /// A delivery chosen for a paired server's film holds by either
         /// route: on a session of SA's own, and through SB, which passes
         /// the device's capabilities on to SA.
