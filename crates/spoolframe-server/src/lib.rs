@@ -52,7 +52,10 @@ pub use spoolframe_services::{gpu_status, metrics, playback_debug, services, tel
 pub mod admin;
 mod admin_http;
 pub mod backup;
-mod client;
+// Public only for `client::remote_ask`, which the authorization matrix in
+// tests/it reads (RFC-016 §3.4); the handler itself is the crate's.
+#[doc(hidden)]
+pub mod client;
 pub mod config;
 mod content_teller;
 mod events;

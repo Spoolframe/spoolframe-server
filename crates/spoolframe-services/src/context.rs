@@ -41,7 +41,7 @@ pub struct Negotiated {
 
 /// Before a session: who asks to sign in, redeem an invite or pair. Built
 /// by a handler's arm for those requests alone, when it calls their
-/// service (RFC-016 step 21), not for every request.
+/// service, not for every request.
 #[derive(Debug, Clone)]
 pub struct Stranger {
     /// The device's endpoint.
@@ -50,6 +50,11 @@ pub struct Stranger {
     /// through a relay, which hides it, and while not known.
     pub address: Option<IpAddr>,
     pub client: ClientInfo,
+    /// The handshake asked for paired servers and the server has them on
+    /// (client/1: the Hello named the experimental feature): a paired
+    /// server's play token is redeemed only then. No account is known
+    /// yet, so it is not [`Negotiated::federated`].
+    pub federated: bool,
 }
 
 /// An authenticated request.
@@ -64,6 +69,12 @@ pub struct Caller {
     /// its own change, and the key the uplink and the paired servers' plays
     /// know a connection by.
     pub origin: usize,
+    /// Its profile is not locked on this connection (P2-08), as the
+    /// handler's lock check found it when it let the request in: false
+    /// only for the few requests a locked profile may make (who it is,
+    /// and unlocking), and for a session a one-time password opened.
+    /// The locks themselves are the handler's.
+    pub unlocked: bool,
     pub client: ClientInfo,
     pub negotiated: Negotiated,
     /// The libraries hidden from the person asking (P9-12): every catalog

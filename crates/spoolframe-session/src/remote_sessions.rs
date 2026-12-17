@@ -33,7 +33,6 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use spoolframe_protocol::Request;
 use spoolframe_protocol::federation::TokenScope;
 use spoolframe_types::MediaId;
 
@@ -72,52 +71,65 @@ pub struct PlayRoom {
     pub total: u64,
 }
 
-/// What the session may ask `request` for, if it may at all; anything
-/// else is `Unauthenticated`, as for no session. A play token's
-/// (P8-04): `StartPlayback` of its one item, the controls and reads of
-/// its own playback (which only the session that started a playback
-/// may use, checked where each is served), and a subtitle's timing on
-/// that item (P8-07). A download token's (P8-07): its item's
-/// `DownloadOptions` and `PrepareDownload` (not a device's, whose
-/// token is of one download to read), and `DownloadStatus` and
-/// `CancelDownload` of the downloads it
-/// [reaches](reaches_download). Either may
-/// `Logout`: a paired server ends a session so.
+/// What a paired server's token's session asks, as each protocol's
+/// handler names it from its request ([`allows`]): the kind of request,
+/// and the item it names where the rule reads it. A handler maps every
+/// request it does not list to `None`, refused as `Unauthenticated`, so a
+/// request added later is refused until someone lists it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteAsk<'a> {
+    /// A playback's start of the item.
+    Start(&'a MediaId),
+    /// A change of the item's subtitle timing.
+    SubtitleTiming(&'a MediaId),
+    /// A control or read of a playback the session holds, checked where
+    /// each is served.
+    Playback,
+    /// The item's download options.
+    DownloadOptions(&'a MediaId),
+    /// A download's preparation of the item.
+    PrepareDownload(&'a MediaId),
+    /// How the downloads it reaches go.
+    DownloadStatus,
+    /// A download's cancelling, of one it reaches.
+    CancelDownload,
+    /// A read of a download's file, of one it reaches ([`reaches_download`],
+    /// checked where it is served).
+    ReadDownload,
+    /// The session's end.
+    Logout,
+}
+
+/// What `user`'s session may `ask`, if it may at all; anything else is
+/// `Unauthenticated`, as for no session. A play token's (P8-04): a start
+/// of its one item, the controls and reads of its own playback (which
+/// only the session that started a playback may use, checked where each
+/// is served), and a subtitle's timing on that item (P8-07). A download
+/// token's (P8-07): its item's download options and preparation (not a
+/// device's, whose token is of one download to read), and the status,
+/// cancelling and reads of the downloads it [reaches](reaches_download).
+/// Either may log out: a paired server ends a session so.
 ///
-/// What names the item is [`Reach::Item`], held to where the item is
-/// now; what names a playback, a download or the session itself is
-/// [`Reach::Held`]. A request added here later is one or the other,
-/// never checked less than the item's.
-pub fn allows(user: &RemoteSessionUser, request: &Request) -> Option<Reach> {
-    match user.scope {
-        TokenScope::Play => match request {
-            Request::StartPlayback { id, .. }
-            | Request::SyncSubtitle { id, .. }
-            | Request::UseOriginalSubtitleTiming { id, .. }
-            | Request::SetSubtitleOffset { id, .. } => (*id == user.item).then_some(Reach::Item),
-            Request::UpdatePlaybackProgress { .. }
-            | Request::ChangeSubtitle { .. }
-            | Request::ChangeAudio { .. }
-            | Request::ChangeQuality { .. }
-            | Request::SeekPlayback { .. }
-            | Request::StopPlayback { .. }
-            | Request::PlaybackProgressSequence { .. }
-            | Request::PlaybackRevision { .. }
-            | Request::GetManifest { .. }
-            | Request::ReadSubtitle { .. }
-            | Request::ReadSubtitleSegment { .. }
-            | Request::Logout => Some(Reach::Held),
-            _ => None,
-        },
-        TokenScope::Download => match request {
-            Request::DownloadOptions { id, .. } | Request::PrepareDownload { id, .. } => {
-                (*id == user.item && user.download.is_none()).then_some(Reach::Item)
-            }
-            Request::DownloadStatus { .. } | Request::CancelDownload { .. } | Request::Logout => {
-                Some(Reach::Held)
-            }
-            _ => None,
-        },
+/// What names the item is [`Reach::Item`], held to where the item is now;
+/// what names a playback, a download or the session itself is
+/// [`Reach::Held`]. An ask added here later is one or the other, never
+/// checked less than the item's.
+pub fn allows(user: &RemoteSessionUser, ask: &RemoteAsk<'_>) -> Option<Reach> {
+    match (user.scope, *ask) {
+        (TokenScope::Play, RemoteAsk::Start(id) | RemoteAsk::SubtitleTiming(id)) => {
+            (*id == user.item).then_some(Reach::Item)
+        }
+        (TokenScope::Play, RemoteAsk::Playback | RemoteAsk::Logout) => Some(Reach::Held),
+        (TokenScope::Download, RemoteAsk::DownloadOptions(id) | RemoteAsk::PrepareDownload(id)) => {
+            (*id == user.item && user.download.is_none()).then_some(Reach::Item)
+        }
+        (
+            TokenScope::Download,
+            RemoteAsk::DownloadStatus
+            | RemoteAsk::CancelDownload
+            | RemoteAsk::ReadDownload
+            | RemoteAsk::Logout,
+        ) => Some(Reach::Held),
         _ => None,
     }
 }
@@ -493,31 +505,6 @@ mod tests {
             proxied: false,
             preferences: None,
             download: None,
-        }
-    }
-
-    /// RFC-007: a paired server's session, of either token, cannot flush
-    /// what was kept from Plex, not even of its own item: it is
-    /// `Unauthenticated` as for no session.
-    #[test]
-    fn a_paired_server_s_session_cannot_flush() {
-        use spoolframe_protocol::FlushTarget;
-        for scope in [TokenScope::Play, TokenScope::Download] {
-            let session = RemoteSessionUser {
-                scope,
-                ..user("p", "plex:1")
-            };
-            for target in [
-                FlushTarget::Item {
-                    id: session.item.clone(),
-                },
-                FlushTarget::Library {
-                    id: "plex:1".parse().unwrap(),
-                },
-                FlushTarget::Everything,
-            ] {
-                assert_eq!(allows(&session, &Request::FlushCatalog { target }), None);
-            }
         }
     }
 

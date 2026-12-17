@@ -116,6 +116,7 @@
       "operations",
       "playback_debug",
       "services",
+      "session",
       "telemetry",
       "traced",
       "uplink"

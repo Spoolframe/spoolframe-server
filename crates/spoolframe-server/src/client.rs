@@ -16,10 +16,6 @@ use spoolframe_catalog::CatalogError;
 use spoolframe_media::{MediaDescriptor, SubtitleSource, SubtitleStream};
 use spoolframe_protocol::close;
 use spoolframe_protocol::codec::{self, write_frame};
-use spoolframe_protocol::device_sign_in::{
-    normalize as device_sign_in_code, web_link as device_sign_in_web_link,
-};
-use spoolframe_protocol::invite_admin::{InviteCreated, InviteCreator, InviteSummary};
 use spoolframe_protocol::resource::{ResourceMetadata, ResourceRequest, ResourceResponse};
 use spoolframe_protocol::rpc::{
     PlaybackRevision, RpcReply, RpcRequest, RpcResponse, ServerInstance,
@@ -31,10 +27,7 @@ use spoolframe_protocol::{
     MediaReadReply, PlaybackHandle, PlaybackPlan, Selection,
 };
 use spoolframe_protocol::{
-    AuthMethod, DeviceInfo, DeviceSignInRequest, Error, Event, FinishPasskeySignIn, Hello,
-    InviteLookupOutcome, LoginPassword, LookupInvite, PasskeyInfo, PinProof, PinState, PlexLink,
-    PlexSyncSummary, PortableSignIn, RedeemInvite, RedeemPortableInvite, Reply, Request, Response,
-    ServerInfo, SessionId, SessionInfo, TrustedProfile, UserSummary, WhoAmIReply, is_app_rp_id,
+    AuthMethod, Error, Event, Hello, PinProof, Reply, Request, Response, ServerInfo, SessionId,
 };
 use spoolframe_types::{ArtworkId, MediaId, MediaKind, SubtitleFormat};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -44,10 +37,9 @@ use crate::admission::{Peer, SIGN_OUT_DRAIN};
 use crate::announce::ServerName;
 use crate::announce::Told;
 use crate::artwork::{Artwork, ArtworkError};
-use crate::auth::{self, Approval, LoginError, RECENT_SIGN_IN, SessionToken, UnlockError};
+use crate::auth::{LoginError, UnlockError};
 use crate::connected::ConnectedDevice;
 use crate::connections::{Connections, RemotePlace};
-use crate::device_sign_in::{self, ClaimError, Grant, Outcome, Waiting};
 use crate::encode::job::JobError;
 use crate::encode::{Conversion, ConversionSource};
 use crate::events::{Addresses, EventStreams};
@@ -57,30 +49,26 @@ use crate::playback::{
     Changed, CopyUse, FileId, FirstSegment, Holder, KeyframesFrom, Opened, Playback, Playbacks,
     Restart, RestartTimes, Sidecar, Source, StartTimes, Using,
 };
-use crate::plex_accounts::Link;
 use crate::principal::Who;
 use crate::reads::{
     RangeOf, converted_range, direct_range, subtitle_segment_of, use_playback_checked,
 };
 use crate::reads::{conversion_error, end_for_software, playback_refusal, read_text};
 use crate::refusals::{self, Channel, Kind};
-use crate::remote_sessions::Reach;
+use crate::remote_sessions::{Reach, RemoteAsk};
 use crate::services::{PlaybackUrls, Services};
-use crate::store::passkeys::{PasskeyError, PasskeyRecord};
-use crate::store::pins::PinError;
-use crate::store::sessions::{SessionBinding, SessionUser, SignedInWith};
-use crate::store::trust::TrustError;
+use crate::store::passkeys::PasskeyError;
 use crate::subtitles::TextState;
 use crate::tracks::{self, TrackOverride};
 use crate::watch::WatchError;
 use crate::wire_errors::{catalog_error, download_error, internal};
 
 mod operations;
-use spoolframe_admin_api::PlexSyncRun;
 use spoolframe_protocol::{ConvertedVideo, Feature, Features};
 use spoolframe_services::body::{Body, Holds};
 use spoolframe_services::catalog_service::Searched;
 use spoolframe_services::context;
+use spoolframe_services::session::{self, SessionError};
 use spoolframe_types::Delivery;
 
 /// The regular features this server has: what it names, of those a
@@ -111,9 +99,6 @@ const REMOTE_ANSWER_GRACE: Duration = Duration::from_secs(30);
 /// The client protocol handler shared by every connection.
 #[derive(Debug, Clone)]
 pub(crate) struct ClientProtocol {
-    /// This server's endpoint id, which app passkey challenges are made
-    /// with (PX-10).
-    id: EndpointId,
     connections: Connections,
     services: Services,
     info: Arc<ServerInfo>,
@@ -125,12 +110,10 @@ pub(crate) struct ClientProtocol {
     instance: String,
     /// client/1's outcomes, held against the pools every protocol shares.
     operations: Arc<operations::ClientOperations>,
-    /// Tie challenges begun and not yet answered (P7-04).
-    ties: Arc<crate::ties::TieChallenges>,
-    /// Portable sign-ins begun and not yet finished (P7-06).
-    portable_sign_ins: Arc<crate::portable::SignInNonces>,
-    /// Pairing requests held for root terminals with no camera (P7-08).
-    pairing_relay: Arc<crate::pairing_relay::PairingRelay>,
+    /// What the session service keeps beside the services: this server
+    /// as a device meets it, and the ceremonies begun on it (ties,
+    /// portable sign-ins, pairing requests).
+    desk: Arc<session::Desk>,
     /// The HTTP playback port (PX-49), when it is on: what turns the
     /// `http-playback` experimental feature on.
     http_playback: Option<Arc<dyn PlaybackUrls>>,
@@ -845,6 +828,12 @@ impl ClientProtocol {
         http_playback: Option<Arc<dyn PlaybackUrls>>,
         budgets: crate::operations::Budgets,
     ) -> Self {
+        let desk = Arc::new(session::Desk::new(
+            endpoint.id(),
+            name.clone(),
+            told.clone(),
+            services.auth.store().clock(),
+        ));
         let addresses = Addresses {
             streams: EventStreams::default(),
             connections: connections.clone(),
@@ -871,15 +860,6 @@ impl ClientProtocol {
         tokio::spawn(crate::uplink::Uplink::keep_subnets(Arc::downgrade(
             &services.uplink,
         )));
-        let ties = Arc::new(crate::ties::TieChallenges::new(
-            services.auth.store().clock().clone(),
-        ));
-        let portable_sign_ins = Arc::new(crate::portable::SignInNonces::new(
-            services.auth.store().clock().clone(),
-        ));
-        let pairing_relay = Arc::new(crate::pairing_relay::PairingRelay::new(
-            services.auth.store().clock().clone(),
-        ));
         let users = crate::connection_users::ConnectionUsers::default();
         let playlist_listeners = crate::events::PlaylistListeners::new(users.clone());
         tokio::spawn(crate::events::tell_playlist_news(
@@ -977,7 +957,6 @@ impl ClientProtocol {
             );
         }));
         Self {
-            id: endpoint.id(),
             connections,
             services,
             info: Arc::new(info),
@@ -985,9 +964,7 @@ impl ClientProtocol {
             addresses,
             instance: uuid::Uuid::now_v7().to_string(),
             operations: Arc::new(operations::new(budgets)),
-            ties,
-            portable_sign_ins,
-            pairing_relay,
+            desk,
             http_playback,
             users,
             playlist_listeners,
@@ -1021,20 +998,22 @@ impl ClientProtocol {
 
     /// A request of `who`'s in `session`, checked, as services take it
     /// (RFC-016 §3.2): built once per request, after its session is
-    /// authenticated and its locks allow it.
+    /// authenticated and its locks allow it; `unlocked`, as that check
+    /// found its profile.
     fn caller(
         &self,
         connection: &Connection,
         state: &ConnectionState,
         hello: &Hello,
-        session: &SessionId,
-        who: &Who,
+        (session, who): (&SessionId, &Who),
+        unlocked: bool,
     ) -> context::Caller {
         context::Caller {
             who: who.clone(),
             session: session.clone(),
             device: connection.remote_id(),
             origin: connection.stable_id(),
+            unlocked,
             client: client_info(hello),
             negotiated: context::Negotiated {
                 federated: self.federation_for(hello, who).is_some(),
@@ -1045,6 +1024,29 @@ impl ClientProtocol {
             },
             hidden: Arc::new(self.services.sharing.hidden_from(&who.actor())),
         }
+    }
+
+    /// A device with no session yet, as the session service takes it
+    /// (RFC-016 §3.2): built only by the arms that call it.
+    fn stranger(
+        &self,
+        connection: &Connection,
+        state: &ConnectionState,
+        hello: &Hello,
+    ) -> context::Stranger {
+        context::Stranger {
+            device: connection.remote_id(),
+            // P6-03: the device's address, of the path as the planner
+            // reads it; none through a relay.
+            address: state.path().remote_ip(),
+            client: client_info(hello),
+            federated: self.federation_named(hello).is_some(),
+        }
+    }
+
+    /// The session service, with what this handler's desk keeps.
+    fn session(&self) -> session::SessionService<'_> {
+        self.services.session(&self.desk)
     }
 
     /// Federation, if the Hello named the experimental feature, whoever
@@ -1710,194 +1712,189 @@ impl ClientProtocol {
                 methods: self.info.auth_methods.clone(),
             }),
             Request::Ping => Ok(Reply::Pong),
-            Request::LoginPassword(login) => self.login_password(connection, login, hello).await,
+            Request::LoginPassword(login) => {
+                let stranger = self.stranger(connection, state, hello);
+                let signed = self.session().login_password(&stranger, &login).await;
+                self.logged_in(connection, signed).await
+            }
             Request::BeginDeviceSignIn { remember } => {
-                let started = self.services.auth.sign_ins().begin(Waiting {
-                    endpoint: connection.remote_id().to_string(),
-                    device_name: hello.device_name.clone(),
-                    client_name: hello.client_name.clone(),
-                    platform: hello.platform,
-                    requested_at: self.services.auth.store().now(),
-                    remember,
-                    // P6-03: the device's address, of the path as the
-                    // planner reads it; none through a relay.
-                    address: state.path().remote_ip(),
-                });
-                match started {
-                    Some(started) => Ok(Reply::DeviceSignInStarted {
-                        web_url: self
-                            .services
-                            .public_url
-                            .as_deref()
-                            .map(|origin| device_sign_in_web_link(origin, &started.code)),
+                let stranger = self.stranger(connection, state, hello);
+                self.session()
+                    .begin_device_sign_in(&stranger, remember)
+                    .await
+                    .map(|started| Reply::DeviceSignInStarted {
+                        web_url: started.web_url,
                         request: started.request,
                         code: started.code,
                         expires_in_ms: started.expires_in.as_millis() as u64,
-                    }),
-                    None => Err(Error::RateLimited {
-                        retry_after_ms: device_sign_in::LIFETIME.as_millis() as u64,
-                    }),
-                }
+                    })
+                    .map_err(session_error)
             }
             Request::AwaitDeviceSignIn { request } => {
-                let endpoint = connection.remote_id().to_string();
-                let outcome = self
-                    .services
-                    .auth
-                    .sign_ins()
-                    .wait(&request, &endpoint, device_sign_in::AWAIT)
-                    .await;
-                // A phone's offer is redeemed first, made now as its
-                // approval; the wait after finds it decided.
-                let offered = matches!(outcome, Outcome::Offered(_));
-                let outcome = match outcome {
-                    Outcome::Offered(redeeming) => {
-                        match self.services.auth.redeem_offer(&redeeming).await {
-                            Ok(Approval::SignedIn) => Ok(self
-                                .services
-                                .auth
-                                .sign_ins()
-                                .wait(&request, &endpoint, device_sign_in::AWAIT)
-                                .await),
-                            Ok(Approval::Expired) => Ok(Outcome::Expired),
-                            Err(e) => Err(internal(e)),
-                        }
+                let stranger = self.stranger(connection, state, hello);
+                match self
+                    .session()
+                    .await_device_sign_in(&stranger, &request)
+                    .await
+                {
+                    Ok(session::Awaited::Pending) => Ok(Reply::DeviceSignInPending),
+                    Ok(session::Awaited::SignedIn(signed)) => {
+                        self.logged_in(connection, Ok(signed)).await
                     }
-                    outcome => Ok(outcome),
-                };
-                match outcome {
-                    Err(e) => Err(e),
-                    Ok(Outcome::Approved(handover)) => {
-                        tracing::info!(
-                            %endpoint,
-                            remembered = handover.remembered,
-                            offered,
-                            "device signed in by approval"
-                        );
-                        Ok(self
-                            .logged_in(connection, handover.token, handover.remembered, false)
-                            .await)
-                    }
-                    // Another wait of this device's took the offer.
-                    Ok(Outcome::Offered(_) | Outcome::Pending) => Ok(Reply::DeviceSignInPending),
-                    Ok(Outcome::Denied) => Err(Error::DeviceSignInDenied),
-                    Ok(Outcome::Expired) => Err(Error::DeviceSignInExpired),
+                    Err(e) => Err(session_error(e)),
                 }
             }
             Request::BeginPasskeySignIn { username } => {
-                // Held per endpoint, and endpoints are free: strangers'
-                // beginnings share their sign-in budget (PX-10), drawn above.
-                let endpoint = connection.remote_id().to_string();
-                self.services
-                    .app_passkeys
-                    .begin_sign_in(
-                        self.store(),
-                        self.id.as_bytes(),
-                        &endpoint,
-                        username.as_deref(),
-                    )
+                let stranger = self.stranger(connection, state, hello);
+                self.session()
+                    .begin_passkey_sign_in(&stranger, username.as_deref())
                     .await
                     .map(Reply::PasskeySignInBegun)
-                    .map_err(sign_in_error)
+                    .map_err(session_error)
             }
-            Request::FinishPasskeySignIn { signed, remember } => match user_handle_given(&signed) {
-                Ok(()) => {
-                    self.finish_passkey_sign_in(connection, &signed, hello, remember)
-                        .await
-                }
-                Err(e) => Err(e),
-            },
+            Request::FinishPasskeySignIn { signed, remember } => {
+                let stranger = self.stranger(connection, state, hello);
+                let signed = self
+                    .session()
+                    .finish_passkey_sign_in(&stranger, &signed, remember)
+                    .await;
+                self.logged_in(connection, signed).await
+            }
             // P4-01. Neither draws on the strangers' sign-in budget: the
             // device's key is the proof, and nothing is guessed here.
             Request::TrustedProfiles => {
-                let endpoint = connection.remote_id().to_string();
-                let profiles = self
-                    .services
-                    .auth
-                    .trusted_profiles(&endpoint)
+                let stranger = self.stranger(connection, state, hello);
+                self.session()
+                    .trusted_profiles(&stranger)
                     .await
-                    .map_err(internal);
-                profiles.map(|profiles| Reply::TrustedProfiles {
-                    profiles: profiles
-                        .into_iter()
-                        .map(|p| TrustedProfile {
-                            user_id: format!("local:{}", p.user),
-                            username: p.username,
-                            display_name: p.display_name,
-                            pin_required: p.pin_required,
-                            pin_digits: p.pin_digits,
-                            auto_login: p.auto_login,
-                        })
-                        .collect(),
-                })
+                    .map(|profiles| Reply::TrustedProfiles { profiles })
+                    .map_err(session_error)
             }
             Request::ResumeProfile { user_id } => {
-                self.resume_profile(connection, &user_id, hello).await
+                let stranger = self.stranger(connection, state, hello);
+                let signed = self.session().resume_profile(&stranger, &user_id).await;
+                self.logged_in(connection, signed).await
             }
             // P7-06: a sign-in a stranger makes, on the same budget.
             Request::BeginPortableSignIn => {
-                let endpoint = connection.remote_id().to_string();
-                match self.portable_sign_ins.begin(&endpoint) {
-                    Some(nonce) => Ok(Reply::PortableSignInBegun {
+                let stranger = self.stranger(connection, state, hello);
+                self.session()
+                    .begin_portable_sign_in(&stranger)
+                    .await
+                    .map(|(nonce, lasts)| Reply::PortableSignInBegun {
                         nonce,
-                        expires_in_secs: crate::portable::SIGN_IN_NONCE_LIFETIME.as_secs(),
-                    }),
-                    None => Err(Error::RateLimited {
-                        retry_after_ms: crate::portable::SIGN_IN_NONCE_LIFETIME.as_millis() as u64,
-                    }),
-                }
+                        expires_in_secs: lasts.as_secs(),
+                    })
+                    .map_err(session_error)
             }
             Request::FinishPortableSignIn(sign_in) => {
-                self.portable_sign_in(connection, &sign_in, hello).await
+                let stranger = self.stranger(connection, state, hello);
+                let signed = self
+                    .session()
+                    .finish_portable_sign_in(&stranger, &sign_in)
+                    .await;
+                self.logged_in(connection, signed).await
             }
             // P7-05: a sign-in a stranger makes, on the same budget.
             Request::RedeemPortableInvite(redeem) => {
-                self.redeem_portable_invite(connection, &redeem, hello)
-                    .await
+                let stranger = self.stranger(connection, state, hello);
+                let signed = self
+                    .session()
+                    .redeem_portable_invite(&stranger, &redeem)
+                    .await;
+                self.logged_in(connection, signed).await
             }
             // P7-08: public data, on the strangers' budget.
-            Request::IdentityRecord { user } => self.identity_record(user).await,
-            Request::IdentityRecordByHandle { handle } => {
-                self.identity_record_by_handle(&handle).await
-            }
+            Request::IdentityRecord { user } => self
+                .session()
+                .identity_record(user)
+                .await
+                .map(Reply::IdentityRecord)
+                .map_err(session_error),
+            Request::IdentityRecordByHandle { handle } => self
+                .session()
+                .identity_record_by_handle(&handle)
+                .await
+                .map(Reply::IdentityRecord)
+                .map_err(session_error),
             // P7-08: pairing through this server, the code guessed only at
             // the strangers' rate. Collecting is the offering device's
             // own, every few seconds, and off the budget.
-            Request::OfferPairing(offer) => self
-                .pairing_relay
-                .offer(&connection.remote_id().to_string(), offer)
-                .map(|()| Reply::Done)
-                .map_err(relay_error),
+            Request::OfferPairing(offer) => {
+                let stranger = self.stranger(connection, state, hello);
+                self.session()
+                    .offer_pairing(&stranger, offer)
+                    .await
+                    .map(|()| Reply::Done)
+                    .map_err(session_error)
+            }
             Request::FetchPairing { code } => self
-                .pairing_relay
-                .fetch(&code)
+                .session()
+                .fetch_pairing(&code)
+                .await
                 .map(Reply::PairingOffered)
-                .map_err(relay_error),
+                .map_err(session_error),
             Request::AnswerPairing { code, answer } => self
-                .pairing_relay
-                .answer(&code, answer)
+                .session()
+                .answer_pairing(&code, answer)
+                .await
                 .map(|()| Reply::Done)
-                .map_err(relay_error),
-            Request::CollectPairing { code } => self
-                .pairing_relay
-                .collect(&connection.remote_id().to_string(), &code)
-                .map(|answer| Reply::PairingAnswered { answer })
-                .map_err(relay_error),
+                .map_err(session_error),
+            Request::CollectPairing { code } => {
+                let stranger = self.stranger(connection, state, hello);
+                self.session()
+                    .collect_pairing(&stranger, &code)
+                    .await
+                    .map(|answer| Reply::PairingAnswered { answer })
+                    .map_err(session_error)
+            }
             // P6-01: a sign-in a stranger makes, on the same budget.
-            Request::RedeemInvite(redeem) => self.redeem_invite(connection, &redeem, hello).await,
+            Request::RedeemInvite(redeem) => {
+                let stranger = self.stranger(connection, state, hello);
+                let signed = self.session().redeem_invite(&stranger, &redeem).await;
+                self.logged_in(connection, signed).await
+            }
             // An account with a passkey, on the same budget.
             Request::BeginInvitePasskey(begin) => {
-                self.begin_invite_passkey(connection, &begin).await
+                let stranger = self.stranger(connection, state, hello);
+                self.session()
+                    .begin_invite_passkey(&stranger, &begin)
+                    .await
+                    .map(Reply::PasskeyRegistrationBegun)
+                    .map_err(session_error)
             }
             Request::RedeemInviteWithPasskey(redeem) => {
-                self.redeem_invite_with_passkey(connection, &redeem, hello)
-                    .await
+                let stranger = self.stranger(connection, state, hello);
+                let signed = self
+                    .session()
+                    .redeem_invite_with_passkey(&stranger, &redeem)
+                    .await;
+                self.logged_in(connection, signed).await
             }
             // A guess at a code, as a redemption is, on the same budget.
-            Request::LookupInvite(lookup) => self.look_up_invite(connection, &lookup).await,
+            Request::LookupInvite(lookup) => {
+                let stranger = self.stranger(connection, state, hello);
+                self.session()
+                    .look_up_invite(&stranger, &lookup)
+                    .await
+                    .map(|outcome| Reply::InviteLookup { outcome })
+                    .map_err(session_error)
+            }
             // P8-04: a paired server's play token, on the same budget.
             Request::RedeemPlayToken(redeem) => {
-                self.redeem_play_token(connection, hello, &redeem).await
+                let stranger = self.stranger(connection, state, hello);
+                match self.session().redeem_play_token(&stranger, &redeem).await {
+                    Ok(redeemed) => {
+                        // The normal limits for its reads, but held to the
+                        // remote sessions' caps and budget as every
+                        // connection let in by a pair's session is (Z8-01),
+                        // never a session of this server's own; its
+                        // sign-ins stay on the strangers' budget.
+                        self.remote_signed_in(connection);
+                        Ok(Reply::PlayTokenRedeemed(redeemed))
+                    }
+                    Err(e) => Err(session_error(e)),
+                }
             }
             // Everything else needs a session that is live on this
             // endpoint. Each request names its own, so one connection can
@@ -1921,12 +1918,15 @@ impl ClientProtocol {
                         request,
                         Request::ChangePassword(_) | Request::Logout | Request::WhoAmI
                     );
+                    // The services see only whether the profile is
+                    // unlocked, as this check found it (RFC-016 §3.9).
+                    let unlocked = !state.locks.lock().locked(&session);
                     let allowed = if who.password_change_only() && !after_reset {
                         Err(Error::PasswordChangeRequired)
-                    } else if exempt || who.password_change_only() {
+                    } else if exempt || who.password_change_only() || unlocked {
                         Ok(())
                     } else {
-                        state.locks.lock().use_session(&session)
+                        Err(Error::ProfileLocked)
                     };
                     match allowed {
                         Ok(()) => {
@@ -1934,8 +1934,8 @@ impl ClientProtocol {
                                 connection,
                                 state,
                                 hello,
-                                session,
-                                who,
+                                (session, who),
+                                unlocked,
                                 request,
                                 wire.expected_revision,
                             )
@@ -1999,7 +1999,7 @@ impl ClientProtocol {
     }
 
     /// [`Self::authenticate`], a play token's session included: for the
-    /// requests `serve` holds such a session to ([`remote_allows`]). Whether
+    /// requests `serve` holds such a session to ([`remote_ask`]). Whether
     /// its device asks for the user's PIN is noted for the connection's
     /// locks.
     async fn authenticate_or_remote(
@@ -2399,8 +2399,17 @@ impl ClientProtocol {
                 // revision is checked again under the control lock after,
                 // so a subtitle changed meanwhile is never labelled with
                 // this revision.
+                // Unlocked: the check above let it in.
                 let reply = self
-                    .serve(connection, state, hello, session.clone(), who, read, None)
+                    .serve(
+                        connection,
+                        state,
+                        hello,
+                        (session.clone(), who),
+                        true,
+                        read,
+                        None,
+                    )
                     .await?;
                 let _control = self
                     .hold_revision(connection, &handle, &session, revision)
@@ -2497,7 +2506,7 @@ impl ClientProtocol {
             // reads none. Off the LAN it takes a place among the download
             // reads, apart from the plays' WAN streams.
             Who::Remote(remote) => {
-                if remote.scope != spoolframe_protocol::federation::TokenScope::Download {
+                if crate::remote_sessions::allows(remote, &RemoteAsk::ReadDownload).is_none() {
                     return Err(Error::Unauthenticated);
                 }
                 let status = self
@@ -2528,7 +2537,7 @@ impl ClientProtocol {
                 None
             }
         };
-        let caller = self.caller(connection, state, hello, &session, &who);
+        let caller = self.caller(connection, state, hello, (&session, &who), true);
         let read = self
             .services
             .download()
@@ -2560,7 +2569,8 @@ impl ClientProtocol {
             .authenticate_unrestricted(connection, state, Some(session))
             .await?;
         state.locks.lock().use_session(&session)?;
-        let caller = self.caller(connection, state, hello, &session, &who);
+        // Unlocked: the check just above let it in.
+        let caller = self.caller(connection, state, hello, (&session, &who), true);
         // Who may, and how large, checked; a turn taken before the picture
         // is read, held until it is kept: how many pictures are held at
         // once is bounded, however many streams carry them.
@@ -2616,7 +2626,8 @@ impl ClientProtocol {
             .authenticate_unrestricted(connection, state, Some(request.session.clone()))
             .await?;
         state.locks.lock().use_session(&session)?;
-        let caller = self.caller(connection, state, hello, &session, &who);
+        // Unlocked: the check just above let it in.
+        let caller = self.caller(connection, state, hello, (&session, &who), true);
         self.services
             .assets()
             .artwork(&caller, request)
@@ -3034,14 +3045,14 @@ impl ClientProtocol {
         connection: &Connection,
         state: &ConnectionState,
         hello: &spoolframe_protocol::Hello,
-        session: SessionId,
-        who: Who,
+        (session, who): (SessionId, Who),
+        unlocked: bool,
         request: Request,
         expected_revision: Option<u64>,
     ) -> Result<Reply, Error> {
         // What services take (RFC-016 §3.2), with the sources hidden from
         // its person.
-        let caller = self.caller(connection, state, hello, &session, &who);
+        let caller = self.caller(connection, state, hello, (&session, &who), unlocked);
         // RFC-007: an item the connection is told of when it changes in
         // Plex, once it was served: one refused (a library hidden from
         // its person) is not, or its changes would tell what it is.
@@ -3138,7 +3149,8 @@ impl ClientProtocol {
         // added later is held the same. A playback or download it holds
         // already is checked where each is served.
         if let Who::Remote(remote) = &who {
-            match crate::remote_sessions::allows(remote, &request) {
+            match remote_ask(&request).and_then(|ask| crate::remote_sessions::allows(remote, &ask))
+            {
                 None => return Err(Error::Unauthenticated),
                 // In the person's scope whatever the request: a catalog
                 // request's is entered only by its service.
@@ -3375,103 +3387,39 @@ impl ClientProtocol {
                     .use_playback_with(connection, &handle, &session, Using::Plays, |p| p.revision)
                     .await?,
             }),
-            Request::WhoAmI => {
-                let user = match &who {
-                    Who::Local(user) => user,
-                    // P7-06: no PIN, no lock, no tie; the id is the
-                    // name a device keeps their session by.
-                    // Refused before it got here (`remote_allows`).
-                    Who::Remote(_) => return Err(Error::Unauthenticated),
-                    Who::Portable(portable) => {
-                        // A portable user is never an admin: it may
-                        // always leave.
-                        return Ok(Reply::WhoAmI(WhoAmIReply {
-                            user: UserSummary {
-                                user_id: principal.to_string(),
-                                username: who.username(),
-                                display_name: portable.display_name.clone(),
-                                role: spoolframe_types::Role::Consumer,
-                                locked: false,
-                                pin: None,
-                                // A guest is no account: it has no ties,
-                                // and its identity is its user id.
-                                portable: Vec::new(),
-                            },
-                            can_leave: true,
-                        }));
+            Request::WhoAmI => self
+                .session()
+                .who_am_i(&caller)
+                .await
+                .map(|mut reply| {
+                    // The lock as it is once the account is read, as
+                    // before the service: not as it was at admission.
+                    if let Who::Local(_) = &who {
+                        reply.user.locked = state.locks.lock().locked(&session);
                     }
-                };
-                // Asked while locked too: a PIN pad sizes itself by it.
-                let pin = self.store().pin_info(user.user).await.map_err(internal)?;
-                let ties = self.store().ties_of(user.user).await.map_err(internal)?;
-                // PX-47: what `LeaveServer` would answer, by its own check,
-                // so an app greys out leaving for the last admin.
-                let can_leave = self.store().can_leave(user.user).await.map_err(internal)?;
-                Ok(Reply::WhoAmI(WhoAmIReply {
-                    user: UserSummary {
-                        user_id: format!("local:{}", user.user),
-                        username: user.username.clone(),
-                        display_name: user.display_name.clone(),
-                        role: user.role,
-                        locked: state.locks.lock().locked(&session),
-                        pin: pin.map(|p| PinState { digits: p.digits }),
-                        portable: ties
-                            .into_iter()
-                            .map(|tie| spoolframe_protocol::PortableTie {
-                                id: tie.portable,
-                                tied_at: tie.tied_at,
-                                last_used_at: tie.last_used_at,
-                            })
-                            .collect(),
-                    },
-                    can_leave,
-                }))
-            }
-            Request::BeginPasskeyRegistration => {
-                let user = local(&who)?;
-                // P3-03's rule, as for a passkey added in the web UI: a
-                // session left signed in on a device does not add one.
-                recently_signed_in(user, self.services.auth.store().now())?;
-                let account = self.account(user).await?;
-                self.services
-                    .app_passkeys
-                    .begin_registration(
-                        self.store(),
-                        self.id.as_bytes(),
-                        &SessionToken(session.0.clone()).hash(),
-                        &connection.remote_id().to_string(),
-                        &account,
-                        &self.name.get(),
-                    )
-                    .await
-                    .map(Reply::PasskeyRegistrationBegun)
-                    .map_err(ceremony_error)
-            }
-            Request::FinishPasskeyRegistration(made) => {
-                let user = local(&who)?;
-                let account = self.account(user).await?;
-                self.services
-                    .app_passkeys
-                    .finish_registration(
-                        self.store(),
-                        &SessionToken(session.0.clone()).hash(),
-                        &connection.remote_id().to_string(),
-                        &account,
-                        &made,
-                    )
-                    .await
-                    .map_err(ceremony_error)?;
-                Ok(Reply::Done)
-            }
+                    Reply::WhoAmI(reply)
+                })
+                .map_err(session_error),
+            Request::BeginPasskeyRegistration => self
+                .session()
+                .begin_passkey_registration(&caller)
+                .await
+                .map(Reply::PasskeyRegistrationBegun)
+                .map_err(session_error),
+            Request::FinishPasskeyRegistration(made) => self
+                .session()
+                .finish_passkey_registration(&caller, &made)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(session_error),
+            // The PIN is checked by the service; what it unlocks is this
+            // connection's, and only if no switch of profiles came between.
             Request::UnlockProfile { pin } => {
-                let user = local(&who)?;
                 let generation = state.locks.lock().generation;
-                let endpoint = connection.remote_id().to_string();
-                self.services
-                    .auth
-                    .check_pin(user.user, &endpoint, &pin)
+                self.session()
+                    .check_pin(&caller, &pin)
                     .await
-                    .map_err(pin_error)?;
+                    .map_err(session_error)?;
                 let mut locks = state.locks.lock();
                 if locks.generation != generation
                     || locks
@@ -3485,278 +3433,116 @@ impl ClientProtocol {
                 self.note_locks(connection, &locks);
                 Ok(Reply::Done)
             }
-            // Changing or removing the PIN needs a proof (the current PIN
-            // or the password), and the first PIN a recent sign-in, as the
-            // web UI's pinSet (A-14): an unlocked session left on a TV must
-            // not let whoever holds the remote take the PIN over, nor put
-            // one on the account its owner then has to prove to change.
-            // Where it is asked for needs only the session (a locked one
-            // never gets here, and a PIN is never a way to sign in).
-            Request::SetPin { pin, proof } => {
-                let user = local(&who)?;
-                let Some(digits) = auth::pin_digits(&pin) else {
-                    return Err(Error::InvalidInput {
-                        message: "a PIN is 4 to 8 digits".into(),
-                    });
-                };
-                match proof {
-                    Some(proof) => self.check_pin_proof(connection, user, proof).await?,
-                    None => {
-                        recently_signed_in(user, self.services.auth.store().now())?;
-                        if self
-                            .store()
-                            .pin_info(user.user)
-                            .await
-                            .map_err(internal)?
-                            .is_some()
-                        {
-                            return Err(Error::InvalidInput {
-                                message: "enter the current PIN or the password to change it"
-                                    .into(),
-                            });
-                        }
-                    }
-                }
-                let phc = auth::hash_pin(&pin).await.map_err(internal)?;
-                let told = self.services.auth.profile_ticket(user.user);
-                self.store()
-                    .set_pin(user.user, &phc, digits)
-                    .await
-                    .map_err(internal)?;
-                told.tell(crate::events::ProfileNews::PinChanged {
-                    user: user.user,
-                    required: true,
-                    device: None,
-                    except: Some(connection.stable_id()),
-                });
-                tracing::info!(user = %user.username, "PIN set");
-                Ok(Reply::Done)
-            }
-            Request::ClearPin { proof } => {
-                let user = local(&who)?;
-                self.check_pin_proof(connection, user, proof).await?;
-                let told = self.services.auth.profile_ticket(user.user);
-                self.store().clear_pin(user.user).await.map_err(internal)?;
-                told.tell(crate::events::ProfileNews::PinChanged {
-                    user: user.user,
-                    required: false,
-                    device: None,
-                    except: Some(connection.stable_id()),
-                });
-                tracing::info!(user = %user.username, "PIN cleared");
-                Ok(Reply::Done)
-            }
+            Request::SetPin { pin, proof } => self
+                .session()
+                .set_pin(&caller, &pin, proof)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(session_error),
+            Request::ClearPin { proof } => self
+                .session()
+                .clear_pin(&caller, proof)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(session_error),
             // The web UI's me.passkeys, me.passkeyRename and
             // me.passkeyRemove (P3-05), with the same store calls and so
-            // the same rules: only the user's own, the name's length, and
-            // the last way to sign in kept.
-            Request::ListPasskeys => {
-                let user = local(&who)?;
-                let passkeys = self
-                    .store()
-                    .list_passkeys(user.user)
-                    .await
-                    .map_err(internal)?
-                    .into_iter()
-                    .map(|p| passkey_info(p, self.services.app_passkeys.rp_id()))
-                    .collect();
-                Ok(Reply::Passkeys { passkeys })
-            }
-            Request::RenamePasskey { id, name } => {
-                let user = local(&who)?;
-                self.store()
-                    .rename_passkey(user.user, &id, &name)
-                    .await
-                    .map_err(|e| passkey_error(e, &id))?;
-                Ok(Reply::Done)
-            }
-            Request::RemovePasskey { id } => {
-                let user = local(&who)?;
-                // As the web UI asks: a device left signed in does not
-                // take a way to sign in away.
-                recently_signed_in(user, self.services.auth.store().now())?;
-                self.store()
-                    .remove_passkey(user.user, &id)
-                    .await
-                    .map_err(|e| passkey_error(e, &id))?;
-                tracing::info!(user = %user.user, "passkey removed by its user, in an app");
-                Ok(Reply::Done)
-            }
+            // the same rules.
+            Request::ListPasskeys => self
+                .session()
+                .list_passkeys(&caller)
+                .await
+                .map(|passkeys| Reply::Passkeys { passkeys })
+                .map_err(session_error),
+            Request::RenamePasskey { id, name } => self
+                .session()
+                .rename_passkey(&caller, &id, &name)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(session_error),
+            Request::RemovePasskey { id } => self
+                .session()
+                .remove_passkey(&caller, &id)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(session_error),
             // P3-07: the web UI's me.confirmPassword and me.confirmPasskey,
-            // for an app, counted under the same keys. The PIN is no proof
-            // here: it guards switching profiles on a shared device, and
-            // is weaker than a sign-in. A locked session never gets here.
-            Request::ConfirmPassword(confirm) => {
-                let user = local(&who)?;
-                self.confirm_password(connection, user, &confirm.password)
-                    .await?;
-                self.confirmed(&session, user, "password").await
-            }
-            Request::ChangePassword(change) => {
-                let user = local(&who)?;
-                self.change_password(connection, &session, user, &change)
-                    .await?;
-                Ok(Reply::Done)
-            }
-            Request::BeginConfirmPasskey => {
-                let user = local(&who)?;
-                let endpoint = connection.remote_id().to_string();
-                // Refused before a challenge is made that could only fail.
-                if let Some(retry_after) = self
-                    .services
-                    .auth
-                    .attempt_limited(&crate::passkeys::limit_key(user.user), Some(&endpoint))
-                {
-                    return Err(sign_in_error(SignInError::RateLimited { retry_after }));
-                }
-                let begun = self
-                    .services
-                    .app_passkeys
-                    .begin_confirm(
-                        self.store(),
-                        self.id.as_bytes(),
-                        &SessionToken(session.0.clone()).hash(),
-                        &endpoint,
-                        user.user,
-                    )
-                    .await
-                    .map_err(sign_in_error)?;
-                begun.map(Reply::PasskeySignInBegun).ok_or(Error::NotFound {
-                    what: "app passkey".into(),
-                })
-            }
-            Request::FinishConfirmPasskey(signed) => {
-                let user = local(&who)?;
-                user_handle_given(&signed)?;
-                let signer = self
-                    .services
-                    .app_passkeys
-                    .finish_confirm(
-                        &self.services.auth,
-                        &SessionToken(session.0.clone()).hash(),
-                        &connection.remote_id().to_string(),
-                        &signed,
-                    )
-                    .await
-                    .map_err(sign_in_error)?;
-                // The challenge listed only the user's own; this is the
-                // web UI's check too, in case that ever changes.
-                if signer.id != user.user {
-                    tracing::warn!(
-                        user = %user.user,
-                        passkey_of = %signer.id,
-                        "a passkey of another user's was offered as a confirmation"
-                    );
-                    return Err(Error::InvalidCredentials);
-                }
-                self.confirmed(&session, user, "app passkey").await
-            }
-            Request::ListDevices => {
-                let user = local(&who)?;
-                let this = connection.remote_id().to_string();
-                let devices = self
-                    .store()
-                    .user_devices(user.user)
-                    .await
-                    .map_err(internal)?
-                    .into_iter()
-                    .map(|d| DeviceInfo {
-                        this_device: d.endpoint_id == this,
-                        platform: d.platform(),
-                        endpoint_id: d.endpoint_id,
-                        name: d.name,
-                        last_seen_at: spoolframe_types::serde_time::unix_seconds::from_wire(
-                            d.last_seen_at,
-                        ),
-                        pin_required: d.pin_required,
-                        trusted: d.trusted,
-                        auto_login: d.auto_login,
-                    })
-                    .collect();
-                Ok(Reply::Devices { devices })
-            }
-            Request::GetPlexLink => {
-                // A portable user links no Plex account here (P7-06).
-                let Some(user) = who.local() else {
-                    return Ok(Reply::PlexLink { link: None });
-                };
-                let Some(accounts) = &self.services.plex_accounts else {
-                    return Ok(Reply::PlexLink { link: None });
-                };
-                let link = accounts.link(user.user).await.map_err(internal)?;
-                let sync = match (&self.services.plex_sync, &link) {
-                    (Some(sync), Some(_)) => sync.status(user.user),
-                    _ => (None, false),
-                };
-                Ok(Reply::PlexLink {
-                    link: plex_link(link, sync),
-                })
-            }
+            // for an app. The PIN is no proof here: it guards switching
+            // profiles on a shared device, and is weaker than a sign-in. A
+            // locked session never gets here.
+            Request::ConfirmPassword(confirm) => self
+                .session()
+                .confirm_password(&caller, &confirm.password)
+                .await
+                .map(|()| Reply::Confirmed)
+                .map_err(session_error),
+            Request::ChangePassword(change) => self
+                .session()
+                .change_password(&caller, &change)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(session_error),
+            Request::BeginConfirmPasskey => self
+                .session()
+                .begin_confirm_passkey(&caller)
+                .await
+                .map(Reply::PasskeySignInBegun)
+                .map_err(session_error),
+            Request::FinishConfirmPasskey(signed) => self
+                .session()
+                .finish_confirm_passkey(&caller, &signed)
+                .await
+                .map(|()| Reply::Confirmed)
+                .map_err(session_error),
+            Request::ListDevices => self
+                .session()
+                .list_devices(&caller)
+                .await
+                .map(|devices| Reply::Devices { devices })
+                .map_err(session_error),
+            Request::GetPlexLink => self
+                .session()
+                .plex_link(&caller)
+                .await
+                .map(|link| Reply::PlexLink { link })
+                .map_err(session_error),
             Request::SetPinRequired { device, required } => {
-                let user = local(&who)?;
-                if !required {
-                    recently_signed_in(user, self.services.auth.store().now())?;
-                }
                 let generation = state.locks.lock().generation;
-                let this = connection.remote_id().to_string();
-                let device = device.unwrap_or_else(|| this.clone());
-                let told = self.services.auth.profile_ticket(user.user);
-                self.store()
-                    .set_pin_required(user.user, &device, required)
-                    .await
-                    .map_err(|e| match e {
-                        PinError::NoPin => Error::InvalidInput {
-                            message: "set a PIN first".into(),
-                        },
-                        PinError::NoSuchDevice => Error::NotFound {
-                            what: format!("device {device}"),
-                        },
-                        PinError::Store(e) => internal(e),
-                    })?;
-                if required && device == this {
-                    // Who turns it on here is not locked out mid-use: this
-                    // connection stays unlocked; the next one asks.
-                    let mut locks = state.locks.lock();
-                    locks.learn(&session, true);
-                    if locks.generation == generation
-                        && locks
-                            .active
-                            .as_ref()
-                            .is_none_or(|active| active == &session.0)
-                    {
-                        locks.unlock(&session);
+                // Before the other connections are told, as it was before
+                // the service.
+                let kept_here = |this_device: bool| {
+                    if required && this_device {
+                        // Who turns it on here is not locked out mid-use:
+                        // this connection stays unlocked; the next one asks.
+                        let mut locks = state.locks.lock();
+                        locks.learn(&session, true);
+                        if locks.generation == generation
+                            && locks
+                                .active
+                                .as_ref()
+                                .is_none_or(|active| active == &session.0)
+                        {
+                            locks.unlock(&session);
+                        }
+                        self.note_locks(connection, &locks);
                     }
-                    self.note_locks(connection, &locks);
-                }
-                // That device's connections, but this one: it knows.
-                told.tell(crate::events::ProfileNews::PinChanged {
-                    user: user.user,
-                    required,
-                    device: Some(device.clone()),
-                    except: Some(connection.stable_id()),
-                });
-                tracing::info!(user = %user.username, %device, required, "PIN requirement changed");
+                };
+                self.session()
+                    .set_pin_required(&caller, device, required, kept_here)
+                    .await
+                    .map_err(session_error)?;
                 Ok(Reply::Done)
             }
             // Forgets the device for the user too (P4-01): signing out is
             // leaving it.
             Request::Logout => {
-                if let Who::Remote(_) = &who {
-                    // A paired server's play ends with its session (P8-04):
-                    // its connection carries the pair's other plays, and
-                    // keeps nothing of the session, so a connection kept
-                    // for many plays does not grow with them.
-                    self.services.auth.remote_sessions().end(&session.0);
-                    self.services.playbacks.end_session(&session);
-                    state.locks.lock().forget(&session);
-                    self.users.forget(&session.0);
-                    return Ok(Reply::LoggedOut);
-                }
-                self.services
-                    .auth
-                    .logout(&session.0)
+                self.session()
+                    .logout(&caller)
                     .await
-                    .map_err(internal)?;
+                    .map_err(session_error)?;
+                if let Who::Remote(_) = &who {
+                    state.locks.lock().forget(&session);
+                }
                 // Told of the user's playlists, downloads and likes no
                 // more, at once.
                 self.users.forget(&session.0);
@@ -3766,105 +3552,24 @@ impl ClientProtocol {
                 device,
                 trusted,
                 auto_login,
-            } => {
-                let user = local(&who)?;
-                let this = connection.remote_id().to_string();
-                let device = device.unwrap_or_else(|| this.clone());
-                let own = device == this;
-                // A client trusts only itself: another device is trusted
-                // from the web UI (P4-01).
-                if trusted && !own {
-                    return Err(Error::InvalidInput {
-                        message: "trust another device from the web UI".into(),
-                    });
-                }
-                // Trust, and auto-login (which turns the PIN off), are as
-                // strong as a sign-in: a session left signed in does not
-                // grant them, nor end another device's sessions. Stopping
-                // trust on this very device only takes away.
-                if trusted || !own {
-                    recently_signed_in(user, self.services.auth.store().now())?;
-                }
-                let revoked = self
-                    .store()
-                    .set_device_trust(user.user, &device, trusted, auto_login)
-                    .await
-                    .map_err(|e| match e {
-                        TrustError::NoSuchDevice => Error::NotFound {
-                            what: format!("device {device}"),
-                        },
-                        TrustError::AutoLoginUntrusted => Error::InvalidInput {
-                            message: "auto-login needs the device to be trusted".into(),
-                        },
-                        TrustError::Store(e) => internal(e),
-                    })?;
-                tracing::info!(
-                    user = %user.username,
-                    %device,
-                    trusted,
-                    auto_login,
-                    revoked,
-                    "device trust changed in an app"
-                );
-                Ok(Reply::Done)
-            }
-            Request::ForgetDevice { device } => {
-                let user = local(&who)?;
-                // This device leaves by signing out; deleting it here would
-                // end this session with no `LoggedOut` to say so.
-                if device == connection.remote_id().to_string() {
-                    return Err(Error::InvalidInput {
-                        message: "sign out to leave this device".into(),
-                    });
-                }
-                // It ends sessions elsewhere and takes away trust: a
-                // session left signed in does not (P4-03).
-                recently_signed_in(user, self.services.auth.store().now())?;
-                let told = self.services.auth.profile_ticket(user.user);
-                let deleted = self
-                    .store()
-                    .delete_device(user.user, &device)
-                    .await
-                    .map_err(|e| match e {
-                        PinError::NoSuchDevice => Error::NotFound {
-                            what: format!("device {device}"),
-                        },
-                        e @ (PinError::NoPin | PinError::Store(_)) => internal(e),
-                    })?;
-                told.tell(crate::events::ProfileNews::Removed {
-                    user: user.user,
-                    device: Some(device.clone()),
-                    except: None,
-                });
-                tracing::info!(
-                    user = %user.username,
-                    %device,
-                    deleted,
-                    "device deleted in an app"
-                );
-                Ok(Reply::Done)
-            }
-            Request::ListSessions => {
-                let user = local(&who)?;
-                let current = SessionToken(session.0).hash();
-                let sessions = self
-                    .services
-                    .auth
-                    .store()
-                    .list_sessions(user.user)
-                    .await
-                    .map_err(internal)?
-                    .into_iter()
-                    .map(|s| SessionInfo {
-                        current: s.token_hash == current,
-                        platform: s.platform(),
-                        device_name: s.device_name,
-                        created_at: s.created_at,
-                        last_used_at: s.last_used_at,
-                    })
-                    .collect();
-                Ok(Reply::Sessions { sessions })
-            }
+            } => self
+                .session()
+                .set_device_trust(&caller, device, trusted, auto_login)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(session_error),
+            Request::ForgetDevice { device } => self
+                .session()
+                .forget_device(&caller, &device)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(session_error),
+            Request::ListSessions => self
+                .session()
+                .list_sessions(&caller)
+                .await
+                .map(|sessions| Reply::Sessions { sessions })
+                .map_err(session_error),
             Request::Libraries => catalog_service
                 .libraries(&caller)
                 .await
@@ -5002,380 +4707,123 @@ impl ClientProtocol {
             }
             // Experimental (P8-04): a paired server's item, played from
             // there by the device when it reaches it.
-            Request::RemoteHints { id } => {
-                let federation = federation_required(federation, "remote_hints")?;
-                // Only for an item this server serves the user now.
-                catalog.item(&id).await.map_err(catalog_error)?;
-                let (peer, _) = federation.remote_peer(&id).await.map_err(assert_error)?;
-                Ok(Reply::RemoteHints(federation.remote_hints(&peer)))
-            }
-            // P8-07: a download token for this device, of one download.
-            Request::RemoteGrant {
-                id,
-                download: Some(download),
-            } => {
-                let federation = federation_required(federation, "remote_grant")?;
-                catalog.item(&id).await.map_err(catalog_error)?;
-                federation
-                    .grant_download(&who, &id, &download, connection.remote_id())
-                    .await
-                    .map(Reply::RemoteGranted)
-                    .map_err(proxy_error)
-            }
-            Request::RemoteGrant { id, download: None } => {
-                let federation = federation_required(federation, "remote_grant")?;
-                catalog.item(&id).await.map_err(catalog_error)?;
-                federation
-                    .grant_play(&who, &id, connection.remote_id())
-                    .await
-                    .map(Reply::RemoteGranted)
-                    .map_err(proxy_error)
-            }
+            Request::RemoteHints { id } => self
+                .session()
+                .remote_hints(&caller, &id)
+                .await
+                .map(Reply::RemoteHints)
+                .map_err(session_error),
+            // P8-07: with a download, a download token for this device, of
+            // that one download.
+            Request::RemoteGrant { id, download } => self
+                .session()
+                .remote_grant(&caller, &id, download.as_deref())
+                .await
+                .map(Reply::RemoteGranted)
+                .map_err(session_error),
             // Experimental (P8-01): only when this connection's Hello named
             // it and the server has it on; an admin's, as CreateInvite is.
-            Request::PairServer(pair) => {
-                let federation = federation_required(federation, "pair_server")?;
-                let user = admin(&who)?;
-                recently_signed_in(user, self.services.auth.store().now())?;
-                let peer = federation
-                    .redeem_link(&pair.link, &user.username)
-                    .await
-                    .map_err(pair_error)?;
-                Ok(Reply::ServerPaired {
-                    server: spoolframe_protocol::federation::PeerServer {
-                        fingerprint: spoolframe_protocol::fingerprint::of_hex(&peer.endpoint_id)
-                            .unwrap_or_default(),
-                        name: peer.display_name,
-                        server_id: peer.server_id,
-                        endpoint_id: peer.endpoint_id,
-                    },
-                })
-            }
+            Request::PairServer(pair) => self
+                .session()
+                .pair_server(&caller, &pair)
+                .await
+                .map(|server| Reply::ServerPaired { server })
+                .map_err(session_error),
             // Experimental (P8-03): as PairServer, which it follows in the
             // QR flow.
-            Request::ShareLibraries(share) => {
-                let federation = federation_required(federation, "share_libraries")?;
-                let user = admin(&who)?;
-                recently_signed_in(user, self.services.auth.store().now())?;
-                let share = share.within_bounds();
-                let peer = federation
-                    .live_peer_by_server_id(&share.server_id)
-                    .await
-                    .map_err(internal)?
-                    .ok_or_else(|| Error::NotFound {
-                        what: format!("paired server {}", share.server_id),
-                    })?;
-                let grants = federation
-                    .share(&peer.id, &share.libraries, &user.username)
-                    .await
-                    .map_err(share_error)?;
-                Ok(Reply::LibrariesShared {
-                    libraries: grants
-                        .into_iter()
-                        .filter_map(|g| g.library.parse().ok())
-                        .collect(),
-                })
-            }
-            Request::LookupDeviceSignIn { code } => {
-                let user = local(&who)?;
-                let (code, guess) = self.sign_in_code(connection, user, &code)?;
-                let waiting = self.services.auth.sign_ins().lookup(&code);
-                if waiting.is_some() {
-                    self.services.auth.guessed_right(guess);
-                }
-                match waiting {
-                    Some(waiting) => Ok(Reply::DeviceSignInRequest(DeviceSignInRequest {
-                        device_name: waiting.device_name,
-                        client_name: waiting.client_name,
-                        platform: waiting.platform,
-                        requested_at: spoolframe_types::serde_time::unix_seconds::from_wire(
-                            waiting.requested_at,
-                        ),
-                        remember: waiting.remember,
-                        requested_from: waiting.address.map(crate::device_sign_in::device_address),
-                    })),
-                    None => Err(wrong_sign_in_code()),
-                }
-            }
-            Request::ApproveDeviceSignIn { code, remember } => {
-                let user = local(&who)?;
-                recently_signed_in(user, self.services.auth.store().now())?;
-                let (code, guess) = self.sign_in_code(connection, user, &code)?;
-                let approver = connection.remote_id().to_string();
-                let claim = self.services.auth.sign_ins().claim(&code, Some(&approver));
-                if !matches!(claim, Err(ClaimError::Unknown)) {
-                    self.services.auth.guessed_right(guess);
-                }
-                let claim = match claim {
-                    Ok(claim) => claim,
-                    Err(ClaimError::Unknown) => return Err(wrong_sign_in_code()),
-                    Err(ClaimError::SameDevice) => {
-                        return Err(Error::InvalidInput {
-                            message: "approve this device's sign-in on another device".into(),
-                        });
-                    }
-                };
-                match self
-                    .services
-                    .auth
-                    .approve_device(user.user, &claim, remember, user.signed_in_with)
-                    .await
-                {
-                    Ok(Approval::SignedIn) => {
-                        tracing::info!(
-                            user = %user.username,
-                            device = %claim.endpoint,
-                            remembered = claim.remember && remember,
-                            "device sign-in approved"
-                        );
-                        Ok(Reply::Done)
-                    }
-                    // The right code, run out while it was approved: not
-                    // a guess, so not counted as one.
-                    Ok(Approval::Expired) => Err(Error::NotFound {
-                        what: "sign-in code".into(),
-                    }),
-                    Err(e) => Err(internal(e)),
-                }
-            }
+            Request::ShareLibraries(share) => self
+                .session()
+                .share_libraries(&caller, share)
+                .await
+                .map(|libraries| Reply::LibrariesShared { libraries })
+                .map_err(session_error),
+            Request::LookupDeviceSignIn { code } => self
+                .session()
+                .look_up_device_sign_in(&caller, &code)
+                .await
+                .map(Reply::DeviceSignInRequest)
+                .map_err(session_error),
+            Request::ApproveDeviceSignIn { code, remember } => self
+                .session()
+                .approve_device_sign_in(&caller, &code, remember)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(session_error),
             // As ApproveDeviceSignIn, for a TV the phone reached itself:
             // approved in advance, the session made when the TV redeems it.
             Request::OfferDeviceSignIn {
                 device,
-                mut device_name,
+                device_name,
                 platform,
                 remember,
-            } => {
-                let user = local(&who)?;
-                recently_signed_in(user, self.services.auth.store().now())?;
-                let device = device
-                    .parse::<EndpointId>()
-                    .map_err(|_| Error::InvalidInput {
-                        message: "device is not an endpoint id".into(),
-                    })?
-                    .to_string();
-                if device == connection.remote_id().to_string() {
-                    return Err(Error::InvalidInput {
-                        message: "sign this device in on another device".into(),
-                    });
-                }
-                spoolframe_protocol::cut(&mut device_name);
-                let auth = &self.services.auth;
-                let offered = auth.sign_ins().offer(
-                    Waiting {
-                        endpoint: device.clone(),
-                        device_name: Some(device_name).filter(|n| !n.is_empty()),
-                        client_name: String::new(),
-                        platform,
-                        requested_at: auth.store().now(),
-                        remember,
-                        address: None,
-                    },
-                    Grant {
-                        user: user.user,
-                        remember,
-                        signed_in_with: user.signed_in_with,
-                        offered_by: SessionToken(session.0.clone()).hash(),
-                    },
-                );
-                match offered {
-                    Some(request) => {
-                        tracing::info!(
-                            user = %user.username,
-                            %device,
-                            remember,
-                            "device sign-in offered"
-                        );
-                        Ok(Reply::DeviceSignInOffered {
-                            request,
-                            expires_in_ms: auth.sign_ins().lifetime().as_millis() as u64,
-                        })
-                    }
-                    None => Err(Error::RateLimited {
-                        retry_after_ms: device_sign_in::LIFETIME.as_millis() as u64,
-                    }),
-                }
-            }
-            Request::DenyDeviceSignIn { code } => {
-                let user = local(&who)?;
-                let (code, guess) = self.sign_in_code(connection, user, &code)?;
-                if self.services.auth.sign_ins().deny(&code) {
-                    self.services.auth.guessed_right(guess);
-                    tracing::info!(user = %user.username, "device sign-in denied");
-                    Ok(Reply::Done)
-                } else {
-                    Err(wrong_sign_in_code())
-                }
-            }
+            } => self
+                .session()
+                .offer_device_sign_in(&caller, &device, device_name, platform, remember)
+                .await
+                .map(|offered| Reply::DeviceSignInOffered {
+                    request: offered.request,
+                    expires_in_ms: offered.expires_in.as_millis() as u64,
+                })
+                .map_err(session_error),
+            Request::DenyDeviceSignIn { code } => self
+                .session()
+                .deny_device_sign_in(&caller, &code)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(session_error),
             // P7-04: each needs a recent sign-in, as every change to how
             // the account is reached does.
-            Request::TieBegin => {
-                let user = local(&who)?;
-                recently_signed_in(user, self.services.auth.store().now())?;
-                // A tied account ties more (P7-09): no refusal here.
-                let session = SessionToken(session.0.clone()).hash();
-                let (nonce, lasts) =
-                    self.ties
-                        .begin(&session, user.user)
-                        .map_err(|_| Error::RateLimited {
-                            retry_after_ms: crate::ties::TIE_CHALLENGE_LIFETIME.as_millis() as u64,
-                        })?;
-                Ok(Reply::TieChallenge {
-                    nonce,
-                    server: *self.id.as_bytes(),
-                    expires_in_secs: lasts.as_secs(),
+            Request::TieBegin => self
+                .session()
+                .tie_begin(&caller)
+                .await
+                .map(|begun| Reply::TieChallenge {
+                    nonce: begun.nonce,
+                    server: begun.server,
+                    expires_in_secs: begun.lasts.as_secs(),
                 })
-            }
+                .map_err(session_error),
             Request::TieFinish {
                 user: portable,
                 proof,
-            } => {
-                let user = local(&who)?;
-                recently_signed_in(user, self.services.auth.store().now())?;
-                self.tie(&session, user, portable, &proof).await
-            }
-            Request::Untie { user: portable } => {
-                let user = local(&who)?;
-                recently_signed_in(user, self.services.auth.store().now())?;
-                // Only this tie: the account's others, and its sessions,
-                // those opened with this identity's credential too, stay
-                // (P7-09: "the account's rows and sessions as they were").
-                if self
-                    .store()
-                    .untie(user.user, portable)
-                    .await
-                    .map_err(internal)?
-                {
-                    tracing::info!(
-                        user = %user.username,
-                        portable = %portable.fingerprint(),
-                        "portable identity untied by its user, in an app"
-                    );
-                    Ok(Reply::Done)
-                } else {
-                    Err(Error::NotFound {
-                        what: "portable identity tie".into(),
-                    })
-                }
-            }
-            // PX-47: a user leaves this server, after a recent sign-in.
-            Request::LeaveServer => {
-                let now = self.services.auth.store().now();
-                match &who {
-                    Who::Local(user) => {
-                        recently_signed_in(user, now)?;
-                        let told = self.services.auth.profile_ticket(user.user);
-                        let ended =
-                            self.store()
-                                .leave_local(user.user)
-                                .await
-                                .map_err(|e| match e {
-                                    crate::store::users::UserError::LastAdmin(_)
-                                    | crate::store::users::UserError::LastPasswordAdmin(_) => {
-                                        Error::LastAdmin
-                                    }
-                                    e => internal(e),
-                                })?;
-                        told.tell(crate::events::ProfileNews::Removed {
-                            user: user.user,
-                            device: None,
-                            except: Some(connection.stable_id()),
-                        });
-                        tracing::info!(
-                            user = %user.username,
-                            sessions_ended = ended,
-                            "user left the server, in an app; an admin can restore them"
-                        );
-                    }
-                    // Refused before it got here (`remote_allows`).
-                    Who::Remote(_) => return Err(Error::Unauthenticated),
-                    Who::Portable(portable) => {
-                        // Its credential, presented again, is a portable
-                        // user's recent sign-in: a session opened lately.
-                        if now - portable.authenticated_at > RECENT_SIGN_IN.as_secs() as i64 {
-                            return Err(Error::RecentSignInRequired);
-                        }
-                        self.store()
-                            .leave_portable(portable.user)
-                            .await
-                            .map_err(internal)?;
-                        tracing::info!(
-                            portable = %portable.user.fingerprint(),
-                            "portable user left the server, in an app: grant revoked, data deleted"
-                        );
-                    }
-                }
-                Ok(Reply::Done)
-            }
-            // PX-44: the web UI's invite pages, for an admin in an app.
-            // The role first, so a consumer is told `AdminRequired`, not
-            // asked to confirm; then the same recent confirmation the web
-            // UI's `recent_admin` asks for creating and revoking.
-            Request::CreateInvite(create) => {
-                let user = admin(&who)?;
-                recently_signed_in(user, self.services.auth.store().now())?;
-                let origin = crate::store::invites::InviteOrigin::Device {
-                    endpoint_id: connection.remote_id().to_string(),
-                    name: hello.device_name.clone(),
-                    platform: hello.platform,
-                };
-                let request = crate::invites::InviteRequest {
-                    kind: create.kind.try_into().map_err(|()| Error::InvalidInput {
-                        message: "use create-user, portable-account or federation".into(),
-                    })?,
-                    note: create.note.as_deref(),
-                    uses: create.uses,
-                    expires_secs: create.expires_in_secs,
-                    role: create.role,
-                };
-                // P8-01: a `federation` one only for a client that named
-                // the experimental feature, on a server that has it on.
-                let created = crate::invites::create(
-                    self.store(),
-                    request,
-                    &user.username,
-                    &origin,
-                    federation.is_some(),
-                )
+            } => self
+                .session()
+                .tie_finish(&caller, portable, &proof)
                 .await
-                .map_err(create_invite_error)?;
-                let server = crate::invites::server_link(
-                    self.id.to_string(),
-                    self.name.get(),
-                    Some(self.addresses.told.clone()),
-                )
-                .await;
-                let invite = created.invite(server);
-                Ok(Reply::InviteCreated(InviteCreated {
-                    code: created.code.shown(),
-                    link: invite.link(),
-                    share_link: invite.share_link(),
-                    invite: invite_summary(created.record),
-                }))
-            }
-            Request::ListInvites => {
-                admin(&who)?;
-                let invites = self.store().live_invites().await.map_err(internal)?;
-                Ok(Reply::Invites {
-                    invites: invites.into_iter().map(invite_summary).collect(),
-                })
-            }
-            Request::RevokeInvite { id } => {
-                let user = admin(&who)?;
-                recently_signed_in(user, self.services.auth.store().now())?;
-                match self.store().revoke_invite(&id).await {
-                    Ok(()) => {
-                        tracing::info!(%id, by = %user.username, "invite revoked, in an app");
-                        Ok(Reply::Done)
-                    }
-                    Err(crate::store::invites::InviteError::NoSuchInvite(_)) => {
-                        Err(Error::NotFound {
-                            what: "live invite".into(),
-                        })
-                    }
-                    Err(e) => Err(internal(e)),
-                }
-            }
+                .map(|()| Reply::Done)
+                .map_err(session_error),
+            Request::Untie { user: portable } => self
+                .session()
+                .untie(&caller, portable)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(session_error),
+            // PX-47: a user leaves this server, after a recent sign-in.
+            Request::LeaveServer => self
+                .session()
+                .leave_server(&caller)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(session_error),
+            // PX-44: the web UI's invite pages, for an admin in an app.
+            Request::CreateInvite(create) => self
+                .session()
+                .create_invite(&caller, &create)
+                .await
+                .map(Reply::InviteCreated)
+                .map_err(session_error),
+            Request::ListInvites => self
+                .session()
+                .list_invites(&caller)
+                .await
+                .map(|invites| Reply::Invites { invites })
+                .map_err(session_error),
+            Request::RevokeInvite { id } => self
+                .session()
+                .revoke_invite(&caller, &id)
+                .await
+                .map(|()| Reply::Done)
+                .map_err(session_error),
             // P8-07: a paired server's item is planned and made there, for
             // this device; this server keeps the record.
             Request::DownloadOptions { id, device } => download
@@ -5489,864 +4937,6 @@ impl ClientProtocol {
             return Ok(());
         }
         self.services.auth.stranger_attempt().map_err(rate_limited)
-    }
-
-    /// A password login from this connection's endpoint. The session is
-    /// bound to that endpoint (P1-12 checks it on every request), and the
-    /// endpoint is the source the failure limit counts.
-    async fn login_password(
-        &self,
-        connection: &Connection,
-        login: LoginPassword,
-        hello: &Hello,
-    ) -> Result<Reply, Error> {
-        let endpoint_id = connection.remote_id().to_string();
-        let binding = endpoint_binding(&endpoint_id, hello);
-        match self
-            .services
-            .auth
-            .login_password(
-                &login.username,
-                &login.password,
-                binding,
-                Some(&endpoint_id),
-                login.remember,
-            )
-            .await
-        {
-            Ok(done) => {
-                tracing::info!(
-                    endpoint = %endpoint_id,
-                    user = ?done.user,
-                    remembered = done.remembered,
-                    password_change_required = done.password_change_required,
-                    "logged in"
-                );
-                Ok(self
-                    .logged_in(
-                        connection,
-                        done.token,
-                        done.remembered,
-                        done.password_change_required,
-                    )
-                    .await)
-            }
-            Err(e) => Err(login_error(e)),
-        }
-    }
-
-    /// Make an account with an invite (P6-01) from this connection's
-    /// endpoint, and a session bound to it, as [`Self::login_password`]
-    /// opens: the endpoint is also what its wrong codes are counted as.
-    async fn redeem_invite(
-        &self,
-        connection: &Connection,
-        redeem: &RedeemInvite,
-        hello: &Hello,
-    ) -> Result<Reply, Error> {
-        let endpoint_id = connection.remote_id().to_string();
-        let (user, role) = crate::invites::redeem(&self.services.auth, &endpoint_id, redeem)
-            .await
-            .map_err(redeem_error)?;
-        let binding = endpoint_binding(&endpoint_id, hello);
-        let token = self
-            .services
-            .auth
-            // The redemption chose the account's password.
-            .open_session(user, &binding, Some(SignedInWith::Password))
-            .await
-            .map_err(internal)?;
-        tracing::info!(
-            endpoint = %endpoint_id,
-            %user,
-            %role,
-            "an account was made with an invite"
-        );
-        Ok(self.logged_in(connection, token, false, false).await)
-    }
-
-    /// Begin making an account with an invite and an app passkey
-    /// (feature `spoolframe:october-2026`) on this connection's
-    /// endpoint: the code and username checked as a redemption checks
-    /// them, then the ceremony.
-    async fn begin_invite_passkey(
-        &self,
-        connection: &Connection,
-        begin: &spoolframe_protocol::BeginInvitePasskey,
-    ) -> Result<Reply, Error> {
-        let endpoint_id = connection.remote_id().to_string();
-        let (hash, username) =
-            crate::invites::begin_with_passkey(&self.services.auth, &endpoint_id, begin)
-                .await
-                .map_err(redeem_error)?;
-        self.services
-            .app_passkeys
-            .begin_invite_registration(
-                self.id.as_bytes(),
-                &endpoint_id,
-                hash,
-                username,
-                begin.display_name.clone(),
-                &self.name.get(),
-            )
-            .map(Reply::PasskeyRegistrationBegun)
-            .map_err(sign_in_error)
-    }
-
-    /// Make the account this connection's endpoint began with an invite
-    /// and a passkey, and sign it in: a session bound to the endpoint, as
-    /// [`Self::redeem_invite`] opens. The invite is checked again first,
-    /// so one revoked, expired or used up meanwhile says so.
-    async fn redeem_invite_with_passkey(
-        &self,
-        connection: &Connection,
-        redeem: &spoolframe_protocol::RedeemInviteWithPasskey,
-        hello: &Hello,
-    ) -> Result<Reply, Error> {
-        let endpoint_id = connection.remote_id().to_string();
-        let auth = &self.services.auth;
-        let hash = crate::invites::usable_code(
-            auth,
-            &endpoint_id,
-            &redeem.code,
-            crate::store::invites::InviteKind::CreateUser,
-        )
-        .await
-        .map_err(redeem_error)?;
-        let made = self
-            .services
-            .app_passkeys
-            .finish_invite_registration(&endpoint_id, &hash, &redeem.finish)
-            .map_err(ceremony_error)?;
-        let (user, role) = crate::invites::redeem_with_passkey(auth.store(), &made)
-            .await
-            .map_err(redeem_error)?;
-        let binding = endpoint_binding(&endpoint_id, hello);
-        let token = auth
-            .open_session(user, &binding, Some(SignedInWith::Passkey))
-            .await
-            .map_err(internal)?;
-        let remembered = auth
-            .remembered(&token, &binding, user, redeem.remember)
-            .await
-            .map_err(internal)?;
-        tracing::info!(
-            endpoint = %endpoint_id,
-            %user,
-            %role,
-            remembered,
-            "an account was made with an invite and an app passkey"
-        );
-        Ok(self.logged_in(connection, token, remembered, false).await)
-    }
-
-    /// What invite code `lookup` is, from this connection's endpoint: the
-    /// endpoint its wrong codes are counted as, with its redemptions'.
-    async fn look_up_invite(
-        &self,
-        connection: &Connection,
-        lookup: &LookupInvite,
-    ) -> Result<Reply, Error> {
-        let endpoint_id = connection.remote_id().to_string();
-        let found = crate::invites::look_up(&self.services.auth, &endpoint_id, &lookup.code)
-            .await
-            .map_err(redeem_error)?;
-        let key = spoolframe_protocol::fingerprint::fingerprint(self.id.as_bytes());
-        Ok(Reply::InviteLookup {
-            outcome: lookup_outcome(found, key),
-        })
-    }
-
-    /// Redeem a paired server's play token from this connection's endpoint
-    /// (P8-04): a session for its one item. A wrong token is counted as a
-    /// stranger's wrong guess, by endpoint, beside the strangers' budget it
-    /// was drawn from; every failure is told as `Unauthenticated`.
-    async fn redeem_play_token(
-        &self,
-        connection: &Connection,
-        hello: &Hello,
-        redeem: &spoolframe_protocol::federation::RedeemPlayToken,
-    ) -> Result<Reply, Error> {
-        let federation = federation_required(self.federation_named(hello), "redeem_play_token")?;
-        let endpoint_id = connection.remote_id().to_string();
-        let guess = self
-            .services
-            .auth
-            .guess(
-                format!("play-token@{endpoint_id}"),
-                Some(endpoint_id.clone()),
-            )
-            .map_err(rate_limited)?;
-        match federation
-            .redeem_play_token(&redeem.token, &endpoint_id)
-            .await
-        {
-            Ok((session, user)) => {
-                self.services.auth.guessed_right(guess);
-                // The normal limits for its reads, but held to the remote
-                // sessions' caps and budget as every connection let in by
-                // a pair's session is (Z8-01), never a session of this
-                // server's own; its sign-ins stay on the strangers' budget.
-                self.remote_signed_in(connection);
-                Ok(Reply::PlayTokenRedeemed(
-                    spoolframe_protocol::federation::PlayTokenRedeemed {
-                        session: SessionId(session.0),
-                        item: user.item,
-                        scope: user.scope,
-                    },
-                ))
-            }
-            Err(crate::federation::PlayTokenError::Invalid) => Err(Error::Unauthenticated),
-            // The token is the endpoint's own, and works when it can.
-            Err(crate::federation::PlayTokenError::Unavailable) => {
-                self.services.auth.guessed_right(guess);
-                Err(Error::Unavailable {
-                    message: "the item cannot be looked up now".into(),
-                })
-            }
-            Err(crate::federation::PlayTokenError::Busy) => {
-                self.services.auth.guessed_right(guess);
-                Err(Error::Unavailable {
-                    message: "as many of the paired server's plays are open as may be".into(),
-                })
-            }
-            Err(crate::federation::PlayTokenError::Store(e)) => Err(internal(e)),
-        }
-    }
-
-    /// A sign-in with an app passkey (P3-19) from this connection's
-    /// endpoint: a session bound to it, as [`Self::login_password`] opens.
-    async fn finish_passkey_sign_in(
-        &self,
-        connection: &Connection,
-        signed: &FinishPasskeySignIn,
-        hello: &Hello,
-        remember: bool,
-    ) -> Result<Reply, Error> {
-        let endpoint_id = connection.remote_id().to_string();
-        let user = self
-            .services
-            .app_passkeys
-            .finish_sign_in(&self.services.auth, &endpoint_id, signed)
-            .await
-            .map_err(sign_in_error)?;
-        let binding = endpoint_binding(&endpoint_id, hello);
-        let token = self
-            .services
-            .auth
-            .open_session(user.id, &binding, Some(SignedInWith::Passkey))
-            .await
-            .map_err(internal)?;
-        let remembered = self
-            .services
-            .auth
-            .remembered(&token, &binding, user.id, remember)
-            .await
-            .map_err(internal)?;
-        tracing::info!(
-            endpoint = %endpoint_id,
-            user = %user.id,
-            remembered,
-            "logged in with an app passkey"
-        );
-        Ok(self.logged_in(connection, token, remembered, false).await)
-    }
-
-    /// A portable sign-in's guess, on its endpoint's own failure count: a
-    /// sign-in and an invite redemption share it.
-    fn portable_guess(&self, endpoint_id: &str) -> Result<crate::auth::Guess, Error> {
-        self.services
-            .auth
-            .guess(
-                format!("portable@{endpoint_id}"),
-                Some(endpoint_id.to_owned()),
-            )
-            .map_err(rate_limited)
-    }
-
-    /// A sign-in with a portable user's device credential (P7-06, §58)
-    /// from this connection's endpoint: the credential and its device's
-    /// proof over the nonce this endpoint began, then the session
-    /// [`Self::open_portable`] resolves.
-    ///
-    /// Counted as a wrong guess before anything is checked, and taken back
-    /// only once a session is open (A-13): no grant here is as wrong as a
-    /// forged credential. Every refusal is `InvalidCredentials`; why is
-    /// logged here.
-    async fn portable_sign_in(
-        &self,
-        connection: &Connection,
-        sign_in: &PortableSignIn,
-        hello: &Hello,
-    ) -> Result<Reply, Error> {
-        let endpoint_id = connection.remote_id().to_string();
-        let auth = &self.services.auth;
-        let guess = self.portable_guess(&endpoint_id)?;
-        let credential = self.check_portable(&endpoint_id, sign_in).await?;
-        // Kept only for someone this server knows: a stranger's states
-        // would fill its disk.
-        if self.known_here(credential.user).await? {
-            self.keep_states(&credential, &sign_in.states).await?;
-        }
-        let reply = self.open_portable(connection, &credential, hello).await?;
-        auth.guessed_right(guess);
-        Ok(reply)
-    }
-
-    /// Redeem a `portable-account` invite (P7-05) as the portable user
-    /// its sign-in proves, then sign them in as [`Self::portable_sign_in`]
-    /// does. The credential is checked first, and counted as a wrong
-    /// guess until it holds; the code is counted as `RedeemInvite` counts
-    /// it. An identity tied to an account here needs no grant: it signs
-    /// in as the account, and the invite keeps its use.
-    async fn redeem_portable_invite(
-        &self,
-        connection: &Connection,
-        redeem: &RedeemPortableInvite,
-        hello: &Hello,
-    ) -> Result<Reply, Error> {
-        let endpoint_id = connection.remote_id().to_string();
-        let auth = &self.services.auth;
-        let guess = self.portable_guess(&endpoint_id)?;
-        let credential = self.check_portable(&endpoint_id, &redeem.sign_in).await?;
-        let user = credential.user;
-        // The credential held: whatever the code makes of it, it was no
-        // guess at one.
-        auth.guessed_right(guess);
-        let tied = self
-            .store()
-            .tied_account(user)
-            .await
-            .map_err(internal)?
-            .is_some();
-        // Access it had already: tied to an account, or granted before.
-        let mut already_granted = tied;
-        if !tied {
-            let redeemed = crate::invites::redeem_portable(
-                auth,
-                &endpoint_id,
-                &redeem.code,
-                user,
-                redeem.sign_in.display_name.as_deref(),
-            )
-            .await
-            .map_err(redeem_error)?;
-            tracing::info!(
-                endpoint = %endpoint_id,
-                portable = %user.fingerprint(),
-                granted = matches!(redeemed, crate::store::invites::PortableRedeemed::Granted),
-                "a portable identity redeemed an invite"
-            );
-            already_granted = matches!(
-                redeemed,
-                crate::store::invites::PortableRedeemed::AlreadyGranted
-            );
-        }
-        // Known here now: its states are worth keeping.
-        self.keep_states(&credential, &redeem.sign_in.states)
-            .await?;
-        let mut reply = self.open_portable(connection, &credential, hello).await?;
-        if let Reply::LoggedIn {
-            already_granted: said,
-            ..
-        } = &mut reply
-        {
-            *said = already_granted;
-        }
-        Ok(reply)
-    }
-
-    /// The credential `sign_in` proves from `endpoint_id`, with the nonce
-    /// that endpoint began, used up whatever follows. Its own signature
-    /// and dates first; then the device's proof; then whether any state
-    /// it carries (its identity's, verified, held in memory only) or any
-    /// seen here revokes its key. Nothing is written: [`Self::keep_states`]
-    /// keeps the states once the identity is known here.
-    async fn check_portable(
-        &self,
-        endpoint_id: &str,
-        sign_in: &PortableSignIn,
-    ) -> Result<spoolframe_protocol::portable::UserDeviceCredential, Error> {
-        let credential = &sign_in.credential;
-        let refused = |why: &dyn std::fmt::Display| {
-            tracing::debug!(
-                endpoint = %endpoint_id,
-                portable = %credential.user.fingerprint(),
-                %why,
-                "a portable sign-in did not hold"
-            );
-            Error::InvalidCredentials
-        };
-        let Some(nonce) = self.portable_sign_ins.take(endpoint_id) else {
-            return Err(refused(&"no sign-in begun, or it is over"));
-        };
-        if sign_in.states.len() > spoolframe_protocol::messages::MAX_SIGN_IN_STATES {
-            return Err(refused(&"too many identity states"));
-        }
-        let now = self.store().clock().unix_secs();
-        credential.verify(now).map_err(|e| refused(&e))?;
-        for state in &sign_in.states {
-            if state.user != credential.user {
-                return Err(refused(&"an identity state of another identity"));
-            }
-            state.verify().map_err(|e| refused(&e))?;
-            let revokes = state.revoked.iter().any(|entry| {
-                entry.key == credential.device_key
-                    && !spoolframe_protocol::portable::revocation_lapsed(entry.revoked_at, now)
-            });
-            if revokes {
-                return Err(refused(&"a state it carries revokes its key"));
-            }
-        }
-        match crate::portable::check_presentation(
-            self.store(),
-            credential,
-            &sign_in.states,
-            self.id.as_bytes(),
-            &nonce,
-            &sign_in.proof,
-            now,
-        )
-        .await
-        {
-            Ok(_) => Ok(credential.clone()),
-            Err(crate::portable::PresentationError::Store(e)) => Err(internal(e)),
-            Err(e) => Err(refused(&e)),
-        }
-    }
-
-    /// What this server keeps of `user` (P7-08): its genesis and newest
-    /// state, for a device recovering it. Only an identity known here has
-    /// one kept; any other is `NotFound`, the same whether or not a stray
-    /// row exists.
-    async fn identity_record(
-        &self,
-        user: spoolframe_protocol::PortableUserId,
-    ) -> Result<Reply, Error> {
-        if !self.known_here(user).await? {
-            return Err(Error::NotFound {
-                what: "portable identity".into(),
-            });
-        }
-        let store = self.store();
-        Ok(Reply::IdentityRecord(
-            spoolframe_protocol::portable::IdentityRecord {
-                user,
-                genesis: store.identity_genesis(user).await.map_err(internal)?,
-                state: store.identity_state(user).await.map_err(internal)?,
-            },
-        ))
-    }
-
-    /// What this server keeps of the identity whose genesis handle is
-    /// `handle` (P7-08), as [`Self::identity_record`]: the handle a
-    /// security key gives back, for a fresh install with nothing else. A
-    /// genesis kept here with that handle names the identity; else, for a
-    /// key added to a phrase identity, the handle is the identity's id
-    /// (a phrase identity keeps no genesis here). Either way only an
-    /// identity known here answers, and a miss is `NotFound`.
-    async fn identity_record_by_handle(
-        &self,
-        handle: &[u8; spoolframe_protocol::portable::HANDLE_LEN],
-    ) -> Result<Reply, Error> {
-        let store = self.store();
-        let user = match store.identity_by_handle(handle).await.map_err(internal)? {
-            Some(user) => user,
-            None => {
-                let user =
-                    spoolframe_protocol::PortableUserId::from_bytes(*handle).map_err(|e| {
-                        Error::InvalidInput {
-                            message: e.to_string(),
-                        }
-                    })?;
-                if store
-                    .identity_genesis(user)
-                    .await
-                    .map_err(internal)?
-                    .is_some()
-                {
-                    // A key identity whose id happens to be this handle:
-                    // not the identity the handle names.
-                    return Err(Error::NotFound {
-                        what: "portable identity".into(),
-                    });
-                }
-                user
-            }
-        };
-        self.identity_record(user).await
-    }
-
-    /// Whether `user` is someone this server knows: tied to an account
-    /// here, or with a live grant.
-    async fn known_here(&self, user: spoolframe_protocol::PortableUserId) -> Result<bool, Error> {
-        let store = self.store();
-        Ok(store.tied_account(user).await.map_err(internal)?.is_some()
-            || store.grant_of(user).await.map_err(internal)?.is_some())
-    }
-
-    /// Take in `states`, already checked by [`Self::check_portable`]: a
-    /// revocation one brings ends the sessions of the key it names (§48).
-    async fn keep_states(
-        &self,
-        credential: &spoolframe_protocol::portable::UserDeviceCredential,
-        states: &[spoolframe_protocol::portable::PortableIdentityState],
-    ) -> Result<(), Error> {
-        let now = self.store().clock().unix_secs();
-        // The genesis first (P7-08): a key identity's states are checked
-        // against its roots.
-        if let Some(genesis) = credential.genesis.as_deref() {
-            match self.store().accept_genesis(genesis, now).await {
-                Ok(_) => {}
-                Err(crate::store::portable::IdentityStateError::Store(e)) => {
-                    return Err(internal(e));
-                }
-                Err(e) => tracing::debug!(error = %e, "a genesis not kept"),
-            }
-        }
-        for state in states {
-            match self.store().accept_identity_state(state, now).await {
-                Ok(_) => {}
-                Err(crate::store::portable::IdentityStateError::Store(e)) => {
-                    return Err(internal(e));
-                }
-                // Checked before: only a revision past the database's
-                // range gets here, and the sign-in stands without it.
-                Err(e) => tracing::debug!(error = %e, "an identity state not kept"),
-            }
-        }
-        Ok(())
-    }
-
-    /// A session for the portable user `credential` names on this
-    /// connection's endpoint, local-first (§58): the account tied to them
-    /// here if there is one (and it is not disabled), else their own if
-    /// they have a live grant here, else `InvalidCredentials`. Either ends
-    /// when the credential does, or its key is revoked; the account's
-    /// counts as signed in long ago.
-    async fn open_portable(
-        &self,
-        connection: &Connection,
-        credential: &spoolframe_protocol::portable::UserDeviceCredential,
-        hello: &Hello,
-    ) -> Result<Reply, Error> {
-        let endpoint_id = connection.remote_id().to_string();
-        let store = self.store();
-        let user = credential.user;
-        let binding_of = crate::store::grants::CredentialBinding::of(credential);
-        let local = store.tied_account(user).await.map_err(internal)?;
-        let token = if let Some(local) = local {
-            let account = store.user_by_id(local).await.map_err(internal)?;
-            if account.is_none_or(|a| a.disabled_at.is_some()) {
-                tracing::debug!(
-                    endpoint = %endpoint_id,
-                    portable = %user.fingerprint(),
-                    "a portable sign-in for a disabled account"
-                );
-                return Err(Error::InvalidCredentials);
-            }
-            let binding = endpoint_binding(&endpoint_id, hello);
-            let token = self
-                .services
-                .auth
-                .open_credential_session(local, &binding, &binding_of)
-                .await
-                .map_err(internal)?;
-            tracing::info!(
-                endpoint = %endpoint_id,
-                user = %local,
-                portable = %user.fingerprint(),
-                "logged in with a tied portable credential"
-            );
-            // P7-09: the tie's last use, which the account's list of ties
-            // shows. The session stands without it.
-            if let Err(e) = store.tie_used(local, user).await {
-                tracing::warn!(error = %e, "a tie's last use not kept");
-            }
-            token
-        } else if store.grant_of(user).await.map_err(internal)?.is_some() {
-            let token = self
-                .services
-                .auth
-                .open_portable_session(
-                    &binding_of,
-                    &endpoint_id,
-                    hello.device_name.as_deref(),
-                    hello.platform,
-                )
-                .await
-                .map_err(internal)?;
-            tracing::info!(
-                endpoint = %endpoint_id,
-                portable = %user.fingerprint(),
-                "a portable user signed in"
-            );
-            token
-        } else {
-            tracing::debug!(
-                endpoint = %endpoint_id,
-                portable = %user.fingerprint(),
-                "a portable sign-in with neither a tie nor a grant here"
-            );
-            return Err(Error::InvalidCredentials);
-        };
-        if local.is_some() {
-            self.signed_in(connection, &token.0).await;
-        } else {
-            self.guest_signed_in(connection);
-        }
-        Ok(Reply::LoggedIn {
-            session: SessionId(token.0),
-            remembered: false,
-            password_change_required: false,
-            already_granted: false,
-        })
-    }
-
-    /// A trusted device's resume of `user_id` (P4-01): a session bound to
-    /// this connection's endpoint, as a sign-in opens, or
-    /// `Unauthenticated` for every reason it is not trusted for them.
-    async fn resume_profile(
-        &self,
-        connection: &Connection,
-        user_id: &str,
-        hello: &Hello,
-    ) -> Result<Reply, Error> {
-        let endpoint_id = connection.remote_id().to_string();
-        let Some(user) = user_id
-            .strip_prefix("local:")
-            .and_then(|id| id.parse::<crate::store::users::LocalUserId>().ok())
-        else {
-            return Err(Error::Unauthenticated);
-        };
-        let binding = endpoint_binding(&endpoint_id, hello);
-        match self.services.auth.resume(user, &binding).await {
-            Ok(Some(token)) => {
-                tracing::info!(endpoint = %endpoint_id, user = %user, "resumed on a trusted device");
-                Ok(self.logged_in(connection, token, true, false).await)
-            }
-            Ok(None) => {
-                tracing::info!(endpoint = %endpoint_id, user = %user, "a resume was refused");
-                Err(Error::Unauthenticated)
-            }
-            Err(e) => Err(internal(e)),
-        }
-    }
-
-    /// Tie `user`'s account to `portable` (P7-04), with `proof` over the
-    /// challenge `session` began. The challenge is used up first, whatever
-    /// follows: a proof gets one try.
-    async fn tie(
-        &self,
-        session: &SessionId,
-        user: &SessionUser,
-        portable: spoolframe_protocol::PortableUserId,
-        proof: &spoolframe_protocol::TieProof,
-    ) -> Result<Reply, Error> {
-        let Some(nonce) = self
-            .ties
-            .take(&SessionToken(session.0.clone()).hash(), user.user)
-        else {
-            return Err(Error::TieChallengeExpired);
-        };
-        let now = self.store().clock().unix_secs();
-        if let Err(e) = crate::ties::check_tie(
-            self.store(),
-            proof,
-            portable,
-            self.id.as_bytes(),
-            &nonce,
-            &user.username,
-            now,
-        )
-        .await
-        {
-            if let crate::ties::TieCheckError::Store(e) = e {
-                return Err(internal(e));
-            }
-            // The refusal itself is logged as every one is; why, here.
-            tracing::debug!(
-                user = %user.username,
-                portable = %portable.fingerprint(),
-                error = %e,
-                "a tie proof did not hold"
-            );
-            return Err(Error::InvalidCredentials);
-        }
-        let tied = self
-            .store()
-            .tie(user.user, portable, proof.kind())
-            .await
-            .map_err(|e| match e {
-                crate::store::ties::TieError::PortableIdTaken => Error::PortableIdTaken,
-                crate::store::ties::TieError::Store(e) => internal(e),
-            })?;
-        // Known here now: a key identity's genesis is kept (P7-08).
-        if let Some(genesis) = proof.genesis()
-            && let Err(e) = self.store().accept_genesis(genesis, now).await
-        {
-            tracing::warn!(error = %e, "a tied identity's genesis not kept");
-        }
-        match tied {
-            crate::store::ties::Tied::New => tracing::info!(
-                user = %user.username,
-                portable = %portable.fingerprint(),
-                proof = proof.kind(),
-                "portable identity tied, in an app"
-            ),
-            // P7-09: tied here already, a no-op; not a second tie line.
-            crate::store::ties::Tied::Already => tracing::debug!(
-                user = %user.username,
-                portable = %portable.fingerprint(),
-                "portable identity tied again, in an app: nothing changed"
-            ),
-        }
-        Ok(Reply::Done)
-    }
-
-    /// `session`'s user proved who they are again, `how`: it counts as
-    /// signed in now ([`RECENT_SIGN_IN`]). Only this session.
-    async fn confirmed(
-        &self,
-        session: &SessionId,
-        user: &SessionUser,
-        how: &str,
-    ) -> Result<Reply, Error> {
-        self.store()
-            .confirm_session(&SessionToken(session.0.clone()).hash())
-            .await
-            .map_err(internal)?;
-        tracing::info!(user = %user.username, how, "confirmed it is them, in an app");
-        Ok(Reply::Confirmed)
-    }
-
-    /// The account of `user`, a session's.
-    async fn account(&self, user: &SessionUser) -> Result<crate::store::users::UserRecord, Error> {
-        self.store()
-            .user_by_id(user.user)
-            .await
-            .map_err(internal)?
-            .ok_or(Error::Unauthenticated)
-    }
-
-    /// `proof` that `user` may change or remove their PIN. The PIN is
-    /// checked as at the lock screen and counted with it, but unlocks
-    /// nothing (the lock stays as it is); the password as at sign-in.
-    async fn check_pin_proof(
-        &self,
-        connection: &Connection,
-        user: &SessionUser,
-        proof: PinProof,
-    ) -> Result<(), Error> {
-        match proof {
-            PinProof::Pin { pin } => {
-                let endpoint = connection.remote_id().to_string();
-                self.services
-                    .auth
-                    .check_pin(user.user, &endpoint, &pin)
-                    .await
-                    .map_err(pin_error)
-            }
-            PinProof::Password { password } => {
-                self.confirm_password(connection, user, &password).await
-            }
-        }
-    }
-
-    /// `password` is `user`'s account password, checked and limited as a
-    /// sign-in from this connection's endpoint is: a wrong one is a failed
-    /// login for their username from here, and nothing else (no session
-    /// is revoked, no PIN counted). A user with no password (passkeys or
-    /// SSO only) gets `NoPassword` before anything is counted: their
-    /// session already says who they are, so that tells no one anything.
-    async fn confirm_password(
-        &self,
-        connection: &Connection,
-        user: &SessionUser,
-        password: &str,
-    ) -> Result<(), Error> {
-        let account = self.account(user).await?;
-        if !account.has_password {
-            return Err(Error::NoPassword);
-        }
-        let endpoint = connection.remote_id().to_string();
-        let checked = self
-            .services
-            .auth
-            .check_password(&account.username, password, Some(&endpoint))
-            .await
-            .map_err(login_error)?;
-        // The username is the session user's own; a rename between the two
-        // lookups is not a way to pass with another user's password.
-        if checked.id != user.user {
-            return Err(Error::InvalidCredentials);
-        }
-        Ok(())
-    }
-
-    /// Change `user`'s password from `change.current_password` (checked
-    /// as a sign-in checks it, so a one-time one works here) to
-    /// `change.new_password`. Every other session of theirs ends; this
-    /// one may do anything again if a one-time password opened it.
-    async fn change_password(
-        &self,
-        connection: &Connection,
-        session: &SessionId,
-        user: &SessionUser,
-        change: &spoolframe_protocol::ChangePassword,
-    ) -> Result<(), Error> {
-        self.confirm_password(connection, user, &change.current_password)
-            .await?;
-        if change.new_password == change.current_password {
-            return Err(Error::InvalidInput {
-                message: "choose a password other than the current one".into(),
-            });
-        }
-        let phc = auth::hash_password(&change.new_password)
-            .await
-            .map_err(|e| match e {
-                auth::PasswordError::TooShort => Error::InvalidInput {
-                    message: e.to_string(),
-                },
-                auth::PasswordError::Hash(_) => internal(e),
-            })?;
-        let revoked = self
-            .store()
-            .set_password(
-                &user.username,
-                &phc,
-                Some(&SessionToken(session.0.clone()).hash()),
-            )
-            .await
-            .map_err(internal)?;
-        tracing::info!(
-            username = %user.username,
-            revoked,
-            after_reset = user.password_change_only,
-            "password changed by its user on a device"
-        );
-        Ok(())
-    }
-
-    /// `typed` as a device sign-in code and the guess it is, if `user` on
-    /// this endpoint may try one now. Codes are short, so guessing them is
-    /// limited as passwords are: the guess is counted as wrong before it
-    /// is checked (A-13), and only [`crate::auth::Auth::guessed_right`]
-    /// takes it back. A malformed code is a wrong one.
-    fn sign_in_code(
-        &self,
-        connection: &Connection,
-        user: &SessionUser,
-        typed: &str,
-    ) -> Result<(String, crate::auth::Guess), Error> {
-        let (what, from) = sign_in_code_keys(connection, user);
-        let guess = self
-            .services
-            .auth
-            .guess(what, Some(from))
-            .map_err(rate_limited)?;
-        let code = device_sign_in_code(typed).ok_or_else(wrong_sign_in_code)?;
-        Ok((code, guess))
     }
 
     /// A device's last connection closed: end its playbacks, and their
@@ -7327,22 +5917,26 @@ impl ClientProtocol {
             .map_err(media_error)
     }
 
-    /// A sign-in done: the connection told it is signed in, and the reply
-    /// that hands the device its session.
+    /// A sign-in's answer: done, the connection told it is signed in (as
+    /// an account's, or a portable guest's), and the reply that hands the
+    /// device its session; else its refusal.
     async fn logged_in(
         &self,
         connection: &Connection,
-        token: SessionToken,
-        remembered: bool,
-        password_change_required: bool,
-    ) -> Reply {
-        self.signed_in(connection, &token.0).await;
-        Reply::LoggedIn {
-            session: SessionId(token.0),
-            remembered,
-            password_change_required,
-            already_granted: false,
+        signed: Result<session::SignedIn, SessionError>,
+    ) -> Result<Reply, Error> {
+        let signed = signed.map_err(session_error)?;
+        if signed.guest {
+            self.guest_signed_in(connection);
+        } else {
+            self.signed_in(connection, &signed.token.0).await;
         }
+        Ok(Reply::LoggedIn {
+            session: SessionId(signed.token.0),
+            remembered: signed.remembered,
+            password_change_required: signed.password_change_required,
+            already_granted: signed.already_granted,
+        })
     }
 
     /// `connection`'s device signed in: each of its connections gets the
@@ -7890,32 +6484,6 @@ async fn delivered(send: &SendStream) {
     let _ = tokio::time::timeout(SIGN_OUT_DRAIN, send.stopped()).await;
 }
 
-/// A user's Plex link and their last sync run, as a client sees them: what
-/// My profile shows (`Link::shown`), and never the token.
-fn plex_link(
-    link: Option<Link>,
-    (last_run, syncing): (Option<PlexSyncRun>, bool),
-) -> Option<PlexLink> {
-    let shown = link?.shown();
-    Some(PlexLink {
-        username: shown.username,
-        email: shown.email,
-        by_config: shown.by_config,
-        linked_at: shown
-            .linked_at
-            .map(spoolframe_types::serde_time::unix_seconds::from_wire),
-        last_sync: last_run.map(|run| PlexSyncSummary {
-            at: run.at,
-            libraries: run.libraries,
-            pulled: run.pulled,
-            pushed: run.pushed,
-            skipped: run.skipped,
-            failed: run.failed,
-        }),
-        syncing,
-    })
-}
-
 /// An RPC request's frame, read as the request it is: once for each
 /// request answered (review 2026-10-12).
 fn decode_request(bytes: &[u8]) -> Result<RpcRequest, codec::CodecError> {
@@ -8092,21 +6660,6 @@ fn downloads_offered(
     spoolframe_services::download::offered(hello.platform).map_err(download_service_error)
 }
 
-/// Federation (P8-01) for `request`, if this server has it on and the
-/// connection's Hello named it ([`ClientProtocol::federation_for`]); else
-/// `Unsupported`, saying which.
-fn federation_required<'f>(
-    federation: Option<&'f Arc<crate::federation::Federation>>,
-    request: &str,
-) -> Result<&'f Arc<crate::federation::Federation>, Error> {
-    federation.ok_or_else(|| Error::Unsupported {
-        request: format!(
-            "{request} without {}",
-            spoolframe_protocol::experimental::FEDERATION
-        ),
-    })
-}
-
 fn no_such_download() -> Error {
     Error::NotFound {
         what: "download".into(),
@@ -8217,21 +6770,6 @@ fn unrestricted(session: SessionId, who: Who) -> Result<(SessionId, Who), Error>
     Ok((session, who))
 }
 
-/// The session's local account, for a request only an account here can
-/// make; a portable user's session (P7-06) has none.
-fn local(who: &Who) -> Result<&SessionUser, Error> {
-    who.local().ok_or(Error::NotForPortableUsers)
-}
-
-/// The session's local user, if an admin (PX-44).
-fn admin(who: &Who) -> Result<&SessionUser, Error> {
-    let user = local(who)?;
-    if user.role != spoolframe_types::Role::Admin {
-        return Err(Error::AdminRequired);
-    }
-    Ok(user)
-}
-
 fn create_invite_error(e: crate::invites::CreateError) -> Error {
     use crate::invites::CreateError;
     use crate::store::invites::InviteError;
@@ -8264,106 +6802,6 @@ fn abandonable(request: &Request) -> bool {
     )
 }
 
-/// What a lookup found, for the client; a `federation` invite's with
-/// `fingerprint`, this server's key's (P8-01).
-fn lookup_outcome(
-    found: crate::store::invites::InviteLookup,
-    fingerprint: String,
-) -> InviteLookupOutcome {
-    use crate::store::invites::InviteLookup as Found;
-    match found {
-        Found::NoMatch => InviteLookupOutcome::NoMatch,
-        Found::Revoked => InviteLookupOutcome::Revoked,
-        Found::Expired { at } => InviteLookupOutcome::Expired { at },
-        Found::Exhausted => InviteLookupOutcome::Used,
-        Found::Usable {
-            kind,
-            role,
-            expires_at,
-            inviter,
-        } => InviteLookupOutcome::Valid {
-            kind: kind.into(),
-            role,
-            expires_at,
-            inviter,
-            fingerprint: kind.pairs_server().then_some(fingerprint),
-        },
-    }
-}
-
-/// An invite as the apps list it (PX-44): who made it by their display
-/// name, and where.
-fn invite_summary(record: crate::store::invites::InviteRecord) -> InviteSummary {
-    use crate::store::invites::InviteOrigin as Origin;
-    use spoolframe_protocol::invite_admin::InviteOrigin;
-    let created_from = match record.origin {
-        Origin::Web => InviteOrigin::WebAdmin,
-        Origin::Cli => InviteOrigin::Cli,
-        Origin::Device {
-            endpoint_id,
-            name,
-            platform,
-        } => InviteOrigin::Device {
-            endpoint_id,
-            name,
-            platform,
-        },
-    };
-    // The CLI signs in as no one: its invites say so in `created_by`.
-    let created_by = match created_from {
-        InviteOrigin::Cli => InviteCreator {
-            username: None,
-            display_name: record.created_by,
-        },
-        _ => InviteCreator {
-            display_name: record
-                .created_by_display_name
-                .unwrap_or_else(|| record.created_by.clone()),
-            username: Some(record.created_by),
-        },
-    };
-    InviteSummary {
-        id: record.id,
-        kind: record.kind.into(),
-        note: record.note,
-        role: record.role,
-        uses: record.uses,
-        uses_left: record.uses_left,
-        expires_at: record.expires_at,
-        created_at: record.created_at,
-        created_by,
-        created_from,
-    }
-}
-
-/// P3-03's rule for what adds or takes away a way to sign in: `user`'s
-/// session proved who they are within [`RECENT_SIGN_IN`].
-fn recently_signed_in(user: &SessionUser, now: i64) -> Result<(), Error> {
-    let age = now - user.authenticated_at;
-    if age > RECENT_SIGN_IN.as_secs() as i64 {
-        return Err(Error::RecentSignInRequired);
-    }
-    Ok(())
-}
-
-/// A stored passkey as the apps see it. Only an app passkey made for this
-/// server's relying party, `app_rp_id`, signs in in an app (PX-14): one
-/// made for the relying party every server once shared is an app's that
-/// does not. A web UI's is listed so its user sees every way they sign in.
-fn passkey_info(p: PasskeyRecord, app_rp_id: &str) -> PasskeyInfo {
-    PasskeyInfo {
-        app: is_app_rp_id(&p.rp_id),
-        usable_here: p.rp_id == app_rp_id,
-        id: p.credential_id,
-        name: p.name,
-        created_at: spoolframe_types::serde_time::unix_seconds::from_wire(p.created_at),
-        last_used_at: p
-            .last_used_at
-            .map(spoolframe_types::serde_time::unix_seconds::from_wire),
-        rp_id: p.rp_id,
-    }
-}
-
 /// A passkey not renamed or removed, for the client.
 fn passkey_error(e: PasskeyError, id: &str) -> Error {
     match e {
@@ -8388,19 +6826,6 @@ fn sign_in_error(e: SignInError) -> Error {
     }
 }
 
-/// `InvalidInput` for a user handle of no bytes: no handle is `None`
-/// (P3-19), and the SDK sends it so. Refused before the ceremony, so it
-/// uses up no challenge and counts as no failed sign-in: it is a client's
-/// bug, not a guess.
-fn user_handle_given(signed: &FinishPasskeySignIn) -> Result<(), Error> {
-    if signed.user_handle.as_ref().is_some_and(Vec::is_empty) {
-        return Err(Error::InvalidInput {
-            message: "a passkey with no user handle sends none, not empty bytes".into(),
-        });
-    }
-    Ok(())
-}
-
 /// An app passkey that was not kept, for the client.
 fn ceremony_error(e: CeremonyError) -> Error {
     match e {
@@ -8415,16 +6840,6 @@ fn ceremony_error(e: CeremonyError) -> Error {
         }
         CeremonyError::Passkey(e) => internal(e),
         CeremonyError::Unavailable(e) | CeremonyError::Internal(e) => internal(e),
-    }
-}
-
-/// The session binding of a sign-in on this endpoint, as its Hello names
-/// the device.
-fn endpoint_binding(endpoint_id: &str, hello: &Hello) -> SessionBinding {
-    SessionBinding::Endpoint {
-        endpoint_id: endpoint_id.to_owned(),
-        device_name: hello.device_name.clone(),
-        platform: hello.platform,
     }
 }
 
@@ -8807,22 +7222,6 @@ fn watch_error(e: WatchError) -> Error {
     }
 }
 
-/// The answer for a code that is not pending.
-fn wrong_sign_in_code() -> Error {
-    Error::NotFound {
-        what: "sign-in code".into(),
-    }
-}
-
-/// The failure limit's keys for device sign-in codes tried by `user` on
-/// this connection's endpoint: apart from passwords and PINs.
-fn sign_in_code_keys(connection: &Connection, user: &SessionUser) -> (String, String) {
-    (
-        format!("devcode:{}", user.user),
-        format!("devcode@{}", connection.remote_id()),
-    )
-}
-
 /// The auth methods this server offers.
 pub(crate) fn auth_methods() -> Vec<AuthMethod> {
     vec![AuthMethod::Password, AuthMethod::DeviceApproval]
@@ -8949,6 +7348,75 @@ fn download_service_error(e: spoolframe_services::download::DownloadError) -> Er
         DownloadError::Store(e) => internal(e),
         DownloadError::Read(e) => e,
     }
+}
+
+/// A session's or a stranger's request refused or failed, on the wire:
+/// each as the arm that served it before the service answered it.
+fn session_error(e: SessionError) -> Error {
+    match e {
+        SessionError::Unauthenticated => Error::Unauthenticated,
+        SessionError::InvalidCredentials => Error::InvalidCredentials,
+        SessionError::Invalid(message) => Error::InvalidInput { message },
+        SessionError::NotFound(what) => Error::NotFound { what },
+        SessionError::Unsupported(request) => Error::Unsupported { request },
+        SessionError::Unavailable(message) => Error::Unavailable { message },
+        SessionError::RateLimited(wait) => rate_limited(wait),
+        SessionError::NotForPortableUsers => Error::NotForPortableUsers,
+        SessionError::AdminRequired => Error::AdminRequired,
+        SessionError::RecentSignInRequired => Error::RecentSignInRequired,
+        SessionError::NoPassword => Error::NoPassword,
+        SessionError::LastAdmin => Error::LastAdmin,
+        SessionError::PortableIdTaken => Error::PortableIdTaken,
+        SessionError::TieChallengeExpired => Error::TieChallengeExpired,
+        SessionError::DeviceSignInDenied => Error::DeviceSignInDenied,
+        SessionError::DeviceSignInExpired => Error::DeviceSignInExpired,
+        SessionError::Pin(e) => pin_error(e),
+        SessionError::Login(e) => login_error(e),
+        SessionError::SignIn(e) => sign_in_error(e),
+        SessionError::Ceremony(e) => ceremony_error(e),
+        SessionError::Passkey { error, id } => passkey_error(error, &id),
+        SessionError::Redeem(e) => redeem_error(e),
+        SessionError::Relay(e) => relay_error(e),
+        SessionError::CreateInvite(e) => create_invite_error(e),
+        SessionError::Pair(e) => pair_error(e),
+        SessionError::Assert(e) => assert_error(e),
+        SessionError::Share(e) => share_error(e),
+        SessionError::Proxy(e) => proxy_error(e),
+        SessionError::Catalog(e) => catalog_error(e),
+        SessionError::Store(e) => internal(e),
+        SessionError::Internal(e) => internal(e),
+    }
+}
+
+/// What a paired server's token's session asks with `request`, as
+/// client/1 names it (RFC-016 §3.4): `None` for every request such a
+/// session may not make, refused as `Unauthenticated`, so one the
+/// protocol adds later is refused until it is listed here.
+#[doc(hidden)]
+pub fn remote_ask(request: &Request) -> Option<RemoteAsk<'_>> {
+    Some(match request {
+        Request::StartPlayback { id, .. } => RemoteAsk::Start(id),
+        Request::SyncSubtitle { id, .. }
+        | Request::UseOriginalSubtitleTiming { id, .. }
+        | Request::SetSubtitleOffset { id, .. } => RemoteAsk::SubtitleTiming(id),
+        Request::UpdatePlaybackProgress { .. }
+        | Request::ChangeSubtitle { .. }
+        | Request::ChangeAudio { .. }
+        | Request::ChangeQuality { .. }
+        | Request::SeekPlayback { .. }
+        | Request::StopPlayback { .. }
+        | Request::PlaybackProgressSequence { .. }
+        | Request::PlaybackRevision { .. }
+        | Request::GetManifest { .. }
+        | Request::ReadSubtitle { .. }
+        | Request::ReadSubtitleSegment { .. } => RemoteAsk::Playback,
+        Request::DownloadOptions { id, .. } => RemoteAsk::DownloadOptions(id),
+        Request::PrepareDownload { id, .. } => RemoteAsk::PrepareDownload(id),
+        Request::DownloadStatus { .. } => RemoteAsk::DownloadStatus,
+        Request::CancelDownload { .. } => RemoteAsk::CancelDownload,
+        Request::Logout => RemoteAsk::Logout,
+        _ => return None,
+    })
 }
 
 /// A catalog request refused or failed, on the wire: each as the arm
@@ -9560,8 +8028,6 @@ mod tests {
             assert!(!hung_up(&reason), "{reason}");
         }
     }
-    use crate::plex_accounts::AccountLink;
-
     /// C-13: shutdown notices went to clients one at a time, each given
     /// `SHUTDOWN_NOTICE`, so N clients that did not take theirs held the
     /// shutdown up N times as long.
@@ -9582,66 +8048,5 @@ mod tests {
             spoolframe_protocol::policy::wait::PROBE,
             spoolframe_media::Prober::DEFAULT_TIMEOUT
         );
-    }
-
-    fn run() -> PlexSyncRun {
-        PlexSyncRun {
-            at: 1_790_000_100,
-            libraries: 2,
-            pulled: 3,
-            pushed: 4,
-            skipped: 5,
-            failed: 1,
-            notes: vec!["Cabin movies skipped".into()],
-        }
-    }
-
-    #[test]
-    fn a_linked_account_is_shown_with_its_last_sync_and_never_its_token() {
-        let link = Link::Account(AccountLink {
-            token: "plex-token".into(),
-            username: Some("alice_plex".into()),
-            email: Some("alice@example.com".into()),
-            linked_at: 1_790_000_000,
-        });
-        let shown = plex_link(Some(link), (Some(run()), true)).unwrap();
-        assert_eq!(
-            shown,
-            PlexLink {
-                username: Some("alice_plex".into()),
-                email: Some("alice@example.com".into()),
-                by_config: false,
-                linked_at: Some(spoolframe_types::serde_time::unix_seconds::from_wire(
-                    1_790_000_000
-                )),
-                last_sync: Some(PlexSyncSummary {
-                    at: 1_790_000_100,
-                    libraries: 2,
-                    pulled: 3,
-                    pushed: 4,
-                    skipped: 5,
-                    failed: 1,
-                }),
-                syncing: true,
-            }
-        );
-        let wire =
-            spoolframe_protocol::codec::encode(&Reply::PlexLink { link: Some(shown) }).unwrap();
-        assert!(!wire.windows(10).any(|w| w == b"plex-token"));
-    }
-
-    #[test]
-    fn the_config_s_owner_link_has_no_account_details() {
-        let shown = plex_link(Some(Link::Owner), (None, false)).unwrap();
-        assert!(shown.by_config);
-        assert_eq!(
-            (shown.username, shown.linked_at, shown.last_sync),
-            (None, None, None)
-        );
-    }
-
-    #[test]
-    fn no_link_is_none_whatever_the_sync_says() {
-        assert_eq!(plex_link(None, (Some(run()), false)), None);
     }
 }

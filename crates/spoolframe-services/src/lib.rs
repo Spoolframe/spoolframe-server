@@ -13,8 +13,8 @@
 // spoolframe-server, so the modules moved unchanged.
 use spoolframe_bulk::{artwork, downloads, faces, previews};
 use spoolframe_kernel::{
-    announce, connected, connections, files, ifaddrs, link_stats, media_sandbox, meter, principal,
-    store, subtitle_site, wan,
+    announce, clock, connected, connections, files, ifaddrs, link_stats, media_sandbox, meter,
+    principal, store, subtitle_site, wan,
 };
 // Only the unit tests name them.
 #[cfg(test)]
@@ -26,7 +26,10 @@ use spoolframe_library::{
     subtitle_sync, tracks, watch,
 };
 use spoolframe_peering::federation;
-use spoolframe_session::{app_passkeys, auth, plex_accounts, remote_sessions};
+use spoolframe_session::{
+    app_passkeys, auth, device_sign_in, invites, pairing_relay, passkeys, plex_accounts, portable,
+    remote_sessions, ties,
+};
 use spoolframe_vod::{
     encode, index_ahead, ocr_ahead, optimized, planner, playback, reads, subtitle_ahead, subtitles,
     transcode, warm_up,
@@ -43,6 +46,7 @@ pub mod metrics;
 pub mod operations;
 pub mod playback_debug;
 pub mod services;
+pub mod session;
 pub mod telemetry;
 mod traced;
 pub mod uplink;

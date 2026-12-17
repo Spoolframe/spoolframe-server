@@ -1,6 +1,6 @@
 //! What a paired server's token's session (P8-04, P8-07) may ask, for
 //! every `Request` the protocol has: each scope, its own item and another,
-//! with and without a named download, through
+//! with and without a named download, through client/1's `remote_ask`,
 //! `remote_sessions::allows` and `reaches_download`. The table is
 //! `remote_matrix.txt`, next to this file; a change to what a remote
 //! session reaches changes it, and is seen in review.
@@ -23,8 +23,11 @@ use std::fmt::Write as _;
 use spoolframe_protocol::federation::TokenScope;
 use spoolframe_protocol::portable::RootSignature;
 use spoolframe_protocol::*;
+use spoolframe_server::client::remote_ask;
 use spoolframe_server::principal::RemoteServerId;
-use spoolframe_server::remote_sessions::{Reach, RemoteSessionUser, allows, reaches_download};
+use spoolframe_server::remote_sessions::{
+    Reach, RemoteAsk, RemoteSessionUser, allows, reaches_download,
+};
 use spoolframe_types::{LibraryId, MediaId, MediaKind, Namespace, PersonId};
 
 const TABLE: &str = include_str!("remote_matrix.txt");
@@ -644,6 +647,12 @@ fn heading(scope: &str, session: &RemoteSessionUser) -> String {
     format!("{scope}{named}")
 }
 
+/// What `session` may ask with `request`, as client/1 asks it: the
+/// request named as a remote ask (RFC-016 step 21), then the rule.
+fn asks(session: &RemoteSessionUser, request: &Request) -> Option<Reach> {
+    remote_ask(request).and_then(|ask| allows(session, &ask))
+}
+
 /// The table: a line per variant, a cell per session and item.
 fn table() -> String {
     let columns = columns();
@@ -663,8 +672,8 @@ fn table() -> String {
         for (_, session) in &columns {
             let cells = format!(
                 "{}{}",
-                cell(allows(session, mine)),
-                cell(allows(session, theirs))
+                cell(asks(session, mine)),
+                cell(asks(session, theirs))
             );
             let _ = write!(out, " {cells:>12}");
         }
@@ -767,7 +776,24 @@ fn a_paired_server_s_session_cannot_flush() {
             FlushTarget::Library { id: library() },
             FlushTarget::Everything,
         ] {
-            assert_eq!(allows(&session, &Request::FlushCatalog { target }), None);
+            assert_eq!(asks(&session, &Request::FlushCatalog { target }), None);
         }
+    }
+}
+
+/// A download's read is a resource request, not a `Request`, so it has
+/// no row: a download token's session reads (the download it reaches,
+/// checked where the read is served), whether or not the token names one,
+/// and no other session does. As the read checked the scope itself
+/// before it asked `allows` (RFC-016 step 21).
+#[test]
+fn only_a_download_token_s_session_reads_a_download() {
+    for (_, session) in columns() {
+        let expected = (session.scope == TokenScope::Download).then_some(Reach::Held);
+        assert_eq!(
+            allows(&session, &RemoteAsk::ReadDownload),
+            expected,
+            "{session:?}"
+        );
     }
 }

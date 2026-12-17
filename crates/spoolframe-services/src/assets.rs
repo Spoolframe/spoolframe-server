@@ -308,6 +308,7 @@ pub(crate) mod tests {
             session: SessionId("session".into()),
             device: iroh::SecretKey::from_bytes(&[7; 32]).public(),
             origin: 1,
+            unlocked: true,
             client: ClientInfo {
                 platform: Platform::Ios,
                 device_name: None,
