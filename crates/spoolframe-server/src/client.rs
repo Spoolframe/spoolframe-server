@@ -80,7 +80,7 @@ const REMOTE_ANSWER_GRACE: Duration = Duration::from_secs(30);
 
 /// The client protocol handler shared by every connection.
 #[derive(Debug, Clone)]
-pub(crate) struct ClientProtocol {
+pub struct ClientProtocol {
     connections: Connections,
     services: Services,
     info: Arc<ServerInfo>,
@@ -784,20 +784,41 @@ impl Locks {
     }
 }
 
+/// The runtime's parts the client/1 handler answers with, each its own:
+/// what [`ClientProtocol::new`] is built from.
+#[derive(Debug)]
+pub struct ClientDeps {
+    /// The endpoint it is served on: its id is the server's.
+    pub endpoint: Endpoint,
+    /// Where the server can be dialled, as a signed-in device is told.
+    pub told: Told,
+    /// The open connections, every protocol's.
+    pub connections: Connections,
+    /// What the server is called, as it is now.
+    pub name: ServerName,
+    /// The services every request is answered by.
+    pub services: Services,
+    /// The HTTP playback port (PX-49), when it is on.
+    pub http_playback: Option<Arc<dyn PlaybackUrls>>,
+    /// The pools every protocol's retried mutations share (RFC-016
+    /// §3.7): the runtime's, so a second handler counts against the same.
+    pub budgets: crate::operations::Budgets,
+}
+
 impl ClientProtocol {
-    // The runtime's parts it answers with, each its own: `budgets` came
-    // with the pools every protocol shares (RFC-016 §3.7).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        endpoint: Endpoint,
-        told: Told,
-        connections: Connections,
-        info: ServerInfo,
-        name: ServerName,
-        services: Services,
-        http_playback: Option<Arc<dyn PlaybackUrls>>,
-        budgets: crate::operations::Budgets,
-    ) -> Self {
+    /// The handler, and the tasks that tell its connections what changes.
+    /// Called within the runtime: it spawns those tasks.
+    pub fn new(deps: ClientDeps) -> Self {
+        let ClientDeps {
+            endpoint,
+            told,
+            connections,
+            name,
+            services,
+            http_playback,
+            budgets,
+        } = deps;
+        let info = server_info(&endpoint, &name, &services);
         let desk = Arc::new(session::Desk::new(
             endpoint.id(),
             name.clone(),
@@ -5406,9 +5427,26 @@ fn watch_error(e: WatchError) -> Error {
     }
 }
 
-/// The auth methods this server offers.
-pub(crate) fn auth_methods() -> Vec<AuthMethod> {
-    vec![AuthMethod::Password, AuthMethod::DeviceApproval]
+/// What `Hello` is answered with, but for what each connection's own
+/// `Hello` decides (its experimental and regular features).
+fn server_info(endpoint: &Endpoint, name: &ServerName, services: &Services) -> ServerInfo {
+    ServerInfo {
+        name: name.get(),
+        endpoint_id: endpoint.id().to_string(),
+        server_id: services.app_passkeys.server_id().to_string(),
+        protocol_version: spoolframe_protocol::PROTOCOL_VERSION,
+        server_version: env!("CARGO_PKG_VERSION").to_owned(),
+        // The auth methods this server offers.
+        auth_methods: vec![AuthMethod::Password, AuthMethod::DeviceApproval],
+        web_url: services.public_url.clone(),
+        // Per connection, from its Hello (PX-49).
+        experimental: Vec::new(),
+        // Per connection, from its Hello.
+        features: spoolframe_protocol::Features::empty(),
+        // An account is made only by `RedeemInvite`: there is no open
+        // sign-up, and no setting for one.
+        invite_only: true,
+    }
 }
 
 /// Follow a playback played from a paired server through this one

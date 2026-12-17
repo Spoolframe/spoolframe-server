@@ -15,14 +15,14 @@ use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey};
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use spoolframe_protocol::relay_access::RELAY_ACCESS_ALPN;
-use spoolframe_protocol::{CLIENT_ALPN, FEDERATION_ALPN, PROTOCOL_VERSION, ServerInfo, close, lan};
+use spoolframe_protocol::{CLIENT_ALPN, FEDERATION_ALPN, close, lan};
 
 use spoolframe_catalog::Catalog;
 
 use crate::admission::{self, Admission};
 use crate::announce::{Announce, Told};
 use crate::auth::Auth;
-use crate::client::{self, ClientProtocol};
+use crate::client::{self, ClientDeps, ClientProtocol};
 use crate::playback::Playbacks;
 use url::Url;
 
@@ -535,22 +535,6 @@ impl Server {
                 }
             });
         }
-        let info = ServerInfo {
-            name: name.get(),
-            endpoint_id: endpoint.id().to_string(),
-            server_id: services.app_passkeys.server_id().to_string(),
-            protocol_version: PROTOCOL_VERSION,
-            server_version: env!("CARGO_PKG_VERSION").to_owned(),
-            auth_methods: client::auth_methods(),
-            web_url: services.public_url.clone(),
-            // Per connection, from its Hello (PX-49).
-            experimental: Vec::new(),
-            // Per connection, from its Hello.
-            features: spoolframe_protocol::Features::empty(),
-            // An account is made only by `RedeemInvite`: there is no open
-            // sign-up, and no setting for one.
-            invite_only: true,
-        };
         let connections = Connections::new(options.admission);
         services.metrics.observe_services(&services, &connections);
         let sign_outs = tokio::spawn(close_signed_out(
@@ -616,21 +600,20 @@ impl Server {
         if let Some(federation) = &federation {
             federation.attach(endpoint.clone(), connections.clone(), told.clone());
         }
-        let client = ClientProtocol::new(
-            endpoint.clone(),
-            told.clone(),
-            connections.clone(),
-            info,
-            name.clone(),
+        let client = ClientProtocol::new(ClientDeps {
+            endpoint: endpoint.clone(),
+            told: told.clone(),
+            connections: connections.clone(),
+            name: name.clone(),
             services,
-            http_playback
+            http_playback: http_playback
                 .clone()
                 .map(|http| http as Arc<dyn crate::services::PlaybackUrls>),
             // The pools every protocol's retried mutations share (RFC-016
             // §3.7): built here, so a second handler would count against
             // the same.
-            crate::operations::Budgets::default(),
-        );
+            budgets: crate::operations::Budgets::default(),
+        });
         let mut router = Router::builder(endpoint).accept(CLIENT_ALPN, client);
         // Experimental (P8-01): off, the ALPN is refused with a reason, as
         // it was before federation.

@@ -60,6 +60,7 @@ use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
 mod admin_cli;
+mod options;
 
 #[global_allocator]
 static ALLOC: Allocator = Allocator;
@@ -166,6 +167,7 @@ use admin_cli::{
     GrantCommand, InviteCommand, PlaylistCommand, PlexAdmin, ShowCommand, SourceCommand,
     SubtitleCommand, UserCommand,
 };
+use options::{Access, Options, Relay};
 
 /// How many items per library the startup check samples.
 const STARTUP_SAMPLE: u32 = 5;
@@ -514,6 +516,122 @@ enum PlexCommand {
     Remove { server: String },
 }
 
+impl From<Cli> for Options {
+    fn from(cli: Cli) -> Self {
+        Self {
+            config: cli.config,
+            state_dir: cli.state_dir,
+            credential: cli.credential,
+            verbose: cli.verbose,
+            command: cli.command.map(options::Command::from),
+        }
+    }
+}
+
+impl From<Command> for options::Command {
+    fn from(command: Command) -> Self {
+        match command {
+            Command::Plex { command } => match command {
+                PlexCommand::CheckPaths { library } => Self::PlexCheckPaths { library },
+                PlexCommand::SyncWatch { user, dry_run } => Self::PlexSyncWatch { user, dry_run },
+                PlexCommand::Servers => Self::Plex(PlexAdmin::Servers),
+                PlexCommand::SignIn { server } => Self::Plex(PlexAdmin::SignIn { server }),
+                PlexCommand::SyncDirection {
+                    username,
+                    server,
+                    direction,
+                } => Self::Plex(PlexAdmin::SyncDirection {
+                    username,
+                    server,
+                    direction,
+                }),
+                PlexCommand::Remove { server } => Self::Plex(PlexAdmin::Remove { server }),
+            },
+            Command::Relay { command } => Self::Relay(match command {
+                RelayCommand::Run => Relay::Run,
+                RelayCommand::Id => Relay::Id,
+            }),
+            Command::Media {
+                command: MediaCommand::Probe { id },
+            } => Self::MediaProbe { id },
+            Command::Id => Self::Id,
+            Command::Fingerprint => Self::Fingerprint,
+            Command::Status => Self::Status,
+            Command::DnsRecord { domain } => Self::DnsRecord { domain },
+            Command::Backup {
+                command:
+                    Some(BackupCommand::Open {
+                        file,
+                        directory,
+                        password_stdin,
+                    }),
+                ..
+            } => Self::BackupOpen {
+                file,
+                directory,
+                password_stdin,
+            },
+            Command::Backup {
+                command: None,
+                file,
+                generate_password,
+                password_stdin,
+            } => Self::Backup {
+                file: file.expect("clap requires it without a subcommand"),
+                generate_password,
+                password_stdin,
+            },
+            Command::Restore {
+                file,
+                replace,
+                password_stdin,
+            } => Self::Restore {
+                file,
+                replace,
+                password_stdin,
+            },
+            Command::Identity { command } => match command {
+                IdentityCommand::Phrase => Self::IdentityPhrase,
+                IdentityCommand::Restore { replace, stdin } => {
+                    Self::IdentityRestore { replace, stdin }
+                }
+                IdentityCommand::New { replace } => Self::IdentityNew { replace },
+            },
+            Command::Secrets {
+                command: SecretsCommand::Seal,
+            } => Self::SecretsSeal,
+            Command::Setup {
+                code,
+                username,
+                password_stdin,
+            } => Self::Setup {
+                code,
+                username,
+                password_stdin,
+            },
+            Command::User { command } => Self::User(command),
+            Command::Invite { command } => Self::Invite(command),
+            Command::Grant { command } => Self::Grant(command),
+            Command::Source { command } => Self::Source(command),
+            Command::Show { command } => Self::Show(command),
+            Command::Playlist { command } => Self::Playlist(command),
+            Command::Subtitle { command } => Self::Subtitle(command),
+            Command::Config { command } => match command {
+                ConfigCommand::Defaults => Self::ConfigDefaults,
+                ConfigCommand::Show => Self::ConfigShow,
+                ConfigCommand::Set { key, value, stdin } => Self::ConfigSet { key, value, stdin },
+                ConfigCommand::Unset { key } => Self::ConfigUnset { key },
+                ConfigCommand::Reload => Self::ConfigReload,
+            },
+            // `main` runs the decoder and exits before it makes Options:
+            // the runtime has no such command.
+            Command::DecodeSubtitle { .. } => {
+                unreachable!("decoded by main before the Options are made")
+            }
+        }
+    }
+}
+
 fn main() -> Result<()> {
     // First, before any thread, for every subcommand (PX-31): not
     // dumpable, no new privileges, no core, the seccomp deny-list. The
@@ -560,7 +678,7 @@ fn main() -> Result<()> {
     // unwinding panic's too: an error is then printed after them. An exit
     // or an exec runs no drop, and flushes itself.
     let _flush = FlushLog;
-    let restart = runtime.block_on(serve(cli, hardened));
+    let restart = runtime.block_on(serve(Options::from(cli), hardened));
     // The tasks still running end here, and the media tools they ran are
     // killed with them; one stuck in a blocking call is not waited for.
     runtime.shutdown_timeout(std::time::Duration::from_secs(5));
@@ -698,14 +816,12 @@ fn decode_subtitle(format: decode::Format, pictures: &Path, from_file_start: boo
     }
 }
 
-/// Run what `cli` says. `Some` when the server stopped to restart, and
-/// how it is to start again.
 /// `relay run` or `relay id` (P6-04): a relay of the operator's own,
 /// from its `config` file, as the key in `state_dir`.
 /// Run as root, `owner` acts as the state directory's owner while the key
 /// is read or made there, and is left before the relay runs.
 async fn relay(
-    command: RelayCommand,
+    command: Relay,
     config: Option<PathBuf>,
     state_dir: &Path,
     mut owner: Option<spoolframe_server::backup::owner::AsOwner>,
@@ -748,7 +864,7 @@ async fn relay(
         })
         .await??
     };
-    if matches!(command, RelayCommand::Id) {
+    if command == Relay::Id {
         println!("{}", key.public());
         return Ok(());
     }
@@ -785,8 +901,10 @@ async fn relay(
     Ok(())
 }
 
-async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartMode>> {
-    let level = match cli.verbose {
+/// Run what `opts` say. `Some` when the server stopped to restart, and
+/// how it is to start again.
+async fn serve(mut opts: Options, hardened: harden::Filter) -> Result<Option<RestartMode>> {
+    let level = match opts.verbose {
         0 => "info",
         1 => "debug",
         _ => "trace",
@@ -831,24 +949,24 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
         .init();
     log_hardened(&hardened);
 
-    if let Some(Command::Config {
-        command: ConfigCommand::Defaults,
-    }) = cli.command
-    {
+    if let Some(options::Command::ConfigDefaults) = opts.command {
         print!("{DEFAULTS}");
         return Ok(None);
     }
-    let access = cli.command.as_ref().map_or(Access::Server, Command::access);
+    let access = opts
+        .command
+        .as_ref()
+        .map_or(Access::Server, options::Command::access);
     // A relay reads no server config: its own file, and its key.
-    let locations = if matches!(cli.command, Some(Command::Relay { .. })) {
-        Locations::from_env(cli.state_dir, None)?
+    let locations = if matches!(opts.command, Some(options::Command::Relay(_))) {
+        Locations::from_env(opts.state_dir, None)?
     } else {
-        Locations::from_env(cli.state_dir, cli.config.clone())?
+        Locations::from_env(opts.state_dir, opts.config.clone())?
     };
     // A server run as root over a folder another user owns stops before
     // it touches it, saying how to fix it: root makes nothing there, and
     // would otherwise fail on the first file it made.
-    if cli.command.is_none() {
+    if opts.command.is_none() {
         let state_dir = locations.state_dir.clone();
         run_blocking(move || {
             #[expect(
@@ -867,12 +985,9 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
     // for a state directory under a folder that is not root's alone (a
     // home directory), as it would be below, failing the seal unit and
     // with it the server's start.
-    if let Some(Command::Secrets {
-        command: SecretsCommand::Seal,
-    }) = &cli.command
-    {
+    if let Some(options::Command::SecretsSeal) = &opts.command {
         let nothing = {
-            let (locations, credential) = (locations.clone(), cli.credential.clone());
+            let (locations, credential) = (locations.clone(), opts.credential.clone());
             run_blocking(move || -> Result<_> {
                 #[expect(
                     clippy::disallowed_methods,
@@ -893,7 +1008,7 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
         if nothing {
             println!(
                 "secrets.sealing = off, and there is no sealed master key at {}: nothing to do.",
-                cli.credential.display()
+                opts.credential.display()
             );
             return Ok(None);
         }
@@ -925,7 +1040,7 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
     // systemd-creds' pipes. Not run as root, it cannot open it, and says
     // so where that matters (identity restore). The server is given it
     // by systemd.
-    let credential = cli.credential.clone();
+    let credential = opts.credential.clone();
     let sealed = {
         let credential = credential.clone();
         run_blocking(move || match access {
@@ -962,10 +1077,7 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
     // `relay run` as root over another user's directory is refused
     // first, from the pinned directory's owner, before root tries to act
     // as anyone: the relay would serve as root.
-    if let Some(Command::Relay {
-        command: RelayCommand::Run,
-    }) = &cli.command
-    {
+    if let Some(options::Command::Relay(Relay::Run)) = &opts.command {
         let acting_as = {
             let state_dir = state_dir.clone();
             run_blocking(move || {
@@ -1004,15 +1116,11 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
     // no layer it does not need: a runtime layer that does not load is
     // what a restore replaces, and the seal unit has none of the
     // server's environment.
-    match cli.command {
-        Some(Command::Backup {
-            command:
-                Some(BackupCommand::Open {
-                    file,
-                    directory,
-                    password_stdin,
-                }),
-            ..
+    match opts.command {
+        Some(options::Command::BackupOpen {
+            file,
+            directory,
+            password_stdin,
         }) => {
             return run_blocking(move || {
                 #[expect(
@@ -1025,7 +1133,7 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
             .await
             .map(|()| None);
         }
-        Some(Command::Restore {
+        Some(options::Command::Restore {
             file,
             replace,
             password_stdin,
@@ -1063,9 +1171,7 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
             .await?;
             return Ok(None);
         }
-        Some(Command::Secrets {
-            command: SecretsCommand::Seal,
-        }) => {
+        Some(options::Command::SecretsSeal) => {
             let mode = {
                 let locations = locations.clone();
                 run_blocking(move || {
@@ -1089,11 +1195,11 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
             println!("secrets.sealing = {}: {outcome}.", mode.as_str());
             return Ok(None);
         }
-        Some(Command::Relay { command }) => {
-            relay(command, cli.config, state_dir, owner).await?;
+        Some(options::Command::Relay(command)) => {
+            relay(command, opts.config, state_dir, owner).await?;
             return Ok(None);
         }
-        command => cli.command = command,
+        command => opts.command = command,
     }
     // The provided file, as whoever runs this (root's, or the
     // operator's).
@@ -1113,7 +1219,7 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
     // taken before the runtime layer is read, so a server never starts on
     // settings a restore then replaced, and held until the process ends.
     // A first start makes the directory, as the key did.
-    let state_lock = match cli.command {
+    let state_lock = match opts.command {
         None => {
             let state_dir = state_dir.clone();
             Some(
@@ -1168,7 +1274,7 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
     // reload logs them again.
     reload::shadowed_warnings(&layers);
     let keys = Keyring::Find(sealed.clone());
-    let done = match cli.command {
+    let done = match opts.command {
         None => {
             let lock = state_lock.expect("taken for the server");
             let started = Started {
@@ -1190,22 +1296,16 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
             )
             .await;
         }
-        Some(Command::Config {
-            command: ConfigCommand::Defaults,
-        }) => unreachable!("printed before the layers are read"),
-        Some(Command::DecodeSubtitle { .. }) => unreachable!("decoded before the runtime starts"),
+        Some(options::Command::ConfigDefaults) => {
+            unreachable!("printed before the layers are read")
+        }
         Some(
-            Command::Relay { .. }
-            | Command::Restore { .. }
-            | Command::Secrets { .. }
-            | Command::Backup {
-                command: Some(BackupCommand::Open { .. }),
-                ..
-            },
+            options::Command::Relay(_)
+            | options::Command::Restore { .. }
+            | options::Command::SecretsSeal
+            | options::Command::BackupOpen { .. },
         ) => unreachable!("run before the config is read"),
-        Some(Command::Config {
-            command: ConfigCommand::Show,
-        }) => {
+        Some(options::Command::ConfigShow) => {
             let shown = {
                 let (layers, secrets) = (layers.clone(), Secrets::new(state_dir));
                 run_blocking(move || {
@@ -1221,9 +1321,7 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
             print!("{shown}");
             Ok(())
         }
-        Some(Command::Config {
-            command: ConfigCommand::Set { key, value, stdin },
-        }) => {
+        Some(options::Command::ConfigSet { key, value, stdin }) => {
             let value = match (value, stdin) {
                 (Some(value), false) => value,
                 (None, true) => {
@@ -1243,41 +1341,46 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
             };
             admin_cli::config_change(config.admin.listen()?, &key, Some(&value)).await
         }
-        Some(Command::Config {
-            command: ConfigCommand::Unset { key },
-        }) => admin_cli::config_change(config.admin.listen()?, &key, None).await,
-        Some(Command::Config {
-            command: ConfigCommand::Reload,
-        }) => admin_cli::config_reload(config.admin.listen()?).await,
-        Some(Command::Setup {
+        Some(options::Command::ConfigUnset { key }) => {
+            admin_cli::config_change(config.admin.listen()?, &key, None).await
+        }
+        Some(options::Command::ConfigReload) => {
+            admin_cli::config_reload(config.admin.listen()?).await
+        }
+        Some(options::Command::Setup {
             code,
             username,
             password_stdin,
         }) => admin_cli::setup(config.admin.listen()?, code, username, password_stdin).await,
-        Some(Command::User { command }) => admin_cli::user(config.admin.listen()?, command).await,
-        Some(Command::Invite { command }) => {
+        Some(options::Command::User(command)) => {
+            admin_cli::user(config.admin.listen()?, command).await
+        }
+        Some(options::Command::Invite(command)) => {
             admin_cli::invite(config.admin.listen()?, command).await
         }
-        Some(Command::Grant { command }) => admin_cli::grant(config.admin.listen()?, command).await,
-        Some(Command::Source { command }) => {
+        Some(options::Command::Grant(command)) => {
+            admin_cli::grant(config.admin.listen()?, command).await
+        }
+        Some(options::Command::Source(command)) => {
             admin_cli::source(config.admin.listen()?, command).await
         }
-        Some(Command::Show { command }) => admin_cli::show(config.admin.listen()?, command).await,
-        Some(Command::Playlist { command }) => {
+        Some(options::Command::Show(command)) => {
+            admin_cli::show(config.admin.listen()?, command).await
+        }
+        Some(options::Command::Playlist(command)) => {
             admin_cli::playlist(config.admin.listen()?, command).await
         }
-        Some(Command::Subtitle { command }) => {
+        Some(options::Command::Subtitle(command)) => {
             admin_cli::subtitle(config.admin.listen()?, command).await
         }
-        Some(Command::Status) => admin_cli::status(config.admin.listen()?).await,
-        Some(Command::DnsRecord { domain }) => {
+        Some(options::Command::Status) => admin_cli::status(config.admin.listen()?).await,
+        Some(options::Command::DnsRecord { domain }) => {
             admin_cli::dns_record(config.admin.listen()?, domain).await
         }
         // Run as root, the commands below touch the state directory as its
         // owner (RFC-012): what root asked for elsewhere, the backup file,
         // is opened before and linked into place after, as root.
-        Some(Command::Backup {
-            command: None,
+        Some(options::Command::Backup {
             file,
             generate_password,
             password_stdin,
@@ -1287,7 +1390,6 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
             } else {
                 from(password_stdin)
             };
-            let file = file.expect("clap requires it without a subcommand");
             let mut owner = owner.take().expect("entered for a backup");
             // The owner moves with each piece of blocking work, and back.
             let (owner, password, generated, partial, out) = {
@@ -1336,9 +1438,7 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
             backup_cli::record(state_dir, &made, &file).await;
             Ok(())
         }
-        Some(Command::Identity {
-            command: IdentityCommand::Phrase,
-        }) => {
+        Some(options::Command::IdentityPhrase) => {
             let (state_dir, keys) = (state_dir.clone(), keys.clone());
             run_blocking(move || {
                 #[expect(
@@ -1350,12 +1450,10 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
             })
             .await
         }
-        Some(Command::Identity {
-            command: IdentityCommand::Restore { replace, stdin },
-        }) => backup_cli::identity_restore(state_dir, stdin, replace, &sealed).await,
-        Some(Command::Identity {
-            command: IdentityCommand::New { replace },
-        }) => {
+        Some(options::Command::IdentityRestore { replace, stdin }) => {
+            backup_cli::identity_restore(state_dir, stdin, replace, &sealed).await
+        }
+        Some(options::Command::IdentityNew { replace }) => {
             let (state_dir, sealed) = (state_dir.clone(), sealed.clone());
             run_blocking(move || {
                 #[expect(
@@ -1370,7 +1468,7 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
         // Run as root, these read (and `id` may make) the keys as the state
         // directory's owner, as the server would: a key root made there
         // would stop the next start.
-        Some(Command::Id) => {
+        Some(options::Command::Id) => {
             let (key, server_id) = {
                 let (state_dir, keys) = (state_dir.clone(), keys.clone());
                 run_blocking(move || -> Result<_> {
@@ -1392,7 +1490,7 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
             println!("server id:   {server_id}");
             Ok(())
         }
-        Some(Command::Fingerprint) => {
+        Some(options::Command::Fingerprint) => {
             let key = {
                 let (state_dir, keys) = (state_dir.clone(), keys.clone());
                 run_blocking(move || {
@@ -1408,9 +1506,7 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
             println!("{}", identity::fingerprint(&key));
             Ok(())
         }
-        Some(Command::Plex {
-            command: PlexCommand::CheckPaths { library },
-        }) => {
+        Some(options::Command::PlexCheckPaths { library }) => {
             let plex = plex(&config, &layers, state_dir, &keys).await?;
             spoolframe_server::catalog::scope::whole(
                 "the CLI checks the paths of every library",
@@ -1418,32 +1514,13 @@ async fn serve(mut cli: Cli, hardened: harden::Filter) -> Result<Option<RestartM
             )
             .await
         }
-        Some(Command::Plex {
-            command: PlexCommand::SyncWatch { user, dry_run },
-        }) => admin_cli::plex_sync(config.admin.listen()?, user, dry_run).await,
-        Some(Command::Plex { command }) => {
-            let admin = match command {
-                PlexCommand::Servers => PlexAdmin::Servers,
-                PlexCommand::SignIn { server } => PlexAdmin::SignIn { server },
-                PlexCommand::SyncDirection {
-                    username,
-                    server,
-                    direction,
-                } => PlexAdmin::SyncDirection {
-                    username,
-                    server,
-                    direction,
-                },
-                PlexCommand::Remove { server } => PlexAdmin::Remove { server },
-                PlexCommand::CheckPaths { .. } | PlexCommand::SyncWatch { .. } => {
-                    unreachable!("matched above")
-                }
-            };
+        Some(options::Command::PlexSyncWatch { user, dry_run }) => {
+            admin_cli::plex_sync(config.admin.listen()?, user, dry_run).await
+        }
+        Some(options::Command::Plex(admin)) => {
             admin_cli::plex_admin(config.admin.listen()?, admin).await
         }
-        Some(Command::Media {
-            command: MediaCommand::Probe { id },
-        }) => {
+        Some(options::Command::MediaProbe { id }) => {
             let plex = plex(&config, &layers, state_dir, &keys).await?;
             let ffprobe = Tool::new(
                 config.media.ffprobe(),
@@ -1468,72 +1545,6 @@ fn as_root<T>(
     owner
         .as_root(f)
         .context("cannot act as the state directory's owner again")
-}
-
-/// Who a command acts as (RFC-012, RFC-013): the one place that decides
-/// what runs as root and what as the state directory's owner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Access {
-    /// The server itself: it reads its runtime layer as the owner, then
-    /// runs as whoever started it (its own user, under systemd).
-    Server,
-    /// Talks to the running server's admin API: reads the runtime layer
-    /// as the owner (for the API's address), and nothing else there.
-    AdminApi,
-    /// Reads or writes the state directory, as its owner throughout;
-    /// `opens_master_key`: run as root, opens the sealed master key
-    /// first, as root.
-    StateDir { opens_master_key: bool },
-    /// `secrets seal`: takes turns at root's store and the owner's state
-    /// directory itself, and reads no runtime layer.
-    RootOnly,
-    /// Touches no state directory (`backup open`, `config defaults`).
-    None,
-}
-
-impl Command {
-    fn access(&self) -> Access {
-        let state = |opens_master_key| Access::StateDir { opens_master_key };
-        match self {
-            Self::Plex {
-                command: PlexCommand::CheckPaths { .. },
-            }
-            | Self::Media { .. }
-            | Self::Id
-            | Self::Fingerprint
-            | Self::Identity { .. }
-            | Self::Backup { command: None, .. } => state(true),
-            // `config show` says which secrets are set; `relay` makes its
-            // key, and a master key of its own, never sealed; `restore`
-            // writes a new master key.
-            Self::Config {
-                command: ConfigCommand::Show,
-            }
-            | Self::Relay { .. }
-            | Self::Restore { .. } => state(false),
-            Self::Secrets { .. } => Access::RootOnly,
-            Self::Backup {
-                command: Some(BackupCommand::Open { .. }),
-                ..
-            }
-            | Self::Config {
-                command: ConfigCommand::Defaults,
-            }
-            | Self::DecodeSubtitle { .. } => Access::None,
-            Self::Plex { .. }
-            | Self::Status
-            | Self::DnsRecord { .. }
-            | Self::Setup { .. }
-            | Self::User { .. }
-            | Self::Invite { .. }
-            | Self::Grant { .. }
-            | Self::Source { .. }
-            | Self::Show { .. }
-            | Self::Playlist { .. }
-            | Self::Subtitle { .. }
-            | Self::Config { .. } => Access::AdminApi,
-        }
-    }
 }
 
 /// Where a password is read from: standard input, or a prompt.
@@ -2788,16 +2799,18 @@ mod tests {
         assert!(done.is_ok(), "waited on the blocking pool");
     }
 
+    /// The command line `args` give, after the program's name.
+    fn cli(args: &[&str]) -> Cli {
+        Cli::try_parse_from(std::iter::once("spoolframe-server").chain(args.iter().copied()))
+            .unwrap()
+    }
+
     /// Where the sealed master key is kept is one setting for every
     /// command: the ones run as root that open it read the place `secrets
     /// seal` wrote it to.
     #[test]
     fn every_command_takes_the_sealed_key_s_place() {
-        let at = |args: &[&str]| {
-            Cli::try_parse_from(std::iter::once("spoolframe-server").chain(args.iter().copied()))
-                .unwrap()
-                .credential
-        };
+        let at = |args: &[&str]| cli(args).credential;
         let custom = PathBuf::from("/srv/creds/spoolframe-master-key");
         for args in [
             &[
@@ -2863,5 +2876,149 @@ mod tests {
              \x20 missing or unreadable, e.g.:\n\
              \x20   /data/a.flac -> /nas/a.flac: No such file\n"
         );
+    }
+
+    /// The options `serve` is given for a command line.
+    fn options(args: &[&str]) -> Options {
+        Options::from(cli(args))
+    }
+
+    /// No arguments run the server, at info, with every place left to
+    /// the environment but the sealed key's.
+    #[test]
+    fn no_arguments_run_the_server_with_the_defaults() {
+        let options = options(&[]);
+        assert!(options.command.is_none());
+        assert_eq!(
+            (options.config, options.state_dir, options.verbose),
+            (None, None, 0)
+        );
+        assert_eq!(
+            options.credential,
+            spoolframe_server::sealing::default_credential()
+        );
+    }
+
+    /// The global flags reach the options wherever they are given.
+    #[test]
+    fn global_flags_are_kept_after_a_subcommand() {
+        let options = options(&["-vv", "id", "--state-dir", "/s", "--config", "/c.ucl"]);
+        assert!(matches!(options.command, Some(options::Command::Id)));
+        assert_eq!(
+            (options.config, options.state_dir, options.verbose),
+            (Some("/c.ucl".into()), Some("/s".into()), 2)
+        );
+    }
+
+    /// A backup keeps its file and how its password is had; `backup open`
+    /// is a command of its own.
+    #[test]
+    fn a_backup_and_backup_open_are_told_apart() {
+        let Some(options::Command::Backup {
+            file,
+            generate_password,
+            password_stdin,
+        }) = options(&["backup", "/b.sfb", "--generate-password"]).command
+        else {
+            panic!("not a backup");
+        };
+        assert_eq!(
+            (file, generate_password, password_stdin),
+            ("/b.sfb".into(), true, false)
+        );
+        let Some(options::Command::BackupOpen {
+            file,
+            directory,
+            password_stdin,
+        }) = options(&["backup", "open", "/b.sfb", "/out", "--password-stdin"]).command
+        else {
+            panic!("not backup open");
+        };
+        assert_eq!(
+            (file, directory, password_stdin),
+            ("/b.sfb".into(), "/out".into(), true)
+        );
+    }
+
+    /// The Plex commands that go through the admin API become its own;
+    /// `check-paths` and `sync-watch` stay apart.
+    #[test]
+    fn plex_commands_split_by_where_they_run() {
+        let Some(options::Command::Plex(PlexAdmin::SyncDirection {
+            username,
+            server,
+            direction,
+        })) = options(&["plex", "sync-direction", "alice", "srv", "both"]).command
+        else {
+            panic!("not sync-direction");
+        };
+        assert_eq!(
+            (username.as_str(), server.as_deref(), direction),
+            (
+                "alice",
+                Some("srv"),
+                Some(spoolframe_admin_api::SyncDirection::Both)
+            )
+        );
+        assert!(matches!(
+            options(&["plex", "check-paths", "--library", "Movies"]).command,
+            Some(options::Command::PlexCheckPaths { library: Some(l) }) if l == "Movies"
+        ));
+        assert!(matches!(
+            options(&["plex", "sync-watch", "--dry-run"]).command,
+            Some(options::Command::PlexSyncWatch {
+                user: None,
+                dry_run: true
+            })
+        ));
+    }
+
+    /// `config set` keeps the value and `--stdin` as given: which one
+    /// applies is decided once the config is read, as before.
+    #[test]
+    fn config_set_keeps_its_value_and_stdin() {
+        assert!(matches!(
+            options(&["config", "set", "transcode.max_jobs", "3"]).command,
+            Some(options::Command::ConfigSet { key, value: Some(v), stdin: false })
+                if key == "transcode.max_jobs" && v == "3"
+        ));
+    }
+
+    /// `relay id` keeps which relay command it is.
+    #[test]
+    fn relay_id_is_kept() {
+        assert!(matches!(
+            options(&["relay", "id"]).command,
+            Some(options::Command::Relay(Relay::Id))
+        ));
+    }
+
+    /// Who each command acts as is decided from the options, as it was
+    /// from the command line.
+    #[test]
+    fn commands_act_as_before() {
+        let access = |args: &[&str]| options(args).command.unwrap().access();
+        assert_eq!(
+            access(&["backup", "/b.sfb"]),
+            Access::StateDir {
+                opens_master_key: true
+            }
+        );
+        assert_eq!(access(&["backup", "open", "/b.sfb", "/out"]), Access::None);
+        assert_eq!(
+            access(&["config", "show"]),
+            Access::StateDir {
+                opens_master_key: false
+            }
+        );
+        assert_eq!(access(&["config", "reload"]), Access::AdminApi);
+        assert_eq!(
+            access(&["plex", "check-paths"]),
+            Access::StateDir {
+                opens_master_key: true
+            }
+        );
+        assert_eq!(access(&["plex", "servers"]), Access::AdminApi);
+        assert_eq!(access(&["secrets", "seal"]), Access::RootOnly);
     }
 }
