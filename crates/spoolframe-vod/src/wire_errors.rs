@@ -3,6 +3,15 @@
 //! subtitle asks (`federation::subtitles`) tell the pair what a device
 //! would be told (PX-02). The mapping lives below both, so neither names
 //! the other for it (RFC-016 step 4), and there is one copy of it.
+//!
+//! The one place in this crate that names the wire `Error`, until
+//! federation's subtitle asks (`federation::subtitles`) tell a pair in
+//! neutral errors and the client/1 handler maps them: then this file moves
+//! to the handler and the expect below goes.
+#![expect(
+    clippy::disallowed_types,
+    reason = "the envelope guard (RFC-016 step 23): the wire Error mapping stays here until federation subtitles move"
+)]
 
 use spoolframe_catalog::CatalogError;
 use spoolframe_protocol::Error;

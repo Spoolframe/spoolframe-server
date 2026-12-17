@@ -95,6 +95,10 @@ pub enum CatalogServiceError {
     /// A paired server's answer to a subtitle request passed on to it
     /// (P8-07): its wire error, until peering's are neutral.
     #[error("{0:?}")]
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the envelope guard (RFC-016 step 23): a paired server's wire error, until peering's are neutral"
+    )]
     Remote(spoolframe_protocol::Error),
 }
 

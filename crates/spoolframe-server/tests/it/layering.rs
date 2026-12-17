@@ -360,3 +360,54 @@ fn a_dependency_up_the_split_or_on_a_sibling_is_caught() {
         ]
     );
 }
+
+/// A guarded crate's `clippy.toml` replaces the workspace one rather than
+/// adding to it, so it carries a copy of it after the envelope guard's
+/// `disallowed-types`: the workspace rules must not lapse in a crate.
+#[test]
+fn a_guarded_crates_clippy_toml_carries_the_workspace_rules() {
+    let root = workspace();
+    let workspace_rules = std::fs::read_to_string(root.join("clippy.toml")).unwrap();
+    for krate in ["kernel", "session", "library", "vod", "bulk", "services"] {
+        let path = root.join(format!("crates/spoolframe-{krate}/clippy.toml"));
+        let own = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            own.starts_with("# The disallowed-types list below is the envelope guard"),
+            "{} lost its envelope guard",
+            path.display()
+        );
+        assert!(
+            own.ends_with(&workspace_rules),
+            "{} no longer ends with the workspace clippy.toml: copy it again",
+            path.display()
+        );
+        // The guard's own list, before the copy: every type of the
+        // envelope, not only its heading.
+        let guard = &own[..own.len() - workspace_rules.len()];
+        let list = guard
+            .split_once("disallowed-types = [")
+            .and_then(|(_, rest)| rest.split_once("\n]"))
+            .map(|(list, _)| list)
+            .unwrap_or_else(|| panic!("{} has no disallowed-types list", path.display()));
+        for envelope in ENVELOPE {
+            assert!(
+                list.contains(&format!("{{ path = \"{envelope}\",")),
+                "{} no longer disallows {envelope}",
+                path.display()
+            );
+        }
+    }
+}
+
+/// The client/1 wire envelope's types, which only the protocol adapters
+/// name (RFC-016).
+const ENVELOPE: [&str; 8] = [
+    "spoolframe_protocol::messages::Request",
+    "spoolframe_protocol::messages::Reply",
+    "spoolframe_protocol::messages::Response",
+    "spoolframe_protocol::messages::Event",
+    "spoolframe_protocol::messages::Hello",
+    "spoolframe_protocol::messages::Error",
+    "spoolframe_protocol::rpc::RpcRequest",
+    "spoolframe_protocol::rpc::RpcReply",
+];

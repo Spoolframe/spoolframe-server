@@ -34,6 +34,12 @@ use crate::metrics::{Family, Kind, Metrics, Value};
 /// What a span's `outcome` says of `result`: `ok`, or the error's kind as
 /// the wire names it (`playback_expired`, `busy`), never its words, which
 /// may quote what was asked.
+// The wire error's kind is what `error_kind` reads; goes with it when the
+// service errors are neutral (RFC-016 step 23, the envelope guard).
+#[expect(
+    clippy::disallowed_types,
+    reason = "reads the wire error's kind until the service errors are neutral"
+)]
 pub fn outcome<T>(result: &Result<T, spoolframe_protocol::Error>) -> String {
     match result {
         Ok(_) => "ok".into(),
