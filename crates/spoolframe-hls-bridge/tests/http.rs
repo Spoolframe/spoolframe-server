@@ -253,12 +253,14 @@ async fn bridge() -> (Bridge<Src>, SocketAddr) {
 }
 
 fn hls(bridge: &Bridge<Src>, source: &Src) -> String {
-    bridge.register(Stream::new(
-        source.clone(),
-        Kind::hls(),
-        None,
-        Default::default(),
-    ))
+    bridge
+        .register(Stream::new(
+            source.clone(),
+            Kind::hls(),
+            None,
+            Default::default(),
+        ))
+        .unwrap()
 }
 
 struct Fetched {
@@ -367,12 +369,14 @@ async fn only_get_and_head_are_answered() {
 }
 
 fn direct(bridge: &Bridge<Src>, file: &[u8]) -> String {
-    bridge.register(Stream::new(
-        Src::new(file),
-        Kind::direct(file.len() as u64, "video/mp4"),
-        None,
-        Default::default(),
-    ))
+    bridge
+        .register(Stream::new(
+            Src::new(file),
+            Kind::direct(file.len() as u64, "video/mp4"),
+            None,
+            Default::default(),
+        ))
+        .unwrap()
 }
 
 #[tokio::test]
@@ -697,12 +701,14 @@ async fn the_master_playlist_names_the_subtitle_menu() {
         0,
         "#EXTM3U\n#EXTINF:4.0,\nseg1.m4s\n#EXTINF:2.5,\nseg2.m4s\n",
     );
-    let token = bridge.register(Stream::new(
-        source.clone(),
-        Kind::hls(),
-        Some(0),
-        Default::default(),
-    ));
+    let token = bridge
+        .register(Stream::new(
+            source.clone(),
+            Kind::hls(),
+            Some(0),
+            Default::default(),
+        ))
+        .unwrap();
     let menu = vec![
         MenuEntry {
             index: 0,
@@ -764,12 +770,14 @@ async fn a_menu_of_n_tracks_is_n_options_with_the_playing_one_in_its_place() {
          #EXT-X-STREAM-INF:BANDWIDTH=2,SUBTITLES=\"subs\"\nv0/media.m3u8\n\
          #EXT-X-STREAM-INF:BANDWIDTH=1,SUBTITLES=\"subs\"\nv1/media.m3u8\n",
     );
-    let token = bridge.register(Stream::new(
-        source.clone(),
-        Kind::hls(),
-        Some(11),
-        Default::default(),
-    ));
+    let token = bridge
+        .register(Stream::new(
+            source.clone(),
+            Kind::hls(),
+            Some(11),
+            Default::default(),
+        ))
+        .unwrap();
     let menu = (0..13)
         .map(|index| MenuEntry {
             index,
@@ -965,12 +973,14 @@ async fn each_request_is_the_tokens_last() {
 async fn a_files_type_may_be_made_at_run_time() {
     let (bridge, addr) = bridge().await;
     let mime = format!("video/{}", "x-matroska");
-    let token = bridge.register(Stream::new(
-        Src::new(b"mkv"),
-        Kind::direct(3, mime),
-        None,
-        Default::default(),
-    ));
+    let token = bridge
+        .register(Stream::new(
+            Src::new(b"mkv"),
+            Kind::direct(3, mime),
+            None,
+            Default::default(),
+        ))
+        .unwrap();
     let file = get(addr, &format!("/{token}/file")).await;
     assert_eq!(file.header(CONTENT_TYPE), Some("video/x-matroska"));
     assert_eq!(file.text(), "mkv");

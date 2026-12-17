@@ -112,6 +112,9 @@ pub enum SealError {
     Truncated,
     #[error("the backup is too large to seal")]
     TooLarge,
+    /// No salt for a new backup's key: nothing was sealed.
+    #[error(transparent)]
+    NoRandomness(#[from] crate::files::NoRandomness),
 }
 
 /// The header, as written and read.
@@ -207,7 +210,7 @@ impl SealKey {
     /// a new random salt.
     pub fn derive(password: &[u8], params: KdfParams) -> Result<Self, SealError> {
         let mut salt = [0; SALT_LEN];
-        getrandom::fill(&mut salt).expect("the OS gives random bytes");
+        crate::files::fill_random(&mut salt)?;
         let header = Header { params, salt };
         let key = header.key(password)?;
         Ok(Self {

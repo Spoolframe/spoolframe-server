@@ -269,12 +269,14 @@ fn file(length: usize) -> Vec<u8> {
 /// address and the file's path.
 async fn serve(source: &Slow, size: u64) -> (SocketAddr, String) {
     let bridge = Bridge::new();
-    let token = bridge.register(Stream::new(
-        source.clone(),
-        Kind::direct(size, "video/mp4"),
-        None,
-        Default::default(),
-    ));
+    let token = bridge
+        .register(Stream::new(
+            source.clone(),
+            Kind::direct(size, "video/mp4"),
+            None,
+            Default::default(),
+        ))
+        .unwrap();
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("binds");
     let addr = listener.local_addr().expect("bound");
     tokio::spawn(async move { bridge.serve(listener).await });

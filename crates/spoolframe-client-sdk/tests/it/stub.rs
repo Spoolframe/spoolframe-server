@@ -533,7 +533,7 @@ async fn until_free(addrs: &[SocketAddr]) {
 /// same number, which any other socket on the machine may hold for as
 /// long as it likes (another test's endpoint, in CI: "[::]:59305 was
 /// never freed").
-fn probe(addr: SocketAddr) -> std::io::Result<()> {
+pub fn probe(addr: SocketAddr) -> std::io::Result<()> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
     if addr.is_ipv6() {

@@ -66,6 +66,7 @@ jni = { workspace = true, optional = true }
 ndk-context = { workspace = true, optional = true }
 
 [dev-dependencies]
+getrandom = { workspace = true }
 camino = { workspace = true }
 # A logger of another library's, in place before the log sink (logs.rs).
 log = { workspace = true }

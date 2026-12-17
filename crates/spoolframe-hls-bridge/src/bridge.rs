@@ -177,11 +177,12 @@ impl<S> Stream<S> {
 
 /// A new token, unguessable and one URL path segment: what
 /// [`Bridge::register`] serves a stream under, for a caller that keys
-/// a playback the bridge does not serve the same way.
-pub fn token() -> String {
+/// a playback the bridge does not serve the same way. An error, and no
+/// token, if the OS gives no random bytes.
+pub fn token() -> Result<String, getrandom::Error> {
     let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).expect("the OS has randomness");
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    getrandom::fill(&mut bytes)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// What [`Bridge::on_request`] calls, with the token of each request for
@@ -361,17 +362,18 @@ impl<S: Source> Bridge<S> {
         true
     }
 
-    /// Serve `stream` under a new token; the token, for its URL.
-    pub fn register(&self, stream: Stream<S>) -> String {
+    /// Serve `stream` under a new token; the token, for its URL. An
+    /// error, with nothing served, if no token could be made ([`token`]).
+    pub fn register(&self, stream: Stream<S>) -> Result<String, getrandom::Error> {
         self.register_shared(Arc::new(stream))
     }
 
     /// Serve `stream`, which the caller keeps too, under a new token; the
     /// token, for its URL.
-    pub fn register_shared(&self, stream: Arc<Stream<S>>) -> String {
-        let token = token();
+    pub fn register_shared(&self, stream: Arc<Stream<S>>) -> Result<String, getrandom::Error> {
+        let token = token()?;
         self.streams.lock().expect("never poisoned").insert(token.clone(), stream);
-        token
+        Ok(token)
     }
 
     /// `token`'s stream, while it's served.

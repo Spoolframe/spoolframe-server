@@ -609,7 +609,7 @@ impl Client {
             live,
         };
         let mut bytes = [0u8; CODE_LEN];
-        getrandom::fill(&mut bytes).expect("the OS gives random bytes");
+        crate::error::fill_random(&mut bytes)?;
         let code = PairingCode::from_bytes(bytes);
         let link = PairingLink {
             endpoint: *endpoint.id().as_bytes(),

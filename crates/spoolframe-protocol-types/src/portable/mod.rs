@@ -28,12 +28,12 @@ pub use roots::handle_hex;
 pub mod soft_key;
 
 pub use roots::{
-    AddedRoot, GENESIS_DOMAIN, GenesisError, HANDLE_LEN, IdentityGenesis, MAX_ATTESTATION_OBJECT,
-    MAX_AUTHENTICATOR_DATA, MAX_CLIENT_DATA_JSON, MAX_CREDENTIAL_ID, MAX_DER_SIGNATURE,
-    MAX_ROOT_CHANGES, MAX_ROOTS, P256_PUBLIC_KEY_LEN, PORTABLE_RP, ROOT_ADD_DOMAIN,
-    ROOT_ENDORSE_DOMAIN, RemovedRoot, RootChanges, RootKey, RootRegistration, RootSet,
-    RootSignature, USER_ID_CONTEXT, WebAuthnError, portable_rp_id_hash, root_add_message,
-    root_endorse_message,
+    AddedRoot, CredentialId, GENESIS_DOMAIN, GenesisError, HANDLE_LEN, IdentityGenesis,
+    InvalidCredentialId, MAX_ATTESTATION_OBJECT, MAX_AUTHENTICATOR_DATA, MAX_CLIENT_DATA_JSON,
+    MAX_CREDENTIAL_ID, MAX_DER_SIGNATURE, MAX_ROOT_CHANGES, MAX_ROOTS, P256_PUBLIC_KEY_LEN,
+    PORTABLE_RP, ROOT_ADD_DOMAIN, ROOT_ENDORSE_DOMAIN, RemovedRoot, RootChanges, RootKey,
+    RootRegistration, RootSet, RootSignature, Roots, USER_ID_CONTEXT, WebAuthnError,
+    portable_rp_id_hash, root_add_message, root_endorse_message,
 };
 
 /// Bytes in a [`PortableUserId`]: an Ed25519 public key.
@@ -862,7 +862,7 @@ pub fn root_set(
     states: &[PortableIdentityState],
 ) -> RootSet {
     let first = match genesis {
-        Some(genesis) => genesis.roots.clone(),
+        Some(genesis) => genesis.roots.to_vec(),
         None => vec![RootKey::phrase_of(user)],
     };
     let signers: Vec<RootKey> = states.iter().map(PortableIdentityState::signer).collect();

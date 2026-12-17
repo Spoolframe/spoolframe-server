@@ -77,12 +77,14 @@ impl Source for Master {
 }
 
 async fn master(bridge: Bridge<Master>) -> String {
-    let token = bridge.register(Stream::new(
-        Master(Arc::new(watch::channel(()).0)),
-        Kind::hls(),
-        None,
-        Default::default(),
-    ));
+    let token = bridge
+        .register(Stream::new(
+            Master(Arc::new(watch::channel(()).0)),
+            Kind::hls(),
+            None,
+            Default::default(),
+        ))
+        .unwrap();
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("binds");
     let addr: SocketAddr = listener.local_addr().expect("bound");
     tokio::spawn(async move { bridge.serve(listener).await });

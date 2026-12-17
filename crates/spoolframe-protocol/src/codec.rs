@@ -52,7 +52,7 @@ pub fn encode_limited<T: Serialize>(value: &T, limit: usize) -> Result<Vec<u8>, 
                 len: limit as u64 + 1,
             }
         } else {
-            CodecError::Encode(error.to_string())
+            CodecError::Encode(error)
         }
     })?;
     Ok(buffer.bytes)
@@ -163,7 +163,7 @@ pub async fn read_reply_bytes<R: AsyncRead + Unpin>(
     while bytes.len() < length {
         let chunk = reader.read_u32().await?;
         if chunk == 0 || chunk > MAX_FRAME || chunk as usize > length - bytes.len() {
-            return Err(CodecError::Decode("invalid RPC reply chunk length".into()));
+            return Err(CodecError::BadChunk { len: chunk });
         }
         // Held as it arrives, a step at a time: a reply that announces
         // 64 MiB and sends little holds little (review 2026-10-12).
@@ -177,7 +177,7 @@ pub async fn read_reply_bytes<R: AsyncRead + Unpin>(
                 let grow = offset.max(READ_STEP).min(length - offset);
                 bytes
                     .try_reserve_exact(grow)
-                    .map_err(|e| CodecError::Decode(e.to_string()))?;
+                    .map_err(CodecError::NoMemory)?;
             }
             bytes.resize(offset + step, 0);
             reader.read_exact(&mut bytes[offset..]).await?;
@@ -192,21 +192,31 @@ pub async fn read_reply_bytes<R: AsyncRead + Unpin>(
 const READ_STEP: usize = 64 << 10;
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum CodecError {
     #[error("stream error: {0}")]
     Io(#[from] std::io::Error),
     #[error("message of {len} bytes exceeds its size limit")]
     TooLarge { len: u64 },
+    /// The value is not one CBOR can hold, or the writer failed.
     #[error("cannot encode: {0}")]
-    Encode(String),
+    Encode(#[source] ciborium::ser::Error<std::io::Error>),
+    /// The bytes are not CBOR, or not the shape asked for.
     #[error("cannot decode: {0}")]
-    Decode(String),
+    Decode(#[source] ciborium::de::Error<std::io::Error>),
+    /// A reply chunk of no bytes, over [`MAX_FRAME`], or past the length
+    /// the reply announced.
+    #[error("an RPC reply chunk of {len} bytes does not fit the reply")]
+    BadChunk { len: u32 },
+    /// Room for a reply that fits its limit could not be had.
+    #[error("cannot hold the reply: {0}")]
+    NoMemory(#[source] std::collections::TryReserveError),
 }
 
 /// Encode `value` as one frame's payload.
 pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, CodecError> {
     let mut bytes = Vec::new();
-    ciborium::into_writer(value, &mut bytes).map_err(|e| CodecError::Encode(e.to_string()))?;
+    ciborium::into_writer(value, &mut bytes).map_err(CodecError::Encode)?;
     Ok(bytes)
 }
 
@@ -224,13 +234,13 @@ pub fn encoded_len<T: Serialize>(value: &T) -> Result<usize, CodecError> {
         }
     }
     let mut counted = Counting(0);
-    ciborium::into_writer(value, &mut counted).map_err(|e| CodecError::Encode(e.to_string()))?;
+    ciborium::into_writer(value, &mut counted).map_err(CodecError::Encode)?;
     Ok(counted.0)
 }
 
 /// Decode one frame's payload.
 pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, CodecError> {
-    ciborium::from_reader(bytes).map_err(|e| CodecError::Decode(e.to_string()))
+    ciborium::from_reader(bytes).map_err(CodecError::Decode)
 }
 
 /// For tests: `value` comes back from a frame as it went in.
@@ -238,6 +248,16 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, CodecError> {
 pub(crate) fn round_trip<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(value: T) {
     let bytes = encode(&value).unwrap();
     assert_eq!(decode::<T>(&bytes).unwrap(), value);
+}
+
+/// A decode error keeps ciborium's as its source, and says what it was.
+#[test]
+fn a_decode_error_keeps_its_cause() {
+    use std::error::Error as _;
+    let err = decode::<String>(&[0x01]).unwrap_err();
+    assert!(matches!(err, CodecError::Decode(_)), "{err:?}");
+    assert!(err.source().is_some(), "{err:?}");
+    assert!(err.to_string().starts_with("cannot decode: "), "{err}");
 }
 
 /// The most characters of a request's `type` that [`request_type`] and

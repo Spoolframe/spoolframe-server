@@ -335,6 +335,17 @@ pub enum SpoolError {
     #[cfg(feature = "hls-bridge")]
     #[error("the player bridge can't start: {message}")]
     Bridge { message: String },
+    /// The device gave no random bytes, so no key, code or name that
+    /// must not be guessed was made, and nothing was done.
+    ///
+    /// Last, as each variant added after a release must be: UniFFI tags
+    /// an error by its place, so bindings already built keep reading the
+    /// variants before it as they did.
+    ///
+    /// `reason`, not `message`: Kotlin's `Throwable` has a `message` of
+    /// its own, and a field of that name does not compile there.
+    #[error("{reason}")]
+    NoRandomness { reason: String },
 }
 
 /// Why a recovery phrase isn't one.
@@ -442,6 +453,9 @@ impl From<SdkError> for SpoolError {
             SdkError::PlaybackClosed => Self::PlaybackClosed,
             SdkError::PlaybackChanged => Self::PlaybackChanged,
             SdkError::Unavailable(message) => Self::Unavailable { message },
+            e @ SdkError::NoRandomness(_) => Self::NoRandomness {
+                reason: e.to_string(),
+            },
             SdkError::StaleProgress => Self::StaleProgress,
             SdkError::RevisionConflict { revision } => Self::RevisionConflict { revision },
             SdkError::Storage(e) => Self::Storage { message: e.0 },

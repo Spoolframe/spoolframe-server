@@ -198,7 +198,7 @@ impl Vod<'_> {
         let duration = crate::watch::length(descriptor.duration, &found.item);
         let shown = crate::playback::Shown::of(&found.item, descriptor.duration);
         let viewer = viewer(who, &caller.client);
-        let handle = Playbacks::new_handle();
+        let handle = Playbacks::new_handle().map_err(crate::store::StoreError::from)?;
         // A device keeps "now + next": the one playing and this one, which
         // may be the next track it prepares while that plays (iOS gapless
         // audio). Its other encodes, not read lately, are abandoned: free
@@ -472,8 +472,9 @@ impl Vod<'_> {
         // SA probed the file; this server's catalog has only its listing.
         let duration = duration.or_else(|| crate::watch::length(None, &found.item));
         let endpoint = caller.device.to_string();
+        let new_handle = Playbacks::new_handle().map_err(crate::store::StoreError::from)?;
         let handle = self.services.playbacks.start(
-            Playbacks::new_handle(),
+            new_handle,
             Opened {
                 trace,
                 viewer: viewer(who, &caller.client),

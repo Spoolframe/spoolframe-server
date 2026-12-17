@@ -220,7 +220,7 @@ mod tests {
             .concat();
             assert!(matches!(
                 codec::read_reply::<_, Response>(&mut bytes.as_slice()).await,
-                Err(CodecError::Decode(_))
+                Err(CodecError::BadChunk { .. })
             ));
         }
         let truncated = [

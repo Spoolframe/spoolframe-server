@@ -1555,11 +1555,10 @@ impl Playbacks {
     }
 
     /// A new, unguessable handle, before its playback is opened: a
-    /// conversion names its files after it.
-    pub fn new_handle() -> PlaybackHandle {
-        let mut bytes = [0u8; 16];
-        getrandom::fill(&mut bytes).expect("the OS gives random bytes");
-        PlaybackHandle(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    /// conversion names its files after it. An error, and no handle, if
+    /// the OS gives no random bytes.
+    pub fn new_handle() -> Result<PlaybackHandle, crate::files::NoRandomness> {
+        crate::files::random_hex(16).map(PlaybackHandle)
     }
 
     /// Open `opened` as `handle`; the session was checked by the caller
@@ -2477,7 +2476,7 @@ pub(crate) mod tests {
     /// A playback `connection` starts on `endpoint`.
     fn start_from(p: &Playbacks, endpoint: &str, connection: ConnectionId) -> PlaybackHandle {
         p.start(
-            Playbacks::new_handle(),
+            Playbacks::new_handle().unwrap(),
             Opened {
                 connection,
                 ..opened_on(endpoint)
@@ -2563,7 +2562,7 @@ pub(crate) mod tests {
         .await;
         let p = Playbacks::default();
         let h = p.start(
-            Playbacks::new_handle(),
+            Playbacks::new_handle().unwrap(),
             Opened {
                 conversion: Some(old.clone()),
                 ..opened_on("e")
@@ -2651,7 +2650,7 @@ pub(crate) mod tests {
             frame_rate: None,
         };
         let h = p.start(
-            Playbacks::new_handle(),
+            Playbacks::new_handle().unwrap(),
             Opened {
                 display: Some(sdr.clone()),
                 ..opened_on("e")
@@ -2878,7 +2877,7 @@ pub(crate) mod tests {
                 .expect("room on the session");
             p.end_conversions_on_where(&holder, connection, |_| true);
             p.start(
-                Playbacks::new_handle(),
+                Playbacks::new_handle().unwrap(),
                 Opened {
                     connection,
                     holder,
@@ -3081,7 +3080,7 @@ pub(crate) mod tests {
         let h = start_on(&p, "tv");
         let s = SessionId("s".into());
         let other = p.start(
-            Playbacks::new_handle(),
+            Playbacks::new_handle().unwrap(),
             Opened {
                 session: SessionId("other".into()),
                 ..opened_on("laptop")
@@ -3326,7 +3325,7 @@ pub(crate) mod tests {
         let playbacks = Playbacks::default();
         playbacks.observe(Arc::new(Plays::new(h.watch.clone())));
         playbacks.start(
-            Playbacks::new_handle(),
+            Playbacks::new_handle().unwrap(),
             Opened {
                 played: Played {
                     principal: h.alice,

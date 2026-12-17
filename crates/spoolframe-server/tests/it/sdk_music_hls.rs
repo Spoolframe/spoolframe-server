@@ -75,12 +75,14 @@ async fn open(session: &Session, bridge: &Bridge<SdkSource>, addr: &str, key: &s
         "{:?}",
         playback.snapshot().plan
     );
-    let token = bridge.register(Stream::new(
-        SdkSource::new(playback.clone(), playback.snapshot().plan),
-        Kind::hls(),
-        None,
-        Default::default(),
-    ));
+    let token = bridge
+        .register(Stream::new(
+            SdkSource::new(playback.clone(), playback.snapshot().plan),
+            Kind::hls(),
+            None,
+            Default::default(),
+        ))
+        .unwrap();
     Play {
         playback,
         base: format!("http://{addr}/{token}"),
@@ -256,12 +258,14 @@ async fn two_overlapping_plays_each_keep_their_own_track() {
         )
         .await
         .unwrap();
-    let token = bridge.register(Stream::new(
-        SdkSource::new(next.clone(), next.snapshot().plan),
-        Kind::hls(),
-        None,
-        Default::default(),
-    ));
+    let token = bridge
+        .register(Stream::new(
+            SdkSource::new(next.clone(), next.snapshot().plan),
+            Kind::hls(),
+            None,
+            Default::default(),
+        ))
+        .unwrap();
     let second = Play {
         playback: next,
         base: format!("http://{addr}/{token}"),

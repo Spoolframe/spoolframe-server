@@ -19,7 +19,8 @@ use p256::ecdsa::{DerSignature, SigningKey};
 use sha2::{Digest, Sha256};
 
 use super::roots::{
-    HANDLE_LEN, P256_PUBLIC_KEY_LEN, PORTABLE_RP, RootKey, RootRegistration, RootSignature,
+    CredentialId, HANDLE_LEN, P256_PUBLIC_KEY_LEN, PORTABLE_RP, RootKey, RootRegistration,
+    RootSignature,
 };
 
 /// `authenticatorData` flags of an assertion made with a touch and the PIN.
@@ -48,7 +49,7 @@ pub fn client_data_json(kind: &str, challenge: &[u8]) -> Vec<u8> {
 #[derive(Clone)]
 pub struct SoftKey {
     signing: SigningKey,
-    credential_id: Vec<u8>,
+    credential_id: CredentialId,
     /// The resident credential's `user.id`: the identity's handle.
     user_handle: Option<[u8; 32]>,
 }
@@ -61,7 +62,7 @@ impl SoftKey {
             .expect("a small repeated byte is a valid P-256 scalar");
         Self {
             signing,
-            credential_id: vec![seed; 32],
+            credential_id: CredentialId::try_from(vec![seed; 32]).expect("32 bytes"),
             user_handle: None,
         }
     }
@@ -75,7 +76,7 @@ impl SoftKey {
         let signing = SigningKey::from_bytes(&scalar.into()).ok()?;
         Some(Self {
             signing,
-            credential_id: random[32..].to_vec(),
+            credential_id: CredentialId::try_from(&random[32..]).expect("32 bytes"),
             user_handle: None,
         })
     }
@@ -275,10 +276,12 @@ mod tests {
     /// device signs in is its own business.
     #[test]
     fn a_genesis_and_an_addition_signed_in_mixed_forms_hold() {
-        use crate::portable::{AddedRoot, IdentityGenesis, root_add_message, root_endorse_message};
+        use crate::portable::{
+            AddedRoot, IdentityGenesis, Roots, root_add_message, root_endorse_message,
+        };
         let (linux, iphone) = (SoftKey::from_seed(3), SoftKey::from_seed(4));
-        let roots = vec![linux.root(), iphone.root()];
-        let message = IdentityGenesis::message(&HANDLE, &roots).unwrap();
+        let roots = Roots::try_from(vec![linux.root(), iphone.root()]).unwrap();
+        let message = IdentityGenesis::message(&HANDLE, &roots);
         let genesis = IdentityGenesis {
             handle: HANDLE,
             roots,

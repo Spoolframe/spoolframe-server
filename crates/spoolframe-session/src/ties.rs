@@ -314,7 +314,8 @@ mod tests {
         let a = SoftKey::from_seed(3);
         let handle = [0x33; 32];
         let roots: Vec<RootKey> = vec![a.root()];
-        let message = IdentityGenesis::message(&handle, &roots).unwrap();
+        let roots = spoolframe_protocol::portable::Roots::try_from(roots).unwrap();
+        let message = IdentityGenesis::message(&handle, &roots);
         let genesis = IdentityGenesis {
             handle,
             signatures: vec![a.assert(&message)],
@@ -370,7 +371,8 @@ mod tests {
         let a = SoftKey::from_seed(3);
         let handle = [0x33; 32];
         let roots: Vec<RootKey> = vec![a.root()];
-        let message = IdentityGenesis::message(&handle, &roots).unwrap();
+        let roots = spoolframe_protocol::portable::Roots::try_from(roots).unwrap();
+        let message = IdentityGenesis::message(&handle, &roots);
         let genesis = IdentityGenesis {
             handle,
             signatures: vec![a.assert_webauthn(&message)],

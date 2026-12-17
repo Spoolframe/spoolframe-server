@@ -7481,6 +7481,7 @@ version = "0.22.0"
 dependencies = [
  "async-trait",
  "camino",
+ "getrandom 0.4.4",
  "jni 0.22.4",
  "log",
  "ndk-context",

@@ -5,7 +5,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use serde_json::Value;
 use spoolframe_protocol::portable::{
     AddedRoot, DevicePublicKey, IdentityGenesis, PortableIdentityState, PortableUserId,
-    RemovedRoot, RootKey, RootSignature, StateChanges, StateError, UserDeviceCredential,
+    RemovedRoot, RootKey, RootSignature, Roots, StateChanges, StateError, UserDeviceCredential,
     root_add_message, root_endorse_message, root_set,
 };
 
@@ -27,7 +27,7 @@ fn bytes(text: &Value) -> Vec<u8> {
 fn root(v: &Value) -> RootKey {
     RootKey::SecurityKey {
         public_key: bytes(&v["public_key"]).try_into().unwrap(),
-        credential_id: bytes(&v["credential_id"]),
+        credential_id: bytes(&v["credential_id"]).try_into().unwrap(),
     }
 }
 
@@ -46,7 +46,7 @@ fn genesis() -> IdentityGenesis {
     let v = vectors();
     IdentityGenesis {
         handle: bytes(&v["handle"]).try_into().unwrap(),
-        roots: vec![root(&v["a"]), root(&v["b"])],
+        roots: vec![root(&v["a"]), root(&v["b"])].try_into().unwrap(),
         signatures: v["genesis_signatures"]
             .as_array()
             .unwrap()
@@ -80,7 +80,7 @@ fn a_genesis_of_two_keys_lays_out_verifies_and_derives_its_id() {
     let v = vectors();
     let genesis = genesis();
     assert_eq!(
-        IdentityGenesis::message(&genesis.handle, &genesis.roots).unwrap(),
+        IdentityGenesis::message(&genesis.handle, &genesis.roots),
         bytes(&v["genesis_message"])
     );
     assert_eq!(genesis.verify(), Ok(()));
@@ -102,10 +102,11 @@ fn a_genesis_of_one_phrase_root_keeps_the_phrase_id() {
     let phrase = SigningKey::from_bytes(&[7; 32]);
     let root = RootKey::Phrase(phrase.verifying_key().to_bytes());
     let handle = [0x44; 32];
-    let message = IdentityGenesis::message(&handle, std::slice::from_ref(&root)).unwrap();
+    let roots = Roots::one(root);
+    let message = IdentityGenesis::message(&handle, &roots);
     let genesis = IdentityGenesis {
         handle,
-        roots: vec![root],
+        roots,
         signatures: vec![phrase.sign(&message).into()],
     };
     assert_eq!(genesis.verify(), Ok(()));

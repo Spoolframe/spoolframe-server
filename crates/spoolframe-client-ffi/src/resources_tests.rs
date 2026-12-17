@@ -191,8 +191,9 @@ fn opened() -> (Arc<Registered>, Arc<Hls>) {
         sdk::PlaybackOptions::default(),
         snapshot(),
     );
-    let opened =
-        RegisteredPlayback::take(open_under_token(managed, None, Default::default(), None));
+    let opened = RegisteredPlayback::take(
+        open_under_token(managed, None, Default::default(), None).unwrap(),
+    );
     (opened.playback, backend)
 }
 
@@ -370,12 +371,9 @@ async fn a_playback_replanned_behind_the_player_says_so_once_then_reads_the_new_
         sdk::PlaybackOptions::default(),
         snapshot(),
     );
-    let playback = SpoolPlayback::new(open_under_token(
-        managed.clone(),
-        None,
-        Default::default(),
-        None,
-    ));
+    let playback = SpoolPlayback::new(
+        open_under_token(managed.clone(), None, Default::default(), None).unwrap(),
+    );
     let before = playback.token();
     managed
         .change_quality(sdk::PlaybackQuality::Auto, Duration::ZERO)

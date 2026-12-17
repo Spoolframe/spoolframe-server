@@ -92,6 +92,9 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "ti
 # library builds with cmake (devenv.nix, nix/package.nix). Iroh picks its
 # provider from its own features, so it never falls back to ring while
 # nothing turns on `tls-ring`.
+# 1.5 at least: it requires noq-proto 1.5, whose merged stream buffers
+# (noq#866) the SDK's 16 MiB STREAM_WINDOW rests on; noq-proto 1.4 closed
+# a connection holding more than 2,048 packets unread.
 iroh = { version = "1.5", default-features = false, features = ["tls-aws-lc-rs"] }
 # The process's TLS provider, installed by the binaries that also link
 # reqwest 0.12 (see `reqwest` below): aws-lc-rs, the same as iroh's.

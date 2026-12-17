@@ -22,6 +22,7 @@ fn every_variant() -> Vec<SdkError> {
         SdkError::PlaybackChanged,
         SdkError::Unavailable("the mount is down".into()),
         SdkError::StaleProgress,
+        SdkError::NoRandomness(getrandom::Error::UNSUPPORTED),
         SdkError::RevisionConflict { revision: 7 },
         SdkError::Storage(StorageError("keychain locked".into())),
         SdkError::Unreachable("server".into()),

@@ -57,7 +57,7 @@ fn stdin_line() -> Result<Zeroizing<String>> {
 )]
 pub fn new_password(from: PasswordFrom) -> Result<(Zeroizing<String>, bool)> {
     let password = match from {
-        PasswordFrom::Generate => return Ok((archive::generate_password(), true)),
+        PasswordFrom::Generate => return Ok((archive::generate_password()?, true)),
         PasswordFrom::Stdin => stdin_line()?,
         PasswordFrom::Prompt => {
             eprintln!("{PASSWORD_WARNING}\n");

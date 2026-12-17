@@ -124,7 +124,7 @@ async fn retiring_url_cancels_a_delayed_reopen() {
 async fn a_stream_its_caller_keeps_is_the_one_served() {
     let bridge = Bridge::new();
     let kept = stream(Arc::new(Backend::default()));
-    let token = bridge.register_shared(kept.clone());
+    let token = bridge.register_shared(kept.clone()).unwrap();
     let entry = MenuEntry { index: 1, name: "English".into(), language: Some("en".into()), forced: false };
     bridge.set_menu(&token, vec![entry.clone()]);
     assert_eq!((kept.menu(), bridge.stream(&token).is_some_and(|s| Arc::ptr_eq(&s, &kept))), (Some(vec![entry]), true));

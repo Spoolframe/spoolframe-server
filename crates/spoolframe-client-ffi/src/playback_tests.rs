@@ -298,7 +298,8 @@ fn playing(backend: Arc<Backend>, playback: sdk::Playback) -> Arc<SpoolPlayback>
         None,
         Default::default(),
         None,
-    );
+    )
+    .unwrap();
     SpoolPlayback::new(opened)
 }
 
@@ -330,7 +331,7 @@ fn with_external_subtitle() -> sdk::Playback {
 
 #[tokio::test]
 async fn an_abandoned_completed_result_closes_its_token() {
-    let opened = open_under_token(managed(), None, Default::default(), None);
+    let opened = open_under_token(managed(), None, Default::default(), None).unwrap();
     let token = opened.0.as_ref().unwrap().playback.token.clone();
     assert!(registered(&token).is_some());
     drop(opened);
@@ -678,7 +679,8 @@ async fn a_call_while_the_new_plan_is_served_finds_the_playback_open() {
         None,
         Default::default(),
         None,
-    );
+    )
+    .unwrap();
     let opened = run(crate::bridge::serve_opened(opened)).await.unwrap();
     let playback = SpoolPlayback::new(opened);
     plan_again_behind(&playback).await;
@@ -723,7 +725,9 @@ async fn a_subtitle_still_read_as_text_is_not_ready_after_the_wait() {
 
 #[tokio::test]
 async fn a_reopened_playback_keeps_its_subtitle_menu() {
-    let opened = open_under_token(managed(), None, Default::default(), None).take();
+    let opened = open_under_token(managed(), None, Default::default(), None)
+        .unwrap()
+        .take();
     let entry = SubtitleEntry {
         index: 2,
         name: "English".into(),
@@ -762,7 +766,9 @@ async fn a_playback_the_bridge_does_not_serve_is_open_under_its_token() {
         source_codec: None,
     };
     let managed = adopted(Arc::default(), playback);
-    let opened = open_under_token(managed, None, Default::default(), None).take();
+    let opened = open_under_token(managed, None, Default::default(), None)
+        .unwrap()
+        .take();
     let stream = registered(&opened.playback.token).map(|p| p.stream.is_some());
     assert_eq!(stream, Some(false));
     unregister(&opened.playback.token);
@@ -822,7 +828,7 @@ async fn a_stopped_playback_reads_nothing() {
 #[cfg(feature = "hls-bridge")]
 #[tokio::test]
 async fn a_direct_playback_is_served_as_its_file_on_loopback() {
-    let opened = open_under_token(managed(), None, Default::default(), None);
+    let opened = open_under_token(managed(), None, Default::default(), None).unwrap();
     let opened = run(crate::bridge::serve_opened(opened))
         .await
         .map(RegisteredPlayback::take)

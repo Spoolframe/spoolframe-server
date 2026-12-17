@@ -62,12 +62,41 @@ async fn saved_addrs(storage: &Arc<MemoryStorage>, id: &str) -> Vec<SocketAddr> 
     entry.addrs
 }
 
+/// A port free now on 127.0.0.1 and [::1], and below the range the
+/// system hands out to a socket bound to port 0
+/// (`net.ipv4.ip_local_port_range`). The tests here stop a stub and
+/// later start one on the same address; while it is free in between, no
+/// other test's socket bound to port 0 can be given it. Only one that
+/// names this very port could, as another test here picking the same
+/// one at random.
+async fn spare_port() -> u16 {
+    let handed_out_from = tokio::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .await
+        .ok()
+        .and_then(|range| range.split_whitespace().next()?.parse::<u16>().ok())
+        .unwrap_or(32_768);
+    for _ in 0..1_000 {
+        let mut bytes = [0u8; 2];
+        getrandom::fill(&mut bytes).expect("random bytes");
+        let port = 10_000 + u16::from_le_bytes(bytes) % (handed_out_from - 10_000);
+        let free = |ip: &str| crate::stub::probe(SocketAddr::new(ip.parse().unwrap(), port));
+        if free("127.0.0.1").is_ok() && free("::1").is_ok() {
+            return port;
+        }
+    }
+    panic!("no port free below {handed_out_from}");
+}
+
 /// A stub server on loopback, on IPv4 and IPv6: two addresses, of which
-/// a client is given only the first.
+/// a client is given only the first. Both on a [`spare_port`].
 async fn two_address_stub(key: &SecretKey) -> (Stub, SocketAddr, SocketAddr) {
+    let port = spare_port().await;
     let stub = Stub::start_on(
         key.clone(),
-        &["127.0.0.1:0".parse().unwrap(), "[::1]:0".parse().unwrap()],
+        &[
+            SocketAddr::new("127.0.0.1".parse().unwrap(), port),
+            SocketAddr::new("::1".parse().unwrap(), port),
+        ],
     )
     .await;
     let bound = stub.bound();

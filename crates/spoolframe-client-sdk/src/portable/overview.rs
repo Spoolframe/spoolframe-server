@@ -151,7 +151,7 @@ mod tests {
     fn key() -> RootKey {
         RootKey::SecurityKey {
             public_key: [4; 65],
-            credential_id: vec![1],
+            credential_id: spoolframe_protocol::portable::CredentialId::try_from(vec![1]).unwrap(),
         }
     }
 

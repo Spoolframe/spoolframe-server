@@ -3992,12 +3992,14 @@ async fn the_bridge_master_of_an_external_pick_has_an_option_per_track() {
     let addr = listener.local_addr().unwrap();
     let serving = bridge.clone();
     tokio::spawn(async move { serving.serve(listener).await });
-    let token = bridge.register(Stream::new(
-        AppSource(playback.clone()),
-        Kind::hls(),
-        Some(external),
-        Default::default(),
-    ));
+    let token = bridge
+        .register(Stream::new(
+            AppSource(playback.clone()),
+            Kind::hls(),
+            Some(external),
+            Default::default(),
+        ))
+        .unwrap();
     let menu = tracks
         .subtitles
         .iter()

@@ -84,8 +84,8 @@ pub use catalog_view::{
     AlbumTracks, ItemsSource, LibraryPager, SeasonEpisodes, ShowDetail, ShowTree, WatchScope,
 };
 pub use client::{
-    Client, ClientOptions, Device, DeviceSignIn, ROUND_RETRY, STREAM_WINDOW, ServersWatch,
-    TraceParent, TraceSource, WeakClient, default_features,
+    CONNECTION_WINDOW, Client, ClientOptions, Device, DeviceSignIn, ROUND_RETRY, STREAM_WINDOW,
+    ServersWatch, TraceParent, TraceSource, WeakClient, default_features,
 };
 pub use connection::Timeouts;
 pub use profile_store::{ProfileStore, profile_hash};
@@ -166,12 +166,12 @@ pub use playlist_cursor::{PlayFrom, PlaylistCursor, PlaylistSource, UpNext, UpNe
 pub use playlist_edits::{Edited, PLAYLIST_PAGE};
 pub use playlists::{PlaylistChange, PlaylistEdited, PlaylistEvent, PlaylistList, PlaylistUpdate};
 pub use portable::{
-    CredentialError, DevicePublicKey, GuestPairing, GuestServer, HANDLE_LEN, IdentityGenesis,
-    IdentityRecord, KeyAssertion, MAX_IDENTITY_NAME, PORTABLE_RP, PhraseError, Portable,
-    PortableIdentity, PortableIdentityState, PortableRoot, PortableUserId, RecoveryPhrase,
-    RevokedKey, RootKey, RootLocation, RootRegistration, RootSet, RootSignature, RootSigner,
-    RootSyncRefused, SecurityKey, SecurityKeyError, SoftSecurityKey, StateError, TieProof,
-    UserDeviceCredential, WebAuthnError,
+    CredentialError, CredentialId, DevicePublicKey, GuestPairing, GuestServer, HANDLE_LEN,
+    IdentityGenesis, IdentityRecord, KeyAssertion, MAX_IDENTITY_NAME, PORTABLE_RP, PhraseError,
+    Portable, PortableIdentity, PortableIdentityState, PortableRoot, PortableUserId,
+    RecoveryPhrase, RevokedKey, RootKey, RootLocation, RootRegistration, RootSet, RootSignature,
+    RootSigner, RootSyncRefused, Roots, SecurityKey, SecurityKeyError, SoftSecurityKey, StateError,
+    TieProof, UserDeviceCredential, WebAuthnError,
 };
 pub use profile_events::{OwnProfileEvents, ProfileChange, ProfileEvent, SessionEndReason};
 pub use quality::NotAQuality;

@@ -1158,7 +1158,7 @@ fn an_app_refuses_a_server_s_recovery_phrase() {
 #[test]
 fn the_server_refuses_a_person_s_recovery_phrase() {
     use spoolframe_server::backup::phrase;
-    let (_root, personal) = spoolframe_client_sdk::PortableRoot::generate();
+    let (_root, personal) = spoolframe_client_sdk::PortableRoot::generate().unwrap();
     let words = personal.words().join(" ");
     assert_eq!(
         phrase::key(&words).unwrap_err(),

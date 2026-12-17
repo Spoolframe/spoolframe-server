@@ -322,6 +322,12 @@ async fn follow_paths(
     tokio::pin!(closed);
     loop {
         let found = tokio::select! {
+            // Events first: a path opened just before the connection
+            // closed is still reached, and its event is still waiting
+            // here. Unbiased, the close could win and drop it, and the
+            // address would never be saved (an app closed, or a device
+            // put away, the moment iroh found the server's other address).
+            biased;
             event = events.next() => match event {
                 None => return,
                 Some(

@@ -48,6 +48,8 @@ mod listening;
 mod local_db;
 mod lock;
 mod manager;
+#[cfg(test)]
+pub(crate) use manager::READ;
 mod music;
 mod offline_search;
 pub mod playlist_cache;

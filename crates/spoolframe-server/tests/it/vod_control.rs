@@ -171,7 +171,7 @@ async fn playing(server: &TestServer, origin: Arc<Origin>) -> (Caller, PlaybackH
     let user = caller.who.local().unwrap().user;
     let endpoint = caller.device.to_string();
     let handle = server.services.playbacks.start(
-        Playbacks::new_handle(),
+        Playbacks::new_handle().unwrap(),
         Opened {
             trace: PlaybackTrace::untraced(),
             viewer: Viewer {
@@ -465,7 +465,7 @@ async fn a_url_for_no_playback_looks_for_no_lan_address() {
     let answered = server
         .services
         .vod()
-        .http_url(&caller, &Playbacks::new_handle(), &NoUrls, lan)
+        .http_url(&caller, &Playbacks::new_handle().unwrap(), &NoUrls, lan)
         .await;
     assert!(
         matches!(answered, Ok(Err(HttpPlaybackRefusal::NoSuchPlayback))),

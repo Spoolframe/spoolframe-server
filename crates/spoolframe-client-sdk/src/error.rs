@@ -318,6 +318,10 @@ pub enum SdkError {
     /// identity it names, out of date, or with a proof that fails.
     #[error(transparent)]
     Credential(#[from] CredentialError),
+    /// The device gave no random bytes: no key, code, nonce or name that
+    /// must not be guessed is made without them, so nothing was made.
+    #[error("this device gave no random bytes")]
+    NoRandomness(#[source] getrandom::Error),
     /// An identity state that is not one.
     #[error(transparent)]
     IdentityState(#[from] StateError),
@@ -713,6 +717,12 @@ impl SdkError {
             other => SdkError::Server(other.to_string()),
         }
     }
+}
+
+/// `buf` filled from the OS's randomness; [`SdkError::NoRandomness`] if
+/// it gives none.
+pub(crate) fn fill_random(buf: &mut [u8]) -> Result<(), SdkError> {
+    getrandom::fill(buf).map_err(SdkError::NoRandomness)
 }
 
 #[cfg(test)]

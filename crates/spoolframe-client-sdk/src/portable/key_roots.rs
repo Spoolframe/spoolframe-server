@@ -27,8 +27,9 @@ use zeroize::Zeroizing;
 
 pub use spoolframe_protocol::portable::soft_key::SoftKey;
 pub use spoolframe_protocol::portable::{
-    AddedRoot, GenesisError, HANDLE_LEN, IdentityGenesis, IdentityRecord, MAX_ROOTS, PORTABLE_RP,
-    RemovedRoot, RootKey, RootRegistration, RootSet, RootSignature, StateChanges, WebAuthnError,
+    AddedRoot, CredentialId, GenesisError, HANDLE_LEN, IdentityGenesis, IdentityRecord, MAX_ROOTS,
+    PORTABLE_RP, RemovedRoot, RootKey, RootRegistration, RootSet, RootSignature, Roots,
+    StateChanges, WebAuthnError,
 };
 use spoolframe_protocol::portable::{root_add_message, root_endorse_message, root_set};
 
@@ -251,7 +252,7 @@ impl SoftSecurityKey {
         }
         let key = loop {
             let mut random = Zeroizing::new([0u8; 64]);
-            getrandom::fill(random.as_mut()).expect("the OS gives random bytes");
+            crate::error::fill_random(random.as_mut())?;
             if let Some(key) = SoftKey::from_random(*random) {
                 break key;
             }
@@ -343,7 +344,7 @@ impl std::fmt::Debug for RootSigner<'_> {
 /// A root's credential id, if it is a security key's.
 fn credential_id(root: &RootKey) -> Option<Vec<u8>> {
     match root {
-        RootKey::SecurityKey { credential_id, .. } => Some(credential_id.clone()),
+        RootKey::SecurityKey { credential_id, .. } => Some(credential_id.to_vec()),
         RootKey::Phrase(_) => None,
     }
 }
@@ -429,7 +430,7 @@ impl super::Portable {
             )));
         }
         let mut handle = [0u8; HANDLE_LEN];
-        getrandom::fill(&mut handle).expect("the OS gives random bytes");
+        crate::error::fill_random(&mut handle)?;
         let mut roots = Vec::with_capacity(keys.len());
         for key in keys {
             let root = register_with(*key, handle, name).await?;
@@ -441,9 +442,10 @@ impl super::Portable {
             }
             roots.push(root);
         }
-        let message = IdentityGenesis::message(&handle, &roots).expect("at most 8 roots");
+        let roots = Roots::try_from(roots).map_err(|e| SdkError::InvalidInput(e.to_string()))?;
+        let message = IdentityGenesis::message(&handle, &roots);
         let mut signatures = Vec::with_capacity(keys.len());
-        for (key, root) in keys.iter().zip(&roots) {
+        for (key, root) in keys.iter().zip(roots.iter()) {
             let (_, signature) = assert_with(*key, std::slice::from_ref(root), &message).await?;
             signatures.push(signature);
         }
@@ -1019,7 +1021,7 @@ impl super::Portable {
             return Ok(public_key(&key));
         }
         let mut secret = Zeroizing::new([0u8; 32]);
-        getrandom::fill(secret.as_mut()).expect("the OS gives random bytes");
+        crate::error::fill_random(secret.as_mut())?;
         storage
             .set_secret(keys::PORTABLE_PENDING_DEVICE, Some(secret.to_vec()))
             .await?;
@@ -1175,53 +1177,6 @@ mod tests {
         }
     }
 
-    /// A key whose credentials have ids longer than a root may carry.
-    struct LongIdKey;
-
-    #[async_trait]
-    impl SecurityKey for LongIdKey {
-        async fn register(
-            &self,
-            rp: &str,
-            handle: [u8; HANDLE_LEN],
-            name: &str,
-        ) -> Result<RootKey, SdkError> {
-            match SoftSecurityKey::new().register(rp, handle, name).await? {
-                RootKey::SecurityKey { public_key, .. } => Ok(RootKey::SecurityKey {
-                    public_key,
-                    credential_id: vec![7; 300],
-                }),
-                phrase => Ok(phrase),
-            }
-        }
-
-        async fn assert(
-            &self,
-            _: &str,
-            _: [u8; 32],
-            _: &[Vec<u8>],
-        ) -> Result<Vec<KeyAssertion>, SdkError> {
-            Err(SecurityKeyError::NoCredential.into())
-        }
-    }
-
-    /// P6: a key that makes a credential no root can carry is refused, not
-    /// a panic.
-    #[tokio::test]
-    async fn adding_a_key_with_an_overlong_credential_id_is_refused() {
-        let (desktop, id, a, _) = key_identity().await;
-        let added = desktop
-            .add_root(id, RootSigner::Key(&a), &LongIdKey, "Long")
-            .await;
-        assert!(
-            matches!(
-                added,
-                Err(SdkError::SecurityKey(SecurityKeyError::Other(_)))
-            ),
-            "{added:?}"
-        );
-    }
-
     /// P6: an identity with every root slot taken refuses another key
     /// before the key is asked to make a credential, which would take one
     /// of the key's own resident slots for nothing.
@@ -1247,7 +1202,7 @@ mod tests {
         assert_eq!(genesis.user(), id);
         assert_eq!(genesis.verify(), Ok(()));
         assert_eq!(
-            genesis.roots,
+            genesis.roots.as_slice(),
             [a.credentials()[0].root(), b.credentials()[0].root()]
         );
         // Each key made one credential, for the identity's handle.
@@ -1379,16 +1334,15 @@ mod tests {
             .unwrap();
         let revoked_before = load_revoked(storage.as_ref(), id).await.unwrap();
 
-        let (stranger, _) = super::super::PortableRoot::generate();
+        let (stranger, _) = super::super::PortableRoot::generate().unwrap();
         let stranger_root = RootKey::phrase_of(&stranger.id());
         let handle = [7; HANDLE_LEN];
-        let message =
-            IdentityGenesis::message(&handle, std::slice::from_ref(&stranger_root)).unwrap();
+        let message = IdentityGenesis::message(&handle, &Roots::one(stranger_root.clone()));
         // A genesis that holds, but is the stranger's identity, not `id`;
         // and one whose signature does not hold at all.
         let foreign = IdentityGenesis {
             handle,
-            roots: vec![stranger_root.clone()],
+            roots: Roots::one(stranger_root.clone()),
             signatures: vec![stranger.sign(&message).into()],
         };
         let bogus = IdentityGenesis {
@@ -1635,7 +1589,7 @@ mod tests {
         assert_eq!(genesis.verify(), Ok(()));
         assert!(genesis.signatures.iter().all(is_webauthn), "{genesis:?}");
         assert_eq!(
-            genesis.roots,
+            genesis.roots.as_slice(),
             [a.credentials()[0].root(), b.credentials()[0].root()]
         );
         assert_eq!(a.credentials()[0].user_handle(), Some(genesis.handle));

@@ -191,7 +191,7 @@ fn register(
     subtitle: Option<u32>,
     notes: Arc<Mutex<Vec<String>>>,
     menu: Option<Vec<MenuEntry>>,
-) -> Arc<Registered> {
+) -> Result<Arc<Registered>, SpoolError> {
     let stream = Kind::of(playback).map(|kind| {
         let source = SdkSource::new(managed.clone(), playback.plan.clone());
         let stream = Stream::new(source, kind, subtitle, notes.clone());
@@ -203,7 +203,8 @@ fn register(
     let token = match &stream {
         Some(stream) => bridge().register_shared(stream.clone()),
         None => spoolframe_hls_bridge::token(),
-    };
+    }
+    .map_err(|e| SpoolError::from(sdk::SdkError::NoRandomness(e)))?;
     let playback = Arc::new(Registered {
         token: token.clone(),
         managed,
@@ -219,7 +220,7 @@ fn register(
         .lock()
         .expect("never poisoned")
         .insert(token, playback.clone());
-    playback
+    Ok(playback)
 }
 
 /// `token` is done: no more reads, and the bridge serves it no more.
@@ -1045,7 +1046,7 @@ pub(crate) async fn open(
     let notes = Arc::new(Mutex::new(Vec::new()));
     tokio::spawn(watch(&managed, managed.shares(), notes.clone()));
     let subtitle = tracks.and_then(|t| t.subtitle);
-    Ok(open_under_token(managed, subtitle, notes, None))
+    open_under_token(managed, subtitle, notes, None)
 }
 
 /// Open `managed` under a new token, not served. `subtitle`: the one
@@ -1055,15 +1056,15 @@ pub(crate) fn open_under_token(
     subtitle: Option<u32>,
     notes: Arc<Mutex<Vec<String>>>,
     menu: Option<Vec<MenuEntry>>,
-) -> RegisteredPlayback {
+) -> Result<RegisteredPlayback, SpoolError> {
     let (playback, generation) = managed.snapshot_with_generation();
     let subtitle = playback
         .chosen
         .as_ref()
         .map_or(subtitle, |c| c.selection.subtitle);
     let proxied = managed.proxied();
-    let registered = register(managed, generation, &playback, subtitle, notes, menu);
-    RegisteredPlayback(Some(Opened {
+    let registered = register(managed, generation, &playback, subtitle, notes, menu)?;
+    Ok(RegisteredPlayback(Some(Opened {
         playback: registered,
         start: PlaybackStart {
             url: None,
@@ -1075,7 +1076,7 @@ pub(crate) fn open_under_token(
             markers: playback.markers,
             duration: playback.duration,
         },
-    }))
+    })))
 }
 
 /// `old`'s playback, as it is planned now, under a new token, with its
@@ -1088,7 +1089,7 @@ async fn reopen(
 ) -> Result<RegisteredPlayback, SpoolError> {
     let menu = old.stream.as_ref().and_then(|s| s.menu());
     let subtitle = subtitle.unwrap_or(*old.subtitle.lock().expect("never poisoned"));
-    let opened = open_under_token(old.managed.clone(), subtitle, old.notes.clone(), menu);
+    let opened = open_under_token(old.managed.clone(), subtitle, old.notes.clone(), menu)?;
     // Served where `old` was. A failure closes only the new plan's token:
     // `old` and the server's playback stay open, the player on them.
     #[cfg(feature = "hls-bridge")]

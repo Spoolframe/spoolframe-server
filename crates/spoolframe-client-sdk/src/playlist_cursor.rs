@@ -195,10 +195,10 @@ impl Session {
 }
 
 /// A number below `n`, from the OS.
-pub(crate) fn random_below(n: u32) -> u32 {
+pub(crate) fn random_below(n: u32) -> Result<u32, SdkError> {
     let mut bytes = [0; 4];
-    getrandom::fill(&mut bytes).expect("the OS gives random bytes");
-    u32::from_le_bytes(bytes) % n.max(1)
+    crate::error::fill_random(&mut bytes)?;
+    Ok(u32::from_le_bytes(bytes) % n.max(1))
 }
 
 impl PlaylistCursor {
@@ -209,7 +209,7 @@ impl PlaylistCursor {
         id: &str,
         from: PlayFrom,
         settings: PlaySettings,
-        mut random: impl FnMut(u32) -> u32 + Send,
+        mut random: impl FnMut(u32) -> Result<u32, SdkError> + Send,
     ) -> Result<Self, SdkError> {
         let from = match from {
             PlayFrom::Entry(entry) => Some(entry),
@@ -218,7 +218,7 @@ impl PlaylistCursor {
                 let total = source.page(id, 0, 1).await?.total;
                 let mut picked = None;
                 for _ in 0..RANDOM_PICKS.min(total as usize) {
-                    let page = source.page(id, random(total), 1).await?;
+                    let page = source.page(id, random(total)?, 1).await?;
                     if let Some(pick) = page.entries.first().filter(|e| !e.unavailable) {
                         picked = Some(pick.entry);
                         break;
@@ -781,7 +781,7 @@ pub(crate) mod tests {
         from: PlayFrom,
         settings: PlaySettings,
     ) -> PlaylistCursor {
-        PlaylistCursor::start(server.clone(), "p", from, settings, |_| 0)
+        PlaylistCursor::start(server.clone(), "p", from, settings, |_| Ok(0))
             .await
             .unwrap()
     }
@@ -993,7 +993,7 @@ pub(crate) mod tests {
                 shuffle: true,
                 ..PlaySettings::default()
             },
-            move |_| picks.next().unwrap(),
+            move |_| Ok(picks.next().unwrap()),
         )
         .await
         .unwrap();

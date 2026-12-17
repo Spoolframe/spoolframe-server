@@ -46,18 +46,49 @@ const KEEP_ALIVE: Duration = Duration::from_secs(5);
 /// server's own limit applies.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How much the server may send on one stream before this device reads
-/// it: 2 MiB, about 56 Mbit/s per stream at 300 ms, a relay's or
-/// another continent's; more than QUIC's default, 1.25 MB (about 33
-/// Mbit/s).
+/// it: 16 MiB. A download asks for 8 MiB a read, so a whole read is in
+/// flight at once and the server never waits on credit in the middle of
+/// one (FD-100: at 2 MiB it stalled four times a read, for seconds on a
+/// slow path). It is about 450 Mbit/s per stream at 300 ms, a relay's or
+/// another continent's, and the same as a server's own window when it
+/// plays from a paired server.
 ///
-/// Past a lost packet, or ahead of a reader that has fallen behind, QUIC
-/// holds what follows until it can be read. noq-proto 1.4.0 kept each
-/// full-size packet of it as its own buffer and closed the connection
-/// when it held more than about 2,048 ("too many gaps in stream
-/// buffer"); 2 MiB stays under 1,900 packets of the smallest size QUIC
-/// allows. noq-proto 1.5.0 (noq#866), which iroh 1.5 requires, merges
-/// them, so the window is no longer held down by that limit.
-pub const STREAM_WINDOW: u32 = 2 << 20;
+/// It is a limit, not an allocation: bytes are held only while a stream
+/// is not read, as when a player's buffer is ahead. A 32-bit TV that
+/// reads what it asks for holds little more than a read.
+///
+/// A window this large holds many packets unread, and noq-proto (1.5 on,
+/// noq#866) still closes a stream that holds more than 1,024 separate
+/// spans of them. Spread loss opens one hole per lost packet until its
+/// resend comes, so it is the loss rate that matters. With the window in
+/// flight and a 50 or 150 ms round trip, 16 MiB held 20 % spread loss and
+/// a burst of 100 lost packets, and failed only at 25 to 33 %; 8 MiB failed
+/// at 50 % (`tests/it/stream_window.rs`).
+pub const STREAM_WINDOW: u32 = 16 << 20;
+
+/// How much the server may send on all of a connection's streams
+/// together before this device reads it: 64 MiB, four streams' windows
+/// ([`STREAM_WINDOW`]). A device reads a download, a playback's media and
+/// a subtitle or two at once, each a stream, so four keep each of them
+/// at its full window. Past that, what is not read waits on the server,
+/// not here: QUIC's own default is no bound, so a few streams left unread
+/// would each hold a whole window. On a 32-bit TV that bound is what
+/// matters.
+pub const CONNECTION_WINDOW: u32 = 4 * STREAM_WINDOW;
+
+/// The QUIC transport the SDK's endpoint takes.
+fn transport_config() -> QuicTransportConfig {
+    QuicTransportConfig::builder()
+        .keep_alive_interval(KEEP_ALIVE)
+        .stream_receive_window(STREAM_WINDOW.into())
+        .receive_window(CONNECTION_WINDOW.into())
+        .max_idle_timeout(Some(
+            IDLE_TIMEOUT
+                .try_into()
+                .expect("30 s is a valid idle timeout"),
+        ))
+        .build()
+}
 
 type RevisionState = Arc<tokio::sync::Mutex<Option<u64>>>;
 type PlaybackKey = (EndpointId, String, String);
@@ -508,15 +539,7 @@ impl Client {
         } else {
             None
         };
-        let transport = QuicTransportConfig::builder()
-            .keep_alive_interval(KEEP_ALIVE)
-            .stream_receive_window(STREAM_WINDOW.into())
-            .max_idle_timeout(Some(
-                IDLE_TIMEOUT
-                    .try_into()
-                    .expect("30 s is a valid idle timeout"),
-            ))
-            .build();
+        let transport = transport_config();
         // An empty map, relays on or off: no home relay of its own, and so
         // no relay contacted at start or ever probed. Iroh reaches any
         // relay a server is dialled through; the server's own list is
@@ -3601,6 +3624,58 @@ mod tests {
     use async_trait::async_trait;
 
     use super::*;
+
+    /// FD-100: a whole download read goes out at once to an endpoint with
+    /// the SDK's transport. The server writes one read's bytes on a
+    /// stream the device has not read; the write finishes without the
+    /// device reading anything, so no read waits on flow-control credit.
+    /// At 2 MiB it blocked until the device read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_whole_download_read_is_sent_before_the_device_reads() {
+        const ALPN: &[u8] = b"spoolframe-test/fd-100/1";
+        let server = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let device = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .transport_config(transport_config())
+            .bind()
+            .await
+            .unwrap();
+        let read = vec![7u8; usize::try_from(crate::downloads::READ).unwrap()];
+        let serving = tokio::spawn({
+            let server = server.clone();
+            async move {
+                let conn = server.accept().await.unwrap().await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                let mut asked = [0u8; 1];
+                recv.read_exact(&mut asked).await.unwrap();
+                send.write_all(&read).await.unwrap();
+                send.finish().unwrap();
+                (conn, send)
+            }
+        });
+        let conn = device.connect(server.addr(), ALPN).await.unwrap();
+        let (mut send, _unread) = conn.open_bi().await.unwrap();
+        send.write_all(&[1]).await.unwrap();
+        // Nothing is read on the device: the write must finish on its own.
+        let written = tokio::time::timeout(Duration::from_secs(30), serving)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "the server waited on credit for a {} MiB read",
+                    crate::downloads::READ >> 20
+                )
+            });
+        // And the server's task wrote it all and ended well.
+        let _served = written.expect("the server wrote the read whole");
+        conn.close(0u32.into(), b"done");
+        device.close().await;
+        server.close().await;
+    }
 
     /// A storage whose reads of the device key wait a turn: two opens
     /// at once both read before either writes, as an app's Keychain or

@@ -988,10 +988,10 @@ pub fn file_name(server: &str, unix_secs: i64) -> String {
 
 /// A long random password: 30 letters and digits in six groups of five,
 /// about 150 bits, with no letters that read as digits.
-pub fn generate_password() -> Zeroizing<String> {
+pub fn generate_password() -> Result<Zeroizing<String>, crate::files::NoRandomness> {
     const ALPHABET: &[u8; 32] = b"abcdefghijkmnpqrstuvwxyz23456789";
     let mut bytes = Zeroizing::new([0u8; 30]);
-    getrandom::fill(bytes.as_mut()).expect("the OS gives random bytes");
+    crate::files::fill_random(bytes.as_mut())?;
     let mut out = Zeroizing::new(String::with_capacity(35));
     for (i, b) in bytes.iter().enumerate() {
         if i > 0 && i % 5 == 0 {
@@ -999,7 +999,7 @@ pub fn generate_password() -> Zeroizing<String> {
         }
         out.push(ALPHABET[usize::from(b & 31)] as char);
     }
-    out
+    Ok(out)
 }
 
 /// Why `password` will not do for a backup, if it will not.
@@ -1262,10 +1262,10 @@ mod tests {
 
     #[test]
     fn a_generated_password_is_long_and_never_the_same() {
-        let one = generate_password();
+        let one = generate_password().unwrap();
         assert_eq!(one.len(), 35);
         assert!(weak_password(&one).is_none());
-        assert_ne!(*one, *generate_password());
+        assert_ne!(*one, *generate_password().unwrap());
     }
 
     #[test]

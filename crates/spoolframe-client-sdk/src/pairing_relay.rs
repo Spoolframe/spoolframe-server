@@ -178,7 +178,7 @@ impl Client {
     ) -> Result<PortableUserId, SdkError> {
         let mut message = RECOVER_DOMAIN.to_vec();
         let mut nonce = [0u8; 32];
-        getrandom::fill(&mut nonce).expect("the OS gives random bytes");
+        crate::error::fill_random(&mut nonce)?;
         message.extend_from_slice(&nonce);
         let hash: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&message).into();
         let answers = key.assert(PORTABLE_RP, hash, &[]).await?;
@@ -207,7 +207,7 @@ impl Client {
             );
             let Some(root) = roots.members.iter().find(|r| {
                 matches!(r, spoolframe_protocol::portable::RootKey::SecurityKey { credential_id, .. }
-                    if *credential_id == answer.credential_id)
+                    if credential_id.as_bytes() == answer.credential_id.as_slice())
             }) else {
                 outcome = Err(SdkError::NotARoot);
                 continue;
@@ -235,7 +235,7 @@ impl Client {
         self.guests_allowed().await?;
         let device_key = self.portable().pending_device_key().await?;
         let mut random = [0u8; RELAY_CODE_LEN];
-        getrandom::fill(&mut random).expect("the OS gives random bytes");
+        crate::error::fill_random(&mut random)?;
         let code = RelayCode::from_random(random);
         let offer = PairingOffer {
             code: code.clone(),

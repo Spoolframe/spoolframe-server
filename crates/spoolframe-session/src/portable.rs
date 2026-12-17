@@ -416,7 +416,8 @@ mod tests {
         let (a, b) = (SoftKey::from_seed(3), SoftKey::from_seed(4));
         let handle = [0x33; 32];
         let roots = vec![a.root(), b.root()];
-        let message = IdentityGenesis::message(&handle, &roots).unwrap();
+        let roots = spoolframe_protocol::portable::Roots::try_from(roots).unwrap();
+        let message = IdentityGenesis::message(&handle, &roots);
         let genesis = IdentityGenesis {
             handle,
             signatures: vec![a.assert(&message), b.assert(&message)],
@@ -525,7 +526,8 @@ mod tests {
         let (other, a, _) = {
             let (a, b) = (SoftKey::from_seed(6), SoftKey::from_seed(7));
             let roots = vec![a.root(), b.root()];
-            let message = IdentityGenesis::message(&[0x44; 32], &roots).unwrap();
+            let roots = spoolframe_protocol::portable::Roots::try_from(roots).unwrap();
+            let message = IdentityGenesis::message(&[0x44; 32], &roots);
             (
                 IdentityGenesis {
                     handle: [0x44; 32],

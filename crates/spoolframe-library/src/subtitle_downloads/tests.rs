@@ -1733,6 +1733,24 @@ fn kept_files(f: &Fixture) -> Vec<String> {
 /// `download`, run until the keeping reaches `hold`, then cancelled, as a
 /// request is with its connection's close or its wait's end (Y8-03). The
 /// download's future is dropped there, nothing of it awaited.
+/// The timing news of `track` once its sync is done. The 60 s only
+/// stops a test that would hang.
+async fn synced(
+    news: &mut tokio::sync::broadcast::Receiver<crate::subtitle_sync::TimingNews>,
+    track: u32,
+) -> spoolframe_types::SubtitleTiming {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let told = news.recv().await.expect("the timings are kept");
+            if told.track == track && told.timing.sync != SubtitleSync::Syncing {
+                return told.timing;
+            }
+        }
+    })
+    .await
+    .expect("the sync ends")
+}
+
 async fn cancelled_at(f: &Fixture, hold: &crate::test_holds::Held, result: &str, who: &Asker) {
     hold.hold();
     let item = film();
@@ -3009,12 +3027,18 @@ async fn a_download_cancelled_as_it_is_kept_is_synced_all_the_same() {
             .unwrap();
         let holds = f.downloads.holds.clone();
         cancelled_at(&f, &holds.recorded, "opensubtitles:102", &alice()).await;
+        // Heard from before the keeping goes on, so no news of it is missed.
+        let mut news = f.timings.changes();
         holds.recorded.let_go();
         let again = f
             .downloads
             .download(&film(), "opensubtitles:102", &alice())
             .await
             .unwrap();
+        // The sync runs on the keeping's task, after the site's lock that
+        // the second request waited on is let go: waited for, not raced.
+        let told = synced(&mut news, again.track).await;
+        assert_ne!(told.sync, SubtitleSync::Original);
         let descriptor = f.prober.describe(&f.media).await.unwrap();
         let timings = f.timings.timings(&descriptor).await;
         assert_ne!(

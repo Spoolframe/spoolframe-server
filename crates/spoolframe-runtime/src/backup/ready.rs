@@ -314,7 +314,7 @@ impl Backups {
         }
         let (password, generated) = match given {
             Some(given) => (given, false),
-            None => (archive::generate_password(), true),
+            None => (archive::generate_password()?, true),
         };
         let shown = generated.then(|| password.clone());
         let made = crate::files::joined(

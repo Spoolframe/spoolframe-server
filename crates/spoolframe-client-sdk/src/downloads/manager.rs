@@ -25,7 +25,7 @@ use crate::client::{Client, Inner, parse_id};
 use crate::{SdkError, Session};
 
 /// How much one read asks for.
-const READ: u64 = 8 << 20;
+pub(crate) const READ: u64 = 8 << 20;
 /// How much is written between two syncs of the file and its offset: at
 /// most this much is read again after a crash.
 pub(super) const SYNC_EVERY: u64 = 64 << 20;

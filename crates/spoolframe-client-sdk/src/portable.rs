@@ -57,10 +57,10 @@ pub use heads::MAX_HEADS;
 use heads::{load_heads, save_heads, take_in};
 
 pub use key_roots::{
-    AddedRoot, GenesisError, HANDLE_LEN, IdentityGenesis, IdentityRecord, KeyAssertion,
-    PORTABLE_RP, RENEWAL_DUE, RemovedRoot, RootKey, RootRegistration, RootSet, RootSignature,
-    RootSigner, SecurityKey, SecurityKeyError, SoftKey, SoftSecurityKey, StateChanges,
-    WebAuthnError,
+    AddedRoot, CredentialId, GenesisError, HANDLE_LEN, IdentityGenesis, IdentityRecord,
+    KeyAssertion, PORTABLE_RP, RENEWAL_DUE, RemovedRoot, RootKey, RootRegistration, RootSet,
+    RootSignature, RootSigner, Roots, SecurityKey, SecurityKeyError, SoftKey, SoftSecurityKey,
+    StateChanges, WebAuthnError,
 };
 
 /// Words in a recovery phrase: 24, for 256 bits of entropy.
@@ -126,10 +126,10 @@ pub struct PortableRoot {
 impl PortableRoot {
     /// A new root from the OS's randomness, and the phrase that recovers
     /// it. Show the phrase once; it is not stored.
-    pub fn generate() -> (PortableRoot, RecoveryPhrase) {
+    pub fn generate() -> Result<(PortableRoot, RecoveryPhrase), SdkError> {
         let mut entropy = Zeroizing::new([0u8; ENTROPY_LEN]);
-        getrandom::fill(entropy.as_mut()).expect("the OS gives random bytes");
-        Self::from_entropy(&entropy)
+        crate::error::fill_random(entropy.as_mut())?;
+        Ok(Self::from_entropy(&entropy))
     }
 
     /// The root and phrase `entropy` gives: BIP-39's words for it, and
@@ -367,7 +367,7 @@ impl Portable {
     /// once and ask the user to write it down: it is the only way back to
     /// the identity, and the SDK does not keep it.
     pub async fn create(&self, name: &str) -> Result<(PortableUserId, RecoveryPhrase), SdkError> {
-        let (root, phrase) = PortableRoot::generate();
+        let (root, phrase) = PortableRoot::generate()?;
         self.keep(&root, name).await?;
         tracing::info!(id = %root.id(), "made a portable identity");
         Ok((root.id(), phrase))
@@ -700,7 +700,7 @@ impl Portable {
             tracing::info!(%id, revoked = %key, "replacing a revoked portable device key");
         }
         let mut secret = Zeroizing::new([0u8; 32]);
-        getrandom::fill(secret.as_mut()).expect("the OS gives random bytes");
+        crate::error::fill_random(secret.as_mut())?;
         storage
             .set_secret(
                 &keys::portable_device(&id.to_string()),
@@ -1483,7 +1483,7 @@ mod tests {
 
     #[test]
     fn a_generated_root_is_recovered_from_its_phrase() {
-        let (root, phrase) = PortableRoot::generate();
+        let (root, phrase) = PortableRoot::generate().unwrap();
         assert_eq!(phrase.words().len(), PHRASE_WORDS);
         let recovered = PortableRoot::recover(&phrase.to_string()).unwrap();
         assert_eq!(recovered.id(), root.id());
@@ -1492,8 +1492,8 @@ mod tests {
     #[test]
     fn two_generated_roots_differ() {
         assert_ne!(
-            PortableRoot::generate().0.id(),
-            PortableRoot::generate().0.id()
+            PortableRoot::generate().unwrap().0.id(),
+            PortableRoot::generate().unwrap().0.id()
         );
     }
 
@@ -1581,7 +1581,7 @@ mod tests {
 
     #[test]
     fn debug_shows_no_secret() {
-        let (root, phrase) = PortableRoot::generate();
+        let (root, phrase) = PortableRoot::generate().unwrap();
         let root_debug = format!("{root:?}");
         assert!(root_debug.contains(&root.id().to_string()), "{root_debug}");
         let secret_hex: String = root.secret().iter().map(|b| format!("{b:02x}")).collect();
@@ -1599,7 +1599,7 @@ mod tests {
         let signature = root.sign(b"a device credential");
         assert!(root.id().verify(b"a device credential", &signature));
         assert!(!root.id().verify(b"another credential", &signature));
-        let (other, _) = PortableRoot::generate();
+        let (other, _) = PortableRoot::generate().unwrap();
         assert!(!other.id().verify(b"a device credential", &signature));
     }
 
@@ -1772,7 +1772,7 @@ mod tests {
     async fn a_root_stored_under_another_id_is_refused() {
         let (storage, portable) = portable();
         let ann = portable.recover(&zero_phrase(), "Ann").await.unwrap();
-        let (other, _) = PortableRoot::generate();
+        let (other, _) = PortableRoot::generate().unwrap();
         storage
             .set_secret(
                 &keys::portable_root(&ann.to_string()),
@@ -2464,7 +2464,7 @@ mod tests {
     #[tokio::test]
     async fn renaming_an_identity_not_here_is_unknown() {
         let (_, portable) = portable();
-        let (other, _) = PortableRoot::generate();
+        let (other, _) = PortableRoot::generate().unwrap();
         assert_eq!(
             portable.rename(other.id(), "Ann").await.unwrap_err(),
             SdkError::UnknownIdentity(other.id().to_string())

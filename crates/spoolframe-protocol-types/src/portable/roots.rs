@@ -103,17 +103,87 @@ pub fn portable_rp_id_hash() -> [u8; 32] {
     Sha256::digest(PORTABLE_RP.as_bytes()).into()
 }
 
+/// A security key's credential id: 1 to [`MAX_CREDENTIAL_ID`] bytes,
+/// held so by construction, so its length always fits the byte that
+/// [`RootKey::bytes`] lays it out with.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CredentialId(Vec<u8>);
+
+/// Why bytes are not a credential id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a credential id is 1 to {MAX_CREDENTIAL_ID} bytes")]
+pub struct InvalidCredentialId;
+
+impl TryFrom<Vec<u8>> for CredentialId {
+    type Error = InvalidCredentialId;
+
+    fn try_from(id: Vec<u8>) -> Result<Self, Self::Error> {
+        if id.is_empty() || id.len() > MAX_CREDENTIAL_ID {
+            return Err(InvalidCredentialId);
+        }
+        Ok(Self(id))
+    }
+}
+
+impl TryFrom<&[u8]> for CredentialId {
+    type Error = InvalidCredentialId;
+
+    fn try_from(id: &[u8]) -> Result<Self, Self::Error> {
+        Self::try_from(id.to_vec())
+    }
+}
+
+impl CredentialId {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn into_vec(self) -> Vec<u8> {
+        self.0
+    }
+
+    /// Its length as one byte: at most [`MAX_CREDENTIAL_ID`], below 256.
+    fn len_byte(&self) -> u8 {
+        const _: () = assert!(MAX_CREDENTIAL_ID <= u8::MAX as usize);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "at most MAX_CREDENTIAL_ID bytes, by construction (asserted above to fit)"
+        )]
+        let len = self.0.len() as u8;
+        len
+    }
+}
+
+impl AsRef<[u8]> for CredentialId {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for CredentialId {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<CredentialId> for Vec<u8> {
+    fn from(id: CredentialId) -> Self {
+        id.0
+    }
+}
+
 /// A key that may act for an identity.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RootKey {
     /// An Ed25519 key derived from a recovery phrase.
     Phrase([u8; 32]),
     /// A FIDO2 security key's credential: its P-256 public key (SEC1
-    /// uncompressed) and its credential id, at most
-    /// [`MAX_CREDENTIAL_ID`] bytes.
+    /// uncompressed) and its credential id.
     SecurityKey {
         public_key: [u8; P256_PUBLIC_KEY_LEN],
-        credential_id: Vec<u8>,
+        credential_id: CredentialId,
     },
 }
 
@@ -141,7 +211,7 @@ impl RootKey {
                 let mut bytes = Vec::with_capacity(1 + 65 + 1 + credential_id.len());
                 bytes.push(2);
                 bytes.extend_from_slice(public_key);
-                bytes.push(u8::try_from(credential_id.len()).expect("a credential id fits a byte"));
+                bytes.push(credential_id.len_byte());
                 bytes.extend_from_slice(credential_id);
                 bytes
             }
@@ -149,17 +219,12 @@ impl RootKey {
     }
 
     /// Whether it is a key a root could be: an Ed25519 point, or a P-256
-    /// point with a credential id within [`MAX_CREDENTIAL_ID`].
+    /// point. A credential id's length is its type's.
     pub fn is_valid(&self) -> bool {
         match self {
             RootKey::Phrase(key) => VerifyingKey::from_bytes(key).is_ok(),
-            RootKey::SecurityKey {
-                public_key,
-                credential_id,
-            } => {
-                !credential_id.is_empty()
-                    && credential_id.len() <= MAX_CREDENTIAL_ID
-                    && p256::ecdsa::VerifyingKey::from_sec1_bytes(public_key).is_ok()
+            RootKey::SecurityKey { public_key, .. } => {
+                p256::ecdsa::VerifyingKey::from_sec1_bytes(public_key).is_ok()
             }
         }
     }
@@ -482,7 +547,8 @@ fn webauthn_registration_root(
     if id_len == 0 || id_len > MAX_CREDENTIAL_ID {
         return Err(WebAuthnError::BadCredentialId);
     }
-    let credential_id = attested.get(18..18 + id_len).ok_or(malformed)?.to_vec();
+    let credential_id = CredentialId::try_from(attested.get(18..18 + id_len).ok_or(malformed)?)
+        .map_err(|_| WebAuthnError::BadCredentialId)?;
     let mut rest = &attested[18 + id_len..];
     let cose: ciborium::Value =
         ciborium::de::from_reader_with_recursion_limit(&mut rest, 4).map_err(|_| malformed)?;
@@ -805,7 +871,7 @@ impl<'de> Deserialize<'de> for RootKey {
                 let public_key = parse_hex::<P256_PUBLIC_KEY_LEN>(&public_key)
                     .ok_or_else(|| bad("a security key's public key is 130 hex digits"))?;
                 let credential_id = hex_vec::parse(&credential_id, MAX_CREDENTIAL_ID)
-                    .filter(|id| !id.is_empty())
+                    .and_then(|id| CredentialId::try_from(id).ok())
                     .ok_or_else(|| bad("a credential id is 1 to 128 bytes of hex"))?;
                 Ok(RootKey::SecurityKey {
                     public_key,
@@ -839,6 +905,93 @@ pub enum GenesisError {
 /// Bytes in an identity's handle.
 pub const HANDLE_LEN: usize = 32;
 
+/// An identity's genesis roots: 1 to [`MAX_ROOTS`], held so from the
+/// moment they are decoded or made. On the wire, a plain list, decoded no
+/// further than one root past the most.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(into = "Vec<RootKey>")]
+pub struct Roots(Vec<RootKey>);
+
+impl<'de> Deserialize<'de> for Roots {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Bounded;
+
+        impl<'de> serde::de::Visitor<'de> for Bounded {
+            type Value = Roots;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "a list of 1 to {MAX_ROOTS} roots")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Roots, A::Error> {
+                let mut roots = Vec::with_capacity(seq.size_hint().unwrap_or(1).min(MAX_ROOTS));
+                while let Some(root) = seq.next_element::<RootKey>()? {
+                    // One past the most is refused as it is read: what
+                    // follows it is never decoded.
+                    if roots.len() == MAX_ROOTS {
+                        return Err(serde::de::Error::custom(GenesisError::RootCount));
+                    }
+                    roots.push(root);
+                }
+                Roots::try_from(roots).map_err(serde::de::Error::custom)
+            }
+        }
+
+        d.deserialize_seq(Bounded)
+    }
+}
+
+impl TryFrom<Vec<RootKey>> for Roots {
+    type Error = GenesisError;
+
+    /// [`GenesisError::RootCount`] for none, or more than [`MAX_ROOTS`].
+    fn try_from(roots: Vec<RootKey>) -> Result<Self, Self::Error> {
+        if roots.is_empty() || roots.len() > MAX_ROOTS {
+            return Err(GenesisError::RootCount);
+        }
+        Ok(Self(roots))
+    }
+}
+
+impl Roots {
+    /// The one root of a single-root identity.
+    pub fn one(root: RootKey) -> Self {
+        Self(vec![root])
+    }
+
+    pub fn as_slice(&self) -> &[RootKey] {
+        &self.0
+    }
+
+    /// The count as one byte: at most [`MAX_ROOTS`], below 256.
+    fn count_byte(&self) -> u8 {
+        const _: () = assert!(MAX_ROOTS <= u8::MAX as usize);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "at most MAX_ROOTS roots, by construction (asserted above to fit)"
+        )]
+        let count = self.0.len() as u8;
+        count
+    }
+}
+
+impl std::ops::Deref for Roots {
+    type Target = [RootKey];
+
+    fn deref(&self) -> &[RootKey] {
+        &self.0
+    }
+}
+
+impl From<Roots> for Vec<RootKey> {
+    fn from(roots: Roots) -> Self {
+        roots.0
+    }
+}
+
 /// How an identity begins: its handle, its first roots, and each
 /// root's signature over both, so every root proves it is held. For a
 /// security key identity the handle is random and is also the key's
@@ -851,7 +1004,7 @@ pub const HANDLE_LEN: usize = 32;
 pub struct IdentityGenesis {
     #[serde(with = "handle_hex")]
     pub handle: [u8; HANDLE_LEN],
-    pub roots: Vec<RootKey>,
+    pub roots: Roots,
     /// One for each root, in `roots`' order, over [`Self::message`].
     pub signatures: Vec<RootSignature>,
 }
@@ -873,38 +1026,35 @@ pub mod handle_hex {
 impl IdentityGenesis {
     /// What each root signs: [`GENESIS_DOMAIN`], the handle (32 bytes),
     /// the count of roots (u8), then each root ([`RootKey::bytes`]) in
-    /// order. `None` for more roots than a byte counts.
-    pub fn message(handle: &[u8; HANDLE_LEN], roots: &[RootKey]) -> Option<Vec<u8>> {
-        let count = u8::try_from(roots.len()).ok()?;
+    /// order.
+    pub fn message(handle: &[u8; HANDLE_LEN], roots: &Roots) -> Vec<u8> {
         let mut message = Vec::with_capacity(GENESIS_DOMAIN.len() + 33 + 100 * roots.len());
         message.extend_from_slice(GENESIS_DOMAIN);
         message.extend_from_slice(handle);
-        message.push(count);
-        for root in roots {
+        message.push(roots.count_byte());
+        for root in roots.iter() {
             message.extend_from_slice(&root.bytes());
         }
-        Some(message)
+        message
     }
 
-    /// Whether it is a genesis: 1 to [`MAX_ROOTS`] valid roots, none
-    /// twice, each with its signature over [`Self::message`].
+    /// Whether it is a genesis: valid roots (1 to [`MAX_ROOTS`] is their
+    /// type's), none twice, each with its signature over
+    /// [`Self::message`].
     pub fn verify(&self) -> Result<(), GenesisError> {
-        if self.roots.is_empty() || self.roots.len() > MAX_ROOTS {
-            return Err(GenesisError::RootCount);
-        }
         if self.signatures.len() != self.roots.len() {
             return Err(GenesisError::SignatureCount);
         }
         if !self.roots.iter().all(RootKey::is_valid) {
             return Err(GenesisError::InvalidRoot);
         }
-        let mut seen = self.roots.clone();
+        let mut seen = self.roots.to_vec();
         seen.sort();
         seen.dedup();
         if seen.len() != self.roots.len() {
             return Err(GenesisError::Duplicate);
         }
-        let message = Self::message(&self.handle, &self.roots).ok_or(GenesisError::RootCount)?;
+        let message = Self::message(&self.handle, &self.roots);
         if self
             .roots
             .iter()
@@ -926,8 +1076,7 @@ impl IdentityGenesis {
         if let [RootKey::Phrase(key)] = self.roots.as_slice() {
             return PortableUserId(*key);
         }
-        let message =
-            Self::message(&self.handle, &self.roots).expect("at most 255 roots in a genesis");
+        let message = Self::message(&self.handle, &self.roots);
         PortableUserId(blake3::derive_key(USER_ID_CONTEXT, &message))
     }
 }
@@ -1113,6 +1262,56 @@ mod tests {
 
     const MESSAGE: &[u8] = b"spoolframe root add v1\0some bytes";
 
+    /// A genesis as JSON with `n` phrase roots and as many signatures.
+    fn genesis_json(n: usize) -> serde_json::Value {
+        let root = serde_json::json!({"type": "phrase", "public_key": "11".repeat(32)});
+        let signature =
+            serde_json::to_value(RootSignature::Ed25519(Signature::from_bytes(&[0; 64]))).unwrap();
+        serde_json::json!({
+            "handle": "22".repeat(32),
+            "roots": vec![root; n],
+            "signatures": vec![signature; n],
+        })
+    }
+
+    /// A genesis is decoded with 1 to MAX_ROOTS roots only: 256 (whose
+    /// count no byte holds), none, or one past the most are refused at
+    /// decoding, so `user()` never sees them.
+    #[test]
+    fn a_genesis_with_too_many_or_no_roots_is_refused_at_decoding() {
+        for n in [0, MAX_ROOTS + 1, 256] {
+            let refused = serde_json::from_value::<IdentityGenesis>(genesis_json(n));
+            assert!(refused.is_err(), "{n} roots decoded");
+        }
+        let most: IdentityGenesis = serde_json::from_value(genesis_json(MAX_ROOTS)).unwrap();
+        assert_eq!(most.roots.len(), MAX_ROOTS);
+        // Total: an id, whatever the signatures say.
+        let _ = most.user();
+    }
+
+    /// A list of roots is refused at the first root past the most: what
+    /// follows it, here not a root at all, is never decoded.
+    #[test]
+    fn roots_are_refused_at_the_first_past_the_most() {
+        let root = serde_json::to_value(RootKey::Phrase([1; 32])).unwrap();
+        let mut list = vec![root; MAX_ROOTS + 1];
+        list.push(serde_json::json!("not a root"));
+        let refused = serde_json::from_value::<Roots>(serde_json::Value::Array(list))
+            .expect_err("too many roots");
+        assert_eq!(refused.to_string(), GenesisError::RootCount.to_string());
+    }
+
+    /// A credential id is 1 to MAX_CREDENTIAL_ID bytes, so its length
+    /// always fits the byte it is laid out with.
+    #[test]
+    fn a_credential_id_is_one_to_the_most_bytes() {
+        assert!(CredentialId::try_from(Vec::new()).is_err());
+        assert!(CredentialId::try_from(vec![7; MAX_CREDENTIAL_ID + 1]).is_err());
+        let most = CredentialId::try_from(vec![7; MAX_CREDENTIAL_ID]).unwrap();
+        assert_eq!(most.len_byte(), 128);
+        assert!(Roots::try_from(vec![RootKey::Phrase([1; 32]); 256]).is_err());
+    }
+
     fn signing(seed: u8) -> SigningKey {
         SigningKey::from_bytes(&[seed; 32].into()).unwrap()
     }
@@ -1191,7 +1390,7 @@ mod tests {
     fn root(key: &SigningKey) -> RootKey {
         RootKey::SecurityKey {
             public_key: public(key),
-            credential_id: vec![1; 32],
+            credential_id: CredentialId::try_from(vec![1; 32]).unwrap(),
         }
     }
 

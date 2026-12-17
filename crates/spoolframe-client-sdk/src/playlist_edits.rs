@@ -107,13 +107,13 @@ pub(crate) async fn all_entries(
 async fn random_entry(
     source: &dyn PlaylistSource,
     id: &str,
-    mut random: impl FnMut(u32) -> u32,
+    mut random: impl FnMut(u32) -> Result<u32, SdkError>,
 ) -> Result<Option<EntryId>, SdkError> {
     let head = source.page(id, 0, 1).await?;
     if head.total == 0 {
         return Ok(None);
     }
-    let at = random(head.total).min(head.total - 1);
+    let at = random(head.total)?.min(head.total - 1);
     let near = source.page(id, at, RANDOM_LOOK).await?;
     if let Some(entry) = near.entries.iter().find(|e| !e.unavailable) {
         return Ok(Some(entry.entry));
@@ -127,7 +127,7 @@ async fn random_entry(
     if playable.is_empty() {
         return Ok(None);
     }
-    let pick = (random(playable.len() as u32) as usize).min(playable.len() - 1);
+    let pick = (random(playable.len() as u32)? as usize).min(playable.len() - 1);
     Ok(Some(playable[pick]))
 }
 
@@ -268,7 +268,7 @@ mod tests {
     #[tokio::test]
     async fn a_random_pick_is_the_entry_at_a_random_place() {
         let server = Server::new(30);
-        let picked = random_entry(server.as_ref(), "p", |_| 7).await.unwrap();
+        let picked = random_entry(server.as_ref(), "p", |_| Ok(7)).await.unwrap();
         assert_eq!(picked, Some(8));
     }
 
@@ -276,7 +276,7 @@ mod tests {
     async fn a_random_pick_of_an_entry_that_cannot_play_is_the_next_that_can() {
         let mut server = Server::new(30);
         Arc::get_mut(&mut server).unwrap().entries[7].unavailable = true;
-        let picked = random_entry(server.as_ref(), "p", |_| 7).await.unwrap();
+        let picked = random_entry(server.as_ref(), "p", |_| Ok(7)).await.unwrap();
         assert_eq!(picked, Some(9));
     }
 
@@ -287,7 +287,7 @@ mod tests {
             e.unavailable = true;
         }
         let mut picks = [10, 2].into_iter();
-        let picked = random_entry(server.as_ref(), "p", move |_| picks.next().unwrap())
+        let picked = random_entry(server.as_ref(), "p", move |_| Ok(picks.next().unwrap()))
             .await
             .unwrap();
         assert_eq!(picked, Some(3));
@@ -299,7 +299,10 @@ mod tests {
         for e in &mut Arc::get_mut(&mut server).unwrap().entries {
             e.unavailable = true;
         }
-        assert_eq!(random_entry(server.as_ref(), "p", |_| 0).await, Ok(None));
+        assert_eq!(
+            random_entry(server.as_ref(), "p", |_| Ok(0)).await,
+            Ok(None)
+        );
     }
 
     #[tokio::test]

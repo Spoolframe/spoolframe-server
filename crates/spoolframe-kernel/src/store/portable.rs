@@ -667,7 +667,8 @@ mod tests {
     fn genesis_of(keys: &[&SoftKey]) -> IdentityGenesis {
         let handle = [0x33; 32];
         let roots: Vec<RootKey> = keys.iter().map(|k| k.root()).collect();
-        let message = IdentityGenesis::message(&handle, &roots).unwrap();
+        let roots = spoolframe_protocol::portable::Roots::try_from(roots).unwrap();
+        let message = IdentityGenesis::message(&handle, &roots);
         IdentityGenesis {
             handle,
             signatures: keys.iter().map(|k| k.assert(&message)).collect(),
@@ -756,7 +757,8 @@ mod tests {
         let (linux, iphone) = (SoftKey::from_seed(3), SoftKey::from_seed(4));
         let handle = [0x33; 32];
         let roots = vec![linux.root(), iphone.root()];
-        let message = IdentityGenesis::message(&handle, &roots).unwrap();
+        let roots = spoolframe_protocol::portable::Roots::try_from(roots).unwrap();
+        let message = IdentityGenesis::message(&handle, &roots);
         let genesis = IdentityGenesis {
             handle,
             signatures: vec![linux.assert(&message), iphone.assert_webauthn(&message)],

@@ -170,6 +170,14 @@ const SEGMENTS_AHEAD: u32 = 4;
 /// The most bytes of segments held while an earlier one is read.
 const PENDING_MAX: usize = 16 << 20;
 
+/// The most bytes a segment may say it has. An encoded segment is 2 to
+/// 6 s at its rung's capped bitrate. A copied video's runs from keyframe
+/// to keyframe, so a 4K remux at 100 Mbit/s with 10 s between keyframes
+/// is about 125 MB. The HLS bridge refuses a segment past the same bound
+/// (`spoolframe_hls_bridge::SEGMENT_MAX`). A piece that claims more is
+/// not one the server makes, and the track is not kept.
+const SEGMENT_MAX: u64 = 256 << 20;
+
 /// How many reads of an HLS play wait to be written; past it the track is
 /// not kept, rather than hold the player up.
 const FEED_DEPTH: usize = 64;
@@ -296,7 +304,10 @@ impl SegmentOrder {
     /// Take `piece`; a segment is whole once its `size` bytes are here
     /// and the encode had finished it.
     fn take(&mut self, piece: &Piece) -> Step {
-        if piece.generation != self.generation || piece.variant != self.variant {
+        if piece.generation != self.generation
+            || piece.variant != self.variant
+            || piece.size > SEGMENT_MAX
+        {
             return Step::GiveUp;
         }
         // Read again: written already.
@@ -308,10 +319,13 @@ impl SegmentOrder {
         }
         let whole = |len: usize| piece.complete && len as u64 == piece.size;
         if piece.n > self.next {
-            let (held, done) = self
-                .ahead
-                .entry(piece.n)
-                .or_insert_with(|| (Vec::with_capacity(piece.size as usize), false));
+            // No more room asked for, by all the segments read ahead
+            // together, than may be held ahead at all.
+            let left = PENDING_MAX.saturating_sub(self.reserved());
+            let (held, done) = self.ahead.entry(piece.n).or_insert_with(|| {
+                let room = usize::try_from(piece.size).map_or(left, |n| n.min(left));
+                (Vec::with_capacity(room), false)
+            });
             let Some(new) = past(held.len() as u64, piece.offset, &piece.bytes) else {
                 return Step::GiveUp;
             };
@@ -353,6 +367,11 @@ impl SegmentOrder {
         } else {
             Step::Write(out)
         }
+    }
+
+    /// The room the segments read ahead have taken, used or not.
+    fn reserved(&self) -> usize {
+        self.ahead.values().map(|(held, _)| held.capacity()).sum()
     }
 
     /// Segment `next` is written whole: on to the one after.
@@ -445,14 +464,14 @@ impl Keeper {
     }
 
     /// Its part, in `parts`: the store's own listening parts directory.
-    fn part(&self, parts: &std::path::Path) -> PathBuf {
+    fn part(&self, parts: &std::path::Path) -> std::io::Result<PathBuf> {
         let key = kept_key(&self.session.server(), &self.id);
         // One playback's part: two playbacks of the same track do not
         // write over each other.
         let mut nonce = [0u8; 8];
-        getrandom::fill(&mut nonce).expect("the OS gives random bytes");
+        getrandom::fill(&mut nonce).map_err(std::io::Error::other)?;
         let nonce = u64::from_le_bytes(nonce);
-        parts.join(format!("{key}-{nonce:016x}.part"))
+        Ok(parts.join(format!("{key}-{nonce:016x}.part")))
     }
 
     /// A direct read of the file of `size` bytes brought `bytes` at
@@ -602,7 +621,7 @@ impl Keeper {
         };
         let direct = matches!(order, Order::Direct);
         let opened = async {
-            let part = self.part(&store.listening_parts().await?);
+            let part = self.part(&store.listening_parts().await?)?;
             let writer = BlockWriter::open(&part, size, 0).await?;
             // Only a direct play's part is read while it is written.
             let writer = if direct { writer } else { writer.unflushed() };
@@ -879,6 +898,34 @@ mod tests {
             piece(2, 0, b"bb", 2),
         ];
         assert_eq!(written(&pieces).as_deref(), Some(&b"initaabb"[..]));
+    }
+
+    /// A segment that claims more bytes than any the server makes gives
+    /// the track up, read ahead or next, and nothing is reserved for it.
+    #[test]
+    fn a_segment_claiming_a_huge_size_gives_up() {
+        let ahead = [piece(0, 0, b"in", 4), piece(1, 0, b"aa", u64::MAX)];
+        let next = [piece(0, 0, b"in", SEGMENT_MAX + 1)];
+        assert_eq!((written(&ahead), written(&next)), (None, None));
+    }
+
+    /// Several large segments read ahead at once reserve no more between
+    /// them than may be held ahead, however large each says it is.
+    #[test]
+    fn segments_read_ahead_reserve_no_more_together_than_may_be_held() {
+        let mut order = SegmentOrder::new(1, 0);
+        order.take(&piece(0, 0, b"in", 4));
+        for n in 1..=SEGMENTS_AHEAD {
+            order.take(&piece(n, 0, b"a", 100 << 20));
+        }
+        assert_eq!(order.ahead.len(), SEGMENTS_AHEAD as usize);
+        // Past the allowance, a segment's buffer grows only with the bytes
+        // it is sent: a few here.
+        assert!(
+            order.reserved() < PENDING_MAX + 1024,
+            "{}",
+            order.reserved()
+        );
     }
 
     #[test]

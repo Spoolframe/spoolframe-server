@@ -150,7 +150,7 @@ pub(crate) fn root_of(root: &sdk::RootKey) -> IdentityRoot {
                 .map(|b| format!("{b:02X}"))
                 .collect();
             IdentityRoot {
-                credential_id: Some(credential_id.clone()),
+                credential_id: Some(credential_id.to_vec()),
                 label: format!("{}-{}", &hex[..hex.len().min(4)], &hex[hex.len().min(4)..]),
             }
         }
@@ -228,7 +228,7 @@ impl SpoolPortable {
                             credential_id: c, ..
                         },
                         Some(wanted),
-                    ) => c == wanted,
+                    ) => c.as_bytes() == wanted.as_slice(),
                     _ => false,
                 })
                 .cloned()
