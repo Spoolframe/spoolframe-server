@@ -15,7 +15,6 @@ pub use spoolframe_kernel::{
 };
 
 // The session layer (step 11).
-use spoolframe_session::connection_users;
 pub use spoolframe_session::{
     app_passkeys, auth, device_sign_in, invites, oauth, oidc, pairing_relay, passkeys,
     plex_accounts, portable, remote_sessions, ties,
@@ -30,13 +29,12 @@ pub use spoolframe_library::{
     sharing, shows, subdl, subtitle_downloads, subtitle_sync, tracks, watch,
 };
 
-// The vod layer (step 13); reads and wire_errors privately, as they were
-// private.
+// The vod layer (step 13); reads privately, as it was private.
+use spoolframe_vod::reads;
 pub use spoolframe_vod::{
     ahead, encode, index_ahead, ocr_ahead, optimized, planner, playback, subtitle_ahead, subtitles,
     transcode, warm_up,
 };
-use spoolframe_vod::{reads, wire_errors};
 
 // The assets and downloads layer (step 14).
 pub use spoolframe_bulk::{artwork, downloads, faces, hybrid, previews};
@@ -48,16 +46,17 @@ pub use spoolframe_peering::{federation, relay_access};
 use spoolframe_services::operations;
 pub use spoolframe_services::{gpu_status, metrics, playback_debug, services, telemetry, uplink};
 
+// The client/1 handler (step 25). client is public only for
+// `client::remote_ask`, which the authorization matrix in tests/it reads
+// (RFC-016 §3.4).
+#[doc(hidden)]
+pub use spoolframe_alpn_client1::client;
+pub use spoolframe_alpn_client1::protocol_info;
+
 pub mod admin;
 mod admin_http;
 pub mod backup;
-// Public only for `client::remote_ask`, which the authorization matrix in
-// tests/it reads (RFC-016 §3.4); the handler itself is the crate's.
-#[doc(hidden)]
-pub mod client;
 pub mod config;
-mod content_teller;
-mod events;
 pub mod http_playback;
 pub mod libraries;
 pub mod logs;
@@ -65,7 +64,6 @@ pub mod mcp;
 pub mod network;
 pub mod own_relay;
 pub mod plex_sync_seed;
-pub mod protocol_info;
 pub mod relay_nat;
 pub mod runtime;
 mod web;

@@ -1,0 +1,51 @@
+[package]
+name = "spoolframe-alpn-client1"
+description = "The Spoolframe server's spoolframe/client/1 handler: connections, the events stream, the protocol's features and the telling of what changed in Plex."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "AGPL-3.0-or-later"
+publish = false
+
+[features]
+# The stand-ins of the layers below (the library's test_support, the
+# store's test helpers) the integration tests share with this crate's own,
+# and the request decode counter they read: only dev-dependencies turn it
+# on, through `spoolframe-server/test-support`, never a release build.
+test-support = ["spoolframe-services/test-support"]
+
+[dependencies]
+blake3 = { workspace = true }
+bytes = { workspace = true }
+futures-util = { workspace = true }
+iroh = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+spoolframe-catalog = { workspace = true }
+# The federation/1 handler's types a paired server's requests carry.
+spoolframe-federation = { workspace = true }
+spoolframe-plex = { workspace = true }
+spoolframe-protocol = { workspace = true }
+spoolframe-types = { workspace = true }
+# The layers below (RFC-016): each re-exports nothing of the one under it,
+# so each is named.
+spoolframe-bulk = { workspace = true }
+spoolframe-kernel = { workspace = true }
+spoolframe-library = { workspace = true }
+spoolframe-peering = { workspace = true }
+spoolframe-services = { workspace = true }
+spoolframe-session = { workspace = true }
+spoolframe-vod = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+# Itself, with the stand-ins its unit tests share with the crates above.
+spoolframe-alpn-client1 = { path = ".", features = ["test-support"] }
+spoolframe-test-dir = { workspace = true }
+# The prober's timeout a probe's wait is checked against.
+spoolframe-media = { workspace = true }

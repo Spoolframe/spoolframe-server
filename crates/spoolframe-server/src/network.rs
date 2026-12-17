@@ -22,7 +22,7 @@ use spoolframe_catalog::Catalog;
 use crate::admission::{self, Admission};
 use crate::announce::{Announce, Told};
 use crate::auth::Auth;
-use crate::client::{self, ClientDeps, ClientProtocol};
+use crate::client::{ClientDeps, ClientProtocol};
 use crate::playback::Playbacks;
 use url::Url;
 
@@ -342,7 +342,7 @@ async fn end_unserved_playbacks_on_change(
 pub(crate) async fn end_unserved_playbacks(catalog: &dyn Catalog, playbacks: &Playbacks) {
     for item in playbacks.items() {
         match catalog.item(&item).await {
-            Err(e) if client::unserved(&e) => {
+            Err(e) if crate::catalog::unserved(&e) => {
                 playbacks.end_item(&item, crate::playback::EndReason::AccessRemoved);
             }
             Ok(_) => {}
@@ -386,7 +386,7 @@ async fn end_hidden_playbacks_on_sharing(
             }
             let checked = crate::catalog::scope::within(hidden, catalog.item(&item)).await;
             match checked {
-                Err(e) if client::unserved(&e) => {
+                Err(e) if crate::catalog::unserved(&e) => {
                     playbacks.end_viewer_item(
                         &user_id,
                         &item,

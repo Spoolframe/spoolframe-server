@@ -31,6 +31,7 @@ test-support = [
   "spoolframe-bulk/test-support",
   "spoolframe-peering/test-support",
   "spoolframe-services/test-support",
+  "spoolframe-alpn-client1/test-support",
 ]
 
 [dependencies]
@@ -90,6 +91,9 @@ spoolframe-peering = { workspace = true }
 # The use-case layer above that (RFC-016): Services, the contexts,
 # retry deduplication, metrics, telemetry and the uplink.
 spoolframe-services = { workspace = true }
+# The client/1 handler above that (RFC-016): connections, the events
+# stream and the protocol's features.
+spoolframe-alpn-client1 = { workspace = true }
 # The federation/1 handler and pairing (P8-01), over this crate's store.
 spoolframe-federation = { workspace = true }
 spoolframe-media = { workspace = true }
@@ -122,9 +126,10 @@ bytes = { workspace = true }
 tokio = { workspace = true }
 uclicious = { workspace = true }
 url = { workspace = true }
-uuid = { workspace = true }
 
 [dev-dependencies]
+# The ids of the MCP tests' stand-in users.
+uuid = { workspace = true }
 # The passkey tests' encodings (tests/it/app_passkeys.rs).
 base64 = { workspace = true }
 # The tests post forms (OAuth, the fake identity provider); the server

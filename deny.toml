@@ -22,6 +22,7 @@ exceptions = [
   { crate = "spoolframe-bulk", allow = ["AGPL-3.0-or-later"] },
   { crate = "spoolframe-peering", allow = ["AGPL-3.0-or-later"] },
   { crate = "spoolframe-services", allow = ["AGPL-3.0-or-later"] },
+  { crate = "spoolframe-alpn-client1", allow = ["AGPL-3.0-or-later"] },
   { crate = "spoolframe-web", allow = ["AGPL-3.0-or-later"] },
   { crate = "spoolframe-media", allow = ["AGPL-3.0-or-later"] },
   { crate = "spoolframe-catalog", allow = ["AGPL-3.0-or-later"] },

@@ -57,6 +57,7 @@ spoolframe-vod = { path = "crates/spoolframe-vod" }
 spoolframe-bulk = { path = "crates/spoolframe-bulk" }
 spoolframe-peering = { path = "crates/spoolframe-peering" }
 spoolframe-services = { path = "crates/spoolframe-services" }
+spoolframe-alpn-client1 = { path = "crates/spoolframe-alpn-client1" }
 spoolframe-federation = { path = "crates/spoolframe-federation" }
 spoolframe-plex = { path = "crates/spoolframe-plex" }
 spoolframe-media = { path = "crates/spoolframe-media" }

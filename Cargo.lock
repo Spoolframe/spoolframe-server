@@ -7392,6 +7392,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "spoolframe-alpn-client1"
+version = "0.22.0"
+dependencies = [
+ "blake3",
+ "bytes",
+ "futures-util",
+ "iroh",
+ "parking_lot 0.13.0",
+ "serde",
+ "spoolframe-alpn-client1",
+ "spoolframe-bulk",
+ "spoolframe-catalog",
+ "spoolframe-federation",
+ "spoolframe-kernel",
+ "spoolframe-library",
+ "spoolframe-media",
+ "spoolframe-peering",
+ "spoolframe-plex",
+ "spoolframe-protocol",
+ "spoolframe-services",
+ "spoolframe-session",
+ "spoolframe-test-dir",
+ "spoolframe-types",
+ "spoolframe-vod",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "spoolframe-bulk"
 version = "0.22.0"
 dependencies = [
@@ -7810,6 +7841,7 @@ dependencies = [
  "sha2 0.11.3",
  "snmalloc-rs",
  "spoolframe-admin-api",
+ "spoolframe-alpn-client1",
  "spoolframe-bulk",
  "spoolframe-catalog",
  "spoolframe-client-ffi",

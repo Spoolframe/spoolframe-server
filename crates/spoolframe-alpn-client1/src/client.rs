@@ -5291,8 +5291,6 @@ fn encode_reply<T: serde::Serialize>(
     }
 }
 
-pub(crate) use crate::catalog::unserved;
-
 /// Whether `request` is the catalog's (RFC-016 §3.9), whose service
 /// enters the person's catalog scope itself: the arms that call
 /// [`spoolframe_services::catalog_service`].

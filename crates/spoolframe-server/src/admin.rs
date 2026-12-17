@@ -54,15 +54,14 @@ use spoolframe_plex::check::Scope;
 
 pub use crate::admin_http::{AddressRanges, CookiePolicy, Origins, TrustedProxies};
 use crate::auth::{
-    Approval, Auth, Guess, LoginError, PasswordError, RECENT_SIGN_IN, SessionToken, hash_password,
-    hash_pin, pin_digits,
+    Approval, Auth, Guess, LoginError, PasswordError, ProfileNews, RECENT_SIGN_IN, SessionToken,
+    hash_password, hash_pin, pin_digits,
 };
 use crate::catalog::LiveCatalog;
 use crate::config::layers::SettingError;
 use crate::config::settings::PLEX_TOKEN;
 use crate::config::{FIRST_PLEX_SERVER, PlexConfig};
 use crate::device_sign_in::ClaimError;
-use crate::events::ProfileNews;
 use crate::libraries::{self, LibraryError};
 use crate::network::ServerName;
 use crate::oauth::DecideError;

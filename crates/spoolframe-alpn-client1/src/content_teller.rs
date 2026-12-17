@@ -1,6 +1,6 @@
 //! Telling apps what changed in Plex (RFC-007, `ContentChanged`, feature
 //! `spoolframe:catalog-changes`): the client protocol's half. What was
-//! told is counted in [`crate::content_changes::Told`].
+//! told is counted in [`spoolframe_library::content_changes::Told`].
 //!
 //! Every touch of the table of changes ([`spoolframe_plex::Changes`]),
 //! a Plex event's or a flush's, is gathered for

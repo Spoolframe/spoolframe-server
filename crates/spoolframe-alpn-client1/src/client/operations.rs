@@ -113,7 +113,7 @@ pub(crate) fn on_strangers_budget(request: &Request) -> bool {
 /// - requests that draw on no rate limit (`BeginDeviceSignIn`,
 ///   `AwaitDeviceSignIn`, `ResumeProfile`, `CollectPairing`), held by what
 ///   they wait on: a device's few pending sign-ins, each waited on once
-///   at a time ([`crate::device_sign_in::DeviceSignIns::wait`]),
+///   at a time ([`spoolframe_session::device_sign_in::DeviceSignIns::wait`]),
 ///   and a trusted device's resume, in [`Pool::Device`];
 /// - any other, made with a session, in [`Pool::SignedIn`].
 fn pool(request: &Request) -> Pool {

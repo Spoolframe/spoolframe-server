@@ -1,8 +1,9 @@
 # The disallowed-types list below is the envelope guard (RFC-016): this crate
 # works in neutral types and never names the client/1 wire envelope, which
-# only the protocol adapters (spoolframe-server's client/1 handler, the SDK,
-# spoolframe-peering as a client of the paired server) speak. A use that
-# cannot go yet says `#[expect(clippy::disallowed_types, reason = "...")]`.
+# only the protocol adapters (the client/1 handler, spoolframe-alpn-client1;
+# the SDK; spoolframe-peering as a client of the paired server) speak. A use
+# that cannot go yet says
+# `#[expect(clippy::disallowed_types, reason = "...")]`.
 #
 # clippy takes the nearest clippy.toml and does not merge it with the
 # workspace one, so everything below this block is a copy of the workspace
