@@ -626,6 +626,10 @@ impl Server {
             http_playback
                 .clone()
                 .map(|http| http as Arc<dyn crate::services::PlaybackUrls>),
+            // The pools every protocol's retried mutations share (RFC-016
+            // §3.7): built here, so a second handler would count against
+            // the same.
+            crate::operations::Budgets::default(),
         );
         let mut router = Router::builder(endpoint).accept(CLIENT_ALPN, client);
         // Experimental (P8-01): off, the ALPN is refused with a reason, as

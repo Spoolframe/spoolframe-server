@@ -78,6 +78,8 @@ use crate::subtitles::{TextSource, TextState};
 use crate::tracks::{self, TrackOverride};
 use crate::watch::WatchError;
 use crate::wire_errors::{catalog_error, download_error, internal};
+
+mod operations;
 use spoolframe_admin_api::PlexSyncRun;
 use spoolframe_protocol::{ConvertedVideo, Feature, Features};
 use spoolframe_services::context;
@@ -123,7 +125,8 @@ pub(crate) struct ClientProtocol {
     /// pushes the server's addresses on them (PX-12).
     addresses: Addresses,
     instance: String,
-    operations: crate::operations::Pools,
+    /// client/1's outcomes, held against the pools every protocol shares.
+    operations: Arc<operations::ClientOperations>,
     /// Tie challenges begun and not yet answered (P7-04).
     ties: Arc<crate::ties::TieChallenges>,
     /// Portable sign-ins begun and not yet finished (P7-06).
@@ -853,6 +856,9 @@ impl Locks {
 }
 
 impl ClientProtocol {
+    // The runtime's parts it answers with, each its own: `budgets` came
+    // with the pools every protocol shares (RFC-016 §3.7).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         endpoint: Endpoint,
         told: Told,
@@ -861,6 +867,7 @@ impl ClientProtocol {
         name: ServerName,
         services: Services,
         http_playback: Option<Arc<dyn PlaybackUrls>>,
+        budgets: crate::operations::Budgets,
     ) -> Self {
         let addresses = Addresses {
             streams: EventStreams::default(),
@@ -1001,7 +1008,7 @@ impl ClientProtocol {
             name,
             addresses,
             instance: uuid::Uuid::now_v7().to_string(),
-            operations: crate::operations::Pools::default(),
+            operations: Arc::new(operations::new(budgets)),
             ties,
             portable_sign_ins,
             pairing_relay,
@@ -1646,19 +1653,26 @@ impl ClientProtocol {
             .into();
         };
         let endpoint = connection.remote_id().to_string();
-        let (operations, anonymous) = self.operations.of(&wire.envelope.request);
+        let class = operations::class(&wire.envelope.request);
         let fingerprint = *blake3::hash(bytes).as_bytes();
         let now = crate::operations::now_ms();
-        let cached =
-            match operations.lookup(&endpoint, &self.instance, &operation, fingerprint, now) {
-                Ok(cached) => cached,
-                Err(error) => return Response::Err(error).into(),
-            };
+        let named = operations::named(&operation);
+        let cached = match self.operations.lookup(
+            class.pool,
+            &endpoint,
+            &self.instance,
+            named,
+            fingerprint,
+            now,
+        ) {
+            Ok(cached) => cached,
+            Err(refusal) => return Response::Err(operations::refused(refusal)).into(),
+        };
         let invocation = if let Some(cached) = cached {
             Ok(cached)
         } else {
             let mut user = None;
-            if !anonymous {
+            if !class.pool.anonymous() {
                 let (session, signed_in) = match self
                     .authenticate_or_remote(connection, state, wire.envelope.session.clone())
                     .await
@@ -1674,21 +1688,21 @@ impl ClientProtocol {
                 user = Some(signed_in.principal().to_string());
                 let _ = known.set((session, signed_in));
             }
-            operations.begin(
+            self.operations.begin(
                 crate::operations::Owner {
                     endpoint: &endpoint,
                     user: user.as_deref(),
                 },
                 &self.instance,
-                &operation,
+                named,
                 fingerprint,
-                crate::operations::reservation(&wire.envelope.request),
+                class,
                 crate::operations::now_ms(),
             )
         };
         let invocation = match invocation {
             Ok(invocation) => invocation,
-            Err(error) => return Response::Err(error).into(),
+            Err(refusal) => return Response::Err(operations::refused(refusal)).into(),
         };
         let replay = invocation.execute.is_none();
         // What a replay below reads of the request, which its execution
@@ -1698,21 +1712,17 @@ impl ClientProtocol {
             Request::UnlockProfile { .. } | Request::SetPinRequired { .. }
         );
         let session = wire.envelope.session.clone();
-        if let Some(send) = invocation.execute {
-            let operations = operations.clone();
-            let kept_ms = crate::operations::kept_ms(&wire.envelope.request);
+        if let Some(ticket) = invocation.execute {
+            let pending = self.operations.clone();
             // In the request's span: a spawned task starts with none, and
             // what the execution did (a Plex request, its log lines) went
             // to Tempo as traces of their own, the request's span empty.
             let execute = tracing::Instrument::in_current_span(execute(wire));
             tokio::spawn(async move {
                 let reply = execute.await;
-                operations.finish(
-                    &endpoint,
-                    &operation.id,
-                    send,
-                    reply,
-                    kept_ms,
+                pending.finish(
+                    ticket,
+                    operations::completion(reply),
                     crate::operations::now_ms(),
                 );
             });
@@ -1863,7 +1873,7 @@ impl ClientProtocol {
         }
         // The sign-ins a stranger makes, and what is guessed only at that
         // rate, draw on the strangers' sign-in budget first (PX-10).
-        if crate::operations::on_strangers_budget(&request)
+        if operations::on_strangers_budget(&request)
             && let Err(e) = self.stranger_attempt(state)
         {
             return Response::Err(e);
