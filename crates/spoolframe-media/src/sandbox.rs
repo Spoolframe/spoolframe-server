@@ -143,7 +143,7 @@ pub enum SandboxError {
 /// returned.
 #[expect(
     clippy::disallowed_methods,
-    reason = "called only by Sandbox::new and showing, which media_sandbox (spoolframe-server main.rs) runs on the blocking pool"
+    reason = "called only by Sandbox::new and showing, which media_sandbox (spoolframe-runtime serve.rs) runs on the blocking pool"
 )]
 fn resolve_dir(dir: &Path) -> std::io::Result<PathBuf> {
     let dir = std::path::absolute(dir)?;

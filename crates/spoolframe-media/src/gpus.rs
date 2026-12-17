@@ -217,7 +217,7 @@ impl AmdgpuDevInfo {
     /// `DRM_IOCTL_AMDGPU_INFO` Mesa and libdrm ask at start.
     #[expect(
         clippy::disallowed_methods,
-        reason = "only inside host_cards, which run (spoolframe-server main.rs) calls on the blocking pool (run_blocking)"
+        reason = "only inside host_cards, which run (spoolframe-runtime serve.rs) calls on the blocking pool (run_blocking)"
     )]
     pub fn read(render: &Path) -> std::io::Result<Self> {
         use std::os::fd::AsRawFd as _;
@@ -331,7 +331,7 @@ impl Default for HostRoots {
 /// `nvidia-drm` has a render node too, and is one card).
 #[expect(
     clippy::disallowed_methods,
-    reason = "blocking by design: its one caller, run (spoolframe-server main.rs), calls it on the blocking pool (run_blocking)"
+    reason = "blocking by design: its one caller, run (spoolframe-runtime serve.rs), calls it on the blocking pool (run_blocking)"
 )]
 pub fn host_cards(roots: &HostRoots) -> Vec<HostCard> {
     let mut cards: Vec<HostCard> = Vec::new();
@@ -468,7 +468,7 @@ fn pci_address(device: &Path) -> Option<String> {
 /// A PCI device's vendor and device ids, 0 where unreadable.
 #[expect(
     clippy::disallowed_methods,
-    reason = "only inside host_cards, which run (spoolframe-server main.rs) calls on the blocking pool (run_blocking)"
+    reason = "only inside host_cards, which run (spoolframe-runtime serve.rs) calls on the blocking pool (run_blocking)"
 )]
 fn pci_ids(device: &Path) -> (u16, u16) {
     let read = |file: &str| {
@@ -483,7 +483,7 @@ fn pci_ids(device: &Path) -> (u16, u16) {
 /// The driver bound to a device: its `driver` link's name.
 #[expect(
     clippy::disallowed_methods,
-    reason = "only inside host_cards, which run (spoolframe-server main.rs) calls on the blocking pool (run_blocking)"
+    reason = "only inside host_cards, which run (spoolframe-runtime serve.rs) calls on the blocking pool (run_blocking)"
 )]
 fn driver(device: &Path) -> String {
     std::fs::read_link(device.join("driver"))

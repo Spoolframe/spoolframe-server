@@ -25,6 +25,9 @@ test-support = [
 [dependencies]
 rust-embed = { workspace = true, optional = true, features = ["mime-guess"] }
 anyhow = { workspace = true }
+# The admin commands' clap subcommands (admin_cli.rs), which the binary's
+# command line embeds (RFC-016 step 24).
+clap = { workspace = true }
 argon2 = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }

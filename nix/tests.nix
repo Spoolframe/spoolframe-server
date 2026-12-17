@@ -25,8 +25,9 @@ pkgs.testers.runNixOSTest {
   nodes.server = {
     imports = [spoolframeModule];
     environment.systemPackages = [pkgs.curl];
-    # A confinement check that passes logs below INFO (main.rs,
-    # `check_decoder`); the script reads what it showed from the journal.
+    # A confinement check that passes logs below INFO (spoolframe-runtime's
+    # serve.rs, `check_decoder`); the script reads what it showed from the
+    # journal.
     systemd.services.spoolframe.environment.SPOOLFRAME_LOG = "info,spoolframe_server=debug";
     # Root-only, as a real secret is: the service reads it as a credential.
     environment.etc."spoolframe-oidc-secret" = {
@@ -78,8 +79,9 @@ pkgs.testers.runNixOSTest {
   nodes.fresh = {
     imports = [spoolframeModule];
     environment.systemPackages = [pkgs.curl];
-    # A confinement check that passes logs below INFO (main.rs,
-    # `check_decoder`); the script reads what it showed from the journal.
+    # A confinement check that passes logs below INFO (spoolframe-runtime's
+    # serve.rs, `check_decoder`); the script reads what it showed from the
+    # journal.
     systemd.services.spoolframe.environment.SPOOLFRAME_LOG = "info,spoolframe_server=debug";
     services.spoolframe = {
       enable = true;

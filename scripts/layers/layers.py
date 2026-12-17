@@ -24,9 +24,9 @@ Method (RFC-016 §1.1):
 
 - A top-level module is the first path segment under `src/`. A
   `#[path = "x.rs"] mod name;` in a top-level file F makes x.rs the module
-  F::name, so `admin_catalog.rs` is part of `admin`. A module main.rs
-  declares (`admin_cli.rs`, `options.rs`) belongs to the binary, as do
-  `lib.rs` and `main.rs` themselves, which are not modules of any crate.
+  F::name, so `admin_catalog.rs` is part of `admin`. `lib.rs` and `main.rs`
+  are not modules of any crate: the binary is main.rs alone, which declares
+  no module since RFC-016 step 27.
 - Comments, strings and char literals are blanked first, so a path in a doc
   comment or a log line is no edge.
 - Production code drops test code: `tests` directories and files,
@@ -301,7 +301,7 @@ def root_problems(src, shown=""):
 
 def read_sources(src, shown=""):
     """Every .rs file under `src`, keyed by its path as the module tree sees
-    it: `#[path]` modules under their parent, main.rs's modules under main.
+    it: `#[path]` modules under their parent.
     Each comes with the path it is shown by: `shown` and its path in `src`."""
     files = {}
     for root, _dirs, names in os.walk(src):
@@ -317,13 +317,6 @@ def read_sources(src, shown=""):
         for m in re.finditer(r'#\[path\s*=\s*"([^"]+)"\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;', text):
             if m.group(1) in files:
                 files[os.path.join(rel[:-3], m.group(2) + ".rs")] = files.pop(m.group(1))
-    if "main.rs" in files:
-        # `mod admin_cli;`, `mod options;` in main.rs: part of the binary,
-        # not the library.
-        for m in re.finditer(r"^mod\s+(\w+)\s*;", files["main.rs"][1], re.M):
-            name = m.group(1) + ".rs"
-            if name in files:
-                files[os.path.join("main", name)] = files.pop(name)
     return files
 
 

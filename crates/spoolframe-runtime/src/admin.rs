@@ -1390,7 +1390,7 @@ impl AdminApi {
     /// The code is kept for the process's life, but authorizes nothing
     /// once any user exists (CR-11 N10, checked at the 2026-10-12
     /// review): it is made only when the server starts with no users
-    /// (`main.rs`); `setup` and `setupPasskeyFinish` insert the first admin
+    /// (`serve.rs`); `setup` and `setupPasskeyFinish` insert the first admin
     /// only `WHERE NOT EXISTS (SELECT 1 FROM users)` (`add_first_user`),
     /// and `setupPasskeyBegin` and `/auth/setup/check` ask
     /// [`AdminApi::setup_open`] after the code; and no user row is ever

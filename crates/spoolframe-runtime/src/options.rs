@@ -1,7 +1,7 @@
 //! What the binary is asked to do, apart from how it was asked: `serve`
 //! takes [`Options`], which `main` fills from the command line's clap
-//! types (RFC-016 step 24). With `serve` and `admin_cli`, this moves to
-//! `spoolframe-runtime`; the clap types stay in the binary.
+//! types (RFC-016 step 24). It is the runtime's, with `serve` and
+//! `admin_cli` (step 27); the clap types stay in the binary.
 //!
 //! The admin API's commands are `admin_cli`'s own types, which move with
 //! it: they are what its functions take, and their clap derives are the

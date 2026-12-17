@@ -11,35 +11,33 @@
 // The modules below keep their `crate::` paths here, as they had in
 // spoolframe-server, so the modules moved unchanged.
 use spoolframe_alpn_client1::{client, protocol_info};
-use spoolframe_bulk::{artwork, downloads, hybrid, previews};
+use spoolframe_bulk::{artwork, downloads, faces, hybrid, previews};
 use spoolframe_http_playback::http_playback;
-// Only the unit tests name these.
-#[cfg(test)]
-use spoolframe_kernel::clock;
 use spoolframe_kernel::{
-    admission, announce, connections, files, identity, log_ring, media_sandbox, principal,
-    refusals, sealing, store, subtitle_site, wan,
+    admission, announce, clock, connected, connections, files, identity, log_ring, media_sandbox,
+    principal, refusals, sealing, store, subtitle_site, wan,
 };
+#[cfg(test)]
+use spoolframe_library::test_support;
 use spoolframe_library::{
-    catalog, covers, opensubtitles, playlists, plex_sync, search, sharing, subdl,
+    catalog, covers, next_up, opensubtitles, playlists, plex_sync, search, sharing, subdl,
     subtitle_downloads, subtitle_sync, tracks, watch,
 };
-#[cfg(test)]
-use spoolframe_library::{next_up, test_support};
 use spoolframe_peering::{federation, relay_access};
 use spoolframe_services::{
     gpu_status, metrics, operations, playback_debug, services, telemetry, uplink,
 };
 use spoolframe_session::{
-    auth, device_sign_in, invites, oauth, oidc, passkeys, plex_accounts, remote_sessions,
+    app_passkeys, auth, device_sign_in, invites, oauth, oidc, passkeys, plex_accounts,
+    remote_sessions,
 };
-#[cfg(test)]
-use spoolframe_vod::{ahead, ocr_ahead};
 use spoolframe_vod::{
-    encode, index_ahead, optimized, playback, subtitle_ahead, subtitles, transcode, warm_up,
+    ahead, encode, index_ahead, ocr_ahead, optimized, playback, subtitle_ahead, subtitles,
+    transcode, warm_up,
 };
 
 pub mod admin;
+pub mod admin_cli;
 mod admin_http;
 pub mod backup;
 pub mod config;
@@ -47,8 +45,10 @@ pub mod libraries;
 pub mod logs;
 pub mod mcp;
 pub mod network;
+pub mod options;
 pub mod own_relay;
 pub mod plex_sync_seed;
 pub mod relay_nat;
 pub mod runtime;
+pub mod serve;
 mod web;

@@ -797,7 +797,7 @@ async fn hear_revoked(
 /// is `/proc/self/fd/N`.
 #[expect(
     clippy::disallowed_methods,
-    reason = "called only inside spawn_blocking (relay, main.rs)"
+    reason = "called only inside spawn_blocking (relay, serve.rs)"
 )]
 pub fn key_in(
     dir: &crate::backup::owner::OpenedDir,
@@ -874,7 +874,7 @@ pub fn refuse_root_run(state_dir: &Path, acting_as: Option<u32>) -> Result<(), S
 /// it under one lock. `at` reaches the directory; `shown` names it.
 #[expect(
     clippy::disallowed_methods,
-    reason = "called only from key_in (own_relay/mod.rs), which relay (main.rs) runs inside spawn_blocking"
+    reason = "called only from key_in (own_relay/mod.rs), which relay (serve.rs) runs inside spawn_blocking"
 )]
 fn refuse_server_state_dir(at: &std::path::Path, shown: &std::path::Path) -> Result<(), String> {
     match std::fs::symlink_metadata(at.join(crate::store::DB_FILE)) {

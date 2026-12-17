@@ -9,6 +9,7 @@
 use std::io::{BufRead, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
+use crate::files::run_blocking;
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use jsonrpsee::core::ClientError;
@@ -18,7 +19,6 @@ use spoolframe_admin_api::{
     NewInvite, NewUser, PlexPinState, Role, SetupRequest, SourceSharing, SourceSharingChange,
     SyncDirection, error_code,
 };
-use spoolframe_server::files::run_blocking;
 
 #[derive(Subcommand)]
 pub enum UserCommand {
@@ -642,7 +642,7 @@ fn expiry(text: &str) -> Result<u64, String> {
 
 /// `--kind`, by the name the store and the admin API share.
 fn invite_kind(text: &str) -> Result<InviteKind, String> {
-    text.parse::<spoolframe_server::store::invites::InviteKind>()
+    text.parse::<crate::store::invites::InviteKind>()
         .map(Into::into)
 }
 

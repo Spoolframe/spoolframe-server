@@ -63,7 +63,7 @@ impl KeyframeStore {
     /// read it.
     #[expect(
         clippy::disallowed_methods,
-        reason = "blocking by design: its one caller, run (spoolframe-server main.rs), calls it on the blocking pool (run_blocking)"
+        reason = "blocking by design: its one caller, run (spoolframe-runtime serve.rs), calls it on the blocking pool (run_blocking)"
     )]
     pub fn open(dir: &Path) -> std::io::Result<Self> {
         std::fs::DirBuilder::new()

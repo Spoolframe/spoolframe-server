@@ -1,12 +1,14 @@
-//! The Spoolframe media server. The binary only parses arguments and wires
-//! what lives here, so tests reach everything the binary does.
+//! The Spoolframe media server. The binary only parses its arguments and
+//! hands them to `spoolframe-runtime`, which runs everything (RFC-016); this
+//! library only re-exports the server's crates, so tests/it reaches what the
+//! binary runs by the paths it always had.
 //!
 //! AGPL-3.0-or-later. Clients reach it only over the protocol; they never
 //! link this crate.
 
 // The server's crates (RFC-016 steps 10-26): their modules keep the
-// `spoolframe_server::` paths they had here, for the binary and for
-// tests/it, through these re-exports.
+// `spoolframe_server::` paths they had here, for tests/it, through these
+// re-exports. The binary names the crates themselves.
 
 // The kernel (step 10).
 pub use spoolframe_kernel::{

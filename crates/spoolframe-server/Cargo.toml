@@ -40,13 +40,8 @@ test-support = [
 snmalloc-rs.workspace = true
 anyhow = { workspace = true }
 clap = { workspace = true }
-jsonrpsee = { workspace = true, features = ["server", "ws-client"] }
 libc = { workspace = true }
-reqwest = { workspace = true }
-rpassword = { workspace = true }
-serde_json = { workspace = true }
-spoolframe-admin-api = { workspace = true, features = ["server", "client"] }
-spoolframe-catalog = { workspace = true }
+spoolframe-admin-api = { workspace = true }
 # The server's crates (RFC-016), lowest first: the kernel (the store, keys,
 # files, the clock, admission and the network's facts), sign-ins, the
 # library, video on demand, assets and downloads, paired servers, the
@@ -64,17 +59,20 @@ spoolframe-alpn-client1 = { workspace = true }
 spoolframe-http-playback = { workspace = true }
 spoolframe-runtime = { workspace = true }
 spoolframe-media = { workspace = true }
-spoolframe-plex = { workspace = true }
-spoolframe-protocol = { workspace = true }
 spoolframe-types = { workspace = true }
 tokio = { workspace = true }
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-url = { workspace = true }
 
 [dev-dependencies]
 # What tests/it names of the runtime's own dependencies, since the modules
-# it tests moved there (RFC-016 step 26).
+# it tests moved there (RFC-016 step 26), and what the binary named before
+# `serve` moved there too (step 27).
+jsonrpsee = { workspace = true, features = ["server", "ws-client"] }
+serde_json = { workspace = true }
+spoolframe-catalog = { workspace = true }
+spoolframe-plex = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+url = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
 bip39 = { workspace = true }

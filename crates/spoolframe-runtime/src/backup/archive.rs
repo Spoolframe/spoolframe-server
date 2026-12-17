@@ -392,7 +392,7 @@ impl Drop for Partial {
     // backup fails ([`drop_off_the_workers`]).
     #[expect(
         clippy::disallowed_methods,
-        reason = "dropped on the blocking pool: OffTheWorkers or drop_off_the_workers (create, main.rs's backup)"
+        reason = "dropped on the blocking pool: OffTheWorkers or drop_off_the_workers (create, serve.rs's backup)"
     )]
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);

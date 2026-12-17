@@ -133,6 +133,7 @@
     ],
     "runtime": [
       "admin",
+      "admin_cli",
       "admin_http",
       "backup",
       "config",
@@ -140,10 +141,12 @@
       "logs",
       "mcp",
       "network",
+      "options",
       "own_relay",
       "plex_sync_seed",
       "relay_nat",
       "runtime",
+      "serve",
       "web"
     ]
   },
