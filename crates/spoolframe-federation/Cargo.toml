@@ -19,6 +19,10 @@ spoolframe-types = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 tracing = { workspace = true }
+# Operation ids, random as the SDK's are: the bytes from getrandom, so
+# their failure is an error and not uuid's panic.
+getrandom = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 # Paused time, for the requests' waits.

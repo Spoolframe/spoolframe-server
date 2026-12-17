@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::{StreamExt, stream};
 use spoolframe_federation::{DialError, Dialed, Pages};
+use spoolframe_protocol::ServerId;
 use spoolframe_protocol::federation::{
     SHARES_CHANGED_EVERY, SharedLibrary, Standing, SyncLibrary, SyncMode, SyncPage, server_name,
 };
@@ -439,7 +440,10 @@ impl Federation {
     async fn sweep_posters(&self, peer: &PeerRecord) {
         #[cfg(test)]
         self.holds.sweeping.here().await;
-        let origin = peer.server_id.as_str();
+        let Ok(server_id) = ServerId::parse(&peer.server_id) else {
+            return;
+        };
+        let (origin, server_id) = (server_id.as_str(), &server_id);
         let Some(dialed) = self.links.pinned(peer) else {
             return;
         };
@@ -454,7 +458,7 @@ impl Federation {
             .map(|poster| {
                 let dialed = dialed.clone();
                 async move {
-                    let fetched = self.cache.fetch(origin, &dialed, &poster).await;
+                    let fetched = self.cache.fetch(server_id, &dialed, &poster).await;
                     (poster, fetched)
                 }
             })
@@ -948,7 +952,9 @@ impl Federation {
             }
         };
         let gone = store.forget_cached_files(origin, false).await?;
-        self.cache.delete_files(origin, &gone).await;
+        if let Ok(origin) = ServerId::parse(origin) {
+            self.cache.delete_files(&origin, &gone).await;
+        }
         tracing::debug!(
             origin,
             library,
@@ -983,9 +989,12 @@ impl Federation {
             .store()
             .forget_cached_files(origin, library.is_none())
             .await?;
-        self.cache.delete_files(origin, &gone).await;
-        if library.is_none() {
-            self.cache.delete_origin(origin).await;
+        // A name that is no server id has no directory here.
+        if let Ok(origin) = ServerId::parse(origin) {
+            self.cache.delete_files(&origin, &gone).await;
+            if library.is_none() {
+                self.cache.delete_origin(&origin).await;
+            }
         }
         // The clients list one library fewer (P8-02).
         self.links.told();
@@ -993,14 +1002,42 @@ impl Federation {
     }
 
     /// The pair with `origin` is gone: its connection is closed, and its
-    /// cache dropped but for what a user here holds.
+    /// cache dropped but for what a user here holds. Not the cache if a
+    /// pair with `origin` was made again meanwhile: it is the new pair's
+    /// then. (Its link is dropped all the same, and dialled again at the
+    /// next tick.)
     pub(crate) async fn forget_origin(&self, origin: &str) {
         self.links.drop_origin(origin);
         // After the origin's sync in flight, if any: one that wrote its
-        // pages after the drop would bring the rows back.
+        // pages after the drop would bring the rows back. A new pair's
+        // sync waits on the same lock, so what is read here holds until
+        // the drop is done.
         let _syncing = self.syncing.lock(origin).await;
+        if self.paired_again(origin).await {
+            return;
+        }
         if let Err(e) = self.drop_cached(origin, None).await {
             tracing::error!(origin, error = %e, "cannot drop an unpaired server's cache");
+        }
+    }
+
+    /// Whether `origin` has a live pair again, after its old one was
+    /// revoked: logged, and so when the store cannot say, as nothing is
+    /// dropped then.
+    async fn paired_again(&self, origin: &str) -> bool {
+        match self.store().live_peer_by_server_id(origin).await {
+            Ok(None) => false,
+            Ok(Some(_)) => {
+                tracing::info!(
+                    origin,
+                    "paired again before the old pair was cleaned up after: its cache stays"
+                );
+                true
+            }
+            Err(e) => {
+                tracing::error!(origin, error = %e, "cannot tell whether a server paired again: its cache stays");
+                true
+            }
         }
     }
 
@@ -1215,11 +1252,34 @@ mod tests {
         go.send(()).unwrap();
     }
 
+    /// The old pair's cleanup, late, after the two paired again: the cache
+    /// is the new pair's, and stays.
+    #[tokio::test]
+    async fn an_old_pair_s_cleanup_spares_the_new_pair_s_cache() {
+        let (store, federation, peer) = replica("fed-replica-forget-again").await;
+        let old = store.revoke_peer(&peer).await.unwrap().unwrap();
+        store
+            .add_peer(
+                NewPeer {
+                    server_id: ORIGIN,
+                    endpoint_id: &old.endpoint_id,
+                    display_name: "Alice's server",
+                    addrs: &[],
+                    relays: &[],
+                },
+                "bob",
+            )
+            .await
+            .unwrap();
+        federation.forget_origin(ORIGIN).await;
+        assert_eq!(store.cached_libraries(Some(ORIGIN)).await.unwrap().len(), 1);
+    }
+
     /// The pair goes while a sync of it is in flight: the cache is dropped
     /// once the sync is done, so what it wrote does not outlive the pair.
     #[tokio::test]
     async fn an_unpairing_waits_for_the_sync_in_flight_then_drops_it() {
-        let (_store, federation, peer) = replica("fed-replica-forget").await;
+        let (store, federation, peer) = replica("fed-replica-forget").await;
         let syncing = federation.syncing.lock(ORIGIN).await;
         let forget = federation.forget_origin(ORIGIN);
         tokio::pin!(forget);
@@ -1238,6 +1298,7 @@ mod tests {
         )
         .await
         .unwrap();
+        store.revoke_peer(&peer).await.unwrap().unwrap();
         drop(syncing);
         forget.await;
         assert_eq!(cached(&federation).await, 0);

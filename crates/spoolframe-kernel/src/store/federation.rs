@@ -15,6 +15,29 @@ use uuid::Uuid;
 use super::invites::{InviteKind, InviteState, take_use};
 use super::{Store, StoreError};
 
+/// Which pair row, of every pair this server ever made: a pair made again
+/// after an unpairing is a new row, and a new id.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PeerId(String);
+
+impl PeerId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for PeerId {
+    fn from(id: String) -> Self {
+        Self(id)
+    }
+}
+
+impl std::fmt::Display for PeerId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// A paired server, as this one keeps it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerRecord {
@@ -45,6 +68,11 @@ pub struct PeerRecord {
 }
 
 impl PeerRecord {
+    /// Its row's id, typed.
+    pub fn peer_id(&self) -> PeerId {
+        PeerId(self.id.clone())
+    }
+
     /// Not unpaired.
     pub fn live(&self) -> bool {
         self.revoked_at.is_none()
@@ -416,6 +444,32 @@ impl Store {
         .await
     }
 
+    /// The live pair with `endpoint_id` and `server_id` that the invite
+    /// whose code hashes to `capability_hash` made, if there is one: a
+    /// redemption of the same invite again, by the server it paired,
+    /// whose `Paired` reply was lost. It is answered from this row, and
+    /// takes no use.
+    pub async fn live_peer_by_invite(
+        &self,
+        capability_hash: &str,
+        endpoint_id: &str,
+        server_id: &str,
+    ) -> Result<Option<PeerRecord>, StoreError> {
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            columns!(),
+            " FROM federation_peers \
+             WHERE endpoint_id = ?2 AND server_id = ?3 AND revoked_at IS NULL \
+               AND invite_id = (SELECT id FROM invites WHERE capability_hash = ?1)"
+        ))
+        .bind(capability_hash)
+        .bind(endpoint_id)
+        .bind(server_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.as_ref().map(record).transpose()?)
+    }
+
     /// The row `query` finds by `value`, its one parameter.
     async fn one_peer(
         &self,
@@ -490,40 +544,45 @@ impl Store {
                  WHERE id = ?1 AND revoked_at IS NULL RETURNING ",
                 columns!()
             ),
-            id,
+            &[id],
         )
         .await
     }
 
-    /// Unpair the live pair whose key is `endpoint_id`, as [`Self::revoke_peer`]:
-    /// for a peer that said it unpaired.
-    pub async fn revoke_peer_by_endpoint(
+    /// Unpair `pair`, as [`Self::revoke_peer`], only while it is live and
+    /// its key is still `endpoint_id`: for a peer that said it unpaired
+    /// on a connection that greeted `pair`. A pair made again since is
+    /// another row, and is spared.
+    pub async fn revoke_peer_if(
         &self,
+        pair: &PeerId,
         endpoint_id: &str,
     ) -> Result<Option<PeerRecord>, StoreError> {
         self.revoke_peer_by(
             concat!(
-                "UPDATE federation_peers SET revoked_at = ?2 \
-                 WHERE endpoint_id = ?1 AND revoked_at IS NULL RETURNING ",
+                "UPDATE federation_peers SET revoked_at = ?3 \
+                 WHERE id = ?1 AND endpoint_id = ?2 AND revoked_at IS NULL RETURNING ",
                 columns!()
             ),
-            endpoint_id,
+            &[pair.as_str(), endpoint_id],
         )
         .await
     }
 
-    /// Revoke the live row `query` finds by `value`, at now (`?2`), with
-    /// its grants and its users' tokens (P8-03), and forget the keys held
-    /// for it and what it was last given of each library (P8-02).
+    /// Revoke the live row `query` finds by `values` (`?1`…), at now (the
+    /// next parameter), with its grants and its users' tokens (P8-03), and
+    /// forget the keys held for it and what it was last given of each
+    /// library (P8-02).
     async fn revoke_peer_by(
         &self,
         query: &'static str,
-        value: &str,
+        values: &[&str],
     ) -> Result<Option<PeerRecord>, StoreError> {
         let now = self.now();
         let mut tx = self.begin_write().await?;
-        let row = sqlx::query(query)
-            .bind(value)
+        let row = values
+            .iter()
+            .fold(sqlx::query(query), |query, value| query.bind(*value))
             .bind(now)
             .fetch_optional(&mut *tx)
             .await?;
@@ -1133,13 +1192,76 @@ mod tests {
         ));
         assert_eq!(
             store
-                .revoke_peer_by_endpoint(SB_KEY)
+                .revoke_peer_if(&peer.peer_id(), SB_KEY)
                 .await
                 .unwrap()
                 .map(|p| p.id),
             Some(peer.id)
         );
         assert!(store.live_peer_by_endpoint(SB_KEY).await.unwrap().is_none());
+    }
+
+    /// The invite that made a pair finds it again for the same endpoint and
+    /// server id, and only for them; another invite finds nothing, and so
+    /// does the pair once revoked. Looking takes no use.
+    #[tokio::test]
+    async fn redeem_replay_takes_no_use() {
+        let store = with_invite("fed-replay", InviteKind::Federation, 2).await;
+        let PairRedeemed::Paired(first) = store.pair_by_invite("h1", sb(&[])).await.unwrap() else {
+            panic!("not paired");
+        };
+        let found = |hash: &'static str, key: &'static str, id: &'static str| {
+            let store = &store;
+            async move {
+                store
+                    .live_peer_by_invite(hash, key, id)
+                    .await
+                    .unwrap()
+                    .map(|p| p.id)
+            }
+        };
+        assert_eq!(found("h1", SB_KEY, SB_ID).await, Some(first.id.clone()));
+        assert_eq!(found("h1", SB_NEW_KEY, SB_ID).await, None);
+        assert_eq!(found("h1", SB_KEY, "aaaaaaaaaaaaaaaa").await, None);
+        assert_eq!(found("h2", SB_KEY, SB_ID).await, None);
+        assert!(matches!(
+            store.invite_state("h1").await.unwrap(),
+            InviteState::Usable { .. }
+        ));
+        store.revoke_peer(&first.id).await.unwrap().unwrap();
+        assert_eq!(found("h1", SB_KEY, SB_ID).await, None);
+    }
+
+    /// An unpairing of the pair a connection greeted spares the pair made
+    /// again since, and one under another key.
+    #[tokio::test]
+    async fn revoke_peer_if_spares_a_newer_pair() {
+        let store = test_store("fed-revoke-if").await;
+        let first = store.add_peer(sb(&[]), "bob").await.unwrap();
+        store.revoke_peer(&first.id).await.unwrap().unwrap();
+        let second = store.add_peer(sb(&[]), "bob").await.unwrap();
+        assert_eq!(
+            store
+                .revoke_peer_if(&first.peer_id(), SB_KEY)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .revoke_peer_if(&second.peer_id(), SB_NEW_KEY)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .live_peer_by_endpoint(SB_KEY)
+                .await
+                .unwrap()
+                .map(|p| p.id),
+            Some(second.id)
+        );
     }
 
     /// A key of its own for each `n`, hex.

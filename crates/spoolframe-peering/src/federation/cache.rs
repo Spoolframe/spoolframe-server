@@ -13,6 +13,7 @@
 //! served only while an available item names it.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,6 +24,7 @@ use spoolframe_catalog::{
     ItemWithChildren, Page, Reach, SearchQuery, Viewer, episode_ids,
 };
 use spoolframe_federation::{DialError, Dialed};
+use spoolframe_protocol::ServerId;
 use spoolframe_protocol::federation::{RemoteItem, RemoteKind};
 use spoolframe_types::{
     ArtworkId, FilterPart, Item, ItemFilterValues, Library, LibraryId, LibraryKind, MediaId,
@@ -447,17 +449,17 @@ impl PeerCache {
 
     /// Delete the files `gone` names, each of its origin.
     async fn delete_gone(&self, gone: &[(String, String)]) {
-        for (origin, file) in gone {
-            self.delete_files(origin, std::slice::from_ref(file)).await;
-        }
+        remove_gone(&self.dir, gone).await;
     }
 
-    fn origin_dir(&self, origin: &str) -> PathBuf {
-        self.dir.join(origin)
+    /// `origin`'s directory: a server id is a name of its own, never a
+    /// path.
+    fn origin_dir(&self, origin: &ServerId) -> PathBuf {
+        self.dir.join(origin.as_str())
     }
 
     /// Delete `files` of `origin`'s; one already gone is no matter.
-    pub(crate) async fn delete_files(&self, origin: &str, files: &[String]) {
+    pub(crate) async fn delete_files(&self, origin: &ServerId, files: &[String]) {
         remove_files(&self.dir, origin, files).await;
     }
 
@@ -478,66 +480,88 @@ impl PeerCache {
     /// origin's names (Z8-03): a part a stopped process or a failed rename
     /// left, or an image written and never accounted for. Every image's
     /// keeping is held off meanwhile, so none being written is taken for
-    /// one. How many went.
-    pub(crate) async fn sweep_orphans(&self) -> usize {
+    /// one. Only a real directory named as a server id is an origin's: a
+    /// link, a file, or a directory of another name is passed over, and
+    /// so is a directory within an origin's, so nothing outside the cache
+    /// is ever deleted. What it deleted, and what it passed over.
+    pub(crate) async fn sweep_orphans(&self) -> Swept {
+        let mut swept = Swept::default();
         let Ok(_all) = self
             .keeping
             .clone()
             .acquire_many_owned(MAX_KEEPING as u32)
             .await
         else {
-            return 0;
+            return swept;
         };
         let Ok(mut origins) = tokio::fs::read_dir(&self.dir).await else {
-            return 0;
+            return swept;
         };
-        let mut gone = 0;
-        while let Ok(Some(origin)) = origins.next_entry().await {
-            let origin = origin.file_name().to_string_lossy().into_owned();
-            let named: HashSet<String> = match self.store.cached_file_names(&origin).await {
+        while let Ok(Some(entry)) = origins.next_entry().await {
+            // Not followed: a link's file type is a link's.
+            let is_dir = entry.file_type().await.is_ok_and(|kind| kind.is_dir());
+            let origin = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| ServerId::parse(name).ok());
+            let (true, Some(origin)) = (is_dir, origin) else {
+                tracing::warn!(
+                    entry = ?entry.file_name(),
+                    "not a paired server's cached images: left alone"
+                );
+                swept.skipped += 1;
+                continue;
+            };
+            let named: HashSet<String> = match self.store.cached_file_names(origin.as_str()).await {
                 Ok(named) => named.into_iter().collect(),
                 Err(e) => {
-                    tracing::warn!(origin, error = %e, "cannot list a paired server's cached images");
+                    tracing::warn!(%origin, error = %e, "cannot list a paired server's cached images");
                     continue;
                 }
             };
-            let Ok(mut files) = tokio::fs::read_dir(self.origin_dir(&origin)).await else {
+            let Ok(mut files) = tokio::fs::read_dir(entry.path()).await else {
                 continue;
             };
-            let mut orphans = Vec::new();
+            let mut orphans: Vec<OsString> = Vec::new();
             while let Ok(Some(file)) = files.next_entry().await {
-                let name = file.file_name().to_string_lossy().into_owned();
-                if !named.contains(&name) {
+                if file.file_type().await.is_ok_and(|kind| kind.is_dir()) {
+                    swept.skipped += 1;
+                    continue;
+                }
+                let name = file.file_name();
+                if !name.to_str().is_some_and(|name| named.contains(name)) {
                     orphans.push(name);
                 }
             }
-            gone += orphans.len();
-            remove_files(&self.dir, &origin, &orphans).await;
+            swept.deleted += remove_files(&self.dir, &origin, &orphans).await;
         }
-        if gone > 0 {
-            tracing::info!(gone, "deleted cached images no record names");
+        if swept.deleted > 0 {
+            tracing::info!(
+                gone = swept.deleted,
+                "deleted cached images no record names"
+            );
         }
-        gone
+        swept
     }
 
     /// Delete every file of `origin`'s, and its directory.
-    pub(crate) async fn delete_origin(&self, origin: &str) {
+    pub(crate) async fn delete_origin(&self, origin: &ServerId) {
         let dir = self.origin_dir(origin);
         if let Err(e) = tokio::fs::remove_dir_all(&dir).await
             && e.kind() != std::io::ErrorKind::NotFound
         {
-            tracing::warn!(origin, error = %e, "cannot delete a paired server's cached images");
+            tracing::warn!(%origin, error = %e, "cannot delete a paired server's cached images");
         }
     }
 
     /// Image `artwork` of `origin`'s from its file, if it is kept and
     /// readable.
-    async fn read_file(&self, origin: &str, artwork: &str) -> Option<Image> {
+    async fn read_file(&self, origin: &ServerId, artwork: &str) -> Option<Image> {
         let kept = self
             .store
-            .cached_file(origin, artwork)
+            .cached_file(origin.as_str(), artwork)
             .await
-            .inspect_err(|e| tracing::warn!(origin, error = %e, "cannot look a cached image up"))
+            .inspect_err(|e| tracing::warn!(%origin, error = %e, "cannot look a cached image up"))
             .ok()??;
         match tokio::fs::read(self.origin_dir(origin).join(&kept.file)).await {
             Ok(bytes) => Some(Image {
@@ -545,7 +569,7 @@ impl PeerCache {
                 content_type: kept.content_type,
             }),
             Err(e) => {
-                tracing::warn!(origin, error = %e, "a cached image's file cannot be read");
+                tracing::warn!(%origin, error = %e, "a cached image's file cannot be read");
                 None
             }
         }
@@ -556,18 +580,18 @@ impl PeerCache {
     /// and its first bytes, is neither kept nor served (L7): `NotFound`.
     pub(crate) async fn fetch(
         &self,
-        origin: &str,
+        origin: &ServerId,
         dialed: &Dialed,
         artwork: &str,
     ) -> Result<Image, DialError> {
         let (content_type, bytes) = dialed.artwork(artwork).await?;
         if !content_type.starts_with("image/") || !crate::artwork::is_raster(&bytes) {
-            tracing::warn!(origin, content_type, "a paired server's image is not one");
+            tracing::warn!(%origin, content_type, "a paired server's image is not one");
             return Err(DialError::NotFound);
         }
-        self.fetched(origin, artwork);
+        self.fetched(origin.as_str(), artwork);
         if let Err(e) = self.keep_file(origin, artwork, &content_type, &bytes).await {
-            tracing::warn!(origin, error = %e, "cannot keep a paired server's image");
+            tracing::warn!(%origin, error = %e, "cannot keep a paired server's image");
         }
         Ok(Image {
             bytes,
@@ -577,7 +601,7 @@ impl PeerCache {
 
     async fn keep_file(
         &self,
-        origin: &str,
+        origin: &ServerId,
         artwork: &str,
         content_type: &str,
         bytes: &[u8],
@@ -589,7 +613,7 @@ impl PeerCache {
         }
         let Ok(permit) = self.keeping.clone().try_acquire_owned() else {
             tracing::debug!(
-                origin,
+                %origin,
                 "images are being kept: one more is served, not kept"
             );
             return Ok(());
@@ -597,7 +621,7 @@ impl PeerCache {
         let keeping = Keeping {
             store: self.store.clone(),
             root: self.dir.clone(),
-            origin: origin.to_owned(),
+            origin: origin.clone(),
             artwork: artwork.to_owned(),
             content_type: content_type.to_owned(),
             bytes: bytes.to_vec(),
@@ -669,15 +693,40 @@ impl PeerCache {
     }
 }
 
+/// What one sweep of the cached images found and did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Swept {
+    /// The files deleted.
+    pub(crate) deleted: usize,
+    /// What was passed over: entries that are no paired server's
+    /// directory, and directories within one.
+    pub(crate) skipped: usize,
+}
+
 /// Delete `files` of `origin`'s under `root`; one already gone is no
-/// matter.
-async fn remove_files(root: &Path, origin: &str, files: &[String]) {
-    let dir = root.join(origin);
+/// matter. How many were deleted.
+async fn remove_files(root: &Path, origin: &ServerId, files: &[impl AsRef<Path>]) -> usize {
+    let dir = root.join(origin.as_str());
+    let mut deleted = 0;
     for file in files {
-        if let Err(e) = tokio::fs::remove_file(dir.join(file)).await
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(origin, error = %e, "cannot delete a cached image");
+        match tokio::fs::remove_file(dir.join(file)).await {
+            Ok(()) => deleted += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(%origin, error = %e, "cannot delete a cached image"),
+        }
+    }
+    deleted
+}
+
+/// Delete the files `gone` names under `root`, as `(origin, file)` rows
+/// give them; a row whose origin is no server id names no file here.
+async fn remove_gone(root: &Path, gone: &[(String, String)]) {
+    for (origin, file) in gone {
+        match ServerId::parse(origin) {
+            Ok(origin) => {
+                remove_files(root, &origin, std::slice::from_ref(file)).await;
+            }
+            Err(_) => tracing::warn!(origin, "a cached image's row names no server: left alone"),
         }
     }
 }
@@ -687,7 +736,7 @@ struct Keeping {
     store: Store,
     /// Where every origin's directory is.
     root: PathBuf,
-    origin: String,
+    origin: ServerId,
     artwork: String,
     content_type: String,
     bytes: Vec<u8>,
@@ -712,7 +761,7 @@ async fn keep(keeping: Keeping) -> Result<(), String> {
         limits,
         _permit,
     } = keeping;
-    let dir = root.join(&origin);
+    let dir = root.join(origin.as_str());
     tokio::fs::create_dir_all(&dir)
         .await
         .map_err(|e| e.to_string())?;
@@ -722,7 +771,7 @@ async fn keep(keeping: Keeping) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let kept = store
         .keep_cached_file(
-            &origin,
+            origin.as_str(),
             &artwork,
             &CachedFile {
                 file: file.clone(),
@@ -734,9 +783,7 @@ async fn keep(keeping: Keeping) -> Result<(), String> {
         .await;
     match kept {
         Ok(gone) => {
-            for (of, gone) in gone {
-                remove_files(&root, &of, std::slice::from_ref(&gone)).await;
-            }
+            remove_gone(&root, &gone).await;
             Ok(())
         }
         Err(e) => {
@@ -1067,7 +1114,8 @@ impl Catalog for PeerCache {
         self.authorize_artwork(id).await?;
         let (origin, remote) = id.remote().ok_or_else(|| foreign(id))?;
         let remote = remote.to_string();
-        if let Some(image) = self.read_file(origin, &remote).await {
+        let origin = ServerId::parse(origin).map_err(|_| CatalogError::NotFound(id.to_string()))?;
+        if let Some(image) = self.read_file(&origin, &remote).await {
             return Ok(image);
         }
         let unreachable = |e: String| CatalogError::Unreachable {
@@ -1077,7 +1125,7 @@ impl Catalog for PeerCache {
         };
         let peer = self
             .store
-            .live_peer_by_server_id(origin)
+            .live_peer_by_server_id(origin.as_str())
             .await
             .map_err(store_failure)?
             .ok_or_else(|| unreachable("it is not paired".into()))?;
@@ -1085,7 +1133,7 @@ impl Catalog for PeerCache {
             .links
             .pinned(&peer)
             .ok_or_else(|| unreachable("it is offline".into()))?;
-        match self.fetch(origin, &dialed, &remote).await {
+        match self.fetch(&origin, &dialed, &remote).await {
             Ok(image) => Ok(image),
             Err(DialError::NotShared | DialError::NotFound) => {
                 Err(CatalogError::NotFound(id.to_string()))
@@ -1274,10 +1322,17 @@ mod tests {
         MediaId::federated(ORIGIN, &id.parse().unwrap()).unwrap()
     }
 
+    /// [`ORIGIN`], as a server id.
+    fn origin() -> ServerId {
+        ServerId::parse(ORIGIN).unwrap()
+    }
+
     /// The files in `origin`'s directory of `cache`'s, by name.
     async fn files_of(cache: &PeerCache, origin: &str) -> Vec<String> {
         let mut names = Vec::new();
-        let Ok(mut dir) = tokio::fs::read_dir(cache.origin_dir(origin)).await else {
+        let Ok(mut dir) =
+            tokio::fs::read_dir(cache.origin_dir(&ServerId::parse(origin).unwrap())).await
+        else {
             return names;
         };
         while let Some(entry) = dir.next_entry().await.unwrap() {
@@ -1299,7 +1354,7 @@ mod tests {
             .await
             .unwrap();
         cache
-            .keep_file(ORIGIN, "image:poster:1", "image/png", b"png")
+            .keep_file(&origin(), "image:poster:1", "image/png", b"png")
             .await
             .unwrap();
         assert!(files_of(&cache, ORIGIN).await.is_empty());
@@ -1309,7 +1364,7 @@ mod tests {
         );
         drop(held);
         cache
-            .keep_file(ORIGIN, "image:poster:1", "image/png", b"png")
+            .keep_file(&origin(), "image:poster:1", "image/png", b"png")
             .await
             .unwrap();
         let kept = store
@@ -1331,7 +1386,7 @@ mod tests {
         let large = vec![2u8; 1000];
         for body in [&small, &large] {
             cache
-                .keep_file(ORIGIN, "image:poster:1", "image/png", body)
+                .keep_file(&origin(), "image:poster:1", "image/png", body)
                 .await
                 .unwrap();
         }
@@ -1344,7 +1399,7 @@ mod tests {
             files_of(&cache, ORIGIN).await,
             std::slice::from_ref(&kept.file)
         );
-        let on_disk = tokio::fs::read(cache.origin_dir(ORIGIN).join(&kept.file))
+        let on_disk = tokio::fs::read(cache.origin_dir(&origin()).join(&kept.file))
             .await
             .unwrap();
         assert_eq!(on_disk, large);
@@ -1358,7 +1413,8 @@ mod tests {
         let cache = cache("fed-cache-dropped", &store, BrowseLimits::default()).await;
         // Polled once, so its keeping has begun, then dropped: on a slow
         // machine it may have ended within that poll, kept all the same.
-        let mut keeping = Box::pin(cache.keep_file(ORIGIN, "image:poster:1", "image/png", b"png"));
+        let origin = origin();
+        let mut keeping = Box::pin(cache.keep_file(&origin, "image:poster:1", "image/png", b"png"));
         let _ = futures_util::poll!(keeping.as_mut());
         drop(keeping);
         // Every keeping ended.
@@ -1384,20 +1440,64 @@ mod tests {
         let (store, _) = cached_hierarchies("fed-cache-orphans").await;
         let cache = cache("fed-cache-orphans", &store, BrowseLimits::default()).await;
         cache
-            .keep_file(ORIGIN, "image:poster:1", "image/png", b"png")
+            .keep_file(&origin(), "image:poster:1", "image/png", b"png")
             .await
             .unwrap();
-        let dir = cache.origin_dir(ORIGIN);
+        let dir = cache.origin_dir(&origin());
         for stray in ["abc-1.part", "abc-2"] {
             tokio::fs::write(dir.join(stray), b"x").await.unwrap();
         }
-        assert_eq!(cache.sweep_orphans().await, 2);
+        assert_eq!(cache.sweep_orphans().await.deleted, 2);
         let kept = store
             .cached_file(ORIGIN, "image:poster:1")
             .await
             .unwrap()
             .expect("kept");
         assert_eq!(files_of(&cache, ORIGIN).await, [kept.file]);
+    }
+
+    /// A link at the cache's root named as a server, to a directory
+    /// outside it: the sweep never follows it, and what it leads to stays.
+    #[tokio::test]
+    async fn the_sweep_leaves_what_a_symlinked_origin_leads_to() {
+        let (store, _) = cached_hierarchies("fed-cache-sweep-link").await;
+        let cache = cache("fed-cache-sweep-link", &store, BrowseLimits::default()).await;
+        let outside = cache.dir.parent().unwrap().join("outside");
+        tokio::fs::create_dir_all(&outside).await.unwrap();
+        tokio::fs::create_dir_all(&cache.dir).await.unwrap();
+        tokio::fs::write(outside.join("keep.me"), b"x")
+            .await
+            .unwrap();
+        tokio::fs::symlink(&outside, cache.dir.join("bbbbbbbbbbbbbbbb"))
+            .await
+            .unwrap();
+        let swept = cache.sweep_orphans().await;
+        assert!(
+            tokio::fs::try_exists(outside.join("keep.me"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            swept,
+            Swept {
+                deleted: 0,
+                skipped: 1
+            }
+        );
+    }
+
+    /// A directory at the cache's root not named as a server is no
+    /// origin's: what is in it stays.
+    #[tokio::test]
+    async fn the_sweep_passes_over_a_directory_not_named_as_a_server() {
+        let (store, _) = cached_hierarchies("fed-cache-sweep-other").await;
+        let cache = cache("fed-cache-sweep-other", &store, BrowseLimits::default()).await;
+        let other = cache.dir.join("not-a-server");
+        tokio::fs::create_dir_all(&other).await.unwrap();
+        tokio::fs::write(other.join("x"), b"x").await.unwrap();
+        let swept = cache.sweep_orphans().await;
+        assert!(tokio::fs::try_exists(other.join("x")).await.unwrap());
+        assert_eq!(swept.skipped, 1);
     }
 
     fn fed_library(id: &str) -> LibraryId {

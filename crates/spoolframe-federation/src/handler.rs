@@ -11,19 +11,33 @@ use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use spoolframe_protocol::codec::{CodecError, read_frame_within, write_frame, write_reply};
 use spoolframe_protocol::federation::{
-    AssertionRefused, MAX_ARTWORK_BYTES, MAX_PAGE_ITEMS, MAX_PAGE_REMOVED, MAX_REQUEST,
-    PROTOCOL_VERSION, Paired, PairingRefused, PeerHello, PeerInfo, PeerReply, PeerRequest,
-    Standing, SyncLibrary, SyncMode, SyncPage, reset,
+    AssertionRefused, MAX_ARTWORK_BYTES, MAX_ITEM_TEXT, MAX_PAGE_ITEMS, MAX_PAGE_REMOVED,
+    MAX_REQUEST, PROTOCOL_VERSION, Paired, PairingRefused, PeerHello, PeerInfo, PeerReply,
+    PeerRequest, SyncLibrary, SyncMode, SyncPage, reset,
 };
 use spoolframe_protocol::{ServerId, close};
 use tokio::time::Instant;
 
 use crate::dial::{ARTWORK_WAIT, FIRST_PAGE_WAIT, PAGE_WAIT, REPLY_WAIT, SUBTITLE_WAIT, SYNC_WAIT};
-use crate::{HelloFailed, Live, Peers, Shares, Strangers, SyncAnswer, Unshared};
+use crate::{
+    Greeted, HelloFailed, Live, Peers, Shares, Strangers, SyncAnswer, UnpairedHere, Unshared,
+};
 
-/// The most a page's items take, encoded: half a frame, so a page with
-/// its envelope always fits in one.
-const PAGE_BUDGET: usize = spoolframe_protocol::codec::MAX_FRAME as usize / 2;
+/// The most a frame takes: what a page, its envelope, items and ids gone
+/// together, must fit.
+const FRAME: usize = spoolframe_protocol::codec::MAX_FRAME as usize;
+
+/// The most a page's items take, encoded: half a frame, so the ids gone
+/// fit beside them. An item within its bounds takes far less.
+const PAGE_BUDGET: usize = FRAME / 2;
+
+/// What a page's lists' lengths add to its envelope as they grow past
+/// empty, with room to spare: a CBOR array's header is at most 9 bytes.
+const LIST_HEADERS: usize = 32;
+
+/// The most one id gone takes, encoded, once cut to its bound: its text's
+/// header and at most four bytes a character.
+const MAX_REMOVED_ID: usize = 9 + 4 * MAX_ITEM_TEXT;
 
 /// How long a stream's request may take to arrive once it is opened.
 const REQUEST_WAIT: Duration = Duration::from_secs(10);
@@ -64,7 +78,7 @@ pub type Name = Arc<dyn Fn() -> String + Send + Sync>;
 
 /// The `spoolframe/federation/1` handler, over the server's pairs, its
 /// strangers' limits, and what it shares.
-pub struct FederationProtocol<P, S, H> {
+pub struct FederationProtocol<P: Peers, S, H> {
     peers: Arc<P>,
     strangers: Arc<S>,
     shares: Arc<H>,
@@ -76,9 +90,12 @@ pub struct FederationProtocol<P, S, H> {
     max_streams: Arc<AtomicUsize>,
     /// The requests being answered now, every connection together.
     requests: Arc<Requests>,
+    /// The pair each open connection greeted, by its
+    /// [`Connection::stable_id`]: what an unpairing closes, and no other.
+    greeted: Arc<parking_lot::Mutex<HashMap<usize, P::Pair>>>,
 }
 
-impl<P, S, H> Clone for FederationProtocol<P, S, H> {
+impl<P: Peers, S, H> Clone for FederationProtocol<P, S, H> {
     fn clone(&self) -> Self {
         Self {
             peers: self.peers.clone(),
@@ -89,6 +106,7 @@ impl<P, S, H> Clone for FederationProtocol<P, S, H> {
             live: self.live.clone(),
             max_streams: self.max_streams.clone(),
             requests: self.requests.clone(),
+            greeted: self.greeted.clone(),
         }
     }
 }
@@ -262,7 +280,7 @@ fn sent(
     }
 }
 
-impl<P, S, H> std::fmt::Debug for FederationProtocol<P, S, H> {
+impl<P: Peers, S, H> std::fmt::Debug for FederationProtocol<P, S, H> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FederationProtocol")
             .field("server_id", &self.server_id)
@@ -270,35 +288,48 @@ impl<P, S, H> std::fmt::Debug for FederationProtocol<P, S, H> {
     }
 }
 
-/// What a connection said of itself.
+/// What a connection said of itself, and what it is here: for a live
+/// pair, which pair `P` it greeted.
 #[derive(Debug, Clone)]
-struct Said {
+struct Said<P> {
     server_id: ServerId,
     hello: PeerHello,
-    standing: Standing,
+    greeted: Greeted<P>,
 }
 
 /// One connection's state: nothing until its `Hello` is answered.
-#[derive(Debug, Default)]
-struct State {
+#[derive(Debug)]
+struct State<P> {
+    /// The connection's [`Connection::stable_id`]: which of its
+    /// endpoint's connections it is.
+    connection: usize,
     /// The server id its endpoint is a live pair's under, as
     /// [`Peers::known`] said when it connected.
     known: Option<ServerId>,
-    said: parking_lot::Mutex<Option<Said>>,
+    said: parking_lot::Mutex<Option<Said<P>>>,
     /// A `Hello` is being answered: a second one is not allowed.
     greeting: std::sync::atomic::AtomicBool,
 }
 
-impl State {
-    fn said(&self) -> Option<Said> {
+impl<P: Clone> State<P> {
+    fn new(connection: &Connection, known: Option<ServerId>) -> Self {
+        Self {
+            connection: connection.stable_id(),
+            known,
+            said: parking_lot::Mutex::default(),
+            greeting: std::sync::atomic::AtomicBool::default(),
+        }
+    }
+
+    fn said(&self) -> Option<Said<P>> {
         self.said.lock().clone()
     }
 
     fn paired(&self) -> bool {
         matches!(
-            self.said(),
+            *self.said.lock(),
             Some(Said {
-                standing: Standing::Paired,
+                greeted: Greeted::Paired(_),
                 ..
             })
         )
@@ -335,7 +366,17 @@ impl<P: Peers, S: Strangers, H: Shares> FederationProtocol<P, S, H> {
             live,
             requests: Arc::new(Requests::new(None, MAX_REQUESTS, MAX_STRANGER_REQUESTS)),
             max_streams,
+            greeted: Arc::default(),
         }
+    }
+
+    /// The connection of `state` said `said` of itself: kept, and, for a
+    /// live pair, which pair it greeted.
+    fn said(&self, state: &State<P::Pair>, said: Said<P::Pair>) {
+        if let Greeted::Paired(pair) = &said.greeted {
+            self.greeted.lock().insert(state.connection, pair.clone());
+        }
+        *state.said.lock() = Some(said);
     }
 
     /// The most streams a connection is answered on at once, as
@@ -382,7 +423,7 @@ impl<P: Peers, S: Strangers, H: Shares> FederationProtocol<P, S, H> {
     async fn stream(
         &self,
         endpoint: EndpointId,
-        state: &State,
+        state: &State<P::Pair>,
         mut send: SendStream,
         mut recv: RecvStream,
     ) -> After {
@@ -412,26 +453,30 @@ impl<P: Peers, S: Strangers, H: Shares> FederationProtocol<P, S, H> {
                 };
                 // A server never pairs with itself, nor with one that took
                 // its id: refused before the store is asked anything.
-                let standing = if server_id == self.server_id {
+                let greeted = if server_id == self.server_id {
                     Err(HelloFailed::Refused(PairingRefused::SameServerId))
                 } else {
                     self.peers
                         .hello(endpoint, state.known.as_ref(), &server_id, &hello.name)
                         .await
                 };
-                match standing {
-                    Ok(standing) => {
+                match greeted {
+                    Ok(greeted) => {
+                        let standing = greeted.standing();
                         tracing::debug!(
                             peer = %endpoint.fmt_short(),
                             server_id = %server_id,
                             ?standing,
                             "a server said hello"
                         );
-                        *state.said.lock() = Some(Said {
-                            server_id,
-                            hello,
-                            standing,
-                        });
+                        self.said(
+                            state,
+                            Said {
+                                server_id,
+                                hello,
+                                greeted,
+                            },
+                        );
                         let me = self.me();
                         let info = PeerInfo {
                             protocol_version: PROTOCOL_VERSION,
@@ -469,78 +514,121 @@ impl<P: Peers, S: Strangers, H: Shares> FederationProtocol<P, S, H> {
                     }
                 }
             }
+            // A live pair's redemption is the same invite again, its
+            // `Paired` reply lost: the store says whether it is, and
+            // answers it again, or refuses it `AlreadyPaired`.
             (
                 PeerRequest::RedeemPairing(redeem),
                 Some(Said {
                     server_id,
                     hello,
-                    standing: Standing::Stranger,
+                    greeted: Greeted::Stranger | Greeted::Paired(_),
                 }),
-            ) => match self
-                .peers
-                .redeem(endpoint, &server_id, &hello, &redeem)
-                .await
-            {
-                Ok(()) => {
-                    tracing::info!(
-                        peer = %endpoint.fmt_short(),
-                        server_id = %server_id,
-                        name = %hello.name,
-                        "a server paired with this one"
-                    );
-                    *state.said.lock() = Some(Said {
-                        server_id,
-                        hello,
-                        standing: Standing::Paired,
-                    });
-                    (PeerReply::Paired(self.me()), After::Next)
+            ) => {
+                let redeemed = within(
+                    &server_id,
+                    "redeem",
+                    by,
+                    async {
+                        Some(
+                            self.peers
+                                .redeem(endpoint, &server_id, &hello, &redeem)
+                                .await,
+                        )
+                    },
+                    None,
+                )
+                .await;
+                match redeemed {
+                    Some(Ok(pair)) => {
+                        tracing::info!(
+                            peer = %endpoint.fmt_short(),
+                            server_id = %server_id,
+                            name = %hello.name,
+                            "a server paired with this one"
+                        );
+                        self.said(
+                            state,
+                            Said {
+                                server_id,
+                                hello,
+                                greeted: Greeted::Paired(pair),
+                            },
+                        );
+                        (PeerReply::Paired(self.me()), After::Next)
+                    }
+                    Some(Err(reason)) => {
+                        tracing::info!(
+                            peer = %endpoint.fmt_short(),
+                            %reason,
+                            "a server's pairing was refused"
+                        );
+                        (PeerReply::Refused { reason }, After::Next)
+                    }
+                    None => (PeerReply::Unavailable, After::Next),
                 }
-                Err(reason) => {
-                    tracing::info!(
-                        peer = %endpoint.fmt_short(),
-                        %reason,
-                        "a server's pairing was refused"
-                    );
-                    (PeerReply::Refused { reason }, After::Next)
-                }
-            },
-            (
-                PeerRequest::RedeemPairing(_),
-                Some(Said {
-                    standing: Standing::Paired,
-                    ..
-                }),
-            ) => (
-                PeerReply::Refused {
-                    reason: PairingRefused::AlreadyPaired,
-                },
-                After::Next,
-            ),
+            }
             (
                 PeerRequest::Unpaired(_),
                 Some(Said {
                     server_id,
-                    standing: Standing::Paired,
+                    greeted: Greeted::Paired(pair),
                     ..
                 }),
             ) => {
                 // On a task of its own, not the connection's: the pair is
-                // revoked and cleaned up after to the end though the
-                // connection closes meanwhile, which aborts this one.
-                let peers = self.peers.clone();
-                let _ = tokio::spawn(async move { peers.unpaired(endpoint).await }).await;
-                tracing::info!(
-                    peer = %endpoint.fmt_short(),
-                    server_id = %server_id,
-                    "a paired server unpaired"
-                );
-                (PeerReply::Done, After::Close(close::UNPAIRED, "unpaired"))
+                // revoked and cleaned up after, and its other connections
+                // closed, to the end though this connection closes
+                // meanwhile, which aborts this one.
+                let this = self.clone();
+                let me = state.connection;
+                let unpairing = async move {
+                    let here = this.peers.unpaired(endpoint, &pair).await?;
+                    // Its other connections said hello as the pair just
+                    // revoked: none of them goes on as one. One that
+                    // greeted a pair made since, or none, stays.
+                    if here == UnpairedHere::Revoked {
+                        this.close_greeting(endpoint, &pair, me);
+                    }
+                    Ok::<_, P::Error>(here)
+                };
+                match tokio::spawn(unpairing).await {
+                    Ok(Ok(here)) => {
+                        tracing::info!(
+                            peer = %endpoint.fmt_short(),
+                            server_id = %server_id,
+                            ?here,
+                            "a paired server unpaired"
+                        );
+                        (PeerReply::Done, After::Close(close::UNPAIRED, "unpaired"))
+                    }
+                    // Not revoked here: the server that unpaired is told
+                    // so, and does not take this side for done.
+                    Ok(Err(e)) => {
+                        tracing::error!(
+                            peer = %endpoint.fmt_short(),
+                            server_id = %server_id,
+                            error = &e as &dyn std::error::Error,
+                            "cannot revoke a pair the other server ended"
+                        );
+                        (PeerReply::Unavailable, After::Next)
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            peer = %endpoint.fmt_short(),
+                            server_id = %server_id,
+                            error = %e,
+                            "revoking a pair the other server ended did not finish"
+                        );
+                        (PeerReply::Unavailable, After::Next)
+                    }
+                }
             }
             (
                 PeerRequest::Libraries,
                 Some(Said {
                     server_id,
-                    standing: Standing::Paired,
+                    greeted: Greeted::Paired(_),
                     ..
                 }),
             ) => {
@@ -567,7 +655,7 @@ impl<P: Peers, S: Strangers, H: Shares> FederationProtocol<P, S, H> {
                 PeerRequest::SharesChanged,
                 Some(Said {
                     server_id,
-                    standing: Standing::Paired,
+                    greeted: Greeted::Paired(_),
                     ..
                 }),
             ) => {
@@ -585,7 +673,7 @@ impl<P: Peers, S: Strangers, H: Shares> FederationProtocol<P, S, H> {
                 PeerRequest::Sync(sync),
                 Some(Said {
                     server_id,
-                    standing: Standing::Paired,
+                    greeted: Greeted::Paired(_),
                     ..
                 }),
             ) => {
@@ -596,7 +684,7 @@ impl<P: Peers, S: Strangers, H: Shares> FederationProtocol<P, S, H> {
                 PeerRequest::Artwork(fetch),
                 Some(Said {
                     server_id,
-                    standing: Standing::Paired,
+                    greeted: Greeted::Paired(_),
                     ..
                 }),
             ) => {
@@ -627,7 +715,7 @@ impl<P: Peers, S: Strangers, H: Shares> FederationProtocol<P, S, H> {
                 PeerRequest::AssertUser(assertion),
                 Some(Said {
                     server_id,
-                    standing: Standing::Paired,
+                    greeted: Greeted::Paired(_),
                     ..
                 }),
             ) => {
@@ -661,7 +749,7 @@ impl<P: Peers, S: Strangers, H: Shares> FederationProtocol<P, S, H> {
                 | PeerRequest::RemoveSubtitleDownload(_)),
                 Some(Said {
                     server_id,
-                    standing: Standing::Paired,
+                    greeted: Greeted::Paired(_),
                     ..
                 }),
             ) => {
@@ -776,6 +864,16 @@ impl<P: Peers, S: Strangers, H: Shares> FederationProtocol<P, S, H> {
             let reply = PeerReply::Page(page);
             let written =
                 tokio::time::timeout_at(by.min(whole), write_frame(&mut send, &reply)).await;
+            // Not the asker's doing: the library would fail to sync each
+            // time, so it is said where an admin looks.
+            if let Ok(Err(CodecError::TooLarge { len })) = &written {
+                tracing::warn!(
+                    server_id = %peer,
+                    library = sync.library,
+                    len,
+                    "a sync page is past the frame limit: the sync ends unfinished"
+                );
+            }
             if !sent(peer.as_str(), "sync", written, &mut send) {
                 return;
             }
@@ -785,12 +883,30 @@ impl<P: Peers, S: Strangers, H: Shares> FederationProtocol<P, S, H> {
         let _ = send.finish();
     }
 
+    /// Close `endpoint`'s connections that greeted `pair`, but `keep`, as
+    /// unpaired.
+    fn close_greeting(&self, endpoint: EndpointId, pair: &P::Pair, keep: usize) {
+        let greeting: std::collections::HashSet<usize> = self
+            .greeted
+            .lock()
+            .iter()
+            .filter(|(id, greeted)| **id != keep && *greeted == pair)
+            .map(|(id, _)| *id)
+            .collect();
+        self.live.close_where(
+            &endpoint,
+            |connection| greeting.contains(&connection.stable_id()),
+            close::UNPAIRED,
+            "unpaired",
+        );
+    }
+
     /// Reset a stream with `code`; a request not from a live pair is
     /// counted against its endpoint.
     fn refuse(
         &self,
         endpoint: EndpointId,
-        state: &State,
+        state: &State<P::Pair>,
         mut send: SendStream,
         mut recv: RecvStream,
         code: u32,
@@ -820,9 +936,23 @@ fn refusal(unshared: Unshared) -> PeerReply {
 /// in it is one empty page. Only the last says no more follow. Each page
 /// is made as it is asked for, so a page is held only until it is sent.
 pub(crate) fn pages(answer: SyncAnswer) -> Paged {
-    Paged {
+    // The cursor as the asker keeps it, and the page around the lists:
+    // what every page spends before its items and ids.
+    let empty = SyncPage {
         mode: answer.mode,
         cursor: answer.cursor,
+        items: Vec::new(),
+        removed: Vec::new(),
+        more: true,
+    }
+    .within_bounds();
+    let envelope = spoolframe_protocol::codec::encoded_len(&PeerReply::Page(empty.clone()))
+        .unwrap_or(FRAME)
+        + LIST_HEADERS;
+    Paged {
+        mode: answer.mode,
+        cursor: empty.cursor,
+        envelope,
         items: answer.items,
         chunk: 0,
         at: 0,
@@ -832,10 +962,18 @@ pub(crate) fn pages(answer: SyncAnswer) -> Paged {
     }
 }
 
+/// Whether `page`, as the reply it is sent in, fits one frame.
+pub(crate) fn page_fits(page: &SyncPage) -> bool {
+    spoolframe_protocol::codec::encoded_len(&PeerReply::Page(page.clone()))
+        .is_ok_and(|len| len <= FRAME)
+}
+
 /// The pages of an answer, made in turn: see [`pages`].
 pub(crate) struct Paged {
     mode: SyncMode,
     cursor: String,
+    /// What a page with no items and no ids takes, encoded.
+    envelope: usize,
     items: Arc<crate::Chunked>,
     /// The first item not paged yet: its chunk, and where in it.
     chunk: usize,
@@ -861,31 +999,72 @@ impl Iterator for Paged {
                 self.at = 0;
                 continue;
             };
-            let len = spoolframe_protocol::codec::encoded_len(item).unwrap_or(PAGE_BUDGET);
+            // Cut to the bounds the asker keeps, whatever the shares
+            // handed over: one item past them would make a page no frame
+            // holds, and the library would never sync again.
+            let bounded = item.clone().within_bounds();
+            if bounded != *item {
+                tracing::warn!(
+                    item = %bounded.id,
+                    "a shared item is past federation's bounds: sent cut to them"
+                );
+            }
+            // One that is past a page's budget even so, or does not
+            // encode, is left out: sent, it would fail this sync and every
+            // one after.
+            let len = match spoolframe_protocol::codec::encoded_len(&bounded) {
+                Ok(len) if len <= PAGE_BUDGET => len,
+                outcome => {
+                    tracing::warn!(
+                        item = %bounded.id,
+                        len = outcome.as_ref().ok(),
+                        "a shared item does not fit a sync page: left out"
+                    );
+                    self.at += 1;
+                    self.paged += 1;
+                    continue;
+                }
+            };
             if !items.is_empty() && (items.len() == MAX_PAGE_ITEMS || size + len > PAGE_BUDGET) {
                 break;
             }
             size += len;
-            items.push(item.clone());
+            items.push(bounded);
             self.at += 1;
             self.paged += 1;
         }
-        // The ids gone follow the last page of items, on it.
+        // The ids gone follow the last page of items, on it, in what the
+        // frame has left.
         let more_items = self.paged < self.items.len();
-        let removed: Vec<String> = if more_items {
-            Vec::new()
-        } else {
-            self.removed.by_ref().take(MAX_PAGE_REMOVED).collect()
-        };
+        let mut removed = Vec::new();
+        if !more_items {
+            let mut room = FRAME.saturating_sub(self.envelope + size);
+            while removed.len() < MAX_PAGE_REMOVED
+                && let Some(id) = self.removed.peek()
+            {
+                let len = spoolframe_protocol::codec::encoded_len(id)
+                    .unwrap_or(MAX_REMOVED_ID)
+                    .min(MAX_REMOVED_ID);
+                if len > room {
+                    break;
+                }
+                room -= len;
+                removed.extend(self.removed.next());
+            }
+        }
         let more = more_items || self.removed.peek().is_some();
         self.done = !more;
-        Some(SyncPage {
+        let page = SyncPage {
             mode: self.mode,
             cursor: self.cursor.clone(),
             items,
             removed,
             more,
-        })
+        }
+        // Cuts the ids gone to their bounds; the rest is within them.
+        .within_bounds();
+        debug_assert!(page_fits(&page), "a page past the frame limit");
+        Some(page)
     }
 }
 
@@ -929,10 +1108,7 @@ impl<P: Peers, S: Strangers, H: Shares> ProtocolHandler for FederationProtocol<P
             return Ok(());
         };
         tracing::debug!(peer = %endpoint.fmt_short(), known = known.is_some(), "server connected");
-        let state = Arc::new(State {
-            known,
-            ..State::default()
-        });
+        let state = Arc::new(State::new(&connection, known));
         let (closing, mut close_asked) = tokio::sync::mpsc::channel::<(u32, &'static str)>(1);
         let streams = Arc::new(tokio::sync::Semaphore::new(
             self.max_streams.load(Ordering::Relaxed).max(1),
@@ -989,6 +1165,7 @@ impl<P: Peers, S: Strangers, H: Shares> ProtocolHandler for FederationProtocol<P
         // another may take the place.
         requests.abort_all();
         while requests.join_next().await.is_some() {}
+        self.greeted.lock().remove(&state.connection);
         self.live.closed(&connection);
         drop(held);
         tracing::debug!(peer = %endpoint.fmt_short(), "server disconnected");

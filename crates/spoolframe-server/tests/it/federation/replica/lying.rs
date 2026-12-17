@@ -44,6 +44,7 @@ struct AnyPeer;
 #[async_trait::async_trait]
 impl Peers for AnyPeer {
     type Error = std::convert::Infallible;
+    type Pair = ();
 
     async fn known(
         &self,
@@ -58,8 +59,11 @@ impl Peers for AnyPeer {
         _known: Option<&ServerId>,
         _server_id: &ServerId,
         _name: &str,
-    ) -> Result<Standing, spoolframe_federation::HelloFailed<std::convert::Infallible>> {
-        Ok(Standing::Paired)
+    ) -> Result<
+        spoolframe_federation::Greeted<()>,
+        spoolframe_federation::HelloFailed<std::convert::Infallible>,
+    > {
+        Ok(spoolframe_federation::Greeted::Paired(()))
     }
 
     async fn redeem(
@@ -72,7 +76,13 @@ impl Peers for AnyPeer {
         Err(PairingRefused::InviteInvalid)
     }
 
-    async fn unpaired(&self, _endpoint: iroh::EndpointId) {}
+    async fn unpaired(
+        &self,
+        _endpoint: iroh::EndpointId,
+        _pair: &(),
+    ) -> Result<spoolframe_federation::UnpairedHere, std::convert::Infallible> {
+        Ok(spoolframe_federation::UnpairedHere::NoLivePair)
+    }
 }
 
 struct Room;

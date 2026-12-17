@@ -250,6 +250,71 @@ async fn a_pair_s_requests_are_counted_answered_and_refused() {
     sa.stop().await;
 }
 
+/// SA paired, but its `Paired` reply never reached SB: SB keeps no pair,
+/// and SA's invite is used up. SB redeems the same link again, and both
+/// keep the pair SA made, with no use taken.
+#[tokio::test]
+async fn lost_paired_reply_can_be_redeemed_again() {
+    let sa = server("fed-replay-sa", "Alice's server").await;
+    let sb = server("fed-replay-sb", "Bob's server").await;
+    let link = pairing_link(&sa, None).await;
+    let on_sb = federation(&sb).redeem_link(&link, "bob").await.unwrap();
+    let sb_key = sb.server.id().to_string();
+    let on_sa = sa
+        .store
+        .live_peer_by_endpoint(&sb_key)
+        .await
+        .unwrap()
+        .unwrap();
+    // SB's half, as if the reply was lost: never kept.
+    sb.store.revoke_peer(&on_sb.id).await.unwrap().unwrap();
+
+    // As the admin pages do it: looked up, then redeemed.
+    let found = federation(&sb).look_up_link(&link).await.unwrap();
+    assert_eq!(found.server_id, sa.server_id.as_str());
+    let again = federation(&sb).redeem_link(&link, "bob").await.unwrap();
+    assert_eq!(again.server_id, sa.server_id.as_str());
+    assert_eq!(
+        sa.store
+            .live_peer_by_endpoint(&sb_key)
+            .await
+            .unwrap()
+            .map(|p| p.id),
+        Some(on_sa.id),
+        "SA's pair stands as it was"
+    );
+    assert!(sa.store.live_invites().await.unwrap().is_empty());
+    sa.stop().await;
+    sb.stop().await;
+}
+
+/// Both admins redeem the other's link at the same moment: each pairing
+/// is answered well within the wait for a reply, never held up by the
+/// other server's pairing with this one.
+#[tokio::test]
+async fn two_servers_redeeming_each_other_at_once_are_answered_in_time() {
+    let sa = server("fed-both-sa", "Alice's server").await;
+    let sb = server("fed-both-sb", "Bob's server").await;
+    let (link_a, link_b) = (pairing_link(&sa, None).await, pairing_link(&sb, None).await);
+    let both = async {
+        tokio::join!(
+            federation(&sa).redeem_link(&link_b, "alice"),
+            federation(&sb).redeem_link(&link_a, "bob"),
+        )
+    };
+    let (on_sa, on_sb) = tokio::time::timeout(std::time::Duration::from_secs(10), both)
+        .await
+        .expect("answered before the reply wait runs out");
+    for redeemed in [&on_sa, &on_sb] {
+        assert!(
+            matches!(redeemed, Ok(_) | Err(PairError::AlreadyPaired)),
+            "{redeemed:?}"
+        );
+    }
+    sa.stop().await;
+    sb.stop().await;
+}
+
 /// The full dance: SA's invite, redeemed by SB, and both keep the pair
 /// with the other's key and server id, so both admins see the same
 /// fingerprints.

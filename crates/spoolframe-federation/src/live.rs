@@ -48,4 +48,32 @@ impl Live {
         }
         connections.len()
     }
+
+    /// Close the connections from `endpoint` that `which` picks, with
+    /// `code` and `reason`: how many there were.
+    pub(crate) fn close_where(
+        &self,
+        endpoint: &EndpointId,
+        which: impl Fn(&Connection) -> bool,
+        code: u32,
+        reason: &str,
+    ) -> usize {
+        let picked: Vec<Connection> = {
+            let mut open = self.open.lock();
+            let Some(connections) = open.get_mut(endpoint) else {
+                return 0;
+            };
+            let (picked, kept): (Vec<_>, Vec<_>) = connections.drain(..).partition(|c| which(c));
+            if kept.is_empty() {
+                open.remove(endpoint);
+            } else {
+                *connections = kept;
+            }
+            picked
+        };
+        for connection in &picked {
+            connection.close(VarInt::from_u32(code), reason.as_bytes());
+        }
+        picked.len()
+    }
 }

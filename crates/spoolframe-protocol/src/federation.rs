@@ -375,7 +375,11 @@ pub struct PeerServer {
 pub enum PeerRequest {
     /// The first request on every connection: `Info`.
     Hello(PeerHello),
-    /// A stranger's only other request: `Paired`, or `Refused`.
+    /// A stranger's only other request: `Paired`, or `Refused`. A live
+    /// pair's redeeming the invite that made its pair again (its `Paired`
+    /// reply lost) is answered `Paired` again, and takes no use; another
+    /// invite is `Refused` as `AlreadyPaired`. `Unavailable` when it could
+    /// not be answered in time.
     RedeemPairing(RedeemPairing),
     /// A paired server unpaired: `Done`, then the connection is closed
     /// with [`crate::close::UNPAIRED`].

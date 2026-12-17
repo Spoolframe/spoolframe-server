@@ -11,7 +11,6 @@
 //! one request per stream, and the events SA sends.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use iroh::endpoint::{Connection, RecvStream, VarInt};
@@ -62,10 +61,6 @@ pub struct PlayClient {
     /// that answer came by this server's clock: what an operation is made
     /// for, and when it expires.
     instance: parking_lot::Mutex<(ServerInstance, Instant)>,
-    /// What this client's operation ids start with: when it was made, so
-    /// a later client's never meet an earlier one's.
-    prefix: String,
-    next: AtomicU64,
     events: tokio::sync::broadcast::Sender<Event>,
 }
 
@@ -82,10 +77,6 @@ impl PlayClient {
         connection.set_max_concurrent_uni_streams(VarInt::from_u32(EVENT_STREAMS));
         connection.set_receive_window(VarInt::from_u32(RECEIVE_WINDOW));
         let (events, _) = tokio::sync::broadcast::channel(EVENTS_KEPT);
-        let since = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
         let client = Arc::new(Self {
             connection,
             instance: parking_lot::Mutex::new((
@@ -95,8 +86,6 @@ impl PlayClient {
                 },
                 Instant::now(),
             )),
-            prefix: format!("{since:x}"),
-            next: AtomicU64::new(0),
             events,
         });
         tokio::spawn(read_events(
@@ -130,18 +119,17 @@ impl PlayClient {
         request: Request,
         expected_revision: Option<u64>,
     ) -> Result<RpcReply, DialError> {
-        let operation = (!retry_safe(&request)).then(|| {
+        let operation = if retry_safe(&request) {
+            None
+        } else {
             let (instance, answered) = self.instance.lock().clone();
-            Operation {
-                id: format!(
-                    "{}-{}",
-                    self.prefix,
-                    self.next.fetch_add(1, Ordering::Relaxed)
-                ),
-                instance: instance.id,
-                expires_at_ms: expires_at_ms(instance.time_ms, answered, Instant::now()),
-            }
-        });
+            Some(operation(
+                instance,
+                answered,
+                Instant::now(),
+                getrandom::fill,
+            )?)
+        };
         let wait = answer_wait(&request);
         let wire = RpcRequest {
             envelope: RequestEnvelope {
@@ -212,6 +200,34 @@ impl PlayClient {
     }
 }
 
+/// A new operation of `instance`'s, last heard from at `answered`, made
+/// `now`. Its id is random, as the SDK's are: every play client of this
+/// server dials with the server's own key, so the other server keys all
+/// their operations in one space, and an id made from a clock or a count
+/// could meet another client's and be joined to its outcome. A UUIDv7
+/// of `random`'s bytes: refused, not panicked over, when there are none.
+fn operation(
+    instance: ServerInstance,
+    answered: Instant,
+    now: Instant,
+    random: impl FnOnce(&mut [u8]) -> Result<(), getrandom::Error>,
+) -> Result<Operation, DialError> {
+    let mut bytes = [0u8; 10];
+    random(&mut bytes).map_err(DialError::NoRandomness)?;
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        });
+    Ok(Operation {
+        id: uuid::Builder::from_unix_timestamp_millis(millis, &bytes)
+            .into_uuid()
+            .to_string(),
+        instance: instance.id,
+        expires_at_ms: expires_at_ms(instance.time_ms, answered, now),
+    })
+}
+
 /// When an operation made at `now` expires, by the other server's clock:
 /// its time at its last answer (`server_ms`, which came at `answered` by
 /// this server's clock), moved on by the time passed here since, and the
@@ -254,6 +270,38 @@ fn codec_error(e: CodecError) -> DialError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Operations made at the same instant, by clients made at the same
+    /// instant, have ids of their own.
+    #[test]
+    fn operation_ids_differ_across_clients() {
+        let instance = ServerInstance {
+            id: "sa".into(),
+            time_ms: 1_000_000,
+        };
+        let now = Instant::now();
+        let ids: std::collections::HashSet<String> = (0..1000)
+            .map(|_| {
+                operation(instance.clone(), now, now, getrandom::fill)
+                    .unwrap()
+                    .id
+            })
+            .collect();
+        assert_eq!(ids.len(), 1000);
+    }
+
+    /// With no random bytes from the OS, the operation is refused: no
+    /// panic on the request's task.
+    #[test]
+    fn no_random_bytes_refuses_the_operation() {
+        let instance = ServerInstance {
+            id: "sa".into(),
+            time_ms: 0,
+        };
+        let now = Instant::now();
+        let made = operation(instance, now, now, |_| Err(getrandom::Error::UNSUPPORTED));
+        assert!(matches!(made, Err(DialError::NoRandomness(_))), "{made:?}");
+    }
 
     /// An operation made long after the other server's last answer, on a
     /// connection kept between plays, expires a window after the other

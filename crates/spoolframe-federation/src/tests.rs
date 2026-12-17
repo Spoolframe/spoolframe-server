@@ -20,23 +20,50 @@ use spoolframe_protocol::{FEDERATION_ALPN, ServerId, close};
 
 use crate::handler::pages;
 use crate::{
-    DialError, Dialed, FederationProtocol, HelloFailed, Live, Peers, Shares, Strangers, SyncAnswer,
-    Unshared,
+    DialError, Dialed, FederationProtocol, Greeted, HelloFailed, Live, Peers, Shares, Strangers,
+    SyncAnswer, UnpairedHere, Unshared,
 };
 
 const SA_ID: &str = "aaaaaaaaaaaaaaaa";
 const SB_ID: &str = "mzxw6ytbojtg633c";
 const CODE: &str = "QW7K-2MFP-XR4T";
+/// Another invite's code that pairs.
+const OTHER_CODE: &str = "QW7K-2MFP-XR4U";
 
 /// Pairs by endpoint, the one code that pairs, and what was asked of it.
 #[derive(Default)]
 struct FakePeers {
     paired: parking_lot::Mutex<HashMap<EndpointId, ServerId>>,
+    /// Each endpoint's pair: how many times it was made, 0 for one a test
+    /// put in `paired` itself.
+    generations: parking_lot::Mutex<HashMap<EndpointId, u64>>,
+    /// The code each pair was made with.
+    made_with: parking_lot::Mutex<HashMap<EndpointId, &'static str>>,
     held: parking_lot::Mutex<HashSet<EndpointId>>,
     unpaired: parking_lot::Mutex<Vec<EndpointId>>,
     /// The store fails a connection's lookup, or a hello's.
     known_fails: std::sync::atomic::AtomicBool,
     hello_fails: std::sync::atomic::AtomicBool,
+    /// The store fails to revoke a pair the other server ended.
+    unpaired_fails: std::sync::atomic::AtomicBool,
+}
+
+impl FakePeers {
+    fn generation(&self, endpoint: EndpointId) -> u64 {
+        self.generations
+            .lock()
+            .get(&endpoint)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// `endpoint`'s pair is made again: its new generation.
+    fn paired_again(&self, endpoint: EndpointId) -> u64 {
+        let mut generations = self.generations.lock();
+        let generation = generations.entry(endpoint).or_default();
+        *generation += 1;
+        *generation
+    }
 }
 
 /// The fake store's failure.
@@ -47,6 +74,8 @@ struct Down;
 #[async_trait::async_trait]
 impl Peers for FakePeers {
     type Error = Down;
+    /// The endpoint's pair's generation.
+    type Pair = u64;
 
     async fn known(&self, endpoint: EndpointId) -> Result<Option<ServerId>, Down> {
         if self.known_fails.load(Ordering::Acquire) {
@@ -61,19 +90,19 @@ impl Peers for FakePeers {
         known: Option<&ServerId>,
         server_id: &ServerId,
         _name: &str,
-    ) -> Result<Standing, HelloFailed<Down>> {
+    ) -> Result<Greeted<u64>, HelloFailed<Down>> {
         if self.hello_fails.load(Ordering::Acquire) {
             return Err(HelloFailed::Lookup(Down));
         }
         let paired = self.paired.lock();
         match known {
-            Some(pinned) if pinned == server_id => Ok(Standing::Paired),
+            Some(pinned) if pinned == server_id => Ok(Greeted::Paired(self.generation(endpoint))),
             Some(_) => Err(PairingRefused::ServerIdChanged.into()),
             None if paired.values().any(|id| id == server_id) => {
                 self.held.lock().insert(endpoint);
-                Ok(Standing::KeyHeld)
+                Ok(Greeted::KeyHeld)
             }
-            None => Ok(Standing::Stranger),
+            None => Ok(Greeted::Stranger),
         }
     }
 
@@ -83,17 +112,34 @@ impl Peers for FakePeers {
         server_id: &ServerId,
         _hello: &PeerHello,
         redeem: &RedeemPairing,
-    ) -> Result<(), PairingRefused> {
-        if redeem.code != CODE {
+    ) -> Result<u64, PairingRefused> {
+        let Some(code) = [CODE, OTHER_CODE].into_iter().find(|c| *c == redeem.code) else {
             return Err(PairingRefused::InviteInvalid);
+        };
+        if self.paired.lock().get(&endpoint) == Some(server_id) {
+            // The invite that made the pair, again: its reply was lost.
+            return match self.made_with.lock().get(&endpoint) {
+                Some(made) if *made == code => Ok(self.generation(endpoint)),
+                _ => Err(PairingRefused::AlreadyPaired),
+            };
         }
         self.paired.lock().insert(endpoint, server_id.clone());
-        Ok(())
+        self.made_with.lock().insert(endpoint, code);
+        Ok(self.paired_again(endpoint))
     }
 
-    async fn unpaired(&self, endpoint: EndpointId) {
-        self.paired.lock().remove(&endpoint);
+    async fn unpaired(&self, endpoint: EndpointId, pair: &u64) -> Result<UnpairedHere, Down> {
+        if self.unpaired_fails.load(Ordering::Acquire) {
+            return Err(Down);
+        }
         self.unpaired.lock().push(endpoint);
+        let mut paired = self.paired.lock();
+        if paired.contains_key(&endpoint) && self.generation(endpoint) == *pair {
+            paired.remove(&endpoint);
+            Ok(UnpairedHere::Revoked)
+        } else {
+            Ok(UnpairedHere::NoLivePair)
+        }
     }
 }
 
@@ -473,8 +519,11 @@ async fn a_stranger_pairs_with_the_right_code_and_only_once() {
             name: "Alice's server".into()
         }
     );
+    // The same invite again is answered again (its reply may have been
+    // lost); another is refused.
+    assert_eq!(dialed.redeem(redeem(CODE)).await.unwrap().server_id, SA_ID);
     assert!(matches!(
-        dialed.redeem(redeem(CODE)).await,
+        dialed.redeem(redeem(OTHER_CODE)).await,
         Err(DialError::Refused(PairingRefused::AlreadyPaired))
     ));
     // A refused code is the store's to count; nothing was reset.
@@ -722,6 +771,73 @@ async fn a_new_key_for_a_paired_server_reaches_only_hello() {
     }
     assert_eq!(sa.strays(), 2);
     assert!(!sa.peers.paired.lock().contains_key(&new.id()));
+}
+
+/// A pair's unpairing closes its other connections: none of them goes on
+/// with the standing of a pair revoked.
+#[tokio::test]
+async fn remote_unpair_closes_sibling_connections() {
+    let sa = Sa::start().await;
+    let sb = endpoint(Vec::new()).await;
+    sa.peers
+        .paired
+        .lock()
+        .insert(sb.id(), ServerId::parse(SB_ID).unwrap());
+    let (sibling, _) = dial(&sa, &sb, SB_ID).await;
+    let (dialed, standing) = dial(&sa, &sb, SB_ID).await;
+    assert_eq!(standing, Standing::Paired);
+    dialed.unpaired().await.unwrap();
+    let closed = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        sibling.connection().closed(),
+    )
+    .await
+    .expect("the sibling is closed");
+    assert!(matches!(
+        closed,
+        iroh::endpoint::ConnectionError::ApplicationClosed(c)
+            if c.error_code == close::UNPAIRED.into()
+    ));
+}
+
+/// A connection that greeted a pair since made again revokes nothing,
+/// and closes no connection of the new pair's.
+#[tokio::test]
+async fn a_stale_connection_s_unpaired_spares_the_new_pair() {
+    let sa = Sa::start().await;
+    let sb = endpoint(Vec::new()).await;
+    sa.peers
+        .paired
+        .lock()
+        .insert(sb.id(), ServerId::parse(SB_ID).unwrap());
+    let (stale, _) = dial(&sa, &sb, SB_ID).await;
+    sa.peers.paired_again(sb.id());
+    let (current, standing) = dial(&sa, &sb, SB_ID).await;
+    assert_eq!(standing, Standing::Paired);
+    stale.unpaired().await.unwrap();
+    assert!(sa.peers.paired.lock().contains_key(&sb.id()));
+    assert!(
+        current.libraries().await.is_ok(),
+        "the new pair's connection still answers"
+    );
+}
+
+/// A pair the store could not revoke is not told it is done, and its
+/// connection stays open.
+#[tokio::test]
+async fn unpaired_failure_is_not_done() {
+    let sa = Sa::start().await;
+    let sb = endpoint(Vec::new()).await;
+    sa.peers
+        .paired
+        .lock()
+        .insert(sb.id(), ServerId::parse(SB_ID).unwrap());
+    sa.peers.unpaired_fails.store(true, Ordering::Release);
+    let (dialed, standing) = dial(&sa, &sb, SB_ID).await;
+    assert_eq!(standing, Standing::Paired);
+    let told = dialed.unpaired().await;
+    assert!(matches!(told, Err(DialError::Unavailable)), "{told:?}");
+    assert!(sa.live.has(&sb.id()));
 }
 
 #[tokio::test]
@@ -1435,4 +1551,71 @@ fn an_answer_in_chunks_is_paged_as_one_list() {
         .collect()
     };
     assert_eq!(paged(chunked), paged(items.into()));
+}
+
+/// Every page fits a frame: an item far past its bounds is cut to them,
+/// and the ids gone take only what the frame has left, however long each
+/// is. Unbounded, the page would never be sent and the library never sync.
+#[test]
+fn pages_fit_a_frame_with_an_oversized_item() {
+    use spoolframe_protocol::codec::{MAX_FRAME, encoded_len};
+    use spoolframe_protocol::federation::{MAX_ITEM_SUMMARY, PeerReply};
+    let mut huge = film(0);
+    huge.summary = Some("s".repeat(2 << 20));
+    huge.genres = (0..1000).map(|n| format!("genre {n}")).collect();
+    let answer = SyncAnswer {
+        mode: SyncMode::Changes,
+        cursor: "c".repeat(1 << 20),
+        items: Arc::new(vec![huge].into()),
+        // Two bytes a character, past the bound.
+        removed: (0..MAX_PAGE_REMOVED)
+            .map(|n| format!("{n}{}", "é".repeat(600)))
+            .collect(),
+    };
+    let paged: Vec<_> = pages(answer).collect();
+    for page in &paged {
+        let len = encoded_len(&PeerReply::Page(page.clone())).unwrap();
+        assert!(len <= MAX_FRAME as usize, "a page of {len} bytes");
+    }
+    let summary = paged[0].items[0].summary.as_deref().unwrap();
+    assert_eq!(summary.chars().count(), MAX_ITEM_SUMMARY);
+    assert_eq!(
+        paged.iter().map(|p| p.removed.len()).sum::<usize>(),
+        MAX_PAGE_REMOVED,
+        "every id gone is sent"
+    );
+    assert!(paged.len() > 1, "the ids gone take more than one page");
+}
+
+/// A rating source's image name past its bound is cut to it, so an item
+/// whose catalog gave one megabytes long still fits a page, and the sync
+/// goes on.
+#[test]
+fn pages_fit_a_frame_with_an_oversized_rating_image() {
+    use spoolframe_protocol::codec::{MAX_FRAME, encoded_len};
+    use spoolframe_protocol::federation::{MAX_ITEM_TEXT, PeerReply};
+    use spoolframe_types::{RatingProvider, RatingSource};
+    let mut item = film(0);
+    let source = RatingSource {
+        provider: RatingProvider::RottenTomatoes,
+        state: None,
+        image: "i".repeat(2 << 20),
+    };
+    item.rating_source = Some(source.clone());
+    item.audience_rating_source = Some(source);
+    let answer = SyncAnswer {
+        mode: SyncMode::Snapshot,
+        cursor: "c".into(),
+        items: Arc::new(vec![item, film(1)].into()),
+        removed: Vec::new(),
+    };
+    let paged: Vec<_> = pages(answer).collect();
+    for page in &paged {
+        let len = encoded_len(&PeerReply::Page(page.clone())).unwrap();
+        assert!(len <= MAX_FRAME as usize, "a page of {len} bytes");
+    }
+    let sent: Vec<_> = paged.iter().flat_map(|p| &p.items).collect();
+    assert_eq!(sent.len(), 2, "both items are sent");
+    let image = &sent[0].rating_source.as_ref().unwrap().image;
+    assert_eq!(image.chars().count(), MAX_ITEM_TEXT);
 }

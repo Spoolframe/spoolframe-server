@@ -74,6 +74,10 @@ pub trait Peers: Send + Sync + 'static {
     /// Why the pairs could not be looked up: the store's failure.
     type Error: std::error::Error + Send + Sync + 'static;
 
+    /// Which pair a connection greeted, of those this server ever made
+    /// with a server: one made again after an unpairing is another.
+    type Pair: Clone + PartialEq + std::fmt::Debug + Send + Sync + 'static;
+
     /// The server id `endpoint` is a live pair's under, if it is: such a
     /// connection skips the strangers' cap. Asked once per connection; its
     /// `hello` is given the answer. When the store cannot say, the
@@ -88,31 +92,72 @@ pub trait Peers: Send + Sync + 'static {
     /// server id from a new endpoint is [`Standing::KeyHeld`], and the key
     /// is held for an admin to confirm. `name` is what it calls itself now,
     /// as [`PeerHello::within_bounds`] keeps it: a live pair's is kept.
-    /// [`Standing::Stranger`] only when the store said there is no pair:
+    /// [`Greeted::Stranger`] only when the store said there is no pair:
     /// when it cannot say, [`HelloFailed::Lookup`], answered
-    /// `Unavailable`.
+    /// `Unavailable`. [`Greeted::Paired`] names the pair greeted, which
+    /// the connection's [`Peers::unpaired`] revokes and no other.
     async fn hello(
         &self,
         endpoint: EndpointId,
         known: Option<&ServerId>,
         server_id: &ServerId,
         name: &str,
-    ) -> Result<Standing, HelloFailed<Self::Error>>;
+    ) -> Result<Greeted<Self::Pair>, HelloFailed<Self::Error>>;
 
     /// Pair stranger `endpoint`, which said `hello` as `server_id`, by
     /// redeeming a `federation` invite: the code is guessed at as an
     /// account invite's is, on the strangers' budget. `Ok` once both are
-    /// pinned and the use taken.
+    /// pinned and the use taken: the pair made.
     async fn redeem(
         &self,
         endpoint: EndpointId,
         server_id: &ServerId,
         hello: &PeerHello,
         redeem: &RedeemPairing,
-    ) -> Result<(), PairingRefused>;
+    ) -> Result<Self::Pair, PairingRefused>;
 
-    /// Live pair `endpoint` said it unpaired: revoke this side's row.
-    async fn unpaired(&self, endpoint: EndpointId);
+    /// `endpoint`, on a connection that greeted `pair`, said it unpaired:
+    /// revoke this side's row, if `pair` is still live under that key.
+    /// `Err` when the store could not: the pair is not told it is done.
+    async fn unpaired(
+        &self,
+        endpoint: EndpointId,
+        pair: &Self::Pair,
+    ) -> Result<UnpairedHere, Self::Error>;
+}
+
+/// What a server that said hello is to this one: a [`Standing`], and for
+/// a live pair, which pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Greeted<P> {
+    /// A live pair: `P`.
+    Paired(P),
+    /// A live pair's server id from a key not pinned: held for an admin.
+    KeyHeld,
+    /// No pair.
+    Stranger,
+}
+
+impl<P> Greeted<P> {
+    /// The standing the server is told.
+    pub fn standing(&self) -> Standing {
+        match self {
+            Self::Paired(_) => Standing::Paired,
+            Self::KeyHeld => Standing::KeyHeld,
+            Self::Stranger => Standing::Stranger,
+        }
+    }
+}
+
+/// What a live pair's saying it unpaired did here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UnpairedHere {
+    /// This side's pair is revoked.
+    Revoked,
+    /// There was no live pair to revoke: it was gone already, or the
+    /// connection greeted a pair since made again.
+    NoLivePair,
 }
 
 /// Who may hold the server's capacity: the strangers' cap and guess count

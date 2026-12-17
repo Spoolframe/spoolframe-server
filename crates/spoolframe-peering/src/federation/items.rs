@@ -41,7 +41,8 @@ fn date(date: Option<CalendarDate>) -> Option<String> {
 }
 
 /// `item` as federation/1 carries it, with `external_ids` and what `facts`
-/// says of it to sort and filter by, and hashed.
+/// says of it to sort and filter by, cut to the bounds a pair keeps, and
+/// hashed: the hash covers what is sent.
 pub fn remote(item: &Item, external_ids: Vec<String>, facts: &Facts) -> RemoteItem {
     let blank = |id: &MediaId, kind, title: &str| RemoteItem {
         id: id.to_string(),
@@ -174,6 +175,7 @@ pub fn remote(item: &Item, external_ids: Vec<String>, facts: &Facts) -> RemoteIt
         external_ids,
         ..remote
     }
+    .within_bounds()
     .hashed()
 }
 
@@ -650,6 +652,25 @@ mod tests {
             }
             .hashed()
         );
+    }
+
+    /// A catalog's text past federation's bounds is sent cut to them, and
+    /// the hash is of what is sent.
+    #[test]
+    fn remote_items_are_within_bounds() {
+        let Item::Movie(film) = movie() else {
+            unreachable!()
+        };
+        let long = Item::Movie(Movie {
+            summary: Some("s".repeat(100 << 10)),
+            ..film
+        });
+        let sent = remote(&long, Vec::new(), &Facts::default());
+        assert_eq!(
+            sent.summary.as_deref().map(|s| s.chars().count()),
+            Some(spoolframe_protocol::federation::MAX_ITEM_SUMMARY)
+        );
+        assert_eq!(sent.hash, sent.digest());
     }
 
     /// What this build cannot read is left out, not guessed at.

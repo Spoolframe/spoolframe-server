@@ -172,6 +172,7 @@ async fn answer(connection: Connection, server_id: &'static str, lists: bool, he
                     }),
                 ),
                 PeerRequest::RemoveSubtitleDownload(_) => ("subtitles", PeerReply::Done),
+                PeerRequest::Unpaired(_) => ("unpaired", PeerReply::Done),
                 // Downloaded, after a while: what a request dropped
                 // meanwhile was asked for.
                 PeerRequest::DownloadSubtitle(_) => {
@@ -723,6 +724,90 @@ async fn an_unpairing_whose_connection_closes_is_cleaned_up_after_to_the_end() {
     router.shutdown().await.unwrap();
 }
 
+/// Bob's server unpairs and its connection closes while Alice's cleans
+/// up: Bob's other connection, which greeted the pair revoked, is closed
+/// all the same, from the unpairing's own task.
+#[tokio::test]
+async fn an_unpairing_whose_connection_closes_still_closes_its_siblings() {
+    let (_store, federation, bob_s) = sharing("fed-pin-unpaired-siblings").await;
+    let federation = Arc::new(federation);
+    let router = answering(&federation).await;
+    let bob = keyed(11).await;
+    let addr = router.endpoint().addr();
+    let (sibling, _) = Dialed::connect(&bob, addr.clone(), bob_s_hello(&bob_s))
+        .await
+        .unwrap();
+    let (dialed, info) = Dialed::connect(&bob, addr, bob_s_hello(&bob_s))
+        .await
+        .unwrap();
+    assert_eq!(info.standing, Standing::Paired);
+    let (revoked, go_on) = federation.holds.unpairing.next();
+    let connection = dialed.connection().clone();
+    let closing = async {
+        revoked.await.unwrap();
+        connection.close(0u32.into(), b"gone");
+        go_on.send(()).unwrap();
+    };
+    let (unpaired, ()) = tokio::join!(dialed.unpaired(), closing);
+    assert!(unpaired.is_err(), "the connection closed first");
+    let closed = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        sibling.connection().closed(),
+    )
+    .await
+    .expect("the sibling is closed");
+    assert!(matches!(
+        closed,
+        iroh::endpoint::ConnectionError::ApplicationClosed(c)
+            if c.error_code == spoolframe_protocol::close::UNPAIRED.into()
+    ));
+    router.shutdown().await.unwrap();
+}
+
+/// Bob's server unpairs, and pairs again while Alice's still cleans up
+/// after the old pair: the new pair's connection stays open.
+#[tokio::test]
+async fn an_old_pair_s_cleanup_spares_the_new_pair_s_connection() {
+    let (store, federation, bob_s) = sharing("fed-pin-unpaired-again").await;
+    let federation = Arc::new(federation);
+    let router = answering(&federation).await;
+    let bob = keyed(11).await;
+    let addr = router.endpoint().addr();
+    let (dialed, _) = Dialed::connect(&bob, addr.clone(), bob_s_hello(&bob_s))
+        .await
+        .unwrap();
+    let (revoked, go_on) = federation.holds.unpairing.next();
+    let again = async {
+        revoked.await.unwrap();
+        store
+            .add_peer(
+                NewPeer {
+                    server_id: bob_s.as_str(),
+                    endpoint_id: &bob.id().to_string(),
+                    display_name: "Bob's server",
+                    addrs: &[],
+                    relays: &[],
+                },
+                "alice",
+            )
+            .await
+            .unwrap();
+        let (new, info) = Dialed::connect(&bob, addr.clone(), bob_s_hello(&bob_s))
+            .await
+            .unwrap();
+        assert_eq!(info.standing, Standing::Paired);
+        go_on.send(()).unwrap();
+        new
+    };
+    let (unpaired, new) = tokio::join!(dialed.unpaired(), again);
+    unpaired.unwrap();
+    assert!(
+        new.libraries().await.is_ok(),
+        "the new pair's connection still answers"
+    );
+    router.shutdown().await.unwrap();
+}
+
 /// The audit's X8-01: Bob's server's old key connects to Alice's as her
 /// admin confirms its new key, its pair looked up before the confirm and
 /// the connection going on after it. Kept among the live connections
@@ -1060,4 +1145,72 @@ async fn a_pair_whose_store_cannot_say_keeps_the_other_s_cache() {
     );
     assert!(cache.item(&alien()).await.is_ok(), "still cached");
     router.shutdown().await.unwrap();
+}
+
+/// A notice that this server unpaired, late enough that the two paired
+/// again meanwhile, is not sent: it would revoke the new pair over there.
+/// Once there is no pair here, it is.
+#[tokio::test]
+async fn late_unpair_notice_spares_a_new_pair() {
+    let sa = Answering::start(41, SA).await;
+    let (store, federation, peer, _) = bob_s("fed-pin-late-unpair", &sa).await;
+    let addr = peer_addr(federation.relay_hosts, &peer).unwrap();
+    federation.telling().unwrap().unpaired(addr.clone()).await;
+    assert!(!sa.heard().contains(&"unpaired"), "{:?}", sa.heard());
+    store.revoke_peer(&peer.id).await.unwrap().unwrap();
+    federation.telling().unwrap().unpaired(addr).await;
+    assert_eq!(sa.heard().last(), Some(&"unpaired"));
+}
+
+/// A live pair redeeming an invite that is not the one that made it, a
+/// bad code or another's, is refused `AlreadyPaired` as it always was,
+/// and spends none of the strangers' sign-in budget: a pair can neither
+/// drain it nor learn from it which codes are good.
+#[tokio::test]
+async fn a_pair_s_redemption_of_another_invite_is_already_paired_and_spends_no_stranger_budget() {
+    let store = test_store("fed-pin-paired-redeem").await;
+    let auth = Auth::new(store.store.clone()).with_stranger_attempts(crate::auth::Bucket {
+        capacity: 1,
+        refill_every: std::time::Duration::from_secs(3600),
+    });
+    let federation = Federation::new(
+        auth.clone(),
+        Arc::new(FakeCatalog::new("/nowhere/movie.mkv".into())),
+        SA.parse().unwrap(),
+        ServerName::new("Alice's server"),
+        ReplicaSettings::in_dir("/nowhere/federation".into()),
+    );
+    let bob_s: ServerId = "mzxw6ytbojtg633c".parse().unwrap();
+    store
+        .add_peer(
+            NewPeer {
+                server_id: bob_s.as_str(),
+                endpoint_id: &bob_s_key().to_string(),
+                display_name: "Bob's server",
+                addrs: &[],
+                relays: &[],
+            },
+            "alice",
+        )
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        let redeemed = Peers::redeem(
+            &federation,
+            bob_s_key(),
+            &bob_s,
+            &bob_s_hello(&bob_s),
+            &RedeemPairing {
+                code: "AAAA-AAAA-AAAA".into(),
+                addrs: Vec::new(),
+                relays: Vec::new(),
+            },
+        )
+        .await;
+        assert_eq!(redeemed, Err(PairingRefused::AlreadyPaired));
+    }
+    assert!(
+        auth.stranger_attempt().is_ok(),
+        "the strangers' budget is whole"
+    );
 }

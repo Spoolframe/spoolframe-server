@@ -82,6 +82,10 @@ pub enum DialError {
     /// (P8-07): what the device is told.
     #[error("the server refused: {0:?}")]
     Failed(spoolframe_protocol::Error),
+    /// This server got no random bytes from the OS for what it sends:
+    /// nothing was sent.
+    #[error("no random bytes for the request")]
+    NoRandomness(#[source] getrandom::Error),
 }
 
 /// The pages of a sync's answer, read one at a time from its stream.
@@ -182,6 +186,9 @@ impl Dialed {
         match self.ask(&PeerRequest::RedeemPairing(redeem)).await? {
             PeerReply::Paired(paired) => Ok(paired),
             PeerReply::Refused { reason } => Err(DialError::Refused(reason)),
+            // It could not pair in time: whether it did shows at the next
+            // hello, and redeeming the same invite again finishes it.
+            PeerReply::Unavailable => Err(DialError::Unavailable),
             _ => Err(DialError::OutOfTurn),
         }
     }
@@ -191,6 +198,8 @@ impl Dialed {
         match self.ask(&PeerRequest::Unpaired(Unpaired {})).await? {
             PeerReply::Done => Ok(()),
             PeerReply::Refused { reason } => Err(DialError::Refused(reason)),
+            // It could not revoke its side: not done.
+            PeerReply::Unavailable => Err(DialError::Unavailable),
             _ => Err(DialError::OutOfTurn),
         }
     }

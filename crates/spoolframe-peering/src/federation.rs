@@ -28,6 +28,7 @@ mod grants;
 pub mod items;
 mod limits;
 mod media;
+mod pairing_keys;
 #[cfg(test)]
 mod pinning;
 mod proxy;
@@ -64,7 +65,8 @@ use std::time::Duration;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 use spoolframe_catalog::Catalog;
 use spoolframe_federation::{
-    DialError, Dialed, FederationProtocol, HelloFailed, Live, Peers, PlayClient, Strangers,
+    DialError, Dialed, FederationProtocol, Greeted, HelloFailed, Live, Peers, PlayClient,
+    Strangers, UnpairedHere,
 };
 use spoolframe_protocol::federation::{
     MAX_HINTS, PROTOCOL_VERSION, PairingRefused, PeerHello, PeerInfo, RedeemPairing, Standing,
@@ -86,7 +88,7 @@ use crate::invites::RedeemError;
 use crate::keyed_locks::KeyedLocks;
 use crate::store::StoreError;
 use crate::store::federation::{
-    ExpectedKey, HeldKey, KeyHold, NewPeer, PairRedeemed, PeerError, PeerRecord,
+    ExpectedKey, HeldKey, KeyHold, NewPeer, PairRedeemed, PeerError, PeerId, PeerRecord,
 };
 use crate::store::federation_cache::FileLimits;
 use crate::store::invites::{InviteKind, InviteState};
@@ -112,6 +114,12 @@ pub struct Federation {
     /// One dial at a time to each origin, the replica's or a refresh's
     /// (C8-05): apart from `syncing`, which an unpairing waits on.
     dialing: KeyedLocks,
+    /// Pairing with a server, by key (hex), by link here or by its
+    /// redeeming an invite of this server's, and telling it this server
+    /// unpaired: a notice is not sent while, or once, a pairing with it
+    /// is under way, so a late notice never meets a pair made meanwhile.
+    /// Neither waits on the other.
+    pairing: Arc<pairing_keys::PairingKeys>,
     /// How the pairs' asks of this server are paced (H2).
     answering: answer::Answering,
     /// `federation.sync_interval_secs`.
@@ -282,6 +290,7 @@ pub(crate) fn dial_kind(e: &DialError) -> &'static str {
         DialError::Unavailable => "unavailable",
         DialError::NotGranted(_) => "not_granted",
         DialError::Failed(_) => "failed",
+        DialError::NoRandomness(_) => "no_randomness",
     }
 }
 
@@ -337,6 +346,7 @@ impl Federation {
             links,
             syncing: KeyedLocks::default(),
             dialing: KeyedLocks::default(),
+            pairing: Arc::default(),
             answering: answer::Answering::default(),
             sync_every: parking_lot::Mutex::new(replica.sync_every),
             limits: parking_lot::Mutex::new(replica.limits),
@@ -476,6 +486,17 @@ impl Federation {
         &self.auth
     }
 
+    /// What telling a server this one unpaired takes; `None` before the
+    /// endpoint is up.
+    fn telling(&self) -> Option<Telling> {
+        Some(Telling {
+            endpoint: self.attached.get()?.endpoint.clone(),
+            hello: self.hello(),
+            store: self.store().clone(),
+            pairing: self.pairing.clone(),
+        })
+    }
+
     /// What this server says of itself to another.
     fn hello(&self) -> PeerHello {
         PeerHello {
@@ -513,6 +534,7 @@ impl Federation {
             addrs,
             relays,
         } = self.aim(link).await?;
+        let _pairing = self.pairing.pairing(&hex);
         let (dialed, info) = Dialed::connect(&attached.endpoint, addr, self.hello()).await?;
         let paired = async {
             let theirs = self.pairable(&info).await?;
@@ -528,7 +550,11 @@ impl Federation {
                     addrs: mine.addrs.iter().map(ToString::to_string).collect(),
                     relays: mine.relays,
                 })
-                .await?;
+                .await
+                .map_err(|e| match e {
+                    DialError::Refused(PairingRefused::AlreadyPaired) => PairError::AlreadyPaired,
+                    e => e.into(),
+                })?;
             // The other server has paired from here on: if this side keeps
             // nothing, it is told so, best effort, rather than left with a
             // pair this one does not know.
@@ -608,7 +634,9 @@ pub struct PairLookup {
     pub fingerprint: String,
     /// The admin who made it, when they have a display name.
     pub inviter: Option<String>,
-    /// Unix seconds.
+    /// Unix seconds; `0` when the other server did not say, for an invite
+    /// used up or revoked that may be the one that made a half-made pair
+    /// (see [`Federation::look_up_link`]).
     pub expires_at: i64,
 }
 
@@ -657,10 +685,12 @@ impl Federation {
             return Err(PairError::Itself);
         }
         match info.standing {
-            Standing::Stranger => {}
+            // Paired there and, below, not here: half a pair, left by a
+            // `Paired` reply lost. Redeeming the invite that made it again
+            // makes the other half; another invite is refused as
+            // `AlreadyPaired`, and its admin unpairs first.
+            Standing::Stranger | Standing::Paired => {}
             Standing::KeyHeld => return Err(PairError::KeyHeld),
-            // It has this server's row and this server has none of its:
-            // its admin unpairs first.
             _ => return Err(PairError::AlreadyPaired),
         }
         if self
@@ -678,7 +708,11 @@ impl Federation {
     /// side, P8-01): dial the server that made it as pairing would, hear
     /// its name, and ask its client protocol whether the code still works,
     /// as an app looks an invite up, on the strangers' budget. A code that
-    /// does not work is refused as redeeming it would be.
+    /// does not work is refused as redeeming it would be. With a pair the
+    /// other server keeps and this one does not (its `Paired` reply was
+    /// lost), the invite that made it is used up, expired or revoked since
+    /// as likely as not, and redeeming it again repairs the pair: such an
+    /// invite is found, and redeeming says whether it is that one.
     pub async fn look_up_link(&self, link: &str) -> Result<PairLookup, PairError> {
         let Aim {
             attached,
@@ -691,6 +725,9 @@ impl Federation {
             Dialed::connect(&attached.endpoint, addr.clone(), self.hello()).await?;
         dialed.close();
         let theirs = self.pairable(&info).await?;
+        // `pairable` let a pair the other server keeps through: this one
+        // keeps none of it.
+        let half_paired = info.standing == Standing::Paired;
         let hello = self.client_hello();
         let (client, _) = PlayClient::connect(&attached.endpoint, addr, hello).await?;
         let answered = client
@@ -698,6 +735,15 @@ impl Federation {
             .await;
         client.close();
         let refused = |reason| PairError::Dial(DialError::Refused(reason));
+        let found = |inviter, expires_at| PairLookup {
+            name: server_name(info.name.clone()),
+            server_id: theirs.to_string(),
+            // The key this server dials, not what the other says of
+            // itself: the admins compare it.
+            fingerprint: fingerprint::of_hex(&hex).unwrap_or_default(),
+            inviter,
+            expires_at,
+        };
         match answered?.response {
             Response::Ok(Reply::InviteLookup { outcome }) => match outcome {
                 InviteLookupOutcome::Valid {
@@ -705,16 +751,12 @@ impl Federation {
                     inviter,
                     expires_at,
                     ..
-                } => Ok(PairLookup {
-                    name: server_name(info.name),
-                    server_id: theirs.to_string(),
-                    // The key this server dials, not what the other says
-                    // of itself: the admins compare it.
-                    fingerprint: fingerprint::of_hex(&hex).unwrap_or_default(),
-                    inviter,
-                    expires_at,
-                }),
+                } => Ok(found(inviter, expires_at)),
                 InviteLookupOutcome::Valid { .. } => Err(PairError::WrongKind),
+                InviteLookupOutcome::Expired { at } if half_paired => Ok(found(None, at)),
+                InviteLookupOutcome::Used | InviteLookupOutcome::Revoked if half_paired => {
+                    Ok(found(None, 0))
+                }
                 InviteLookupOutcome::Expired { .. } => Err(refused(PairingRefused::InviteExpired)),
                 InviteLookupOutcome::Used => Err(refused(PairingRefused::InviteExhausted)),
                 _ => Err(refused(PairingRefused::InviteInvalid)),
@@ -905,10 +947,8 @@ impl Federation {
         );
         self.pair_ended(&peer).await;
         self.close_key(&peer.endpoint_id, "unpaired");
-        if let (Some(attached), Some(addr)) =
-            (self.attached.get(), peer_addr(self.relay_hosts, &peer))
-        {
-            tokio::spawn(tell_unpaired(attached.endpoint.clone(), addr, self.hello()));
+        if let (Some(telling), Some(addr)) = (self.telling(), peer_addr(self.relay_hosts, &peer)) {
+            tokio::spawn(telling.unpaired(addr));
         }
         Ok(Some(peer))
     }
@@ -1059,29 +1099,77 @@ impl Federation {
     }
 }
 
-/// Tell the server at `addr` that this one, saying `hello`, unpaired:
-/// once, and only logged however it goes.
-async fn tell_unpaired(endpoint: Endpoint, addr: EndpointAddr, hello: PeerHello) {
-    let peer = addr.id;
-    let told = async {
-        let (dialed, info) = Dialed::connect(&endpoint, addr, hello).await?;
-        let told = if info.standing == Standing::Paired {
-            dialed.unpaired().await
-        } else {
-            // It holds no pair with this server already.
-            Ok(())
+/// What telling a server this one unpaired takes, apart from the
+/// federation: it runs on a task of its own.
+struct Telling {
+    endpoint: Endpoint,
+    hello: PeerHello,
+    store: crate::store::Store,
+    pairing: Arc<pairing_keys::PairingKeys>,
+}
+
+impl Telling {
+    /// Tell the server at `addr` that this one unpaired: once, and only
+    /// logged however it goes. Not if the two paired again since, or a
+    /// pairing with it began before the other server greeted the notice's
+    /// connection: the notice names no pair, and the other server would
+    /// take it for the new one. A pairing that begins after that greeting
+    /// is safe: the other server revokes only the pair the connection
+    /// greeted.
+    async fn unpaired(self, addr: EndpointAddr) {
+        let peer = addr.id;
+        let hex = peer.to_string();
+        let Some(telling) = self.pairing.telling(&hex) else {
+            tracing::info!(
+                peer = %peer.fmt_short(),
+                "pairing again with the unpaired server: it is not told"
+            );
+            return;
         };
-        dialed.close();
-        told
-    }
-    .await;
-    match told {
-        Ok(()) => tracing::info!(peer = %peer.fmt_short(), "the unpaired server was told"),
-        Err(e) => tracing::warn!(
-            peer = %peer.fmt_short(),
-            error = %e,
-            "the unpaired server could not be told: it keeps its side until its admin unpairs"
-        ),
+        match self.store.live_peer_by_endpoint(&hex).await {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                tracing::info!(
+                    peer = %peer.fmt_short(),
+                    "paired again before the unpaired server was told: it is not told"
+                );
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    peer = %peer.fmt_short(),
+                    error = &e as &dyn std::error::Error,
+                    "the unpaired server is not told: whether it was paired again cannot be read"
+                );
+                return;
+            }
+        }
+        let told = async {
+            let (dialed, info) = Dialed::connect(&self.endpoint, addr, self.hello).await?;
+            let told = if telling.spoiled() {
+                tracing::info!(
+                    peer = %peer.fmt_short(),
+                    "pairing again with the unpaired server: it is not told"
+                );
+                Ok(())
+            } else if info.standing == Standing::Paired {
+                dialed.unpaired().await
+            } else {
+                // It holds no pair with this server already.
+                Ok(())
+            };
+            dialed.close();
+            told
+        }
+        .await;
+        match told {
+            Ok(()) => tracing::info!(peer = %peer.fmt_short(), "the unpaired server was told"),
+            Err(e) => tracing::warn!(
+                peer = %peer.fmt_short(),
+                error = %e,
+                "the unpaired server could not be told: it keeps its side until its admin unpairs"
+            ),
+        }
     }
 }
 
@@ -1248,6 +1336,7 @@ fn rate_limited(retry_after: std::time::Duration) -> PairingRefused {
 #[async_trait::async_trait]
 impl Peers for Federation {
     type Error = StoreError;
+    type Pair = PeerId;
 
     async fn known(&self, endpoint: EndpointId) -> Result<Option<ServerId>, StoreError> {
         let known = self
@@ -1273,23 +1362,27 @@ impl Peers for Federation {
         known: Option<&ServerId>,
         server_id: &ServerId,
         name: &str,
-    ) -> Result<Standing, HelloFailed<StoreError>> {
-        let standing = self.standing(endpoint, known, server_id).await;
-        if matches!(standing, Ok(Standing::Paired)) {
-            self.hello_named(endpoint, name).await;
-        }
+    ) -> Result<Greeted<PeerId>, HelloFailed<StoreError>> {
+        let greeted = match self.standing(endpoint, known, server_id).await {
+            Ok(Greeted::Paired(peer)) => {
+                self.hello_named(&peer, name).await;
+                Ok(Greeted::Paired(peer.peer_id()))
+            }
+            Ok(Greeted::KeyHeld) => Ok(Greeted::KeyHeld),
+            Ok(Greeted::Stranger) => Ok(Greeted::Stranger),
+            Err(e) => Err(e),
+        };
         tracing::Span::current().record(
             "outcome",
-            match &standing {
-                Ok(Standing::Paired) => "paired",
-                Ok(Standing::KeyHeld) => "key_held",
-                Ok(Standing::Stranger) => "stranger",
-                Ok(_) => "unknown",
+            match &greeted {
+                Ok(Greeted::Paired(_)) => "paired",
+                Ok(Greeted::KeyHeld) => "key_held",
+                Ok(Greeted::Stranger) => "stranger",
                 Err(HelloFailed::Refused(refused)) => refused_kind(refused),
                 Err(HelloFailed::Lookup(_)) => "store_error",
             },
         );
-        standing
+        greeted
     }
 
     #[tracing::instrument(
@@ -1303,49 +1396,41 @@ impl Peers for Federation {
         server_id: &ServerId,
         hello: &PeerHello,
         redeem: &RedeemPairing,
-    ) -> Result<(), PairingRefused> {
+    ) -> Result<PeerId, PairingRefused> {
         let redeemed = self.redeemed(endpoint, server_id, hello, redeem).await;
         record_outcome(&redeemed, refused_kind);
         redeemed
     }
 
     #[tracing::instrument(name = "federation unpaired", skip_all)]
-    async fn unpaired(&self, endpoint: EndpointId) {
-        match self
+    async fn unpaired(
+        &self,
+        endpoint: EndpointId,
+        pair: &PeerId,
+    ) -> Result<UnpairedHere, StoreError> {
+        let Some(peer) = self
             .store()
-            .revoke_peer_by_endpoint(&endpoint.to_string())
-            .await
-        {
-            Ok(Some(peer)) => {
-                tracing::info!(
-                    peer = %endpoint.fmt_short(),
-                    server_id = %peer.server_id,
-                    name = %peer.display_name,
-                    "a paired server unpaired: its pair is revoked here too"
-                );
-                self.pair_ended(&peer).await;
-            }
-            Ok(None) => {}
-            Err(e) => tracing::error!(error = %e, "cannot revoke a pair the other server ended"),
-        }
+            .revoke_peer_if(pair, &endpoint.to_string())
+            .await?
+        else {
+            return Ok(UnpairedHere::NoLivePair);
+        };
+        tracing::info!(
+            peer = %endpoint.fmt_short(),
+            server_id = %peer.server_id,
+            name = %peer.display_name,
+            "a paired server unpaired: its pair is revoked here too"
+        );
+        self.pair_ended(&peer).await;
+        Ok(UnpairedHere::Revoked)
     }
 }
 
 impl Federation {
     /// Live pair `endpoint` said hello as `name`: what it is called here,
     /// if it renamed itself. Best effort: the hello stands either way.
-    async fn hello_named(&self, endpoint: EndpointId, name: &str) {
-        let renamed = async {
-            match self
-                .store()
-                .live_peer_by_endpoint(&endpoint.to_string())
-                .await?
-            {
-                Some(peer) => self.renamed_itself(&peer, name.to_owned()).await,
-                None => Ok(()),
-            }
-        };
-        if let Err(e) = renamed.await {
+    async fn hello_named(&self, peer: &PeerRecord, name: &str) {
+        if let Err(e) = self.renamed_itself(peer, name.to_owned()).await {
             tracing::warn!(error = %e, "cannot keep a paired server's new name");
         }
     }
@@ -1358,22 +1443,34 @@ impl Federation {
         endpoint: EndpointId,
         known: Option<&ServerId>,
         server_id: &ServerId,
-    ) -> Result<Standing, HelloFailed<StoreError>> {
-        if let Some(pinned) = known {
-            if pinned == server_id {
-                return Ok(Standing::Paired);
-            }
-            self.note_identity_refused(&endpoint.to_string()).await;
-            return Err(PairingRefused::ServerIdChanged.into());
-        }
+    ) -> Result<Greeted<PeerRecord>, HelloFailed<StoreError>> {
         let store = self.store();
         let hex = endpoint.to_string();
+        if let Some(pinned) = known {
+            if pinned != server_id {
+                self.note_identity_refused(&hex).await;
+                return Err(PairingRefused::ServerIdChanged.into());
+            }
+            // The row greeted, read now: the pair this connection's
+            // unpairing revokes, and no pair made again after it.
+            return match store
+                .live_peer_by_endpoint(&hex)
+                .await
+                .map_err(HelloFailed::Lookup)?
+            {
+                Some(peer) if peer.server_id == server_id.as_str() => Ok(Greeted::Paired(peer)),
+                // Paired again since it connected, under another id.
+                Some(_) => Err(PairingRefused::ServerIdChanged.into()),
+                // Unpaired since it connected.
+                None => Ok(Greeted::Stranger),
+            };
+        }
         let Some(paired) = store
             .live_peer_by_server_id(server_id.as_str())
             .await
             .map_err(HelloFailed::Lookup)?
         else {
-            return Ok(Standing::Stranger);
+            return Ok(Greeted::Stranger);
         };
         // Each key has its own count of guesses: this budget is what keys
         // made by the thousand share.
@@ -1390,9 +1487,9 @@ impl Federation {
                     name = %paired.display_name,
                     "a paired server presents a new key: held until an admin confirms it"
                 );
-                Ok(Standing::KeyHeld)
+                Ok(Greeted::KeyHeld)
             }
-            KeyHold::Held => Ok(Standing::KeyHeld),
+            KeyHold::Held => Ok(Greeted::KeyHeld),
             KeyHold::Rejected => Err(PairingRefused::KeyRefused.into()),
             KeyHold::Full => {
                 tracing::warn!(
@@ -1405,7 +1502,37 @@ impl Federation {
                 Err(PairingRefused::KeyRefused.into())
             }
             // Unpaired since it was looked up.
-            KeyHold::NoPeer => Ok(Standing::Stranger),
+            KeyHold::NoPeer => Ok(Greeted::Stranger),
+        }
+    }
+
+    /// What redeeming `redeem` from `hex` is when `hex` is a live pair's
+    /// key: the pair, for the invite that made it, else `AlreadyPaired`.
+    /// `None` for a key with no live pair.
+    async fn paired_by(
+        &self,
+        hex: &str,
+        server_id: &ServerId,
+        redeem: &RedeemPairing,
+    ) -> Result<Option<PeerId>, PairingRefused> {
+        let store = self.store();
+        let failed = |e| refusal(RedeemError::Store(e));
+        if let Some(code) = crate::invites::InviteCode::parse(&redeem.code)
+            && let Some(peer) = store
+                .live_peer_by_invite(&code.hash(), hex, server_id.as_str())
+                .await
+                .map_err(failed)?
+        {
+            tracing::info!(
+                server_id = %peer.server_id,
+                name = %peer.display_name,
+                "a server redeemed the pairing invite that paired it again: its pair stands"
+            );
+            return Ok(Some(peer.peer_id()));
+        }
+        match store.live_peer_by_endpoint(hex).await.map_err(failed)? {
+            Some(_) => Err(PairingRefused::AlreadyPaired),
+            None => Ok(None),
         }
     }
 
@@ -1416,10 +1543,20 @@ impl Federation {
         server_id: &ServerId,
         hello: &PeerHello,
         redeem: &RedeemPairing,
-    ) -> Result<(), PairingRefused> {
+    ) -> Result<PeerId, PairingRefused> {
+        let hex = endpoint.to_string();
+        // A live pair's key: the same invite again, from the server it
+        // paired, its `Paired` reply lost, is answered again, and no use
+        // taken though the invite is used up since. Any other is
+        // `AlreadyPaired`, as it always was: no guess is counted and the
+        // strangers' budget is not spent, so a pair can neither drain it
+        // nor tell a good code from a bad one.
+        if let Some(pair) = self.paired_by(&hex, server_id, redeem).await? {
+            return Ok(pair);
+        }
         // On the strangers' budget first, as an account invite is (PX-10).
         self.auth.stranger_attempt().map_err(rate_limited)?;
-        let hex = endpoint.to_string();
+        let _pairing = self.pairing.pairing(&hex);
         let hash =
             crate::invites::usable_code(&self.auth, &hex, &redeem.code, InviteKind::Federation)
                 .await
@@ -1448,7 +1585,7 @@ impl Federation {
                     invite = ?peer.invite_id,
                     "a server redeemed a pairing invite"
                 );
-                Ok(())
+                Ok(peer.peer_id())
             }
             PairRedeemed::AlreadyPaired => Err(PairingRefused::AlreadyPaired),
             // Revoked, expired or used up since it was looked at.

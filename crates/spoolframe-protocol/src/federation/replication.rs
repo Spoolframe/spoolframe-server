@@ -322,6 +322,12 @@ impl RemoteItem {
             .iter_mut()
             .chain(self.external_ids.iter_mut())
             .chain(self.artwork.iter_mut().map(|a| &mut a.id))
+            .chain(
+                [&mut self.rating_source, &mut self.audience_rating_source]
+                    .into_iter()
+                    .flatten()
+                    .map(|source| &mut source.image),
+            )
         {
             cut(text, MAX_ITEM_TEXT);
         }
