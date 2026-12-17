@@ -1,0 +1,83 @@
+//! Profile locks (P2-08): which of a connection's sessions need their PIN
+//! entered again.
+
+use super::*;
+
+/// Which sessions on one connection need their user's PIN, and which are
+/// unlocked (P2-08). Kept per connection: a new connection starts locked,
+/// whatever an earlier one unlocked.
+#[derive(Debug, Default)]
+pub(super) struct Locks {
+    /// Each session looked up on this connection: whether its device asks
+    /// for its user's PIN.
+    pub(super) needs_pin: HashMap<String, bool>,
+    unlocked: std::collections::HashSet<String>,
+    /// The explicitly selected foreground profile. Background requests
+    /// never change it or invalidate its PIN unlock.
+    pub(super) active: Option<String>,
+    pub(super) generation: u64,
+}
+
+impl Locks {
+    pub(super) fn knows(&self, session: &SessionId) -> bool {
+        self.needs_pin.contains_key(&session.0)
+    }
+
+    pub(super) fn learn(&mut self, session: &SessionId, needs_pin: bool) {
+        self.needs_pin.insert(session.0.clone(), needs_pin);
+    }
+
+    pub(super) fn locked(&self, session: &SessionId) -> bool {
+        self.needs_pin.get(&session.0) == Some(&true) && !self.unlocked.contains(&session.0)
+    }
+
+    /// Background and foreground requests obey the same PIN check.
+    pub(super) fn use_session(&mut self, session: &SessionId) -> Result<(), Error> {
+        if self.locked(session) {
+            return Err(Error::ProfileLocked);
+        }
+        Ok(())
+    }
+
+    pub(super) fn activate(&mut self, session: &SessionId) {
+        if self.active.as_deref() != Some(session.0.as_str()) {
+            self.generation += 1;
+            self.unlocked.retain(|unlocked| unlocked == &session.0);
+            self.active = Some(session.0.clone());
+        }
+    }
+
+    pub(super) fn unlock(&mut self, session: &SessionId) {
+        self.unlocked.insert(session.0.clone());
+    }
+
+    /// Keep nothing of `session`, which has ended.
+    pub(super) fn forget(&mut self, session: &SessionId) {
+        self.needs_pin.remove(&session.0);
+        self.unlocked.remove(&session.0);
+        if self.active.as_deref() == Some(session.0.as_str()) {
+            self.active = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An ended session leaves nothing in a connection's locks: a paired
+    /// server's connection, kept for many plays, does not grow with them
+    /// (P8-04).
+    #[test]
+    fn a_forgotten_session_leaves_nothing_in_the_locks() {
+        let mut locks = Locks::default();
+        let session = SessionId("s".into());
+        locks.learn(&session, true);
+        locks.activate(&session);
+        locks.unlock(&session);
+        locks.forget(&session);
+        assert!(!locks.knows(&session));
+        assert!(locks.needs_pin.is_empty() && locks.unlocked.is_empty());
+        assert_eq!(locks.active, None);
+    }
+}

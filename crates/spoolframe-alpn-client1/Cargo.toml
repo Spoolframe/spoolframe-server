@@ -27,7 +27,8 @@ spoolframe-catalog = { workspace = true }
 # The federation/1 handler's types a paired server's requests carry.
 spoolframe-federation = { workspace = true }
 spoolframe-plex = { workspace = true }
-spoolframe-protocol = { workspace = true }
+# RequestKind: client/1 classes every request by it, exhaustively.
+spoolframe-protocol = { workspace = true, features = ["unstable-request-kind"] }
 spoolframe-types = { workspace = true }
 # The layers below (RFC-016): each re-exports nothing of the one under it,
 # so each is named.

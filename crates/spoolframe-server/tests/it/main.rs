@@ -88,6 +88,8 @@ mod relay_access;
 mod relays;
 mod reload;
 mod remote_matrix;
+mod request_classes;
+mod request_samples;
 mod sdk;
 mod sdk_download_addons;
 mod sdk_downloads;

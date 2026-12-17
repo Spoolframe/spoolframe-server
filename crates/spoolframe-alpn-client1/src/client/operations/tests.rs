@@ -4,6 +4,16 @@
 use super::*;
 use spoolframe_services::operations::{Owner, Pool};
 
+/// Whether `request` draws on the strangers' budget, as its class says.
+fn on_strangers_budget(request: &Request) -> bool {
+    super::super::classify::of(request).budget == super::super::classify::Budget::Strangers
+}
+
+/// The pool `request`'s operation is held in, as its class says.
+fn pool(request: &Request) -> Pool {
+    super::super::classify::of(request).pool
+}
+
 fn operation() -> Operation {
     Operation {
         id: "request-1".into(),
@@ -448,7 +458,7 @@ fn a_refused_report_is_not_kept() {
 #[test]
 fn only_progress_is_kept_briefly() {
     let mark = Request::MarkWatched { id: media() };
-    assert_eq!(kept_ms(&mark), None);
+    assert_eq!(class(&mark).kept_ms, None);
 }
 
 /// A position saved with no playback is a playback's last report: its
@@ -460,5 +470,5 @@ fn a_saved_position_is_kept_briefly_as_progress() {
         position_ms: 1,
         ago_ms: None,
     };
-    assert_eq!(kept_ms(&save), Some(KEPT_BRIEFLY_MS));
+    assert_eq!(class(&save).kept_ms, Some(KEPT_BRIEFLY_MS));
 }

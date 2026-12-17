@@ -61,13 +61,155 @@ pub fn server_wait(request: &Request) -> Duration {
 /// operation id since: a server takes them without one too, as SDKs
 /// before it sent them, and does them as it did then.
 pub fn op_id_since_0_22(request: &Request) -> bool {
-    matches!(
-        request,
+    // Every request named, so a new one is placed on purpose.
+    match request {
         Request::UnhideShowFromNextUp { .. }
-            | Request::BlockShowFromNextUp { .. }
-            | Request::UnblockShowFromNextUp { .. }
-            | Request::DownloadSubtitle { .. }
-    )
+        | Request::BlockShowFromNextUp { .. }
+        | Request::UnblockShowFromNextUp { .. }
+        | Request::DownloadSubtitle { .. } => true,
+        Request::Hello(_)
+        | Request::AuthMethods
+        | Request::LoginPassword(_)
+        | Request::Ping
+        | Request::ActivateProfile
+        | Request::PlaybackProgressSequence { .. }
+        | Request::BeginDeviceSignIn { .. }
+        | Request::AwaitDeviceSignIn { .. }
+        | Request::BeginPasskeySignIn { .. }
+        | Request::FinishPasskeySignIn { .. }
+        | Request::TrustedProfiles
+        | Request::ResumeProfile { .. }
+        | Request::RedeemInvite(_)
+        | Request::BeginInvitePasskey(_)
+        | Request::RedeemInviteWithPasskey(_)
+        | Request::LookupInvite(_)
+        | Request::BeginPortableSignIn
+        | Request::FinishPortableSignIn(_)
+        | Request::RedeemPortableInvite(_)
+        | Request::IdentityRecord { .. }
+        | Request::IdentityRecordByHandle { .. }
+        | Request::OfferPairing(_)
+        | Request::FetchPairing { .. }
+        | Request::AnswerPairing { .. }
+        | Request::CollectPairing { .. }
+        | Request::Libraries
+        | Request::Items { .. }
+        | Request::ItemFilterValues { .. }
+        | Request::Item { .. }
+        | Request::NextEpisode { .. }
+        | Request::ShowNext { .. }
+        | Request::EpisodeOrder { .. }
+        | Request::ShowEpisodes { .. }
+        | Request::SetEpisodeOrder { .. }
+        | Request::Search(_)
+        | Request::PersonItems { .. }
+        | Request::Tracks { .. }
+        | Request::WhoAmI
+        | Request::Logout
+        | Request::ListSessions
+        | Request::PlaybackPlan { .. }
+        | Request::StartPlayback { .. }
+        | Request::StopPlayback { .. }
+        | Request::PlaybackRevision { .. }
+        | Request::SeekPlayback { .. }
+        | Request::SetPin { .. }
+        | Request::ClearPin { .. }
+        | Request::UnlockProfile { .. }
+        | Request::ListDevices
+        | Request::BeginPasskeyRegistration
+        | Request::FinishPasskeyRegistration(_)
+        | Request::ListPasskeys
+        | Request::RenamePasskey { .. }
+        | Request::RemovePasskey { .. }
+        | Request::ConfirmPassword(_)
+        | Request::ChangePassword(_)
+        | Request::BeginConfirmPasskey
+        | Request::FinishConfirmPasskey(_)
+        | Request::GetPlexLink
+        | Request::SetPinRequired { .. }
+        | Request::LookupDeviceSignIn { .. }
+        | Request::ApproveDeviceSignIn { .. }
+        | Request::SetDeviceTrust { .. }
+        | Request::ForgetDevice { .. }
+        | Request::DenyDeviceSignIn { .. }
+        | Request::ChangeSubtitle { .. }
+        | Request::ChangeAudio { .. }
+        | Request::ChangeQuality { .. }
+        | Request::GetManifest { .. }
+        | Request::ReadSubtitle { .. }
+        | Request::ReadSubtitleSegment { .. }
+        | Request::GetPreviews { .. }
+        | Request::UpdatePlaybackProgress { .. }
+        | Request::UpdateWatchProgress { .. }
+        | Request::SavePosition { .. }
+        | Request::MarkWatched { .. }
+        | Request::MarkUnwatched { .. }
+        | Request::HideFromContinueWatching { .. }
+        | Request::UnhideFromContinueWatching { .. }
+        | Request::HideShowFromNextUp { .. }
+        | Request::ShowsBlockedFromNextUp
+        | Request::Home
+        | Request::GetTrackPreferences
+        | Request::SetTrackPreferences { .. }
+        | Request::SetTrackOverride { .. }
+        | Request::ClearTrackOverride { .. }
+        | Request::TieBegin
+        | Request::TieFinish { .. }
+        | Request::Untie { .. }
+        | Request::CreateInvite(_)
+        | Request::ListInvites
+        | Request::RevokeInvite { .. }
+        | Request::HttpPlaybackUrl { .. }
+        | Request::PairServer(_)
+        | Request::ShareLibraries(_)
+        | Request::SetServerRow { .. }
+        | Request::RedeemPlayToken(_)
+        | Request::RemoteHints { .. }
+        | Request::RemoteGrant { .. }
+        | Request::SetPlayFrom { .. }
+        | Request::LeaveServer
+        | Request::ListPlaylists
+        | Request::GetPlaylist { .. }
+        | Request::CreatePlaylist { .. }
+        | Request::UpdatePlaylist { .. }
+        | Request::EditPlaylist { .. }
+        | Request::DeletePlaylist { .. }
+        | Request::PinPlaylist { .. }
+        | Request::UnpinPlaylist { .. }
+        | Request::PlayPlaylist { .. }
+        | Request::NextInPlaylist { .. }
+        | Request::UpcomingInPlaylist { .. }
+        | Request::SetPlaylistSettings { .. }
+        | Request::ImportPlexPlaylists { .. }
+        | Request::DismissPinNotes
+        | Request::Like { .. }
+        | Request::Unlike { .. }
+        | Request::ListShareCandidates { .. }
+        | Request::RecentlyPlayed { .. }
+        | Request::RemovePlaylistArt { .. }
+        | Request::SyncSubtitle { .. }
+        | Request::UseOriginalSubtitleTiming { .. }
+        | Request::SetSubtitleOffset { .. }
+        | Request::SearchSubtitles { .. }
+        | Request::RemoveSubtitleDownload { .. }
+        | Request::DownloadOptions { .. }
+        | Request::PrepareDownload { .. }
+        | Request::DownloadStatus { .. }
+        | Request::CancelDownload { .. }
+        | Request::SyncOfflineWatch { .. }
+        | Request::MusicDownloadChanges { .. }
+        | Request::SyncOfflinePlays { .. }
+        | Request::DownloadAddonOptions { .. }
+        | Request::ReadTrackSubtitle { .. }
+        | Request::PrepareAudioAddon { .. }
+        | Request::SendDiagnostics { .. }
+        | Request::OfferDeviceSignIn { .. }
+        | Request::RecentlyPlayedRow { .. }
+        | Request::RecentlyPlayedPreferences
+        | Request::SetRecentlyPlayedPreferences { .. }
+        | Request::FlushCatalog { .. }
+        | Request::Unknown => false,
+    }
 }
 
 /// Whether a server of `server_version` (its Hello's) answers a request

@@ -44,6 +44,8 @@ pub use artwork::{ArtworkFace, ArtworkReply, ArtworkRequest, ArtworkResponse, Ar
 pub use catalog_changes::FlushTarget;
 pub use features::{Feature, Features};
 pub use media::{MAX_READ, MediaRead, MediaReadReply, MediaReadResponse, PlaybackHandle};
+#[cfg(feature = "unstable-request-kind")]
+pub use messages::RequestKind;
 pub use messages::{
     AddressNetwork, AuthMethod, BeginInvitePasskey, ChangePassword, ConfirmPassword, DeviceAddress,
     DeviceInfo, DeviceSignInRequest, Error, Event, Hello, HomeScreen, InviteLookupOutcome,

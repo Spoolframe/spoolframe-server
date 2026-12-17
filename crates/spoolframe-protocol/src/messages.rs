@@ -1487,36 +1487,473 @@ pub enum NextMode {
     FirstUnwatched,
 }
 
+/// Which request, without its fields. Exhaustive on purpose, unlike
+/// [`Request`]: a match over it fails to build when a request is added,
+/// which is its point. The server's own crates class requests by it.
+///
+/// Outside semver: behind `unstable-request-kind`, it gains a variant in
+/// any release that adds a request, a patch release included. Never sent:
+/// it has no serde form.
+#[cfg(feature = "unstable-request-kind")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RequestKind {
+    Hello,
+    AuthMethods,
+    LoginPassword,
+    Ping,
+    ActivateProfile,
+    PlaybackProgressSequence,
+    BeginDeviceSignIn,
+    AwaitDeviceSignIn,
+    BeginPasskeySignIn,
+    FinishPasskeySignIn,
+    TrustedProfiles,
+    ResumeProfile,
+    RedeemInvite,
+    BeginInvitePasskey,
+    RedeemInviteWithPasskey,
+    LookupInvite,
+    BeginPortableSignIn,
+    FinishPortableSignIn,
+    RedeemPortableInvite,
+    IdentityRecord,
+    IdentityRecordByHandle,
+    OfferPairing,
+    FetchPairing,
+    AnswerPairing,
+    CollectPairing,
+    Libraries,
+    Items,
+    ItemFilterValues,
+    Item,
+    NextEpisode,
+    ShowNext,
+    EpisodeOrder,
+    ShowEpisodes,
+    SetEpisodeOrder,
+    Search,
+    PersonItems,
+    Tracks,
+    WhoAmI,
+    Logout,
+    ListSessions,
+    PlaybackPlan,
+    StartPlayback,
+    StopPlayback,
+    PlaybackRevision,
+    SeekPlayback,
+    SetPin,
+    ClearPin,
+    UnlockProfile,
+    ListDevices,
+    BeginPasskeyRegistration,
+    FinishPasskeyRegistration,
+    ListPasskeys,
+    RenamePasskey,
+    RemovePasskey,
+    ConfirmPassword,
+    ChangePassword,
+    BeginConfirmPasskey,
+    FinishConfirmPasskey,
+    GetPlexLink,
+    SetPinRequired,
+    LookupDeviceSignIn,
+    ApproveDeviceSignIn,
+    SetDeviceTrust,
+    ForgetDevice,
+    DenyDeviceSignIn,
+    ChangeSubtitle,
+    ChangeAudio,
+    ChangeQuality,
+    GetManifest,
+    ReadSubtitle,
+    ReadSubtitleSegment,
+    GetPreviews,
+    UpdatePlaybackProgress,
+    UpdateWatchProgress,
+    SavePosition,
+    MarkWatched,
+    MarkUnwatched,
+    HideFromContinueWatching,
+    UnhideFromContinueWatching,
+    HideShowFromNextUp,
+    UnhideShowFromNextUp,
+    BlockShowFromNextUp,
+    UnblockShowFromNextUp,
+    ShowsBlockedFromNextUp,
+    Home,
+    GetTrackPreferences,
+    SetTrackPreferences,
+    SetTrackOverride,
+    ClearTrackOverride,
+    TieBegin,
+    TieFinish,
+    Untie,
+    CreateInvite,
+    ListInvites,
+    RevokeInvite,
+    HttpPlaybackUrl,
+    PairServer,
+    ShareLibraries,
+    SetServerRow,
+    RedeemPlayToken,
+    RemoteHints,
+    RemoteGrant,
+    SetPlayFrom,
+    LeaveServer,
+    ListPlaylists,
+    GetPlaylist,
+    CreatePlaylist,
+    UpdatePlaylist,
+    EditPlaylist,
+    DeletePlaylist,
+    PinPlaylist,
+    UnpinPlaylist,
+    PlayPlaylist,
+    NextInPlaylist,
+    UpcomingInPlaylist,
+    SetPlaylistSettings,
+    ImportPlexPlaylists,
+    DismissPinNotes,
+    Like,
+    Unlike,
+    ListShareCandidates,
+    RecentlyPlayed,
+    RemovePlaylistArt,
+    SyncSubtitle,
+    UseOriginalSubtitleTiming,
+    SetSubtitleOffset,
+    SearchSubtitles,
+    DownloadSubtitle,
+    RemoveSubtitleDownload,
+    DownloadOptions,
+    PrepareDownload,
+    DownloadStatus,
+    CancelDownload,
+    SyncOfflineWatch,
+    MusicDownloadChanges,
+    SyncOfflinePlays,
+    DownloadAddonOptions,
+    ReadTrackSubtitle,
+    PrepareAudioAddon,
+    SendDiagnostics,
+    OfferDeviceSignIn,
+    RecentlyPlayedRow,
+    RecentlyPlayedPreferences,
+    SetRecentlyPlayedPreferences,
+    FlushCatalog,
+    Unknown,
+}
+
+#[cfg(feature = "unstable-request-kind")]
+impl Request {
+    /// Which request it is ([`RequestKind`]).
+    pub const fn kind(&self) -> RequestKind {
+        match self {
+            Request::Hello(_) => RequestKind::Hello,
+            Request::AuthMethods => RequestKind::AuthMethods,
+            Request::LoginPassword(_) => RequestKind::LoginPassword,
+            Request::Ping => RequestKind::Ping,
+            Request::ActivateProfile => RequestKind::ActivateProfile,
+            Request::PlaybackProgressSequence { .. } => RequestKind::PlaybackProgressSequence,
+            Request::BeginDeviceSignIn { .. } => RequestKind::BeginDeviceSignIn,
+            Request::AwaitDeviceSignIn { .. } => RequestKind::AwaitDeviceSignIn,
+            Request::BeginPasskeySignIn { .. } => RequestKind::BeginPasskeySignIn,
+            Request::FinishPasskeySignIn { .. } => RequestKind::FinishPasskeySignIn,
+            Request::TrustedProfiles => RequestKind::TrustedProfiles,
+            Request::ResumeProfile { .. } => RequestKind::ResumeProfile,
+            Request::RedeemInvite(_) => RequestKind::RedeemInvite,
+            Request::BeginInvitePasskey(_) => RequestKind::BeginInvitePasskey,
+            Request::RedeemInviteWithPasskey(_) => RequestKind::RedeemInviteWithPasskey,
+            Request::LookupInvite(_) => RequestKind::LookupInvite,
+            Request::BeginPortableSignIn => RequestKind::BeginPortableSignIn,
+            Request::FinishPortableSignIn(_) => RequestKind::FinishPortableSignIn,
+            Request::RedeemPortableInvite(_) => RequestKind::RedeemPortableInvite,
+            Request::IdentityRecord { .. } => RequestKind::IdentityRecord,
+            Request::IdentityRecordByHandle { .. } => RequestKind::IdentityRecordByHandle,
+            Request::OfferPairing(_) => RequestKind::OfferPairing,
+            Request::FetchPairing { .. } => RequestKind::FetchPairing,
+            Request::AnswerPairing { .. } => RequestKind::AnswerPairing,
+            Request::CollectPairing { .. } => RequestKind::CollectPairing,
+            Request::Libraries => RequestKind::Libraries,
+            Request::Items { .. } => RequestKind::Items,
+            Request::ItemFilterValues { .. } => RequestKind::ItemFilterValues,
+            Request::Item { .. } => RequestKind::Item,
+            Request::NextEpisode { .. } => RequestKind::NextEpisode,
+            Request::ShowNext { .. } => RequestKind::ShowNext,
+            Request::EpisodeOrder { .. } => RequestKind::EpisodeOrder,
+            Request::ShowEpisodes { .. } => RequestKind::ShowEpisodes,
+            Request::SetEpisodeOrder { .. } => RequestKind::SetEpisodeOrder,
+            Request::Search(_) => RequestKind::Search,
+            Request::PersonItems { .. } => RequestKind::PersonItems,
+            Request::Tracks { .. } => RequestKind::Tracks,
+            Request::WhoAmI => RequestKind::WhoAmI,
+            Request::Logout => RequestKind::Logout,
+            Request::ListSessions => RequestKind::ListSessions,
+            Request::PlaybackPlan { .. } => RequestKind::PlaybackPlan,
+            Request::StartPlayback { .. } => RequestKind::StartPlayback,
+            Request::StopPlayback { .. } => RequestKind::StopPlayback,
+            Request::PlaybackRevision { .. } => RequestKind::PlaybackRevision,
+            Request::SeekPlayback { .. } => RequestKind::SeekPlayback,
+            Request::SetPin { .. } => RequestKind::SetPin,
+            Request::ClearPin { .. } => RequestKind::ClearPin,
+            Request::UnlockProfile { .. } => RequestKind::UnlockProfile,
+            Request::ListDevices => RequestKind::ListDevices,
+            Request::BeginPasskeyRegistration => RequestKind::BeginPasskeyRegistration,
+            Request::FinishPasskeyRegistration(_) => RequestKind::FinishPasskeyRegistration,
+            Request::ListPasskeys => RequestKind::ListPasskeys,
+            Request::RenamePasskey { .. } => RequestKind::RenamePasskey,
+            Request::RemovePasskey { .. } => RequestKind::RemovePasskey,
+            Request::ConfirmPassword(_) => RequestKind::ConfirmPassword,
+            Request::ChangePassword(_) => RequestKind::ChangePassword,
+            Request::BeginConfirmPasskey => RequestKind::BeginConfirmPasskey,
+            Request::FinishConfirmPasskey(_) => RequestKind::FinishConfirmPasskey,
+            Request::GetPlexLink => RequestKind::GetPlexLink,
+            Request::SetPinRequired { .. } => RequestKind::SetPinRequired,
+            Request::LookupDeviceSignIn { .. } => RequestKind::LookupDeviceSignIn,
+            Request::ApproveDeviceSignIn { .. } => RequestKind::ApproveDeviceSignIn,
+            Request::SetDeviceTrust { .. } => RequestKind::SetDeviceTrust,
+            Request::ForgetDevice { .. } => RequestKind::ForgetDevice,
+            Request::DenyDeviceSignIn { .. } => RequestKind::DenyDeviceSignIn,
+            Request::ChangeSubtitle { .. } => RequestKind::ChangeSubtitle,
+            Request::ChangeAudio { .. } => RequestKind::ChangeAudio,
+            Request::ChangeQuality { .. } => RequestKind::ChangeQuality,
+            Request::GetManifest { .. } => RequestKind::GetManifest,
+            Request::ReadSubtitle { .. } => RequestKind::ReadSubtitle,
+            Request::ReadSubtitleSegment { .. } => RequestKind::ReadSubtitleSegment,
+            Request::GetPreviews { .. } => RequestKind::GetPreviews,
+            Request::UpdatePlaybackProgress { .. } => RequestKind::UpdatePlaybackProgress,
+            Request::UpdateWatchProgress { .. } => RequestKind::UpdateWatchProgress,
+            Request::SavePosition { .. } => RequestKind::SavePosition,
+            Request::MarkWatched { .. } => RequestKind::MarkWatched,
+            Request::MarkUnwatched { .. } => RequestKind::MarkUnwatched,
+            Request::HideFromContinueWatching { .. } => RequestKind::HideFromContinueWatching,
+            Request::UnhideFromContinueWatching { .. } => RequestKind::UnhideFromContinueWatching,
+            Request::HideShowFromNextUp { .. } => RequestKind::HideShowFromNextUp,
+            Request::UnhideShowFromNextUp { .. } => RequestKind::UnhideShowFromNextUp,
+            Request::BlockShowFromNextUp { .. } => RequestKind::BlockShowFromNextUp,
+            Request::UnblockShowFromNextUp { .. } => RequestKind::UnblockShowFromNextUp,
+            Request::ShowsBlockedFromNextUp => RequestKind::ShowsBlockedFromNextUp,
+            Request::Home => RequestKind::Home,
+            Request::GetTrackPreferences => RequestKind::GetTrackPreferences,
+            Request::SetTrackPreferences { .. } => RequestKind::SetTrackPreferences,
+            Request::SetTrackOverride { .. } => RequestKind::SetTrackOverride,
+            Request::ClearTrackOverride { .. } => RequestKind::ClearTrackOverride,
+            Request::TieBegin => RequestKind::TieBegin,
+            Request::TieFinish { .. } => RequestKind::TieFinish,
+            Request::Untie { .. } => RequestKind::Untie,
+            Request::CreateInvite(_) => RequestKind::CreateInvite,
+            Request::ListInvites => RequestKind::ListInvites,
+            Request::RevokeInvite { .. } => RequestKind::RevokeInvite,
+            Request::HttpPlaybackUrl { .. } => RequestKind::HttpPlaybackUrl,
+            Request::PairServer(_) => RequestKind::PairServer,
+            Request::ShareLibraries(_) => RequestKind::ShareLibraries,
+            Request::SetServerRow { .. } => RequestKind::SetServerRow,
+            Request::RedeemPlayToken(_) => RequestKind::RedeemPlayToken,
+            Request::RemoteHints { .. } => RequestKind::RemoteHints,
+            Request::RemoteGrant { .. } => RequestKind::RemoteGrant,
+            Request::SetPlayFrom { .. } => RequestKind::SetPlayFrom,
+            Request::LeaveServer => RequestKind::LeaveServer,
+            Request::ListPlaylists => RequestKind::ListPlaylists,
+            Request::GetPlaylist { .. } => RequestKind::GetPlaylist,
+            Request::CreatePlaylist { .. } => RequestKind::CreatePlaylist,
+            Request::UpdatePlaylist { .. } => RequestKind::UpdatePlaylist,
+            Request::EditPlaylist { .. } => RequestKind::EditPlaylist,
+            Request::DeletePlaylist { .. } => RequestKind::DeletePlaylist,
+            Request::PinPlaylist { .. } => RequestKind::PinPlaylist,
+            Request::UnpinPlaylist { .. } => RequestKind::UnpinPlaylist,
+            Request::PlayPlaylist { .. } => RequestKind::PlayPlaylist,
+            Request::NextInPlaylist { .. } => RequestKind::NextInPlaylist,
+            Request::UpcomingInPlaylist { .. } => RequestKind::UpcomingInPlaylist,
+            Request::SetPlaylistSettings { .. } => RequestKind::SetPlaylistSettings,
+            Request::ImportPlexPlaylists { .. } => RequestKind::ImportPlexPlaylists,
+            Request::DismissPinNotes => RequestKind::DismissPinNotes,
+            Request::Like { .. } => RequestKind::Like,
+            Request::Unlike { .. } => RequestKind::Unlike,
+            Request::ListShareCandidates { .. } => RequestKind::ListShareCandidates,
+            Request::RecentlyPlayed { .. } => RequestKind::RecentlyPlayed,
+            Request::RemovePlaylistArt { .. } => RequestKind::RemovePlaylistArt,
+            Request::SyncSubtitle { .. } => RequestKind::SyncSubtitle,
+            Request::UseOriginalSubtitleTiming { .. } => RequestKind::UseOriginalSubtitleTiming,
+            Request::SetSubtitleOffset { .. } => RequestKind::SetSubtitleOffset,
+            Request::SearchSubtitles { .. } => RequestKind::SearchSubtitles,
+            Request::DownloadSubtitle { .. } => RequestKind::DownloadSubtitle,
+            Request::RemoveSubtitleDownload { .. } => RequestKind::RemoveSubtitleDownload,
+            Request::DownloadOptions { .. } => RequestKind::DownloadOptions,
+            Request::PrepareDownload { .. } => RequestKind::PrepareDownload,
+            Request::DownloadStatus { .. } => RequestKind::DownloadStatus,
+            Request::CancelDownload { .. } => RequestKind::CancelDownload,
+            Request::SyncOfflineWatch { .. } => RequestKind::SyncOfflineWatch,
+            Request::MusicDownloadChanges { .. } => RequestKind::MusicDownloadChanges,
+            Request::SyncOfflinePlays { .. } => RequestKind::SyncOfflinePlays,
+            Request::DownloadAddonOptions { .. } => RequestKind::DownloadAddonOptions,
+            Request::ReadTrackSubtitle { .. } => RequestKind::ReadTrackSubtitle,
+            Request::PrepareAudioAddon { .. } => RequestKind::PrepareAudioAddon,
+            Request::SendDiagnostics { .. } => RequestKind::SendDiagnostics,
+            Request::OfferDeviceSignIn { .. } => RequestKind::OfferDeviceSignIn,
+            Request::RecentlyPlayedRow { .. } => RequestKind::RecentlyPlayedRow,
+            Request::RecentlyPlayedPreferences => RequestKind::RecentlyPlayedPreferences,
+            Request::SetRecentlyPlayedPreferences { .. } => {
+                RequestKind::SetRecentlyPlayedPreferences
+            }
+            Request::FlushCatalog { .. } => RequestKind::FlushCatalog,
+            Request::Unknown => RequestKind::Unknown,
+        }
+    }
+}
+
 impl Request {
     /// Served without a session.
     pub fn is_pre_auth(&self) -> bool {
-        matches!(
-            self,
+        // Every request named, so a new one is placed on purpose.
+        match self {
             Request::Hello(_)
-                | Request::AuthMethods
-                | Request::LoginPassword(_)
-                | Request::Ping
-                | Request::BeginDeviceSignIn { .. }
-                | Request::AwaitDeviceSignIn { .. }
-                | Request::BeginPasskeySignIn { .. }
-                | Request::FinishPasskeySignIn { .. }
-                | Request::TrustedProfiles
-                | Request::ResumeProfile { .. }
-                | Request::RedeemInvite(_)
-                | Request::BeginInvitePasskey(_)
-                | Request::RedeemInviteWithPasskey(_)
-                | Request::LookupInvite(_)
-                | Request::BeginPortableSignIn
-                | Request::FinishPortableSignIn(_)
-                | Request::RedeemPortableInvite(_)
-                | Request::IdentityRecord { .. }
-                | Request::IdentityRecordByHandle { .. }
-                | Request::OfferPairing(_)
-                | Request::FetchPairing { .. }
-                | Request::AnswerPairing { .. }
-                | Request::CollectPairing { .. }
-                | Request::RedeemPlayToken(_)
-        )
+            | Request::AuthMethods
+            | Request::LoginPassword(_)
+            | Request::Ping
+            | Request::BeginDeviceSignIn { .. }
+            | Request::AwaitDeviceSignIn { .. }
+            | Request::BeginPasskeySignIn { .. }
+            | Request::FinishPasskeySignIn { .. }
+            | Request::TrustedProfiles
+            | Request::ResumeProfile { .. }
+            | Request::RedeemInvite(_)
+            | Request::BeginInvitePasskey(_)
+            | Request::RedeemInviteWithPasskey(_)
+            | Request::LookupInvite(_)
+            | Request::BeginPortableSignIn
+            | Request::FinishPortableSignIn(_)
+            | Request::RedeemPortableInvite(_)
+            | Request::IdentityRecord { .. }
+            | Request::IdentityRecordByHandle { .. }
+            | Request::OfferPairing(_)
+            | Request::FetchPairing { .. }
+            | Request::AnswerPairing { .. }
+            | Request::CollectPairing { .. }
+            | Request::RedeemPlayToken(_) => true,
+            Request::ActivateProfile
+            | Request::PlaybackProgressSequence { .. }
+            | Request::Libraries
+            | Request::Items { .. }
+            | Request::ItemFilterValues { .. }
+            | Request::Item { .. }
+            | Request::NextEpisode { .. }
+            | Request::ShowNext { .. }
+            | Request::EpisodeOrder { .. }
+            | Request::ShowEpisodes { .. }
+            | Request::SetEpisodeOrder { .. }
+            | Request::Search(_)
+            | Request::PersonItems { .. }
+            | Request::Tracks { .. }
+            | Request::WhoAmI
+            | Request::Logout
+            | Request::ListSessions
+            | Request::PlaybackPlan { .. }
+            | Request::StartPlayback { .. }
+            | Request::StopPlayback { .. }
+            | Request::PlaybackRevision { .. }
+            | Request::SeekPlayback { .. }
+            | Request::SetPin { .. }
+            | Request::ClearPin { .. }
+            | Request::UnlockProfile { .. }
+            | Request::ListDevices
+            | Request::BeginPasskeyRegistration
+            | Request::FinishPasskeyRegistration(_)
+            | Request::ListPasskeys
+            | Request::RenamePasskey { .. }
+            | Request::RemovePasskey { .. }
+            | Request::ConfirmPassword(_)
+            | Request::ChangePassword(_)
+            | Request::BeginConfirmPasskey
+            | Request::FinishConfirmPasskey(_)
+            | Request::GetPlexLink
+            | Request::SetPinRequired { .. }
+            | Request::LookupDeviceSignIn { .. }
+            | Request::ApproveDeviceSignIn { .. }
+            | Request::SetDeviceTrust { .. }
+            | Request::ForgetDevice { .. }
+            | Request::DenyDeviceSignIn { .. }
+            | Request::ChangeSubtitle { .. }
+            | Request::ChangeAudio { .. }
+            | Request::ChangeQuality { .. }
+            | Request::GetManifest { .. }
+            | Request::ReadSubtitle { .. }
+            | Request::ReadSubtitleSegment { .. }
+            | Request::GetPreviews { .. }
+            | Request::UpdatePlaybackProgress { .. }
+            | Request::UpdateWatchProgress { .. }
+            | Request::SavePosition { .. }
+            | Request::MarkWatched { .. }
+            | Request::MarkUnwatched { .. }
+            | Request::HideFromContinueWatching { .. }
+            | Request::UnhideFromContinueWatching { .. }
+            | Request::HideShowFromNextUp { .. }
+            | Request::UnhideShowFromNextUp { .. }
+            | Request::BlockShowFromNextUp { .. }
+            | Request::UnblockShowFromNextUp { .. }
+            | Request::ShowsBlockedFromNextUp
+            | Request::Home
+            | Request::GetTrackPreferences
+            | Request::SetTrackPreferences { .. }
+            | Request::SetTrackOverride { .. }
+            | Request::ClearTrackOverride { .. }
+            | Request::TieBegin
+            | Request::TieFinish { .. }
+            | Request::Untie { .. }
+            | Request::CreateInvite(_)
+            | Request::ListInvites
+            | Request::RevokeInvite { .. }
+            | Request::HttpPlaybackUrl { .. }
+            | Request::PairServer(_)
+            | Request::ShareLibraries(_)
+            | Request::SetServerRow { .. }
+            | Request::RemoteHints { .. }
+            | Request::RemoteGrant { .. }
+            | Request::SetPlayFrom { .. }
+            | Request::LeaveServer
+            | Request::ListPlaylists
+            | Request::GetPlaylist { .. }
+            | Request::CreatePlaylist { .. }
+            | Request::UpdatePlaylist { .. }
+            | Request::EditPlaylist { .. }
+            | Request::DeletePlaylist { .. }
+            | Request::PinPlaylist { .. }
+            | Request::UnpinPlaylist { .. }
+            | Request::PlayPlaylist { .. }
+            | Request::NextInPlaylist { .. }
+            | Request::UpcomingInPlaylist { .. }
+            | Request::SetPlaylistSettings { .. }
+            | Request::ImportPlexPlaylists { .. }
+            | Request::DismissPinNotes
+            | Request::Like { .. }
+            | Request::Unlike { .. }
+            | Request::ListShareCandidates { .. }
+            | Request::RecentlyPlayed { .. }
+            | Request::RemovePlaylistArt { .. }
+            | Request::SyncSubtitle { .. }
+            | Request::UseOriginalSubtitleTiming { .. }
+            | Request::SetSubtitleOffset { .. }
+            | Request::SearchSubtitles { .. }
+            | Request::DownloadSubtitle { .. }
+            | Request::RemoveSubtitleDownload { .. }
+            | Request::DownloadOptions { .. }
+            | Request::PrepareDownload { .. }
+            | Request::DownloadStatus { .. }
+            | Request::CancelDownload { .. }
+            | Request::SyncOfflineWatch { .. }
+            | Request::MusicDownloadChanges { .. }
+            | Request::SyncOfflinePlays { .. }
+            | Request::DownloadAddonOptions { .. }
+            | Request::ReadTrackSubtitle { .. }
+            | Request::PrepareAudioAddon { .. }
+            | Request::SendDiagnostics { .. }
+            | Request::OfferDeviceSignIn { .. }
+            | Request::RecentlyPlayedRow { .. }
+            | Request::RecentlyPlayedPreferences
+            | Request::SetRecentlyPlayedPreferences { .. }
+            | Request::FlushCatalog { .. }
+            | Request::Unknown => false,
+        }
     }
 
     /// The feature it belongs to, if any: the server answers it only on a

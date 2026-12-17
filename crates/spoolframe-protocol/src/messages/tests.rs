@@ -188,10 +188,10 @@ fn hello() -> Hello {
     }
 }
 
-#[test]
-fn every_request_round_trips() {
+/// Requests of every kind, some of a kind several times.
+fn requests() -> Vec<Request> {
     let id = MediaId::new(Namespace::Plex, MediaKind::Movie, "1").unwrap();
-    for request in [
+    vec![
         Request::GetPreviews { id: id.clone() },
         Request::Hello(hello()),
         Request::AuthMethods,
@@ -452,7 +452,29 @@ fn every_request_round_trips() {
         Request::CollectPairing {
             code: p7_08_offer().code,
         },
-    ] {
+    ]
+}
+
+/// Each request's kind is its variant's, by name, and no two variants
+/// share one.
+#[test]
+fn every_request_has_its_own_kind() {
+    let mut kinds = std::collections::HashMap::new();
+    for request in requests() {
+        let variant: String = format!("{request:?}")
+            .chars()
+            .take_while(char::is_ascii_alphanumeric)
+            .collect();
+        let kind = request.kind();
+        assert_eq!(format!("{kind:?}"), variant);
+        let named = kinds.entry(kind).or_insert_with(|| variant.clone());
+        assert_eq!(*named, variant, "two variants of one kind");
+    }
+}
+
+#[test]
+fn every_request_round_trips() {
+    for request in requests() {
         round_trip(RequestEnvelope {
             session: Some(SessionId("s".into())),
             request,

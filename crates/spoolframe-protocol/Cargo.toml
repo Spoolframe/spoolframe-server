@@ -16,6 +16,10 @@ soft-key = ["spoolframe-protocol-types/soft-key"]
 # UniFFI's traits on the public types an app sees, for
 # spoolframe-client-ffi. Off by default: the server never builds UniFFI.
 uniffi = ["dep:uniffi", "spoolframe-types/uniffi", "spoolframe-protocol-types/uniffi"]
+# `RequestKind` and `Request::kind`: an exhaustive enum of the requests,
+# which gains a variant with every request added, in a patch release
+# too. Outside semver: for the server's own crates only, never an app's.
+unstable-request-kind = []
 
 [dependencies]
 # The invite holder's token for the server's relay.
@@ -37,5 +41,7 @@ uniffi = { workspace = true, optional = true }
 url = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
+# Its own tests check `RequestKind` too.
+spoolframe-protocol = { path = ".", features = ["unstable-request-kind"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }
