@@ -529,7 +529,7 @@ struct State {
     playback: Playback,
     selection: Option<Selection>,
     options: PlaybackOptions,
-    pending: Option<Place>,
+    pending: Option<Pending>,
     /// When a report was last sent: a report waits its turn from then
     /// ([`ManagedPlayback::report_position`]).
     reported: Option<Instant>,
@@ -580,11 +580,15 @@ struct State {
     /// until the player plays, a read or a control resumes it, or it is
     /// started again ([`ManagedPlayback::set_state`]).
     server_ended: bool,
-    /// The position last saved by item, on a playback the server ended
-    /// (a paused one's keep-alive, or the last report of a `finish` or
-    /// `close`): the same one is not saved again, and counts as saved at
-    /// the end. Cleared when the playback is started again.
-    saved_by_item: Option<Duration>,
+    /// The place last saved by item: on a playback the server ended (a
+    /// paused one's keep-alive, or the last report of a `finish` or
+    /// `close`), or where a playback whose end saves by item paused
+    /// ([`ManagedPlayback::save_pause_locked`]). The same visit is not
+    /// saved again, and counts as saved at the end, a paused player's
+    /// jitter off it too. A visit, not a position: the player back at a
+    /// position it was saved at, after it moved on, is somewhere new, and
+    /// saved again. Cleared when the playback is started again.
+    saved_by_item: Option<Place>,
     /// `position`, and since when the player has been there: set with it
     /// ([`State::set_position`]). What a save by item is aged by.
     place: Option<Place>,
@@ -603,6 +607,15 @@ struct State {
     player: Option<PlayerState>,
     /// When the server last heard from this playback: a read or a report.
     contact: Instant,
+    /// When the user's own server last took a report or a save of this
+    /// playback, or one was last tried while paused: what a paired
+    /// server's film played from there keeps its play there open by
+    /// ([`ManagedPlayback::keep_home`]).
+    home_heard: Instant,
+    /// The last of [`ManagedPlayback::keep_home`]'s saves failed: the app
+    /// was told of the first, and is not told again each minute until one
+    /// goes through.
+    home_failing: bool,
     /// When bytes were last read of it.
     read_at: Instant,
     /// Since when it has played without a pause or a restart: the
@@ -632,7 +645,30 @@ impl State {
     /// Whether where the player was is saved by item already
     /// ([`State::saved_by_item`]).
     fn position_saved(&self) -> bool {
-        self.position.is_some() && self.saved_by_item == self.position
+        self.place.is_some_and(|place| self.visit_saved(&place))
+    }
+    /// Whether `place`'s visit is the one saved by item last.
+    fn visit_saved(&self, place: &Place) -> bool {
+        self.saved_by_item
+            .is_some_and(|saved| saved.same_visit(place))
+    }
+    /// Where the player is at `position` ([`State::place_of`]), to send,
+    /// marked paused if the player is.
+    fn pending_at(&self, position: Duration) -> Pending {
+        Pending {
+            place: self.place_of(position),
+            paused: self.paused(),
+        }
+    }
+    /// Where the player is now, to send.
+    fn queue_here(&mut self) {
+        self.pending = self.position.map(|at| self.pending_at(at));
+    }
+    /// A place went home (or was tried): the next report waits its turn
+    /// from now.
+    fn took_turn(&mut self) {
+        self.reported = Some(Instant::now());
+        self.report_now = false;
     }
     /// Where the player was and since when, for a backend's end to save
     /// ([`PlaybackBackend::end`]): `None` when it is saved by item
@@ -656,17 +692,25 @@ impl State {
             self.place = Some(place);
         }
     }
-    /// A paused player says it is at `position` again: within
-    /// [`ManagedPlayback::BACKWARDS`] of where it paused, it is the same
-    /// place, there since the pause.
-    fn stay(&mut self, position: Duration) {
+    /// A paused player says it is at `place` again (a tick, or a
+    /// `finish`'s last word): within [`ManagedPlayback::BACKWARDS`] of
+    /// where it paused, it is the same place, there since the pause.
+    fn stay(&mut self, place: Place) {
         match self.place {
-            Some(was) if was.position.abs_diff(position) < ManagedPlayback::BACKWARDS => {
-                self.position = Some(position);
-                self.place = Some(was.at(position));
+            Some(was) if was.position.abs_diff(place.position) < ManagedPlayback::BACKWARDS => {
+                self.position = Some(place.position);
+                self.place = Some(was.at(place.position));
             }
-            _ => self.set_position(position),
+            _ => self.arrive(place),
         }
+    }
+    /// Whether the app's player last said it is paused.
+    fn paused(&self) -> bool {
+        matches!(self.player, Some(crate::PlayerState::Paused { .. }))
+    }
+    /// Whether the app's player last said it plays.
+    fn plays(&self) -> bool {
+        matches!(self.player, Some(crate::PlayerState::Playing { .. }))
     }
     /// `position`, and since when the player was there: now, for one that
     /// is not where the player last was.
@@ -957,7 +1001,13 @@ pub struct Place {
     position: Duration,
     since: Instant,
     wall: std::time::SystemTime,
+    /// Which arrival this is: each [`Place::now`] is a new one, and the
+    /// same place said a little differently ([`Place::at`]) keeps it.
+    visit: u64,
 }
+
+/// The arrivals made so far ([`Place::visit`]).
+static VISITS: AtomicU64 = AtomicU64::new(0);
 
 impl Place {
     /// The player is at `position` as of now.
@@ -966,6 +1016,7 @@ impl Place {
             position,
             since: Instant::now(),
             wall: std::time::SystemTime::now(),
+            visit: VISITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
     pub fn position(&self) -> Duration {
@@ -984,6 +1035,21 @@ impl Place {
     fn at(self, position: Duration) -> Self {
         Self { position, ..self }
     }
+    /// Whether `other` is this arrival, said at this position or a
+    /// paused player's jitter off it.
+    fn same_visit(&self, other: &Self) -> bool {
+        self.visit == other.visit
+    }
+}
+
+/// A place still to send, and whether the player was paused when it was
+/// taken: a paused place on a playback whose end saves by item goes home
+/// by item, with its age, whichever call sends it
+/// ([`ManagedPlayback::flush_locked`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Pending {
+    place: Place,
+    paused: bool,
 }
 
 /// What [`PlaybackBackend::end`] did.
@@ -1156,6 +1222,8 @@ impl ManagedPlayback {
                 share: None,
                 player: None,
                 contact: Instant::now(),
+                home_heard: Instant::now(),
+                home_failing: false,
                 read_at: Instant::now(),
                 playing_since: None,
                 keepalive_needed: true,
@@ -1387,8 +1455,14 @@ impl ManagedPlayback {
         {
             state.report_now = true;
         }
-        state.set_position(position);
-        state.pending = state.place;
+        // A paused player's jitter is where it paused, and as old: it
+        // is not written over what was watched since elsewhere (FD-110).
+        if state.paused() {
+            state.stay(Place::now(position));
+        } else {
+            state.set_position(position);
+        }
+        state.queue_here();
         state.moved += 1;
         self.0.notify.notify_one();
         Ok(())
@@ -1424,7 +1498,7 @@ impl ManagedPlayback {
             return self.save_paused_locked().await;
         }
         match self.flush_locked().await {
-            Err(SdkError::PlaybackExpired) if !self.player_plays() => {
+            Err(SdkError::PlaybackExpired) if !self.0.state.lock().plays() => {
                 tracing::debug!("the server ended the paused playback; not started for its report");
                 self.0.state.lock().server_ended = true;
                 self.save_paused_locked().await
@@ -1438,71 +1512,192 @@ impl ManagedPlayback {
             answer => answer,
         }
     }
-    /// Whether the app's player says it plays.
-    fn player_plays(&self) -> bool {
-        matches!(
-            self.0.state.lock().player,
-            Some(crate::PlayerState::Playing { .. })
-        )
-    }
     /// Whether the server ended the playback under a player that does not
     /// play: what it reports is saved by item.
     fn paused_on_ended(&self) -> bool {
         let state = self.0.state.lock();
-        state.server_ended && !matches!(state.player, Some(crate::PlayerState::Playing { .. }))
+        state.server_ended && !state.plays()
     }
-    /// The pending position of a player that does not play, on a playback
-    /// the server ended: saved by item, once for each place. A server that
+    /// The pending place of a player that does not play, on a playback
+    /// the server ended: saved by item, once for each visit. A server that
     /// cannot save it so has it dropped: the player's play resumes the
     /// playback, which takes the position then.
     async fn save_paused_locked(&self) -> Result<(), SdkError> {
         let (pending, saved) = {
-            let state = self.0.state.lock();
-            (state.pending, state.saved_by_item)
+            let mut state = self.0.state.lock();
+            state.took_turn();
+            let pending = state.pending;
+            (
+                pending,
+                pending.is_some_and(|at| state.visit_saved(&at.place)),
+            )
         };
         let Some(at) = pending else {
             return Ok(());
         };
-        let done = saved == Some(at.position()) || self.save_pending_locked().await?;
-        let mut state = self.0.state.lock();
-        if done {
-            state.saved_by_item = Some(at.position());
+        if !saved {
+            self.save_pending_locked().await?;
         }
+        let mut state = self.0.state.lock();
         if state.pending == Some(at) {
             state.pending = None;
         }
         Ok(())
     }
+    /// Sends the pending place: a report on the playback, or, for one
+    /// taken while the player was paused on a playback whose end saves by
+    /// item, a save by item ([`Self::save_pause_locked`]), whichever call
+    /// sends it (a report's turn, a seek's or a track change's flush, a
+    /// keep-alive).
     async fn flush_locked(&self) -> Result<(), SdkError> {
-        let report = {
+        let taken = {
             let mut state = self.0.state.lock();
-            state
-                .pending
-                .take()
-                .map(|p| (state.playback.handle.clone(), p))
+            let handle = state.playback.handle.clone();
+            state.pending.take().map(|pending| (handle, pending))
         };
-        let Some((handle, place)) = report else {
+        let Some((handle, pending)) = taken else {
             return Ok(());
         };
+        if pending.paused && self.0.backend.end_saves(&handle) {
+            return self.save_pause_locked(&handle, pending).await;
+        }
+        self.report_locked(&handle, pending).await
+    }
+    /// `pending`, reported on `handle`.
+    async fn report_locked(
+        &self,
+        handle: &PlaybackHandle,
+        pending: Pending,
+    ) -> Result<(), SdkError> {
         // On the try, not on success: one refused (RateLimited) waits
         // its turn too.
+        self.0.state.lock().took_turn();
+        if let Err(error) = self
+            .0
+            .backend
+            .progress(handle, pending.place.position())
+            .await
         {
-            let mut state = self.0.state.lock();
-            state.reported = Some(Instant::now());
-            state.report_now = false;
-        }
-        if let Err(error) = self.0.backend.progress(&handle, place.position()).await {
-            self.latch(&handle, &error);
-            let mut state = self.0.state.lock();
-            // As it was, with when the player got there.
-            if !state.closed && state.pending.is_none() {
-                state.pending = Some(place);
-            }
+            self.latch(handle, &error);
+            self.restore(pending);
             return Err(error);
         }
         let mut state = self.0.state.lock();
         state.contact = Instant::now();
+        state.home_heard = state.contact;
         Ok(())
+    }
+    /// The player stays paused on a playback whose end saves by item: its
+    /// place, saved home again with its age, a [`Self::KEEP_ALIVE`] after
+    /// home last heard of it ([`State::home_heard`]). The user's own server
+    /// keeps the play of a paired server's item played from there open
+    /// only while that item's reports or saves come, and closes it after
+    /// 30 minutes without (its idle sweep): a longer pause split one
+    /// viewing into two plays (FD-110). One write a minute, which home
+    /// tells the person's other devices of; none while the player plays,
+    /// whose reports keep the play open, and none once it is finished.
+    /// The age keeps it from being written over a newer place from another
+    /// device. Uncapped, by design: a play paused for hours stays one play.
+    ///
+    /// `place` is the tick's; under the control lock the player is checked
+    /// to be there still, paused (a play or a seek since has its own word).
+    /// A save that fails is tried at the next minute. While home is away
+    /// only the first failure goes to [`Self::errors`] (and is logged as a
+    /// warning); the rest are logged at debug, and the first save that
+    /// goes through after them is logged, which arms the next failure's
+    /// report again.
+    pub(super) async fn keep_home(&self, place: Place) {
+        let _control = self.0.control.lock().await;
+        let place = {
+            let state = self.0.state.lock();
+            if state.finishing || state.closed || state.ended.is_some() || !state.paused() {
+                return;
+            }
+            match state.place {
+                Some(now) if now.same_visit(&place) => now,
+                _ => return,
+            }
+        };
+        let saved = self.save_by_item_locked(place).await;
+        let mut state = self.0.state.lock();
+        match saved {
+            Ok(_) => {
+                if state
+                    .pending
+                    .is_some_and(|pending| pending.place.same_visit(&place))
+                {
+                    state.pending = None;
+                }
+                if std::mem::replace(&mut state.home_failing, false) {
+                    tracing::info!("a paused playback's place is saved home again");
+                }
+            }
+            Err(error) if std::mem::replace(&mut state.home_failing, true) => {
+                tracing::debug!(%error, "a paused playback's place is still not saved home");
+            }
+            Err(error) => {
+                drop(state);
+                tracing::warn!(%error, "a paused playback's place was not saved home again; tried each minute");
+                let _ = self.0.errors.send(error);
+            }
+        }
+    }
+    /// `pending` was not sent: it is again, as it was, with when the
+    /// player got there, unless a newer place took its turn meanwhile.
+    fn restore(&self, pending: Pending) {
+        let mut state = self.0.state.lock();
+        if !state.closed && state.pending.is_none() {
+            state.pending = Some(pending);
+        }
+    }
+    /// A paused place of a playback whose end saves by item
+    /// ([`PlaybackBackend::end_saves`]: a paired server's film or episode
+    /// played from there, on a home that saves by item): saved home by
+    /// item, with its age, rather than reported. Home's throttle holds a
+    /// report that comes soon after the last one it wrote until a stop,
+    /// which home never sees of a direct play, so until the end's save it
+    /// showed an older place (FD-110: an Android TV paused at 414.7 s, its
+    /// app read home for the next screen as it finished the playback, and
+    /// resumed 8.5 s early). Nor is a paused place ever a plain report:
+    /// home would write it as now, over what was watched since on another
+    /// device. The same visit is saved once.
+    ///
+    /// A save that fails leaves the place pending, logged: it is tried
+    /// again at the reporter's next turn (once, [`Self::PROGRESS_EVERY`]
+    /// after), at any flush (a report, a control), each
+    /// [`Self::KEEP_ALIVE`] while the player stays paused (with or without
+    /// a keep-alive to carry it), and by the end.
+    /// A refusal for good does not end a playback the paired server still
+    /// plays. A backend that cannot save by item is sent the place as a
+    /// report, as before.
+    async fn save_pause_locked(
+        &self,
+        handle: &PlaybackHandle,
+        pending: Pending,
+    ) -> Result<(), SdkError> {
+        let place = pending.place;
+        {
+            let mut state = self.0.state.lock();
+            state.took_turn();
+            if state.visit_saved(&place) {
+                return Ok(());
+            }
+        }
+        match self.save_by_item_locked(place).await {
+            Ok(true) => Ok(()),
+            Ok(false) => self.report_locked(handle, pending).await,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    position_ms = u64::try_from(place.position().as_millis()).unwrap_or(u64::MAX),
+                    "a paused playback's place was not saved home; tried again later"
+                );
+                if self.0.state.lock().ended.is_none() {
+                    self.restore(pending);
+                }
+                Err(error)
+            }
+        }
     }
     fn live(&self) -> Result<Playback, SdkError> {
         self.live_opened().map(|(playback, _)| playback)
@@ -2258,7 +2453,7 @@ impl ManagedPlayback {
             // The new playback learns where the viewer is (Continue
             // watching) before the player reports again.
             if state.pending.is_none() && state.position.is_some() {
-                state.pending = state.position.map(|at| state.place_of(at));
+                state.queue_here();
                 state.report_now = true;
                 self.0.notify.notify_one();
             }
@@ -2322,7 +2517,16 @@ impl ManagedPlayback {
                 return Err(error);
             }
         }
-        self.0.state.lock().set_position(position);
+        let mut state = self.0.state.lock();
+        state.set_position(position);
+        // Sought while paused: no tick of the player says so, and the
+        // place goes at once, as a pause's does (FD-110).
+        if state.paused() {
+            state.queue_here();
+            state.report_now = true;
+            self.0.notify.notify_one();
+        }
+        drop(state);
         Ok(self.snapshot())
     }
     pub async fn change_subtitle(
@@ -2695,8 +2899,14 @@ impl ManagedPlayback {
                 return Ok(());
             }
             if let Some(place) = position {
-                state.arrive(place);
-                state.pending = state.place;
+                // A paused player's last word, a few frames off where it
+                // paused, is where it paused, and as old.
+                if state.paused() {
+                    state.stay(place);
+                } else {
+                    state.arrive(place);
+                }
+                state.queue_here();
             }
         }
         // A backend whose end saves the last place takes it there, with
@@ -2752,7 +2962,7 @@ impl ManagedPlayback {
         // person watched since.
         let owed_position = match &progress {
             Err(error) if !retry && error.is_transport() && self.0.backend.route().is_none() => {
-                state.pending.map(|place| place.position())
+                state.pending.map(|pending| pending.place.position())
             }
             _ => None,
         };
@@ -2819,37 +3029,47 @@ impl ManagedPlayback {
     /// saved (or nothing was pending), `false` when the server cannot. One
     /// that failed stays pending.
     async fn save_pending_locked(&self) -> Result<bool, SdkError> {
-        let Some(place) = self.0.state.lock().pending else {
+        let Some(pending) = self.0.state.lock().pending else {
             return Ok(true);
         };
-        let position = place.position();
+        let saved = self.save_by_item_locked(pending.place).await;
+        if matches!(saved, Ok(true)) {
+            let mut state = self.0.state.lock();
+            if state.pending == Some(pending) {
+                state.pending = None;
+            }
+        }
+        saved
+    }
+    /// Save `place` by item, with no playback
+    /// ([`PlaybackBackend::save_position`]): `true` once saved, or for a
+    /// track, which has nothing to save; `false` when the server cannot.
+    /// What was saved is what was sent ([`State::saved_by_item`]).
+    ///
+    /// Refused for good (the item is no longer the user's to see, the
+    /// session ended), a playback the server ended, or one being finished,
+    /// is over, as a resume refused so is ([`Self::restart_locked`]), and
+    /// nothing is left pending. One the paired server still plays (a pause
+    /// saved, FD-110) goes on: the refusal is the save's, not the play's.
+    async fn save_by_item_locked(&self, place: Place) -> Result<bool, SdkError> {
         // A track has no watch state, only its plays: nothing to save, and
         // nothing that ends it.
         if !matches!(self.0.item.kind(), MediaKind::Movie | MediaKind::Episode) {
-            let mut state = self.0.state.lock();
-            if state.pending == Some(place) {
-                state.pending = None;
-            }
             return Ok(true);
         }
         match self.0.backend.save_position(&self.0.item, place).await {
             Ok(()) => {
+                // The end is not given it again ([`State::unsaved_place`]).
                 let mut state = self.0.state.lock();
-                if state.pending == Some(place) {
-                    state.pending = None;
-                }
-                // The end is not given it again ([`State::unsaved_position`]).
-                state.saved_by_item = Some(position);
+                state.saved_by_item = Some(place);
+                state.home_heard = Instant::now();
                 Ok(true)
             }
             Err(SdkError::FeatureOff { .. }) => Ok(false),
             Err(error) => {
-                // Refused for good (the item is no longer the user's to
-                // see, the session ended): over, as a resume refused so
-                // is ([`Self::restart_locked`]).
-                if ends_for_good(&error) {
+                let mut state = self.0.state.lock();
+                if ends_for_good(&error) && (state.server_ended || state.finishing) {
                     tracing::info!(%error, "the playback's position cannot be saved");
-                    let mut state = self.0.state.lock();
                     state.ended.get_or_insert(error.clone());
                     state.pending = None;
                     drop(state);
@@ -2889,10 +3109,10 @@ impl Drop for Inner {
         self.runtime.spawn(async move {
             // Not when the end saves the last place itself
             // ([`PlaybackBackend::end_saves`]).
-            if let Some(place) = pending
+            if let Some(pending) = pending
                 && !backend.end_saves(&handle)
             {
-                let _ = backend.progress(&handle, place.position()).await;
+                let _ = backend.progress(&handle, pending.place.position()).await;
             }
             let _ = backend.end(&handle, last).await;
         });
@@ -3998,6 +4218,14 @@ mod tests {
         }
     }
 
+    /// A place at `secs` still to send, taken while the player played.
+    fn pending(secs: u64) -> Pending {
+        Pending {
+            place: Place::now(Duration::from_secs(secs)),
+            paused: false,
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_playing_playback_reports_every_ten_seconds() {
         let b = Arc::new(Backend::default());
@@ -4828,8 +5056,45 @@ mod tests {
             /// Itself, held weakly: what a stop sent later reaches it by,
             /// as a session reaches its client.
             this: Mutex<Option<std::sync::Weak<Server>>>,
+            /// The item's watch row, as home keeps it: the position in
+            /// seconds and as of when. A report writes it as now; a save
+            /// by item only over a row no newer than its place (FD-107),
+            /// by the row's whole seconds, as home's store judges it.
+            row: Mutex<Option<(u64, Instant)>>,
+            /// What the rows' whole seconds count from: the playback's
+            /// opening (`opened`).
+            epoch: std::sync::OnceLock<Instant>,
+            /// Home is away: every save by item times out while set.
+            home_away: std::sync::atomic::AtomicBool,
+            /// When home took each report or save by item, and whether it
+            /// wrote it: a paired item's play there opens at a written one
+            /// and stays open while any come.
+            heard: Mutex<Vec<(Instant, bool)>>,
         }
         impl Server {
+            /// The plays home keeps of the item, as a paired item's are
+            /// (`Plays::remote_progressed`, `Plays::remote_kept`): one
+            /// opens at a report or a save written, any save keeps it
+            /// open, and the idle sweep closes it after 30 minutes with
+            /// none, so the next written one opens another.
+            fn plays(&self) -> usize {
+                let (mut plays, mut open) = (0, None::<Instant>);
+                for &(at, written) in self.heard.lock().iter() {
+                    if open.is_some_and(|last| at - last >= Duration::from_secs(30 * 60)) {
+                        open = None;
+                    }
+                    if open.is_some() || written {
+                        plays += usize::from(open.is_none());
+                        open = Some(at);
+                    }
+                }
+                plays
+            }
+            /// `at` in the whole seconds home's rows are kept in.
+            fn secs(&self, at: Instant) -> u64 {
+                at.saturating_duration_since(*self.epoch.get_or_init(Instant::now))
+                    .as_secs()
+            }
             fn expire(&self) {
                 self.live.lock().clear();
             }
@@ -4939,6 +5204,8 @@ mod tests {
                 self.reports
                     .lock()
                     .push((h.as_str().to_owned(), p.as_secs()));
+                *self.row.lock() = Some((p.as_secs(), Instant::now()));
+                self.heard.lock().push((Instant::now(), true));
                 Ok(())
             }
             async fn stop(&self, h: &PlaybackHandle) -> Result<(), SdkError> {
@@ -4986,11 +5253,21 @@ mod tests {
                     });
                 }
                 self.reached()?;
+                if self.home_away.load(SeqCst) {
+                    return Err(SdkError::TimedOut("home".into()));
+                }
                 if let Some(e) = self.fail_save.lock().take() {
                     return Err(e);
                 }
                 self.saved.lock().push(p.as_secs());
                 self.ages.lock().push(place.ago());
+                let as_of = Instant::now() - place.ago();
+                let mut row = self.row.lock();
+                let written = row.is_none_or(|(_, at)| self.secs(at) <= self.secs(as_of));
+                if written {
+                    *row = Some((p.as_secs(), as_of));
+                }
+                self.heard.lock().push((Instant::now(), written));
                 Ok(())
             }
             fn connection(&self) -> Option<crate::StateWatch> {
@@ -5094,6 +5371,8 @@ mod tests {
         }
 
         async fn opened(server: &Arc<Server>) -> ManagedPlayback {
+            // Home's rows count whole seconds from here.
+            server.epoch.get_or_init(Instant::now);
             let selection = Selection {
                 audio: Some(1),
                 subtitle: Some(2),
@@ -5311,6 +5590,400 @@ mod tests {
             assert_eq!(*s.ages.lock(), [Duration::from_secs(45)]);
         }
 
+        /// FD-110: a paused player's `finish`, a few frames off where it
+        /// paused, has not moved either: its end is as old as the pause.
+        #[tokio::test(start_paused = true)]
+        async fn a_paused_finish_s_jitter_keeps_when_the_player_got_there() {
+            let s = Arc::new(Server::default());
+            let p = opened(&s).await;
+            p.set_state(PlayerState::Paused {
+                pos: Duration::from_millis(60_000),
+            })
+            .unwrap();
+            p.flush().await.unwrap();
+            tokio::time::advance(Duration::from_secs(40)).await;
+            p.finish(Duration::from_millis(60_040)).await.unwrap();
+            assert_eq!(*s.ages.lock(), [Duration::from_secs(40)]);
+        }
+
+        /// A direct paired play on a home that saves by item: the end
+        /// saves, and so does a pause.
+        fn saving_by_item() -> Arc<Server> {
+            let s = Arc::new(Server::default());
+            s.direct.store(true, SeqCst);
+            s.end_saves.store(true, SeqCst);
+            s.saves.store(true, SeqCst);
+            s
+        }
+
+        /// FD-110: where a playback whose end saves by item pauses is
+        /// saved by item, not reported: home's throttle held the report
+        /// until a stop it never sees of a direct play, and an app that
+        /// read home as it finished the playback (the Android TV) resumed
+        /// at the report before.
+        #[tokio::test(start_paused = true)]
+        async fn a_pause_of_a_playback_whose_end_saves_is_saved_by_item() {
+            let s = saving_by_item();
+            let p = opened(&s).await;
+            p.set_state(playing(50)).unwrap();
+            p.set_state(paused(60)).unwrap();
+            p.flush().await.unwrap();
+            assert_eq!(*s.saved.lock(), [60]);
+            assert!(s.reports.lock().is_empty(), "{:?}", s.reports.lock());
+        }
+
+        /// FD-110: once the pause is saved, its keep-alive sends nothing
+        /// home: a plain report there would be written as now, over what
+        /// was watched on another device meanwhile. Its end saves nothing
+        /// more.
+        #[tokio::test(start_paused = true)]
+        async fn a_saved_pause_s_keep_alive_reports_nothing_home() {
+            let s = saving_by_item();
+            let p = opened(&s).await;
+            p.set_state(paused(60)).unwrap();
+            p.flush().await.unwrap();
+            p.keep_alive_now().await;
+            assert_eq!(*s.saved.lock(), [60]);
+            assert!(s.reports.lock().is_empty(), "{:?}", s.reports.lock());
+            p.finish(Duration::from_secs(60)).await.unwrap();
+            assert_eq!(*s.ends.lock(), [("1".to_owned(), None)]);
+        }
+
+        /// FD-110: a place saved by item is that visit: the player back
+        /// at the same position after it played on is somewhere new, and
+        /// its end saves it again.
+        #[tokio::test(start_paused = true)]
+        async fn a_position_saved_before_is_saved_again_on_a_later_visit() {
+            let s = saving_by_item();
+            let p = opened(&s).await;
+            p.set_state(paused(60)).unwrap();
+            p.flush().await.unwrap();
+            p.set_state(playing(60)).unwrap();
+            tokio::time::advance(Duration::from_secs(10)).await;
+            p.set_state(playing(70)).unwrap();
+            // Back where it paused, to the frame.
+            p.set_state(playing(60)).unwrap();
+            p.finish(Duration::from_secs(60)).await.unwrap();
+            assert_eq!(*s.ends.lock(), [("1".to_owned(), Some(60))]);
+        }
+
+        /// The player paused at `secs` on `s`'s playback while home was
+        /// away (its save by item failed), and stays paused 2 s, short of
+        /// the cadence's next tick (a playing one would send where the
+        /// player is then): the place is still to send. Home is back.
+        async fn paused_unsaved(s: &Arc<Server>, secs: u64) -> ManagedPlayback {
+            let p = opened(s).await;
+            s.home_away.store(true, SeqCst);
+            p.set_state(PlayerState::Paused {
+                pos: Duration::from_secs(secs),
+            })
+            .unwrap();
+            assert!(p.flush().await.is_err());
+            tokio::time::advance(Duration::from_secs(2)).await;
+            assert!(s.saved.lock().is_empty());
+            s.home_away.store(false, SeqCst);
+            p
+        }
+
+        /// Another device saved `secs` at home just now.
+        fn watched_elsewhere(s: &Server, secs: u64) {
+            *s.row.lock() = Some((secs, Instant::now()));
+        }
+
+        /// FD-110: a paused place still to send goes by item, with its
+        /// age, whatever sends it; a control's flush here (a subtitle
+        /// change's). As a report it would be written as now, over what
+        /// another device saved since.
+        #[tokio::test(start_paused = true)]
+        async fn a_pending_pause_drained_by_a_control_is_no_report_over_another_device() {
+            let s = saving_by_item();
+            let p = paused_unsaved(&s, 60).await;
+            watched_elsewhere(&s, 600);
+            // Its re-plan is refused (Busy): the flush before it is what
+            // this looks at.
+            let _ = p
+                .change_subtitle(None, BitmapSubtitles::Text, Duration::from_secs(60))
+                .await;
+            assert!(s.reports.lock().is_empty(), "{:?}", s.reports.lock());
+            assert_eq!(*s.saved.lock(), [60], "aged, by item");
+            assert_eq!(s.row.lock().map(|(at, _)| at), Some(600));
+        }
+
+        /// The same once the player plays again, before it reports from
+        /// there: the place was taken while paused, and goes as a pause's
+        /// does. (Its reports as it plays on are where it is now.)
+        #[tokio::test(start_paused = true)]
+        async fn a_pending_pause_sent_after_playing_again_is_no_report_over_another_device() {
+            let s = saving_by_item();
+            let p = paused_unsaved(&s, 60).await;
+            watched_elsewhere(&s, 600);
+            p.set_state(playing(60)).unwrap();
+            p.flush().await.unwrap();
+            assert!(s.reports.lock().is_empty(), "{:?}", s.reports.lock());
+            assert_eq!(s.row.lock().map(|(at, _)| at), Some(600));
+        }
+
+        /// FD-110: a pause's save refused for good (home's copy of the
+        /// item is gone for now, the home session ended) is the save's
+        /// refusal: the paired server still plays it, and it goes on.
+        #[tokio::test(start_paused = true)]
+        async fn a_pause_s_save_refused_for_good_does_not_end_the_playback() {
+            let s = saving_by_item();
+            let p = opened(&s).await;
+            *s.fail_save.lock() = Some(SdkError::NotFound("fed:movie".into()));
+            p.set_state(paused(60)).unwrap();
+            assert!(p.flush().await.is_err());
+            assert_eq!(p.set_state(playing(60)), Ok(()));
+            assert!(!p.is_closed());
+        }
+
+        /// FD-110: a pause whose save failed is tried again each
+        /// KEEP_ALIVE, also on a server that needs no keep-alive, with the
+        /// pause's age.
+        #[tokio::test(start_paused = true)]
+        async fn a_failed_pause_save_is_tried_again_at_the_next_keep_alive() {
+            let s = saving_by_item();
+            let p = paused_unsaved(&s, 60).await;
+            p.set_keepalive_needed(false);
+            // Away again for the reporter's own try, a cadence after the
+            // pause's.
+            s.home_away.store(true, SeqCst);
+            tokio::time::advance(Duration::from_secs(15)).await;
+            assert!(s.saved.lock().is_empty());
+            s.home_away.store(false, SeqCst);
+            tokio::time::advance(ManagedPlayback::KEEP_ALIVE).await;
+            p.keep_alive_now().await;
+            assert_eq!(*s.saved.lock(), [60]);
+            assert!(s.ages.lock()[0] >= ManagedPlayback::KEEP_ALIVE);
+        }
+
+        /// FD-110: a paused player's jitter in a report (`report_position`,
+        /// as apps send each tick) is where it paused, and as old.
+        #[tokio::test(start_paused = true)]
+        async fn a_paused_report_s_jitter_keeps_when_the_player_got_there() {
+            let s = Arc::new(Server::default());
+            let p = opened(&s).await;
+            p.set_state(PlayerState::Paused {
+                pos: Duration::from_millis(60_000),
+            })
+            .unwrap();
+            p.flush().await.unwrap();
+            tokio::time::advance(Duration::from_secs(40)).await;
+            p.report_position(Duration::from_millis(60_040)).unwrap();
+            p.close().await.unwrap();
+            assert_eq!(*s.ages.lock(), [Duration::from_secs(40)]);
+        }
+
+        /// FD-110: the saved pause said a few frames off is the same
+        /// visit: not saved again.
+        #[tokio::test(start_paused = true)]
+        async fn a_saved_pause_s_jitter_is_not_saved_again() {
+            let s = saving_by_item();
+            let p = opened(&s).await;
+            let paused = |ms| PlayerState::Paused {
+                pos: Duration::from_millis(ms),
+            };
+            p.set_state(paused(60_000)).unwrap();
+            p.flush().await.unwrap();
+            p.set_state(paused(60_040)).unwrap();
+            p.report_position(Duration::from_millis(60_080)).unwrap();
+            p.flush().await.unwrap();
+            p.keep_alive_now().await;
+            assert_eq!(*s.saved.lock(), [60]);
+        }
+
+        /// FD-110: a seek while paused (the player says it is paused
+        /// elsewhere) is a new place, saved at once as a pause is.
+        #[tokio::test(start_paused = true)]
+        async fn a_seek_while_paused_is_saved_at_once() {
+            let s = saving_by_item();
+            let p = opened(&s).await;
+            p.set_state(paused(60)).unwrap();
+            p.flush().await.unwrap();
+            p.set_state(paused(90)).unwrap();
+            p.flush().await.unwrap();
+            assert_eq!(*s.saved.lock(), [60, 90]);
+        }
+
+        /// The same through the playback's own seek.
+        #[tokio::test(start_paused = true)]
+        async fn a_control_seek_while_paused_is_saved_at_once() {
+            let s = saving_by_item();
+            let p = opened(&s).await;
+            p.set_state(paused(60)).unwrap();
+            p.flush().await.unwrap();
+            p.seek(Duration::from_secs(90)).await.unwrap();
+            p.flush().await.unwrap();
+            assert_eq!(*s.saved.lock(), [60, 90]);
+        }
+
+        /// FD-110: a pause's save takes its turn as a report does: the
+        /// first report after the player plays again waits its turn.
+        #[tokio::test(start_paused = true)]
+        async fn a_pause_s_save_takes_the_report_s_turn() {
+            let s = saving_by_item();
+            let p = opened(&s).await;
+            p.set_state(paused(60)).unwrap();
+            p.flush().await.unwrap();
+            p.set_state(playing(60)).unwrap();
+            p.report_position(Duration::from_secs(61)).unwrap();
+            assert!(!p.0.state.lock().report_wait().is_zero());
+        }
+
+        /// `by` passes in the cadence's steps, each tick of the playback
+        /// let run.
+        async fn pass(by: Duration) {
+            let step = ManagedPlayback::PROGRESS_EVERY;
+            let mut left = by;
+            while !left.is_zero() {
+                let now = left.min(step);
+                tokio::time::advance(now).await;
+                for _ in 0..20 {
+                    tokio::task::yield_now().await;
+                }
+                left -= now;
+            }
+        }
+
+        /// FD-110: a paired film played from there and paused 31 minutes,
+        /// then played on and finished, is one play at home, at the end's
+        /// place: the pause keeps it open with a save a minute, past home's
+        /// 30-minute sweep.
+        #[tokio::test(start_paused = true)]
+        async fn a_long_pause_is_one_play_at_home() {
+            let s = saving_by_item();
+            let p = opened(&s).await;
+            let at = |secs| Duration::from_secs(secs);
+            p.set_state(PlayerState::Playing { pos: at(60) }).unwrap();
+            p.report_position(at(60)).unwrap();
+            p.flush().await.unwrap();
+            p.set_state(PlayerState::Paused { pos: at(90) }).unwrap();
+            p.flush().await.unwrap();
+            pass(at(31 * 60)).await;
+            p.set_state(PlayerState::Playing { pos: at(90) }).unwrap();
+            p.report_position(at(95)).unwrap();
+            p.flush().await.unwrap();
+            p.finish(at(95)).await.unwrap();
+            assert_eq!(s.plays(), 1);
+            assert_eq!(s.row.lock().map(|(at, _)| at), Some(95));
+        }
+
+        /// The cost: one save home a minute while paused, none while the
+        /// player plays (its reports keep the play open), none once
+        /// finished.
+        #[tokio::test(start_paused = true)]
+        async fn a_paused_playback_saves_home_once_a_minute_and_only_paused() {
+            let s = saving_by_item();
+            let p = opened(&s).await;
+            let at = |secs| Duration::from_secs(secs);
+            p.set_state(PlayerState::Playing { pos: at(60) }).unwrap();
+            pass(at(5 * 60)).await;
+            assert!(s.saved.lock().is_empty(), "none while playing");
+            p.set_state(PlayerState::Paused { pos: at(90) }).unwrap();
+            p.flush().await.unwrap();
+            pass(at(10 * 60)).await;
+            let paused = s.saved.lock().len();
+            // The pause's own save, then one a minute.
+            assert!((10..=11).contains(&paused), "{paused} in 10 minutes");
+            p.finish(at(90)).await.unwrap();
+            pass(at(5 * 60)).await;
+            assert_eq!(s.saved.lock().len(), paused, "none once finished");
+        }
+
+        /// FD-110: the minute saves of a long pause refused as older (the
+        /// person watched on elsewhere, newer, meanwhile) still keep the one
+        /// play open at home: home keeps a play open by any save
+        /// (`Plays::remote_kept`), and writes none of them.
+        #[tokio::test(start_paused = true)]
+        async fn a_long_pause_whose_minute_saves_are_refused_is_one_play() {
+            let s = saving_by_item();
+            let p = opened(&s).await;
+            let at = |secs| Duration::from_secs(secs);
+            p.set_state(PlayerState::Paused { pos: at(90) }).unwrap();
+            p.flush().await.unwrap();
+            pass(at(2)).await;
+            watched_elsewhere(&s, 600);
+            pass(at(31 * 60)).await;
+            let heard = s.heard.lock().clone();
+            assert!(heard.len() > 30, "{} saves", heard.len());
+            assert!(
+                heard[1..].iter().all(|&(_, written)| !written),
+                "all refused"
+            );
+            assert_eq!(s.row.lock().map(|(at, _)| at), Some(600));
+            p.set_state(PlayerState::Playing { pos: at(90) }).unwrap();
+            p.report_position(at(95)).unwrap();
+            p.flush().await.unwrap();
+            assert_eq!(s.plays(), 1);
+        }
+
+        /// FD-110: home away under a long pause is told to the app once,
+        /// not each minute; once a save goes through again, the next
+        /// failure is told again.
+        #[tokio::test(start_paused = true)]
+        async fn a_long_pause_tells_the_app_of_home_away_once() {
+            let s = saving_by_item();
+            let p = opened(&s).await;
+            let mut errors = p.errors();
+            let told = |errors: &mut broadcast::Receiver<SdkError>| {
+                std::iter::from_fn(|| errors.try_recv().ok()).count()
+            };
+            p.set_state(PlayerState::Paused {
+                pos: Duration::from_secs(90),
+            })
+            .unwrap();
+            p.flush().await.unwrap();
+            s.home_away.store(true, SeqCst);
+            pass(Duration::from_secs(5 * 60)).await;
+            assert_eq!(told(&mut errors), 1, "the first failure");
+            s.home_away.store(false, SeqCst);
+            pass(Duration::from_secs(2 * 60)).await;
+            assert_eq!(told(&mut errors), 0, "back");
+            s.home_away.store(true, SeqCst);
+            pass(Duration::from_secs(2 * 60)).await;
+            assert_eq!(told(&mut errors), 1, "away again");
+        }
+
+        /// The minute's save checks, once its turn comes, that the player
+        /// is still paused there: one that played on meanwhile has its own
+        /// reports, and its old place is not sent.
+        #[tokio::test(start_paused = true)]
+        async fn a_minute_save_after_the_player_played_on_is_not_sent() {
+            let s = saving_by_item();
+            let p = opened(&s).await;
+            p.set_state(PlayerState::Paused {
+                pos: Duration::from_secs(60),
+            })
+            .unwrap();
+            p.flush().await.unwrap();
+            let busy = p.0.control.lock().await;
+            // The minute's tick, waiting for its turn.
+            pass(ManagedPlayback::KEEP_ALIVE + ManagedPlayback::PROGRESS_EVERY).await;
+            p.set_state(PlayerState::Playing {
+                pos: Duration::from_secs(60),
+            })
+            .unwrap();
+            drop(busy);
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(*s.saved.lock(), [60]);
+        }
+
+        /// FD-110: a backend whose end saves, but that cannot save by item
+        /// without one (`save_position` left as its default), is sent the
+        /// pause as a report, as before.
+        #[tokio::test(start_paused = true)]
+        async fn a_pause_on_a_backend_that_cannot_save_by_item_is_reported() {
+            let s = Arc::new(Server::default());
+            s.direct.store(true, SeqCst);
+            s.end_saves.store(true, SeqCst);
+            let p = opened(&s).await;
+            p.set_state(paused(60)).unwrap();
+            p.flush().await.unwrap();
+            assert_eq!(*s.reports.lock(), [("1".to_owned(), 60)]);
+        }
+
         /// A `finish` says where the player is as it is called: the wait
         /// for the playback's other work to let it have its turn is time
         /// the player was already there.
@@ -5393,7 +6066,7 @@ mod tests {
             s.end_saves.store(true, SeqCst);
             let p = opened(&s).await;
             p.0.state.lock().set_position(Duration::from_secs(60));
-            p.0.state.lock().pending = Some(Place::now(Duration::from_secs(60)));
+            p.0.state.lock().pending = Some(pending(60));
             drop(p);
             for _ in 0..1000 {
                 if !s.ends.lock().is_empty() {
@@ -5414,7 +6087,7 @@ mod tests {
             s.direct.store(true, SeqCst);
             let p = opened(&s).await;
             p.0.state.lock().set_position(Duration::from_secs(60));
-            p.0.state.lock().pending = Some(Place::now(Duration::from_secs(60)));
+            p.0.state.lock().pending = Some(pending(60));
             tokio::time::advance(Duration::from_secs(120)).await;
             drop(p);
             for _ in 0..1000 {
@@ -5880,7 +6553,7 @@ mod tests {
             s.saves.store(true, SeqCst);
             let p = opened(&s).await;
             s.expire();
-            p.0.state.lock().pending = Some(Place::now(Duration::from_secs(300)));
+            p.0.state.lock().pending = Some(pending(300));
             p.close().await.unwrap();
             assert_eq!(
                 (
@@ -5901,7 +6574,7 @@ mod tests {
             let s = Arc::new(Server::default());
             let p = opened(&s).await;
             s.expire();
-            p.0.state.lock().pending = Some(Place::now(Duration::from_secs(300)));
+            p.0.state.lock().pending = Some(pending(300));
             p.close().await.unwrap();
             assert_eq!((s.asked.load(SeqCst), s.reports.lock().len()), (1, 0));
             assert!(p.is_closed());
@@ -5979,7 +6652,7 @@ mod tests {
             // The player plays on while the server is away.
             p.set_state(playing(43)).unwrap();
             s.down.store(true, SeqCst);
-            p.0.state.lock().pending = Some(Place::now(Duration::from_secs(77)));
+            p.0.state.lock().pending = Some(pending(77));
             link.show(crate::ConnectionState::Reconnecting { attempt: 1 });
             assert_eq!(
                 p.close().await,

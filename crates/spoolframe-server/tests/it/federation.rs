@@ -6490,6 +6490,132 @@ mod replica {
             pair.stop().await;
         }
 
+        /// FD-110, both servers real, the Android TV's case: seek back
+        /// twice, play on, pause, stop at 414.673 s. Its app finishes the
+        /// playback in the background and reads SB at once for the next
+        /// screen, so the pause is where SB must have it before the end
+        /// lands: SB's throttle held the pause's report, and the resume
+        /// came 8.5 s early, at the last report written. SB's clock moves
+        /// only as the test moves it: the throttle holds the seeks' reports
+        /// however slow the machine.
+        #[tokio::test]
+        async fn a_direct_play_paused_after_seeking_back_resumes_where_it_stopped() {
+            use spoolframe_client_sdk::PlayerState;
+            use std::time::Duration;
+            let pair = Pair::start_with(
+                "fed-media-fd110",
+                ServerOptions {
+                    clock: Some(spoolframe_server::clock::Clock::frozen()),
+                    ..ServerOptions::default()
+                },
+            )
+            .await;
+            let (client, bob, playback) = playing_directly(&pair).await;
+            let alien = pair.fed(movie().id());
+            let (written, paused) = (
+                Duration::from_millis(416_758),
+                Duration::from_millis(414_673),
+            );
+            playback
+                .set_state(PlayerState::Playing { pos: written })
+                .unwrap();
+            playback.report_position(written).unwrap();
+            playback.flush().await.unwrap();
+            pair.sb.clock.advance(Duration::from_secs(2));
+            for back in [410_000, 406_177] {
+                playback
+                    .set_state(PlayerState::Playing {
+                        pos: Duration::from_millis(back),
+                    })
+                    .unwrap();
+                playback.flush().await.unwrap();
+            }
+            assert_eq!(
+                place(&bob, &alien).await,
+                Some(written),
+                "the seeks' reports held by the throttle"
+            );
+            pair.sb.clock.advance(Duration::from_secs(2));
+            playback
+                .set_state(PlayerState::Playing { pos: paused })
+                .unwrap();
+            playback
+                .set_state(PlayerState::Paused { pos: paused })
+                .unwrap();
+            playback.flush().await.unwrap();
+            assert_eq!(place(&bob, &alien).await, Some(paused), "while paused");
+            playback.finish(paused).await.unwrap();
+            assert_eq!(place(&bob, &alien).await, Some(paused), "once stopped");
+            client.close().await;
+            pair.stop().await;
+        }
+
+        /// FD-110, both servers real: a direct play paused past SB's
+        /// 30-minute sweep is one play at SB. The SDK saves the paused
+        /// place each minute (its own tests count them); here two such
+        /// saves, which SB's whole-second rows refuse as older, keep the
+        /// play open all the same. Played on and finished, it is that one
+        /// play, at the end's place, crediting what was played after.
+        #[tokio::test]
+        async fn a_direct_play_paused_past_the_sweep_is_one_play_at_sb() {
+            use spoolframe_client_sdk::PlayerState;
+            use spoolframe_client_sdk::gate::SavePosition;
+            use std::time::Duration;
+            let pair = Pair::start_with(
+                "fed-media-fd110-long",
+                ServerOptions {
+                    clock: Some(spoolframe_server::clock::Clock::frozen()),
+                    ..ServerOptions::default()
+                },
+            )
+            .await;
+            let (client, bob, playback) = playing_directly(&pair).await;
+            let alien = pair.fed(movie().id());
+            let at = Duration::from_secs;
+            playback
+                .set_state(PlayerState::Playing { pos: at(60) })
+                .unwrap();
+            playback.report_position(at(60)).unwrap();
+            playback.flush().await.unwrap();
+            pair.sb.clock.advance(at(2));
+            playback
+                .set_state(PlayerState::Paused { pos: at(90) })
+                .unwrap();
+            playback.flush().await.unwrap();
+            for minutes in [20, 40] {
+                pair.sb.clock.advance(at(20 * 60));
+                bob.feature::<SavePosition>()
+                    .unwrap()
+                    .save_position_as_of(&alien, at(90), at(minutes * 60 + 5))
+                    .await
+                    .unwrap();
+                pair.sb.services.playbacks.sweep();
+            }
+            pair.sb.clock.advance(at(20));
+            playback
+                .set_state(PlayerState::Playing { pos: at(90) })
+                .unwrap();
+            playback.report_position(at(110)).unwrap();
+            playback.flush().await.unwrap();
+            playback.finish(at(110)).await.unwrap();
+            assert_eq!(place(&bob, &alien).await, Some(at(110)));
+            let bob_id = pair.sb.store.user_by_name("bob").await.unwrap().unwrap().id;
+            let principal = spoolframe_server::principal::Principal::LocalUser(bob_id);
+            let mut plays = Vec::new();
+            for _ in 0..200 {
+                plays = pair.sb.store.all_plays(principal).await.unwrap();
+                if plays.iter().any(|play| play.played_ms >= 20_000) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let played: Vec<_> = plays.iter().map(|play| play.played_ms).collect();
+            assert_eq!(plays.len(), 1, "one play: {played:?}");
+            assert!(played[0] >= 20_000, "{played:?}");
+            client.close().await;
+            pair.stop().await;
+        }
+
         /// FD-107, both servers real: a direct play that sent no report
         /// before its end still has its play at SB. Its end's save, the
         /// only word SB gets of it (no last report goes with it), is its

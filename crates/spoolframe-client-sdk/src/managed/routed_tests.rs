@@ -53,11 +53,17 @@ async fn until(what: &str, done: impl Fn() -> bool) {
     panic!("never: {what}");
 }
 
-/// Each position saved with no playback at `home`, in ms.
-fn saved(home: &Stub) -> Vec<u64> {
-    home.invocations("save_position")
+/// Each position saved at `p`'s home after the paired server's first read
+/// of an ended playback: the keep-alive's, which found it ended.
+fn saved_once_ended(p: &Paired) -> Vec<u64> {
+    let Some(&ended) = p.paired.expired_reads().first() else {
+        return Vec::new();
+    };
+    p.home
+        .stamped("save_position")
         .into_iter()
-        .filter_map(|wire| match wire.envelope.request {
+        .filter(|(at, _)| *at > ended)
+        .filter_map(|(_, wire)| match wire.envelope.request {
             Request::SavePosition { position_ms, .. } => Some(position_ms),
             _ => None,
         })
@@ -155,8 +161,11 @@ impl Paired {
     }
 
     /// Alice plays the paired server's film directly, reported at
-    /// [`FIRST`], then paused at [`LAST`], that report sent; the paired
-    /// server then ends it (it idled out), and the keep-alive finds so.
+    /// [`FIRST`], then paused at [`LAST`]. A home that saves by item
+    /// refuses the pause's save (FD-110 saves a pause so), so the place is
+    /// still to send; the
+    /// paired server then ends the playback (it idled out), and the
+    /// keep-alive finds so, and saves it.
     async fn paused_and_ended(&self) -> ManagedPlayback {
         self.paused_then(|_| {}).await
     }
@@ -176,12 +185,22 @@ impl Paired {
         assert_eq!(playback.route(), Some(RemoteMode::Direct));
         playback.report_position(FIRST).unwrap();
         playback.flush().await.unwrap();
+        let saves = self.alice.feature::<crate::gate::SavePosition>().is_ok();
+        if saves {
+            self.home.refuse("save_position");
+        }
         playback
             .set_state(PlayerState::Paused { pos: LAST })
             .unwrap();
-        playback.flush().await.unwrap();
+        if saves {
+            assert!(playback.flush().await.is_err(), "the pause's save refused");
+            // The reporter's turn, woken by the pause, comes a cadence
+            // (10 s) after that try: well after the keep-alive below.
+            self.home.accept("save_position");
+        } else {
+            playback.flush().await.unwrap();
+        }
         meanwhile(&playback);
-        playback.flush().await.unwrap();
         self.paired.end_playbacks();
         playback.keep_alive_now().await;
         playback
@@ -233,11 +252,11 @@ async fn a_direct_play_the_server_ended_under_a_pause_saves_its_position_home_on
         let p = Paired::start(Features::all()).await;
         let playback = p.paused_and_ended().await;
         until("the paused position is saved at home", || {
-            !saved(&p.home).is_empty()
+            !saved_once_ended(&p).is_empty()
         })
         .await;
         playback.flush_and_close().await.unwrap();
-        assert_eq!(saved(&p.home), vec![ms(LAST)], "saved once");
+        assert_eq!(saved_once_ended(&p), vec![ms(LAST)], "saved once");
         assert_eq!(p.paired.playbacks_started(), 1, "not started again");
         p.stop().await;
     })
@@ -270,22 +289,22 @@ async fn a_home_without_save_position_is_reported_the_ended_play_s_position() {
     .await;
 }
 
-/// A report while paused (`report_position`, no new `set_state`) moves
-/// where the player is: the keep-alive that finds the playback ended
-/// saves that place, not the pause's.
+/// The player moved while paused with nothing sent of it (as a seek may
+/// leave it): the keep-alive that finds the playback ended saves where
+/// it is, not where it paused.
 #[tokio::test]
 async fn the_ended_pause_saves_the_latest_place_not_the_pause_s() {
     within(async {
         let p = Paired::start(Features::all()).await;
         let later = LAST + Duration::from_secs(5);
         let _playback = p
-            .paused_then(|playback| playback.report_position(later).unwrap())
+            .paused_then(|playback| playback.0.state.lock().set_position(later))
             .await;
         until("the position is saved at home", || {
-            !saved(&p.home).is_empty()
+            !saved_once_ended(&p).is_empty()
         })
         .await;
-        assert_eq!(saved(&p.home), vec![ms(later)]);
+        assert_eq!(saved_once_ended(&p), vec![ms(later)]);
         p.stop().await;
     })
     .await;
@@ -304,13 +323,13 @@ async fn a_finish_at_the_ended_pause_s_saved_place_is_done_though_its_report_tim
         let p = Paired::start_with(Features::all(), timeouts).await;
         let playback = p.paused_and_ended().await;
         until("the paused position is saved at home", || {
-            !saved(&p.home).is_empty()
+            !saved_once_ended(&p).is_empty()
         })
         .await;
         p.home.stall("update_watch_progress");
         playback.finish(LAST).await.unwrap();
         assert!(playback.is_closed());
-        assert_eq!(saved(&p.home), vec![ms(LAST)], "saved once");
+        assert_eq!(saved_once_ended(&p), vec![ms(LAST)], "saved once");
         p.home.release("update_watch_progress");
         p.stop().await;
     })

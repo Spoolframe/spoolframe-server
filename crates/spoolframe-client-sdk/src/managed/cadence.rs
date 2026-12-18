@@ -37,8 +37,10 @@ impl PlayerState {
 
 /// What a tick sends.
 enum Tick {
-    Report(super::Place),
+    Report(super::Pending),
     ReadByte,
+    /// The paused place, saved home again ([`ManagedPlayback::keep_home`]).
+    KeepHome(super::Place),
 }
 
 impl ManagedPlayback {
@@ -73,13 +75,21 @@ impl ManagedPlayback {
         }
         let before = state.player.replace(player);
         let pos = player.position();
-        match (before, player) {
-            (Some(PlayerState::Paused { .. }), PlayerState::Paused { .. }) => state.stay(pos),
-            _ => state.set_position(pos),
+        let still_paused = matches!(before, Some(PlayerState::Paused { .. })) && state.paused();
+        let was = state.place;
+        if still_paused {
+            state.stay(super::Place::now(pos));
+        } else {
+            state.set_position(pos);
         }
         state.moved += 1;
         let report = match (before, player) {
-            (Some(PlayerState::Paused { .. }), PlayerState::Paused { .. }) => false,
+            // Still paused: a move the jitter rule did not absorb (a seek
+            // while paused) is a new place, sent at once, as a pause is
+            // (FD-110: else what was read before the end was the old one).
+            _ if still_paused => !was
+                .zip(state.place)
+                .is_some_and(|(was, now)| was.same_visit(&now)),
             (_, PlayerState::Paused { .. }) => true,
             (Some(before), PlayerState::Playing { pos }) => {
                 pos + Self::BACKWARDS < before.position()
@@ -96,7 +106,7 @@ impl ManagedPlayback {
             PlayerState::Paused { .. } => state.playing_since = None,
         }
         if report {
-            state.pending = state.place;
+            state.queue_here();
             state.report_now = true;
             self.0.notify.notify_one();
         }
@@ -170,12 +180,22 @@ impl ManagedPlayback {
                     && progressive
                     && now.duration_since(state.read_at) >= Self::KEEP_ALIVE
                 {
-                    state.pending = Some(state.place_of(pos));
+                    state.pending = Some(state.pending_at(pos));
                     return Some(Tick::ReadByte);
                 }
-                Some(Tick::Report(state.place_of(pos)))
+                Some(Tick::Report(state.pending_at(pos)))
             }
             PlayerState::Paused { pos } => {
+                // A paired server's film played from there: its play at
+                // the user's own server is kept open by a save a minute,
+                // whatever became of the playback (FD-110).
+                if now.duration_since(state.home_heard) >= Self::KEEP_ALIVE
+                    && let Some(place) = state.place
+                    && self.0.backend.end_saves(&state.playback.handle)
+                {
+                    state.home_heard = now;
+                    return Some(Tick::KeepHome(place));
+                }
                 // Ended under the pause: nothing keeps it alive, and
                 // nothing starts it, until the player plays. A position
                 // not saved yet (refused for now) is tried again each
@@ -198,17 +218,20 @@ impl ManagedPlayback {
                     // (`report_position`) may have moved it, and the read
                     // may find the playback ended, saving this.
                     let at = state.position.unwrap_or(pos);
-                    state.pending = Some(state.place_of(at));
+                    state.pending = Some(state.pending_at(at));
                     return Some(Tick::ReadByte);
                 }
-                Some(Tick::Report(state.place_of(pos)))
+                Some(Tick::Report(state.pending_at(pos)))
             }
         }
     }
 
     async fn on_tick(&self) {
         let Some(tick) = self.tick() else { return };
-        let paused = matches!(self.0.state.lock().player, Some(PlayerState::Paused { .. }));
+        if let Tick::KeepHome(place) = tick {
+            return self.keep_home(place).await;
+        }
+        let paused = self.0.state.lock().paused();
         if let Tick::ReadByte = tick
             && paused
         {

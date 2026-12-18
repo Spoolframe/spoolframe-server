@@ -449,6 +449,13 @@ impl Stub {
         self.state.refused.lock().insert(kind.to_owned());
     }
 
+    /// Answer requests of type `kind` again ([`Stub::refuse`]).
+    // Only the crate's own tests (src/managed/routed_tests.rs) use it.
+    #[allow(dead_code)]
+    pub fn accept(&self, kind: &str) {
+        self.state.refused.lock().remove(kind);
+    }
+
     /// Start each playback from now on on a file of `size` bytes: another
     /// file than before, which a resume does not swap in.
     pub fn playback_size(&self, size: u64) {

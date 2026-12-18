@@ -101,8 +101,8 @@ impl ManagedPlayback {
         };
         {
             let mut state = self.0.state.lock();
-            let place = state.place_of(at);
-            state.pending.get_or_insert(place);
+            let pending = state.pending_at(at);
+            state.pending.get_or_insert(pending);
         }
         match self.flush_locked().await {
             Ok(()) => {
