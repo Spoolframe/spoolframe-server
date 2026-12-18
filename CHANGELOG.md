@@ -2,6 +2,71 @@
 
 ## Unreleased
 
+- Fixed, server: the HTTP playback port (`http-playback`, off by
+  default) limits its connections and keeps serving.
+- Fixed, server: a sign-in by password or passkey that overlaps an
+  admin resetting the password, disabling the account or removing the
+  passkey no longer opens a session. A one-time password that expires
+  while its sign-in waits is refused too.
+- Fixed, server: a PIN that the server cannot check (a damaged stored
+  record) is an internal error, no longer a wrong PIN, so it never
+  revokes a device's sessions. A password that cannot be checked is
+  refused as an unknown name's.
+- Fixed, server and SDK: when the OS gives no random bytes, the
+  operation that needed them (a token, a code, a key, an id) is refused
+  with an error instead of panicking. SDK: `SdkError::NoRandomness`, and
+  `SpoolError.NoRandomness` in Kotlin and Swift (a new last case).
+- Fixed, server: no `Debug` output prints OAuth tokens, an inline OIDC
+  client secret (`SecretString` now), session tokens, sign-in codes or
+  request ids.
+- Fixed, server: a step the server runs as root over a state directory
+  another user owns (backup, restore, sealing) always returns to the
+  owner, and stops the process rather than continue with mixed
+  credentials.
+- Fixed, server: the right PIN is no longer sometimes refused as "profile
+  locked" when an app opens a profile and unlocks it at the same moment,
+  as it does on launch.
+- Fixed, server: a new connection can no longer be told events meant
+  for an earlier one. Each connection has a `ConnectionId` that is never
+  reused, and its state goes with it.
+- Fixed, server: subtitle timing changes are sent only for items the
+  person was allowed to read.
+- Fixed, server (experimental `federation`):
+  - a store error while a paired server connects is no longer answered
+    as "not paired", so that server keeps its copy of the shared
+    libraries;
+  - `Unpaired` answers `Unavailable` when the pair could not be revoked;
+    a late unpair notice no longer revokes a pairing made again since,
+    and the other connections of an unpaired server are closed;
+  - two servers redeeming each other's invites at the same moment no
+    longer wait out a timeout;
+  - a pairing whose reply was lost completes when the same invite is
+    redeemed again, from the web UI too;
+  - one oversized catalog entry no longer stops a library syncing: it
+    is shortened, or left out with a warning;
+  - operation ids are random, and the artwork cache's cleanup touches
+    only its own directories.
+- Changed, SDK: a device takes 16 MiB on one stream before reading it
+  (was 2 MiB) and 64 MiB on one connection (was unbounded), so a whole
+  download read arrives without waiting on flow control (`STREAM_WINDOW`,
+  new `CONNECTION_WINDOW`). Tested to hold up to 20% packet loss.
+- Fixed, SDK: a server's other address that iroh found just before the
+  app closed its connection is kept, and dialled next time. It could be
+  lost, so a later dial tried only an address that no longer answered.
+- Fixed, SDK: a server's reply can no longer crash the app with an
+  identity of too many roots or a segment that claims an impossible
+  size. A segment over 256 MiB gives its track up.
+- **BREAKING, protocol-types and SDK (Rust source only):**
+  `IdentityGenesis::roots` is `Roots` (1 to 8 roots) and a passkey's
+  `credential_id` is `CredentialId` (1 to 128 bytes), both checked when
+  decoded; `PortableRoot::generate`, and spoolframe-hls-bridge's
+  `token`, `Bridge::register` and `register_shared`, return `Result`.
+  `CodecError` is `#[non_exhaustive]` and keeps ciborium's error as its
+  source. The wire is unchanged. Kotlin and Swift see only the new
+  `SpoolError` case.
+- Added, protocol: `RequestKind` and `Request::kind()`, behind the
+  `unstable-request-kind` feature, which is outside semver.
+
 - Added, protocol (client-visible types): feature
   `spoolframe:save-position` (`Feature::SavePosition`, also a new case
   of the FFI's `Feature` enum in Kotlin and Swift) and the request
