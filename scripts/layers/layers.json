@@ -59,6 +59,7 @@
       "plex_accounts",
       "portable",
       "remote_sessions",
+      "test_keys",
       "ties"
     ],
     "library": [

@@ -41,11 +41,30 @@ async fn signed_in_with(
     )
     .await
     .unwrap();
-    client.add_address(&stub.id(), stub.addrs()).unwrap();
-    client.connect(&stub.id()).await.unwrap();
-    client.pin(&stub.id(), true).await.unwrap();
+    client
+        .add_address(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            stub.addrs(),
+        )
+        .unwrap();
+    client
+        .connect(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+        .await
+        .unwrap();
+    client
+        .pin(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
     let session = client
-        .sign_in(&stub.id(), "alice", password, false)
+        .sign_in(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            "alice",
+            password,
+            false,
+        )
         .await
         .unwrap();
     let required = session.password_change_required();

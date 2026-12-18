@@ -40,15 +40,37 @@ async fn given(sent: &str) -> (Option<String>, Option<String>) {
     )
     .await
     .unwrap();
-    client.add_address(&stub.id(), stub.addrs()).unwrap();
-    client.connect(&stub.id()).await.unwrap();
-    client.pin(&stub.id(), true).await.unwrap();
+    client
+        .add_address(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            stub.addrs(),
+        )
+        .unwrap();
+    client
+        .connect(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+        .await
+        .unwrap();
+    client
+        .pin(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
     let session = client
-        .sign_in(&stub.id(), "alice", "pw", false)
+        .sign_in(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            "alice",
+            "pw",
+            false,
+        )
         .await
         .unwrap();
     let sign_in = client
-        .begin_device_sign_in(&stub.id(), false)
+        .begin_device_sign_in(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            false,
+        )
         .await
         .unwrap();
     let given = (session.web_url(), sign_in.web_url);

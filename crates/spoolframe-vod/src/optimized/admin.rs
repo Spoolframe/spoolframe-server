@@ -36,9 +36,9 @@ impl Pool {
         Ok(self.inner.used(&tracks).await)
     }
 
-    /// Whether copy or track `id` is lent to a reader now.
-    pub fn is_read(&self, id: &str) -> bool {
-        self.inner.state.lock().leases.contains_key(id)
+    /// Whether copy `id` is lent to a reader now.
+    pub fn is_read(&self, id: &crate::store::ids::OptimizedCopyId) -> bool {
+        self.inner.state.lock().copy_leases.contains_key(id)
     }
 
     /// Delete the outdated copies: profile `profile`'s, or every one

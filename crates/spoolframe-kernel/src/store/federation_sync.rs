@@ -9,6 +9,9 @@
 
 use std::collections::HashMap;
 
+use spoolframe_types::ExternalId;
+
+use super::federation::PeerId;
 use super::{Store, StoreError};
 
 /// An item's external ids, read from the catalog when the rest of it
@@ -17,9 +20,9 @@ use super::{Store, StoreError};
 pub struct KeptIds {
     pub item: String,
     /// The library walked.
-    pub library: String,
+    pub library: spoolframe_types::LibraryId,
     pub shallow: String,
-    pub external_ids: Vec<String>,
+    pub external_ids: Vec<ExternalId>,
     /// What else its own record said, as JSON (a film's every genre and
     /// dynamic range); `None` where none was read with them.
     pub details: Option<String>,
@@ -27,7 +30,7 @@ pub struct KeptIds {
 
 /// What [`Store::external_ids_of`] kept of an item: the hash of the rest
 /// of it when they were read, its external ids, and its details.
-pub type Kept = (String, Vec<String>, Option<String>);
+pub type Kept = (String, Vec<ExternalId>, Option<String>);
 
 /// One item of a state: its id, its hash, and the images it names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,8 +45,8 @@ impl Store {
     /// their hashes; `None` when no such state is kept.
     pub async fn sync_state(
         &self,
-        peer: &str,
-        library: &str,
+        peer: &PeerId,
+        library: &spoolframe_types::LibraryId,
         cursor: &str,
     ) -> Result<Option<HashMap<String, String>>, StoreError> {
         let mut conn = self.pool.acquire().await?;
@@ -75,8 +78,8 @@ impl Store {
     /// is kept: the one its latest answer gave it (Z8-02).
     pub async fn newest_sync_cursor(
         &self,
-        peer: &str,
-        library: &str,
+        peer: &PeerId,
+        library: &spoolframe_types::LibraryId,
     ) -> Result<Option<String>, StoreError> {
         Ok(sqlx::query_scalar(
             "SELECT cursor FROM federation_sync_states WHERE peer = ?1 AND library = ?2 \
@@ -94,8 +97,8 @@ impl Store {
     /// is added: the pair has it, and only the others go.
     pub async fn keep_sync_state(
         &self,
-        peer: &str,
-        library: &str,
+        peer: &PeerId,
+        library: &spoolframe_types::LibraryId,
         since: Option<&str>,
         cursor: &str,
         items: &[SentItem],
@@ -161,8 +164,8 @@ impl Store {
     /// what a revoked grant or an unpairing leaves nothing of.
     pub async fn forget_sync_states(
         &self,
-        peer: &str,
-        library: Option<&str>,
+        peer: &PeerId,
+        library: Option<&spoolframe_types::LibraryId>,
     ) -> Result<(), StoreError> {
         sqlx::query(
             "DELETE FROM federation_sync_states WHERE peer = ?1 AND (?2 IS NULL OR library = ?2)",
@@ -178,7 +181,7 @@ impl Store {
     /// `artwork`: where it was sent from.
     pub async fn sent_artwork_libraries(
         &self,
-        peer: &str,
+        peer: &PeerId,
         artwork: &str,
     ) -> Result<Vec<String>, StoreError> {
         Ok(sqlx::query_scalar(
@@ -193,7 +196,7 @@ impl Store {
 
     /// Whether image `artwork` was sent to live pair `peer` from a library
     /// still shared with it: what its ask for the image is answered on.
-    pub async fn artwork_shared(&self, peer: &str, artwork: &str) -> Result<bool, StoreError> {
+    pub async fn artwork_shared(&self, peer: &PeerId, artwork: &str) -> Result<bool, StoreError> {
         Ok(sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM federation_sync_artwork a \
                             JOIN federation_grants g ON g.peer = a.peer AND g.library = a.library \
@@ -212,7 +215,7 @@ impl Store {
     /// the library, not once per item, and not the other libraries'.
     pub async fn external_ids_of(
         &self,
-        library: &str,
+        library: &spoolframe_types::LibraryId,
     ) -> Result<HashMap<String, Kept>, StoreError> {
         let rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
             "SELECT item, shallow, external_ids, details FROM federation_external_ids \
@@ -235,13 +238,19 @@ impl Store {
         if read.is_empty() {
             return Ok(());
         }
-        let rows: Vec<(&str, &str, &str, String, Option<&str>)> = read
+        let rows: Vec<(
+            &str,
+            &spoolframe_types::LibraryId,
+            &str,
+            String,
+            Option<&str>,
+        )> = read
             .iter()
             .map(|k| {
                 let ids = serde_json::to_string(&k.external_ids).expect("strings serialize");
                 (
                     k.item.as_str(),
-                    k.library.as_str(),
+                    &k.library,
                     k.shallow.as_str(),
                     ids,
                     k.details.as_deref(),
@@ -271,13 +280,13 @@ mod tests {
     use super::super::test_helpers::{TestStore, test_store};
     use super::*;
 
-    async fn paired(test: &str) -> (TestStore, String) {
+    async fn paired(test: &str) -> (TestStore, PeerId) {
         let store = test_store(test).await;
         let peer = store
             .add_peer(
                 NewPeer {
-                    server_id: "mzxw6ytbojtg633c",
-                    endpoint_id: &"0b".repeat(32),
+                    server_id: &"mzxw6ytbojtg633c".parse().unwrap(),
+                    endpoint_id: &spoolframe_protocol::EndpointKey::from_bytes([0x0b; 32]),
                     display_name: "Bob's server",
                     addrs: &[],
                     relays: &[],
@@ -303,23 +312,46 @@ mod tests {
     async fn the_state_named_and_the_one_sent_are_kept_and_no_others() {
         let (store, peer) = paired("fed-sync-state").await;
         store
-            .keep_sync_state(&peer, "plex:1", None, "c1", &[sent("a", "1")])
+            .keep_sync_state(
+                &peer,
+                crate::store::test_helpers::parsed("plex:1"),
+                None,
+                "c1",
+                &[sent("a", "1")],
+            )
             .await
             .unwrap();
         store
-            .keep_sync_state(&peer, "plex:1", Some("c1"), "c2", &[sent("a", "2")])
+            .keep_sync_state(
+                &peer,
+                crate::store::test_helpers::parsed("plex:1"),
+                Some("c1"),
+                "c2",
+                &[sent("a", "2")],
+            )
             .await
             .unwrap();
         let state = |cursor| {
             let store = &store;
             let peer = peer.clone();
-            async move { store.sync_state(&peer, "plex:1", cursor).await.unwrap() }
+            async move {
+                store
+                    .sync_state(&peer, crate::store::test_helpers::parsed("plex:1"), cursor)
+                    .await
+                    .unwrap()
+            }
         };
         assert_eq!(state("c1").await.unwrap()["a"], "1");
         assert_eq!(state("c2").await.unwrap()["a"], "2");
         // The pair has c2 now: c1 goes, and nothing is added.
         store
-            .keep_sync_state(&peer, "plex:1", Some("c2"), "c2", &[])
+            .keep_sync_state(
+                &peer,
+                crate::store::test_helpers::parsed("plex:1"),
+                Some("c2"),
+                "c2",
+                &[],
+            )
             .await
             .unwrap();
         assert_eq!(state("c1").await, None);
@@ -334,7 +366,13 @@ mod tests {
         );
         // A snapshot leaves only itself.
         store
-            .keep_sync_state(&peer, "plex:1", None, "c3", &[])
+            .keep_sync_state(
+                &peer,
+                crate::store::test_helpers::parsed("plex:1"),
+                None,
+                "c3",
+                &[],
+            )
             .await
             .unwrap();
         assert_eq!(state("c2").await, None);
@@ -352,12 +390,18 @@ mod tests {
         let (store, peer) = paired("fed-sync-forget").await;
         for library in ["plex:1", "plex:2"] {
             store
-                .keep_sync_state(&peer, library, None, "c1", &[sent("a", "1")])
+                .keep_sync_state(
+                    &peer,
+                    crate::store::test_helpers::parsed(library),
+                    None,
+                    "c1",
+                    &[sent("a", "1")],
+                )
                 .await
                 .unwrap();
         }
         store
-            .forget_sync_states(&peer, Some("plex:1"))
+            .forget_sync_states(&peer, Some(crate::store::test_helpers::parsed("plex:1")))
             .await
             .unwrap();
         assert_eq!(
@@ -368,7 +412,13 @@ mod tests {
             ["plex:2"]
         );
         store.forget_sync_states(&peer, None).await.unwrap();
-        assert_eq!(store.sync_state(&peer, "plex:2", "c1").await.unwrap(), None);
+        assert_eq!(
+            store
+                .sync_state(&peer, crate::store::test_helpers::parsed("plex:2"), "c1")
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     /// A walk's external ids are kept together, each with the hash of
@@ -379,9 +429,10 @@ mod tests {
         let store = test_store("fed-external-ids").await;
         let kept = |item: &str, shallow: &str, ids: &[&str]| KeptIds {
             item: item.into(),
-            library: "plex:1".into(),
+            library: crate::store::test_helpers::parsed::<spoolframe_types::LibraryId>("plex:1")
+                .clone(),
             shallow: shallow.into(),
-            external_ids: ids.iter().map(|&i| i.to_owned()).collect(),
+            external_ids: ids.iter().map(|&i| ExternalId::from(i)).collect(),
             details: None,
         };
         store
@@ -389,7 +440,10 @@ mod tests {
                 kept("plex:movie:1", "s1", &["tmdb://348"]),
                 kept("plex:movie:2", "s1", &[]),
                 KeptIds {
-                    library: "plex:2".into(),
+                    library: crate::store::test_helpers::parsed::<spoolframe_types::LibraryId>(
+                        "plex:2",
+                    )
+                    .clone(),
                     ..kept("plex:movie:3", "s1", &["tmdb://1"])
                 },
             ])
@@ -402,13 +456,19 @@ mod tests {
             }])
             .await
             .unwrap();
-        let all = store.external_ids_of("plex:1").await.unwrap();
+        let all = store
+            .external_ids_of(crate::store::test_helpers::parsed("plex:1"))
+            .await
+            .unwrap();
         assert_eq!(all.len(), 2, "the walked library's alone");
         assert_eq!(
             all["plex:movie:1"],
             (
                 "s2".to_owned(),
-                vec!["tmdb://348".to_owned(), "imdb://tt1".to_owned()],
+                vec![
+                    ExternalId::from("tmdb://348"),
+                    ExternalId::from("imdb://tt1")
+                ],
                 Some(r#"{"genres":["Drama"]}"#.to_owned())
             )
         );

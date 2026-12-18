@@ -343,7 +343,10 @@ impl PlaybackBackend for Routed {
     /// paired server's events name its own item, not the `fed:` id.
     fn subtitle_timings(
         &self,
-    ) -> Option<(String, broadcast::Receiver<crate::SubtitleTimingEvent>)> {
+    ) -> Option<(
+        spoolframe_protocol::EndpointKey,
+        broadcast::Receiver<crate::SubtitleTimingEvent>,
+    )> {
         None
     }
 }

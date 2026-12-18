@@ -46,7 +46,7 @@ async fn harness(test: &str, hidden: Vec<LibraryId>) -> (FakeCatalog, Store, Cal
             signed_in_with: None,
             password_change_only: false,
         }),
-        session: SessionId("session".into()),
+        session: SessionId::from("session"),
         device: iroh::SecretKey::from_bytes(&[7; 32]).public(),
         origin: spoolframe_session::connection_id::ConnectionId::next(),
         unlocked: true,

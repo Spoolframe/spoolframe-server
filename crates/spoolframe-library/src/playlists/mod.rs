@@ -190,7 +190,7 @@ impl Seen {
         Self {
             owner: row.owner.clone(),
             server_wide: row.server_wide,
-            shares: row.shares.iter().map(|s| s.principal.clone()).collect(),
+            shares: row.shares.iter().map(|s| s.principal.to_string()).collect(),
             builtin: row.builtin.is_some(),
         }
     }
@@ -632,7 +632,7 @@ impl Playlists {
     async fn noted_liked(
         &self,
         principal: Principal,
-        media_ids: &[String],
+        media_ids: &[MediaId],
         liked: bool,
     ) -> Result<(), PlaylistsError> {
         self.store
@@ -649,7 +649,7 @@ impl Playlists {
             owner: row.owner == principal,
             admin: actor.admin,
             server_wide: row.server_wide,
-            share: row.share_of(&principal),
+            share: row.share_of(&actor.principal),
         });
         match row.builtin {
             Some(builtin) => policy::builtin_access(builtin, access),
@@ -661,7 +661,7 @@ impl Playlists {
     async fn seen(&self, actor: &Actor, id: &str) -> Result<(PlaylistRow, Access), PlaylistsError> {
         let row = self
             .store
-            .playlist(id)
+            .playlist(&spoolframe_protocol::PlaylistId::from(id))
             .await?
             .ok_or(PlaylistsError::NotFound)?;
         let access = Self::access(actor, &row);
@@ -698,9 +698,9 @@ impl Playlists {
                     row.shares
                         .iter()
                         .map(|s| PlaylistShare {
-                            display_name: names.of_principal(&s.principal),
-                            kind: s.principal.parse().ok().map(people::kind_of),
-                            ..PlaylistShare::new(s.principal.clone(), s.can_edit)
+                            display_name: names.of_principal(&s.principal.to_string()),
+                            kind: Some(people::kind_of(s.principal)),
+                            ..PlaylistShare::new(s.principal.to_string(), s.can_edit)
                         })
                         .collect()
                 } else {
@@ -741,7 +741,7 @@ impl Playlists {
 
     /// Where `id` is in `actor`'s Pinned.
     async fn pinned(&self, actor: &Actor, id: &str) -> Result<Option<u32>, StoreError> {
-        let pins = self.store.pins(&actor.principal.to_string()).await?;
+        let pins = self.store.pins(&actor.principal).await?;
         Ok(pins.iter().position(|p| p == id).map(|n| n as u32))
     }
 
@@ -776,7 +776,7 @@ impl Playlists {
                 self.store.builtin_playlist(&principal, builtin).await?;
             }
         }
-        let mut rows = self.store.playlists_seen_by(&principal).await?;
+        let mut rows = self.store.playlists_seen_by(&actor.principal).await?;
         if !builtins {
             rows.retain(|row| row.builtin.is_none());
         }
@@ -788,7 +788,7 @@ impl Playlists {
             Some(_) => 2,
             None => 3,
         });
-        let pins = self.store.pins(&principal).await?;
+        let pins = self.store.pins(&actor.principal).await?;
         let names = Names::of(&self.store).await?;
         // Each may ask the catalog for its mosaic's covers: a few at once.
         let summarizing: Vec<_> = rows
@@ -804,7 +804,7 @@ impl Playlists {
             .await?;
         let notes = self
             .store
-            .pin_notes(&principal)
+            .pin_notes(&actor.principal)
             .await?
             .into_iter()
             .map(|n| PinNote {
@@ -921,8 +921,7 @@ impl Playlists {
         };
         let liked = self.store.liked_media(&principal).await?;
         for entry in &mut page {
-            entry.liked = matches!(entry.item, Item::Track(_))
-                && liked.contains(&entry.item.id().to_string());
+            entry.liked = matches!(entry.item, Item::Track(_)) && liked.contains(entry.item.id());
         }
         let mut items: Vec<&mut Item> = page.iter_mut().map(|e| &mut e.item).collect();
         self.watch.fill(actor.principal, &mut items).await?;
@@ -930,12 +929,12 @@ impl Playlists {
         // re-linked.
         let row = self
             .store
-            .playlist(id)
+            .playlist(&spoolframe_protocol::PlaylistId::from(id))
             .await?
             .ok_or(PlaylistsError::NotFound)?;
         let place = self
             .store
-            .playlist_place(&principal, id)
+            .playlist_place(&actor.principal, &spoolframe_protocol::PlaylistId::from(id))
             .await?
             .unwrap_or_default();
         Ok(PlaylistPage {
@@ -999,7 +998,7 @@ impl Playlists {
             .map(|track| {
                 let entry = new_entry(track, Vec::new());
                 EntryRow {
-                    entry_id: policy::all_entry(&entry.media_id),
+                    entry_id: policy::all_entry(&entry.media_id.to_string()),
                     media_id: entry.media_id,
                     kind: entry.kind,
                     show_id: entry.show_id,
@@ -1037,7 +1036,7 @@ impl Playlists {
     ) -> Result<Vec<PlaylistEntry>, PlaylistsError> {
         let ids: Vec<MediaId> = stored
             .iter()
-            .filter_map(|e| e.media_id.parse().ok())
+            .map(|e| e.media_id.clone())
             .filter(|id| !listed.contains_key(id))
             .collect();
         let files = &self.catalog.items_with_files(&ids).await;
@@ -1047,7 +1046,7 @@ impl Playlists {
                 // What is not answered for is what needs care: moved, gone,
                 // not served, a paired server's; and a key that holds
                 // another item now.
-                let id = entry.media_id.parse::<MediaId>().ok();
+                let id = Some(&entry.media_id);
                 let added = added.get(&entry.entry_id).map_or(&[][..], Vec::as_slice);
                 let found = id.as_ref().map(|id| {
                     (
@@ -1092,10 +1091,10 @@ impl Playlists {
                     if upkeep == Upkeep::Do {
                         let revision = self
                             .store
-                            .relink_playlist_entry(&row.id, entry.entry_id, &to.to_string())
+                            .relink_playlist_entry(&row.id, entry.entry_id, &to)
                             .await?;
                         self.told_playlist(
-                            &row.id,
+                            row.id.as_str(),
                             revision,
                             Some(Seen::of(row)),
                             Some(Seen::of(row)),
@@ -1122,7 +1121,12 @@ impl Playlists {
         if !gone.is_empty() && upkeep == Upkeep::Do {
             tracing::info!(playlist = %row.id, entries = gone.len(), "items left the library; dropped from the playlist");
             if let Some(revision) = self.store.drop_playlist_entries(&row.id, &gone).await? {
-                self.told_playlist(&row.id, revision, Some(Seen::of(row)), Some(Seen::of(row)));
+                self.told_playlist(
+                    row.id.as_str(),
+                    revision,
+                    Some(Seen::of(row)),
+                    Some(Seen::of(row)),
+                );
             }
         }
         Ok(shown)
@@ -1130,10 +1134,8 @@ impl Playlists {
 
     /// What the catalog has for `entry` now.
     async fn resolve(&self, entry: &EntryRow) -> Result<Resolved, PlaylistsError> {
-        let Ok(id) = entry.media_id.parse::<MediaId>() else {
-            return Ok(Resolved::Gone);
-        };
-        match self.catalog.item_kept(&id).await {
+        let id = &entry.media_id;
+        match self.catalog.item_kept(id).await {
             // A paired server's item whose pair or library went stays,
             // as no longer available (P8-03); one whose server is offline
             // does not play now.
@@ -1153,13 +1155,13 @@ impl Playlists {
                 // shares none of with those it was added with, and its
                 // own are then found nowhere else.
                 if another_item(&ids, &found.item) {
-                    match self.relocated(&id, ids).await? {
+                    match self.relocated(id, ids).await? {
                         Resolved::Gone => {}
                         elsewhere => return Ok(elsewhere),
                     }
                 }
                 Ok(Resolved::Here {
-                    unavailable: self.unavailable(&id).await?,
+                    unavailable: self.unavailable(id).await?,
                     item: found.item,
                     markers: found.markers,
                 })
@@ -1173,20 +1175,20 @@ impl Playlists {
             }
             Err(CatalogError::NotFound(_) | CatalogError::ForeignId(_)) => {
                 let ids = self.store.playlist_entry_ids(entry.entry_id).await?;
-                self.relocated(&id, ids).await
+                self.relocated(id, ids).await
             }
             Err(CatalogError::NotServed(_)) => Ok(Resolved::Hidden),
             // Plex's keys are one sequence for all kinds, and an item of
             // another kind under the key is read as a reply that is not
             // the item: its ids, which are asked for this kind only, tell
             // the two apart. One entry's key is not the page's failure.
-            Err(e @ CatalogError::Backend { .. }) => match self.catalog.external_ids(&id).await {
+            Err(e @ CatalogError::Backend { .. }) => match self.catalog.external_ids(id).await {
                 Err(CatalogError::NotFound(_)) if entry.entry_id >= policy::ALL_ENTRIES => {
                     Ok(Resolved::Gone)
                 }
                 Err(CatalogError::NotFound(_)) => {
                     let ids = self.store.playlist_entry_ids(entry.entry_id).await?;
-                    match self.relocated(&id, ids).await? {
+                    match self.relocated(id, ids).await? {
                         Resolved::Gone => Ok(Resolved::Lost),
                         elsewhere => Ok(elsewhere),
                     }
@@ -1199,7 +1201,11 @@ impl Playlists {
 
     /// Where the item an entry was added with is now, its key `id` not
     /// holding it any more: found by `ids`, its stable ids then.
-    async fn relocated(&self, id: &MediaId, ids: Vec<String>) -> Result<Resolved, PlaylistsError> {
+    async fn relocated(
+        &self,
+        id: &MediaId,
+        ids: Vec<spoolframe_types::ExternalId>,
+    ) -> Result<Resolved, PlaylistsError> {
         // On the whole catalog, on purpose: whether the item left is
         // everyone's question, and dropping the entry is everyone's loss.
         // One only hidden from this reader has not left; `item` below
@@ -1296,7 +1302,7 @@ impl Playlists {
                 shares,
             })
             .await?;
-        self.told_playlist(&row.id, row.revision, None, Some(Seen::of(&row)));
+        self.told_playlist(row.id.as_str(), row.revision, None, Some(Seen::of(&row)));
         self.summarized(actor, &row, None, &Names::of(&self.store).await?)
             .await
     }
@@ -1322,7 +1328,7 @@ impl Playlists {
                 }
                 let mut shares: Vec<ShareRow> = Vec::with_capacity(with.len());
                 for share in with {
-                    let principal: Principal = share.user_id.parse().map_err(|_| {
+                    let principal: Principal = share.user_id.as_str().parse().map_err(|_| {
                         PlaylistsError::InvalidInput(format!("{} is not a user", share.user_id))
                     })?;
                     if principal == actor.principal {
@@ -1334,7 +1340,6 @@ impl Playlists {
                             share.user_id
                         )));
                     }
-                    let principal = principal.to_string();
                     shares.retain(|s| s.principal != principal);
                     shares.push(ShareRow {
                         principal,
@@ -1397,11 +1402,14 @@ impl Playlists {
             }
             None => (None, None),
         };
-        let pinned_before = self.store.pinned_by(id).await?;
+        let pinned_before = self
+            .store
+            .pinned_by(&spoolframe_protocol::PlaylistId::from(id))
+            .await?;
         let revision = self
             .store
             .update_playlist(
-                id,
+                &spoolframe_protocol::PlaylistId::from(id),
                 &PlaylistChange {
                     name,
                     kinds: update.kinds,
@@ -1412,11 +1420,14 @@ impl Playlists {
             .await?;
         let after = self
             .store
-            .playlist(id)
+            .playlist(&spoolframe_protocol::PlaylistId::from(id))
             .await?
             .ok_or(PlaylistsError::NotFound)?;
         self.told_playlist(id, revision, Some(Seen::of(&row)), Some(Seen::of(&after)));
-        let pinned_after = self.store.pinned_by(id).await?;
+        let pinned_after = self
+            .store
+            .pinned_by(&spoolframe_protocol::PlaylistId::from(id))
+            .await?;
         for lost in pinned_before.difference(&pinned_after) {
             if let Ok(principal) = lost.parse() {
                 self.tell(PlaylistNews::Pins { principal });
@@ -1475,12 +1486,20 @@ impl Playlists {
         }
         let (new, added) = match self
             .store
-            .edit_playlist_adding(id, revision, resolved)
+            .edit_playlist_adding(
+                &spoolframe_protocol::PlaylistId::from(id),
+                revision,
+                resolved,
+            )
             .await
         {
             Ok(edited) => edited,
             Err(PlaylistError::Conflict) => {
-                let now = self.store.playlist(id).await?.map_or(0, |row| row.revision);
+                let now = self
+                    .store
+                    .playlist(&spoolframe_protocol::PlaylistId::from(id))
+                    .await?
+                    .map_or(0, |row| row.revision);
                 return Err(PlaylistsError::Conflict { revision: now });
             }
             Err(e) => return Err(e.into()),
@@ -1585,7 +1604,7 @@ impl Playlists {
     pub async fn deleted_with_owner(&self, gone: &[GonePlaylist]) {
         for GonePlaylist { row, pinned } in gone {
             self.let_go_of(row.art.as_deref()).await;
-            self.told_playlist(&row.id, row.revision + 1, Some(Seen::of(row)), None);
+            self.told_playlist(row.id.as_str(), row.revision + 1, Some(Seen::of(row)), None);
             for principal in pinned
                 .iter()
                 .filter(|p| **p != row.owner)
@@ -1600,8 +1619,13 @@ impl Playlists {
     /// who pinned it, but `by`, gets a note.
     async fn remove(&self, row: PlaylistRow, by: &str) -> Result<(), PlaylistsError> {
         let id = row.id.as_str();
-        let pinned = self.store.pinned_by(id).await?;
-        self.store.delete_playlist(id, by).await?;
+        let pinned = self
+            .store
+            .pinned_by(&spoolframe_protocol::PlaylistId::from(id))
+            .await?;
+        self.store
+            .delete_playlist(&spoolframe_protocol::PlaylistId::from(id), by)
+            .await?;
         self.let_go_of(row.art.as_deref()).await;
         self.told_playlist(id, row.revision + 1, Some(Seen::of(&row)), None);
         for principal in pinned.iter().filter_map(|p| p.parse::<Principal>().ok()) {
@@ -1615,7 +1639,11 @@ impl Playlists {
     pub async fn pin(&self, actor: &Actor, id: &str, position: u32) -> Result<(), PlaylistsError> {
         self.seen(actor, id).await?;
         self.store
-            .pin_playlist(&actor.principal.to_string(), id, position as usize)
+            .pin_playlist(
+                &actor.principal,
+                &spoolframe_protocol::PlaylistId::from(id),
+                position as usize,
+            )
             .await?;
         self.tell(PlaylistNews::Pins {
             principal: actor.principal,
@@ -1628,7 +1656,7 @@ impl Playlists {
     pub async fn unpin(&self, actor: &Actor, id: &str) -> Result<(), PlaylistsError> {
         if self
             .store
-            .unpin_playlist(&actor.principal.to_string(), id)
+            .unpin_playlist(&actor.principal, &spoolframe_protocol::PlaylistId::from(id))
             .await?
         {
             self.tell(PlaylistNews::Pins {
@@ -1640,11 +1668,7 @@ impl Playlists {
 
     /// Forget `actor`'s pin notes: a client showed them.
     pub async fn dismiss_pin_notes(&self, actor: &Actor) -> Result<(), PlaylistsError> {
-        if self
-            .store
-            .dismiss_pin_notes(&actor.principal.to_string())
-            .await?
-        {
+        if self.store.dismiss_pin_notes(&actor.principal).await? {
             self.tell(PlaylistNews::Pins {
                 principal: actor.principal,
             });
@@ -1699,10 +1723,9 @@ impl Playlists {
         settings: PlaySettings,
     ) -> Result<(), PlaylistsError> {
         let (row, _) = self.seen(actor, id).await?;
-        let principal = actor.principal.to_string();
         let mut place = self
             .store
-            .playlist_place(&principal, id)
+            .playlist_place(&actor.principal, &spoolframe_protocol::PlaylistId::from(id))
             .await?
             .unwrap_or_default();
         // The entries are read only for a new round: a repeat or
@@ -1719,7 +1742,7 @@ impl Playlists {
         };
         place.settings = settings;
         self.store
-            .set_playlist_place(&principal, &row.id, &place)
+            .set_playlist_place(&actor.principal, &row.id, &place)
             .await?;
         Ok(())
     }
@@ -1743,7 +1766,7 @@ impl Playlists {
         // gets its place once.
         if changed {
             self.store
-                .set_playlist_place(&actor.principal.to_string(), &row.id, &place)
+                .set_playlist_place(&actor.principal, &row.id, &place)
                 .await?;
         }
         let order = order_of_place(&place, &entries);
@@ -1786,10 +1809,7 @@ impl Playlists {
         row: &PlaylistRow,
         chosen: Option<(PlaySettings, Option<EntryId>)>,
     ) -> Result<(PlaceRow, Vec<EntryRow>, bool), PlaylistsError> {
-        let kept = self
-            .store
-            .playlist_place(&actor.principal.to_string(), &row.id)
-            .await?;
+        let kept = self.store.playlist_place(&actor.principal, &row.id).await?;
         let entries = self.order_of(actor, row).await?;
         let now: Vec<EntryId> = entries.iter().map(|e| e.entry_id).collect();
         let kept = kept.unwrap_or_default();
@@ -1844,7 +1864,7 @@ impl Playlists {
         // At the end the next play starts at the top, of the same round.
         place.entry = found.as_ref().map(|next| next.entry);
         self.store
-            .set_playlist_place(&actor.principal.to_string(), &row.id, &place)
+            .set_playlist_place(&actor.principal, &row.id, &place)
             .await?;
         Ok(found)
     }
@@ -1933,9 +1953,14 @@ impl Playlists {
             } => {
                 let revision = self
                     .store
-                    .relink_playlist_entry(&row.id, entry.entry_id, &to.to_string())
+                    .relink_playlist_entry(&row.id, entry.entry_id, &to)
                     .await?;
-                self.told_playlist(&row.id, revision, Some(Seen::of(row)), Some(Seen::of(row)));
+                self.told_playlist(
+                    row.id.as_str(),
+                    revision,
+                    Some(Seen::of(row)),
+                    Some(Seen::of(row)),
+                );
                 (item, markers)
             }
             // All's are not stored: nothing to drop.
@@ -1946,7 +1971,12 @@ impl Playlists {
                     .drop_playlist_entries(&row.id, &[entry.entry_id])
                     .await?
                 {
-                    self.told_playlist(&row.id, revision, Some(Seen::of(row)), Some(Seen::of(row)));
+                    self.told_playlist(
+                        row.id.as_str(),
+                        revision,
+                        Some(Seen::of(row)),
+                        Some(Seen::of(row)),
+                    );
                 }
                 return Ok(None);
             }
@@ -1965,7 +1995,7 @@ impl Playlists {
                         none.insert(self.store.liked_media(&actor.principal.to_string()).await?)
                     }
                 };
-                liked.contains(&item.id().to_string())
+                liked.contains(item.id())
             }
             _ => false,
         };
@@ -1980,10 +2010,7 @@ impl Playlists {
     /// Whether `actor` has watched `entry`'s item. One no longer served
     /// counts as done with.
     async fn watched(&self, actor: &Actor, entry: &EntryRow) -> Result<bool, PlaylistsError> {
-        let Ok(id) = entry.media_id.parse::<MediaId>() else {
-            return Ok(true);
-        };
-        let mut item = match self.catalog.item(&id).await {
+        let mut item = match self.catalog.item(&entry.media_id).await {
             Ok(found) => found.item,
             Err(e) if crate::catalog::unserved(&e) => return Ok(true),
             Err(e) => return Err(e.into()),
@@ -2051,8 +2078,8 @@ impl Playlists {
                 }],
             )
             .await?;
-        self.told_playlist(&row.id, revision, None, Some(Seen::of(&row)));
-        Ok((Some(row.id), count, left_out))
+        self.told_playlist(row.id.as_str(), revision, None, Some(Seen::of(&row)));
+        Ok((Some(row.id.into_string()), count, left_out))
     }
 
     /// The playlists `actor` sees that hold `item` (with `children`, as
@@ -2081,7 +2108,7 @@ impl Playlists {
         };
         let rows = self
             .store
-            .playlists_holding(&actor.principal.to_string(), by, &values)
+            .playlists_holding(&actor.principal, by, &values)
             .await?;
         if rows.is_empty() {
             return Ok(Vec::new());
@@ -2236,10 +2263,9 @@ impl Playlists {
         }
         let at = self.store.server_time_of(at, device_now);
         let principal = actor.principal.to_string();
-        let media_id = track.to_string();
         if self
             .store
-            .liked_changed_at(&principal, &media_id)
+            .liked_changed_at(&principal, track)
             .await?
             .is_some_and(|last| last >= at)
         {
@@ -2257,7 +2283,7 @@ impl Playlists {
         }
         // When it was made on the device, not when it got here.
         self.store
-            .note_liked(&principal, &[media_id], liked, at)
+            .note_liked(&principal, std::slice::from_ref(track), liked, at)
             .await?;
         Ok(Synced::Applied)
     }
@@ -2286,7 +2312,11 @@ impl Playlists {
     /// Which built-in playlist `id` is, if it is one: what a client that
     /// does not take them is refused by.
     pub async fn builtin_of(&self, id: &str) -> Result<Option<Builtin>, PlaylistsError> {
-        Ok(self.store.playlist(id).await?.and_then(|row| row.builtin))
+        Ok(self
+            .store
+            .playlist(&spoolframe_protocol::PlaylistId::from(id))
+            .await?
+            .and_then(|row| row.builtin))
     }
 
     /// `items`, if they may be liked or unliked: 1 to [`MAX_EDITS`]
@@ -2311,7 +2341,7 @@ impl Playlists {
     ) -> Result<PlaylistSummary, PlaylistsError> {
         let row = self
             .store
-            .playlist(id)
+            .playlist(&spoolframe_protocol::PlaylistId::from(id))
             .await?
             .ok_or(PlaylistsError::NotFound)?;
         self.summarized(
@@ -2347,7 +2377,12 @@ impl Playlists {
                 }],
             )
             .await?;
-        self.told_playlist(&row.id, revision, Some(Seen::of(row)), Some(Seen::of(row)));
+        self.told_playlist(
+            row.id.as_str(),
+            revision,
+            Some(Seen::of(row)),
+            Some(Seen::of(row)),
+        );
         Ok(revision)
     }
 
@@ -2364,7 +2399,7 @@ impl Playlists {
             .store
             .builtin_playlist(&actor.principal.to_string(), Builtin::Liked)
             .await?;
-        let mut held: HashSet<String> = self
+        let mut held: HashSet<MediaId> = self
             .store
             .playlist_entries(&row.id)
             .await?
@@ -2380,11 +2415,11 @@ impl Playlists {
             }
         }
         if !new.is_empty() {
-            let liked: Vec<String> = new.iter().map(|e| e.media_id.clone()).collect();
+            let liked: Vec<MediaId> = new.iter().map(|e| e.media_id.clone()).collect();
             self.to_top(&row, new).await?;
             self.noted_liked(actor.principal, &liked, true).await?;
         }
-        self.summary_now(actor, &row.id).await
+        self.summary_now(actor, row.id.as_str()).await
     }
 
     /// Take `items` out of `actor`'s Liked: a track itself; an album each
@@ -2396,21 +2431,21 @@ impl Playlists {
         items: &[MediaId],
     ) -> Result<PlaylistSummary, PlaylistsError> {
         Self::likeable(items)?;
-        let mut tracks: HashSet<String> = HashSet::new();
-        let mut albums: HashSet<String> = HashSet::new();
+        let mut tracks: HashSet<MediaId> = HashSet::new();
+        let mut albums: HashSet<MediaId> = HashSet::new();
         for item in items {
             if item.kind() == MediaKind::Track {
-                tracks.insert(item.to_string());
+                tracks.insert(item.clone());
                 continue;
             }
-            albums.insert(item.to_string());
+            albums.insert(item.clone());
             match self.catalog.item(item).await {
                 Ok(found) => tracks.extend(
                     found
                         .children
                         .iter()
                         .filter(|c| matches!(c, Item::Track(_)))
-                        .map(|c| c.id().to_string()),
+                        .map(|c| c.id().clone()),
                 ),
                 // Gone from the library: its tracks go by their album.
                 Err(e) if crate::catalog::unserved(&e) => {}
@@ -2439,7 +2474,7 @@ impl Playlists {
                 })
                 .collect();
             if removed.is_empty() {
-                return self.summary_now(actor, &row.id).await;
+                return self.summary_now(actor, row.id.as_str()).await;
             }
             let removes = removed
                 .iter()
@@ -2452,14 +2487,14 @@ impl Playlists {
             {
                 Ok(revision) => {
                     self.told_playlist(
-                        &row.id,
+                        row.id.as_str(),
                         revision,
                         Some(Seen::of(&row)),
                         Some(Seen::of(&row)),
                     );
-                    let unliked: Vec<String> = removed.into_iter().map(|e| e.media_id).collect();
+                    let unliked: Vec<MediaId> = removed.into_iter().map(|e| e.media_id).collect();
                     self.noted_liked(actor.principal, &unliked, false).await?;
-                    return self.summary_now(actor, &row.id).await;
+                    return self.summary_now(actor, row.id.as_str()).await;
                 }
                 // Another device removed one meanwhile: again, on the new
                 // revision.
@@ -2491,7 +2526,7 @@ impl Playlists {
         }
         let liked = self.store.liked_media(&actor.principal.to_string()).await?;
         if let Item::Track(track) = item {
-            let heart = if liked.contains(&track.id.to_string()) {
+            let heart = if liked.contains(&track.id) {
                 Liked::All
             } else {
                 Liked::None
@@ -2505,7 +2540,7 @@ impl Playlists {
             .collect();
         let hearted: Vec<MediaId> = tracks
             .iter()
-            .filter(|id| liked.contains(&id.to_string()))
+            .filter(|id| liked.contains(**id))
             .map(|id| (*id).clone())
             .collect();
         Ok((
@@ -2555,7 +2590,7 @@ impl Playlists {
             .builtin_playlist(&principal, Builtin::Liked)
             .await?;
         self.to_top(&row, entries).await?;
-        Ok((Some(row.id), count, left_out))
+        Ok((Some(row.id.into_string()), count, left_out))
     }
 }
 
@@ -2595,7 +2630,7 @@ impl Playlists {
             if actor.federated { " federated" } else { "" },
             crate::catalog::scope::key_now()
         );
-        let key = (row.id.clone(), row.revision, viewer);
+        let key = (row.id.to_string(), row.revision, viewer);
         if let Some((at, id)) = self.mosaics.lock().get(&key)
             && at.elapsed() < MOSAIC_FOR
         {
@@ -2616,7 +2651,7 @@ impl Playlists {
                         .unwrap_or_else(|| entry.media_id.clone()),
                 )
             })
-            .filter_map(|entry| entry.media_id.parse::<MediaId>().ok())
+            .map(|entry| entry.media_id.clone())
             .take(MOSAIC_LOOKUPS)
             .collect();
         tracing::Span::current().record("lookups", looked_up.len());
@@ -2753,7 +2788,10 @@ impl Playlists {
                 ),
                 _ => None,
             };
-            let (revision, had) = self.store.set_playlist_art(id, art.as_deref()).await?;
+            let (revision, had) = self
+                .store
+                .set_playlist_art(&spoolframe_protocol::PlaylistId::from(id), art.as_deref())
+                .await?;
             (revision, had, art)
         };
         if had != art {
@@ -2761,7 +2799,7 @@ impl Playlists {
         }
         let row = self
             .store
-            .playlist(id)
+            .playlist(&spoolframe_protocol::PlaylistId::from(id))
             .await?
             .ok_or(PlaylistsError::NotFound)?;
         self.told_playlist(id, revision, Some(Seen::of(&row)), Some(Seen::of(&row)));
@@ -2790,7 +2828,7 @@ impl Playlists {
     pub async fn sees_art(&self, actor: &Actor, art: &ArtworkId) -> Result<bool, PlaylistsError> {
         Ok(self
             .store
-            .playlist_art_seen_by(&actor.principal.to_string(), &art.to_string())
+            .playlist_art_seen_by(&actor.principal, &art.to_string())
             .await?)
     }
 
@@ -2857,7 +2895,7 @@ struct Lookup<'a> {
     /// How they are played.
     settings: PlaySettings,
     /// The user's Liked, read when a track is first found.
-    liked: Option<HashSet<String>>,
+    liked: Option<HashSet<MediaId>>,
     /// Each entry looked at, as it plays (watched or not) if it can.
     plays: HashMap<EntryId, Option<PlaylistNext>>,
 }
@@ -2987,33 +3025,33 @@ fn tracks_of(children: Vec<Item>) -> Vec<Item> {
 /// a legacy agent's id taken as the new agents' it names. Plex's keys are
 /// one sequence, and a rebuilt PMS gives an item's old key to another;
 /// without ids to tell by, the key is taken at its word.
-fn another_item(added: &[String], item: &Item) -> bool {
+fn another_item(added: &[spoolframe_types::ExternalId], item: &Item) -> bool {
     let now = item.merge().map_or(&[][..], |m| m.external_ids.as_slice());
     let added: Vec<_> = added
         .iter()
-        .map(|id| spoolframe_plex::normalized_guid(id))
+        .map(|id| spoolframe_plex::normalized_guid(id.as_str()))
         .collect();
     !added.is_empty()
         && !now.is_empty()
         && !now
             .iter()
-            .any(|id| added.contains(&spoolframe_plex::normalized_guid(id)))
+            .any(|id| added.contains(&spoolframe_plex::normalized_guid(id.as_str())))
 }
 
 /// The entry `item` makes.
-fn new_entry(item: &Item, external_ids: Vec<String>) -> NewEntry {
+fn new_entry(item: &Item, external_ids: Vec<spoolframe_types::ExternalId>) -> NewEntry {
     let (kind, show_id, album_id, artist_id) = match item {
-        Item::Episode(e) => ("episode", Some(e.show_id.to_string()), None, None),
+        Item::Episode(e) => ("episode", Some(e.show_id.clone()), None, None),
         Item::Track(t) => (
             "track",
             None,
-            Some(t.album_id.to_string()),
-            Some(t.artist_id.to_string()),
+            Some(t.album_id.clone()),
+            Some(t.artist_id.clone()),
         ),
         _ => ("movie", None, None, None),
     };
     NewEntry {
-        media_id: item.id().to_string(),
+        media_id: item.id().clone(),
         kind: kind.into(),
         show_id,
         album_id,

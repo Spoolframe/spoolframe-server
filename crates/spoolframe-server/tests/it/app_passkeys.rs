@@ -225,7 +225,7 @@ async fn begin_registration(device: &TestClient, session: &SessionId) -> Passkey
         .await
     {
         Response::Ok(Reply::PasskeyRegistrationBegun(begun)) => begun.for_server(
-            device.conn.remote_id().as_bytes(),
+            &spoolframe_protocol::EndpointKey::from_bytes(*device.conn.remote_id().as_bytes()),
             &device.server_id().await,
         ),
         other => panic!("not begun: {other:?}"),
@@ -258,7 +258,7 @@ async fn begin_sign_in(device: &TestClient, username: Option<&str>) -> PasskeyRe
     };
     match device.call(None, request).await {
         Response::Ok(Reply::PasskeySignInBegun(begun)) => begun.for_server(
-            device.conn.remote_id().as_bytes(),
+            &spoolframe_protocol::EndpointKey::from_bytes(*device.conn.remote_id().as_bytes()),
             &device.server_id().await,
         ),
         other => panic!("not begun: {other:?}"),
@@ -335,7 +335,12 @@ async fn a_passkey_made_in_the_app_signs_in_on_a_server_without_a_public_url() {
         finish_registration(&phone, &session, made).await,
         Response::Ok(Reply::Done)
     );
-    let kept = server.store.passkey(&b64(&id)).await.unwrap().unwrap();
+    let kept = server
+        .store
+        .passkey(&spoolframe_protocol::CredentialId::from(b64(&id)))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
         (kept.name.as_str(), kept.rp_id),
         ("Alice's iPhone", server.server_id.rp_id())
@@ -366,7 +371,7 @@ async fn a_passkey_made_in_the_app_signs_in_on_a_server_without_a_public_url() {
     assert!(
         server
             .store
-            .passkey(&b64(&id))
+            .passkey(&spoolframe_protocol::CredentialId::from(b64(&id)))
             .await
             .unwrap()
             .unwrap()
@@ -450,7 +455,10 @@ async fn a_challenge_made_for_another_server_is_refused() {
     };
     let mut app = App::new();
     let made = app.create(
-        &begun.for_server(&ANOTHER_SERVER, &server.server_id),
+        &begun.for_server(
+            &spoolframe_protocol::EndpointKey::from_bytes(ANOTHER_SERVER),
+            &server.server_id,
+        ),
         "Alice's iPhone",
     );
     assert_eq!(finish_registration(&phone, &session, made).await, REFUSED);
@@ -465,7 +473,10 @@ async fn a_challenge_made_for_another_server_is_refused() {
         Response::Ok(Reply::PasskeySignInBegun(begun)) => begun,
         other => panic!("not begun: {other:?}"),
     };
-    let signed = app.get(&begun.for_server(&ANOTHER_SERVER, &server.server_id));
+    let signed = app.get(&begun.for_server(
+        &spoolframe_protocol::EndpointKey::from_bytes(ANOTHER_SERVER),
+        &server.server_id,
+    ));
     assert_eq!(finish_sign_in(&tv, signed).await, REFUSED);
     server.stop().await;
 }
@@ -1074,7 +1085,13 @@ pub(crate) async fn web_passkey(server: &TestServer, username: &str, id: &str, n
         .id;
     server
         .store
-        .add_passkey(user, id, name, "{}", "localhost")
+        .add_passkey(
+            user,
+            &spoolframe_protocol::CredentialId::from(id),
+            name,
+            "{}",
+            "localhost",
+        )
         .await
         .unwrap();
 }
@@ -1104,7 +1121,7 @@ async fn bob_with_a_passkey(server: &TestServer) -> String {
     register(&phone, &session, &mut App::new(), "Bob's phone").await;
     let listed = passkeys(&phone, &session).await;
     assert_eq!(listed.len(), 1);
-    listed[0].id.clone()
+    String::from(listed[0].id.clone())
 }
 
 /// What the app is told of a passkey `id` its user does not have.
@@ -1230,7 +1247,10 @@ async fn the_app_removes_a_passkey_only_soon_after_signing_in() {
     let tv = device(&server, "Living room TV").await;
     assert_eq!(sign_in(&tv, &mut app).await, REFUSED);
     // Gone is gone.
-    assert_eq!(phone.call(Some(&again), remove()).await, not_found(&id));
+    assert_eq!(
+        phone.call(Some(&again), remove()).await,
+        not_found(id.as_str())
+    );
     server.stop().await;
 }
 
@@ -1272,7 +1292,7 @@ async fn another_user_s_passkey_is_not_found() {
                 .call(
                     Some(&session),
                     Request::RenamePasskey {
-                        id: id.to_owned(),
+                        id: id.to_owned().into(),
                         name: "Mine now".into(),
                     },
                 )
@@ -1281,7 +1301,12 @@ async fn another_user_s_passkey_is_not_found() {
         );
         assert_eq!(
             phone
-                .call(Some(&session), Request::RemovePasskey { id: id.to_owned() })
+                .call(
+                    Some(&session),
+                    Request::RemovePasskey {
+                        id: id.to_owned().into()
+                    }
+                )
                 .await,
             not_found(id)
         );
@@ -1352,7 +1377,7 @@ fn code(err: jsonrpsee::core::ClientError) -> i32 {
 
 /// Make `session`'s sign-in an hour older.
 async fn age(server: &TestServer, session: &SessionId) {
-    let hash = spoolframe_server::auth::SessionToken(session.0.clone()).hash();
+    let hash = spoolframe_server::auth::SessionToken::from(session.expose().to_owned()).hash();
     sql(
         server,
         "UPDATE sessions SET authenticated_at = authenticated_at - 3600 WHERE token_hash = ?1",

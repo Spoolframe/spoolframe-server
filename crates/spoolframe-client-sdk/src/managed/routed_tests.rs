@@ -98,8 +98,8 @@ impl Paired {
         // A keep-alive reads one byte.
         paired.body(1, &[0]);
         home.pair_with(RemoteHints {
-            server_id: paired.server_id(),
-            endpoint_id: paired.id(),
+            server_id: paired.server_id().parse().unwrap(),
+            endpoint_id: paired.id().parse().unwrap(),
             addrs: paired.addrs().iter().map(ToString::to_string).collect(),
             relays: Vec::new(),
             online: true,
@@ -123,11 +123,27 @@ impl Paired {
         let client = Client::open_with_options(Arc::new(MemoryStorage::default()), device, options)
             .await
             .unwrap();
-        client.add_address(&home.id(), home.addrs()).unwrap();
-        client.connect(&home.id()).await.unwrap();
-        client.pin(&home.id(), true).await.unwrap();
+        client
+            .add_address(
+                &crate::client::parse_server_key(&home.id()).unwrap(),
+                home.addrs(),
+            )
+            .unwrap();
+        client
+            .connect(&crate::client::parse_server_key(&home.id()).unwrap())
+            .await
+            .unwrap();
+        client
+            .pin(&crate::client::parse_server_key(&home.id()).unwrap(), true)
+            .await
+            .unwrap();
         let alice = client
-            .sign_in(&home.id(), "alice", "pw", false)
+            .sign_in(
+                &crate::client::parse_server_key(&home.id()).unwrap(),
+                "alice",
+                "pw",
+                false,
+            )
             .await
             .unwrap();
         Self {
@@ -148,8 +164,10 @@ impl Paired {
     /// [`Paired::paused_and_ended`], `meanwhile` done to the paused
     /// playback before its server ends it.
     async fn paused_then(&self, meanwhile: impl FnOnce(&ManagedPlayback)) -> ManagedPlayback {
-        let film =
-            MediaId::federated(&self.paired.server_id(), &"plex:movie:1".parse().unwrap()).unwrap();
+        let film = MediaId::federated(
+            &self.paired.server_id().parse().unwrap(),
+            &"plex:movie:1".parse().unwrap(),
+        );
         let playback = self
             .alice
             .open_any_playback(&film, None, PlaybackOptions::default())

@@ -291,8 +291,22 @@ async fn a_track_played_long_enough_counts_and_one_stopped_early_does_not() {
         .collect();
     assert_eq!(seen, [(true, 300_000, true), (false, 60_000, true)]);
     assert_eq!(rows[0].kind, "track");
-    assert_eq!(rows[0].album_id.as_deref(), Some("plex:album:31"));
-    assert_eq!(rows[0].artist_id.as_deref(), Some("plex:artist:30"));
+    assert_eq!(
+        rows[0]
+            .album_id
+            .as_ref()
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("plex:album:31")
+    );
+    assert_eq!(
+        rows[0]
+            .artist_id
+            .as_ref()
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("plex:artist:30")
+    );
     assert_eq!(rows[0].path, "iroh");
     assert_eq!(rows[0].device_name.as_deref(), Some("Living room"));
     assert!(rows[0].playback_id.is_some());
@@ -457,13 +471,13 @@ async fn a_user_who_leaves_takes_their_plays() {
     tv.hello_as(Some("Living room")).await;
     let token = session(sign_in(&tv, 7, 9).await);
     let who = Principal::PortableUser(sam);
-    let external_ids = ["test://32".to_owned()];
+    let external_ids = [spoolframe_types::ExternalId::from("test://32")];
     server
         .store
         .open_play(
             who,
             NewPlay {
-                media_id: "plex:track:32",
+                media_id: &"plex:track:32".parse().unwrap(),
                 kind: PlayedKind::Track,
                 show_id: None,
                 album_id: None,
@@ -489,7 +503,7 @@ async fn a_user_who_leaves_takes_their_plays() {
     // Their external ids went too: nothing re-links to them.
     let under = server
         .store
-        .plays_under_another_key(who, "plex:track:99", &external_ids)
+        .plays_under_another_key(who, &"plex:track:99".parse().unwrap(), &external_ids)
         .await
         .unwrap();
     assert_eq!(under, None);
@@ -632,13 +646,13 @@ async fn a_stop_ends_the_playback_when_its_play_cannot_be_closed() {
 async fn a_start_brings_plays_under_an_earlier_key_over() {
     let (server, tv, alice, _) = household("plays-start-relink").await;
     let who = principal(&server, "alice").await;
-    let external_ids = ["test://32".to_owned()];
+    let external_ids = [spoolframe_types::ExternalId::from("test://32")];
     let old = server
         .store
         .open_play(
             who,
             NewPlay {
-                media_id: "plex:track:999",
+                media_id: &"plex:track:999".parse().unwrap(),
                 kind: PlayedKind::Track,
                 show_id: None,
                 album_id: None,
@@ -660,7 +674,7 @@ async fn a_start_brings_plays_under_an_earlier_key_over() {
     let rows = closed_plays(&server, who, 2).await;
     assert_eq!(rows[0].id, old);
     assert!(
-        rows.iter().all(|r| r.media_id == track().to_string()),
+        rows.iter().all(|r| r.media_id == track().clone()),
         "{rows:?}"
     );
     tv.close().await;

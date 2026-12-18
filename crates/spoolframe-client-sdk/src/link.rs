@@ -350,7 +350,7 @@ impl Link {
 
     /// Whether the server signed this device out of `session`.
     pub fn has_ended(&self, session: &SessionId) -> bool {
-        self.ended.lock().contains(&session.0)
+        self.ended.lock().contains(session.expose())
     }
 
     /// The server signed this device out of `sessions`.
@@ -964,7 +964,7 @@ async fn signed_out(link: &Link, client: &Weak<Inner>) {
     tracing::info!(server = %link.id, "signed out by the server; its sessions here are ended");
     if let Some(inner) = client.upgrade() {
         match (Client { inner }).end_every_session(link.id).await {
-            Ok(tokens) => link.end(tokens),
+            Ok(tokens) => link.end(tokens.into_iter().map(|t| t.expose().to_owned())),
             Err(e) => tracing::warn!(server = %link.id, error = %e, "cannot end the sessions kept"),
         }
     }
@@ -1057,14 +1057,16 @@ fn tell_playlists(client: &Weak<Inner>, id: EndpointId, change: crate::PlaylistC
     use crate::catalog_cache::Clear;
     let clear = match &change {
         crate::PlaylistChange::Changed { id, .. } | crate::PlaylistChange::Gone { id } => {
-            Clear::Playlist(id.clone())
+            Clear::Playlist(spoolframe_protocol::PlaylistId::from(
+                id.clone().into_string(),
+            ))
         }
         crate::PlaylistChange::PinsChanged => Clear::Pins,
     };
     clear_catalog(client, id, clear);
     if let Some(inner) = client.upgrade() {
         let _ = inner.playlist_events.send(crate::PlaylistEvent {
-            server: id.to_string(),
+            server: crate::client::endpoint_key(&id),
             change,
         });
     }
@@ -1074,7 +1076,7 @@ fn tell_playlists(client: &Weak<Inner>, id: EndpointId, change: crate::PlaylistC
 fn tell_profiles(client: &Weak<Inner>, id: EndpointId, change: crate::ProfileChange) {
     if let Some(inner) = client.upgrade() {
         let _ = inner.profile_events.send(crate::ProfileEvent {
-            server: id.to_string(),
+            server: crate::client::endpoint_key(&id),
             change,
         });
     }
@@ -1114,13 +1116,13 @@ async fn apply(event: Event, id: EndpointId, client: &Weak<Inner>) -> std::ops::
             if let Some(inner) = client.upgrade() {
                 inner
                     .downloads
-                    .playlist_changed(id, &playlist, Some(revision));
+                    .playlist_changed(id, playlist.as_str(), Some(revision));
             }
             tell_playlists(
                 client,
                 id,
                 crate::PlaylistChange::Changed {
-                    id: playlist,
+                    id: spoolframe_protocol::PlaylistId::from(playlist.to_string()),
                     revision,
                 },
             );
@@ -1134,9 +1136,17 @@ async fn apply(event: Event, id: EndpointId, client: &Weak<Inner>) -> std::ops::
                 },
             );
             if let Some(inner) = client.upgrade() {
-                inner.downloads.playlist_changed(id, &playlist, None);
+                inner
+                    .downloads
+                    .playlist_changed(id, playlist.as_str(), None);
             }
-            tell_playlists(client, id, crate::PlaylistChange::Gone { id: playlist });
+            tell_playlists(
+                client,
+                id,
+                crate::PlaylistChange::Gone {
+                    id: spoolframe_protocol::PlaylistId::from(playlist.to_string()),
+                },
+            );
         }
         Event::PinsChanged => tell_playlists(client, id, crate::PlaylistChange::PinsChanged),
         // Liked downloaded is asked about again; kept hearts go.
@@ -1184,7 +1194,7 @@ async fn apply(event: Event, id: EndpointId, client: &Weak<Inner>) -> std::ops::
         } => {
             if let Some(inner) = client.upgrade() {
                 let _ = inner.subtitle_events.send(crate::SubtitleTimingEvent {
-                    server: id.to_string(),
+                    server: crate::client::endpoint_key(&id),
                     id: item,
                     track,
                     timing,
@@ -1194,7 +1204,7 @@ async fn apply(event: Event, id: EndpointId, client: &Weak<Inner>) -> std::ops::
         // The download manager asks again at once.
         Event::DownloadChanged { id: download, .. } => {
             if let Some(inner) = client.upgrade() {
-                inner.downloads.server_event(id, download);
+                inner.downloads.server_event(id, String::from(download));
             }
         }
         // Experimental: for whoever lists the libraries.
@@ -1202,7 +1212,7 @@ async fn apply(event: Event, id: EndpointId, client: &Weak<Inner>) -> std::ops::
             clear_catalog(client, id, crate::catalog_cache::Clear::Everything);
             if let Some(inner) = client.upgrade() {
                 let _ = inner.library_events.send(crate::LibrariesChanged {
-                    server: id.to_string(),
+                    server: crate::client::endpoint_key(&id),
                 });
             }
         }
@@ -1212,10 +1222,10 @@ async fn apply(event: Event, id: EndpointId, client: &Weak<Inner>) -> std::ops::
         Event::WatchChanged { items } => {
             if let Some(inner) = client.upgrade() {
                 if let Some(catalog) = &inner.catalog {
-                    catalog.watch_changed(&id.to_string(), &items);
+                    catalog.watch_changed(&(crate::client::endpoint_key(&id)).to_string(), &items);
                 }
                 let _ = inner.watch_events.send(crate::WatchEvent {
-                    server: id.to_string(),
+                    server: crate::client::endpoint_key(&id),
                     items,
                 });
             }
@@ -1247,7 +1257,7 @@ async fn apply(event: Event, id: EndpointId, client: &Weak<Inner>) -> std::ops::
                 inner
                     .downloads
                     .locks
-                    .pin_changed(&id.to_string(), &user, required)
+                    .pin_changed(&crate::client::endpoint_key(&id), &user, required)
                     .await;
             }
             tell_profiles(
@@ -1404,14 +1414,14 @@ mod tests {
                 server_protocol: None,
             },
             SdkError::IdentityChanged {
-                saved: "a".into(),
-                now: "b".into(),
+                saved: spoolframe_protocol::EndpointKey::from_bytes([1; 32]),
+                now: spoolframe_protocol::EndpointKey::from_bytes([2; 32]),
                 server_id: None,
             },
             SdkError::ServerIdChanged {
-                endpoint_id: "a".into(),
-                saved: "b".into(),
-                now: "c".into(),
+                endpoint_id: spoolframe_protocol::EndpointKey::from_bytes([1; 32]),
+                saved: spoolframe_protocol::ServerId::from_bytes([1; 10]).to_string(),
+                now: spoolframe_protocol::ServerId::from_bytes([2; 10]),
             },
             SdkError::WrongServer {
                 expected: "a".into(),

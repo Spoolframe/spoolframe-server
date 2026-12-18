@@ -392,7 +392,7 @@ pub(super) fn link_reading(
 /// film from a relay or from a path that will not hold still.
 pub(super) async fn watch_link(
     connection: iroh::endpoint::WeakConnectionHandle,
-    endpoint_hex: String,
+    endpoint: spoolframe_protocol::EndpointKey,
     state: std::sync::Weak<ConnectionState>,
     playbacks: Arc<crate::playback::Playbacks>,
 ) {
@@ -419,7 +419,7 @@ pub(super) async fn watch_link(
             return;
         };
         state.count_link(&live, true);
-        if !playbacks.live_on(&endpoint_hex) {
+        if !playbacks.live_on(&endpoint) {
             from = None;
             continue;
         }
@@ -434,7 +434,7 @@ pub(super) async fn watch_link(
             &counters,
             now.saturating_duration_since(at).as_secs_f64(),
         );
-        playbacks.record_link(&endpoint_hex, &interval, &path);
+        playbacks.record_link(&endpoint, &interval, &path);
         tracing::info!(
             target: "spoolframe_server::link",
             endpoint = %state.peer.endpoint.fmt_short(),

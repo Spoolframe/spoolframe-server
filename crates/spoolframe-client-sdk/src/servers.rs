@@ -42,6 +42,7 @@
 //! was reached at, each for [`MAX_ADDR_AGE`]: nothing says which it
 //! still has.
 
+use spoolframe_protocol::{EndpointKey, ServerId};
 use std::net::SocketAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -84,12 +85,12 @@ pub(crate) struct KnownAddr {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SavedServer {
     pub name: String,
-    pub endpoint_id: String,
+    pub endpoint_id: EndpointKey,
     /// The server id pinned with the key: the pin is the pair. Taken
     /// at the first connect; `None` when the file has none, until the next
     /// connect pins it.
     #[serde(default)]
-    pub server_id: Option<String>,
+    pub server_id: Option<PinnedId>,
     /// Where it was reached, newest first. Changed only by
     /// [`SavedServer::saw`].
     #[serde(default)]
@@ -216,11 +217,16 @@ impl SavedServer {
         true
     }
 
+    /// The server id pinned, if the file's text is one.
+    pub fn pinned_id(&self) -> Option<&ServerId> {
+        self.server_id.as_ref().and_then(PinnedId::id)
+    }
+
     /// A key pinned now, from a connection to it just made at `addrs`.
     pub fn pinned_now(
         name: String,
-        endpoint_id: String,
-        server_id: String,
+        endpoint_id: EndpointKey,
+        server_id: ServerId,
         addrs: Vec<SocketAddr>,
         verified: bool,
     ) -> Self {
@@ -228,7 +234,7 @@ impl SavedServer {
         let mut server = Self {
             name,
             endpoint_id,
-            server_id: Some(server_id),
+            server_id: Some(server_id.into()),
             known_addrs: Vec::new(),
             legacy_addrs: Vec::new(),
             verified,
@@ -457,8 +463,8 @@ pub(crate) fn time_ms(ms: u64) -> SystemTime {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct ServerEntry {
-    /// The server's identity, hex.
-    pub endpoint_id: String,
+    /// The server's identity: hex to Kotlin and Swift.
+    pub endpoint_id: EndpointKey,
     pub name: String,
     /// Where it was heard, reached, or said it is once signed in:
     /// every hint for dialing, never its identity.
@@ -492,7 +498,7 @@ pub struct ServerEntry {
     /// with. `None` for a server only heard on the LAN, or saved with no server
     /// id and not connected to since. Its app passkeys are for
     /// `<server id>.spoolframe.app`.
-    pub server_id: Option<String>,
+    pub server_id: Option<ServerId>,
     /// Saved, with this key pinned.
     pub pinned: bool,
     /// Pinned after the user confirmed the fingerprint; a pinned server
@@ -557,12 +563,107 @@ pub fn display_host(addrs: &[SocketAddr]) -> Option<String> {
         .or_else(|| addrs.first().map(|a| a.ip().to_string()))
 }
 
+/// A saved server's pinned server id, as the file has it. An SDK before
+/// the id was typed kept any text the server or a pairing gave (the TV's
+/// pairing saved one unchecked), so text that is not a server id is kept,
+/// and written back, as it is: it is still a pin, no server answers with
+/// it, and a connect under the key is refused with
+/// [`crate::SdkError::ServerIdChanged`] until the user replaces the pin,
+/// as before. It never reads as none pinned, which would let the next
+/// server that answers under the key pin its own id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub(crate) enum PinnedId {
+    Id(ServerId),
+    /// Text that is not a server id.
+    Unreadable(String),
+}
+
+impl PinnedId {
+    /// The server id, if the text is one.
+    pub fn id(&self) -> Option<&ServerId> {
+        match self {
+            Self::Id(id) => Some(id),
+            Self::Unreadable(_) => None,
+        }
+    }
+
+    /// Whether `id` is the server id pinned: never, for text that is not
+    /// one.
+    pub fn is(&self, id: &ServerId) -> bool {
+        self.id() == Some(id)
+    }
+}
+
+impl From<ServerId> for PinnedId {
+    fn from(id: ServerId) -> Self {
+        Self::Id(id)
+    }
+}
+
+impl From<String> for PinnedId {
+    fn from(text: String) -> Self {
+        match ServerId::parse(&text) {
+            Ok(id) => Self::Id(id),
+            Err(_) => Self::Unreadable(text),
+        }
+    }
+}
+
+impl From<PinnedId> for String {
+    fn from(pinned: PinnedId) -> String {
+        match pinned {
+            PinnedId::Id(id) => id.to_string(),
+            PinnedId::Unreadable(text) => text,
+        }
+    }
+}
+
+impl std::fmt::Display for PinnedId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Id(id) => id.fmt(f),
+            Self::Unreadable(text) => f.write_str(text),
+        }
+    }
+}
+
+/// Whether a saved server's row failed to read because its key is not a
+/// server key: the one failure that leaves a row out. Such a row could
+/// never be dialled; any other failure fails the whole load, as before, so
+/// that a save never writes a list without a server it could not read.
+fn unusable_key(row: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Key {
+        endpoint_id: String,
+    }
+    serde_json::from_str::<Key>(row).is_ok_and(|k| k.endpoint_id.parse::<EndpointKey>().is_err())
+}
+
 pub(crate) async fn load(storage: &dyn Storage) -> Result<Vec<SavedServer>, StorageError> {
     match storage.data(keys::SERVERS).await? {
         None => Ok(Vec::new()),
         Some(bytes) => {
-            let mut servers: Vec<SavedServer> = serde_json::from_slice(&bytes)
-                .map_err(|e| StorageError(format!("the saved servers cannot be read: {e}")))?;
+            let cannot = |e| StorageError(format!("the saved servers cannot be read: {e}"));
+            // Each row as its own text, not a `serde_json::Value`, so that
+            // a row reads exactly as it did in one piece (a field given
+            // twice is still refused).
+            let rows: Vec<Box<serde_json::value::RawValue>> =
+                serde_json::from_slice(&bytes).map_err(cannot)?;
+            // One row at a time: a row whose key is not a server key (an
+            // SDK before the key was typed kept any text) could never be
+            // dialled, and must not hide the rest of the list. Any other
+            // failure is the whole list's, as before.
+            let mut servers = Vec::with_capacity(rows.len());
+            for row in rows {
+                match serde_json::from_str::<SavedServer>(row.get()) {
+                    Ok(server) => servers.push(server),
+                    Err(e) if unusable_key(row.get()) => {
+                        tracing::warn!(error = %e, "a saved server left out: its key is not a server key")
+                    }
+                    Err(e) => return Err(cannot(e)),
+                }
+            }
             let now = now();
             for server in &mut servers {
                 server.migrate(now);
@@ -617,8 +718,122 @@ mod tests {
     const OLD_FILE: &str = r#"[
         {"name": "Nimble", "endpoint_id": "ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12",
          "last_known_addrs": ["192.168.1.10:4433"], "verified": true},
-        {"name": "Cabin", "endpoint_id": "cd34"}
+        {"name": "Cabin", "endpoint_id": "cd34cd34cd34cd34cd34cd34cd34cd34cd34cd34cd34cd34cd34cd34cd34cd34"}
     ]"#;
+
+    /// An SDK before the id was typed could save any text as the pinned
+    /// server id. It is still a pin, kept and written back as it is: it
+    /// never reads as none pinned, which would let the next server under
+    /// the key pin its own id.
+    #[tokio::test]
+    async fn a_pinned_server_id_that_is_not_one_is_kept_as_saved() {
+        let storage = MemoryStorage::default();
+        let file =
+            format!(r#"[{{"name": "Nimble", "endpoint_id": "{ID}", "server_id": "not an id"}}]"#);
+        storage
+            .set_data(keys::SERVERS, Some(file.into_bytes()))
+            .await
+            .unwrap();
+        let servers = load(&storage).await.unwrap();
+        assert_eq!(
+            servers[0].server_id,
+            Some(PinnedId::Unreadable("not an id".into()))
+        );
+        assert_eq!(servers[0].pinned_id(), None);
+        assert!(
+            !servers[0]
+                .server_id
+                .as_ref()
+                .unwrap()
+                .is(&SERVER_ID.parse().unwrap())
+        );
+        save(&storage, &servers).await.unwrap();
+        assert_eq!(load(&storage).await.unwrap(), servers);
+    }
+
+    /// A pin an app made with a key's base32 spelling, which iroh read and
+    /// the SDK before the key was typed saved as given: it loads, with its
+    /// server id, its addresses and its verification, and a save keeps all
+    /// of it, the key now in hex.
+    #[tokio::test]
+    async fn a_base32_pin_survives_a_load_and_a_save_with_all_it_had() {
+        let key = iroh::SecretKey::from_bytes(&[9; 32]).public();
+        let base32 = data_encoding::BASE32_NOPAD.encode(key.as_bytes());
+        let file = format!(
+            r#"[{{"name": "Nimble", "endpoint_id": "{base32}", "server_id": "{SERVER_ID}",
+                 "known_addrs": [{{"addr": "192.168.1.10:4433", "last_seen": 1700000000}}],
+                 "verified": true, "pinned_at": 1600000000, "verified_at": 1600000001}}]"#
+        );
+        let storage = MemoryStorage::default();
+        storage
+            .set_data(keys::SERVERS, Some(file.into_bytes()))
+            .await
+            .unwrap();
+        let servers = load(&storage).await.unwrap();
+        let [server] = servers.as_slice() else {
+            panic!("the base32 pin was left out: {servers:?}");
+        };
+        assert_eq!(server.endpoint_id, crate::client::endpoint_key(&key));
+        assert_eq!(server.pinned_id().map(|id| id.as_str()), Some(SERVER_ID));
+        assert_eq!(
+            server
+                .known_addrs
+                .iter()
+                .map(|k| k.addr)
+                .collect::<Vec<_>>(),
+            ["192.168.1.10:4433".parse::<SocketAddr>().unwrap()]
+        );
+        assert!(server.verified);
+        assert_eq!(
+            (server.pinned_at, server.verified_at),
+            (Some(1600000000), Some(1600000001))
+        );
+        save(&storage, &servers).await.unwrap();
+        let saved = String::from_utf8(storage.data(keys::SERVERS).await.unwrap().unwrap()).unwrap();
+        assert!(saved.contains(&key.to_string()), "{saved}");
+        assert_eq!(load(&storage).await.unwrap(), servers);
+    }
+
+    /// Only a key that is not a server key leaves a row out. A row that
+    /// fails for anything else fails the load, as before, so the next save
+    /// cannot write a list without it.
+    #[tokio::test]
+    async fn a_row_that_fails_for_another_reason_fails_the_load() {
+        for row in [
+            format!(
+                r#"{{"name": "Nimble", "endpoint_id": "{ID}", "last_known_addrs": ["not an address"]}}"#
+            ),
+            // A field given twice, which a whole-file read refused.
+            format!(r#"{{"name": "Nimble", "name": "Cabin", "endpoint_id": "{ID}"}}"#),
+        ] {
+            let storage = MemoryStorage::default();
+            storage
+                .set_data(keys::SERVERS, Some(format!("[{row}]").into_bytes()))
+                .await
+                .unwrap();
+            assert!(load(&storage).await.is_err(), "{row}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_row_without_a_server_key_is_left_out_and_the_rest_kept() {
+        let storage = MemoryStorage::default();
+        let file = r#"[
+            {"name": "Cabin", "endpoint_id": "cd34"},
+            {"name": "Nimble", "endpoint_id": "ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12"}
+        ]"#;
+        storage
+            .set_data(keys::SERVERS, Some(file.as_bytes().to_vec()))
+            .await
+            .unwrap();
+        let names: Vec<String> = load(&storage)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(names, ["Nimble"]);
+    }
 
     #[tokio::test]
     async fn an_old_file_keeps_every_server_with_its_dates_unknown() {
@@ -635,7 +850,7 @@ mod tests {
             [
                 SavedServer {
                     name: "Nimble".into(),
-                    endpoint_id: ID.into(),
+                    endpoint_id: ID.parse().unwrap(),
                     server_id: None,
                     known_addrs: vec![KnownAddr {
                         addr: "192.168.1.10:4433".parse().unwrap(),
@@ -660,7 +875,7 @@ mod tests {
                 },
                 SavedServer {
                     name: "Cabin".into(),
-                    endpoint_id: "cd34".into(),
+                    endpoint_id: "cd34".repeat(16).parse().unwrap(),
                     server_id: None,
                     known_addrs: Vec::new(),
                     legacy_addrs: Vec::new(),
@@ -687,7 +902,7 @@ mod tests {
     async fn the_server_id_is_kept_with_the_key() {
         let storage = MemoryStorage::default();
         let server = server();
-        assert_eq!(server.server_id.as_deref(), Some(SERVER_ID));
+        assert_eq!(server.pinned_id().map(|id| id.as_str()), Some(SERVER_ID));
         save(&storage, std::slice::from_ref(&server)).await.unwrap();
         assert_eq!(load(&storage).await.unwrap(), [server]);
     }
@@ -697,8 +912,8 @@ mod tests {
         let storage = MemoryStorage::default();
         let mut server = SavedServer::pinned_now(
             "Nimble".into(),
-            ID.into(),
-            SERVER_ID.into(),
+            ID.parse().unwrap(),
+            SERVER_ID.parse().unwrap(),
             Vec::new(),
             false,
         );
@@ -716,8 +931,8 @@ mod tests {
     fn server() -> SavedServer {
         SavedServer::pinned_now(
             "Nimble".into(),
-            ID.into(),
-            SERVER_ID.into(),
+            ID.parse().unwrap(),
+            SERVER_ID.parse().unwrap(),
             Vec::new(),
             false,
         )
@@ -1260,8 +1475,8 @@ mod tests {
         let before = now();
         let unverified = SavedServer::pinned_now(
             "Nimble".into(),
-            ID.into(),
-            SERVER_ID.into(),
+            ID.parse().unwrap(),
+            SERVER_ID.parse().unwrap(),
             Vec::new(),
             false,
         );
@@ -1273,8 +1488,8 @@ mod tests {
 
         let verified = SavedServer::pinned_now(
             "Nimble".into(),
-            ID.into(),
-            SERVER_ID.into(),
+            ID.parse().unwrap(),
+            SERVER_ID.parse().unwrap(),
             Vec::new(),
             true,
         );
@@ -1285,8 +1500,8 @@ mod tests {
     fn verifying_later_dates_it_and_taking_it_back_clears_it() {
         let mut server = SavedServer::pinned_now(
             "Nimble".into(),
-            ID.into(),
-            SERVER_ID.into(),
+            ID.parse().unwrap(),
+            SERVER_ID.parse().unwrap(),
             Vec::new(),
             false,
         );

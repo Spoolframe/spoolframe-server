@@ -114,7 +114,7 @@ async fn listed_of(client: &Client, ours: &[&str]) -> Vec<String> {
         .await
         .unwrap()
         .into_iter()
-        .map(|e| e.endpoint_id)
+        .map(|e| e.endpoint_id.to_string())
         .filter(|id| ours.contains(&id.as_str()))
         .collect()
 }
@@ -125,7 +125,7 @@ async fn entry(
     server: &TestServer,
     ready: impl Fn(&ServerEntry) -> bool,
 ) -> ServerEntry {
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     until(&format!("an entry for {id}"), || async {
         client
             .servers()
@@ -190,7 +190,13 @@ async fn a_server_is_saved_only_when_pinned_and_stays_pinned() {
     assert!(!connected.pinned);
     assert_eq!(
         Some(connected.fingerprint.clone()),
-        spoolframe_protocol::fingerprint::of_hex(&server.server.id().to_string())
+        server
+            .server
+            .id()
+            .to_string()
+            .parse::<spoolframe_protocol::EndpointKey>()
+            .ok()
+            .map(|key| key.fingerprint())
     );
     assert!(matches!(
         client.profiles(&heard.endpoint_id).await,
@@ -215,7 +221,10 @@ async fn a_server_is_saved_only_when_pinned_and_stays_pinned() {
     let saved = again.servers().await.unwrap();
     let pinned: Vec<_> = saved.iter().filter(|e| e.pinned).collect();
     assert_eq!(pinned.len(), 1);
-    assert_eq!(pinned[0].endpoint_id, server.server.id().to_string());
+    assert_eq!(
+        pinned[0].endpoint_id,
+        spoolframe_client_sdk::parse_server_key(&server.server.id().to_string()).unwrap()
+    );
     assert!(pinned[0].verified);
     again.close().await;
     server.stop().await;
@@ -258,9 +267,19 @@ async fn another_server_with_the_same_name_beside_it_is_a_different_server() {
     assert_eq!(other.name, "Home Media");
     assert!(!other.pinned);
     assert_ne!(other.fingerprint, pinned.fingerprint);
-    let mut listed = listed_of(&client, &[&pinned.endpoint_id, &other.endpoint_id]).await;
+    let mut listed = listed_of(
+        &client,
+        &[
+            &pinned.endpoint_id.to_string(),
+            &other.endpoint_id.to_string(),
+        ],
+    )
+    .await;
     listed.sort();
-    let mut both = [pinned.endpoint_id.clone(), other.endpoint_id.clone()];
+    let mut both = [
+        pinned.endpoint_id.to_string(),
+        other.endpoint_id.to_string(),
+    ];
     both.sort();
     assert_eq!(listed, both);
     let servers = client.servers().await.unwrap();
@@ -313,11 +332,11 @@ async fn a_new_key_with_a_saved_server_id_is_an_identity_change() {
     )
     .unwrap();
     let second = TestServer::start_with(dir, on_lan("Home Media")).await;
-    let new = second.server.id().to_string();
+    let new = crate::support::key(second.server.id());
     let changed = SdkError::IdentityChanged {
-        saved: old.clone(),
-        now: new.clone(),
-        server_id: Some(server_id.as_str().to_owned()),
+        saved: old,
+        now: new,
+        server_id: Some(server_id.clone()),
     };
     // Once it is heard, picking it says so, rather than connecting.
     until("the new key is an identity change", || async {
@@ -350,7 +369,7 @@ async fn a_new_key_with_a_saved_server_id_is_an_identity_change() {
         .filter(|e| e.pinned)
         .map(|e| (e.endpoint_id, e.server_id))
         .collect();
-    assert_eq!(pinned, [(new.clone(), Some(server_id.to_string()))]);
+    assert_eq!(pinned, [(new, Some(server_id.clone()))]);
     assert!(client.profiles(&new).await.unwrap().is_empty());
     assert!(matches!(
         client.profiles(&old).await,
@@ -449,12 +468,17 @@ async fn a_pinned_server_on_a_new_address_is_found_again_by_its_key() {
         client.connect(&heard.endpoint_id).await.ok()
     })
     .await;
-    assert_eq!(found.endpoint_id, id.to_string());
+    assert_eq!(
+        found.endpoint_id,
+        spoolframe_client_sdk::parse_server_key(&id.to_string()).unwrap()
+    );
     // The pin now holds where the server answered, ahead of the next record.
     let listed = client.servers().await.unwrap();
     let [ours] = &listed
         .iter()
-        .filter(|e| e.endpoint_id == id.to_string())
+        .filter(|e| {
+            e.endpoint_id == spoolframe_client_sdk::parse_server_key(&id.to_string()).unwrap()
+        })
         .collect::<Vec<_>>()[..]
     else {
         panic!("not one entry for {id}: {listed:?}");
@@ -499,7 +523,7 @@ async fn the_server_list_tells_when_a_server_is_heard() {
     assert!(client.servers().await.unwrap().is_empty());
 
     let server = TestServer::start_with(fresh_dir("watch").await, on_lan("Den")).await;
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     // No polling: each change is the cue to list again.
     let listed = tokio::time::timeout(HEAR_WITHIN, async {
         loop {
@@ -614,7 +638,7 @@ async fn a_server_on_the_network_says_who_it_is_before_sign_in() {
         },
     )
     .await;
-    let away = elsewhere.server.id().to_string();
+    let away = crate::support::key(elsewhere.server.id());
     let client = open(&Arc::new(MemoryStorage::default())).await;
     client
         .add_address(&away, elsewhere.server.addr().ip_addrs().copied().collect())
@@ -622,9 +646,9 @@ async fn a_server_on_the_network_says_who_it_is_before_sign_in() {
     client.connect(&away).await.unwrap();
     client.pin(&away, true).await.unwrap();
 
-    let id = heard_here.server.id().to_string();
+    let id = crate::support::key(heard_here.server.id());
     entry(&client, &heard_here, |e| e.on_network).await;
-    let on_network: Vec<String> = client
+    let on_network: Vec<_> = client
         .lan_servers()
         .await
         .unwrap()
@@ -633,15 +657,16 @@ async fn a_server_on_the_network_says_who_it_is_before_sign_in() {
         .collect();
     assert!(on_network.contains(&id), "{on_network:?}");
     assert!(!on_network.contains(&away), "{on_network:?}");
-    assert!(listed_of(&client, &[&away]).await.contains(&away));
+    assert!(
+        listed_of(&client, &[&away.to_string()])
+            .await
+            .contains(&away.to_string())
+    );
 
     let info = client.lan_server_info(&id).await.unwrap();
     assert_eq!(info.endpoint_id, id);
     assert_eq!(info.name, "Den");
-    assert_eq!(
-        Some(info.fingerprint.clone()),
-        spoolframe_protocol::fingerprint::of_hex(&id)
-    );
+    assert_eq!(Some(info.fingerprint.clone()), Some(id.fingerprint()));
     assert_eq!(info.server_version, env!("CARGO_PKG_VERSION"));
     assert_eq!(info.protocol_version, spoolframe_protocol::PROTOCOL_VERSION);
     assert!(info.invite_only);
@@ -670,10 +695,10 @@ async fn listed_on_network(client: &Client, id: &str) -> Option<ServerEntry> {
     tokio::time::timeout(LISTED_WITHIN, async {
         loop {
             let servers = client.servers().await.unwrap();
-            if let Some(e) = servers
-                .into_iter()
-                .find(|e| e.endpoint_id == id && e.on_network)
-            {
+            if let Some(e) = servers.into_iter().find(|e| {
+                e.endpoint_id == spoolframe_client_sdk::parse_server_key(id).unwrap()
+                    && e.on_network
+            }) {
                 return e;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -706,7 +731,7 @@ async fn a_server_found_by_a_dial_is_listed_as_on_the_network() {
     let client = open(&storage).await;
     let dialling = {
         let client = client.clone();
-        let id = heard.endpoint_id.clone();
+        let id = heard.endpoint_id;
         tokio::spawn(async move { while client.connect(&id).await.is_err() {} })
     };
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -715,7 +740,7 @@ async fn a_server_found_by_a_dial_is_listed_as_on_the_network() {
         .await
         .expect("the dial never reached the server")
         .unwrap();
-    let listed = listed_on_network(&client, &heard.endpoint_id)
+    let listed = listed_on_network(&client, &heard.endpoint_id.to_string())
         .await
         .expect("reached, but never listed as on the network");
     assert!(listed.pinned, "{listed:?}");

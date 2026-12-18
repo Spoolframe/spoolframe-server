@@ -18,10 +18,11 @@
 
 use iroh::EndpointId;
 use spoolframe_protocol::pairing::{MAX_ADDRS, MAX_PAIRED_SERVERS, MAX_RELAYS, PairedServer};
+use spoolframe_protocol::{EndpointKey, ServerId};
 use spoolframe_protocol::{PortableSignIn, Reply, Request, SessionId};
 
 use crate::SdkError;
-use crate::client::{Client, parse_id, same_server};
+use crate::client::{Client, dial_id, same_server};
 use crate::portable::PortableUserId;
 use crate::servers::{self, SavedServer};
 use crate::session::{self, Session, SignInMethod};
@@ -44,10 +45,10 @@ impl Client {
     /// [`SdkError::DeviceKeyRevoked`].
     pub async fn sign_in_portable(
         &self,
-        endpoint_id: &str,
+        endpoint_id: &EndpointKey,
         identity: PortableUserId,
     ) -> Result<Session, SdkError> {
-        let server = parse_id(endpoint_id)?;
+        let server = dial_id(endpoint_id)?;
         self.require_pinned(server).await?;
         // The root's phone keeps its own credential fresh; any other
         // device proves with what it was given, and `prove` says why not.
@@ -93,7 +94,13 @@ impl Client {
         };
         let portable = self.portable();
         // The id this device dialled, never one a server named.
-        let (credential, proof) = portable.prove(identity, server.as_bytes(), &nonce).await?;
+        let (credential, proof) = portable
+            .prove(
+                identity,
+                &spoolframe_protocol::EndpointKey::from_bytes(*server.as_bytes()),
+                &nonce,
+            )
+            .await?;
         // Every head: the newest, and a rival it does not cover (at most
         // MAX_SIGN_IN_STATES), so a server learns both branches' changes.
         let states = portable.identity_states(identity).await?;
@@ -158,11 +165,19 @@ impl Client {
             .take(MAX_PAIRED_SERVERS)
             .filter_map(PairedServer::within_bounds)
         {
-            let Ok(id) = parse_id(&server.endpoint_id) else {
+            let Ok(key) = crate::client::parse_server_key(&server.endpoint_id) else {
                 continue;
             };
-            if !saved.iter().any(|s| s.endpoint_id == server.endpoint_id) {
-                if same_server(&saved, id, &server.server_id).is_some() {
+            let Ok(id) = dial_id(&key) else {
+                continue;
+            };
+            // As a connect would refuse it: no server answers with text
+            // that is not a server id.
+            let Ok(server_id) = ServerId::parse(&server.server_id) else {
+                continue;
+            };
+            if !saved.iter().any(|s| s.endpoint_id == key) {
+                if same_server(&saved, id, &server_id).is_some() {
                     tracing::warn!(
                         id = %server.endpoint_id,
                         "a pairing handed a server whose id a saved server has under \
@@ -170,13 +185,8 @@ impl Client {
                     );
                     continue;
                 }
-                let mut pinned = SavedServer::pinned_now(
-                    server.name.clone(),
-                    server.endpoint_id.clone(),
-                    server.server_id.clone(),
-                    Vec::new(),
-                    false,
-                );
+                let mut pinned =
+                    SavedServer::pinned_now(server.name.clone(), key, server_id, Vec::new(), false);
                 pinned.last_connected_at = None;
                 pinned.hinted(server.addrs.iter().copied(), now);
                 add_relays(&mut pinned, &server.relays);
@@ -200,12 +210,12 @@ pub(crate) fn vouched_for(server: &SavedServer) -> Option<(EndpointId, PairedSer
         return None;
     }
     let server_id = server.server_id.as_ref()?;
-    let id = parse_id(&server.endpoint_id).ok()?;
+    let id = dial_id(&server.endpoint_id).ok()?;
     Some((
         id,
         PairedServer {
-            endpoint_id: server.endpoint_id.clone(),
-            server_id: server_id.clone(),
+            endpoint_id: server.endpoint_id.to_string(),
+            server_id: server_id.to_string(),
             name: server.name.clone(),
             addrs: server.addrs().into_iter().take(MAX_ADDRS).collect(),
             relays: server.relays.iter().take(MAX_RELAYS).cloned().collect(),

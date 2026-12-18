@@ -1198,8 +1198,8 @@ async fn a_client_request_says_how_it_went_and_from_what_never_who() {
     // asked.
     let exported = format!("{spans:?}");
     for secret in [
-        session.0.as_str(),
-        handle.0.as_str(),
+        session.expose(),
+        handle.as_str(),
         "alice",
         "correct horse",
         "987654321",
@@ -1379,7 +1379,7 @@ async fn the_sdk_sends_its_app_s_trace() {
     )
     .await
     .unwrap();
-    let server = traced.server.server.id().to_string();
+    let server = crate::support::key(traced.server.server.id());
     let addrs = traced.server.server.addr().ip_addrs().copied().collect();
     client.add_address(&server, addrs).unwrap();
     client.connect(&server).await.unwrap();
@@ -1508,7 +1508,7 @@ async fn ffi_alice(
     )
     .await
     .unwrap();
-    let server = traced.server.server.id().to_string();
+    let server = crate::support::key(traced.server.server.id());
     let addrs = traced
         .server
         .server
@@ -1516,11 +1516,18 @@ async fn ffi_alice(
         .ip_addrs()
         .map(ToString::to_string)
         .collect();
-    client.add_address(server.clone(), addrs).unwrap();
-    client.connect(server.clone()).await.unwrap();
-    client.pin(server.clone(), true).await.unwrap();
+    client
+        .add_address(server.clone().to_string(), addrs)
+        .unwrap();
+    client.connect(server.clone().to_string()).await.unwrap();
+    client.pin(server.clone().to_string(), true).await.unwrap();
     let alice = client
-        .sign_in(server, "alice".into(), "correct horse".into(), false)
+        .sign_in(
+            server.to_string(),
+            "alice".into(),
+            "correct horse".into(),
+            false,
+        )
         .await
         .unwrap();
     (client, alice)

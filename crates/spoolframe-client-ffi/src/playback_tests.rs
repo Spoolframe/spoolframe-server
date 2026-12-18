@@ -75,7 +75,7 @@ impl PlaybackBackend for Backend {
             .starts
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(sdk::Playback {
-            handle: PlaybackHandle(format!("started-{n}")),
+            handle: PlaybackHandle::from(format!("started-{n}")),
             ..snapshot()
         })
     }
@@ -211,7 +211,7 @@ impl PlaybackBackend for Backend {
     fn subtitle_timings(
         &self,
     ) -> Option<(
-        String,
+        spoolframe_protocol::EndpointKey,
         tokio::sync::broadcast::Receiver<spoolframe_client_sdk::SubtitleTimingEvent>,
     )> {
         None
@@ -223,7 +223,7 @@ impl PlaybackBackend for Backend {
 
 fn snapshot() -> sdk::Playback {
     sdk::Playback {
-        handle: PlaybackHandle("test-playback".into()),
+        handle: PlaybackHandle::from("test-playback"),
         plan: PlaybackPlan::Direct {
             container: Container::Mp4,
             video: None,

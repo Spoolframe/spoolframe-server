@@ -784,7 +784,7 @@ async fn an_app_finds_downloads_and_removes_through_the_sdk() {
     )
     .await
     .unwrap();
-    let server_id = server.server.id().to_string();
+    let server_id = crate::support::key(server.server.id());
     client
         .add_address(
             &server_id,
@@ -811,7 +811,7 @@ async fn an_app_finds_downloads_and_removes_through_the_sdk() {
         .expect("marked as downloaded");
     assert_eq!(download.origin, spoolframe_types::SubtitleOrigin::Ai);
     alice
-        .remove_subtitle_download(&id, &download.id)
+        .remove_subtitle_download(&id, &download.id.as_str().into())
         .await
         .unwrap();
     assert!(alice.tracks(&id).await.unwrap().subtitles.is_empty());

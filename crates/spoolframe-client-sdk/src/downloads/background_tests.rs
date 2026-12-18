@@ -10,7 +10,7 @@ use spoolframe_types::MediaTracks;
 fn download(key: &str, phase: DownloadPhase) -> LocalDownload {
     LocalDownload {
         key: key.into(),
-        server: "s".into(),
+        server: crate::test_fixtures::key_of("s"),
         user_id: "u".into(),
         username: "alice".into(),
         item: serde_json::from_value(serde_json::json!({
@@ -104,7 +104,7 @@ fn stored(shared: &Shared, user: &str, pending: bool) {
     let mut m = Store::manifest(
         EntryKind::Film,
         "aa".into(),
-        "s".into(),
+        crate::test_fixtures::key_of("s"),
         user.into(),
         "alice".into(),
         download("aa", DownloadPhase::Done).item,
@@ -125,7 +125,10 @@ fn stored(shared: &Shared, user: &str, pending: bool) {
 fn a_watch_not_sent_is_to_send() {
     let shared = store("pending");
     stored(&shared, "u1", true);
-    assert_eq!(to_send(&shared), [("s".to_owned(), "u1".to_owned())]);
+    assert_eq!(
+        to_send(&shared),
+        [(crate::test_fixtures::key_of("s"), "u1".into())]
+    );
 }
 
 #[test]

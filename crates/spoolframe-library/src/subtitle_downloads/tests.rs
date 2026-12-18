@@ -764,11 +764,7 @@ async fn the_day_s_downloads_are_counted_per_site_and_per_user() {
             .await
             .unwrap();
         // A removed download still counts: the site counted it.
-        let removed = f
-            .store
-            .subtitle_downloads(&film().to_string())
-            .await
-            .unwrap();
+        let removed = f.store.subtitle_downloads(&film()).await.unwrap();
         f.downloads
             .remove(&film(), &removed[1].id, &alice().actor)
             .await
@@ -807,9 +803,12 @@ async fn a_user_without_the_permission_searches_but_does_not_download() {
     crate::catalog::scope::as_person(async move {
         let f = fixture("denied", 0).await;
         f.answers_search().await;
-        let principal = alice().actor.principal.to_string();
         f.store
-            .set_may_download_subtitles(&principal, false, "local:root")
+            .set_may_download_subtitles(
+                &alice().actor.principal.into(),
+                false,
+                &root().actor.principal,
+            )
             .await
             .unwrap();
         f.downloads
@@ -854,16 +853,18 @@ async fn a_download_is_removed_by_its_downloader_or_an_admin_only() {
         let second_id = second.subtitle.download.unwrap().id;
 
         assert!(matches!(
-            f.downloads.remove(&film(), &first_id, &bob().actor).await,
+            f.downloads
+                .remove(&film(), &first_id.as_str().into(), &bob().actor)
+                .await,
             Err(DownloadError::NotAllowed(_))
         ));
         f.downloads
-            .remove(&film(), &first_id, &alice().actor)
+            .remove(&film(), &first_id.as_str().into(), &alice().actor)
             .await
             .unwrap();
         // Gone already: done.
         f.downloads
-            .remove(&film(), &first_id, &alice().actor)
+            .remove(&film(), &first_id.as_str().into(), &alice().actor)
             .await
             .unwrap();
         let left = f.subtitles().await;
@@ -884,7 +885,7 @@ async fn a_download_is_removed_by_its_downloader_or_an_admin_only() {
         );
 
         f.downloads
-            .remove(&film(), &second_id, &root().actor)
+            .remove(&film(), &second_id.as_str().into(), &root().actor)
             .await
             .unwrap();
         assert_eq!(f.subtitles().await.len(), own);
@@ -1102,7 +1103,8 @@ async fn a_search_follows_the_asker_s_preferences() {
 
 #[test]
 fn an_item_s_site_ids_are_read() {
-    let ids = ["plex://movie/5d77", "imdb://tt0078748", "tmdb://348"].map(String::from);
+    let ids = ["plex://movie/5d77", "imdb://tt0078748", "tmdb://348"]
+        .map(spoolframe_types::ExternalId::from);
     assert_eq!(site_ids(&ids), (Some(78_748), Some(348)));
     assert_eq!(site_ids(&["imdb://ttx".into()]), (None, None));
 }
@@ -1399,7 +1401,7 @@ async fn a_bad_subdl_archive_is_refused() {
         assert_eq!(std::fs::read_dir(f.downloads.dir()).unwrap().count(), 0);
         assert!(
             f.store
-                .subtitle_downloads(&film().to_string())
+                .subtitle_downloads(&film())
                 .await
                 .unwrap()
                 .is_empty()
@@ -1555,7 +1557,7 @@ async fn downloads_stay_when_their_site_is_turned_off() {
         assert_eq!(sources, [("opensubtitles", true), ("subdl", true)]);
         let id = subdl.subtitle.download.unwrap().id;
         f.downloads
-            .remove(&film(), &id, &alice().actor)
+            .remove(&film(), &id.as_str().into(), &alice().actor)
             .await
             .unwrap();
         assert_eq!(f.subtitles().await.len(), own + 1);
@@ -1703,7 +1705,7 @@ async fn a_show_s_ids_are_asked_for_only_when_a_site_needs_them() {
 #[test]
 fn a_pair_is_held_to_its_own_limit_and_told_of_as_a_server() {
     let pair = By::pair(&PairAsker {
-        server_id: "mzxw6ytbojtg633c".into(),
+        server_id: "mzxw6ytbojtg633c".parse().unwrap(),
         name: "Bob's server".into(),
         subtitles: Default::default(),
     });
@@ -1715,7 +1717,7 @@ fn a_pair_is_held_to_its_own_limit_and_told_of_as_a_server() {
     assert_eq!(pair.limit(&live), 40);
     assert!(pair.denied().contains("paired server"), "{}", pair.denied());
     assert_eq!(pair.quota_of(), QuotaOf::User);
-    let user = By::elsewhere("local:bob", "Bob");
+    let user = By::elsewhere(bob().actor.principal, "Bob");
     assert_eq!(user.limit(&live), 5);
     assert!(user.denied().ends_with("for you"));
 }
@@ -1802,7 +1804,7 @@ async fn a_download_cancelled_as_it_is_kept_is_kept_whole_and_counted() {
             assert_eq!(rows.len(), n + 1, "{result}: recorded");
             assert_eq!(
                 f.store
-                    .subtitle_downloads_today(&alice().actor.principal.to_string())
+                    .subtitle_downloads_today(&alice().actor.principal.into())
                     .await
                     .unwrap()
                     .len(),
@@ -1904,7 +1906,7 @@ async fn a_download_whose_keeping_outlasts_its_wait_leaves_no_file_and_counts_as
         assert!(f.store.all_subtitle_downloads().await.unwrap().is_empty());
         assert!(
             f.store
-                .subtitle_downloads_today(&alice().actor.principal.to_string())
+                .subtitle_downloads_today(&alice().actor.principal.into())
                 .await
                 .unwrap()
                 .is_empty(),
@@ -2005,7 +2007,7 @@ async fn a_keeping_whose_row_cannot_be_read_after_its_wait_keeps_the_file() {
 /// A paired server, as its users download.
 fn pair_of(server_id: &str) -> PairAsker {
     PairAsker {
-        server_id: server_id.into(),
+        server_id: server_id.parse().unwrap(),
         name: format!("{server_id}'s server"),
         subtitles: Default::default(),
     }
@@ -2334,7 +2336,7 @@ async fn a_pair_s_download_of_a_kept_result_counts_under_it_as_its_server_counts
             .unwrap();
         assert!(
             f.store
-                .subtitle_downloads_today(&alice().actor.principal.to_string())
+                .subtitle_downloads_today(&alice().actor.principal.into())
                 .await
                 .unwrap()
                 .is_empty(),
@@ -2503,7 +2505,8 @@ async fn a_download_of_a_hidden_item_is_not_removed_by_its_downloader() {
         let (f, download, hidden) = hidden_after_download("hidden-remove").await;
         let _ = crate::catalog::scope::within(
             [hidden].into(),
-            f.downloads.remove(&film(), &download, &alice().actor),
+            f.downloads
+                .remove(&film(), &download.as_str().into(), &alice().actor),
         )
         .await;
         assert_eq!(f.store.all_subtitle_downloads().await.unwrap().len(), 1);
@@ -2675,7 +2678,7 @@ async fn an_admin_removes_a_download_of_an_item_gone_from_the_catalog() {
         let (f, download, _) = hidden_after_download("gone-admin-remove").await;
         f.catalog.remove(&film());
         f.downloads
-            .remove(&film(), &download, &root().actor)
+            .remove(&film(), &download.as_str().into(), &root().actor)
             .await
             .unwrap();
         assert!(f.store.all_subtitle_downloads().await.unwrap().is_empty());
@@ -2694,7 +2697,8 @@ async fn a_downloader_removes_a_download_of_an_item_gone_from_the_catalog() {
         let other: LibraryId = "plex:99".parse().unwrap();
         crate::catalog::scope::within(
             [other].into(),
-            f.downloads.remove(&film(), &download, &alice().actor),
+            f.downloads
+                .remove(&film(), &download.as_str().into(), &alice().actor),
         )
         .await
         .unwrap();

@@ -620,7 +620,8 @@ async fn key_saved(
     let Some(identity) = identity? else {
         return Ok(false);
     };
-    let endpoint_id = identity.public().to_string();
+    let endpoint_id =
+        spoolframe_protocol_types::EndpointKey::from_bytes(*identity.public().as_bytes());
     drop(identity);
     let db = state_dir.join(crate::store::DB_FILE);
     let in_db = |e: sqlx::Error| format!("{}: {e}", db.display());
@@ -683,7 +684,10 @@ mod tests {
             let key = crate::identity::load_or_create(&self.state, &Default::default()).unwrap();
             let store = Store::open(&self.state).await.unwrap();
             store
-                .mark_key_saved(&key.public().to_string(), SavedBy::Backup)
+                .mark_key_saved(
+                    &spoolframe_protocol_types::EndpointKey::from_bytes(*key.public().as_bytes()),
+                    SavedBy::Backup,
+                )
                 .await
                 .unwrap();
             store.close().await;

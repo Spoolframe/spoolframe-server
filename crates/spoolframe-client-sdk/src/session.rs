@@ -35,7 +35,7 @@ use crate::storage::{Storage, StorageError, keys};
 /// shown, to sign in again.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct StoredSession {
-    pub token: Option<String>,
+    pub token: Option<SessionId>,
     pub username: String,
     pub display_name: String,
     /// How they last signed in on this device. Absent from the store:
@@ -699,6 +699,35 @@ impl SubtitleChunks for TrackSubtitle<'_> {
     }
 }
 
+/// One of the user's devices as [`Session::forget_device`] and
+/// [`Session::set_pin_required`] name it: its key, or text an app passed
+/// (from Kotlin or Swift). Text is sent as it is, and the server answers
+/// it as it did before the SDK took a typed key: after its own checks (a
+/// recent sign-in, this device), as a device the user does not have. An
+/// `&EndpointKey` converts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceRef<'a> {
+    Key(&'a spoolframe_protocol::EndpointKey),
+    /// Text as an app gave it.
+    Text(&'a str),
+}
+
+impl<'a> From<&'a spoolframe_protocol::EndpointKey> for DeviceRef<'a> {
+    fn from(key: &'a spoolframe_protocol::EndpointKey) -> Self {
+        Self::Key(key)
+    }
+}
+
+impl DeviceRef<'_> {
+    /// As the request carries it.
+    fn wire(self) -> String {
+        match self {
+            Self::Key(key) => key.to_string(),
+            Self::Text(text) => text.to_owned(),
+        }
+    }
+}
+
 impl Session {
     /// Subtitle `subtitle` of `id` read whole as `ReadTrackSubtitle`
     /// answers it, once: [`SdkError::SubtitleNotReady`] while the server
@@ -794,7 +823,7 @@ impl WeakSession {
             .inner
             .newest_tokens
             .lock()
-            .get(&(session.server, session.user.user_id.clone()))
+            .get(&(session.server, session.user.user_id.to_string()))
             .cloned();
         if let Some(token) = newest {
             session.token = token;
@@ -880,8 +909,8 @@ fn audio_change_refused(error: SdkError) -> SdkError {
 
 impl Session {
     /// The server's key.
-    pub fn server(&self) -> String {
-        self.server.to_string()
+    pub fn server(&self) -> spoolframe_protocol::EndpointKey {
+        crate::client::endpoint_key(&self.server)
     }
 
     /// The server's key, as the endpoint id it is: [`Session::server`]
@@ -1034,7 +1063,7 @@ impl Session {
             .inspect_err(|e| {
                 if *e == SdkError::SignInRequired {
                     self.tell_profile(crate::ProfileChange::SessionEnded {
-                        user: self.user.user_id.clone(),
+                        user: spoolframe_protocol::UserId::from(self.user.user_id.to_string()),
                         reason: crate::SessionEndReason::SignedOut,
                     });
                 }
@@ -1146,7 +1175,7 @@ impl Session {
     /// fine.
     fn tell_profile(&self, change: crate::ProfileChange) {
         let _ = self.client.inner.profile_events.send(crate::ProfileEvent {
-            server: self.server.to_string(),
+            server: crate::client::endpoint_key(&self.server),
             change,
         });
     }
@@ -1211,21 +1240,21 @@ impl Session {
             .inner
             .newest_tokens
             .lock()
-            .get(&(self.server, self.user.user_id.clone()))
+            .get(&(self.server, self.user.user_id.to_string()))
             .is_some_and(|newest| *newest != self.token)
     }
 
     /// This session's kept reads: its own, not its user's other
     /// sessions'.
     fn catalog_scope(&self) -> crate::catalog_cache::Scope {
-        let digest = blake3::hash(self.token.0.as_bytes());
+        let digest = blake3::hash(self.token.expose().as_bytes());
         let (session, _) = digest
             .as_bytes()
             .split_first_chunk::<8>()
             .expect("32 bytes");
         crate::catalog_cache::Scope {
             server: self.server.to_string(),
-            user: self.user.user_id.clone(),
+            user: self.user.user_id.to_string(),
             session: u64::from_le_bytes(*session),
         }
     }
@@ -1234,7 +1263,7 @@ impl Session {
     /// in every session of theirs: a change is the user's.
     pub(crate) fn clear_catalog(&self, clear: &crate::catalog_cache::Clear) {
         if let Some(catalog) = self.catalog() {
-            catalog.clear_user(&self.server.to_string(), &self.user.user_id, clear);
+            catalog.clear_user(&self.server.to_string(), self.user.user_id.as_str(), clear);
         }
     }
 
@@ -1895,13 +1924,13 @@ impl Session {
     ///   again. For another device it needs a recent sign-in.
     pub async fn set_device_trust(
         &self,
-        device: Option<&str>,
+        device: Option<&spoolframe_protocol::EndpointKey>,
         trusted: bool,
         auto_login: bool,
     ) -> Result<(), SdkError> {
-        let own = device.is_none_or(|d| d == self.client.id());
+        let own = device.is_none_or(|d| d.to_string() == self.client.id());
         self.done(Request::SetDeviceTrust {
-            device: device.map(str::to_owned),
+            device: device.map(|d| d.to_string()),
             trusted,
             auto_login,
         })
@@ -1928,9 +1957,12 @@ impl Session {
     /// - This device is [`SdkError::InvalidInput`]: use
     ///   [`Session::sign_out`].
     /// - A device that is not this user's is [`SdkError::NotFound`].
-    pub async fn forget_device(&self, device: &str) -> Result<(), SdkError> {
+    pub async fn forget_device<'a>(
+        &self,
+        device: impl Into<DeviceRef<'a>>,
+    ) -> Result<(), SdkError> {
         self.done(Request::ForgetDevice {
-            device: device.to_owned(),
+            device: device.into().wire(),
         })
         .await
     }
@@ -1945,14 +1977,14 @@ impl Session {
     /// otherwise ([`Session::devices`]).
     pub async fn set_pin_required(
         &self,
-        device: Option<&str>,
+        device: Option<DeviceRef<'_>>,
         required: bool,
     ) -> Result<(), SdkError> {
         // The server's change and what is kept here of it are one task,
         // awaited: an app dropping the call while the server answers does
         // not leave the profile open offline once the server has the PIN
         // on (Codex review of 0.21.3).
-        let (session, device) = (self.clone(), device.map(str::to_owned));
+        let (session, device) = (self.clone(), device.map(DeviceRef::wire));
         let setting = tokio::spawn(crate::call_scope::in_this_call(async move {
             session.set_pin_required_now(device, required).await
         }));
@@ -2016,7 +2048,10 @@ impl Session {
         match self.call(Request::BeginPasskeyRegistration).await? {
             Reply::PasskeyRegistrationBegun(begun) => {
                 let server_id = self.client.pinned_server_id(self.server).await?;
-                Ok(begun.for_server(self.server.as_bytes(), &server_id))
+                Ok(begun.for_server(
+                    &spoolframe_protocol::EndpointKey::from_bytes(*self.server.as_bytes()),
+                    &server_id,
+                ))
             }
             other => Err(unexpected(other)),
         }
@@ -2049,9 +2084,13 @@ impl Session {
     /// [`Session::passkeys`]). A name that is not 1 to 64 characters once
     /// trimmed is [`SdkError::InvalidInput`]; an `id` that is not one of
     /// this user's passkeys [`SdkError::NotFound`].
-    pub async fn rename_passkey(&self, id: &str, name: &str) -> Result<(), SdkError> {
+    pub async fn rename_passkey(
+        &self,
+        id: &spoolframe_protocol::CredentialId,
+        name: &str,
+    ) -> Result<(), SdkError> {
         self.done(Request::RenamePasskey {
-            id: id.to_owned(),
+            id: id.clone(),
             name: name.to_owned(),
         })
         .await
@@ -2063,9 +2102,11 @@ impl Session {
     /// again, then ask). Their last way to sign in, with no password or
     /// linked sign-in provider left, is [`SdkError::LastSignInMethod`]; an
     /// `id` that is not one of their passkeys [`SdkError::NotFound`].
-    pub async fn remove_passkey(&self, id: &str) -> Result<(), SdkError> {
-        self.done(Request::RemovePasskey { id: id.to_owned() })
-            .await
+    pub async fn remove_passkey(
+        &self,
+        id: &spoolframe_protocol::CredentialId,
+    ) -> Result<(), SdkError> {
+        self.done(Request::RemovePasskey { id: id.clone() }).await
     }
 
     /// Tie this user's account on this server to portable identity
@@ -2087,7 +2128,7 @@ impl Session {
             Reply::TieChallenge { nonce, server, .. } => {
                 // Signed for the server dialled, whatever it names; one
                 // that names another is not asking for itself.
-                if server != *self.server.as_bytes() {
+                if server != crate::client::endpoint_key(&self.server) {
                     return Err(SdkError::Protocol(
                         "the tie challenge names another server".into(),
                     ));
@@ -2101,7 +2142,7 @@ impl Session {
             .portable()
             .tie_proof(
                 identity,
-                self.server.as_bytes(),
+                &spoolframe_protocol::EndpointKey::from_bytes(*self.server.as_bytes()),
                 &nonce,
                 &self.user.username,
             )
@@ -2149,7 +2190,7 @@ impl Session {
                 };
                 let fresh = self
                     .client
-                    .sign_in_portable(&self.server(), identity)
+                    .sign_in_portable(&crate::client::endpoint_key(&self.server), identity)
                     .await?;
                 fresh.done(Request::LeaveServer).await?;
                 self.client
@@ -2273,7 +2314,10 @@ impl Session {
         match self.call(Request::BeginConfirmPasskey).await? {
             Reply::PasskeySignInBegun(begun) => {
                 let server_id = self.client.pinned_server_id(self.server).await?;
-                Ok(begun.for_server(self.server.as_bytes(), &server_id))
+                Ok(begun.for_server(
+                    &spoolframe_protocol::EndpointKey::from_bytes(*self.server.as_bytes()),
+                    &server_id,
+                ))
             }
             other => Err(unexpected(other)),
         }

@@ -18,7 +18,7 @@ pub struct Grant {
     /// Unix seconds.
     pub granted_at: i64,
     /// The invite that made it, if one did (P7-05).
-    pub invite_id: Option<String>,
+    pub invite_id: Option<spoolframe_protocol_types::InviteId>,
     /// Their sessions that are live now.
     pub live_sessions: u64,
 }
@@ -80,7 +80,7 @@ pub(super) async fn upsert_grant<'e>(
     portable: &str,
     display_name: Option<&str>,
     now: i64,
-    invite_id: Option<&str>,
+    invite_id: Option<&spoolframe_protocol_types::InviteId>,
 ) -> Result<u64, sqlx::Error> {
     Ok(sqlx::query(
         "INSERT INTO portable_grants (portable_user_id, display_name, granted_at, invite_id) \
@@ -108,7 +108,7 @@ impl Store {
         &self,
         portable: PortableUserId,
         display_name: Option<&str>,
-        invite_id: Option<&str>,
+        invite_id: Option<&spoolframe_protocol_types::InviteId>,
     ) -> Result<bool, StoreError> {
         let made = upsert_grant(
             &self.pool,
@@ -168,7 +168,7 @@ impl Store {
                     portable: parse_id(id)?,
                     display_name,
                     granted_at,
-                    invite_id,
+                    invite_id: invite_id.map(spoolframe_protocol_types::InviteId::from),
                     live_sessions: live as u64,
                 })
             })
@@ -210,7 +210,7 @@ impl Store {
         &self,
         token_hash: &str,
         credential: &CredentialBinding,
-        endpoint_id: &str,
+        endpoint_id: &spoolframe_protocol_types::EndpointKey,
         device_name: Option<&str>,
         platform: Platform,
         expires_at: i64,
@@ -244,7 +244,7 @@ impl Store {
     pub async fn use_portable_session(
         &self,
         token_hash: &str,
-        endpoint_id: &str,
+        endpoint_id: &spoolframe_protocol_types::EndpointKey,
         lifetime_secs: i64,
     ) -> Result<Option<PortableSessionUser>, StoreError> {
         let now = self.now();
@@ -307,8 +307,9 @@ impl Store {
     pub(crate) async fn portable_session_owner(
         &self,
         token_hash: &str,
-    ) -> Result<Option<(PortableUserId, String, bool)>, StoreError> {
-        let row: Option<(String, String, bool)> = sqlx::query_as(
+    ) -> Result<Option<(PortableUserId, spoolframe_protocol_types::EndpointKey, bool)>, StoreError>
+    {
+        let row: Option<(String, spoolframe_protocol_types::EndpointKey, bool)> = sqlx::query_as(
             "SELECT s.portable_user_id, s.endpoint_id, \
                     s.revoked_at IS NULL AND s.expires_at > ?2 \
              FROM portable_sessions s WHERE s.token_hash = ?1",
@@ -324,7 +325,10 @@ impl Store {
     /// Whether `endpoint_id` has a live session of anyone's: a local
     /// user's ([`Store::endpoint_signed_in`]) or a portable user's. Such a
     /// device gets the normal connection limits; any other is a stranger.
-    pub async fn endpoint_has_any_session(&self, endpoint_id: &str) -> Result<bool, StoreError> {
+    pub async fn endpoint_has_any_session(
+        &self,
+        endpoint_id: &spoolframe_protocol_types::EndpointKey,
+    ) -> Result<bool, StoreError> {
         Ok(self.endpoint_sessions(endpoint_id).await?.any())
     }
 
@@ -335,7 +339,7 @@ impl Store {
     /// round trip, not two.
     pub async fn endpoint_sessions(
         &self,
-        endpoint_id: &str,
+        endpoint_id: &spoolframe_protocol_types::EndpointKey,
     ) -> Result<EndpointSessions, StoreError> {
         let (local, portable): (bool, bool) = sqlx::query_as(
             "SELECT \
@@ -355,7 +359,7 @@ impl Store {
     /// Whether `endpoint_id` has a live portable session.
     pub async fn endpoint_has_portable_session(
         &self,
-        endpoint_id: &str,
+        endpoint_id: &spoolframe_protocol_types::EndpointKey,
     ) -> Result<bool, StoreError> {
         Ok(sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM portable_sessions \
@@ -434,7 +438,11 @@ mod tests {
         let store = test_store("grant-once").await;
         assert!(
             store
-                .grant_portable(user(7), Some("Sam"), Some("inv"))
+                .grant_portable(
+                    user(7),
+                    Some("Sam"),
+                    Some(&spoolframe_protocol::InviteId::from("inv"))
+                )
                 .await
                 .unwrap()
         );
@@ -446,7 +454,13 @@ mod tests {
         );
         let grant = store.grant_of(user(7)).await.unwrap().unwrap();
         assert_eq!(grant.display_name.as_deref(), Some("Sam"));
-        assert_eq!(grant.invite_id.as_deref(), Some("inv"));
+        assert_eq!(
+            grant
+                .invite_id
+                .as_ref()
+                .map(spoolframe_protocol_types::InviteId::as_str),
+            Some("inv")
+        );
         assert!(store.grant_of(user(8)).await.unwrap().is_none());
     }
 
@@ -458,7 +472,7 @@ mod tests {
             .create_portable_session(
                 "h",
                 &binding(&store, 7),
-                "ep",
+                &crate::store::test_helpers::key("ep"),
                 None,
                 Platform::Tvos,
                 store.now() + 3600,
@@ -484,7 +498,7 @@ mod tests {
             .create_portable_session(
                 "h",
                 &binding(&store, 7),
-                "ep",
+                &crate::store::test_helpers::key("ep"),
                 Some("TV"),
                 Platform::Tvos,
                 expires,
@@ -492,7 +506,7 @@ mod tests {
             .await
             .unwrap();
         let who = store
-            .use_portable_session("h", "ep", 3600)
+            .use_portable_session("h", &crate::store::test_helpers::key("ep"), 3600)
             .await
             .unwrap()
             .unwrap();
@@ -502,22 +516,32 @@ mod tests {
         // Only from its own endpoint.
         assert!(
             store
-                .use_portable_session("h", "other", 3600)
+                .use_portable_session("h", &crate::store::test_helpers::key("other"), 3600)
                 .await
                 .unwrap()
                 .is_none()
         );
-        assert!(store.endpoint_has_portable_session("ep").await.unwrap());
+        assert!(
+            store
+                .endpoint_has_portable_session(&crate::store::test_helpers::key("ep"))
+                .await
+                .unwrap()
+        );
 
         assert!(store.revoke_grant(user(7)).await.unwrap());
         assert!(
             store
-                .use_portable_session("h", "ep", 3600)
+                .use_portable_session("h", &crate::store::test_helpers::key("ep"), 3600)
                 .await
                 .unwrap()
                 .is_none()
         );
-        assert!(!store.endpoint_has_portable_session("ep").await.unwrap());
+        assert!(
+            !store
+                .endpoint_has_portable_session(&crate::store::test_helpers::key("ep"))
+                .await
+                .unwrap()
+        );
         assert!(!store.revoke_grant(user(7)).await.unwrap());
     }
 
@@ -533,7 +557,7 @@ mod tests {
             .await
             .unwrap();
         let on = |endpoint: &str| SessionBinding::Endpoint {
-            endpoint_id: endpoint.to_owned(),
+            endpoint_id: crate::store::test_helpers::key(endpoint),
             device_name: None,
             platform: Platform::Tvos,
         };
@@ -558,7 +582,7 @@ mod tests {
                 .create_portable_session(
                     hash,
                     &binding(&store, 7),
-                    endpoint,
+                    &crate::store::test_helpers::key(endpoint),
                     None,
                     Platform::Ios,
                     expires_at,
@@ -574,7 +598,10 @@ mod tests {
             ("expired", told(false, false)),
             ("nobody", told(false, false)),
         ] {
-            let found = store.endpoint_sessions(endpoint).await.unwrap();
+            let found = store
+                .endpoint_sessions(&crate::store::test_helpers::key(endpoint))
+                .await
+                .unwrap();
             assert_eq!(found, expected, "{endpoint}");
             assert_eq!(found.any(), endpoint != "expired" && endpoint != "nobody");
         }
@@ -588,7 +615,7 @@ mod tests {
             .create_portable_session(
                 "h",
                 &binding(&store, 7),
-                "ep",
+                &crate::store::test_helpers::key("ep"),
                 None,
                 Platform::Ios,
                 store.now() + 60,
@@ -598,7 +625,7 @@ mod tests {
         store.revoke_session("h").await.unwrap();
         assert!(
             store
-                .use_portable_session("h", "ep", 3600)
+                .use_portable_session("h", &crate::store::test_helpers::key("ep"), 3600)
                 .await
                 .unwrap()
                 .is_none()
@@ -643,7 +670,7 @@ mod tests {
             .create_portable_session(
                 "h",
                 &credential,
-                "ep",
+                &crate::store::test_helpers::key("ep"),
                 None,
                 Platform::Tvos,
                 store.now() + 86_400,
@@ -659,7 +686,7 @@ mod tests {
         assert_eq!(expires().await, credential.expires_at);
         store.clock().advance(std::time::Duration::from_secs(120));
         store
-            .use_portable_session("h", "ep", 86_400)
+            .use_portable_session("h", &crate::store::test_helpers::key("ep"), 86_400)
             .await
             .unwrap()
             .unwrap();
@@ -667,7 +694,7 @@ mod tests {
         store.clock().advance(std::time::Duration::from_secs(600));
         assert!(
             store
-                .use_portable_session("h", "ep", 86_400)
+                .use_portable_session("h", &crate::store::test_helpers::key("ep"), 86_400)
                 .await
                 .unwrap()
                 .is_none()
@@ -685,7 +712,7 @@ mod tests {
             .create_portable_session(
                 "tv",
                 &binding(&store, 7),
-                "ep-tv",
+                &crate::store::test_helpers::key("ep-tv"),
                 None,
                 Platform::Tvos,
                 store.now() + 3600,
@@ -700,7 +727,7 @@ mod tests {
             .create_portable_session(
                 "phone",
                 &phone,
-                "ep-phone",
+                &crate::store::test_helpers::key("ep-phone"),
                 None,
                 Platform::Ios,
                 store.now() + 3600,
@@ -715,7 +742,7 @@ mod tests {
         assert!(ended.has_changed().unwrap());
         assert!(
             store
-                .use_portable_session("tv", "ep-tv", 3600)
+                .use_portable_session("tv", &crate::store::test_helpers::key("ep-tv"), 3600)
                 .await
                 .unwrap()
                 .is_none()
@@ -728,7 +755,7 @@ mod tests {
         assert!(revoked.is_some(), "revoked, not only refused on use");
         assert!(
             store
-                .use_portable_session("phone", "ep-phone", 3600)
+                .use_portable_session("phone", &crate::store::test_helpers::key("ep-phone"), 3600)
                 .await
                 .unwrap()
                 .is_some()

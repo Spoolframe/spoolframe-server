@@ -29,7 +29,11 @@ async fn a_code_is_looked_up_at_any_server() {
     .unwrap();
     // The stub has no invites, and refuses the lookup: it was sent.
     let _ = client
-        .look_up_invite_code(&stub.id(), stub.addrs(), "QW7K-2MFP-XR4T")
+        .look_up_invite_code(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            stub.addrs(),
+            "QW7K-2MFP-XR4T",
+        )
         .await;
     assert_eq!((stub.count("hello"), stub.count("lookup_invite")), (1, 1));
     client.close().await;

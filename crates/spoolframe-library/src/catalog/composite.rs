@@ -898,7 +898,10 @@ impl Catalog for Composite {
         ))
     }
 
-    async fn details(&self, id: &MediaId) -> Result<(Vec<String>, Facts), CatalogError> {
+    async fn details(
+        &self,
+        id: &MediaId,
+    ) -> Result<(Vec<spoolframe_types::ExternalId>, Facts), CatalogError> {
         if let Some(peers) = self.federated(id.namespace(), id) {
             return peers?.details(id).await;
         }
@@ -1160,7 +1163,10 @@ impl Catalog for Composite {
         Ok(tracks.into_iter().map(|i| ids::item(server, i)).collect())
     }
 
-    async fn external_ids(&self, id: &MediaId) -> Result<Vec<String>, CatalogError> {
+    async fn external_ids(
+        &self,
+        id: &MediaId,
+    ) -> Result<Vec<spoolframe_types::ExternalId>, CatalogError> {
         if let Some(peers) = self.federated(id.namespace(), id) {
             return peers?.external_ids(id).await;
         }
@@ -1177,7 +1183,7 @@ impl Catalog for Composite {
     async fn find_external(
         &self,
         kind: MediaKind,
-        external_ids: &[String],
+        external_ids: &[spoolframe_types::ExternalId],
     ) -> Result<Option<MediaId>, CatalogError> {
         let ids = external_ids.to_vec();
         let answers = self

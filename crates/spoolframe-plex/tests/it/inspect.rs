@@ -323,11 +323,7 @@ async fn an_item_is_what_clients_get_with_its_files_and_match() {
     assert_eq!(seen.found, plex.item(&movie).await.unwrap());
     assert_eq!(seen.library, Some(library("2")));
     assert_eq!(seen.guid.as_deref(), Some("plex://movie/b"));
-    assert!(
-        seen.found
-            .external_ids
-            .contains(&"tmdb://423087".to_owned())
-    );
+    assert!(seen.found.external_ids.contains(&"tmdb://423087".into()));
     let version = &seen.versions[0];
     assert_eq!(
         (

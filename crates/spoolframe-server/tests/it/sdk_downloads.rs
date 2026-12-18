@@ -97,7 +97,12 @@ async fn device(server: &TestServer, storage: &Arc<MemoryStorage>, downloads: &P
 
 async fn alice(server: &TestServer, client: &Client) -> Session {
     client
-        .sign_in(&server.server.id().to_string(), "alice", PASSWORD, false)
+        .sign_in(
+            &spoolframe_client_sdk::parse_server_key(&server.server.id().to_string()).unwrap(),
+            "alice",
+            PASSWORD,
+            false,
+        )
         .await
         .unwrap()
 }
@@ -303,9 +308,10 @@ async fn a_server_known_only_by_its_relay_sends_the_download_whole() {
     .await
     .unwrap();
     let link = spoolframe_protocol::invite::Invite {
-        server: server.server.id().to_string(),
         relays: server.server.told().relays(),
-        ..Default::default()
+        ..spoolframe_protocol::invite::Invite::new(spoolframe_kernel::identity::endpoint_key(
+            &server.server.id(),
+        ))
     }
     .link();
     client.connect_invite(&link).await.unwrap();
@@ -360,7 +366,9 @@ async fn what_was_watched_offline_reaches_the_server_on_the_next_start() {
 
     let back = device(&server, &storage, &dir).await;
     let session = back
-        .profiles(&server.server.id().to_string())
+        .profiles(
+            &spoolframe_client_sdk::parse_server_key(&server.server.id().to_string()).unwrap(),
+        )
         .await
         .unwrap()
         .remove(0);
@@ -541,17 +549,25 @@ async fn two_profiles_share_one_file_and_each_sees_their_own() {
     let client = device(&server, &storage, &dir).await;
     let alice = alice(&server, &client).await;
     let bob = client
-        .sign_in(&server.server.id().to_string(), "bob", PASSWORD, false)
+        .sign_in(
+            &spoolframe_client_sdk::parse_server_key(&server.server.id().to_string()).unwrap(),
+            "bob",
+            PASSWORD,
+            false,
+        )
         .await
         .unwrap();
     let key = start(&client, &alice).await.key;
     let file = settled(&client, &key).await.file_path.unwrap();
     assert_eq!(start(&client, &bob).await.key, key);
     let downloads = client.downloads();
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     downloads.set_profile(&id, &bob.user().user_id);
     assert_eq!(downloads.list().len(), 1);
-    downloads.set_profile(&id, "local:someone-else");
+    downloads.set_profile(
+        &id,
+        &spoolframe_protocol::UserId::from("local:someone-else"),
+    );
     assert!(downloads.list().is_empty());
     assert!(downloads.get(&key).is_err());
 
@@ -582,7 +598,12 @@ async fn a_profile_the_server_refuses_takes_no_other_profile_s_download() {
     let client = device(&server, &storage, &dir).await;
     let alice = alice(&server, &client).await;
     let bob = client
-        .sign_in(&server.server.id().to_string(), "bob", PASSWORD, false)
+        .sign_in(
+            &spoolframe_client_sdk::parse_server_key(&server.server.id().to_string()).unwrap(),
+            "bob",
+            PASSWORD,
+            false,
+        )
         .await
         .unwrap();
     let key = start(&client, &alice).await.key;
@@ -599,7 +620,10 @@ async fn a_profile_the_server_refuses_takes_no_other_profile_s_download() {
         .await;
     assert!(refused.is_err(), "{refused:?}");
     let downloads = client.downloads();
-    downloads.set_profile(&server.server.id().to_string(), &bob.user().user_id);
+    downloads.set_profile(
+        &crate::support::key(server.server.id()),
+        &bob.user().user_id,
+    );
     assert!(downloads.list().is_empty());
     client.close().await;
     server.stop().await;
@@ -618,11 +642,16 @@ async fn a_download_runs_for_one_profile_while_another_is_shown() {
     let client = device(&server, &storage, &dir).await;
     let alice = alice(&server, &client).await;
     let bob = client
-        .sign_in(&server.server.id().to_string(), "bob", PASSWORD, false)
+        .sign_in(
+            &spoolframe_client_sdk::parse_server_key(&server.server.id().to_string()).unwrap(),
+            "bob",
+            PASSWORD,
+            false,
+        )
         .await
         .unwrap();
     let downloads = client.downloads();
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     let mut running = downloads.watch_running();
     assert_eq!(*running.borrow_and_update(), 0);
     downloads.set_network(NetworkKind::Cellular);
@@ -668,7 +697,7 @@ async fn offline_a_profile_whose_pin_is_asked_here_opens_only_with_it() {
     settled(&client, &key).await;
     let user_id = session.user().user_id.clone();
     client.close().await;
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     server.stop().await;
 
     let offline = Client::open_with_options(storage.clone(), linux(), options(&dir, false))
@@ -708,7 +737,7 @@ async fn a_pin_changed_elsewhere_locks_the_profile_here_again() {
     first.set_pin("1234", None).await.unwrap();
     first.set_pin_required(None, true).await.unwrap();
     let on_phone = alice(&server, &phone).await;
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     let user = on_phone.user().user_id.clone();
     let downloads = phone.downloads();
     downloads.set_profile(&id, &user);
@@ -727,9 +756,9 @@ async fn a_pin_changed_elsewhere_locks_the_profile_here_again() {
     assert_eq!(
         told,
         ProfileEvent {
-            server: id.clone(),
+            server: id,
             change: ProfileChange::PinChanged {
-                user: user.clone(),
+                user: spoolframe_protocol::UserId::from(user.to_string()),
                 required: true,
             },
         }
@@ -907,7 +936,9 @@ async fn a_background_refresh_sends_what_was_watched_offline() {
     let back = device(&server, &storage, &dir).await;
     let report = back.downloads().refresh_all().await.unwrap();
     let session = back
-        .profiles(&server.server.id().to_string())
+        .profiles(
+            &spoolframe_client_sdk::parse_server_key(&server.server.id().to_string()).unwrap(),
+        )
         .await
         .unwrap()
         .remove(0);
@@ -932,7 +963,7 @@ async fn a_pin_given_offline_opens_the_profile_once_the_server_is_back() {
     let server = server("sdk-downloads-pin-carried", ServerOptions::default()).await;
     let dir = TestDir::new("spoolframe-sdk-downloads-pin-carried").await;
     let storage = Arc::new(MemoryStorage::default());
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     let client = device(&server, &storage, &dir).await;
     let first = alice(&server, &client).await;
     first.set_pin("1234", None).await.unwrap();

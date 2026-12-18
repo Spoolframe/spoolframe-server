@@ -109,7 +109,7 @@ struct Branch {
 /// the rest of it then; and those it read anew.
 struct Ids {
     /// The library walked.
-    library: String,
+    library: LibraryId,
     kept: HashMap<String, Kept>,
     read: Vec<KeptIds>,
 }
@@ -140,12 +140,12 @@ pub(crate) struct Answering {
     walking: KeyedLocks,
     /// Each library's last walk, when it was made, and when it began on
     /// the changes' counter.
-    walks: parking_lot::Mutex<HashMap<String, Stamped<Walk>>>,
+    walks: parking_lot::Mutex<HashMap<LibraryId, Stamped<Walk>>>,
     /// Each library's shows and artists as last walked, by library, then
     /// by item: reused while its listing says the same, for up to
     /// [`BRANCH_KEPT_FOR`]. Kept in memory only: a restart walks each
     /// library whole once.
-    branches: parking_lot::Mutex<HashMap<String, HashMap<String, Stamped<Branch>>>>,
+    branches: parking_lot::Mutex<HashMap<LibraryId, HashMap<String, Stamped<Branch>>>>,
     /// Held while a pair's sync of a library is answered, by pair and
     /// library: its kept state is read and written by one at a time.
     syncing: KeyedLocks,
@@ -255,7 +255,7 @@ impl Answering {
         let tags = crate::catalog::meta::section_tags(library);
         self.walks
             .lock()
-            .get(&library.to_string())
+            .get(library)
             .filter(|walk| walk.usable(&self.changes, &tags, reuse))
             .map(|walk| walk.value.clone())
     }
@@ -275,7 +275,7 @@ impl Answering {
     /// Plex since it was walked.
     fn branch(
         &self,
-        library: &str,
+        library: &LibraryId,
         item: &str,
         listing: &Listing,
         now: Instant,
@@ -301,15 +301,20 @@ impl Answering {
     /// Keep `walked` as `library`'s shows and artists; then, past `most`
     /// items kept across every library, let go of those walked longest
     /// ago until within it. A branch let go is walked again when asked.
-    fn keep_branches(&self, library: &str, walked: HashMap<String, Stamped<Branch>>, most: usize) {
+    fn keep_branches(
+        &self,
+        library: &LibraryId,
+        walked: HashMap<String, Stamped<Branch>>,
+        most: usize,
+    ) {
         let mut branches = self.branches.lock();
-        branches.insert(library.to_owned(), walked);
+        branches.insert(library.clone(), walked);
         let size = |b: &Stamped<Branch>| b.value.items.len();
         let mut kept: usize = branches.values().flat_map(|b| b.values()).map(size).sum();
         if kept <= most {
             return;
         }
-        let mut oldest: Vec<(Instant, String, String, usize)> = branches
+        let mut oldest: Vec<(Instant, LibraryId, String, usize)> = branches
             .iter()
             .flat_map(|(library, items)| {
                 items
@@ -452,13 +457,19 @@ impl Federation {
         server_id: &ServerId,
         endpoint: iroh::EndpointId,
     ) -> Result<Option<PeerRecord>, StoreError> {
-        self.pair_at(server_id.as_str(), &endpoint.to_string())
+        self.pair_at(server_id, &crate::identity::endpoint_key(&endpoint))
             .await
     }
 
     /// Library `id`, if it is shared with `peer` and served now.
+    ///
+    /// `id` is the pair's text: one that is not a library id was never
+    /// shared, and is answered as any library not shared.
     async fn shared_library(&self, peer: &PeerRecord, id: &str) -> Result<Library, Unshared> {
-        self.granted(&peer.id, id)
+        let Ok(id) = id.parse::<LibraryId>() else {
+            return Err(Unshared::NotShared);
+        };
+        self.granted(&peer.id, &id)
             .await
             .map_err(|e| unavailable("sync", e))?
             .ok_or(Unshared::NotShared)
@@ -467,8 +478,7 @@ impl Federation {
     /// `library` walked, or its walk made within the reuse: one walk at a
     /// time per library, for every pair.
     async fn walked(&self, library: &LibraryId) -> Result<Walk, CatalogError> {
-        let key = library.to_string();
-        let _walking = self.answering.walking.lock(&key).await;
+        let _walking = self.answering.walking.lock(&library.to_string()).await;
         if let Some(walk) = self.answering.reused(library, self.limits().walk_reuse) {
             return Ok(walk);
         }
@@ -479,7 +489,7 @@ impl Federation {
         self.answering
             .walks
             .lock()
-            .insert(key, Stamped::new(at, began, walk.clone()));
+            .insert(library.clone(), Stamped::new(at, began, walk.clone()));
         Ok(walk)
     }
 
@@ -515,10 +525,10 @@ impl Federation {
         // The external ids kept, read once for the walk; those read anew
         // are kept at its end, together.
         let mut ids = Ids {
-            library: library.to_string(),
+            library: library.clone(),
             kept: self
                 .store()
-                .external_ids_of(&library.to_string())
+                .external_ids_of(library)
                 .await
                 .unwrap_or_else(|e| {
                     tracing::warn!(error = %e, "cannot read the kept external ids");
@@ -711,6 +721,7 @@ impl Federation {
     async fn diff(
         &self,
         peer: &PeerRecord,
+        library: &LibraryId,
         sync: &SyncLibrary,
         base: Option<HashMap<String, String>>,
         walked: &Walk,
@@ -728,7 +739,7 @@ impl Federation {
         let Some(base) = base else {
             let cursor = Uuid::now_v7().simple().to_string();
             store
-                .keep_sync_state(&peer.id, &sync.library, None, &cursor, &sent)
+                .keep_sync_state(&peer.id, library, None, &cursor, &sent)
                 .await?;
             // The walk itself, not a copy of it (Y8-04): every snapshot
             // in hand of this walk is the one vector.
@@ -758,7 +769,7 @@ impl Federation {
             Uuid::now_v7().simple().to_string()
         };
         store
-            .keep_sync_state(&peer.id, &sync.library, since, &cursor, &sent)
+            .keep_sync_state(&peer.id, library, since, &cursor, &sent)
             .await?;
         Ok(SyncAnswer {
             mode: SyncMode::Changes,
@@ -984,10 +995,10 @@ impl Federation {
         // The store and the catalog at once: neither waits on the other.
         let (granted, served) = tokio::join!(self.grants(&peer.id), self.shareable());
         let granted = granted.map_err(|e| unavailable("libraries", e))?;
-        let served: HashMap<String, Library> = served
+        let served: HashMap<LibraryId, Library> = served
             .map_err(|e| unavailable("libraries", e))?
             .into_iter()
-            .map(|l| (l.id.to_string(), l))
+            .map(|l| (l.id.clone(), l))
             .collect();
         // A library shared but no longer served is not listed: the pair
         // drops it as it would a revoked one.
@@ -1016,14 +1027,14 @@ impl Federation {
         let _syncing = self
             .answering
             .syncing
-            .lock(&format!("{}\n{}", peer.id, sync.library))
+            .lock(&format!("{}\n{}", peer.id, library.id))
             .await;
         // Read under the lock, before the walk: a whole library past the
         // pair's pace is refused before anything is walked (M8-02).
         let base = match &sync.since {
             Some(since) => self
                 .store()
-                .sync_state(&peer.id, &sync.library, since)
+                .sync_state(&peer.id, &library.id, since)
                 .await
                 .map_err(|e| unavailable("sync", e))?,
             None => None,
@@ -1033,7 +1044,7 @@ impl Federation {
         let replay = match (&base, &sync.since) {
             (Some(_), Some(since)) => {
                 self.store()
-                    .newest_sync_cursor(&peer.id, &sync.library)
+                    .newest_sync_cursor(&peer.id, &library.id)
                     .await
                     .map_err(|e| unavailable("sync", e))?
                     .as_deref()
@@ -1069,7 +1080,7 @@ impl Federation {
             // key makes, whose cursor it never saw.
             let peer = self.pair(server_id, endpoint).await?;
             self.shared_library(&peer, &sync.library).await?;
-            self.diff(&peer, sync, base, &walked)
+            self.diff(&peer, &library.id, sync, base, &walked)
                 .await
                 .map_err(|e| unavailable("sync", e))
         }
@@ -1232,12 +1243,15 @@ mod tests {
         assert_eq!(sent(&again), expected);
         assert_eq!(catalog.take_calls(&film), Vec::<&str>::new());
         // Kept before details were: read again, once.
-        let kept = store.external_ids_of("plex:1").await.unwrap();
+        let kept = store
+            .external_ids_of(&"plex:1".parse().unwrap())
+            .await
+            .unwrap();
         let (shallow, ids, _) = kept[&film.to_string()].clone();
         store
             .keep_all_external_ids(&[KeptIds {
                 item: film.to_string(),
-                library: "plex:1".into(),
+                library: "plex:1".parse().unwrap(),
                 shallow,
                 external_ids: ids,
                 details: None,
@@ -1552,7 +1566,7 @@ mod tests {
             let kept = |federation: &Federation| -> Vec<String> {
                 let branches = federation.answering.branches.lock();
                 let mut kept: Vec<String> = branches
-                    .get("plex:1")
+                    .get(&"plex:1".parse().unwrap())
                     .map(|b| b.keys().cloned().collect())
                     .unwrap_or_default();
                 kept.sort();
@@ -1620,14 +1634,10 @@ mod tests {
                     .allowed(bob_s.as_str(), Ask::Snapshot, &limits)
             );
         }
-        let peer = store
-            .live_peer_by_server_id(bob_s.as_str())
-            .await
-            .unwrap()
-            .unwrap();
+        let peer = store.live_peer_by_server_id(&bob_s).await.unwrap().unwrap();
         let new = iroh::SecretKey::from_bytes(&[12; 32]).public();
         store
-            .hold_peer_key(&peer.id, &new.to_string())
+            .hold_peer_key(&peer.id, &crate::identity::endpoint_key(&new))
             .await
             .unwrap();
         let whole = SyncLibrary {
@@ -1638,7 +1648,7 @@ mod tests {
         let confirm = async {
             held.await.unwrap();
             federation
-                .confirm_key(&peer.id, &new.to_string(), "alice")
+                .confirm_key(&peer.id, &crate::identity::endpoint_key(&new), "alice")
                 .await
                 .unwrap();
             go.send(()).unwrap();
@@ -1702,13 +1712,9 @@ mod tests {
             asked(sync(Some(old.clone()))).await.map(|a| a.mode),
             Err(Unshared::Unavailable)
         );
-        let peer = store
-            .live_peer_by_server_id(bob_s.as_str())
-            .await
-            .unwrap()
-            .unwrap();
+        let peer = store.live_peer_by_server_id(&bob_s).await.unwrap().unwrap();
         let last = store
-            .newest_sync_cursor(&peer.id, "plex:1")
+            .newest_sync_cursor(&peer.id, &"plex:1".parse().unwrap())
             .await
             .unwrap()
             .unwrap();
@@ -1727,11 +1733,11 @@ mod tests {
             .checked_sub(Limits::default().walk_reuse + Duration::from_secs(1))
             .expect("the clock is past it");
         answering.walks.lock().insert(
-            "plex:1".into(),
+            "plex:1".parse().unwrap(),
             Stamped::new(old, spoolframe_plex::Stamp::default(), Walk::default()),
         );
         answering.walks.lock().insert(
-            "plex:2".into(),
+            "plex:2".parse().unwrap(),
             Stamped::new(
                 Instant::now(),
                 spoolframe_plex::Stamp::default(),
@@ -1739,7 +1745,12 @@ mod tests {
             ),
         );
         answering.prune_walks(Limits::default().walk_reuse);
-        let left: Vec<String> = answering.walks.lock().keys().cloned().collect();
+        let left: Vec<String> = answering
+            .walks
+            .lock()
+            .keys()
+            .map(ToString::to_string)
+            .collect();
         assert_eq!(left, ["plex:2"]);
     }
 

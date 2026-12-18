@@ -118,8 +118,8 @@ async fn the_end_of_a_sync_holds_a_batch_of_it_not_the_whole() {
     let peer = store
         .add_peer(
             NewPeer {
-                server_id: ORIGIN,
-                endpoint_id: &"0a".repeat(32),
+                server_id: &ORIGIN.parse().unwrap(),
+                endpoint_id: &spoolframe_protocol::EndpointKey::from_bytes([0x0a; 32]),
                 display_name: "Alice's server",
                 addrs: &[],
                 relays: &[],
@@ -128,12 +128,20 @@ async fn the_end_of_a_sync_holds_a_batch_of_it_not_the_whole() {
         )
         .await
         .unwrap();
-    store.begin_cache_sync(ORIGIN, "plex:1").await.unwrap();
+    store
+        .begin_cache_sync(&ORIGIN.parse().unwrap(), &"plex:1".parse().unwrap())
+        .await
+        .unwrap();
     let mut staged = 0u64;
     for page in 0..20 {
         let items: Vec<RemoteItem> = (page * 100..page * 100 + 100).map(padded).collect();
         staged += store
-            .stage_cache_page(ORIGIN, "plex:1", &items, &[])
+            .stage_cache_page(
+                &ORIGIN.parse().unwrap(),
+                &"plex:1".parse().unwrap(),
+                &items,
+                &[],
+            )
             .await
             .unwrap();
     }
@@ -143,9 +151,9 @@ async fn the_end_of_a_sync_holds_a_batch_of_it_not_the_whole() {
     PEAK.store(before, Ordering::Relaxed);
     let synced = store
         .finish_cache_sync(
-            ORIGIN,
-            (&peer.id, &peer.endpoint_id),
-            "plex:1",
+            &ORIGIN.parse().unwrap(),
+            (&peer.id, &peer.endpoint_id.to_string()),
+            &"plex:1".parse().unwrap(),
             "c1",
             true,
             OriginLimits::NONE,
@@ -159,7 +167,13 @@ async fn the_end_of_a_sync_holds_a_batch_of_it_not_the_whole() {
         "{most} bytes held at once to write {staged} staged"
     );
     let (_, total) = store
-        .cached_page(ORIGIN, "plex:1", "movie", 0, 1)
+        .cached_page(
+            &ORIGIN.parse().unwrap(),
+            &"plex:1".parse().unwrap(),
+            "movie",
+            0,
+            1,
+        )
         .await
         .unwrap();
     assert_eq!(total, 2_000);

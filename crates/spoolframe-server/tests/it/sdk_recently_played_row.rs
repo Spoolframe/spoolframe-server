@@ -57,10 +57,8 @@ async fn principal(server: &TestServer, name: &str) -> Principal {
     Principal::LocalUser(user.id)
 }
 
-fn media(kind: MediaKind, key: &str) -> String {
-    MediaId::new(Namespace::Plex, kind, key)
-        .unwrap()
-        .to_string()
+fn media(kind: MediaKind, key: &str) -> MediaId {
+    MediaId::new(Namespace::Plex, kind, key).unwrap()
 }
 
 /// What a play is of, as the store keeps it.
@@ -94,7 +92,7 @@ async fn played(server: &TestServer, of: Of<'_>) {
             None,
         ),
         Of::Track(key, source) => (
-            track_id(key).to_string(),
+            track_id(key),
             PlayedKind::Track,
             None,
             None,
@@ -112,8 +110,8 @@ async fn played(server: &TestServer, of: Of<'_>) {
             NewPlay {
                 media_id: &media_id,
                 kind,
-                show_id: show.as_deref(),
-                album_id: album.as_deref(),
+                show_id: show.as_ref(),
+                album_id: album.as_ref(),
                 artist_id: None,
                 external_ids: &[],
                 duration_ms: Some(240_000),
@@ -121,7 +119,7 @@ async fn played(server: &TestServer, of: Of<'_>) {
                 device_name: None,
                 playback_id: None,
                 source: source.as_ref(),
-                season_id: season.as_deref(),
+                season_id: season.as_ref(),
             },
         )
         .await
@@ -181,7 +179,7 @@ async fn three_sources(server: &TestServer, session: &Session) {
         .await
         .unwrap();
     let from_album = PlaySource::Album {
-        id: media(MediaKind::Album, "34").parse().unwrap(),
+        id: media(MediaKind::Album, "34"),
     };
     played(server, Of::Track("35", Some(from_album))).await;
     let from_playlist = PlaySource::Playlist { id: road_trip.id };
@@ -286,7 +284,12 @@ async fn a_play_with_no_source_shows_its_album() {
 async fn a_playlist_not_seen_shows_the_play_s_album() {
     let (server, session, client, _dir) = signed_in("row-unseen").await;
     let bob = client
-        .sign_in(&server.server.id().to_string(), "bob", PASSWORD, false)
+        .sign_in(
+            &spoolframe_client_sdk::parse_server_key(&server.server.id().to_string()).unwrap(),
+            "bob",
+            PASSWORD,
+            false,
+        )
         .await
         .unwrap();
     let bobs = bob
@@ -348,10 +351,7 @@ async fn by_season_each_season_is_one_card() {
         .iter()
         .find(|r| r.media_id == media(MediaKind::Episode, "15"))
         .unwrap();
-    assert_eq!(
-        fifteen.season_id.as_deref(),
-        Some(media(MediaKind::Season, "14").as_str())
-    );
+    assert_eq!(fifteen.season_id, Some(media(MediaKind::Season, "14")));
 }
 
 /// Older plays that kept no season are grouped by season before the
@@ -403,10 +403,7 @@ async fn by_season_older_plays_fill_one_slot_not_one_each() {
             .iter()
             .find(|r| r.media_id == media(MediaKind::Episode, key))
             .unwrap();
-        assert_eq!(
-            play.season_id.as_deref(),
-            Some(media(MediaKind::Season, "11").as_str())
-        );
+        assert_eq!(play.season_id, Some(media(MediaKind::Season, "11")));
     }
 }
 
@@ -520,7 +517,7 @@ async fn a_playback_s_source_is_kept_with_its_play() {
     let (server, session, _client, _dir) = signed_in("row-start").await;
     let sources = [
         Some(PlaySource::Album {
-            id: media(MediaKind::Album, "31").parse().unwrap(),
+            id: media(MediaKind::Album, "31"),
         }),
         Some(PlaySource::Playlist { id: "p1".into() }),
         Some(PlaySource::Queued),
@@ -545,15 +542,21 @@ async fn a_playback_s_source_is_kept_with_its_play() {
     // their rows may come in another order.
     let mut kept: Vec<_> = rows
         .iter()
-        .map(|r| (r.source_kind.as_deref(), r.source_id.as_deref()))
+        .map(|r| match &r.source {
+            None => (None, None),
+            Some(PlaySource::Album { id }) => (Some("album"), Some(id.to_string())),
+            Some(PlaySource::Playlist { id }) => (Some("playlist"), Some(id.to_string())),
+            Some(PlaySource::Queued) => (Some("queued"), None),
+            Some(other) => panic!("{other:?} is no source this test plays from"),
+        })
         .collect();
     kept.sort_unstable();
     assert_eq!(
         kept,
         [
             (None, None),
-            (Some("album"), Some("plex:album:31")),
-            (Some("playlist"), Some("p1")),
+            (Some("album"), Some("plex:album:31".to_owned())),
+            (Some("playlist"), Some("p1".to_owned())),
             (Some("queued"), None),
         ]
     );

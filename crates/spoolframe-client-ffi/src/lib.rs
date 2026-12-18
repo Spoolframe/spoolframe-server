@@ -110,7 +110,10 @@ pub fn parse_invite_code(typed: String) -> Result<String, SpoolError> {
 /// changed" sheets.
 #[uniffi::export]
 pub fn fingerprint(endpoint_id: String) -> Option<String> {
-    sdk::fingerprint::of_hex(&endpoint_id)
+    endpoint_id
+        .parse::<spoolframe_protocol::EndpointKey>()
+        .ok()
+        .map(|key| key.fingerprint())
 }
 
 /// A server's passkey relying party, `<server id>.spoolframe.app`, to

@@ -52,7 +52,8 @@ impl SessionService<'_> {
         login: &LoginPassword,
     ) -> Result<SignedIn, SessionError> {
         traced("login_password", async move {
-            let endpoint_id = stranger.device.to_string();
+            let endpoint_id =
+                spoolframe_protocol::EndpointKey::from_bytes(*stranger.device.as_bytes());
             let done = self
                 .services
                 .auth
@@ -60,7 +61,7 @@ impl SessionService<'_> {
                     &login.username,
                     &login.password,
                     binding_of(stranger),
-                    Some(&endpoint_id),
+                    Some(&endpoint_id.to_string()),
                     login.remember,
                 )
                 .await
@@ -89,7 +90,7 @@ impl SessionService<'_> {
         traced("begin_device_sign_in", async move {
             let auth = &self.services.auth;
             let started = auth.sign_ins().begin(Waiting {
-                endpoint: stranger.device.to_string(),
+                endpoint: spoolframe_protocol::EndpointKey::from_bytes(*stranger.device.as_bytes()),
                 device_name: stranger.client.device_name.clone(),
                 client_name: stranger.client.client_name.clone(),
                 platform: stranger.client.platform,
@@ -123,7 +124,8 @@ impl SessionService<'_> {
     ) -> Result<Awaited, SessionError> {
         traced("await_device_sign_in", async move {
             let auth = &self.services.auth;
-            let endpoint = stranger.device.to_string();
+            let endpoint =
+                spoolframe_protocol::EndpointKey::from_bytes(*stranger.device.as_bytes());
             let outcome = auth
                 .sign_ins()
                 .wait(request, &endpoint, device_sign_in::AWAIT)
@@ -199,7 +201,8 @@ impl SessionService<'_> {
     ) -> Result<SignedIn, SessionError> {
         traced("finish_passkey_sign_in", async move {
             user_handle_given(signed)?;
-            let endpoint_id = stranger.device.to_string();
+            let endpoint_id =
+                spoolframe_protocol::EndpointKey::from_bytes(*stranger.device.as_bytes());
             let auth = &self.services.auth;
             let binding = binding_of(stranger);
             // The session is opened with the passkey's use, in one
@@ -208,7 +211,7 @@ impl SessionService<'_> {
             let PasskeySignedIn { user, token } = self
                 .services
                 .app_passkeys
-                .finish_sign_in(auth, &endpoint_id, signed, &binding)
+                .finish_sign_in(auth, &endpoint_id.to_string(), signed, &binding)
                 .await
                 .map_err(SessionError::SignIn)?;
             let remembered = auth
@@ -236,13 +239,15 @@ impl SessionService<'_> {
             let profiles = self
                 .services
                 .auth
-                .trusted_profiles(&stranger.device.to_string())
+                .trusted_profiles(&spoolframe_protocol::EndpointKey::from_bytes(
+                    *stranger.device.as_bytes(),
+                ))
                 .await
                 .map_err(internal)?;
             Ok(profiles
                 .into_iter()
                 .map(|p| TrustedProfile {
-                    user_id: format!("local:{}", p.user),
+                    user_id: format!("local:{}", p.user).into(),
                     username: p.username,
                     display_name: p.display_name,
                     pin_required: p.pin_required,
@@ -263,7 +268,7 @@ impl SessionService<'_> {
         user_id: &str,
     ) -> Result<SignedIn, SessionError> {
         traced("resume_profile", async move {
-            let endpoint_id = stranger.device.to_string();
+            let endpoint_id = spoolframe_protocol::EndpointKey::from_bytes(*stranger.device.as_bytes());
             let Some(user) = user_id
                 .strip_prefix("local:")
                 .and_then(|id| id.parse::<crate::store::users::LocalUserId>().ok())
@@ -321,10 +326,13 @@ impl SessionService<'_> {
         sign_in: &PortableSignIn,
     ) -> Result<SignedIn, SessionError> {
         traced("finish_portable_sign_in", async move {
-            let endpoint_id = stranger.device.to_string();
+            let endpoint_id =
+                spoolframe_protocol::EndpointKey::from_bytes(*stranger.device.as_bytes());
             let auth = &self.services.auth;
-            let guess = self.portable_guess(&endpoint_id)?;
-            let credential = self.check_portable(&endpoint_id, sign_in).await?;
+            let guess = self.portable_guess(&endpoint_id.to_string())?;
+            let credential = self
+                .check_portable(&endpoint_id.to_string(), sign_in)
+                .await?;
             // Kept only for someone this server knows: a stranger's states
             // would fill its disk.
             if self.known_here(credential.user).await? {
@@ -350,10 +358,13 @@ impl SessionService<'_> {
         redeem: &RedeemPortableInvite,
     ) -> Result<SignedIn, SessionError> {
         traced("redeem_portable_invite", async move {
-            let endpoint_id = stranger.device.to_string();
+            let endpoint_id =
+                spoolframe_protocol::EndpointKey::from_bytes(*stranger.device.as_bytes());
             let auth = &self.services.auth;
-            let guess = self.portable_guess(&endpoint_id)?;
-            let credential = self.check_portable(&endpoint_id, &redeem.sign_in).await?;
+            let guess = self.portable_guess(&endpoint_id.to_string())?;
+            let credential = self
+                .check_portable(&endpoint_id.to_string(), &redeem.sign_in)
+                .await?;
             let user = credential.user;
             // The credential held: whatever the code makes of it, it was no
             // guess at one.
@@ -364,7 +375,7 @@ impl SessionService<'_> {
             if !tied {
                 let redeemed = crate::invites::redeem_portable(
                     auth,
-                    &endpoint_id,
+                    &endpoint_id.to_string(),
                     &redeem.code,
                     user,
                     redeem.sign_in.display_name.as_deref(),
@@ -452,7 +463,7 @@ impl SessionService<'_> {
             self.store(),
             credential,
             &sign_in.states,
-            self.server(),
+            &spoolframe_protocol::EndpointKey::from_bytes(*self.server()),
             &nonce,
             &sign_in.proof,
             now,
@@ -574,7 +585,7 @@ impl SessionService<'_> {
         stranger: &Stranger,
         credential: &UserDeviceCredential,
     ) -> Result<SignedIn, SessionError> {
-        let endpoint_id = stranger.device.to_string();
+        let endpoint_id = spoolframe_protocol::EndpointKey::from_bytes(*stranger.device.as_bytes());
         let store = self.store();
         let auth = &self.services.auth;
         let user = credential.user;
@@ -701,9 +712,10 @@ impl SessionService<'_> {
         redeem: &RedeemInvite,
     ) -> Result<SignedIn, SessionError> {
         traced("redeem_invite", async move {
-            let endpoint_id = stranger.device.to_string();
+            let endpoint_id =
+                spoolframe_protocol::EndpointKey::from_bytes(*stranger.device.as_bytes());
             let auth = &self.services.auth;
-            let (user, role) = crate::invites::redeem(auth, &endpoint_id, redeem)
+            let (user, role) = crate::invites::redeem(auth, &endpoint_id.to_string(), redeem)
                 .await
                 .map_err(SessionError::Redeem)?;
             let token = auth
@@ -732,16 +744,20 @@ impl SessionService<'_> {
         begin: &BeginInvitePasskey,
     ) -> Result<PasskeyRegistrationBegun, SessionError> {
         traced("begin_invite_passkey", async move {
-            let endpoint_id = stranger.device.to_string();
-            let (hash, username) =
-                crate::invites::begin_with_passkey(&self.services.auth, &endpoint_id, begin)
-                    .await
-                    .map_err(SessionError::Redeem)?;
+            let endpoint_id =
+                spoolframe_protocol::EndpointKey::from_bytes(*stranger.device.as_bytes());
+            let (hash, username) = crate::invites::begin_with_passkey(
+                &self.services.auth,
+                &endpoint_id.to_string(),
+                begin,
+            )
+            .await
+            .map_err(SessionError::Redeem)?;
             self.services
                 .app_passkeys
                 .begin_invite_registration(
                     self.server(),
-                    &endpoint_id,
+                    &endpoint_id.to_string(),
                     hash,
                     username,
                     begin.display_name.clone(),
@@ -762,11 +778,12 @@ impl SessionService<'_> {
         redeem: &RedeemInviteWithPasskey,
     ) -> Result<SignedIn, SessionError> {
         traced("redeem_invite_with_passkey", async move {
-            let endpoint_id = stranger.device.to_string();
+            let endpoint_id =
+                spoolframe_protocol::EndpointKey::from_bytes(*stranger.device.as_bytes());
             let auth = &self.services.auth;
             let hash = crate::invites::usable_code(
                 auth,
-                &endpoint_id,
+                &endpoint_id.to_string(),
                 &redeem.code,
                 crate::store::invites::InviteKind::CreateUser,
             )
@@ -775,7 +792,7 @@ impl SessionService<'_> {
             let made = self
                 .services
                 .app_passkeys
-                .finish_invite_registration(&endpoint_id, &hash, &redeem.finish)
+                .finish_invite_registration(&endpoint_id.to_string(), &hash, &redeem.finish)
                 .map_err(SessionError::Ceremony)?;
             let (user, role) = crate::invites::redeem_with_passkey(auth.store(), &made)
                 .await
@@ -834,11 +851,12 @@ impl SessionService<'_> {
         traced("redeem_play_token", async move {
             let federation = self.federation(stranger.federated, "redeem_play_token")?;
             let auth = &self.services.auth;
-            let endpoint_id = stranger.device.to_string();
+            let endpoint_id =
+                spoolframe_protocol::EndpointKey::from_bytes(*stranger.device.as_bytes());
             let guess = auth
                 .guess(
                     format!("play-token@{endpoint_id}"),
-                    Some(endpoint_id.clone()),
+                    Some(endpoint_id.clone().to_string()),
                 )
                 .map_err(SessionError::RateLimited)?;
             match federation
@@ -848,7 +866,7 @@ impl SessionService<'_> {
                 Ok((session, user)) => {
                     auth.guessed_right(guess);
                     Ok(PlayTokenRedeemed {
-                        session: SessionId(session.0),
+                        session: SessionId::from(session.expose()),
                         item: user.item,
                         scope: user.scope,
                     })

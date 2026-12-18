@@ -43,10 +43,10 @@ use spoolframe_protocol::downloads::{
 use spoolframe_protocol::federation::RemoteGranted;
 use spoolframe_protocol::resource::{ResourceMetadata, ResourceRequest, ResourceResponse};
 use spoolframe_protocol::{Error, Event, Reply, Request, Response, SessionId};
-use spoolframe_types::MediaId;
+use spoolframe_types::{LibraryId, MediaId, ServerId};
 
 use super::proxy::{Held, answered_with, redeem};
-use super::{AssertError, Federation, ProxyError};
+use super::{AssertError, Federation, ProxyError, RemoteItem};
 use crate::principal::Who;
 use crate::store::federation::PeerRecord;
 use crate::store::federation_downloads::{NewRemoteDownload, RemoteDownloadRow};
@@ -64,11 +64,11 @@ const STATUSES_AT_ONCE: usize = 4;
 
 /// A download session's key: the pair's server id, the user, and the item
 /// by SA's own id.
-type SessionKey = (String, String, String);
+type SessionKey = (ServerId, String, String);
 
 /// The key of `principal`'s session on `origin` for `remote`.
-fn key(origin: &str, principal: &str, remote: &MediaId) -> SessionKey {
-    (origin.to_owned(), principal.to_owned(), remote.to_string())
+fn key(origin: &ServerId, principal: &str, remote: &MediaId) -> SessionKey {
+    (origin.clone(), principal.to_owned(), remote.to_string())
 }
 
 /// One session SB keeps on SA.
@@ -124,7 +124,7 @@ impl DownloadSessions {
 
     /// Every session kept on `origin`, no longer kept: the pair, or a
     /// library of its, is gone.
-    fn take_of(&self, origin: &str) -> Vec<SessionId> {
+    fn take_of(&self, origin: &ServerId) -> Vec<SessionId> {
         let mut taken = Vec::new();
         self.open.lock().retain(|(of, _, _), kept| {
             let gone = of == origin;
@@ -138,7 +138,7 @@ impl DownloadSessions {
 
     /// The reading sessions no read used for [`READ_IDLE`], by origin, no
     /// longer kept.
-    fn take_idle(&self) -> Vec<(String, SessionId)> {
+    fn take_idle(&self) -> Vec<(ServerId, SessionId)> {
         let mut taken = Vec::new();
         self.open.lock().retain(|(origin, _, _), kept| {
             let idle = kept.reading && kept.used.elapsed() >= READ_IDLE;
@@ -180,7 +180,7 @@ pub struct DownloadHold(#[allow(dead_code, reason = "held for its Drop")] Held);
 #[derive(Debug, Default)]
 pub struct RemoteStatuses {
     /// By this server's id.
-    pub found: HashMap<String, DownloadInfo>,
+    pub found: HashMap<spoolframe_protocol::DownloadId, DownloadInfo>,
     /// Those SA no longer has: the device prepares them again.
     pub gone: Vec<String>,
 }
@@ -219,7 +219,7 @@ impl Federation {
         skip_all,
         fields(
             request = "prepare",
-            peer.server_id = item.remote().map(|(origin, _)| origin.to_owned()),
+            peer.server_id = item.remote().map(|(origin, _)| tracing::field::display(origin)),
             outcome = tracing::field::Empty,
         )
     )]
@@ -270,10 +270,10 @@ impl Federation {
         let row = self
             .store()
             .put_remote_download(NewRemoteDownload {
-                principal: &who.principal().to_string(),
-                origin,
+                principal: &who.principal(),
+                origin: &origin,
                 library: &library,
-                item: &item.to_string(),
+                item,
                 remote_id: &info.id,
                 state: &state,
                 file: file.as_deref(),
@@ -307,7 +307,7 @@ impl Federation {
     pub async fn download_statuses(
         &self,
         who: &Who,
-        ids: &[String],
+        ids: &[spoolframe_protocol::DownloadId],
     ) -> Result<RemoteStatuses, ProxyError> {
         let statuses = self.remote_statuses(who, ids).await;
         super::record_outcome(&statuses, ProxyError::kind);
@@ -318,29 +318,30 @@ impl Federation {
     async fn remote_statuses(
         &self,
         who: &Who,
-        ids: &[String],
+        ids: &[spoolframe_protocol::DownloadId],
     ) -> Result<RemoteStatuses, ProxyError> {
         let rows = self
             .store()
-            .remote_downloads(&who.principal().to_string(), ids)
+            .remote_downloads(&who.principal(), ids)
             .await
             .map_err(AssertError::from)?;
         // Asked of SA a few at once: each is one round trip there.
-        let answers: Vec<(String, Option<DownloadInfo>)> = stream::iter(rows)
-            .map(|row| async move {
-                let info = self.download_status(who, &row).await;
-                (row.id, info)
-            })
-            .buffer_unordered(STATUSES_AT_ONCE)
-            .collect()
-            .await;
+        let answers: Vec<(spoolframe_protocol::DownloadId, Option<DownloadInfo>)> =
+            stream::iter(rows)
+                .map(|row| async move {
+                    let info = self.download_status(who, &row).await;
+                    (row.id, info)
+                })
+                .buffer_unordered(STATUSES_AT_ONCE)
+                .collect()
+                .await;
         let mut statuses = RemoteStatuses::default();
         for (id, info) in answers {
             match info {
                 Some(info) => {
                     statuses.found.insert(id, info);
                 }
-                None => statuses.gone.push(id),
+                None => statuses.gone.push(id.into_string()),
             }
         }
         Ok(statuses)
@@ -353,11 +354,8 @@ impl Federation {
         if row.unavailable_at.is_some() || settled(&info.state) {
             return Some(info);
         }
-        let Ok(item) = row.item.parse::<MediaId>() else {
-            return Some(info);
-        };
         let asked = self
-            .ask_origin(who, &item, |_| Request::DownloadStatus {
+            .ask_origin(who, &row.item, |_| Request::DownloadStatus {
                 ids: vec![row.remote_id.clone()],
             })
             .await;
@@ -366,14 +364,18 @@ impl Federation {
                 let now = downloads.remove(0);
                 self.keep_state(row, &now).await;
                 if settled(&now.state) {
-                    self.end_download_session(who, &item).await;
+                    self.end_download_session(who, &row.item).await;
                 }
                 Some(DownloadInfo {
                     id: row.id.clone(),
                     ..now
                 })
             }
-            Ok(Reply::Downloads { gone, .. }) if gone.contains(&row.remote_id) => None,
+            Ok(Reply::Downloads { gone, .. })
+                if gone.iter().any(|g| g.as_str() == row.remote_id) =>
+            {
+                None
+            }
             // SA out of reach: as it last said.
             Ok(_) | Err(_) => Some(info),
         }
@@ -389,8 +391,12 @@ impl Federation {
         skip_all,
         fields(request = "cancel", outcome = tracing::field::Empty)
     )]
-    pub async fn cancel_download(&self, who: &Who, id: &str) -> Result<bool, ProxyError> {
-        let cancelled = self.cancel_remote_download(who, id).await;
+    pub async fn cancel_download(
+        &self,
+        who: &Who,
+        id: &spoolframe_protocol::DownloadId,
+    ) -> Result<bool, ProxyError> {
+        let cancelled = self.cancel_remote_download(who, id.as_str()).await;
         super::record_outcome(&cancelled, ProxyError::kind);
         cancelled
     }
@@ -400,17 +406,15 @@ impl Federation {
         let principal = who.principal().to_string();
         let Some(row) = self
             .store()
-            .remote_download(&principal, id)
+            .remote_download(&who.principal(), &spoolframe_protocol::DownloadId::from(id))
             .await
             .map_err(AssertError::from)?
         else {
             return Ok(false);
         };
-        if row.unavailable_at.is_none()
-            && let Ok(item) = row.item.parse::<MediaId>()
-        {
+        if row.unavailable_at.is_none() {
             let told = self
-                .ask_origin(who, &item, |_| Request::CancelDownload {
+                .ask_origin(who, &row.item, |_| Request::CancelDownload {
                     id: row.remote_id.clone(),
                 })
                 .await;
@@ -418,13 +422,13 @@ impl Federation {
                 tracing::info!(download = id, error = %e, "the paired server was not told a download ended: it lets the file go a day after its last read");
             }
             // SA ended the sessions of that download.
-            if let Some((origin, remote)) = item.remote() {
+            if let Some((origin, remote)) = row.item.remote() {
                 self.download_sessions
-                    .take(&key(origin, &principal, &remote));
+                    .take(&key(&origin, &principal, &remote));
             }
         }
         self.store()
-            .delete_remote_download(&principal, id)
+            .delete_remote_download(&who.principal(), &spoolframe_protocol::DownloadId::from(id))
             .await
             .map_err(AssertError::from)?;
         Ok(true)
@@ -448,11 +452,13 @@ impl Federation {
     pub async fn read_download(
         &self,
         who: &Who,
-        id: &str,
+        id: &spoolframe_protocol::DownloadId,
         offset: u64,
         length: u64,
     ) -> Result<Option<RemoteDownloadRead>, ProxyError> {
-        let read = self.read_remote_download(who, id, offset, length).await;
+        let read = self
+            .read_remote_download(who, id.as_str(), offset, length)
+            .await;
         let span = tracing::Span::current();
         match &read {
             Ok(Some(_)) => span.record("outcome", "ok"),
@@ -472,7 +478,7 @@ impl Federation {
     ) -> Result<Option<RemoteDownloadRead>, ProxyError> {
         let Some(row) = self
             .store()
-            .remote_download(&who.principal().to_string(), id)
+            .remote_download(&who.principal(), &spoolframe_protocol::DownloadId::from(id))
             .await
             .map_err(AssertError::from)?
         else {
@@ -481,16 +487,11 @@ impl Federation {
         if row.unavailable_at.is_some() {
             return Err(ProxyError::Origin(not_found("download")));
         }
-        let item: MediaId = row
-            .item
-            .parse()
-            .map_err(|_| ProxyError::Origin(not_found("download")))?;
-        let (peer, remote) = self.remote_peer(&item).await?;
+        let routed = self.remote_peer(&row.item).await?;
+        let (peer, remote) = (routed.peer(), routed.remote());
         tracing::Span::current().record("peer.server_id", peer.server_id.as_str());
         for again in [true, false] {
-            let (held, session) = self
-                .download_session(who, &peer, &item, &remote, true)
-                .await?;
+            let (held, session) = self.download_session(who, &routed, true).await?;
             let (response, stream) = held
                 .client
                 .resource(&ResourceRequest::Download {
@@ -518,7 +519,7 @@ impl Federation {
                 ResourceResponse::Error {
                     error: Error::Unauthenticated,
                 } if again => self.download_sessions.forget(
-                    &key(&peer.server_id, &who.principal().to_string(), &remote),
+                    &key(&peer.server_id, &who.principal().to_string(), remote),
                     &session,
                 ),
                 ResourceResponse::Error { error } => return Err(ProxyError::Origin(error)),
@@ -544,16 +545,16 @@ impl Federation {
         item: &MediaId,
         device: iroh::EndpointId,
     ) -> Result<RemoteGranted, ProxyError> {
-        let (peer, remote) = self.remote_peer(item).await?;
-        if !self.online(&peer.server_id) {
+        let routed = self.remote_peer(item).await?;
+        if !self.online(&routed.peer().server_id) {
             return Err(ProxyError::Origin(Error::OriginOffline));
         }
-        let granted = self.assert_play_for(who, &peer, item, device, true).await?;
+        let granted = self.assert_play_for(who, &routed, device, true).await?;
         self.granted_to_device(who, item, device);
         Ok(RemoteGranted {
             token: granted.token,
-            item: remote,
-            endpoint_id: peer.endpoint_id,
+            item: routed.remote().clone(),
+            endpoint_id: routed.peer().endpoint_id,
             expires_at: granted.expires_at,
             download: None,
         })
@@ -567,7 +568,7 @@ impl Federation {
         skip_all,
         fields(
             request = "grant",
-            peer.server_id = item.remote().map(|(origin, _)| origin.to_owned()),
+            peer.server_id = item.remote().map(|(origin, _)| tracing::field::display(origin)),
             outcome = tracing::field::Empty,
         )
     )]
@@ -575,10 +576,12 @@ impl Federation {
         &self,
         who: &Who,
         item: &MediaId,
-        id: &str,
+        id: &spoolframe_protocol::DownloadId,
         device: iroh::EndpointId,
     ) -> Result<RemoteGranted, ProxyError> {
-        let granted = self.grant_remote_download(who, item, id, device).await;
+        let granted = self
+            .grant_remote_download(who, item, id.as_str(), device)
+            .await;
         super::record_outcome(&granted, ProxyError::kind);
         granted
     }
@@ -593,22 +596,22 @@ impl Federation {
     ) -> Result<RemoteGranted, ProxyError> {
         let row = self
             .store()
-            .remote_download(&who.principal().to_string(), id)
+            .remote_download(&who.principal(), &spoolframe_protocol::DownloadId::from(id))
             .await
             .map_err(AssertError::from)?
-            .filter(|row| row.unavailable_at.is_none() && row.item == item.to_string())
+            .filter(|row| row.unavailable_at.is_none() && row.item == *item)
             .ok_or_else(|| ProxyError::Origin(not_found("download")))?;
-        let (peer, remote) = self.remote_peer(item).await?;
-        if !self.online(&peer.server_id) {
+        let routed = self.remote_peer(item).await?;
+        if !self.online(&routed.peer().server_id) {
             return Err(ProxyError::Origin(Error::OriginOffline));
         }
         let granted = self
-            .assert_download_for(who, &peer, item, device, Some(row.remote_id.clone()))
+            .assert_download_for(who, &routed, device, Some(row.remote_id.clone()))
             .await?;
         Ok(RemoteGranted {
             token: granted.token,
-            item: remote,
-            endpoint_id: peer.endpoint_id,
+            item: routed.remote().clone(),
+            endpoint_id: routed.peer().endpoint_id,
             expires_at: granted.expires_at,
             download: Some(row.remote_id),
         })
@@ -623,20 +626,19 @@ impl Federation {
         item: &MediaId,
         request: impl Fn(&MediaId) -> Request,
     ) -> Result<Reply, ProxyError> {
-        let (peer, remote) = self.remote_peer(item).await?;
+        let routed = self.remote_peer(item).await?;
+        let (peer, remote) = (routed.peer(), routed.remote());
         for again in [true, false] {
-            let (held, session) = self
-                .download_session(who, &peer, item, &remote, false)
-                .await?;
+            let (held, session) = self.download_session(who, &routed, false).await?;
             let answered = held
                 .client
-                .call(Some(&session), request(&remote), None)
+                .call(Some(&session), request(remote), None)
                 .await?;
             match answered.response {
                 Response::Ok(reply) => return Ok(reply),
                 Response::Err(Error::Unauthenticated) if again => {
                     self.download_sessions.forget(
-                        &key(&peer.server_id, &who.principal().to_string(), &remote),
+                        &key(&peer.server_id, &who.principal().to_string(), remote),
                         &session,
                     );
                 }
@@ -647,18 +649,17 @@ impl Federation {
     }
 
     /// The pair's connection, held, and `who`'s download session for
-    /// `item` (SA's `remote`) on it: the one kept, or one opened now with a
-    /// download token bound to this server's endpoint, for reads relayed
-    /// through this server when `reading`. Reading sessions left idle are
-    /// ended first.
+    /// `routed` on it: the one kept, or one opened now with a download
+    /// token bound to this server's endpoint, for reads relayed through
+    /// this server when `reading`. Reading sessions left idle are ended
+    /// first.
     async fn download_session(
         &self,
         who: &Who,
-        peer: &PeerRecord,
-        item: &MediaId,
-        remote: &MediaId,
+        routed: &RemoteItem,
         reading: bool,
     ) -> Result<(Held, SessionId), ProxyError> {
+        let (peer, remote) = (routed.peer(), routed.remote());
         let endpoint = self
             .attached
             .get()
@@ -672,7 +673,7 @@ impl Federation {
             return Ok((held, session));
         }
         let granted = self
-            .assert_download_for(who, peer, item, endpoint.id(), None)
+            .assert_download_for(who, routed, endpoint.id(), None)
             .await?;
         let session = redeem(&held.client, granted.token).await?;
         self.download_sessions.insert(key, session.clone(), reading);
@@ -687,11 +688,11 @@ impl Federation {
         };
         let Some(session) =
             self.download_sessions
-                .take(&key(origin, &who.principal().to_string(), &remote))
+                .take(&key(&origin, &who.principal().to_string(), &remote))
         else {
             return;
         };
-        if let Some(client) = self.client_of(origin).await {
+        if let Some(client) = self.client_of(&origin).await {
             log_out(&client, session).await;
         }
     }
@@ -707,17 +708,17 @@ impl Federation {
 
     /// The connection open to pair `origin`'s client protocol, if one is:
     /// none is dialled to end a session, which SA ends in time itself.
-    async fn client_of(&self, origin: &str) -> Option<Arc<PlayClient>> {
+    async fn client_of(&self, origin: &ServerId) -> Option<Arc<PlayClient>> {
         let peer = self.live_peer_by_server_id(origin).await.ok()??;
         self.plays.held(&peer).map(|held| held.client.clone())
     }
 
     /// The library `item`, a paired server's, is in, by that server's id,
     /// while it is shared here.
-    async fn shared_library_here(&self, item: &MediaId) -> Option<String> {
+    async fn shared_library_here(&self, item: &MediaId) -> Option<LibraryId> {
         use spoolframe_catalog::Catalog as _;
         let library = self.cache.library_of(item).await.ok()??;
-        Some(library.remote()?.1.to_string())
+        Some(library.remote()?.1)
     }
 
     /// Keep what SA said of download `row` here, unless the row was
@@ -744,7 +745,11 @@ impl Federation {
     /// `None` (unpaired): its downloads here are no longer available. The
     /// sessions kept for them are refused there from now, and asked for
     /// again only for a download prepared again.
-    pub(super) async fn downloads_unavailable(&self, origin: &str, library: Option<&str>) {
+    pub(super) async fn downloads_unavailable(
+        &self,
+        origin: &ServerId,
+        library: Option<&LibraryId>,
+    ) {
         // SA ended the sessions of what it no longer shares; any other of
         // the pair's is opened again when next needed.
         let sessions = self.download_sessions.take_of(origin);
@@ -763,11 +768,11 @@ impl Federation {
         {
             Ok(0) => {}
             Ok(n) => tracing::info!(
-                origin,
-                library,
-                downloads = n,
-                "downloads of a paired server's items are no longer available"
-            ),
+            %origin,
+                            library = library.map(tracing::field::display),
+                            downloads = n,
+                            "downloads of a paired server's items are no longer available"
+                        ),
             Err(e) => tracing::warn!(error = %e, "cannot mark a paired server's downloads"),
         }
     }
@@ -775,7 +780,11 @@ impl Federation {
     /// The downloads this server makes for pair `peer`'s users (as SA), of
     /// `library`'s items alone if given, are cancelled: the grant was
     /// revoked, or the pair ended. What was being made stops.
-    pub(super) async fn cancel_served_downloads(&self, peer: &PeerRecord, library: Option<&str>) {
+    pub(super) async fn cancel_served_downloads(
+        &self,
+        peer: &PeerRecord,
+        library: Option<&LibraryId>,
+    ) {
         let Some(downloads) = self.downloads.get() else {
             return;
         };
@@ -791,16 +800,13 @@ impl Federation {
         for row in rows {
             let shared = match library {
                 None => true,
-                Some(library) => match row.media_id.parse::<MediaId>() {
-                    Ok(id) => self
-                        .catalog
-                        .library_of(&id)
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_some_and(|l| l.to_string() == library),
-                    Err(_) => false,
-                },
+                Some(library) => self
+                    .catalog
+                    .library_of(&row.media_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|l| l == *library),
             };
             if shared {
                 of_library.push(row);
@@ -811,7 +817,7 @@ impl Federation {
             Ok(0) => {}
             Ok(n) => tracing::info!(
                 peer = %peer.endpoint_id,
-                library,
+                library = library.map(tracing::field::display),
                 downloads = n,
                 "a paired server's users' downloads are cancelled"
             ),
@@ -828,7 +834,7 @@ pub(super) async fn forward_download_news(
     store: crate::store::Store,
     downloads: Option<Arc<crate::downloads::Downloads>>,
     sessions: Arc<DownloadSessions>,
-    origin: String,
+    origin: ServerId,
     client: Weak<PlayClient>,
     mut events: tokio::sync::broadcast::Receiver<Event>,
 ) {
@@ -862,13 +868,9 @@ pub(super) async fn forward_download_news(
                 }
             }
             if settled(&state)
-                && let Some((_, remote)) = row
-                    .item
-                    .parse::<MediaId>()
-                    .ok()
-                    .as_ref()
-                    .and_then(MediaId::remote)
-                && let Some(session) = sessions.take(&key(&origin, &row.principal, &remote))
+                && let Some((_, remote)) = row.item.remote()
+                && let Some(session) =
+                    sessions.take(&key(&origin, &row.principal.to_string(), &remote))
                 && let Some(client) = client.upgrade()
             {
                 log_out(&client, session).await;
@@ -878,8 +880,8 @@ pub(super) async fn forward_download_news(
                 crate::downloads::DownloadState::from_wire(&state),
             ) {
                 downloads.tell(crate::downloads::DownloadChange {
-                    id: row.id,
-                    principal: row.principal,
+                    id: row.id.into_string(),
+                    principal: row.principal.to_string(),
                     state,
                 });
             }
@@ -938,10 +940,12 @@ mod tests {
     fn row(state: &str, unavailable: bool) -> RemoteDownloadRow {
         RemoteDownloadRow {
             id: "d1".into(),
-            principal: "local:00000000-0000-0000-0000-000000000007".into(),
-            origin: "mzxw6ytbojtg633c".into(),
-            library: "plex:1".into(),
-            item: "fed:movie:mzxw6ytbojtg633c:plex:1".into(),
+            principal: "local:00000000-0000-0000-0000-000000000007"
+                .parse()
+                .unwrap(),
+            origin: "mzxw6ytbojtg633c".parse().unwrap(),
+            library: "plex:1".parse().unwrap(),
+            item: "fed:movie:mzxw6ytbojtg633c:plex:1".parse().unwrap(),
             remote_id: "r1".into(),
             state: state.into(),
             file: None,
@@ -977,18 +981,18 @@ mod tests {
     fn download_sessions_are_kept_by_pair_user_and_item() {
         let sessions = DownloadSessions::default();
         let film: MediaId = "plex:movie:1".parse().unwrap();
-        let sa = key("aaaaaaaaaaaaaaaa", "local:bob", &film);
-        let sc = key("cccccccccccccccc", "local:bob", &film);
-        sessions.insert(sa.clone(), SessionId("one".into()), false);
-        sessions.insert(sc.clone(), SessionId("two".into()), true);
-        sessions.forget(&sa, &SessionId("old".into()));
-        assert_eq!(sessions.get(&sa), Some(SessionId("one".into())));
+        let sa = key(&"aaaaaaaaaaaaaaaa".parse().unwrap(), "local:bob", &film);
+        let sc = key(&"cccccccccccccccc".parse().unwrap(), "local:bob", &film);
+        sessions.insert(sa.clone(), SessionId::from("one"), false);
+        sessions.insert(sc.clone(), SessionId::from("two"), true);
+        sessions.forget(&sa, &SessionId::from("old"));
+        assert_eq!(sessions.get(&sa), Some(SessionId::from("one")));
         assert_eq!(
-            sessions.take_of("aaaaaaaaaaaaaaaa"),
-            [SessionId("one".into())]
+            sessions.take_of(&"aaaaaaaaaaaaaaaa".parse().unwrap()),
+            [SessionId::from("one")]
         );
         assert_eq!(sessions.get(&sa), None);
         assert!(sessions.take_idle().is_empty(), "read just now");
-        assert_eq!(sessions.take(&sc), Some(SessionId("two".into())));
+        assert_eq!(sessions.take(&sc), Some(SessionId::from("two")));
     }
 }

@@ -44,7 +44,7 @@ async fn harness(test: &str, signed_in_ago: Duration) -> (Auth, Caller, impl Siz
             signed_in_with: None,
             password_change_only: false,
         }),
-        session: SessionId("session".into()),
+        session: SessionId::from("session"),
         device: iroh::SecretKey::from_bytes(&[7; 32]).public(),
         origin: spoolframe_session::connection_id::ConnectionId::next(),
         unlocked: true,
@@ -179,13 +179,13 @@ async fn the_pin_required_news_follows_the_local_lock_update() {
     let (auth, caller, _dir) = harness("required-order", Duration::ZERO).await;
     with_pin(&auth, &caller, "1234").await;
     let user = caller.who.local().unwrap().user;
-    let device = caller.device.to_string();
+    let device = spoolframe_protocol::EndpointKey::from_bytes(*caller.device.as_bytes());
     auth.store()
         .create_session(
             "token",
             user,
             &SessionBinding::Endpoint {
-                endpoint_id: device.clone(),
+                endpoint_id: device,
                 device_name: None,
                 platform: Platform::Ios,
             },
@@ -212,7 +212,7 @@ async fn the_pin_required_news_follows_the_local_lock_update() {
         [ProfileNews::PinChanged {
             user,
             required: true,
-            device: Some(device),
+            device: Some(device.to_string()),
             except: Some(caller.origin),
         }]
     );

@@ -54,9 +54,23 @@ async fn client() -> Client {
 
 /// Pin `stub`, as an app does after the fingerprint was checked.
 async fn pin(client: &Client, stub: &Stub) {
-    client.add_address(&stub.id(), stub.addrs()).unwrap();
-    client.connect(&stub.id()).await.unwrap();
-    client.pin(&stub.id(), true).await.unwrap();
+    client
+        .add_address(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            stub.addrs(),
+        )
+        .unwrap();
+    client
+        .connect(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+        .await
+        .unwrap();
+    client
+        .pin(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
 }
 
 /// A client signed in to `stub`.
@@ -64,7 +78,12 @@ async fn signed_in(stub: &Stub) -> (Client, Session) {
     let client = client().await;
     pin(&client, stub).await;
     let alice = client
-        .sign_in(&stub.id(), "alice", "pw", false)
+        .sign_in(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            "alice",
+            "pw",
+            false,
+        )
         .await
         .unwrap();
     (client, alice)
@@ -153,7 +172,7 @@ async fn binary_replies_are_bounded_and_must_match_their_announced_length() {
     within(async {
         let stub = Stub::start().await;
         let (client, alice) = signed_in(&stub).await;
-        let handle = PlaybackHandle("stub".into());
+        let handle = PlaybackHandle::from("stub");
         // Both the protocol maximum and the requested length are enforced,
         // before reserving memory. Huge values used to panic or abort.
         for (announced, requested) in [(u64::MAX, MAX_READ), (MAX_READ + 1, u64::MAX), (5, 4)] {
@@ -250,7 +269,9 @@ async fn resume_drops_a_dead_connection_and_keeps_a_live_one() {
         assert_eq!(dead.requests_of("ping"), [0]);
         // Dropped, and dialled again in the background.
         until(|| dead.connections() == 2).await;
-        let mut state = client.state(&dead.id()).unwrap();
+        let mut state = client
+            .state(&spoolframe_client_sdk::parse_server_key(&dead.id()).unwrap())
+            .unwrap();
         while state.current() != ConnectionState::Connected {
             state.changed().await.unwrap();
         }
@@ -308,9 +329,16 @@ async fn resume_does_not_dial_a_server_with_no_connection() {
     within(async {
         let stub = Stub::start().await;
         let client = client().await;
-        client.add_address(&stub.id(), stub.addrs()).unwrap();
+        client
+            .add_address(
+                &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+                stub.addrs(),
+            )
+            .unwrap();
         // Known to the client, its state watched, never connected.
-        let state = client.state(&stub.id()).unwrap();
+        let state = client
+            .state(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+            .unwrap();
 
         client.resume().await;
         // Long enough for a dial on loopback to have arrived.
@@ -338,7 +366,7 @@ async fn a_streamed_segment_hands_on_its_first_bytes_before_the_rest() {
         let segment: Vec<u8> = (0..(1u32 << 20)).map(|i| (i % 251) as u8).collect();
         stub.body(segment.len() as u64, &segment);
         stub.trickle(PIECE, EVERY);
-        let handle = PlaybackHandle("stub".into());
+        let handle = PlaybackHandle::from("stub");
 
         let (client, alice) = signed_in(&stub).await;
         let started = Instant::now();

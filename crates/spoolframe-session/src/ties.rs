@@ -146,7 +146,7 @@ pub async fn check_tie(
     store: &Store,
     proof: &TieProof,
     user: PortableUserId,
-    server: &[u8; 32],
+    server: &spoolframe_protocol::EndpointKey,
     nonce: &[u8; 32],
     username: &str,
     now: i64,
@@ -185,7 +185,8 @@ mod tests {
     use crate::store::test_helpers::portable::{T, device, root, state, user};
     use crate::store::test_helpers::test_store;
 
-    const SERVER: [u8; 32] = [0x5a; 32];
+    const SERVER: spoolframe_protocol::EndpointKey =
+        spoolframe_protocol::EndpointKey::from_bytes([0x5a; 32]);
     const NONCE: [u8; 32] = [0xa5; 32];
 
     fn local(n: u128) -> LocalUserId {

@@ -49,10 +49,26 @@ async fn client_on(storage: Arc<dyn Storage>) -> Client {
 /// A client with `stub` pinned and connected, and the stub's state watch.
 async fn connected(stub: &Stub) -> (Client, StateWatch) {
     let client = client().await;
-    client.add_address(&stub.id(), stub.addrs()).unwrap();
-    client.connect(&stub.id()).await.unwrap();
-    client.pin(&stub.id(), true).await.unwrap();
-    let state = client.state(&stub.id()).unwrap();
+    client
+        .add_address(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            stub.addrs(),
+        )
+        .unwrap();
+    client
+        .connect(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+        .await
+        .unwrap();
+    client
+        .pin(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+    let state = client
+        .state(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+        .unwrap();
     assert_eq!(state.current(), ConnectionState::Connected);
     (client, state)
 }
@@ -71,6 +87,132 @@ async fn stopped(state: &mut StateWatch) -> SdkError {
     })
     .await
     .expect("the SDK went on dialling")
+}
+
+/// A `ServerInfo` whose server id is not one does not decode: the
+/// connect is refused as a protocol error, and the connection closed
+/// "not a server id", as when the SDK checked the id after decoding.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_whose_server_id_is_not_one_is_refused() {
+    let stub = Stub::start().await;
+    stub.answer_as_server_id("MZXW6YTBOJTG633C");
+    let client = client().await;
+    client
+        .add_address(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            stub.addrs(),
+        )
+        .unwrap();
+
+    let refused = client
+        .connect(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, SdkError::Protocol(_)), "{refused:?}");
+    let reasons = tokio::time::timeout(HANG, async {
+        loop {
+            let reasons = stub.close_reasons();
+            if !reasons.is_empty() {
+                return reasons;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the connection was never closed");
+    assert_eq!(reasons, [b"not a server id".to_vec()]);
+    client.close().await;
+    stub.stop().await;
+}
+
+/// How `stub`'s first connection was closed.
+async fn closed_as(stub: &Stub) -> Vec<Vec<u8>> {
+    tokio::time::timeout(HANG, async {
+        loop {
+            let reasons = stub.close_reasons();
+            if !reasons.is_empty() {
+                return reasons;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the connection was never closed")
+}
+
+/// A `Hello` answer is checked as it was when its ids were text: another
+/// revision first, then a key that is not the one dialled (as text: not a
+/// key at all, uppercase, or base32, which iroh never printed), then a
+/// server id that is not one. Each is refused as it was then, and its
+/// connection closed with the same reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_malformed_hello_answer_is_refused_in_the_order_it_was() {
+    async fn refused(set: impl FnOnce(&Stub)) -> (SdkError, Vec<Vec<u8>>, String) {
+        let stub = Stub::start().await;
+        set(&stub);
+        let key = spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap();
+        let client = client().await;
+        client.add_address(&key, stub.addrs()).unwrap();
+        let refused = client.connect(&key).await.unwrap_err();
+        let reasons = closed_as(&stub).await;
+        let id = stub.id();
+        client.close().await;
+        stub.stop().await;
+        (refused, reasons, id)
+    }
+
+    // Another revision, and a server id that is not one: the revision.
+    let (e, reasons, _) = refused(|stub| {
+        stub.speak_protocol(spoolframe_protocol::PROTOCOL_VERSION + 1);
+        stub.answer_as_server_id("MZXW6YTBOJTG633C");
+    })
+    .await;
+    assert!(
+        matches!(
+            e,
+            SdkError::UpdateRequired {
+                server_protocol: Some(_)
+            }
+        ),
+        "{e:?}"
+    );
+    assert_eq!(reasons, [b"wrong protocol revision".to_vec()]);
+
+    // A key that is not one, and a server id that is not one: the key.
+    let (e, reasons, _) = refused(|stub| {
+        stub.answer_as_endpoint("not a key");
+        stub.answer_as_server_id("MZXW6YTBOJTG633C");
+    })
+    .await;
+    assert!(
+        matches!(&e, SdkError::WrongServer { actual, .. } if actual == "not a key"),
+        "{e:?}"
+    );
+    assert_eq!(reasons, [b"wrong server".to_vec()]);
+
+    // The stub's own key, spelled otherwise: as text, not the key dialled.
+    for spell in [
+        |id: &str| id.to_ascii_uppercase(),
+        |id: &str| {
+            let key: iroh::EndpointId = id.parse().unwrap();
+            data_encoding::BASE32_NOPAD.encode(key.as_bytes())
+        },
+    ] {
+        let spelled = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let (e, reasons, id) = refused(|stub| {
+            let text = spell(&stub.id());
+            *spelled.lock().unwrap() = text.clone();
+            stub.answer_as_endpoint(&text);
+        })
+        .await;
+        let text = spelled.lock().unwrap().clone();
+        assert_ne!(text, id);
+        assert!(
+            matches!(&e, SdkError::WrongServer { actual, .. } if *actual == text),
+            "{e:?}"
+        );
+        assert_eq!(reasons, [b"wrong server".to_vec()]);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -125,7 +267,7 @@ async fn a_server_answering_with_another_server_id_is_not_dialled_again() {
 
     let reason = stopped(&mut state).await;
     assert!(
-        matches!(&reason, SdkError::ServerIdChanged { now, .. } if *now == other),
+        matches!(&reason, SdkError::ServerIdChanged { now, .. } if now.as_str() == other),
         "{reason:?}"
     );
     tokio::time::sleep(SETTLE).await;
@@ -145,7 +287,10 @@ async fn a_connect_after_the_cause_is_fixed_clears_the_reason() {
     stopped(&mut state).await;
 
     stub.speak_protocol(spoolframe_protocol::PROTOCOL_VERSION);
-    client.connect(&stub.id()).await.unwrap();
+    client
+        .connect(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+        .await
+        .unwrap();
     assert_eq!(state.current(), ConnectionState::Connected);
     assert_eq!(state.stopped(), None);
     client.close().await;
@@ -213,18 +358,30 @@ async fn a_server_forgotten_during_its_first_dial_is_not_kept_connected() {
     let stub = Stub::start().await;
     let storage = Arc::new(Gated::default());
     let client = client_on(storage.clone()).await;
-    client.add_address(&stub.id(), stub.addrs()).unwrap();
+    client
+        .add_address(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            stub.addrs(),
+        )
+        .unwrap();
     // `connect` reads the servers once, then the dial reads them again
     // before it dials: that read is held.
     storage.hold_read_after(1);
     let dialling = tokio::spawn({
         let (client, id) = (client.clone(), stub.id());
-        async move { client.connect(&id).await }
+        async move {
+            client
+                .connect(&spoolframe_client_sdk::parse_server_key(&id).unwrap())
+                .await
+        }
     });
     tokio::time::timeout(HANG, storage.entered.notified())
         .await
         .expect("the dial never read the servers");
-    client.forget(&stub.id()).await.unwrap();
+    client
+        .forget(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+        .await
+        .unwrap();
     storage.release.notify_one();
 
     let dialled = tokio::time::timeout(HANG, dialling)
@@ -286,7 +443,10 @@ async fn a_server_that_says_it_is_shutting_down_is_shown_restarting_until_it_is_
     client.resume().await;
     until(&mut state, |s| s == ConnectionState::Connected).await;
     assert_eq!(state.stopped(), None);
-    client.connect(&stub.id()).await.unwrap();
+    client
+        .connect(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+        .await
+        .unwrap();
     client.close().await;
     stub.stop().await;
 }
@@ -317,12 +477,20 @@ async fn calls_to_a_server_that_is_down_dial_it_no_more_often_than_the_backoff()
     let client = Client::open_with_options(Arc::new(MemoryStorage::default()), device, options)
         .await
         .unwrap();
-    client.add_address(&stub.id(), stub.addrs()).unwrap();
+    client
+        .add_address(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            stub.addrs(),
+        )
+        .unwrap();
 
     let started = std::time::Instant::now();
     let mut calls = 0;
     while started.elapsed() < SETTLE {
-        let error = client.connect(&stub.id()).await.unwrap_err();
+        let error = client
+            .connect(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+            .await
+            .unwrap_err();
         assert!(!matches!(error, SdkError::UnknownServer(_)), "{error:?}");
         calls += 1;
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -338,19 +506,33 @@ async fn calls_to_a_server_that_is_down_dial_it_no_more_often_than_the_backoff()
     // address (here the same one): then the next call dials.
     let before = stub.connections();
     while stub.connections() == before {
-        let _ = client.connect(&stub.id()).await;
+        let _ = client
+            .connect(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+            .await;
     }
     let dialled = stub.connections();
-    let _ = client.connect(&stub.id()).await;
+    let _ = client
+        .connect(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+        .await;
     assert_eq!(stub.connections(), dialled, "held back");
-    client.add_address(&stub.id(), stub.addrs()).unwrap();
-    let _ = client.connect(&stub.id()).await;
+    client
+        .add_address(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            stub.addrs(),
+        )
+        .unwrap();
+    let _ = client
+        .connect(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+        .await;
     assert_eq!(stub.connections(), dialled + 1, "dialled once asked");
     let dials = dialled + 1;
 
     stub.thaw();
     client.resume().await;
-    client.connect(&stub.id()).await.unwrap();
+    client
+        .connect(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+        .await
+        .unwrap();
     assert_eq!(stub.connections(), dials + 1);
     client.close().await;
     stub.stop().await;
@@ -366,7 +548,12 @@ async fn playing_on(
 ) {
     use spoolframe_types::{MediaId, MediaKind, Namespace};
     let session = client
-        .sign_in(&stub.id(), "alice", "correct horse", false)
+        .sign_in(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            "alice",
+            "correct horse",
+            false,
+        )
         .await
         .unwrap();
     let movie = MediaId::new(Namespace::Plex, MediaKind::Movie, "1").unwrap();

@@ -83,7 +83,7 @@ pub struct McpCaller {
     pub admin: bool,
     /// The name the client registered.
     pub client_name: String,
-    pub grant_id: String,
+    pub grant_id: spoolframe_kernel::store::ids::OauthGrantId,
     pub scopes: Vec<Scope>,
 }
 
@@ -1150,7 +1150,7 @@ impl McpServer {
             .create(&caller.actor(), &a.name, kinds, Visibility::ServerWide)
             .await
             .map_err(ToolError::from);
-        let target = made.as_ref().ok().map(|p| p.id.clone());
+        let target = made.as_ref().ok().map(|p| p.id.to_string());
         self.audit_result(caller, "create_playlist", target.as_deref(), &made)
             .await;
         Ok(playlist_json(&made?))

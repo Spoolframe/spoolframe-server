@@ -119,10 +119,22 @@ async fn a_guest_pairs_by_qr_and_the_device_proves_as_them() {
         assert_eq!(issued[0].device_key, paired.device_key);
         assert_eq!(issued[0].label.as_deref(), Some("Living room TV"));
 
-        let (sent, signature) = guest.prove(id, &SERVER, &NONCE).await.unwrap();
+        let (sent, signature) = guest
+            .prove(
+                id,
+                &spoolframe_protocol::EndpointKey::from_bytes(SERVER),
+                &NONCE,
+            )
+            .await
+            .unwrap();
         assert_eq!(sent, credential);
         assert_eq!(
-            verify_device_proof(&sent, &SERVER, &NONCE, &signature),
+            verify_device_proof(
+                &sent,
+                &spoolframe_protocol::EndpointKey::from_bytes(SERVER),
+                &NONCE,
+                &signature
+            ),
             Ok(())
         );
     })
@@ -272,7 +284,7 @@ async fn a_device_with_guests_off_takes_no_pairing_connection() {
         let (phone, id) = holder("Steve").await;
         // A code made by hand for the TV: it never showed one.
         let link = PairingLink {
-            endpoint: *tv.inner.endpoint.id().as_bytes(),
+            endpoint: crate::client::endpoint_key(&tv.inner.endpoint.id()),
             code: PairingCode::from_bytes([3; 32]),
             name: "TV".into(),
             addrs: tv.pairing_addrs(),
@@ -496,15 +508,43 @@ async fn two_guests_keep_apart_and_one_signs_out_alone() {
         let mut both = vec![steve, ann];
         both.sort();
         assert_eq!(listed, both);
-        guests.prove(steve, &SERVER, &NONCE).await.unwrap();
-        guests.prove(ann, &SERVER, &NONCE).await.unwrap();
+        guests
+            .prove(
+                steve,
+                &spoolframe_protocol::EndpointKey::from_bytes(SERVER),
+                &NONCE,
+            )
+            .await
+            .unwrap();
+        guests
+            .prove(
+                ann,
+                &spoolframe_protocol::EndpointKey::from_bytes(SERVER),
+                &NONCE,
+            )
+            .await
+            .unwrap();
 
         tv.forget_guest(steve).await.unwrap();
         assert_eq!(
-            guests.prove(steve, &SERVER, &NONCE).await.unwrap_err(),
+            guests
+                .prove(
+                    steve,
+                    &spoolframe_protocol::EndpointKey::from_bytes(SERVER),
+                    &NONCE
+                )
+                .await
+                .unwrap_err(),
             SdkError::UnknownIdentity(steve.to_string())
         );
-        guests.prove(ann, &SERVER, &NONCE).await.unwrap();
+        guests
+            .prove(
+                ann,
+                &spoolframe_protocol::EndpointKey::from_bytes(SERVER),
+                &NONCE,
+            )
+            .await
+            .unwrap();
         assert_eq!(guests.guests().await.unwrap(), [ann]);
     })
     .await;
@@ -660,8 +700,8 @@ async fn saved_with_session(
     let mut saved = crate::servers::load(storage).await.unwrap();
     saved.push(crate::servers::SavedServer::pinned_now(
         "Home Media".into(),
-        endpoint.into(),
-        server_id.into(),
+        endpoint.parse().unwrap(),
+        spoolframe_protocol::ServerId::parse(server_id).unwrap(),
         vec![addr.parse().unwrap()],
         verified,
     ));
@@ -697,11 +737,19 @@ async fn the_phone_hands_the_identity_s_servers_and_the_tv_saves_them() {
         let key = |n: u8| iroh::SecretKey::from_bytes(&[n; 32]).public().to_string();
         let (home, friend, theirs, clash, unchecked) = (key(1), key(2), key(3), key(4), key(6));
         let phone_at = "127.0.0.1:7420";
-        saved_with_session(&phone_storage, &home, "home-id", phone_at, true, Some(id)).await;
+        saved_with_session(
+            &phone_storage,
+            &home,
+            "homeaaaaaaaaaaaa",
+            phone_at,
+            true,
+            Some(id),
+        )
+        .await;
         saved_with_session(
             &phone_storage,
             &friend,
-            "friend-id",
+            "friendaaaaaaaaaa",
             phone_at,
             true,
             Some(id),
@@ -710,28 +758,36 @@ async fn the_phone_hands_the_identity_s_servers_and_the_tv_saves_them() {
         saved_with_session(
             &phone_storage,
             &theirs,
-            "theirs-id",
+            "theirsaaaaaaaaaa",
             phone_at,
             true,
             Some(other),
         )
         .await;
-        saved_with_session(&phone_storage, &clash, "clash-id", phone_at, true, Some(id)).await;
+        saved_with_session(
+            &phone_storage,
+            &clash,
+            "clashaaaaaaaaaaa",
+            phone_at,
+            true,
+            Some(id),
+        )
+        .await;
         saved_with_session(
             &phone_storage,
             &unchecked,
-            "unchecked-id",
+            "uncheckedaaaaaaa",
             phone_at,
             false,
             Some(id),
         )
         .await;
-        // The TV has "clash-id" saved already under another key, and
+        // The TV has "clashaaaaaaaaaaa" saved already under another key, and
         // friend's key saved, unverified, at another address.
         saved_with_session(
             &tv_storage,
             &key(5),
-            "clash-id",
+            "clashaaaaaaaaaaa",
             "10.0.0.5:7420",
             true,
             None,
@@ -740,7 +796,7 @@ async fn the_phone_hands_the_identity_s_servers_and_the_tv_saves_them() {
         saved_with_session(
             &tv_storage,
             &friend,
-            "friend-id",
+            "friendaaaaaaaaaa",
             "10.0.0.2:7420",
             false,
             None,
@@ -758,7 +814,13 @@ async fn the_phone_hands_the_identity_s_servers_and_the_tv_saves_them() {
         expected.sort();
         assert_eq!(handed, expected);
         let saved = tv.servers().await.unwrap();
-        let entry = |key: &str| saved.iter().find(|s| s.endpoint_id == key).unwrap().clone();
+        let entry = |key: &str| {
+            saved
+                .iter()
+                .find(|s| s.endpoint_id == crate::client::parse_server_key(key).unwrap())
+                .unwrap()
+                .clone()
+        };
         let new = entry(&home);
         assert!(new.pinned && !new.verified, "{new:?}");
         assert!(new.addrs.contains(&phone_at.parse().unwrap()));
@@ -768,7 +830,7 @@ async fn the_phone_hands_the_identity_s_servers_and_the_tv_saves_them() {
         assert!(
             !saved
                 .iter()
-                .any(|s| [&theirs, &clash, &unchecked].contains(&&s.endpoint_id))
+                .any(|s| [&theirs, &clash, &unchecked].contains(&&s.endpoint_id.to_string()))
         );
     })
     .await;
@@ -785,8 +847,24 @@ async fn the_tv_gets_only_the_servers_the_phone_chose() {
         let key = |n: u8| iroh::SecretKey::from_bytes(&[n; 32]).public().to_string();
         let (home, friend) = (key(1), key(2));
         let at = "127.0.0.1:7420";
-        saved_with_session(&phone_storage, &home, "home-id", at, true, Some(id)).await;
-        saved_with_session(&phone_storage, &friend, "friend-id", at, true, Some(id)).await;
+        saved_with_session(
+            &phone_storage,
+            &home,
+            "homeaaaaaaaaaaaa",
+            at,
+            true,
+            Some(id),
+        )
+        .await;
+        saved_with_session(
+            &phone_storage,
+            &friend,
+            "friendaaaaaaaaaa",
+            at,
+            true,
+            Some(id),
+        )
+        .await;
 
         let pairing = tv.start_pairing("Living room TV").await.unwrap();
         let offer = phone.scan_pairing(pairing.link(), id).await.unwrap();
@@ -819,8 +897,16 @@ async fn the_tv_gets_only_the_servers_the_phone_chose() {
             .collect();
         assert_eq!(handed, std::slice::from_ref(&friend));
         let saved = tv.servers().await.unwrap();
-        assert!(saved.iter().any(|s| s.endpoint_id == friend));
-        assert!(!saved.iter().any(|s| s.endpoint_id == home));
+        assert!(
+            saved
+                .iter()
+                .any(|s| s.endpoint_id == crate::client::parse_server_key(&friend).unwrap())
+        );
+        assert!(
+            !saved
+                .iter()
+                .any(|s| s.endpoint_id == crate::client::parse_server_key(&home).unwrap())
+        );
     })
     .await;
 }
@@ -838,7 +924,7 @@ async fn a_guest_paired_by_qr_is_listed_with_its_server_and_when() {
         saved_with_session(
             &phone_storage,
             &home,
-            "home-id",
+            "homeaaaaaaaaaaaa",
             "127.0.0.1:7420",
             true,
             Some(id),
@@ -853,7 +939,7 @@ async fn a_guest_paired_by_qr_is_listed_with_its_server_and_when() {
         assert_eq!(
             listed[0].server,
             Some(GuestServer {
-                endpoint_id: home,
+                endpoint_id: crate::client::parse_server_key(&home).unwrap(),
                 name: "Home Media".into(),
             })
         );
@@ -1019,17 +1105,50 @@ async fn a_guest_forgotten_offline_leaves_no_profile() {
         let key = |n: u8| iroh::SecretKey::from_bytes(&[n; 32]).public().to_string();
         let (home, cabin, theirs) = (key(1), key(2), key(3));
         let nowhere = "127.0.0.1:9";
-        saved_with_session(&storage, &home, "home-id", nowhere, false, Some(id)).await;
-        saved_with_session(&storage, &cabin, "cabin-id", nowhere, false, Some(id)).await;
-        saved_with_session(&storage, &theirs, "their-id", nowhere, false, Some(other)).await;
+        saved_with_session(
+            &storage,
+            &home,
+            "homeaaaaaaaaaaaa",
+            nowhere,
+            false,
+            Some(id),
+        )
+        .await;
+        saved_with_session(
+            &storage,
+            &cabin,
+            "cabinaaaaaaaaaaa",
+            nowhere,
+            false,
+            Some(id),
+        )
+        .await;
+        saved_with_session(
+            &storage,
+            &theirs,
+            "theiraaaaaaaaaaa",
+            nowhere,
+            false,
+            Some(other),
+        )
+        .await;
         tv.forget_guest(id).await.unwrap();
         for server in [&home, &cabin] {
             assert!(
-                tv.saved_profiles(server).await.unwrap().is_empty(),
+                tv.saved_profiles(&crate::client::parse_server_key(server).unwrap())
+                    .await
+                    .unwrap()
+                    .is_empty(),
                 "{server}"
             );
         }
-        assert_eq!(tv.saved_profiles(&theirs).await.unwrap().len(), 1);
+        assert_eq!(
+            tv.saved_profiles(&crate::client::parse_server_key(&theirs).unwrap())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(tv.servers().await.unwrap().len(), 3);
     })
     .await;

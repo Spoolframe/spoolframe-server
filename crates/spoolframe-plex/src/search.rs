@@ -58,18 +58,18 @@ const INSIDE_A_LIBRARY: u32 = 4;
 const MAX_HUB: u32 = 100;
 
 /// The titles of a search's items, by their ids ([`Found::titles`]).
-type Titles = HashMap<MediaId, Vec<String>>;
+type Titles = HashMap<MediaId, Vec<spoolframe_types::ExternalId>>;
 
 /// The title search hit `m` is a copy of (P8-05): its stable ids, and for
 /// an episode its show's guid with its season and number, as the watch
 /// state's title key has them.
-fn title_of(m: &Metadata) -> Vec<String> {
+fn title_of(m: &Metadata) -> Vec<spoolframe_types::ExternalId> {
     let mut ids = convert::external_ids(m);
     if m.kind == "episode"
         && let (Some(show), Some(season), Some(episode)) =
             (&m.grandparent_guid, m.parent_index, m.index)
     {
-        ids.extend(episode_ids(std::slice::from_ref(show), season, episode));
+        ids.extend(episode_ids(&[show.as_str().into()], season, episode));
     }
     ids
 }
@@ -156,9 +156,13 @@ impl PlexCatalog {
     pub async fn find_guid(
         &self,
         kind: MediaKind,
-        external_ids: &[String],
+        external_ids: &[spoolframe_types::ExternalId],
     ) -> Result<Option<MediaId>, CatalogError> {
-        let Some(guid) = external_ids.iter().find(|id| id.starts_with("plex://")) else {
+        let Some(guid) = external_ids
+            .iter()
+            .find(|id| id.provider() == spoolframe_types::Provider::Plex)
+            .map(spoolframe_types::ExternalId::as_str)
+        else {
             return Ok(None);
         };
         let (holds, number) = match kind {

@@ -171,7 +171,11 @@ impl Vod<'_> {
         // Held across preparation and publication; the handle is read again
         // under it. QUIC requests may arrive concurrently.
         let _control = playbacks
-            .control(handle, &caller.session, &caller.device.to_string())
+            .control(
+                handle,
+                &caller.session,
+                &spoolframe_protocol::EndpointKey::from_bytes(*caller.device.as_bytes()),
+            )
             .await
             .map_err(PlaybackError::from)?;
         if !matches!(command, Control::Progress { .. }) {
@@ -262,7 +266,7 @@ impl Vod<'_> {
             bitmap: replan.bitmap,
             position_ms: replan.position_ms,
             display: replan.display,
-            onward_share: self.services.uplink.share_of(&handle.0),
+            onward_share: self.services.uplink.share_of(handle.as_str()),
         };
         // What the playback here keeps of a re-plan SA made: the quality
         // or the track asked, and the screen if the change named one.
@@ -450,7 +454,7 @@ impl Vod<'_> {
             playback.capabilities.as_ref(),
             display.as_ref(),
             self.stream_cap(link.on_lan, &caller.who),
-            self.services.uplink.share_of(&handle.0),
+            self.services.uplink.share_of(handle.as_str()),
             onward_share,
         );
         let (path, descriptor) = self.describe(&playback.item).await?;
@@ -565,7 +569,7 @@ impl Vod<'_> {
             playback.capabilities.as_ref(),
             display.as_ref(),
             self.stream_cap(link.on_lan, who),
-            self.services.uplink.share_of(&handle.0),
+            self.services.uplink.share_of(handle.as_str()),
             onward_share,
         );
         let quality = playback.quality;

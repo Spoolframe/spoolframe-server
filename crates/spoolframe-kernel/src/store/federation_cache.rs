@@ -13,19 +13,21 @@
 
 use std::collections::HashSet;
 
-use spoolframe_protocol::federation::{RemoteItem, SharedLibrary};
+use spoolframe_protocol::federation::RemoteItem;
+use spoolframe_types::{ExternalId, ServerId};
 use sqlx::Row;
 
+use super::federation::PeerId;
 use super::{Store, StoreError};
 
 /// A cached library.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedLibrary {
-    pub origin: String,
+    pub origin: ServerId,
     /// Its id on the origin.
-    pub library: String,
+    pub library: spoolframe_types::LibraryId,
     /// The pair row it came over.
-    pub peer: String,
+    pub peer: PeerId,
     pub title: String,
     /// `movies`, `shows` or `music`.
     pub kind: String,
@@ -40,8 +42,10 @@ pub struct CachedLibrary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedItem {
     pub item: RemoteItem,
-    /// The origin's library it is in.
-    pub library: String,
+    /// The origin's library it is in; `None` when the cached text is not a
+    /// library id this build reads (an older build cached the pair's id as
+    /// it was sent). The item is still served, as it was.
+    pub library: Option<spoolframe_types::LibraryId>,
     /// Kept after its library or pair went: not browsed, no artwork.
     pub unavailable: bool,
 }
@@ -145,10 +149,10 @@ pub struct FileLimits {
 async fn evict(
     tx: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
     limits: FileLimits,
-) -> Result<Vec<(String, String)>, StoreError> {
+) -> Result<Vec<(ServerId, String)>, StoreError> {
     let cap = |limit: u64| i64::try_from(limit).unwrap_or(i64::MAX);
     let mut gone = Vec::new();
-    let over: Vec<String> =
+    let over: Vec<ServerId> =
         sqlx::query_scalar("SELECT origin FROM federation_cache_bytes WHERE bytes > ?1")
             .bind(cap(limits.per_origin))
             .fetch_all(&mut **tx)
@@ -164,8 +168,8 @@ async fn evict(
 /// into `gone`, until their bytes are within `limit`.
 async fn evict_until(
     tx: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
-    gone: &mut Vec<(String, String)>,
-    origin: Option<&str>,
+    gone: &mut Vec<(ServerId, String)>,
+    origin: Option<&ServerId>,
     limit: i64,
 ) -> Result<(), StoreError> {
     loop {
@@ -186,7 +190,7 @@ async fn evict_until(
         if held <= limit {
             return Ok(());
         }
-        let oldest: Option<(String, String, String)> = match origin {
+        let oldest: Option<(ServerId, String, String)> = match origin {
             Some(origin) => {
                 sqlx::query_as(
                     "SELECT origin, artwork, file FROM federation_cache_files \
@@ -224,17 +228,46 @@ pub struct CachedFile {
     pub content_type: String,
 }
 
-fn library(row: &sqlx::sqlite::SqliteRow) -> Result<CachedLibrary, sqlx::Error> {
-    Ok(CachedLibrary {
+/// A cached library whose id is not one this build reads: an older build
+/// cached the id a pair listed as it was sent, checking only its kind. It
+/// is never listed (the catalog left it out then too); a refresh of its
+/// origin drops it, and says it was withdrawn, as it does a library the
+/// pair no longer shares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadableLibrary {
+    /// The id as cached.
+    library: String,
+    pub title: String,
+}
+
+impl std::fmt::Display for UnreadableLibrary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.library)
+    }
+}
+
+/// A cached library row, or `None` with a warning when its id is not one
+/// this build reads ([`UnreadableLibrary`]): one such row never hides the
+/// others.
+fn library(row: &sqlx::sqlite::SqliteRow) -> Result<Option<CachedLibrary>, sqlx::Error> {
+    let text: String = row.try_get("library")?;
+    let Ok(library) = text.parse() else {
+        tracing::warn!(
+            library = text,
+            "a cached library whose id is not a library id is left out"
+        );
+        return Ok(None);
+    };
+    Ok(Some(CachedLibrary {
         origin: row.try_get("origin")?,
-        library: row.try_get("library")?,
+        library,
         peer: row.try_get("peer")?,
         title: row.try_get("title")?,
         kind: row.try_get("kind")?,
         cursor: row.try_get("cursor")?,
         synced_at: row.try_get("synced_at")?,
         revision: row.try_get("revision")?,
-    })
+    }))
 }
 
 /// The item a row's `body` holds; a body that does not read, as none.
@@ -268,13 +301,14 @@ macro_rules! library_columns {
 }
 
 impl Store {
-    /// Keep `shared` as a library origin `origin` shares over pair
-    /// `peer`, as it says now; its cursor and items stay.
+    /// Keep `library` as one origin `origin` shares over pair `peer`,
+    /// with the title and kind it says now; its cursor and items stay.
     pub async fn cache_library(
         &self,
-        origin: &str,
-        peer: &str,
-        shared: &SharedLibrary,
+        origin: &ServerId,
+        peer: &PeerId,
+        library: &spoolframe_types::LibraryId,
+        title: &str,
         kind: &str,
     ) -> Result<(), StoreError> {
         sqlx::query(
@@ -283,16 +317,16 @@ impl Store {
              ON CONFLICT (origin, library) DO UPDATE SET peer = ?3, title = ?4, kind = ?5",
         )
         .bind(origin)
-        .bind(&shared.id)
+        .bind(library)
         .bind(peer)
-        .bind(&shared.title)
+        .bind(title)
         .bind(kind)
         .execute(&self.pool)
         .await?;
         // Shared again: no longer said to be withdrawn.
         sqlx::query("DELETE FROM federation_withdrawn WHERE origin = ?1 AND library = ?2")
             .bind(origin)
-            .bind(&shared.id)
+            .bind(library)
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -301,7 +335,7 @@ impl Store {
     /// The cached libraries, of `origin` or of every origin.
     pub async fn cached_libraries(
         &self,
-        origin: Option<&str>,
+        origin: Option<&ServerId>,
     ) -> Result<Vec<CachedLibrary>, StoreError> {
         let rows = sqlx::query(concat!(
             "SELECT ",
@@ -312,14 +346,56 @@ impl Store {
         .bind(origin)
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows.iter().map(library).collect::<Result<_, _>>()?)
+        let mut libraries = Vec::with_capacity(rows.len());
+        for row in &rows {
+            libraries.extend(library(row)?);
+        }
+        Ok(libraries)
+    }
+
+    /// `origin`'s cached libraries whose ids are not ones this build
+    /// reads ([`UnreadableLibrary`]).
+    pub async fn unreadable_cached_libraries(
+        &self,
+        origin: &ServerId,
+    ) -> Result<Vec<UnreadableLibrary>, StoreError> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT library, title FROM federation_cache_libraries WHERE origin = ?1 \
+             ORDER BY title, library",
+        )
+        .bind(origin)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter(|(library, _)| library.parse::<spoolframe_types::LibraryId>().is_err())
+            .map(|(library, title)| UnreadableLibrary { library, title })
+            .collect())
+    }
+
+    /// Drop `origin`'s cached library `gone`, whose id this build cannot
+    /// read, as [`Store::drop_cached`] drops one, mark its downloads here
+    /// unavailable, and keep that `origin`, over pair `peer`, withdrew it.
+    pub async fn drop_unreadable_cached(
+        &self,
+        origin: &ServerId,
+        peer: &PeerId,
+        gone: &UnreadableLibrary,
+        keep: &HashSet<String>,
+    ) -> Result<(), StoreError> {
+        self.drop_cached_bound(origin, Some(gone.library.as_str()), keep)
+            .await?;
+        self.remote_downloads_unavailable_bound(origin, Some(gone.library.as_str()))
+            .await?;
+        self.withdraw_cached_bound(origin, peer, gone.library.as_str(), &gone.title)
+            .await
     }
 
     /// Cached library `library` of `origin`.
     pub async fn cached_library(
         &self,
-        origin: &str,
-        library_id: &str,
+        origin: &ServerId,
+        library_id: &spoolframe_types::LibraryId,
     ) -> Result<Option<CachedLibrary>, StoreError> {
         let row = sqlx::query(concat!(
             "SELECT ",
@@ -330,12 +406,19 @@ impl Store {
         .bind(library_id)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row.as_ref().map(library).transpose()?)
+        Ok(match row {
+            Some(row) => library(&row)?,
+            None => None,
+        })
     }
 
     /// Start a sync of `origin`'s `library_id`: what an earlier one left
     /// staged, cut short, goes.
-    pub async fn begin_cache_sync(&self, origin: &str, library_id: &str) -> Result<(), StoreError> {
+    pub async fn begin_cache_sync(
+        &self,
+        origin: &ServerId,
+        library_id: &spoolframe_types::LibraryId,
+    ) -> Result<(), StoreError> {
         self.abort_cache_sync(origin, library_id).await
     }
 
@@ -345,8 +428,8 @@ impl Store {
     /// bodies it kept, as JSON: what a sync's size is counted in (C8-02).
     pub async fn stage_cache_page(
         &self,
-        origin: &str,
-        library_id: &str,
+        origin: &ServerId,
+        library_id: &spoolframe_types::LibraryId,
         items: &[RemoteItem],
         removed: &[String],
     ) -> Result<u64, StoreError> {
@@ -378,7 +461,11 @@ impl Store {
 
     /// Drop what a sync of `origin`'s `library_id` staged: the cache and
     /// the library's cursor stay as they were.
-    pub async fn abort_cache_sync(&self, origin: &str, library_id: &str) -> Result<(), StoreError> {
+    pub async fn abort_cache_sync(
+        &self,
+        origin: &ServerId,
+        library_id: &spoolframe_types::LibraryId,
+    ) -> Result<(), StoreError> {
         sqlx::query("DELETE FROM federation_cache_staged WHERE origin = ?1 AND library = ?2")
             .bind(origin)
             .bind(library_id)
@@ -406,9 +493,9 @@ impl Store {
     /// unpairing either commits first and is seen, or waits for this one.
     pub async fn finish_cache_sync(
         &self,
-        origin: &str,
-        (peer, key): (&str, &str),
-        library_id: &str,
+        origin: &ServerId,
+        (peer, key): (&PeerId, &str),
+        library_id: &spoolframe_types::LibraryId,
         cursor: &str,
         snapshot: bool,
         limits: OriginLimits,
@@ -442,8 +529,8 @@ impl Store {
         .await?;
         if taken_over > 0 {
             tracing::warn!(
-                origin,
-                peer,
+                %origin,
+                peer = %peer,
                 items = taken_over,
                 "a server paired under a server id another key had names items a user here \
                  holds: they stay unavailable"
@@ -557,9 +644,9 @@ impl Store {
     async fn write_staged(
         &self,
         tx: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
-        origin: &str,
-        peer: &str,
-        library_id: &str,
+        origin: &ServerId,
+        peer: &PeerId,
+        library_id: &spoolframe_types::LibraryId,
         text: &str,
         had: bool,
     ) -> Result<(), StoreError> {
@@ -694,10 +781,24 @@ impl Store {
     /// libraries' rows.
     pub async fn drop_cached(
         &self,
-        origin: &str,
-        library_id: Option<&str>,
+        origin: &ServerId,
+        library_id: Option<&spoolframe_types::LibraryId>,
         keep: &HashSet<String>,
     ) -> Result<(), StoreError> {
+        self.drop_cached_bound(origin, library_id, keep).await
+    }
+
+    /// [`Store::drop_cached`], the library bound as `library`: a
+    /// `LibraryId`, or the text of an [`UnreadableLibrary`].
+    async fn drop_cached_bound<'q, L>(
+        &self,
+        origin: &ServerId,
+        library_id: Option<L>,
+        keep: &HashSet<String>,
+    ) -> Result<(), StoreError>
+    where
+        L: sqlx::Encode<'q, sqlx::Sqlite> + sqlx::Type<sqlx::Sqlite> + Copy + Send + 'q,
+    {
         let mut tx = self.begin_write().await?;
         // Set by set, `keep` bound once as a JSON array: the kept items
         // are flagged and lose their artwork, the rest go.
@@ -748,11 +849,26 @@ impl Store {
     /// (titled `title`) now.
     pub async fn withdraw_cached(
         &self,
-        origin: &str,
-        peer: &str,
-        library_id: &str,
+        origin: &ServerId,
+        peer: &PeerId,
+        library_id: &spoolframe_types::LibraryId,
         title: &str,
     ) -> Result<(), StoreError> {
+        self.withdraw_cached_bound(origin, peer, library_id, title)
+            .await
+    }
+
+    /// [`Store::withdraw_cached`], the library bound as `library`.
+    async fn withdraw_cached_bound<'q, L>(
+        &self,
+        origin: &ServerId,
+        peer: &PeerId,
+        library_id: L,
+        title: &str,
+    ) -> Result<(), StoreError>
+    where
+        L: sqlx::Encode<'q, sqlx::Sqlite> + sqlx::Type<sqlx::Sqlite> + Send + 'q,
+    {
         sqlx::query(
             "INSERT INTO federation_withdrawn (origin, library, peer, title, withdrawn_at) \
              VALUES (?1, ?2, ?3, ?4, ?5) \
@@ -773,7 +889,7 @@ impl Store {
     /// (library, title, when), the latest first.
     pub async fn withdrawn(
         &self,
-        peer: &str,
+        peer: &PeerId,
         since: i64,
     ) -> Result<Vec<(String, String, i64)>, StoreError> {
         Ok(sqlx::query_as(
@@ -788,19 +904,28 @@ impl Store {
 
     /// How many of `origin`'s films, shows and artists each cached library
     /// holds, as (library, count): what a user here browses first.
-    pub async fn cached_counts(&self, origin: &str) -> Result<Vec<(String, i64)>, StoreError> {
-        Ok(sqlx::query_as(
+    pub async fn cached_counts(
+        &self,
+        origin: &ServerId,
+    ) -> Result<Vec<(spoolframe_types::LibraryId, i64)>, StoreError> {
+        let counts: Vec<(String, i64)> = sqlx::query_as(
             "SELECT library, COUNT(*) FROM federation_cache_items \
              WHERE origin = ?1 AND unavailable = 0 AND kind IN ('movie', 'show', 'artist') \
              GROUP BY library",
         )
         .bind(origin)
         .fetch_all(&self.pool)
-        .await?)
+        .await?;
+        // A library whose id this build cannot read is not listed either
+        // ([`UnreadableLibrary`]).
+        Ok(counts
+            .into_iter()
+            .filter_map(|(library, n)| Some((library.parse().ok()?, n)))
+            .collect())
     }
 
     /// The bytes of `origin`'s artwork kept here.
-    pub async fn cached_bytes(&self, origin: &str) -> Result<u64, StoreError> {
+    pub async fn cached_bytes(&self, origin: &ServerId) -> Result<u64, StoreError> {
         let bytes: Option<i64> =
             sqlx::query_scalar("SELECT bytes FROM federation_cache_bytes WHERE origin = ?1")
                 .bind(origin)
@@ -840,7 +965,7 @@ impl Store {
     /// Cached item `item` of `origin`, available or not.
     pub async fn cached_item(
         &self,
-        origin: &str,
+        origin: &ServerId,
         item: &str,
     ) -> Result<Option<CachedItem>, StoreError> {
         let row: Option<(String, String, bool)> = sqlx::query_as(
@@ -854,7 +979,7 @@ impl Store {
         Ok(row.and_then(|(text, library, unavailable)| {
             Some(CachedItem {
                 item: body(&text)?,
-                library,
+                library: library.parse().ok(),
                 unavailable,
             })
         }))
@@ -865,7 +990,7 @@ impl Store {
     /// tracks, in their order; within `limits`.
     pub async fn cached_children(
         &self,
-        origin: &str,
+        origin: &ServerId,
         parent: &str,
         limits: BrowseLimits,
     ) -> Result<Browsed, StoreError> {
@@ -876,7 +1001,7 @@ impl Store {
             "SELECT body FROM federation_cache_items \
              WHERE origin = ?1 AND parent = ?2 AND unavailable = 0 \
              ORDER BY position IS NULL, position, title, item",
-            &[origin, parent],
+            &[origin.as_str(), parent],
             limits,
         )
         .await
@@ -886,7 +1011,7 @@ impl Store {
     /// show's episodes; within `limits`.
     pub async fn cached_grandchildren(
         &self,
-        origin: &str,
+        origin: &ServerId,
         grandparent: &str,
         kind: &str,
         limits: BrowseLimits,
@@ -898,7 +1023,7 @@ impl Store {
             "SELECT body FROM federation_cache_items \
              WHERE origin = ?1 AND grandparent = ?2 AND kind = ?3 AND unavailable = 0 \
              ORDER BY item",
-            &[origin, grandparent, kind],
+            &[origin.as_str(), grandparent, kind],
             limits,
         )
         .await
@@ -909,8 +1034,8 @@ impl Store {
     /// them is [`Store::cached_page`].
     pub async fn cached_all(
         &self,
-        origin: &str,
-        library_id: &str,
+        origin: &ServerId,
+        library_id: &spoolframe_types::LibraryId,
         kind: &str,
         limits: BrowseLimits,
     ) -> Result<Browsed, StoreError> {
@@ -921,7 +1046,7 @@ impl Store {
             "SELECT body FROM federation_cache_items \
              WHERE origin = ?1 AND library = ?2 AND kind = ?3 AND unavailable = 0 \
              ORDER BY title COLLATE NOCASE, item",
-            &[origin, library_id, kind],
+            &[origin.as_str(), &library_id.to_string(), kind],
             limits,
         )
         .await
@@ -960,8 +1085,8 @@ impl Store {
     /// `library_id`, by title; and how many there are.
     pub async fn cached_page(
         &self,
-        origin: &str,
-        library_id: &str,
+        origin: &ServerId,
+        library_id: &spoolframe_types::LibraryId,
         kind: &str,
         offset: u32,
         limit: u32,
@@ -995,10 +1120,10 @@ impl Store {
     pub async fn find_cached_external(
         &self,
         kind: &str,
-        external_ids: &[String],
-    ) -> Result<Option<(String, String)>, StoreError> {
+        external_ids: &[ExternalId],
+    ) -> Result<Option<(ServerId, String)>, StoreError> {
         for id in external_ids {
-            let found: Option<(String, String)> = sqlx::query_as(
+            let found: Option<(ServerId, String)> = sqlx::query_as(
                 "SELECT i.origin, i.item FROM federation_cache_external_ids e \
                  JOIN federation_cache_items i ON i.origin = e.origin AND i.item = e.item \
                  WHERE e.external_id = ?1 AND i.kind = ?2 AND i.unavailable = 0 \
@@ -1022,9 +1147,9 @@ impl Store {
     pub async fn cached_copies(
         &self,
         kind: &str,
-        external_ids: &[String],
+        external_ids: &[ExternalId],
         year: Option<u16>,
-    ) -> Result<Vec<(String, String)>, StoreError> {
+    ) -> Result<Vec<(ServerId, String)>, StoreError> {
         if external_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -1050,11 +1175,11 @@ impl Store {
     /// `year` when both it and the copy have one, as a search merges them.
     pub async fn cached_episode_copies(
         &self,
-        show_ids: &[String],
+        show_ids: &[ExternalId],
         season: u32,
         episode: u32,
         year: Option<u16>,
-    ) -> Result<Vec<(String, String)>, StoreError> {
+    ) -> Result<Vec<(ServerId, String)>, StoreError> {
         if show_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -1081,7 +1206,7 @@ impl Store {
     /// cached item: the only artwork served from it.
     pub async fn cached_artwork_named(
         &self,
-        origin: &str,
+        origin: &ServerId,
         artwork: &str,
     ) -> Result<bool, StoreError> {
         Ok(sqlx::query_scalar(
@@ -1100,7 +1225,7 @@ impl Store {
     /// marked used now.
     pub async fn cached_file(
         &self,
-        origin: &str,
+        origin: &ServerId,
         artwork: &str,
     ) -> Result<Option<CachedFile>, StoreError> {
         let row: Option<(String, String)> = sqlx::query_as(
@@ -1121,12 +1246,12 @@ impl Store {
     /// files, to delete.
     pub async fn keep_cached_file(
         &self,
-        origin: &str,
+        origin: &ServerId,
         artwork: &str,
         file: &CachedFile,
         bytes: u64,
         limits: FileLimits,
-    ) -> Result<Vec<(String, String)>, StoreError> {
+    ) -> Result<Vec<(ServerId, String)>, StoreError> {
         let mut tx = self.begin_write().await?;
         // The file this one replaces goes with it (Z8-04): each write is a
         // file of its own.
@@ -1155,14 +1280,14 @@ impl Store {
         let mut gone = evict(&mut tx, limits).await?;
         tx.commit().await?;
         if let Some(replaced) = replaced.filter(|r| *r != file.file) {
-            gone.push((origin.to_owned(), replaced));
+            gone.push((origin.clone(), replaced));
         }
         Ok(gone)
     }
 
     /// The names of the files kept of `origin`'s: what its directory may
     /// hold (Z8-03).
-    pub async fn cached_file_names(&self, origin: &str) -> Result<Vec<String>, StoreError> {
+    pub async fn cached_file_names(&self, origin: &ServerId) -> Result<Vec<String>, StoreError> {
         Ok(
             sqlx::query_scalar("SELECT file FROM federation_cache_files WHERE origin = ?1")
                 .bind(origin)
@@ -1177,7 +1302,7 @@ impl Store {
     pub async fn evict_cached_files(
         &self,
         limits: FileLimits,
-    ) -> Result<Vec<(String, String)>, StoreError> {
+    ) -> Result<Vec<(ServerId, String)>, StoreError> {
         let mut tx = self.begin_write().await?;
         let gone = evict(&mut tx, limits).await?;
         tx.commit().await?;
@@ -1188,7 +1313,7 @@ impl Store {
     /// `limit` of `origin`'s: what is fetched after a sync.
     pub async fn missing_posters(
         &self,
-        origin: &str,
+        origin: &ServerId,
         limit: u32,
     ) -> Result<Vec<String>, StoreError> {
         Ok(sqlx::query_scalar(
@@ -1216,9 +1341,9 @@ impl Store {
         kind: &str,
         text: &str,
         year: Option<u16>,
-        scope: Option<(&str, &str)>,
+        scope: Option<(&ServerId, &spoolframe_types::LibraryId)>,
         limit: u32,
-    ) -> Result<(Vec<(String, RemoteItem)>, u32), StoreError> {
+    ) -> Result<(Vec<(ServerId, RemoteItem)>, u32), StoreError> {
         let pattern = like_pattern(text);
         let (origin, library) = scope.unzip();
         // Only counted (a search's other scopes): the count alone.
@@ -1240,7 +1365,7 @@ impl Store {
             return Ok((Vec::new(), u32::try_from(total).unwrap_or(u32::MAX)));
         }
         // The page and how many there are, in one statement.
-        let rows: Vec<(String, String, i64)> = sqlx::query_as(
+        let rows: Vec<(ServerId, String, i64)> = sqlx::query_as(
             "SELECT origin, body, COUNT(*) OVER () FROM federation_cache_items \
              WHERE kind = ?1 AND unavailable = 0 AND origin IN (SELECT server_id FROM federation_peers WHERE revoked_at IS NULL) \
                AND title LIKE '%' || ?2 || '%' ESCAPE '\\' \
@@ -1271,11 +1396,11 @@ impl Store {
     /// its origin.
     pub async fn recent_cached(
         &self,
-        origin: Option<&str>,
+        origin: Option<&ServerId>,
         limit: u32,
-    ) -> Result<Vec<(String, RemoteItem)>, StoreError> {
+    ) -> Result<Vec<(ServerId, RemoteItem)>, StoreError> {
         // One query each way, so each walks its own index.
-        let rows: Vec<(String, String)> = match origin {
+        let rows: Vec<(ServerId, String)> = match origin {
             Some(origin) => {
                 sqlx::query_as(
                     "SELECT origin, body FROM federation_cache_items \
@@ -1307,8 +1432,11 @@ impl Store {
     }
 
     /// The origins whose own Home row `principal` turned off (P8-02).
-    pub async fn hidden_server_rows(&self, principal: &str) -> Result<HashSet<String>, StoreError> {
-        let rows: Vec<String> = sqlx::query_scalar(
+    pub async fn hidden_server_rows(
+        &self,
+        principal: &crate::principal::Principal,
+    ) -> Result<HashSet<ServerId>, StoreError> {
+        let rows: Vec<ServerId> = sqlx::query_scalar(
             "SELECT origin FROM federation_home_rows_hidden WHERE principal = ?1",
         )
         .bind(principal)
@@ -1320,8 +1448,8 @@ impl Store {
     /// Show `origin`'s own Home row to `principal`, or not.
     pub async fn set_server_row(
         &self,
-        principal: &str,
-        origin: &str,
+        principal: &crate::principal::Principal,
+        origin: &ServerId,
         shown: bool,
     ) -> Result<(), StoreError> {
         if shown {
@@ -1351,7 +1479,7 @@ impl Store {
     /// files, to delete.
     pub async fn forget_cached_files(
         &self,
-        origin: &str,
+        origin: &ServerId,
         all: bool,
     ) -> Result<Vec<String>, StoreError> {
         Ok(sqlx::query_scalar(
@@ -1372,23 +1500,22 @@ impl Store {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use spoolframe_protocol::federation::{
-        RemoteArtwork, RemoteArtworkKind, RemoteKind, RemoteLibraryKind,
-    };
+    use spoolframe_protocol::federation::{RemoteArtwork, RemoteArtworkKind, RemoteKind};
 
     use super::super::federation::NewPeer;
     use super::super::test_helpers::{TestStore, test_store};
     use super::*;
 
-    pub(in crate::store) const ORIGIN: &str = "aaaaaaaaaaaaaaaa";
+    pub(in crate::store) static ORIGIN: std::sync::LazyLock<ServerId> =
+        std::sync::LazyLock::new(|| ServerId::parse("aaaaaaaaaaaaaaaa").unwrap());
 
-    pub(in crate::store) async fn paired(test: &str) -> (TestStore, String) {
+    pub(in crate::store) async fn paired(test: &str) -> (TestStore, PeerId) {
         let store = test_store(test).await;
         let peer = store
             .add_peer(
                 NewPeer {
-                    server_id: ORIGIN,
-                    endpoint_id: &"0a".repeat(32),
+                    server_id: &ORIGIN,
+                    endpoint_id: &spoolframe_protocol::EndpointKey::from_bytes([0x0a; 32]),
                     display_name: "Alice's server",
                     addrs: &[],
                     relays: &[],
@@ -1438,16 +1565,13 @@ pub(super) mod tests {
         .hashed()
     }
 
-    pub(in crate::store) async fn movies(store: &Store, peer: &str) {
+    pub(in crate::store) async fn movies(store: &Store, peer: &PeerId) {
         store
             .cache_library(
-                ORIGIN,
+                &ORIGIN,
                 peer,
-                &SharedLibrary {
-                    id: "plex:1".into(),
-                    title: "Movies".into(),
-                    kind: RemoteLibraryKind::Movies,
-                },
+                &"plex:1".parse::<spoolframe_types::LibraryId>().unwrap(),
+                "Movies",
                 "movies",
             )
             .await
@@ -1455,34 +1579,43 @@ pub(super) mod tests {
     }
 
     /// Pair `peer`'s key: what its syncs come from.
-    async fn key_of(store: &Store, peer: &str) -> String {
+    async fn key_of(store: &Store, peer: &PeerId) -> String {
         store
             .federation_peer(peer)
             .await
             .unwrap()
             .unwrap()
             .endpoint_id
+            .to_string()
     }
 
     /// One whole sync of Movies under `cursor`, staged and written.
     pub(in crate::store) async fn synced(
         store: &Store,
-        peer: &str,
+        peer: &PeerId,
         cursor: &str,
         items: &[RemoteItem],
         removed: &[String],
         snapshot: bool,
     ) {
-        store.begin_cache_sync(ORIGIN, "plex:1").await.unwrap();
         store
-            .stage_cache_page(ORIGIN, "plex:1", items, removed)
+            .begin_cache_sync(&ORIGIN, crate::store::test_helpers::parsed("plex:1"))
+            .await
+            .unwrap();
+        store
+            .stage_cache_page(
+                &ORIGIN,
+                crate::store::test_helpers::parsed("plex:1"),
+                items,
+                removed,
+            )
             .await
             .unwrap();
         match store
             .finish_cache_sync(
-                ORIGIN,
+                &ORIGIN,
                 (peer, &key_of(store, peer).await),
-                "plex:1",
+                crate::store::test_helpers::parsed("plex:1"),
                 cursor,
                 snapshot,
                 OriginLimits::NONE,
@@ -1515,14 +1648,20 @@ pub(super) mod tests {
             true,
         )
         .await;
-        assert_eq!(store.missing_posters(ORIGIN, 10).await.unwrap().len(), 2);
+        assert_eq!(store.missing_posters(&ORIGIN, 10).await.unwrap().len(), 2);
         let (page, total) = store
-            .cached_page(ORIGIN, "plex:1", "movie", 0, 10)
+            .cached_page(
+                &ORIGIN,
+                crate::store::test_helpers::parsed("plex:1"),
+                "movie",
+                0,
+                10,
+            )
             .await
             .unwrap();
         assert_eq!((titles(&page), total), (vec!["Alien", "Brazil"], 2));
         let library = store
-            .cached_library(ORIGIN, "plex:1")
+            .cached_library(&ORIGIN, crate::store::test_helpers::parsed("plex:1"))
             .await
             .unwrap()
             .unwrap();
@@ -1531,20 +1670,126 @@ pub(super) mod tests {
         // The next whole library has Alien as it was, and no Brazil.
         synced(&store, &peer, "c2", &[film("1", "Alien")], &[], true).await;
         assert_eq!(
-            store.missing_posters(ORIGIN, 10).await.unwrap(),
+            store.missing_posters(&ORIGIN, 10).await.unwrap(),
             ["plex:/library/metadata/1/thumb/9"]
         );
         let (page, _) = store
-            .cached_page(ORIGIN, "plex:1", "movie", 0, 10)
+            .cached_page(
+                &ORIGIN,
+                crate::store::test_helpers::parsed("plex:1"),
+                "movie",
+                0,
+                10,
+            )
             .await
             .unwrap();
         assert_eq!(titles(&page), ["Alien"]);
         assert_eq!(
             store
-                .find_cached_external("movie", &["tmdb://1".into()])
+                .find_cached_external("movie", &[ExternalId::from("tmdb://1")])
                 .await
                 .unwrap(),
-            Some((ORIGIN.to_owned(), "plex:movie:1".to_owned()))
+            Some((ORIGIN.clone(), "plex:movie:1".to_owned()))
+        );
+    }
+
+    /// A database an older build wrote: it cached a pair's library under
+    /// the id the pair listed, checking only its kind, so a library can be
+    /// cached under text that is not a library id, with items in it. That
+    /// row hides nothing else: the libraries list without it, its items
+    /// are still served (with no library), and it can be dropped and
+    /// withdrawn like any other.
+    #[tokio::test]
+    async fn a_library_an_older_build_cached_under_another_id_hides_nothing() {
+        let (store, peer) = paired("fed-cache-unreadable-library").await;
+        movies(&store, &peer).await;
+        synced(
+            &store,
+            &peer,
+            "c1",
+            &[film("1", "Alien"), film("2", "Brazil")],
+            &[],
+            true,
+        )
+        .await;
+        // As the older build wrote them.
+        sqlx::query(
+            "INSERT INTO federation_cache_libraries (origin, library, peer, title, kind) \
+             VALUES (?1, 'future:42', ?2, 'Future', 'movies')",
+        )
+        .bind(&*ORIGIN)
+        .bind(&peer)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE federation_cache_items SET library = 'future:42' \
+             WHERE origin = ?1 AND item = 'plex:movie:2'",
+        )
+        .bind(&*ORIGIN)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        let listed = |libraries: Vec<CachedLibrary>| -> Vec<String> {
+            libraries.iter().map(|l| l.library.to_string()).collect()
+        };
+        assert_eq!(
+            listed(store.cached_libraries(None).await.unwrap()),
+            ["plex:1"]
+        );
+        assert_eq!(
+            listed(store.cached_libraries(Some(&ORIGIN)).await.unwrap()),
+            ["plex:1"]
+        );
+        let counts = store.cached_counts(&ORIGIN).await.unwrap();
+        assert_eq!(counts.len(), 1, "{counts:?}");
+        let brazil = store
+            .cached_item(&ORIGIN, "plex:movie:2")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (brazil.item.title.as_str(), brazil.library),
+            ("Brazil", None)
+        );
+
+        let unreadable = store.unreadable_cached_libraries(&ORIGIN).await.unwrap();
+        let [gone] = unreadable.as_slice() else {
+            panic!("{unreadable:?}");
+        };
+        assert_eq!(
+            (gone.to_string().as_str(), gone.title.as_str()),
+            ("future:42", "Future")
+        );
+        store
+            .drop_unreadable_cached(&ORIGIN, &peer, gone, &HashSet::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.unreadable_cached_libraries(&ORIGIN).await.unwrap(),
+            []
+        );
+        assert_eq!(
+            store.cached_item(&ORIGIN, "plex:movie:2").await.unwrap(),
+            None
+        );
+        assert!(
+            store
+                .cached_item(&ORIGIN, "plex:movie:1")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            store
+                .withdrawn(&peer, 0)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(library, title, _)| (library, title))
+                .collect::<Vec<_>>(),
+            [("future:42".to_owned(), "Future".to_owned())]
         );
     }
 
@@ -1556,17 +1801,36 @@ pub(super) mod tests {
         movies(&store, &peer).await;
         synced(&store, &peer, "c1", &[film("1", "Alien")], &[], true).await;
         // Cut short: staged, never finished.
-        store.begin_cache_sync(ORIGIN, "plex:1").await.unwrap();
         store
-            .stage_cache_page(ORIGIN, "plex:1", &[film("2", "Brazil")], &[])
+            .begin_cache_sync(&ORIGIN, crate::store::test_helpers::parsed("plex:1"))
             .await
             .unwrap();
-        store.abort_cache_sync(ORIGIN, "plex:1").await.unwrap();
+        store
+            .stage_cache_page(
+                &ORIGIN,
+                crate::store::test_helpers::parsed("plex:1"),
+                &[film("2", "Brazil")],
+                &[],
+            )
+            .await
+            .unwrap();
+        store
+            .abort_cache_sync(&ORIGIN, crate::store::test_helpers::parsed("plex:1"))
+            .await
+            .unwrap();
         holds_alien_under(&store, "c1").await;
         // Whole, but two items where the origin may hold one.
-        store.begin_cache_sync(ORIGIN, "plex:1").await.unwrap();
         store
-            .stage_cache_page(ORIGIN, "plex:1", &[film("2", "Brazil")], &[])
+            .begin_cache_sync(&ORIGIN, crate::store::test_helpers::parsed("plex:1"))
+            .await
+            .unwrap();
+        store
+            .stage_cache_page(
+                &ORIGIN,
+                crate::store::test_helpers::parsed("plex:1"),
+                &[film("2", "Brazil")],
+                &[],
+            )
             .await
             .unwrap();
         let one = OriginLimits {
@@ -1576,9 +1840,9 @@ pub(super) mod tests {
         assert!(matches!(
             store
                 .finish_cache_sync(
-                    ORIGIN,
+                    &ORIGIN,
                     (&peer, &key_of(&store, &peer).await),
-                    "plex:1",
+                    crate::store::test_helpers::parsed("plex:1"),
                     "c2",
                     false,
                     one
@@ -1596,11 +1860,20 @@ pub(super) mod tests {
     /// Movies holds Alien alone, under `cursor`.
     async fn holds_alien_under(store: &Store, cursor: &str) {
         let (page, _) = store
-            .cached_page(ORIGIN, "plex:1", "movie", 0, 10)
+            .cached_page(
+                &ORIGIN,
+                crate::store::test_helpers::parsed("plex:1"),
+                "movie",
+                0,
+                10,
+            )
             .await
             .unwrap();
         assert_eq!(titles(&page), ["Alien"]);
-        let library = store.cached_library(ORIGIN, "plex:1").await.unwrap();
+        let library = store
+            .cached_library(&ORIGIN, crate::store::test_helpers::parsed("plex:1"))
+            .await
+            .unwrap();
         assert_eq!(library.unwrap().cursor.as_deref(), Some(cursor));
     }
 
@@ -1614,15 +1887,17 @@ pub(super) mod tests {
         synced(&store, &first, "c1", &[film("1", "Alien")], &[], true).await;
         store.revoke_peer(&first).await.unwrap().unwrap();
         let keep = HashSet::from(["plex:movie:1".to_owned()]);
-        store.drop_cached(ORIGIN, None, &keep).await.unwrap();
-        let pair_again = |endpoint: &'static str| {
+        store.drop_cached(&ORIGIN, None, &keep).await.unwrap();
+        let pair_again = |endpoint: u8| {
             let store = store.store.clone();
             async move {
                 let peer = store
                     .add_peer(
                         NewPeer {
-                            server_id: ORIGIN,
-                            endpoint_id: endpoint,
+                            server_id: &ORIGIN,
+                            endpoint_id: &spoolframe_protocol::EndpointKey::from_bytes(
+                                [endpoint; 32],
+                            ),
                             display_name: "Alice's server",
                             addrs: &[],
                             relays: &[],
@@ -1634,15 +1909,14 @@ pub(super) mod tests {
                     .id;
                 movies(&store, &peer).await;
                 synced(&store, &peer, "c2", &[film("1", "Alien")], &[], true).await;
-                let kept = store.cached_item(ORIGIN, "plex:movie:1").await.unwrap();
+                let kept = store.cached_item(&ORIGIN, "plex:movie:1").await.unwrap();
                 (peer, kept.unwrap().unavailable)
             }
         };
-        let impostor = "0c".repeat(32).leak();
-        let (impostor, unavailable) = pair_again(impostor).await;
+        let (impostor, unavailable) = pair_again(0x0c).await;
         assert!(unavailable, "another key does not take it over");
         store.revoke_peer(&impostor).await.unwrap().unwrap();
-        let (_, unavailable) = pair_again("0a".repeat(32).leak()).await;
+        let (_, unavailable) = pair_again(0x0a).await;
         assert!(!unavailable, "the key that cached it");
     }
 
@@ -1651,20 +1925,33 @@ pub(super) mod tests {
     async fn an_item_named_twice_is_as_named_last() {
         let (store, peer) = paired("fed-cache-twice").await;
         movies(&store, &peer).await;
-        store.begin_cache_sync(ORIGIN, "plex:1").await.unwrap();
         store
-            .stage_cache_page(ORIGIN, "plex:1", &[film("1", "Alien")], &[])
+            .begin_cache_sync(&ORIGIN, crate::store::test_helpers::parsed("plex:1"))
             .await
             .unwrap();
         store
-            .stage_cache_page(ORIGIN, "plex:1", &[], &["plex:movie:1".into()])
+            .stage_cache_page(
+                &ORIGIN,
+                crate::store::test_helpers::parsed("plex:1"),
+                &[film("1", "Alien")],
+                &[],
+            )
+            .await
+            .unwrap();
+        store
+            .stage_cache_page(
+                &ORIGIN,
+                crate::store::test_helpers::parsed("plex:1"),
+                &[],
+                &["plex:movie:1".into()],
+            )
             .await
             .unwrap();
         store
             .finish_cache_sync(
-                ORIGIN,
+                &ORIGIN,
                 (&peer, &key_of(&store, &peer).await),
-                "plex:1",
+                crate::store::test_helpers::parsed("plex:1"),
                 "c1",
                 false,
                 OriginLimits::NONE,
@@ -1672,7 +1959,7 @@ pub(super) mod tests {
             .await
             .unwrap();
         assert_eq!(
-            store.cached_item(ORIGIN, "plex:movie:1").await.unwrap(),
+            store.cached_item(&ORIGIN, "plex:movie:1").await.unwrap(),
             None
         );
     }
@@ -1692,7 +1979,13 @@ pub(super) mod tests {
         )
         .await;
         let (page, _) = store
-            .cached_page(ORIGIN, "plex:1", "movie", 0, 10)
+            .cached_page(
+                &ORIGIN,
+                crate::store::test_helpers::parsed("plex:1"),
+                "movie",
+                0,
+                10,
+            )
             .await
             .unwrap();
         assert_eq!(titles(&page), ["Brazil"]);
@@ -1714,10 +2007,10 @@ pub(super) mod tests {
         )
         .await;
         let poster = "plex:/library/metadata/1/thumb/9";
-        assert!(store.cached_artwork_named(ORIGIN, poster).await.unwrap());
+        assert!(store.cached_artwork_named(&ORIGIN, poster).await.unwrap());
         store
             .keep_cached_file(
-                ORIGIN,
+                &ORIGIN,
                 poster,
                 &CachedFile {
                     file: "f1".into(),
@@ -1729,32 +2022,32 @@ pub(super) mod tests {
             .await
             .unwrap();
         let keep = HashSet::from(["plex:movie:1".to_owned()]);
-        store.drop_cached(ORIGIN, None, &keep).await.unwrap();
+        store.drop_cached(&ORIGIN, None, &keep).await.unwrap();
         assert!(
             store
-                .cached_libraries(Some(ORIGIN))
+                .cached_libraries(Some(&ORIGIN))
                 .await
                 .unwrap()
                 .is_empty()
         );
         let kept = store
-            .cached_item(ORIGIN, "plex:movie:1")
+            .cached_item(&ORIGIN, "plex:movie:1")
             .await
             .unwrap()
             .unwrap();
         assert!(kept.unavailable);
         assert_eq!(
-            store.cached_item(ORIGIN, "plex:movie:2").await.unwrap(),
+            store.cached_item(&ORIGIN, "plex:movie:2").await.unwrap(),
             None
         );
-        assert!(!store.cached_artwork_named(ORIGIN, poster).await.unwrap());
+        assert!(!store.cached_artwork_named(&ORIGIN, poster).await.unwrap());
         assert_eq!(
-            store.forget_cached_files(ORIGIN, false).await.unwrap(),
+            store.forget_cached_files(&ORIGIN, false).await.unwrap(),
             ["f1"]
         );
         assert_eq!(
             store
-                .find_cached_external("movie", &["tmdb://1".into()])
+                .find_cached_external("movie", &[ExternalId::from("tmdb://1")])
                 .await
                 .unwrap(),
             None,
@@ -1781,21 +2074,21 @@ pub(super) mod tests {
         let (store, _) = paired("fed-cache-lru").await;
         for name in ["a", "b"] {
             store
-                .keep_cached_file(ORIGIN, name, &png(name), 40, ROOMY)
+                .keep_cached_file(&ORIGIN, name, &png(name), 40, ROOMY)
                 .await
                 .unwrap();
             store.clock().advance(std::time::Duration::from_secs(1));
         }
         // a is used again: b is the least recent now.
-        assert!(store.cached_file(ORIGIN, "a").await.unwrap().is_some());
+        assert!(store.cached_file(&ORIGIN, "a").await.unwrap().is_some());
         store.clock().advance(std::time::Duration::from_secs(1));
         let gone = store
-            .keep_cached_file(ORIGIN, "c", &png("c"), 40, ROOMY)
+            .keep_cached_file(&ORIGIN, "c", &png("c"), 40, ROOMY)
             .await
             .unwrap();
         assert_eq!(gone, [(ORIGIN.to_owned(), "b".to_owned())]);
-        assert!(store.cached_file(ORIGIN, "b").await.unwrap().is_none());
-        assert!(store.cached_file(ORIGIN, "a").await.unwrap().is_some());
+        assert!(store.cached_file(&ORIGIN, "b").await.unwrap().is_none());
+        assert!(store.cached_file(&ORIGIN, "a").await.unwrap().is_some());
     }
 
     /// Every origin's files together are held to the total, the least
@@ -1804,18 +2097,18 @@ pub(super) mod tests {
     #[tokio::test]
     async fn files_past_the_total_go_whichever_origin_they_are_of() {
         let (store, _) = paired("fed-cache-total").await;
-        let other = "bbbbbbbbbbbbbbbb";
+        let other = ServerId::parse("bbbbbbbbbbbbbbbb").unwrap();
         let limits = FileLimits {
             per_origin: 100,
             total: 100,
         };
-        for (origin, name) in [(ORIGIN, "a"), (other, "b"), (ORIGIN, "c")] {
+        for (origin, name) in [(&*ORIGIN, "a"), (&other, "b"), (&*ORIGIN, "c")] {
             store
                 .keep_cached_file(origin, name, &png(name), 40, limits)
                 .await
                 .map(|gone| {
                     if name == "c" {
-                        assert_eq!(gone, [(ORIGIN.to_owned(), "a".to_owned())]);
+                        assert_eq!(gone, [(ORIGIN.clone(), "a".to_owned())]);
                     }
                 })
                 .unwrap();
@@ -1829,10 +2122,7 @@ pub(super) mod tests {
         gone.sort();
         assert_eq!(
             gone,
-            [
-                (ORIGIN.to_owned(), "c".to_owned()),
-                (other.to_owned(), "b".to_owned())
-            ]
+            [(ORIGIN.clone(), "c".to_owned()), (other, "b".to_owned())]
         );
         assert!(store.evict_cached_files(lower).await.unwrap().is_empty());
     }
@@ -1874,7 +2164,7 @@ pub(super) mod tests {
             true,
         )
         .await;
-        let shows = ["tvdb://7".to_owned()];
+        let shows = [ExternalId::from("tvdb://7")];
         let found = store
             .cached_episode_copies(&shows, 1, 2, Some(2008))
             .await
@@ -1916,7 +2206,7 @@ pub(super) mod tests {
             true,
         )
         .await;
-        let titles_of = |found: &[(String, RemoteItem)]| -> Vec<String> {
+        let titles_of = |found: &[(ServerId, RemoteItem)]| -> Vec<String> {
             found.iter().map(|(_, i)| i.title.clone()).collect()
         };
         let (found, total) = store
@@ -1931,12 +2221,24 @@ pub(super) mod tests {
             .unwrap();
         assert_eq!(titles_of(&found), ["The Alienist"]);
         let (found, _) = store
-            .search_cached("movie", "alien", None, Some((ORIGIN, "plex:9")), 10)
+            .search_cached(
+                "movie",
+                "alien",
+                None,
+                Some((&ORIGIN, &"plex:9".parse().unwrap())),
+                10,
+            )
             .await
             .unwrap();
         assert!(found.is_empty(), "another library");
         let (found, _) = store
-            .search_cached("movie", "0%", None, Some((ORIGIN, "plex:1")), 10)
+            .search_cached(
+                "movie",
+                "0%",
+                None,
+                Some((&ORIGIN, &"plex:1".parse().unwrap())),
+                10,
+            )
             .await
             .unwrap();
         assert_eq!(titles_of(&found), ["100% Wolf"]);
@@ -1969,7 +2271,7 @@ pub(super) mod tests {
         assert_eq!(titles, ["Brazil", "Alien (1979)"]);
         assert!(
             store
-                .recent_cached(Some("bbbbbbbbbbbbbbbb"), 10)
+                .recent_cached(Some(&"bbbbbbbbbbbbbbbb".parse().unwrap()), 10)
                 .await
                 .unwrap()
                 .is_empty()
@@ -1980,28 +2282,52 @@ pub(super) mod tests {
     async fn a_server_s_home_row_is_turned_off_and_on_per_user() {
         let store = test_store("fed-cache-rows").await;
         store
-            .set_server_row("local:a", ORIGIN, false)
+            .set_server_row(
+                crate::store::test_helpers::parsed("local:00000000-0000-0000-0000-00000000000a"),
+                &ORIGIN,
+                false,
+            )
             .await
             .unwrap();
         store
-            .set_server_row("local:a", ORIGIN, false)
+            .set_server_row(
+                crate::store::test_helpers::parsed("local:00000000-0000-0000-0000-00000000000a"),
+                &ORIGIN,
+                false,
+            )
             .await
             .unwrap();
         assert_eq!(
-            store.hidden_server_rows("local:a").await.unwrap(),
-            HashSet::from([ORIGIN.to_owned()])
+            store
+                .hidden_server_rows(crate::store::test_helpers::parsed(
+                    "local:00000000-0000-0000-0000-00000000000a"
+                ))
+                .await
+                .unwrap(),
+            HashSet::from([ORIGIN.clone()])
         );
         assert!(
             store
-                .hidden_server_rows("local:b")
+                .hidden_server_rows(crate::store::test_helpers::parsed(
+                    "local:00000000-0000-0000-0000-00000000000b"
+                ))
                 .await
                 .unwrap()
                 .is_empty()
         );
-        store.set_server_row("local:a", ORIGIN, true).await.unwrap();
+        store
+            .set_server_row(
+                crate::store::test_helpers::parsed("local:00000000-0000-0000-0000-00000000000a"),
+                &ORIGIN,
+                true,
+            )
+            .await
+            .unwrap();
         assert!(
             store
-                .hidden_server_rows("local:a")
+                .hidden_server_rows(crate::store::test_helpers::parsed(
+                    "local:00000000-0000-0000-0000-00000000000a"
+                ))
                 .await
                 .unwrap()
                 .is_empty()
@@ -2026,7 +2352,7 @@ pub(super) mod tests {
             .save_watch(
                 principal,
                 crate::store::watch::WatchUpdate {
-                    media_id: id,
+                    media_id: crate::store::test_helpers::parsed(id),
                     show_id: None,
                     external_ids: &[],
                     show_ids: &[],

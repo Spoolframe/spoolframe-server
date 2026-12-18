@@ -680,7 +680,10 @@ mod tests {
         async fn item(&self, _: &MediaId) -> Result<ItemWithChildren, CatalogError> {
             unreachable!()
         }
-        async fn external_ids(&self, _: &MediaId) -> Result<Vec<String>, CatalogError> {
+        async fn external_ids(
+            &self,
+            _: &MediaId,
+        ) -> Result<Vec<spoolframe_types::ExternalId>, CatalogError> {
             unreachable!()
         }
         async fn search(&self, _: &SearchQuery) -> Result<spoolframe_catalog::Found, CatalogError> {

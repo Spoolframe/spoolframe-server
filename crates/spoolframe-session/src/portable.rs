@@ -112,7 +112,7 @@ pub async fn check_presentation(
     store: &Store,
     credential: &UserDeviceCredential,
     states: &[PortableIdentityState],
-    server: &[u8; 32],
+    server: &spoolframe_protocol::EndpointKey,
     nonce: &[u8; 32],
     signature: &Signature,
     now: i64,
@@ -165,7 +165,8 @@ mod tests {
     use crate::store::test_helpers::portable::{T, device, entry, root, state, user};
     use crate::store::test_helpers::{TestStore, test_store};
 
-    const SERVER: [u8; 32] = [0x5a; 32];
+    const SERVER: spoolframe_protocol::EndpointKey =
+        spoolframe_protocol::EndpointKey::from_bytes([0x5a; 32]);
     const NONCE: [u8; 32] = [0xa5; 32];
 
     /// User 7's credential for device `seed`, issued at [`T`] for the
@@ -212,8 +213,10 @@ mod tests {
             ))
         ));
         // Nor does a proof made for another server or nonce pass.
-        let elsewhere =
-            SigningKey::from_bytes(&[9; 32]).sign(&device_proof_message(&[0; 32], &NONCE));
+        let elsewhere = SigningKey::from_bytes(&[9; 32]).sign(&device_proof_message(
+            &spoolframe_protocol::EndpointKey::from_bytes([0; 32]),
+            &NONCE,
+        ));
         assert!(matches!(
             check(&store, &credential(9), &elsewhere, T).await,
             Err(PresentationError::Credential(

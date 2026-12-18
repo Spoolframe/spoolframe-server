@@ -158,9 +158,9 @@ pub struct RemoteSessionUser {
     /// page, never an admin list of users.
     pub display_name: String,
     /// The pair's row here.
-    pub peer: String,
+    pub peer: crate::store::federation::PeerId,
     /// The shared library the item is in: a revoked grant ends the session.
-    pub library: String,
+    pub library: spoolframe_types::LibraryId,
     /// The one item it opens.
     pub item: MediaId,
     pub scope: TokenScope,
@@ -173,7 +173,7 @@ pub struct RemoteSessionUser {
     /// A download token's one download, by this server's id (P8-07): what
     /// a device's own token reads. `None` for a play token, and for the
     /// token the user's server prepares the download with.
-    pub download: Option<String>,
+    pub download: Option<spoolframe_protocol_types::DownloadId>,
 }
 
 /// What a request a remote session allows reaches

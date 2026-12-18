@@ -1,6 +1,7 @@
 //! A season or a show downloaded at once: each episode started as its own
 //! download, one failing never stopping the rest.
 
+use spoolframe_protocol::UserId;
 use spoolframe_protocol::downloads::{DownloadSource, DownloadTracks};
 use spoolframe_types::{Item, MediaId};
 
@@ -93,7 +94,7 @@ impl Downloads {
             Some(store) => {
                 let (store, server) = (store.clone(), session.server());
                 let user_id = session.user().user_id.clone();
-                on_disk(move || here(&store, &server, &user_id)).await?
+                on_disk(move || here(&store, &server.to_string(), &user_id)).await?
             }
             None => Vec::new(),
         };
@@ -157,11 +158,11 @@ impl Downloads {
 }
 
 /// The items `user_id` has downloaded on `server` here, finished or not.
-fn here(store: &Store, server: &str, user_id: &str) -> Vec<MediaId> {
+fn here(store: &Store, server: &str, user_id: &UserId) -> Vec<MediaId> {
     store
         .scan()
         .into_iter()
-        .filter(|m| m.server == server && m.held_by(user_id))
+        .filter(|m| m.server.to_string() == server && m.held_by(user_id))
         .map(|m| m.item.id().clone())
         .collect()
 }

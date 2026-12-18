@@ -86,7 +86,7 @@ impl CatalogService<'_> {
         &self,
         caller: &Caller,
         id: MediaId,
-        download: String,
+        download: spoolframe_protocol::SubtitleDownloadId,
     ) -> Result<(), CatalogServiceError> {
         scoped(caller, "remove_subtitle_download", async {
             if let Some(federation) = self.origin_of(caller, &id) {

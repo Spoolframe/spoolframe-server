@@ -409,9 +409,9 @@ fn resource_reads(
     handle: &PlaybackHandle,
     revision: u64,
 ) -> Vec<(&'static str, ResourceRequest)> {
-    let session = || SessionId(session.to_owned());
+    let session = || SessionId::from(session.to_owned());
     vec![
-        ("media read", media(&session().0, handle, revision)),
+        ("media read", media(session().expose(), handle, revision)),
         (
             "subtitle read",
             ResourceRequest::Subtitle {
@@ -437,7 +437,7 @@ fn resource_reads(
 fn media(session: &str, handle: &PlaybackHandle, revision: u64) -> ResourceRequest {
     ResourceRequest::media(
         MediaRead {
-            session: SessionId(session.to_owned()),
+            session: SessionId::from(session.to_owned()),
             handle: handle.clone(),
             offset: 0,
             length: READ,
@@ -541,7 +541,7 @@ async fn listed(probe: &Probe, f: &mut Findings, signed: &Signed) -> Result<(), 
             let listed: Vec<String> = devices
                 .iter()
                 .map(|d| {
-                    let id = &d.endpoint_id;
+                    let id = d.endpoint_id.to_string();
                     let mark = if d.this_device { " (this run's)" } else { "" };
                     format!(
                         "{}… {:?}{mark}",

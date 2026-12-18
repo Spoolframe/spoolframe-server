@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use spoolframe_client_sdk::{Client, DnsFailure, MemoryStorage, SdkError, TxtError, TxtLookup};
-use spoolframe_protocol::fingerprint;
 
 use crate::relays::device_on;
 use crate::support::TestServer;
@@ -66,7 +65,10 @@ async fn device(relays: bool, storage: Arc<MemoryStorage>, dns: &Arc<FakeDns>) -
 fn dialable(client: &Client, server: &TestServer) {
     let addrs = server.server.addr().ip_addrs().copied().collect();
     client
-        .add_address(&server.server.id().to_string(), addrs)
+        .add_address(
+            &spoolframe_client_sdk::parse_server_key(&server.server.id().to_string()).unwrap(),
+            addrs,
+        )
         .unwrap();
 }
 
@@ -76,16 +78,16 @@ fn dialable(client: &Client, server: &TestServer) {
 #[tokio::test]
 async fn a_server_found_by_its_domain_is_connected_and_pinned() {
     let server = TestServer::start("dns-flow").await;
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     let dns = Arc::new(FakeDns::default());
-    dns.names(NAME, &id, None);
+    dns.names(NAME, &id.to_string(), None);
     let client = device(false, Arc::default(), &dns).await;
     dialable(&client, &server);
 
     let found = client.look_up_domain(" SF.Example.org. ").await.unwrap();
     assert_eq!(found.domain, DOMAIN);
     assert_eq!(found.endpoint_id, id);
-    assert_eq!(found.fingerprint, fingerprint::of_hex(&id).unwrap());
+    assert_eq!(found.fingerprint, id.fingerprint());
     assert_eq!(found.pkarr, None);
     assert!(client.pkarr_lookups().is_empty());
     // Nothing saved by the lookup.
@@ -102,9 +104,13 @@ async fn a_server_found_by_its_domain_is_connected_and_pinned() {
 #[tokio::test]
 async fn a_records_pkarr_server_joins_the_lookups() {
     let server = TestServer::start("dns-pkarr").await;
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     let dns = Arc::new(FakeDns::default());
-    dns.names(NAME, &id, Some("https://pkarr.example.org/pkarr"));
+    dns.names(
+        NAME,
+        &id.to_string(),
+        Some("https://pkarr.example.org/pkarr"),
+    );
     let client = device(false, Arc::default(), &dns).await;
 
     let found = client.look_up_domain(DOMAIN).await.unwrap();
@@ -122,9 +128,9 @@ async fn a_records_pkarr_server_joins_the_lookups() {
 #[tokio::test]
 async fn with_no_pkarr_named_and_relays_on_n0_is_asked() {
     let server = TestServer::start("dns-n0").await;
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     let dns = Arc::new(FakeDns::default());
-    dns.names(NAME, &id, None);
+    dns.names(NAME, &id.to_string(), None);
     let client = device(true, Arc::default(), &dns).await;
 
     client.look_up_domain(DOMAIN).await.unwrap();
@@ -147,8 +153,17 @@ async fn another_key_at_the_domain_is_an_identity_change_the_user_approves() {
     let client = device(false, storage.clone(), &dns).await;
     dialable(&client, &old);
     client.look_up_domain(DOMAIN).await.unwrap();
-    client.connect(&old_id).await.unwrap();
-    client.pin(&old_id, true).await.unwrap();
+    client
+        .connect(&spoolframe_client_sdk::parse_server_key(&old_id).unwrap())
+        .await
+        .unwrap();
+    client
+        .pin(
+            &spoolframe_client_sdk::parse_server_key(&old_id).unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
     client.close().await;
 
     dns.names(NAME, &new_id, None);
@@ -158,21 +173,33 @@ async fn another_key_at_the_domain_is_an_identity_change_the_user_approves() {
     assert_eq!(
         changed,
         SdkError::IdentityChanged {
-            saved: old_id.clone(),
-            now: new_id.clone(),
-            server_id: Some(old.server_id.to_string()),
+            saved: old_id.parse().unwrap(),
+            now: new_id.parse().unwrap(),
+            server_id: Some(old.server_id.clone()),
         }
     );
     let saved = client.servers().await.unwrap();
     assert_eq!(saved.len(), 1);
-    assert_eq!(saved[0].endpoint_id, old_id);
+    assert_eq!(
+        saved[0].endpoint_id,
+        spoolframe_client_sdk::parse_server_key(&old_id).unwrap()
+    );
 
-    let trusted = client.trust_new_identity(&old_id, &new_id).await.unwrap();
-    assert_eq!(trusted.endpoint_id, new_id);
+    let trusted = client
+        .trust_new_identity(
+            &spoolframe_client_sdk::parse_server_key(&old_id).unwrap(),
+            &spoolframe_client_sdk::parse_server_key(&new_id).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        trusted.endpoint_id,
+        spoolframe_client_sdk::parse_server_key(&new_id).unwrap()
+    );
     // The domain is the new key's now.
     assert_eq!(
         client.look_up_domain(DOMAIN).await.unwrap().endpoint_id,
-        new_id
+        spoolframe_client_sdk::parse_server_key(&new_id).unwrap()
     );
     client.close().await;
     old.stop().await;
@@ -184,7 +211,7 @@ async fn another_key_at_the_domain_is_an_identity_change_the_user_approves() {
 #[tokio::test]
 async fn other_txt_records_are_passed_over() {
     let server = TestServer::start("dns-spf").await;
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     let dns = Arc::new(FakeDns::default());
     let spf = "v=spf1 include:_spf.example ~all".to_owned();
     dns.set(NAME, Ok(vec![spf.clone(), format!("v=1;endpoint={id}")]));
@@ -211,7 +238,7 @@ async fn other_txt_records_are_passed_over() {
 #[tokio::test]
 async fn a_record_that_cannot_be_used_says_why() {
     let server = TestServer::start("dns-refusals").await;
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     let dns = Arc::new(FakeDns::default());
     let client = device(false, Arc::default(), &dns).await;
     let looked_up = |reason| SdkError::DomainLookupFailed {
@@ -248,7 +275,7 @@ async fn a_record_that_cannot_be_used_says_why() {
 #[tokio::test]
 async fn a_name_with_no_record_is_not_asked_again_at_once() {
     let server = TestServer::start("dns-cache").await;
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     let dns = Arc::new(FakeDns::default());
     let client = device(false, Arc::default(), &dns).await;
 
@@ -257,7 +284,7 @@ async fn a_name_with_no_record_is_not_asked_again_at_once() {
     }
     assert_eq!(dns.asked.load(Ordering::SeqCst), 1);
 
-    dns.names(NAME, &id, None);
+    dns.names(NAME, &id.to_string(), None);
     client.look_up_domain(DOMAIN).await.unwrap();
     client.look_up_domain(DOMAIN).await.unwrap();
     assert_eq!(dns.asked.load(Ordering::SeqCst), 3);
@@ -276,7 +303,10 @@ const FULCRUM: &str = "9e80325910d054d2b7f4f2e50bb5fa0fd197b71c58e7441a660ada1c3
 async fn live(domain: &str, pkarr: Option<&str>) {
     let client = device_on(true, Arc::default()).await;
     let found = client.look_up_domain(domain).await.unwrap();
-    assert_eq!(found.endpoint_id, FULCRUM);
+    assert_eq!(
+        found.endpoint_id,
+        spoolframe_client_sdk::parse_server_key(FULCRUM).unwrap()
+    );
     assert_eq!(found.pkarr.as_deref(), pkarr);
     let entry = tokio::time::timeout(
         std::time::Duration::from_secs(60),
@@ -285,7 +315,10 @@ async fn live(domain: &str, pkarr: Option<&str>) {
     .await
     .expect("connected in a minute")
     .unwrap();
-    assert_eq!(entry.endpoint_id, FULCRUM);
+    assert_eq!(
+        entry.endpoint_id,
+        spoolframe_client_sdk::parse_server_key(FULCRUM).unwrap()
+    );
     client.close().await;
 }
 

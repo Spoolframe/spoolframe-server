@@ -15,8 +15,8 @@ use iroh::{Endpoint, EndpointId, RelayMode, SecretKey};
 use spoolframe_protocol::codec::{decode, read_frame_bytes, request_type, write_frame};
 use spoolframe_protocol::streams::{bi, uni};
 use spoolframe_protocol::{
-    AuthMethod, CLIENT_ALPN, DeviceSignInRequest, Error, Event, Features, PROTOCOL_VERSION, Reply,
-    Request, Response, ServerInfo, SessionId, UserSummary,
+    AuthMethod, CLIENT_ALPN, DeviceSignInRequest, EndpointKey, Error, Event, Features,
+    PROTOCOL_VERSION, Reply, Request, Response, ServerId, ServerInfo, SessionId, UserSummary,
 };
 use spoolframe_types::Role;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -63,6 +63,8 @@ struct State {
     protocol: Mutex<Option<u32>>,
     /// The server id `ServerInfo` says, when not the one made from the key.
     server_id: Mutex<Option<String>>,
+    /// The key `ServerInfo` says, as text, when not the stub's own.
+    endpoint_text: Mutex<Option<String>>,
     /// `ServerInfo` says accounts are made without an invite, as no
     /// server does yet.
     open_sign_up: AtomicBool,
@@ -75,7 +77,7 @@ struct State {
     /// The operation the device sign-in was decided for, once it was:
     /// only that operation is answered `LoggedIn` (replayed); any other
     /// finds it handed over already.
-    decided_for: Mutex<Option<String>>,
+    decided_for: Mutex<Option<spoolframe_protocol::OperationId>>,
     /// Sessions made for device sign-ins.
     device_sessions: std::sync::atomic::AtomicUsize,
     /// The type of each stalled request whose stream the client stopped:
@@ -250,6 +252,11 @@ impl Stub {
         *self.state.server_id.lock() = Some(id.to_owned());
     }
 
+    /// Answer `Hello` saying its key is `text`, as text, from now on.
+    pub fn answer_as_endpoint(&self, text: &str) {
+        *self.state.endpoint_text.lock() = Some(text.to_owned());
+    }
+
     /// Nothing is answered, on any connection, until [`Stub::thaw`].
     pub fn freeze(&self) {
         self.state.frozen.store(true, Ordering::SeqCst);
@@ -313,6 +320,22 @@ impl Stub {
             .count()
     }
 
+    /// Why each connection the client closed was closed, as the client
+    /// said it.
+    pub fn close_reasons(&self) -> Vec<Vec<u8>> {
+        self.state
+            .open
+            .lock()
+            .iter()
+            .filter_map(|c| match c.close_reason() {
+                Some(iroh::endpoint::ConnectionError::ApplicationClosed(close)) => {
+                    Some(close.reason.to_vec())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// How many connections it has accepted.
     pub fn connections(&self) -> usize {
         self.state.connections.lock().len()
@@ -349,7 +372,7 @@ impl Stub {
     pub async fn push_share(&self, handle: &str, max_bitrate: Option<u64>) {
         let streams: Vec<_> = self.state.events.lock().values().cloned().collect();
         let event = Event::PlaybackShare {
-            handle: spoolframe_protocol::PlaybackHandle(handle.to_owned()),
+            handle: spoolframe_protocol::PlaybackHandle::from(handle.to_owned()),
             max_bitrate,
         };
         for events in streams {
@@ -598,7 +621,7 @@ async fn stream(
         use spoolframe_protocol::resource::{ResourceMetadata, ResourceRequest, ResourceResponse};
         let request: ResourceRequest = decode(&bytes).unwrap();
         if let ResourceRequest::Media { request: read, .. } = &request
-            && state.ended.lock().contains(&read.handle.0)
+            && state.ended.lock().contains(read.handle.as_str())
         {
             state.expired_reads.lock().push(arrived());
             let expired = ResourceResponse::Error {
@@ -680,7 +703,7 @@ async fn stream(
         }
         let reply = if decided == operation {
             Response::Ok(Reply::LoggedIn {
-                session: SessionId("stub-session".into()),
+                session: SessionId::from("stub-session"),
                 remembered: false,
                 password_change_required: false,
                 already_granted: false,
@@ -690,7 +713,7 @@ async fn stream(
         };
         let response = spoolframe_protocol::rpc::RpcResponse {
             server: spoolframe_protocol::rpc::ServerInstance {
-                id: id.to_string(),
+                id: spoolframe_protocol::InstanceId::from(id.to_string()),
                 time_ms: 1_000_000,
             },
             reply: reply.into(),
@@ -750,7 +773,7 @@ async fn stream(
     }
     let response = spoolframe_protocol::rpc::RpcResponse {
         server: spoolframe_protocol::rpc::ServerInstance {
-            id: id.to_string(),
+            id: spoolframe_protocol::InstanceId::from(id.to_string()),
             time_ms: 1_000_000,
         },
         reply: if state.refused.lock().contains(&kind) {
@@ -760,10 +783,28 @@ async fn stream(
         }
         .into(),
     };
-    if spoolframe_protocol::codec::write_reply(&mut send, &response)
-        .await
-        .is_ok()
-    {
+    // A server id a test set that is not one goes out as the text it is,
+    // as does a key a test set.
+    let unreadable = (kind == "hello")
+        .then(|| state.server_id.lock().clone())
+        .flatten()
+        .filter(|id| id.parse::<spoolframe_protocol::ServerId>().is_err());
+    let endpoint = (kind == "hello")
+        .then(|| state.endpoint_text.lock().clone())
+        .flatten();
+    let written = if unreadable.is_some() || endpoint.is_some() {
+        let mut value = ciborium::Value::serialized(&response).expect("a reply encodes");
+        if let Some(id) = unreadable {
+            set_text(&mut value, "server_id", &id);
+        }
+        if let Some(text) = endpoint {
+            set_text(&mut value, "endpoint_id", &text);
+        }
+        spoolframe_protocol::codec::write_reply(&mut send, &value).await
+    } else {
+        spoolframe_protocol::codec::write_reply(&mut send, &response).await
+    };
+    if written.is_ok() {
         let _ = send.finish();
     }
     // Keep the stream until the client has read it.
@@ -790,6 +831,23 @@ pub fn server_id_for(id: EndpointId) -> String {
         id.as_bytes()[..10].try_into().expect("a key is 32 bytes"),
     )
     .to_string()
+}
+
+/// `value` with every field `name` in it set to the text `text`.
+fn set_text(value: &mut ciborium::Value, name: &str, text: &str) {
+    match value {
+        ciborium::Value::Map(entries) => {
+            for (key, field) in entries {
+                if key.as_text() == Some(name) {
+                    *field = ciborium::Value::Text(text.to_owned());
+                } else {
+                    set_text(field, name, text);
+                }
+            }
+        }
+        ciborium::Value::Array(values) => values.iter_mut().for_each(|v| set_text(v, name, text)),
+        _ => {}
+    }
 }
 
 /// The server id a stub with key `id` says.
@@ -819,7 +877,7 @@ fn answer(
     let username = envelope
         .session
         .as_ref()
-        .and_then(|s| s.0.strip_prefix("stub-session-"))
+        .and_then(|s| s.expose().strip_prefix("stub-session-"))
         .unwrap_or("alice")
         .to_owned();
     let server_id = server_id_of(id, state);
@@ -833,8 +891,12 @@ fn answer(
         }
         Request::Hello(hello) => Reply::ServerInfo(ServerInfo {
             name: "Stub".into(),
-            endpoint_id: id.to_string(),
-            server_id,
+            endpoint_id: EndpointKey::from_bytes(*id.as_bytes()),
+            // One that is not a server id is written over it, as text
+            // (`set_server_id`).
+            server_id: server_id
+                .parse()
+                .unwrap_or_else(|_| ServerId::from_bytes([0; 10])),
             protocol_version: state.protocol.lock().unwrap_or(PROTOCOL_VERSION),
             server_version: "0".into(),
             auth_methods: vec![AuthMethod::Password],
@@ -859,7 +921,7 @@ fn answer(
         Request::PlaybackRevision { .. } => Reply::PlaybackRevision { revision: 0 },
         // "one-time" stands for a password an admin reset to.
         Request::LoginPassword(login) => Reply::LoggedIn {
-            session: SessionId(if login.username == "alice" {
+            session: SessionId::from(if login.username == "alice" {
                 "stub-session".into()
             } else {
                 format!("stub-session-{}", login.username)
@@ -875,7 +937,7 @@ fn answer(
         Request::LeaveServer => Reply::Done,
         Request::WhoAmI => Reply::WhoAmI(spoolframe_protocol::WhoAmIReply {
             user: UserSummary {
-                user_id: format!("local:{username}"),
+                user_id: format!("local:{username}").into(),
                 display_name: username.clone(),
                 username,
                 role: Role::Consumer,
@@ -935,7 +997,7 @@ fn answer(
             let handle = format!("stub-playback-{n}");
             playbacks.0.insert(handle.clone());
             Reply::PlaybackStarted {
-                handle: spoolframe_protocol::PlaybackHandle(handle),
+                handle: spoolframe_protocol::PlaybackHandle::from(handle),
                 plan: spoolframe_protocol::PlaybackPlan::Direct {
                     container: spoolframe_types::Container::Matroska,
                     video: None,
@@ -960,9 +1022,9 @@ fn answer(
             Some(hints) => Reply::RemoteGranted({
                 state.grants.fetch_add(1, Ordering::SeqCst);
                 spoolframe_protocol::federation::RemoteGranted {
-                    token: "stub-play-token".into(),
+                    token: String::from("stub-play-token").into(),
                     item: id,
-                    endpoint_id: hints.endpoint_id.clone(),
+                    endpoint_id: hints.endpoint_id,
                     expires_at: 0,
                     download: None,
                 }
@@ -971,20 +1033,20 @@ fn answer(
         },
         Request::RedeemPlayToken(_) => {
             Reply::PlayTokenRedeemed(spoolframe_protocol::federation::PlayTokenRedeemed {
-                session: SessionId("stub-paired-session".into()),
+                session: SessionId::from("stub-paired-session"),
                 item: "plex:movie:1".parse().expect("an item id"),
                 scope: spoolframe_protocol::federation::TokenScope::Play,
             })
         }
         Request::PlaybackProgressSequence { .. } => Reply::PlaybackProgressSequence { sequence: 0 },
         Request::UpdatePlaybackProgress { handle, .. } => {
-            if !state.playbacks.lock().0.contains(&handle.0) {
+            if !state.playbacks.lock().0.contains(handle.as_str()) {
                 return Response::Err(Error::PlaybackExpired);
             }
             Reply::Done
         }
         Request::StopPlayback { handle } => {
-            state.playbacks.lock().0.remove(&handle.0);
+            state.playbacks.lock().0.remove(handle.as_str());
             Reply::Done
         }
         // A paired server's item's progress, and a position saved with no

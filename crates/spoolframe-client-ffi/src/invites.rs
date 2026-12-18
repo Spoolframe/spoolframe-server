@@ -23,7 +23,10 @@ impl SpoolSession {
 
     /// Revoke an invite; `NotFound` when it's gone already.
     pub async fn revoke_invite(&self, id: String) -> Result<(), SpoolError> {
-        self.call(|s| async move { s.revoke_invite(&id).await })
-            .await
+        self.call(|s| async move {
+            s.revoke_invite(&spoolframe_protocol::InviteId::from(id))
+                .await
+        })
+        .await
     }
 }

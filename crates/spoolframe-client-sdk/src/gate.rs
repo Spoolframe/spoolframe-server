@@ -384,7 +384,7 @@ impl On<Diagnostics> {
             })
             .await?
         {
-            Reply::DiagnosticsSent { id } => Ok(id),
+            Reply::DiagnosticsSent { id } => Ok(String::from(id)),
             other => Err(crate::session::unexpected(other)),
         }
     }

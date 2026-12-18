@@ -79,10 +79,12 @@ async fn session_on(
     server
         .store
         .create_session(
-            &SessionToken(token.clone()).hash(),
+            &SessionToken::from(token.clone()).hash(),
             user,
             &SessionBinding::Endpoint {
-                endpoint_id: client.endpoint.id().to_string(),
+                endpoint_id: spoolframe_protocol::EndpointKey::from_bytes(
+                    *client.endpoint.id().as_bytes(),
+                ),
                 device_name: None,
                 platform: Platform::Linux,
             },
@@ -91,7 +93,7 @@ async fn session_on(
         )
         .await
         .unwrap();
-    SessionId(token)
+    SessionId::from(token)
 }
 
 fn alive(response: &Response) -> bool {
@@ -299,7 +301,7 @@ async fn the_sdk_tells_a_password_to_change_as_a_profile_event() {
     )
     .await
     .unwrap();
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     let addrs = server.server.addr().ip_addrs().copied().collect();
     client.add_address(&id, addrs).unwrap();
     client.connect(&id).await.unwrap();
@@ -322,7 +324,7 @@ async fn the_sdk_tells_a_password_to_change_as_a_profile_event() {
     assert_eq!(
         told.change,
         ProfileChange::PasswordChangeRequired {
-            user: session.user().user_id.clone()
+            user: spoolframe_protocol::UserId::from(session.user().user_id.to_string())
         }
     );
     client.close().await;

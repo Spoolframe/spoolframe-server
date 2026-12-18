@@ -47,7 +47,9 @@ spoolframe-media = { workspace = true }
 spoolframe-plex = { workspace = true }
 spoolframe-policy = { workspace = true }
 spoolframe-protocol = { workspace = true }
-spoolframe-types = { workspace = true }
+# The ids as SQLite columns (`sqlx`): the stores bind and read them typed.
+spoolframe-protocol-types = { workspace = true, features = ["sqlx"] }
+spoolframe-types = { workspace = true, features = ["sqlx"] }
 sqlx = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

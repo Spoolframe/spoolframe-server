@@ -48,13 +48,13 @@ fn user(scope: TokenScope, download: Option<&str>) -> RemoteSessionUser {
         server: RemoteServerId::from(&ServerId::parse("mzxw6ytbojtg633c").unwrap()),
         user: uuid::Uuid::from_u128(8),
         display_name: "Ann".into(),
-        peer: "peer".into(),
-        library: "plex:1".into(),
+        peer: "peer".to_owned().into(),
+        library: "plex:1".parse().unwrap(),
         item: own(),
         scope,
         proxied: false,
         preferences: None,
-        download: download.map(str::to_owned),
+        download: download.map(Into::into),
     }
 }
 
@@ -131,7 +131,7 @@ fn table() -> String {
         let _ = write!(out, "{:<28}", heading(scope, session));
         for media in [own(), other()] {
             for id in ["dl-1", "dl-2"] {
-                let reaches = reaches_download(session, id, &media.to_string());
+                let reaches = reaches_download(session, id, &media);
                 let _ = write!(out, " {}", if reaches { 'Y' } else { '-' });
             }
         }

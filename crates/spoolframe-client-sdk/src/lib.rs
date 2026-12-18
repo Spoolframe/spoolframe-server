@@ -85,10 +85,10 @@ pub use catalog_view::{
 };
 pub use client::{
     CONNECTION_WINDOW, Client, ClientOptions, Device, DeviceSignIn, ROUND_RETRY, STREAM_WINDOW,
-    ServersWatch, TraceParent, TraceSource, WeakClient, default_features,
+    ServersWatch, TraceParent, TraceSource, WeakClient, default_features, parse_server_key,
 };
 pub use connection::Timeouts;
-pub use profile_store::{ProfileStore, profile_hash};
+pub use profile_store::{ProfileStore, profile_hash, profile_hash_as_spelled};
 pub use server_sign_ins::{ServerSignIn, ServerSignIns};
 pub use sign_in_rules::{
     AddressClass, PASSWORD_MIN, PIN_MAX_DIGITS, PIN_MIN_DIGITS, PasswordProblem, Pin, PinFailure,
@@ -140,6 +140,11 @@ pub use spoolframe_protocol::downloads::{
 pub use spoolframe_protocol::diagnostics::{self, DiagnosticsReport};
 pub use spoolframe_protocol::federation::{PairingRefused, PeerServer};
 pub use spoolframe_protocol::{Feature, Features, NextMode};
+// The ids the SDK's calls and records take, so an app needs no
+// dependency of its own on the protocol crate to name them.
+pub use spoolframe_protocol::{
+    DownloadId, EndpointKey, InviteId, PlaylistId, SessionId, SubtitleDownloadId, UserId,
+};
 // Pairing a guest onto this device by QR code.
 pub use pairing::{Connected, Paired, Pairing, PairingError, PairingOffer};
 // Signing a TV in with a phone, by the same QR code.
@@ -158,7 +163,9 @@ pub use spoolframe_protocol::recently_played::{
 };
 pub use spoolframe_types::{RatingProvider, RatingScale, RatingSource, RatingState};
 // Portable identities and their device credentials.
-pub use federation::{DIRECT_DIAL, LibrariesChanged, RemoteDownload, RemoteMode, RemotePlayback};
+pub use federation::{
+    DIRECT_DIAL, LibrariesChanged, RemoteDownload, RemoteMode, RemotePlayback, ServerRef,
+};
 pub use likes::{LikeCache, Pending};
 pub use paired::{LibraryDiff, LibraryGroup, PairedServers, ServerOf, SharingServer, Unshared};
 pub use pairing_relay::{RelayAnswer, RelayOffer, RelayPairing};
@@ -185,9 +192,9 @@ pub use watch_events::WatchEvent;
 // Playlists' wire types, as the calls take and return them.
 pub use servers::{ServerEntry, display_host};
 pub use session::{
-    ActiveProfile, Chunk, ChunkStream, ConversionDelivery, ItemDetail, ItemsPage, Plan, Playback,
-    PlaybackAudio, PlaybackChange, PlaybackOptions, PlaybackQuality, ProfileSignIn, Reauth,
-    SavedProfile, Session, SignInMethod, Subtitle,
+    ActiveProfile, Chunk, ChunkStream, ConversionDelivery, DeviceRef, ItemDetail, ItemsPage, Plan,
+    Playback, PlaybackAudio, PlaybackChange, PlaybackOptions, PlaybackQuality, ProfileSignIn,
+    Reauth, SavedProfile, Session, SignInMethod, Subtitle,
 };
 pub use spoolframe_protocol::playlists::{
     Builtin, EntryId, ItemKind, Kinds, Liked, PinNote, PinNoteReason, PlaySettings, PlaylistEdit,

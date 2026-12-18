@@ -40,7 +40,7 @@ async fn stuck() -> (Endpoint, tokio::sync::mpsc::UnboundedReceiver<()>) {
 
 /// SB, and the stuck server paired with it as SB's row says; once SB's
 /// replica holds a dial to it, waiting on its Hello.
-async fn sb_dialling_a_stuck_pair(test: &str) -> (TestServer, Endpoint, String) {
+async fn sb_dialling_a_stuck_pair(test: &str) -> (TestServer, Endpoint, PeerId) {
     let (sb, _) = sb_in(fresh_dir(test).await).await;
     let (stuck, mut held) = stuck().await;
     let addrs: Vec<String> = stuck.addr().ip_addrs().map(|a| a.to_string()).collect();
@@ -48,8 +48,8 @@ async fn sb_dialling_a_stuck_pair(test: &str) -> (TestServer, Endpoint, String) 
         .store
         .add_peer(
             NewPeer {
-                server_id: STUCK_ID,
-                endpoint_id: &stuck.id().to_string(),
+                server_id: &STUCK_ID.parse().unwrap(),
+                endpoint_id: &spoolframe_kernel::identity::endpoint_key(&stuck.id()),
                 display_name: "Stuck server",
                 addrs: &addrs,
                 relays: &[],
@@ -106,7 +106,7 @@ async fn a_pair_that_never_answers_holds_up_no_other_pair_nor_the_upkeep() {
         .redeem_link(&pairing_link(&sa, None).await, "bob")
         .await
         .unwrap();
-    let origin = sa.server_id.to_string();
+    let origin = sa.server_id.clone();
     // Within 10 s: before the stuck Hello is given up on, at 15 s, so the
     // others did not wait for it to fail.
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -141,6 +141,6 @@ async fn unpairing_a_pair_whose_hello_hangs_is_done_at_once() {
     .expect("not held up by the dial")
     .unwrap();
     assert!(unpaired.is_some());
-    assert!(!federation(&sb).online(STUCK_ID));
+    assert!(!federation(&sb).online(&STUCK_ID.parse().unwrap()));
     sb.stop().await;
 }

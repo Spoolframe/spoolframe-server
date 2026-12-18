@@ -191,10 +191,12 @@ pub async fn record(state_dir: &Path, made: &archive::Made, file: &Path) {
 /// audit list. A database an older server left, without the table, is
 /// left as it is: that server shows no banner.
 async fn record_saved(state_dir: &Path, endpoint_id: &str, file: &Path) -> Result<()> {
+    let key: spoolframe_protocol::EndpointKey = endpoint_id
+        .parse()
+        .with_context(|| format!("{endpoint_id:?} is not the key's"))?;
     let mut conn = crate::store::connect_existing(state_dir).await?;
     let now = crate::store::now();
-    crate::store::key_saved::mark_key_saved_if_table(&mut conn, endpoint_id, SavedBy::Backup, now)
-        .await?;
+    crate::store::key_saved::mark_key_saved_if_table(&mut conn, &key, SavedBy::Backup, now).await?;
     let name = file
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -493,7 +495,10 @@ async fn mark_phrase_saved(state_dir: &Path, key: &iroh::SecretKey) -> Result<()
         .await
         .with_context(|| format!("cannot open the database in {}", state_dir.display()))?;
     let marked = store
-        .mark_key_saved(&key.public().to_string(), SavedBy::Phrase)
+        .mark_key_saved(
+            &spoolframe_protocol::EndpointKey::from_bytes(*key.public().as_bytes()),
+            SavedBy::Phrase,
+        )
         .await;
     store.close().await;
     marked.context("cannot record that the key is saved")
@@ -750,7 +755,12 @@ mod tests {
             .await
             .unwrap()
             .with_clock(crate::clock::Clock::frozen());
-        let saved = store.key_saved(&key.public().to_string()).await.unwrap();
+        let saved = store
+            .key_saved(&spoolframe_protocol::EndpointKey::from_bytes(
+                *key.public().as_bytes(),
+            ))
+            .await
+            .unwrap();
         store.close().await;
         assert_eq!(saved, None);
     }
@@ -986,7 +996,7 @@ mod tests {
                 .await
                 .unwrap()
                 .with_clock(crate::clock::Clock::frozen());
-            let saved = store.key_saved(id).await.unwrap();
+            let saved = store.key_saved(&id.parse().unwrap()).await.unwrap();
             store.close().await;
             saved.is_some()
         }

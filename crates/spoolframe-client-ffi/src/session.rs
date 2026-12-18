@@ -60,12 +60,12 @@ impl User {
 impl From<&sdk::UserSummary> for User {
     fn from(u: &sdk::UserSummary) -> Self {
         Self {
-            user_id: u.user_id.clone(),
+            user_id: u.user_id.to_string(),
             username: u.username.clone(),
             display_name: u.display_name.clone(),
             role: u.role,
             locked: u.locked,
-            guest: u.user_id.starts_with("portable:"),
+            guest: u.user_id.as_str().starts_with("portable:"),
             pin: u.pin,
         }
     }
@@ -157,7 +157,7 @@ impl SpoolSession {
 impl SpoolSession {
     /// The server's key.
     pub fn server(&self) -> String {
-        self.session.server()
+        self.session.server().to_string()
     }
 
     /// This session's server as `SpoolClient.servers()` lists it; `None`
@@ -454,8 +454,13 @@ impl SpoolSession {
         device: Option<String>,
         required: bool,
     ) -> Result<(), SpoolError> {
-        self.call(move |s| async move { s.set_pin_required(device.as_deref(), required).await })
-            .await
+        // As the app passed it: the server answers text that names none
+        // of the user's devices, in its own order.
+        self.call(move |s| async move {
+            s.set_pin_required(device.as_deref().map(sdk::DeviceRef::Text), required)
+                .await
+        })
+        .await
     }
 
     /// Set the PIN (4 to 8 digits). Changing one proves it with the
@@ -575,15 +580,21 @@ impl SpoolSession {
 
     /// Rename a passkey: 1 to 64 characters.
     pub async fn rename_passkey(&self, id: String, name: String) -> Result<(), SpoolError> {
-        self.call(|s| async move { s.rename_passkey(&id, &name).await })
-            .await
+        self.call(|s| async move {
+            s.rename_passkey(&spoolframe_protocol::CredentialId::from(id), &name)
+                .await
+        })
+        .await
     }
 
     /// Remove a passkey. `RecentSignInRequired` after ten minutes;
     /// `LastSignInMethod` when it's the account's last way in.
     pub async fn remove_passkey(&self, id: String) -> Result<(), SpoolError> {
-        self.call(|s| async move { s.remove_passkey(&id).await })
-            .await
+        self.call(|s| async move {
+            s.remove_passkey(&spoolframe_protocol::CredentialId::from(id))
+                .await
+        })
+        .await
     }
 
     /// Tie this account to portable identity `identity` (hex), proved
@@ -663,7 +674,9 @@ impl SpoolSession {
     /// sign-in; this device is `InvalidInput` (sign out instead), an
     /// unknown one `NotFound`.
     pub async fn forget_device(&self, device: String) -> Result<(), SpoolError> {
-        self.call(|s| async move { s.forget_device(&device).await })
+        // As the app passed it: the server answers text that names none
+        // of the user's devices, in its own order.
+        self.call(|s| async move { s.forget_device(sdk::DeviceRef::Text(&device)).await })
             .await
     }
 
@@ -679,7 +692,7 @@ impl SpoolSession {
 #[uniffi::export]
 pub fn parse_approval_link(text: String) -> Option<ApprovalLink> {
     sdk::device_sign_in::parse_link(&text).map(|l| ApprovalLink {
-        server: l.server,
+        server: l.server.to_string(),
         code: l.code,
     })
 }

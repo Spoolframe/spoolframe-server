@@ -20,6 +20,7 @@
 //! an answer for its TTL. A name with no Spoolframe record is not asked
 //! again for [`MISS_FOR`] (at most [`MAX_MISSES`] names).
 
+use spoolframe_protocol::EndpointKey;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -29,7 +30,7 @@ use spoolframe_protocol::dns_record::{self, PREFIX, SelectError};
 use spoolframe_protocol::fingerprint;
 use spoolframe_protocol::invite::Invite;
 
-use crate::client::{Client, parse_id};
+use crate::client::Client;
 use crate::servers;
 use crate::{DnsFailure, SdkError, is_invite_link};
 
@@ -50,7 +51,7 @@ pub struct DomainLookup {
     pub domain: String,
     /// The server's key, hex: what [`Client::connect`] and
     /// [`Client::pin`] take.
-    pub endpoint_id: String,
+    pub endpoint_id: EndpointKey,
     /// The key's fingerprint, for the user to compare with the one the
     /// server's web UI shows.
     pub fingerprint: String,
@@ -140,7 +141,7 @@ pub(crate) fn domain_name(typed: &str) -> Result<String, SdkError> {
     if is_invite_link(typed) {
         return Err(refuse("is an invite link: open it as an invite"));
     }
-    if parse_id(typed).is_ok() {
+    if crate::client::dial_text(typed).is_ok() {
         return Err(refuse("is a server key: connect to it directly"));
     }
     if typed.contains("://") || typed.contains('/') || typed.contains('@') {
@@ -224,18 +225,17 @@ impl Client {
             }
         };
         self.inner.dns_misses.lock().forget(&domain);
-        let id: EndpointId = parse_id(&descriptor.endpoint).map_err(|_| {
+        let id: EndpointId = crate::client::dial_id(&descriptor.endpoint).map_err(|_| {
             failed(DnsFailure::Malformed {
                 reason: format!(
                     "the record's endpoint {:?} is not a server key",
-                    descriptor.endpoint
+                    descriptor.endpoint.to_string()
                 ),
             })
         })?;
         let invite = Invite {
-            server: id.to_string(),
             lookup: descriptor.pkarr.clone(),
-            ..Invite::default()
+            ..Invite::new(descriptor.endpoint)
         };
         if descriptor.pkarr.is_none() && self.inner.relay_policy.default() {
             self.look_up_at(servers::N0_LOOKUP);
@@ -245,7 +245,7 @@ impl Client {
             .await?;
         Ok(DomainLookup {
             domain,
-            endpoint_id: id.to_string(),
+            endpoint_id: crate::client::endpoint_key(&id),
             fingerprint: fingerprint::fingerprint(id.as_bytes()),
             pkarr: descriptor.pkarr,
         })

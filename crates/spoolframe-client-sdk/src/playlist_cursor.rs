@@ -15,6 +15,7 @@
 //!   reading the lineup as it runs: a late call never moves the place
 //!   back, and of the saves waiting only the latest is sent.
 
+use spoolframe_protocol::PlaylistId;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -43,19 +44,28 @@ const RANDOM_PICKS: usize = 3;
 /// brings its own.
 #[async_trait]
 pub trait PlaylistSource: Send + Sync {
-    async fn page(&self, id: &str, offset: u32, limit: u32) -> Result<PlaylistPage, SdkError>;
+    async fn page(
+        &self,
+        id: &PlaylistId,
+        offset: u32,
+        limit: u32,
+    ) -> Result<PlaylistPage, SdkError>;
     async fn play(
         &self,
-        id: &str,
+        id: &PlaylistId,
         from: Option<EntryId>,
         settings: PlaySettings,
     ) -> Result<Option<PlaylistNext>, SdkError>;
-    async fn next_after(&self, id: &str, after: EntryId) -> Result<Option<PlaylistNext>, SdkError>;
-    async fn upcoming(&self, id: &str, limit: u32) -> Result<Vec<PlaylistEntry>, SdkError>;
-    async fn save_settings(&self, id: &str, settings: PlaySettings) -> Result<(), SdkError>;
+    async fn next_after(
+        &self,
+        id: &PlaylistId,
+        after: EntryId,
+    ) -> Result<Option<PlaylistNext>, SdkError>;
+    async fn upcoming(&self, id: &PlaylistId, limit: u32) -> Result<Vec<PlaylistEntry>, SdkError>;
+    async fn save_settings(&self, id: &PlaylistId, settings: PlaySettings) -> Result<(), SdkError>;
     async fn edit(
         &self,
-        id: &str,
+        id: &PlaylistId,
         revision: u64,
         edits: Vec<PlaylistEdit>,
     ) -> Result<Edited, SdkError>;
@@ -63,34 +73,43 @@ pub trait PlaylistSource: Send + Sync {
 
 #[async_trait]
 impl PlaylistSource for Session {
-    async fn page(&self, id: &str, offset: u32, limit: u32) -> Result<PlaylistPage, SdkError> {
+    async fn page(
+        &self,
+        id: &PlaylistId,
+        offset: u32,
+        limit: u32,
+    ) -> Result<PlaylistPage, SdkError> {
         self.playlist(id, offset, limit).await
     }
 
     async fn play(
         &self,
-        id: &str,
+        id: &PlaylistId,
         from: Option<EntryId>,
         settings: PlaySettings,
     ) -> Result<Option<PlaylistNext>, SdkError> {
         self.play_playlist(id, from, settings).await
     }
 
-    async fn next_after(&self, id: &str, after: EntryId) -> Result<Option<PlaylistNext>, SdkError> {
+    async fn next_after(
+        &self,
+        id: &PlaylistId,
+        after: EntryId,
+    ) -> Result<Option<PlaylistNext>, SdkError> {
         self.next_in_playlist(id, after).await
     }
 
-    async fn upcoming(&self, id: &str, limit: u32) -> Result<Vec<PlaylistEntry>, SdkError> {
+    async fn upcoming(&self, id: &PlaylistId, limit: u32) -> Result<Vec<PlaylistEntry>, SdkError> {
         self.upcoming_in_playlist(id, limit).await
     }
 
-    async fn save_settings(&self, id: &str, settings: PlaySettings) -> Result<(), SdkError> {
+    async fn save_settings(&self, id: &PlaylistId, settings: PlaySettings) -> Result<(), SdkError> {
         self.set_playlist_settings(id, settings).await
     }
 
     async fn edit(
         &self,
-        id: &str,
+        id: &PlaylistId,
         revision: u64,
         edits: Vec<PlaylistEdit>,
     ) -> Result<Edited, SdkError> {
@@ -159,7 +178,7 @@ impl State {
 /// A playlist the server plays, followed ([`Session::follow_playlist`]).
 pub struct PlaylistCursor {
     source: Arc<dyn PlaylistSource>,
-    id: String,
+    id: PlaylistId,
     state: Mutex<State>,
     /// The server's calls, one at a time in the order asked.
     calls: tokio::sync::Mutex<()>,
@@ -173,7 +192,7 @@ impl Session {
     /// [`PlaylistCursor::current`] is `None` when nothing in it plays.
     pub async fn follow_playlist(
         &self,
-        id: &str,
+        id: &PlaylistId,
         from: PlayFrom,
         settings: PlaySettings,
     ) -> Result<PlaylistCursor, SdkError> {
@@ -186,7 +205,7 @@ impl Session {
     /// shuffle round.
     pub fn follow_playing(
         &self,
-        id: &str,
+        id: &PlaylistId,
         entry: impl Into<PlaylistEntry>,
         settings: PlaySettings,
     ) -> PlaylistCursor {
@@ -206,7 +225,7 @@ impl PlaylistCursor {
     /// below `n`.
     pub async fn start(
         source: Arc<dyn PlaylistSource>,
-        id: &str,
+        id: &PlaylistId,
         from: PlayFrom,
         settings: PlaySettings,
         mut random: impl FnMut(u32) -> Result<u32, SdkError> + Send,
@@ -240,7 +259,7 @@ impl PlaylistCursor {
     /// [`Session::follow_playing`] over `source`.
     pub fn playing(
         source: Arc<dyn PlaylistSource>,
-        id: &str,
+        id: &PlaylistId,
         entry: PlaylistEntry,
         settings: PlaySettings,
     ) -> Self {
@@ -250,7 +269,7 @@ impl PlaylistCursor {
     /// A cursor on the first of `lineup`, which the server's place is at.
     fn at(
         source: Arc<dyn PlaylistSource>,
-        id: &str,
+        id: &PlaylistId,
         lineup: Vec<PlaylistEntry>,
         settings: PlaySettings,
     ) -> Self {
@@ -270,7 +289,7 @@ impl PlaylistCursor {
     }
 
     pub fn id(&self) -> &str {
-        &self.id
+        self.id.as_str()
     }
 
     /// Where its entries' plays were started, for
@@ -656,7 +675,12 @@ pub(crate) mod tests {
 
     #[async_trait]
     impl PlaylistSource for Server {
-        async fn page(&self, _: &str, offset: u32, limit: u32) -> Result<PlaylistPage, SdkError> {
+        async fn page(
+            &self,
+            _: &PlaylistId,
+            offset: u32,
+            limit: u32,
+        ) -> Result<PlaylistPage, SdkError> {
             self.note(format!("page {offset}"));
             let (place, settings) = *self.state.lock();
             let all = self.all();
@@ -697,7 +721,7 @@ pub(crate) mod tests {
 
         async fn play(
             &self,
-            _: &str,
+            _: &PlaylistId,
             from: Option<EntryId>,
             settings: PlaySettings,
         ) -> Result<Option<PlaylistNext>, SdkError> {
@@ -716,7 +740,7 @@ pub(crate) mod tests {
 
         async fn next_after(
             &self,
-            _: &str,
+            _: &PlaylistId,
             after: EntryId,
         ) -> Result<Option<PlaylistNext>, SdkError> {
             self.note(format!("next after {after}"));
@@ -725,7 +749,11 @@ pub(crate) mod tests {
             Ok(next_one.map(next))
         }
 
-        async fn upcoming(&self, _: &str, limit: u32) -> Result<Vec<PlaylistEntry>, SdkError> {
+        async fn upcoming(
+            &self,
+            _: &PlaylistId,
+            limit: u32,
+        ) -> Result<Vec<PlaylistEntry>, SdkError> {
             if !self.upcoming {
                 return Err(SdkError::NotOnServer {
                     request: "UpcomingInPlaylist".into(),
@@ -742,7 +770,11 @@ pub(crate) mod tests {
             Ok(out)
         }
 
-        async fn save_settings(&self, _: &str, settings: PlaySettings) -> Result<(), SdkError> {
+        async fn save_settings(
+            &self,
+            _: &PlaylistId,
+            settings: PlaySettings,
+        ) -> Result<(), SdkError> {
             self.note(format!("save {:?}", settings.repeat));
             self.state.lock().1 = settings;
             Ok(())
@@ -750,7 +782,7 @@ pub(crate) mod tests {
 
         async fn edit(
             &self,
-            _: &str,
+            _: &PlaylistId,
             revision: u64,
             edits: Vec<PlaylistEdit>,
         ) -> Result<Edited, SdkError> {
@@ -781,9 +813,15 @@ pub(crate) mod tests {
         from: PlayFrom,
         settings: PlaySettings,
     ) -> PlaylistCursor {
-        PlaylistCursor::start(server.clone(), "p", from, settings, |_| Ok(0))
-            .await
-            .unwrap()
+        PlaylistCursor::start(
+            server.clone(),
+            &PlaylistId::from("p"),
+            from,
+            settings,
+            |_| Ok(0),
+        )
+        .await
+        .unwrap()
     }
 
     fn entries(up: &UpNext) -> Vec<EntryId> {
@@ -810,7 +848,12 @@ pub(crate) mod tests {
     fn already_playing(server: &Arc<Server>) -> PlaylistCursor {
         server.state.lock().0 = Some(3);
         let entry = server.entries[2].clone();
-        PlaylistCursor::playing(server.clone(), "p", entry, PlaySettings::default())
+        PlaylistCursor::playing(
+            server.clone(),
+            &PlaylistId::from("p"),
+            entry,
+            PlaySettings::default(),
+        )
     }
 
     #[test]
@@ -987,7 +1030,7 @@ pub(crate) mod tests {
         let mut picks = [0, 3].into_iter();
         let cursor = PlaylistCursor::start(
             server.clone(),
-            "p",
+            &PlaylistId::from("p"),
             PlayFrom::Random,
             PlaySettings {
                 shuffle: true,

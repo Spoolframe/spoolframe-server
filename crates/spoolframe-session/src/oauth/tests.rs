@@ -64,7 +64,7 @@ fn param(url: &url::Url, name: &str) -> Option<String> {
 }
 
 impl World {
-    async fn client(&self) -> String {
+    async fn client(&self) -> OauthClientId {
         self.oauth
             .register(Some("Claude"), &[RETURN.to_owned()])
             .await
@@ -73,10 +73,10 @@ impl World {
     }
 
     /// `user` consents to `scopes` for `client_id`: the code.
-    async fn code(&self, client_id: &str, user: LocalUserId, scopes: &[&str]) -> String {
+    async fn code(&self, client_id: &OauthClientId, user: LocalUserId, scopes: &[&str]) -> String {
         let id = self
             .oauth
-            .authorize(&request(client_id, "library:read playlists:write"))
+            .authorize(&request(client_id.as_str(), "library:read playlists:write"))
             .await
             .unwrap();
         let chosen: Vec<String> = scopes.iter().map(|s| (*s).to_owned()).collect();
@@ -88,7 +88,7 @@ impl World {
         param(&to, "code").unwrap()
     }
 
-    async fn tokens(&self, client_id: &str) -> Tokens {
+    async fn tokens(&self, client_id: &OauthClientId) -> Tokens {
         let code = self.code(client_id, self.alice, &["library:read"]).await;
         self.oauth
             .exchange(client_id, &code, RETURN, VERIFIER)
@@ -265,12 +265,14 @@ async fn an_app_removed_from_the_list_signs_no_one_in() {
     let client = w.client().await;
     let waiting = w
         .oauth
-        .authorize(&request(&client, "library:read"))
+        .authorize(&request(client.as_str(), "library:read"))
         .await
         .unwrap();
     w.mcp.set_allowed(Vec::new());
     assert!(matches!(
-        w.oauth.authorize(&request(&client, "library:read")).await,
+        w.oauth
+            .authorize(&request(client.as_str(), "library:read"))
+            .await,
         Err(AuthorizeError::Broken(_))
     ));
     let chosen = ["library:read".to_owned()];
@@ -310,7 +312,7 @@ async fn a_broken_authorization_request_is_refused_before_any_consent() {
         ),
     ];
     for (what, change) in cases {
-        let mut asked = request(&client, "library:read");
+        let mut asked = request(client.as_str(), "library:read");
         change(&mut asked);
         assert!(
             matches!(
@@ -328,7 +330,7 @@ async fn consent_names_the_registered_client_and_offers_what_the_server_has() {
     let client = w.client().await;
     let id = w
         .oauth
-        .authorize(&request(&client, "library:read playback admin"))
+        .authorize(&request(client.as_str(), "library:read playback admin"))
         .await
         .unwrap();
     let view = w.oauth.pending(&id, false).unwrap();
@@ -350,7 +352,7 @@ async fn a_request_for_playback_is_granted_without_it() {
     let client = w.client().await;
     let id = w
         .oauth
-        .authorize(&request(&client, "library:read playback"))
+        .authorize(&request(client.as_str(), "library:read playback"))
         .await
         .unwrap();
     // Not offered, so not grantable either.
@@ -379,7 +381,7 @@ async fn a_non_admin_cannot_be_granted_admin() {
     let client = w.client().await;
     let id = w
         .oauth
-        .authorize(&request(&client, "admin library:read"))
+        .authorize(&request(client.as_str(), "admin library:read"))
         .await
         .unwrap();
     let refused = w
@@ -395,7 +397,7 @@ async fn denying_sends_access_denied_and_grants_nothing() {
     let client = w.client().await;
     let id = w
         .oauth
-        .authorize(&request(&client, "library:read"))
+        .authorize(&request(client.as_str(), "library:read"))
         .await
         .unwrap();
     let to = w
@@ -691,7 +693,7 @@ async fn consent_from_a_session_no_longer_live_keeps_no_grant() {
         w.session(session).await;
         let id = w
             .oauth
-            .authorize(&request(&client, "library:read"))
+            .authorize(&request(client.as_str(), "library:read"))
             .await
             .unwrap();
         match ended {

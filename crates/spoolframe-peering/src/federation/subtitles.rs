@@ -73,7 +73,7 @@ impl Federation {
         ask: &SubtitleSearchAsk,
     ) -> Result<SubtitleSearch, Error> {
         let mut checked = self
-            .pair_ask(server_id, endpoint, &ask.user, &ask.item)
+            .pair_ask(server_id, endpoint, ask.user.as_str(), &ask.item)
             .await?;
         checked.asker.subtitles = ask.subtitles.clone();
         checked
@@ -91,7 +91,7 @@ impl Federation {
         ask: &SubtitleDownloadAsk,
     ) -> Result<SubtitleDownloaded, Error> {
         let checked = self
-            .pair_ask(server_id, endpoint, &ask.user, &ask.item)
+            .pair_ask(server_id, endpoint, ask.user.as_str(), &ask.item)
             .await?;
         checked
             .subtitles
@@ -109,11 +109,11 @@ impl Federation {
         ask: &SubtitleRemovalAsk,
     ) -> Result<(), Error> {
         let checked = self
-            .pair_ask(server_id, endpoint, &ask.user, &ask.item)
+            .pair_ask(server_id, endpoint, ask.user.as_str(), &ask.item)
             .await?;
         checked
             .subtitles
-            .remove_for_pair(&checked.item, &ask.download, &checked.asker)
+            .remove_for_pair(&checked.item, &ask.download.as_str().into(), &checked.asker)
             .await
             .map_err(download_error)
     }
@@ -166,7 +166,7 @@ impl Federation {
             item,
             asker: PairAsker {
                 name: peer.name().to_owned(),
-                server_id: peer.server_id,
+                server_id: peer.server_id.clone(),
                 subtitles: SubtitlePreferences::default(),
             },
             subtitles,
@@ -193,7 +193,7 @@ impl Federation {
         route
             .dialed
             .search_subtitles(SubtitleSearchAsk {
-                user: route.user.to_string(),
+                user: route.user.to_string().into(),
                 subtitles,
                 item: route.remote,
                 language: language.map(str::to_owned),
@@ -214,10 +214,10 @@ impl Federation {
         result: &str,
     ) -> Result<SubtitleDownloaded, Error> {
         let route = self.subtitle_route(who, item).await?;
-        let principal = Principal::LocalUser(route.user).to_string();
+        let principal = Principal::LocalUser(route.user);
         let held = self
             .subtitles()?
-            .elsewhere(&principal, who.display_name())
+            .elsewhere(principal, who.display_name())
             .await
             .map_err(download_error)?;
         // Logged as the pair's, not a site's: this server's own downloads
@@ -225,7 +225,7 @@ impl Federation {
         let (origin, _) = item.remote().expect("routed as a paired server's item");
         let source = format!("pair:{origin}");
         let ask = SubtitleDownloadAsk {
-            user: route.user.to_string(),
+            user: route.user.to_string().into(),
             item: route.remote,
             result: result.to_owned(),
         };
@@ -256,13 +256,13 @@ impl Federation {
         &self,
         who: &Who,
         item: &MediaId,
-        download: &str,
+        download: &spoolframe_protocol::SubtitleDownloadId,
     ) -> Result<(), Error> {
         let route = self.subtitle_route(who, item).await?;
         route
             .dialed
             .remove_subtitle_download(SubtitleRemovalAsk {
-                user: route.user.to_string(),
+                user: route.user.to_string().into(),
                 item: route.remote,
                 download: download.to_owned(),
             })
@@ -275,17 +275,20 @@ impl Federation {
     /// server's item here.
     async fn subtitle_route(&self, who: &Who, item: &MediaId) -> Result<Route, Error> {
         let local = who.local().ok_or(Error::NotAllowed)?;
-        let (peer, remote) = self.remote_peer(item).await.map_err(|e| match e {
+        let routed = self.remote_peer(item).await.map_err(|e| match e {
             AssertError::NotFederated(_) => Error::NotFound {
                 what: "a paired server's item".into(),
             },
             AssertError::NotPaired(_) => Error::OriginOffline,
             other => unavailable(&other),
         })?;
-        let dialed = self.links.pinned(&peer).ok_or(Error::OriginOffline)?;
+        let dialed = self
+            .links
+            .pinned(routed.peer())
+            .ok_or(Error::OriginOffline)?;
         Ok(Route {
             user: local.user,
-            remote: remote.to_string(),
+            remote: routed.remote().to_string(),
             dialed,
         })
     }

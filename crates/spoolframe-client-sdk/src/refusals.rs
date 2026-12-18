@@ -40,7 +40,7 @@ pub(crate) struct Refusal<'a> {
     /// device's own user.
     pub source: &'a str,
     /// The portable identity it was for, if known.
-    pub user: Option<String>,
+    pub user: Option<crate::portable::PortableUserId>,
     pub reason: &'static str,
 }
 
@@ -107,7 +107,7 @@ impl Refusals {
             channel = "pair",
             request = refusal.request,
             source,
-            user = refusal.user.as_deref().unwrap_or("-"),
+            user = refusal.user.map_or_else(|| "-".to_owned(), |u| u.to_string()),
             reason = refusal.reason,
             "refused"
         );

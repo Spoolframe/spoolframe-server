@@ -173,7 +173,7 @@ pub(crate) struct StoredAddon {
     /// The server's id for an audio add-on's download; `None` until
     /// prepared, and once the server no longer knows it.
     #[serde(default)]
-    pub id: Option<String>,
+    pub id: Option<spoolframe_protocol::DownloadId>,
     /// The SHA-256 of the server's file, once ready.
     #[serde(default)]
     pub sha256: Option<String>,
@@ -607,7 +607,7 @@ async fn preparing(
     let place = addon.addon.place;
     let mut events = shared.server_events.subscribe();
     let info = match &addon.id {
-        Some(id) => match manager::status(session, id).await {
+        Some(id) => match manager::status(session, id.as_str()).await {
             Err(SdkError::NotFound(_)) => prepare(session, m.item.id(), place).await?,
             other => other?,
         },
@@ -623,7 +623,7 @@ async fn preparing(
             if !matches!(a.addon.state, AddonState::Preparing { .. }) {
                 return Ok(());
             }
-            a.id = Some(info.id);
+            a.id = Some(spoolframe_protocol::DownloadId::from(String::from(info.id)));
             a.addon.state = match info.state {
                 DownloadState::Ready { size, sha256 } => {
                     // Another file than the one coming: from the start.
@@ -652,7 +652,7 @@ async fn preparing(
         shared,
         &mut events,
         session.server,
-        &id,
+        id.as_str(),
         &m.key,
     ))
 }
@@ -711,7 +711,7 @@ async fn transferring(
             save(offset).await?;
             return Ok(Step::Stop);
         }
-        let (told_size, bytes) = match manager::read(session, &id, offset).await {
+        let (told_size, bytes) = match manager::read(session, id.as_str(), offset).await {
             Ok(read) => read,
             Err(e) => {
                 writer.sync().await.map_err(disk)?;
@@ -768,8 +768,8 @@ async fn transferring(
         Err(Unfinished::Incomplete) => unreachable!("the loop ends once it is whole"),
     }
     // Here whole: the server may let it go.
-    if let Err(e) = manager::cancel(session, &id).await {
-        tracing::info!(id, error = %e, "the server was not told an add-on finished");
+    if let Err(e) = manager::cancel(session, id.as_str()).await {
+        tracing::info!(%id, error = %e, "the server was not told an add-on finished");
     }
     shared
         .update(&m.key, |m| {
@@ -786,7 +786,7 @@ async fn transferring(
 
 /// The server ids of `m`'s audio add-ons not here yet: cancelled with
 /// the download.
-pub(super) fn unfinished_ids(m: &Manifest) -> Vec<String> {
+pub(super) fn unfinished_ids(m: &Manifest) -> Vec<spoolframe_protocol::DownloadId> {
     m.addons
         .iter()
         .filter(|a| a.addon.state != AddonState::Ready)
@@ -970,7 +970,12 @@ mod tests {
         let ids: Vec<_> = m
             .addons
             .iter()
-            .map(|a| (a.id.as_deref(), a.addon.received))
+            .map(|a| {
+                (
+                    a.id.as_ref().map(spoolframe_protocol::DownloadId::as_str),
+                    a.addon.received,
+                )
+            })
             .collect();
         assert_eq!(
             ids,

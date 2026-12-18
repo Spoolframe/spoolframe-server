@@ -44,7 +44,7 @@ impl Person {
 
     pub fn candidate(&self) -> ShareCandidate {
         ShareCandidate {
-            user_id: self.principal.to_string(),
+            user_id: self.principal.to_string().into(),
             display_name: self.display_name.clone(),
             username: self.username.clone(),
             kind: self.kind(),

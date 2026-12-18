@@ -54,7 +54,7 @@ pub struct Viewer {
 #[derive(Debug, Clone)]
 pub struct Target {
     pub id: MediaId,
-    pub scope: String,
+    pub scope: MediaId,
     pub for_: AheadFor,
 }
 
@@ -191,7 +191,7 @@ mod tests {
             },
             Target {
                 id: "plex:episode:13".parse().unwrap(),
-                scope: "plex:show:10".into(),
+                scope: "plex:show:10".parse().unwrap(),
                 for_: AheadFor::NextEpisode,
             },
             Arc::new(crate::catalog::LiveCatalog::default()),

@@ -25,7 +25,7 @@ use spoolframe_protocol::invite::{
     CODE_ALPHABET, CODE_LEN, Invite, InviteLinkKind, MAX_HINTS, display_code, normalize_code,
 };
 use spoolframe_protocol::relay_access::Tier;
-use spoolframe_protocol::{BeginInvitePasskey, PortableUserId, RedeemInvite};
+use spoolframe_protocol::{BeginInvitePasskey, EndpointKey, PortableUserId, RedeemInvite};
 use spoolframe_types::Role;
 
 use crate::announce::Told;
@@ -215,7 +215,7 @@ fn origin_name(origin: &InviteOrigin) -> &'static str {
 /// in it: its key `endpoint_id`, its `name`, and the addresses and relays
 /// `told` tells a signed-in device. It reads the interfaces, off the
 /// async threads.
-pub async fn server_link(endpoint_id: String, name: String, told: Option<Told>) -> Invite {
+pub async fn server_link(endpoint_id: EndpointKey, name: String, told: Option<Told>) -> Invite {
     let (addrs, relays, lookup) = match told {
         Some(told) => {
             tokio::task::spawn_blocking(move || (told.addrs(), told.relays(), told.lookup()))
@@ -231,12 +231,11 @@ pub async fn server_link(endpoint_id: String, name: String, told: Option<Told>) 
         None => Default::default(),
     };
     Invite {
-        server: endpoint_id,
         name: Some(name),
         addrs: addrs.into_iter().take(MAX_HINTS).collect(),
         relays,
         lookup,
-        ..Default::default()
+        ..Invite::new(endpoint_id)
     }
 }
 
@@ -514,7 +513,10 @@ pub async fn mac_matches<T: Copy>(
             continue;
         };
         // blake3::Hash compares in constant time.
-        let expected = blake3::Hash::from_bytes(invite_mac(hash.as_bytes(), endpoint.as_bytes()));
+        let expected = blake3::Hash::from_bytes(invite_mac(
+            hash.as_bytes(),
+            &spoolframe_protocol::EndpointKey::from_bytes(*endpoint.as_bytes()),
+        ));
         if expected == mac {
             matched = Some(said);
         }

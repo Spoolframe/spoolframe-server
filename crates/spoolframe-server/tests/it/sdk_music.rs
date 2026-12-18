@@ -78,7 +78,12 @@ async fn device(server: &TestServer, storage: &Arc<MemoryStorage>, downloads: &P
 
 pub(crate) async fn alice(server: &TestServer, client: &Client) -> Session {
     client
-        .sign_in(&server.server.id().to_string(), "alice", PASSWORD, false)
+        .sign_in(
+            &spoolframe_client_sdk::parse_server_key(&server.server.id().to_string()).unwrap(),
+            "alice",
+            PASSWORD,
+            false,
+        )
         .await
         .unwrap()
 }
@@ -152,9 +157,10 @@ pub(crate) fn marks(music: &OfflineMusic) -> Vec<(String, OfflineMark)> {
 }
 
 pub(crate) fn offline(client: &Client, server: &TestServer, session_user: &str) -> OfflineMusic {
-    client
-        .downloads()
-        .offline_music(&server.server.id().to_string(), session_user)
+    client.downloads().offline_music(
+        &crate::support::key(server.server.id()),
+        &spoolframe_protocol::UserId::from(session_user),
+    )
 }
 
 /// Playlist `id` as offline lists it: every playlist the user sees is
@@ -166,7 +172,12 @@ fn downloaded_playlist<'a>(
     music
         .playlists
         .iter()
-        .find(|p| p.target == MusicTarget::Playlist { id: id.to_owned() })
+        .find(|p| {
+            p.target
+                == MusicTarget::Playlist {
+                    id: spoolframe_protocol::PlaylistId::from(id.to_owned()),
+                }
+        })
         .expect("the playlist is listed offline")
 }
 
@@ -198,7 +209,7 @@ async fn an_album_downloaded_plays_offline_with_its_art() {
         .unwrap();
     settled(&client).await;
     let sources = [source(&server, "32"), source(&server, "33")];
-    let server_key = server.server.id().to_string();
+    let server_key = crate::support::key(server.server.id());
     client.close().await;
     server.stop().await;
 
@@ -270,10 +281,11 @@ async fn a_track_played_to_the_end_is_kept_and_one_skipped_leaves_no_part() {
     // and the cache is what is listed.
     let settled = eventually(Duration::from_secs(10), || {
         listening_parts(&dir) == 0
-            && client.downloads().cache().used == listed(&offline(&client, &server, &user_id))
+            && client.downloads().cache().used
+                == listed(&offline(&client, &server, user_id.as_str()))
     })
     .await;
-    let music = offline(&client, &server, &user_id);
+    let music = offline(&client, &server, user_id.as_str());
     let whole = music
         .artists
         .iter()
@@ -309,7 +321,8 @@ async fn a_track_is_read_ahead_whole_from_its_first_read() {
     let first = playback.read(0, 4096.min(size)).await.unwrap();
     let user_id = session.user().user_id.clone();
     let kept = eventually(Duration::from_secs(30), || {
-        marks(&offline(&client, &server, &user_id)) == [("32".to_owned(), OfflineMark::Kept)]
+        marks(&offline(&client, &server, user_id.as_str()))
+            == [("32".to_owned(), OfflineMark::Kept)]
     })
     .await;
     // The rest of the file comes from what was kept.
@@ -342,7 +355,7 @@ async fn a_converted_track_streamed_to_its_end_is_kept_as_streamed() {
     let client = Client::open_with_options(storage.clone(), aac_only, options(&dir))
         .await
         .unwrap();
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     client
         .add_address(&id, server.server.addr().ip_addrs().copied().collect())
         .unwrap();
@@ -381,7 +394,7 @@ async fn a_converted_track_streamed_to_its_end_is_kept_as_streamed() {
                 source.plan,
                 spoolframe_client_sdk::PlaybackPlan::Converted { .. }
             ),
-            marks(&offline(&client, &server, &session.user().user_id)),
+            marks(&offline(&client, &server, session.user().user_id.as_str())),
             tracks[0].file.as_ref().map(|f| f.container),
             std::fs::read(tracks[0].file_path.as_ref().unwrap()).unwrap() == streamed,
         ),
@@ -424,11 +437,11 @@ async fn with_the_cache_full_a_new_track_evicts_the_least_recently_played_never_
         .await
         .unwrap();
     play(&session, "32", true).await;
-    let first = marks(&offline(&client, &server, &session.user().user_id));
+    let first = marks(&offline(&client, &server, session.user().user_id.as_str()));
     // A second later, so the two plays are apart on the clock.
     tokio::time::sleep(Duration::from_millis(1100)).await;
     play(&session, "33", true).await;
-    let then = marks(&offline(&client, &server, &session.user().user_id));
+    let then = marks(&offline(&client, &server, session.user().user_id.as_str()));
     assert_eq!(
         (first, then, downloads.cache().used),
         (
@@ -468,7 +481,7 @@ async fn downloading_a_kept_track_in_the_same_quality_fetches_nothing() {
     assert_eq!(
         (
             server.downloads.sent() - sent,
-            marks(&offline(&client, &server, &session.user().user_id)),
+            marks(&offline(&client, &server, session.user().user_id.as_str())),
             tracks.len(),
             tracks[0].phase.clone(),
             std::fs::read(tracks[0].file_path.as_ref().unwrap()).unwrap() == source(&server, "32"),
@@ -510,7 +523,7 @@ async fn an_album_added_to_a_followed_artist_comes_down_on_the_next_connect() {
         .await
         .unwrap();
     settled(&client).await;
-    let before = marks(&offline(&client, &server, &user));
+    let before = marks(&offline(&client, &server, user.as_str()));
     client.close().await;
 
     server.catalog.gain(&homework);
@@ -520,7 +533,7 @@ async fn an_album_added_to_a_followed_artist_comes_down_on_the_next_connect() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         settled(&again).await;
-        if marks(&offline(&again, &server, &user)).len() == 3 {
+        if marks(&offline(&again, &server, user.as_str())).len() == 3 {
             break;
         }
         assert!(
@@ -529,7 +542,7 @@ async fn an_album_added_to_a_followed_artist_comes_down_on_the_next_connect() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let music = offline(&again, &server, &user);
+    let music = offline(&again, &server, user.as_str());
     assert_eq!(
         (
             before.len(),
@@ -578,7 +591,7 @@ async fn a_downloaded_playlist_s_added_track_comes_down_and_a_removed_one_goes_u
             before: None,
         };
         let revision = playlists
-            .edit(&actor, &made.id, made.revision, vec![add("32")])
+            .edit(&actor, made.id.as_str(), made.revision, vec![add("32")])
             .await
             .unwrap()
             .0;
@@ -601,7 +614,7 @@ async fn a_downloaded_playlist_s_added_track_comes_down_and_a_removed_one_goes_u
             .start_music(
                 &session,
                 MusicTarget::Playlist {
-                    id: made.id.clone(),
+                    id: spoolframe_protocol::PlaylistId::from(made.id.to_string()),
                 },
             )
             .await
@@ -625,11 +638,11 @@ async fn a_downloaded_playlist_s_added_track_comes_down_and_a_removed_one_goes_u
             let id = made.id.clone();
             async move {
                 store
-                    .playlist_entries(&id)
+                    .playlist_entries(&spoolframe_protocol::PlaylistId::from(id.as_str()))
                     .await
                     .unwrap()
                     .into_iter()
-                    .find(|e| e.media_id == track_id(key).to_string())
+                    .find(|e| e.media_id == track_id(key).clone())
                     .unwrap()
                     .entry_id
             }
@@ -637,7 +650,7 @@ async fn a_downloaded_playlist_s_added_track_comes_down_and_a_removed_one_goes_u
         let revision = playlists
             .edit(
                 &actor,
-                &made.id,
+                made.id.as_str(),
                 revision,
                 vec![
                     add("35"),
@@ -652,8 +665,8 @@ async fn a_downloaded_playlist_s_added_track_comes_down_and_a_removed_one_goes_u
         downloads.sync_music(&session).await.unwrap();
         settled(&client).await;
         let changed = kept();
-        let music = offline(&client, &server, &user);
-        let listed = downloaded_playlist(&music, &made.id)
+        let music = offline(&client, &server, user.as_str());
+        let listed = downloaded_playlist(&music, made.id.as_str())
             .tracks
             .iter()
             .map(|t| t.item.id().key().to_owned())
@@ -663,7 +676,7 @@ async fn a_downloaded_playlist_s_added_track_comes_down_and_a_removed_one_goes_u
         playlists
             .edit(
                 &actor,
-                &made.id,
+                made.id.as_str(),
                 revision,
                 vec![PlaylistEdit::Remove {
                     entry: entry_of("35").await,
@@ -773,7 +786,7 @@ async fn plays_and_likes_made_offline_reach_the_server_on_reconnect() {
             .liked_media(&principal.to_string())
             .await
             .unwrap()
-            .contains(&track_id("32").to_string())
+            .contains(&track_id("32"))
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while server.store.all_plays(principal).await.unwrap().is_empty() || liked().await {
@@ -794,10 +807,7 @@ async fn plays_and_likes_made_offline_reach_the_server_on_reconnect() {
                 .collect::<Vec<_>>(),
             liked().await,
         ),
-        (
-            vec![(track_id("32").to_string(), true, "offline".to_owned())],
-            false,
-        )
+        (vec![(track_id("32"), true, "offline".to_owned())], false,)
     );
     again.close().await;
     server.stop().await;
@@ -866,7 +876,7 @@ async fn clearing_the_cache_lets_go_of_kept_tracks_and_never_a_download() {
         .await
         .unwrap();
     settled(&client).await;
-    let before = offline(&client, &server, &user);
+    let before = offline(&client, &server, user.as_str());
     let file_of = |music: &OfflineMusic, key: &str| {
         music
             .artists
@@ -887,7 +897,7 @@ async fn clearing_the_cache_lets_go_of_kept_tracks_and_never_a_download() {
             marks(&before),
             used > 0,
             files.each_ref().map(|f| f.exists()),
-            marks(&offline(&client, &server, &user)),
+            marks(&offline(&client, &server, user.as_str())),
             downloads.cache().used,
             downloads.music_downloads() == listed,
         ),
@@ -944,7 +954,7 @@ async fn followed_to(client: &Client, want: &[&str]) {
 /// Whether `client` is connected to `server` now.
 fn connected(client: &Client, server: &TestServer) -> bool {
     client
-        .state(&server.server.id().to_string())
+        .state(&spoolframe_client_sdk::parse_server_key(&server.server.id().to_string()).unwrap())
         .unwrap()
         .current()
         == ConnectionState::Connected
@@ -975,11 +985,11 @@ async fn road_trip(server: &TestServer, keys: &[&str]) -> (String, u64) {
         .collect();
     let revision = server
         .playlists
-        .edit(&actor, &made.id, made.revision, adds)
+        .edit(&actor, made.id.as_str(), made.revision, adds)
         .await
         .unwrap()
         .0;
-    (made.id, revision)
+    (String::from(made.id), revision)
 }
 
 /// A track added to a downloaded playlist on the server comes down while
@@ -999,7 +1009,7 @@ async fn a_track_added_to_a_downloaded_playlist_comes_down_while_connected() {
             .start_music(
                 &session,
                 MusicTarget::Playlist {
-                    id: playlist.clone(),
+                    id: spoolframe_protocol::PlaylistId::from(playlist.clone()),
                 },
             )
             .await
@@ -1023,7 +1033,7 @@ async fn a_track_added_to_a_downloaded_playlist_comes_down_while_connected() {
             .await
             .unwrap();
         followed_to(&client, &["32", "35"]).await;
-        let music = offline(&client, &server, &user);
+        let music = offline(&client, &server, user.as_str());
         let listed = downloaded_playlist(&music, &playlist);
         assert_eq!(
             (
@@ -1076,7 +1086,7 @@ async fn a_track_removed_from_a_downloaded_playlist_goes_while_connected_unless_
             .start_music(
                 &session,
                 MusicTarget::Playlist {
-                    id: playlist.clone(),
+                    id: spoolframe_protocol::PlaylistId::from(playlist.clone()),
                 },
             )
             .await
@@ -1092,7 +1102,7 @@ async fn a_track_removed_from_a_downloaded_playlist_goes_while_connected_unless_
 
         let removes = server
             .store
-            .playlist_entries(&playlist)
+            .playlist_entries(&spoolframe_protocol::PlaylistId::from(playlist.as_str()))
             .await
             .unwrap()
             .into_iter()
@@ -1105,7 +1115,7 @@ async fn a_track_removed_from_a_downloaded_playlist_goes_while_connected_unless_
             .await
             .unwrap();
         followed_to(&client, &["32", "33"]).await;
-        let music = offline(&client, &server, &user);
+        let music = offline(&client, &server, user.as_str());
         assert_eq!(
             (
                 first,
@@ -1149,7 +1159,7 @@ async fn a_removed_track_not_let_go_of_goes_at_a_later_sync() {
             .start_music(
                 &session,
                 MusicTarget::Playlist {
-                    id: playlist.clone(),
+                    id: spoolframe_protocol::PlaylistId::from(playlist.clone()),
                 },
             )
             .await
@@ -1168,11 +1178,11 @@ async fn a_removed_track_not_let_go_of_goes_at_a_later_sync() {
         mode(0o555).unwrap();
         let entry_35 = server
             .store
-            .playlist_entries(&playlist)
+            .playlist_entries(&spoolframe_protocol::PlaylistId::from(playlist.as_str()))
             .await
             .unwrap()
             .into_iter()
-            .find(|e| e.media_id == track_id("35").to_string())
+            .find(|e| e.media_id == track_id("35").clone())
             .unwrap()
             .entry_id;
         let actor = alice_actor(&server).await;
@@ -1290,7 +1300,7 @@ async fn a_track_liked_elsewhere_comes_down_while_connected() {
         assert_eq!(
             (
                 first,
-                offline(&client, &server, &user)
+                offline(&client, &server, user.as_str())
                     .playlists
                     .iter()
                     .find(|p| p.target == MusicTarget::Liked)
@@ -1387,10 +1397,10 @@ async fn a_playlist_never_opened_is_kept_for_offline_and_read_again_when_it_chan
         let session = alice(&server, &client).await;
         let user = session.user().user_id.clone();
         let kept = eventually(Duration::from_secs(30), || {
-            road_trip_offline(&client, &server, &user).is_some()
+            road_trip_offline(&client, &server, user.as_str()).is_some()
         })
         .await;
-        let first = road_trip_offline(&client, &server, &user);
+        let first = road_trip_offline(&client, &server, user.as_str());
 
         let actor = alice_actor(&server).await;
         server
@@ -1407,7 +1417,8 @@ async fn a_playlist_never_opened_is_kept_for_offline_and_read_again_when_it_chan
             .await
             .unwrap();
         let reread = eventually(Duration::from_secs(30), || {
-            road_trip_offline(&client, &server, &user).is_some_and(|(total, _, _)| total == Some(3))
+            road_trip_offline(&client, &server, user.as_str())
+                .is_some_and(|(total, _, _)| total == Some(3))
         })
         .await;
         assert_eq!(

@@ -90,7 +90,11 @@ pub async fn seed(config: &ServerConfig, accounts: &PlexAccounts) -> anyhow::Res
             continue;
         }
         for (server, direction) in &old {
-            rows.push((Principal::LocalUser(user.id), server.clone(), *direction));
+            rows.push((
+                Principal::LocalUser(user.id),
+                server.as_str().into(),
+                *direction,
+            ));
         }
     }
     let seeded = accounts.store().seed_plex_sync_directions(&rows).await?;
@@ -174,7 +178,7 @@ mod tests {
         assert!(seed(&config, &accounts).await.unwrap());
         assert_eq!(
             store
-                .plex_sync_direction(Principal::LocalUser(alice), "plex")
+                .plex_sync_direction(Principal::LocalUser(alice), &"plex".into())
                 .await
                 .unwrap(),
             SyncDirection::FromPlex

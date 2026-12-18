@@ -28,7 +28,7 @@ pub struct Sender {
     /// What the user was called then.
     pub user_name: String,
     /// The device's hex EndpointId.
-    pub endpoint_id: String,
+    pub endpoint_id: spoolframe_protocol_types::EndpointKey,
     /// The device's name from its `Hello`, if it gave one.
     pub device_name: Option<String>,
     /// The session's hash, as `sessions.token_hash` keys it.
@@ -38,11 +38,11 @@ pub struct Sender {
 /// A report kept, without its log.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct DiagnosticsRow {
-    pub id: String,
+    pub id: spoolframe_protocol_types::DiagnosticsId,
     /// The sender's principal, as stored.
-    pub principal: String,
+    pub principal: crate::principal::Principal,
     pub user_name: String,
-    pub endpoint_id: String,
+    pub endpoint_id: spoolframe_protocol_types::EndpointKey,
     pub device_name: Option<String>,
     pub device_model: String,
     pub os_name: String,
@@ -98,7 +98,7 @@ impl Store {
         .bind(&id)
         .bind(sender.principal.to_string())
         .bind(&sender.user_name)
-        .bind(&sender.endpoint_id)
+        .bind(sender.endpoint_id)
         .bind(&sender.device_name)
         .bind(&sender.session_hash)
         .bind(&report.device_model)
@@ -131,7 +131,7 @@ impl Store {
              (SELECT id FROM diagnostics_reports WHERE endpoint_id = ?1 \
              ORDER BY received_at DESC, id DESC LIMIT ?2)",
         )
-        .bind(&sender.endpoint_id)
+        .bind(sender.endpoint_id)
         .bind(KEEP_PER_DEVICE)
         .execute(&mut *tx)
         .await?;
@@ -159,7 +159,10 @@ impl Store {
 
     /// Report `id` with its log, if it is kept and younger than
     /// [`KEEP_FOR_SECS`].
-    pub async fn diagnostics(&self, id: &str) -> Result<Option<DiagnosticsWithLog>, StoreError> {
+    pub async fn diagnostics(
+        &self,
+        id: &spoolframe_protocol_types::DiagnosticsId,
+    ) -> Result<Option<DiagnosticsWithLog>, StoreError> {
         Ok(sqlx::query_as(concat!(
             "SELECT ",
             columns!(),
@@ -172,7 +175,10 @@ impl Store {
     }
 
     /// Delete report `id`; whether it was there.
-    pub async fn delete_diagnostics(&self, id: &str) -> Result<bool, StoreError> {
+    pub async fn delete_diagnostics(
+        &self,
+        id: &spoolframe_protocol_types::DiagnosticsId,
+    ) -> Result<bool, StoreError> {
         Ok(sqlx::query("DELETE FROM diagnostics_reports WHERE id = ?1")
             .bind(id)
             .execute(&self.pool)
@@ -202,7 +208,7 @@ mod tests {
         Sender {
             principal: Principal::LocalUser(LocalUserId::from_uuid(Uuid::from_u128(1))),
             user_name: "alice".into(),
-            endpoint_id: device.into(),
+            endpoint_id: crate::store::test_helpers::key(device),
             device_name: Some("Alice's iPhone".into()),
             session_hash: session.into(),
         }
@@ -233,17 +239,37 @@ mod tests {
         assert_eq!(listed.len(), 1);
         let row = &listed[0];
         assert_eq!(row.id, id);
-        assert_eq!(row.principal, from.principal.to_string());
+        assert_eq!(row.principal, from.principal);
         assert_eq!(row.device_name.as_deref(), Some("Alice's iPhone"));
         assert_eq!(row.note.as_deref(), Some("froze"));
         // Bytes, not characters.
         assert_eq!(row.log_bytes, 7);
-        let read = store.diagnostics(&id).await.unwrap().unwrap();
+        let read = store
+            .diagnostics(&spoolframe_protocol::DiagnosticsId::from(id.as_str()))
+            .await
+            .unwrap()
+            .unwrap();
         let (read, log) = (read.row, read.log);
         assert_eq!((&read, log.as_str()), (row, "héllo\n"));
-        assert!(store.delete_diagnostics(&id).await.unwrap());
-        assert!(!store.delete_diagnostics(&id).await.unwrap());
-        assert_eq!(store.diagnostics(&id).await.unwrap(), None);
+        assert!(
+            store
+                .delete_diagnostics(&spoolframe_protocol::DiagnosticsId::from(id.as_str()))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .delete_diagnostics(&spoolframe_protocol::DiagnosticsId::from(id.as_str()))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .diagnostics(&spoolframe_protocol::DiagnosticsId::from(id.as_str()))
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
@@ -300,11 +326,14 @@ mod tests {
             .await
             .unwrap()
             .into_iter()
-            .filter(|r| r.endpoint_id == "d1")
+            .filter(|r| r.endpoint_id == crate::store::test_helpers::key("d1"))
             .map(|r| r.id)
             .collect();
         assert_eq!(listed.len(), KEEP_PER_DEVICE as usize);
-        assert!(!listed.contains(&ids[0]), "the oldest is gone");
+        assert!(
+            !listed.contains(&spoolframe_protocol::DiagnosticsId::from(ids[0].as_str())),
+            "the oldest is gone"
+        );
         assert_eq!(listed[0], *ids.last().unwrap(), "newest first");
     }
 
@@ -340,7 +369,13 @@ mod tests {
         store.clock().advance(Duration::from_secs(1));
         // Past its time, it is no longer listed or read, though held.
         assert_eq!(listed(&store).await, std::slice::from_ref(&young));
-        assert_eq!(store.diagnostics(&old).await.unwrap(), None);
+        assert_eq!(
+            store
+                .diagnostics(&spoolframe_protocol::DiagnosticsId::from(old))
+                .await
+                .unwrap(),
+            None
+        );
         assert_eq!(store.diagnostics_held().await, 2);
         // A report from anywhere prunes every device's.
         store
@@ -349,6 +384,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(store.diagnostics_held().await, 2);
-        assert!(listed(&store).await.contains(&young));
+        assert!(
+            listed(&store)
+                .await
+                .contains(&spoolframe_protocol::DiagnosticsId::from(young))
+        );
     }
 }

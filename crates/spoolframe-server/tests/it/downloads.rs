@@ -122,7 +122,7 @@ async fn prepare(
     bitmap: BitmapPreference,
 ) -> Prepared {
     let descriptor = describe(&server.media).await;
-    let media_id = movie().id().to_string();
+    let media_id = movie().id().clone();
     server
         .downloads
         .prepare(PrepareRequest {
@@ -167,7 +167,7 @@ async fn until(
     loop {
         let state = server
             .downloads
-            .state(&alice(), id)
+            .state(&alice(), &spoolframe_protocol::DownloadId::from(id))
             .await
             .unwrap()
             .expect("the download is there");
@@ -191,7 +191,11 @@ async fn ready(server: &TestServer, id: &str) -> (PathBuf, String) {
     let DownloadState::Ready { sha256, .. } = state else {
         panic!("the download failed: {state:?}");
     };
-    let read = server.downloads.open_read(&alice(), id).await.unwrap();
+    let read = server
+        .downloads
+        .open_read(&alice(), &spoolframe_protocol::DownloadId::from(id))
+        .await
+        .unwrap();
     (read.path.clone(), sha256)
 }
 
@@ -221,7 +225,7 @@ async fn an_apple_download_of_one_audio_and_two_subtitles_is_an_mp4_with_exactly
         BitmapPreference::AsText,
     )
     .await;
-    let (file, _) = ready(&server, &prepared.id).await;
+    let (file, _) = ready(&server, prepared.id.as_str()).await;
     assert_eq!(
         (
             probe(&file, "format=format_name"),
@@ -258,7 +262,7 @@ async fn an_apple_download_names_every_subtitle_s_language_and_marks_the_viewer_
         default: false,
         ..descriptor.subtitles[0].clone()
     });
-    let media_id = movie().id().to_string();
+    let media_id = movie().id().clone();
     let prepared = server
         .downloads
         .prepare(PrepareRequest {
@@ -278,7 +282,7 @@ async fn an_apple_download_names_every_subtitle_s_language_and_marks_the_viewer_
         })
         .await
         .unwrap();
-    let (file, _) = ready(&server, &prepared.id).await;
+    let (file, _) = ready(&server, prepared.id.as_str()).await;
     assert_eq!(
         (
             probe(&file, "stream=codec_name"),
@@ -308,7 +312,7 @@ async fn a_linux_download_is_matroska() {
         BitmapPreference::AsText,
     )
     .await;
-    let (file, _) = ready(&server, &prepared.id).await;
+    let (file, _) = ready(&server, prepared.id.as_str()).await;
     assert_eq!(
         probe(&file, "stream=codec_name"),
         ["h264", "aac", "subrip", "subrip"]
@@ -329,7 +333,7 @@ async fn a_file_sent_as_it_is_is_the_film_itself() {
         BitmapPreference::AsText,
     )
     .await;
-    let (file, sha) = ready(&server, &prepared.id).await;
+    let (file, sha) = ready(&server, prepared.id.as_str()).await;
     let film = std::fs::read(&server.media).unwrap();
     let film_sha: String = <sha2::Sha256 as sha2::Digest>::digest(&film)
         .iter()
@@ -352,7 +356,7 @@ async fn ready_as_is(server: &TestServer) -> Prepared {
         BitmapPreference::AsText,
     )
     .await;
-    ready(server, &prepared.id).await;
+    ready(server, prepared.id.as_str()).await;
     assert_eq!(prepared.decision, Decision::AsIs);
     prepared
 }
@@ -494,7 +498,7 @@ async fn a_pool_and_downloads_area_from_before_the_mark_are_adopted() {
     let copy = server
         .pool()
         .request(NewCopy {
-            media_id: movie().id().to_string(),
+            media_id: movie().id().clone(),
             media_path: server.media.display().to_string(),
             source_stamp: spoolframe_server::files::stamp_text(&server.media)
                 .await
@@ -531,7 +535,7 @@ async fn a_pool_and_downloads_area_from_before_the_mark_are_adopted() {
         .iter()
         .map(|t| server.pool().track_file(&t.id))
         .collect();
-    let (download, _) = ready(&server, &linux_first_audio(&server).await.id).await;
+    let (download, _) = ready(&server, linux_first_audio(&server).await.id.as_str()).await;
     let pool = server.dir.join("optimized");
     let area = pool.join("downloads");
     assert!(download.starts_with(&area) && !tracks.is_empty());
@@ -570,11 +574,11 @@ async fn a_file_written_twice_has_the_same_sha256() {
         )
     };
     let first = ask().await;
-    let (file, sha) = ready(&server, &first.id).await;
+    let (file, sha) = ready(&server, first.id.as_str()).await;
     assert!(server.downloads.cancel(&alice(), &first.id).await.unwrap());
     assert!(!file.exists(), "the file stayed after its download went");
     let again = ask().await;
-    let (_, sha_again) = ready(&server, &again.id).await;
+    let (_, sha_again) = ready(&server, again.id.as_str()).await;
     assert_eq!(sha_again, sha);
     server.stop().await;
 }
@@ -599,7 +603,7 @@ async fn a_remade_stored_video_track_gives_a_new_content_key() {
         matches!(first.decision, Decision::Convert { .. }),
         "{first:?}"
     );
-    ready(&server, &first.id).await;
+    ready(&server, first.id.as_str()).await;
     let copy = server
         .store
         .optimized_copies()
@@ -641,7 +645,7 @@ async fn picture_subtitles_are_read_as_text_into_an_apple_download_with_text_cho
         BitmapPreference::AsText,
     )
     .await;
-    let (file, _) = ready(&server, &prepared.id).await;
+    let (file, _) = ready(&server, prepared.id.as_str()).await;
     assert_eq!(
         (prepared.left_out, probe(&file, "stream=codec_name")),
         (
@@ -663,7 +667,7 @@ async fn picture_subtitles_are_left_out_of_an_apple_download_with_pictures_chose
         BitmapPreference::Pictures,
     )
     .await;
-    let (file, _) = ready(&server, &prepared.id).await;
+    let (file, _) = ready(&server, prepared.id.as_str()).await;
     assert_eq!(
         (
             prepared
@@ -697,7 +701,7 @@ async fn a_download_s_id_and_ready_file_survive_a_restart() {
     let server = server("downloads-restart", ServerOptions::default()).await;
     write_film(&server);
     let first = linux_first_audio(&server).await;
-    let (file, _) = ready(&server, &first.id).await;
+    let (file, _) = ready(&server, first.id.as_str()).await;
     let written = std::fs::metadata(&file).unwrap().modified().unwrap();
     let server = server.restart().await;
     let again = linux_first_audio(&server).await;
@@ -724,7 +728,7 @@ async fn a_file_is_removed_a_day_after_its_last_read() {
         BitmapPreference::AsText,
     )
     .await;
-    let (file, _) = ready(&server, &prepared.id).await;
+    let (file, _) = ready(&server, prepared.id.as_str()).await;
     server.clock.advance(Duration::from_secs(23 * 60 * 60));
     server.downloads.sweep().await.unwrap();
     let kept = file.exists();
@@ -784,7 +788,7 @@ async fn over_the_area_s_limit_a_new_file_waits() {
         BitmapPreference::AsText,
     )
     .await;
-    ready(&server, &first.id).await;
+    ready(&server, first.id.as_str()).await;
     let second = prepare(
         &server,
         DeviceClass::Linux,
@@ -797,7 +801,7 @@ async fn over_the_area_s_limit_a_new_file_waits() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     let waited = server.downloads.state(&alice(), &second.id).await.unwrap();
     assert!(server.downloads.cancel(&alice(), &first.id).await.unwrap());
-    let then = until(&server, &second.id, |s| {
+    let then = until(&server, second.id.as_str(), |s| {
         matches!(
             s,
             DownloadState::Ready { .. } | DownloadState::Failed { .. }

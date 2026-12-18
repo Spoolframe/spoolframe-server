@@ -139,7 +139,7 @@ impl ClientProtocol {
                 // Its own stop is not told back (P8-04): forgotten once the
                 // stop is let through, before the playback ends.
                 let remote_plays = &self.remote_plays;
-                let stopped = &handle.0;
+                let stopped = handle.as_str();
                 let control = Control::Stop {
                     before_end: Box::new(move || {
                         remote_plays.lock().remove(stopped);
@@ -238,7 +238,9 @@ impl ClientProtocol {
         let device = state.id;
         let published = |handle: &PlaybackHandle| {
             if remote {
-                self.remote_plays.lock().insert(handle.0.clone(), device);
+                self.remote_plays
+                    .lock()
+                    .insert(handle.as_str().to_owned(), device);
             }
         };
         let (started, span) = self

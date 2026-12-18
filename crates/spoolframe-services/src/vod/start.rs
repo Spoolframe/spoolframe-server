@@ -204,12 +204,12 @@ impl Vod<'_> {
         // audio). Its other encodes, not read lately, are abandoned: free
         // their slots before this one takes one. One still read is never
         // ended for it.
-        let endpoint = caller.device.to_string();
+        let endpoint = spoolframe_protocol::EndpointKey::from_bytes(*caller.device.as_bytes());
         // A paired server's proxied plays share its one endpoint: each of
         // its users' sessions counts as a device of its own (P8-04).
         let holder = match who {
             Who::Remote(remote) if remote.proxied => Holder::session_holder(&caller.session),
-            _ => Holder::Endpoint(endpoint.clone()),
+            _ => Holder::Endpoint(endpoint.clone().to_string()),
         };
         match self
             .services
@@ -330,7 +330,7 @@ impl Vod<'_> {
         // Counted off the LAN from now (PX-46): the others' shares follow
         // once starts settle.
         if let Some(admission) = admission {
-            admission.started(&handle.0, caller.origin, seat.link.lan_held());
+            admission.started(handle.as_str(), caller.origin, seat.link.lan_held());
         }
         published(&handle);
         if let (Some(pool), Some(episode), true) =
@@ -471,7 +471,7 @@ impl Vod<'_> {
         let title_key = self.services.watch.title_key(&found).await;
         // SA probed the file; this server's catalog has only its listing.
         let duration = duration.or_else(|| crate::watch::length(None, &found.item));
-        let endpoint = caller.device.to_string();
+        let endpoint = spoolframe_protocol::EndpointKey::from_bytes(*caller.device.as_bytes());
         let new_handle = Playbacks::new_handle().map_err(crate::store::StoreError::from)?;
         let handle = self.services.playbacks.start(
             new_handle,
@@ -481,7 +481,7 @@ impl Vod<'_> {
                 shown: crate::playback::Shown::of(&found.item, None),
                 planned: plan.clone(),
                 session: caller.session.clone(),
-                endpoint: endpoint.clone(),
+                endpoint,
                 item: id.clone(),
                 selection: chosen.as_ref().map(|c| c.selection).unwrap_or_default(),
                 path: PathBuf::new(),
@@ -493,7 +493,7 @@ impl Vod<'_> {
                 quality,
                 display,
                 capabilities,
-                holder: Holder::Endpoint(endpoint),
+                holder: Holder::Endpoint(endpoint.to_string()),
                 remote: Some(remote.clone()),
                 video_size: None,
                 start: Arc::new(parking_lot::Mutex::new(StartTimes {
@@ -515,7 +515,7 @@ impl Vod<'_> {
             },
         );
         if let Some(admission) = admission {
-            admission.started(&handle.0, caller.origin, seat.link.lan_held());
+            admission.started(handle.as_str(), caller.origin, seat.link.lan_held());
         }
         tracing::info!(
             %id,

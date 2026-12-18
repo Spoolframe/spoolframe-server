@@ -46,7 +46,7 @@ async fn three_users(test: &str) -> (TestServer, TestClient) {
 
 async fn user_id(client: &TestClient, session: &SessionId) -> String {
     match client.call(Some(session), Request::WhoAmI).await {
-        Response::Ok(Reply::WhoAmI(who)) => who.user.user_id,
+        Response::Ok(Reply::WhoAmI(who)) => String::from(who.user.user_id),
         other => panic!("{other:?}"),
     }
 }
@@ -140,7 +140,7 @@ async fn a_playlist_is_made_filled_read_and_refused_over_the_wire() {
     let film = edit(
         &tv,
         &alice,
-        &made.id,
+        made.id.as_str(),
         0,
         vec![add(support::movie().id().clone())],
     )
@@ -152,7 +152,7 @@ async fn a_playlist_is_made_filled_read_and_refused_over_the_wire() {
         })
     );
     let Response::Ok(Reply::PlaylistEdited { revision, added }) =
-        edit(&tv, &alice, &made.id, 0, vec![add(season("11"))]).await
+        edit(&tv, &alice, made.id.as_str(), 0, vec![add(season("11"))]).await
     else {
         panic!("the season was not added");
     };
@@ -180,7 +180,14 @@ async fn a_playlist_is_made_filled_read_and_refused_over_the_wire() {
 
     // Read only for Bob; not there at all for Carol.
     assert_eq!(
-        edit(&tv, &bob, &made.id, revision, vec![add(episode("15"))]).await,
+        edit(
+            &tv,
+            &bob,
+            made.id.as_str(),
+            revision,
+            vec![add(episode("15"))]
+        )
+        .await,
         Response::Err(Error::PlaylistReadOnly)
     );
     assert!(matches!(
@@ -205,7 +212,7 @@ async fn a_playlist_is_made_filled_read_and_refused_over_the_wire() {
     }) = edit(
         &tv,
         &alice,
-        &made.id,
+        made.id.as_str(),
         revision,
         vec![PlaylistEdit::Remove { entry: first }],
     )
@@ -218,7 +225,7 @@ async fn a_playlist_is_made_filled_read_and_refused_over_the_wire() {
         edit(
             &tv,
             &alice,
-            &made.id,
+            made.id.as_str(),
             revision,
             vec![PlaylistEdit::Move {
                 entry: first,
@@ -237,7 +244,7 @@ async fn an_item_s_page_lists_the_playlists_holding_it() {
     let (server, tv) = three_users("playlists-feature").await;
     let alice = tv.login("alice", "correct horse").await;
     let made = create(&tv, &alice, EPISODES, Visibility::Personal).await;
-    edit(&tv, &alice, &made.id, 0, vec![add(episode("12"))]).await;
+    edit(&tv, &alice, made.id.as_str(), 0, vec![add(episode("12"))]).await;
     let show = MediaId::new(Namespace::Plex, MediaKind::Show, "10").unwrap();
     let Response::Ok(Reply::Item { playlists, .. }) = tv
         .call(Some(&alice), Request::Item { id: show.clone() })
@@ -402,7 +409,7 @@ async fn a_playlist_plays_over_the_wire_to_its_end() {
     }
     let alice = tv.login("alice", "correct horse").await;
     let made = create(&tv, &alice, EPISODES, Visibility::Personal).await;
-    edit(&tv, &alice, &made.id, 0, vec![add(season("11"))]).await;
+    edit(&tv, &alice, made.id.as_str(), 0, vec![add(season("11"))]).await;
     let play = Request::PlayPlaylist {
         id: made.id.clone(),
         from: None,
@@ -442,7 +449,7 @@ async fn upcoming_and_settings_alone_reach_the_server_over_the_wire() {
     }
     let alice = tv.login("alice", "correct horse").await;
     let made = create(&tv, &alice, EPISODES, Visibility::Personal).await;
-    edit(&tv, &alice, &made.id, 0, vec![add(season("11"))]).await;
+    edit(&tv, &alice, made.id.as_str(), 0, vec![add(season("11"))]).await;
     let play = Request::PlayPlaylist {
         id: made.id.clone(),
         from: None,

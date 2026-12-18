@@ -114,7 +114,7 @@ impl ClientProtocol {
                 })
                 .map_err(catalog_service_error),
             Request::GetPlaylist { id, offset, limit } => catalog_service
-                .playlist(&caller, &id, offset, limit)
+                .playlist(&caller, id.as_str(), offset, limit)
                 .await
                 .map(Reply::Playlist)
                 .map_err(catalog_service_error),
@@ -135,7 +135,7 @@ impl ClientProtocol {
             } => catalog_service
                 .update_playlist(
                     &caller,
-                    &id,
+                    id.as_str(),
                     crate::playlists::PlaylistUpdate {
                         name,
                         kinds,
@@ -150,7 +150,7 @@ impl ClientProtocol {
                 revision,
                 edits,
             } => catalog_service
-                .edit_playlist(&caller, &id, revision, edits)
+                .edit_playlist(&caller, id.as_str(), revision, edits)
                 .await
                 .map(|(revision, added)| Reply::PlaylistEdited {
                     revision,
@@ -158,22 +158,22 @@ impl ClientProtocol {
                 })
                 .map_err(catalog_service_error),
             Request::RemovePlaylistArt { id } => catalog_service
-                .remove_playlist_art(&caller, &id)
+                .remove_playlist_art(&caller, id.as_str())
                 .await
                 .map(Reply::PlaylistInfo)
                 .map_err(catalog_service_error),
             Request::DeletePlaylist { id } => catalog_service
-                .delete_playlist(&caller, &id)
+                .delete_playlist(&caller, id.as_str())
                 .await
                 .map(|()| Reply::Done)
                 .map_err(catalog_service_error),
             Request::PinPlaylist { id, position } => catalog_service
-                .pin_playlist(&caller, &id, position)
+                .pin_playlist(&caller, id.as_str(), position)
                 .await
                 .map(|()| Reply::Done)
                 .map_err(catalog_service_error),
             Request::UnpinPlaylist { id } => catalog_service
-                .unpin_playlist(&caller, &id)
+                .unpin_playlist(&caller, id.as_str())
                 .await
                 .map(|()| Reply::Done)
                 .map_err(catalog_service_error),
@@ -186,7 +186,7 @@ impl ClientProtocol {
             } => catalog_service
                 .play_playlist(
                     &caller,
-                    &id,
+                    id.as_str(),
                     from,
                     spoolframe_protocol::playlists::PlaySettings {
                         shuffle,
@@ -198,12 +198,12 @@ impl ClientProtocol {
                 .map(playing)
                 .map_err(catalog_service_error),
             Request::NextInPlaylist { id, after } => catalog_service
-                .next_in_playlist(&caller, &id, after)
+                .next_in_playlist(&caller, id.as_str(), after)
                 .await
                 .map(playing)
                 .map_err(catalog_service_error),
             Request::UpcomingInPlaylist { id, limit } => catalog_service
-                .upcoming_in_playlist(&caller, &id, limit)
+                .upcoming_in_playlist(&caller, id.as_str(), limit)
                 .await
                 .map(|entries| Reply::PlaylistUpcoming { entries })
                 .map_err(catalog_service_error),
@@ -215,7 +215,7 @@ impl ClientProtocol {
             } => catalog_service
                 .set_playlist_settings(
                     &caller,
-                    &id,
+                    id.as_str(),
                     spoolframe_protocol::playlists::PlaySettings {
                         shuffle,
                         repeat,
@@ -251,7 +251,7 @@ impl ClientProtocol {
                 offset,
                 limit,
             } => catalog_service
-                .share_candidates(&caller, &id, &query, offset, limit)
+                .share_candidates(&caller, id.as_str(), &query, offset, limit)
                 .await
                 .map(Reply::ShareCandidates)
                 .map_err(catalog_service_error),
@@ -297,7 +297,9 @@ impl ClientProtocol {
                     self.plays.remote_progressed(
                         &played,
                         Duration::from_millis(position_ms),
-                        connection.remote_id().to_string(),
+                        spoolframe_protocol::EndpointKey::from_bytes(
+                            *connection.remote_id().as_bytes(),
+                        ),
                         hello.device_name.clone(),
                     );
                 }
@@ -322,7 +324,9 @@ impl ClientProtocol {
                     self.plays.remote_progressed(
                         &played,
                         position,
-                        connection.remote_id().to_string(),
+                        spoolframe_protocol::EndpointKey::from_bytes(
+                            *connection.remote_id().as_bytes(),
+                        ),
                         hello.device_name.clone(),
                     );
                 }

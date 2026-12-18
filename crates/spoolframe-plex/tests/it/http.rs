@@ -427,7 +427,7 @@ async fn external_ids_take_one_request_without_children_or_markers() {
         .await
         .unwrap();
     assert!(
-        ids.iter().any(|id| id.starts_with("plex://show/")),
+        ids.iter().any(|id| id.as_str().starts_with("plex://show/")),
         "{ids:?}"
     );
     let requests = server.received_requests().await.unwrap();
@@ -698,7 +698,7 @@ async fn an_item_comes_with_its_external_ids() {
         .await
         .unwrap();
     assert!(
-        got.external_ids.contains(&"imdb://tt3148266".to_owned()),
+        got.external_ids.contains(&"imdb://tt3148266".into()),
         "{:?}",
         got.external_ids
     );
@@ -1280,7 +1280,7 @@ async fn an_item_is_found_by_its_plex_guid_in_the_sections_of_its_kind() {
         .respond_with(json("metadata-movie"))
         .mount(&server)
         .await;
-    let ids = ["imdb://tt0078748".to_owned(), guid.to_owned()];
+    let ids = ["imdb://tt0078748".into(), guid.into()];
     let found = catalog(&server)
         .find_external(MediaKind::Movie, &ids)
         .await
@@ -1301,13 +1301,13 @@ async fn an_item_no_section_has_is_not_found_by_its_guid() {
         .mount(&server)
         .await;
     let plex = catalog(&server);
-    let gone = ["plex://movie/0000000000000000000000ff".to_owned()];
+    let gone = ["plex://movie/0000000000000000000000ff".into()];
     assert_eq!(
         plex.find_external(MediaKind::Movie, &gone).await.unwrap(),
         None
     );
     // Agents' ids alone are not asked about.
-    let agents = ["imdb://tt0078748".to_owned()];
+    let agents = ["imdb://tt0078748".into()];
     let before = server.received_requests().await.unwrap().len();
     assert_eq!(
         plex.find_external(MediaKind::Movie, &agents).await.unwrap(),

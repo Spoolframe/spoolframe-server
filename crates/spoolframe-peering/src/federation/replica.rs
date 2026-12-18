@@ -19,17 +19,17 @@ use std::time::{Duration, Instant};
 
 use futures_util::{StreamExt, stream};
 use spoolframe_federation::{DialError, Dialed, Pages};
-use spoolframe_protocol::ServerId;
 use spoolframe_protocol::federation::{
-    SHARES_CHANGED_EVERY, SharedLibrary, Standing, SyncLibrary, SyncMode, SyncPage, server_name,
+    SHARES_CHANGED_EVERY, Standing, SyncLibrary, SyncMode, SyncPage, server_name,
 };
-use spoolframe_types::MediaId;
+use spoolframe_protocol::{EndpointKey, ServerId};
+use spoolframe_types::{LibraryId, MediaId};
 
 use super::exposure::WEEK_DAYS;
 use super::{Federation, peer_addr};
 use crate::store::StoreError;
-use crate::store::federation::PeerRecord;
-use crate::store::federation_cache::{CacheSynced, FileLimits, OriginLimits};
+use crate::store::federation::{PeerId, PeerRecord};
+use crate::store::federation_cache::{CacheSynced, FileLimits, OriginLimits, UnreadableLibrary};
 use crate::store::federation_tokens::DAY;
 
 /// How often the replica looks at its pairs: whether each is connected,
@@ -98,7 +98,7 @@ impl PageSource for Pages {
 #[derive(Debug, thiserror::Error)]
 pub enum ReplicaError {
     #[error("no paired server {0:?}")]
-    NoSuchPeer(String),
+    NoSuchPeer(PeerId),
     /// The other server could not be reached, or stopped answering.
     #[error(transparent)]
     Dial(#[from] DialError),
@@ -150,8 +150,8 @@ impl ReplicaError {
 /// again at the next tick.
 #[derive(Debug)]
 pub(super) struct Tended {
-    /// The key, hex.
-    pub(super) endpoint: String,
+    /// The key; `None` before the first.
+    pub(super) endpoint: Option<EndpointKey>,
     pub(super) last_sync: Option<Instant>,
     /// No dial nor sync before then: one failed, or the pair could not be
     /// reached.
@@ -163,7 +163,7 @@ impl Tended {
     /// Nothing tended yet, as of `now`: due at once.
     pub(super) fn at(now: Instant) -> Self {
         Self {
-            endpoint: String::new(),
+            endpoint: None,
             last_sync: None,
             retry_at: now,
             failures: 0,
@@ -187,7 +187,7 @@ impl Tended {
 /// end and are one sync then, so a pair that sends them without end makes
 /// this server sync it no more often than that.
 #[derive(Debug, Default)]
-pub(super) struct Notices(parking_lot::Mutex<HashMap<String, Noticed>>);
+pub(super) struct Notices(parking_lot::Mutex<HashMap<PeerId, Noticed>>);
 
 #[derive(Debug, Default)]
 struct Noticed {
@@ -199,14 +199,14 @@ struct Noticed {
 
 impl Notices {
     /// Pair `peer` sent a notice.
-    pub(super) fn noticed(&self, peer: &str) {
-        self.0.lock().entry(peer.to_owned()).or_default().waiting = true;
+    pub(super) fn noticed(&self, peer: &PeerId) {
+        self.0.lock().entry(peer.clone()).or_default().waiting = true;
     }
 
     /// Whether a notice of `peer`'s sets off a sync at `now`: one waits,
     /// and the last sync a notice set off was [`SHARES_CHANGED_EVERY`] ago
     /// or more. Taken if so.
-    fn take(&self, peer: &str, now: Instant) -> bool {
+    fn take(&self, peer: &PeerId, now: Instant) -> bool {
         let mut notices = self.0.lock();
         let Some(noticed) = notices.get_mut(peer) else {
             return false;
@@ -224,14 +224,14 @@ impl Notices {
 
     /// A sync of `peer` begins for another reason: it answers the notices
     /// that came before it, as it asks what the pair shares afresh.
-    fn answered(&self, peer: &str) {
+    fn answered(&self, peer: &PeerId) {
         if let Some(noticed) = self.0.lock().get_mut(peer) {
             noticed.waiting = false;
         }
     }
 
     /// Only the pairs `live` keeps.
-    fn retain(&self, live: impl Fn(&str) -> bool) {
+    fn retain(&self, live: impl Fn(&PeerId) -> bool) {
         self.0.lock().retain(|peer, _| live(peer));
     }
 }
@@ -240,6 +240,13 @@ fn retry_after(failures: u32) -> Duration {
     FIRST_RETRY
         .saturating_mul(1 << failures.saturating_sub(1).min(16))
         .min(MAX_RETRY)
+}
+
+/// A library a pair lists, as this build reads it.
+struct Listed {
+    id: LibraryId,
+    title: String,
+    kind: &'static str,
 }
 
 impl Federation {
@@ -384,7 +391,7 @@ impl Federation {
     /// still at it from an earlier tick is left to it.
     async fn tend_all(
         self: &Arc<Self>,
-        tended: &mut HashMap<String, Arc<tokio::sync::Mutex<Tended>>>,
+        tended: &mut HashMap<PeerId, Arc<tokio::sync::Mutex<Tended>>>,
         places: &Arc<tokio::sync::Semaphore>,
     ) {
         let peers: Vec<PeerRecord> = match self.store().federation_peers().await {
@@ -395,7 +402,7 @@ impl Federation {
             }
         };
         tended.retain(|id, _| peers.iter().any(|p| &p.id == id));
-        self.notices.retain(|id| peers.iter().any(|p| p.id == id));
+        self.notices.retain(|id| peers.iter().any(|p| &p.id == id));
         let now = self.store().clock().now();
         for peer in peers {
             let state = tended
@@ -440,17 +447,15 @@ impl Federation {
     async fn sweep_posters(&self, peer: &PeerRecord) {
         #[cfg(test)]
         self.holds.sweeping.here().await;
-        let Ok(server_id) = ServerId::parse(&peer.server_id) else {
-            return;
-        };
-        let (origin, server_id) = (server_id.as_str(), &server_id);
+        let origin = &peer.server_id;
         let Some(dialed) = self.links.pinned(peer) else {
             return;
         };
         let posters = match self.cache.missing_posters(origin, POSTER_SWEEP).await {
             Ok(posters) => posters,
             Err(e) => {
-                tracing::warn!(origin, error = %e, "cannot list the posters to fetch");
+                tracing::warn!(
+%origin, error = %e, "cannot list the posters to fetch");
                 return;
             }
         };
@@ -458,7 +463,7 @@ impl Federation {
             .map(|poster| {
                 let dialed = dialed.clone();
                 async move {
-                    let fetched = self.cache.fetch(server_id, &dialed, &poster).await;
+                    let fetched = self.cache.fetch(origin, &dialed, &poster).await;
                     (poster, fetched)
                 }
             })
@@ -472,11 +477,11 @@ impl Federation {
             // cannot answer would otherwise be asked for at every tick.
             let wait = self.cache.missed(origin, poster);
             tracing::debug!(
-                origin,
-                error = %e,
-                retry_in_secs = wait.as_secs(),
-                "a paired server's poster was not fetched"
-            );
+            %origin,
+                            error = %e,
+                            retry_in_secs = wait.as_secs(),
+                            "a paired server's poster was not fetched"
+                        );
             if matches!(e, DialError::Unavailable) {
                 return;
             }
@@ -503,9 +508,9 @@ impl Federation {
         let peer = &peer;
         let clock = self.store().clock();
         let now = clock.now();
-        if state.endpoint != peer.endpoint_id {
+        if state.endpoint != Some(peer.endpoint_id) {
             *state = Tended {
-                endpoint: peer.endpoint_id.clone(),
+                endpoint: Some(peer.endpoint_id),
                 ..Tended::at(now)
             };
         }
@@ -575,7 +580,7 @@ impl Federation {
     /// pair is read again under the lock, as the play pool's is: a key
     /// confirmed while another dial held it is the one dialled.
     pub(super) async fn connect(&self, peer: &PeerRecord) -> Result<(), ReplicaError> {
-        let _dialing = self.dialing.lock(&peer.server_id).await;
+        let _dialing = self.dialing.lock(peer.server_id.as_str()).await;
         let peer = &self.pair_now(peer).await?.ok_or(ReplicaError::Moved)?;
         if self.links.pinned(peer).is_some() {
             return Ok(());
@@ -609,7 +614,7 @@ impl Federation {
         let addr = peer_addr(self.relay_hosts, peer)
             .ok_or_else(|| DialError::Unreachable("a pair's key does not read".into()))?;
         let (dialed, info) = Dialed::connect(&attached.endpoint, addr, self.hello()).await?;
-        if info.server_id != peer.server_id {
+        if info.server_id != peer.server_id.as_str() {
             dialed.close();
             self.identity_refused(peer, &info.server_id).await;
             return Err(ReplicaError::OtherServer(info.server_id));
@@ -624,7 +629,7 @@ impl Federation {
                 );
                 // Only while the pair is the one that said so: a key
                 // confirmed, or another pairing, meanwhile keeps its cache.
-                let _syncing = self.syncing.lock(&peer.server_id).await;
+                let _syncing = self.syncing.lock(peer.server_id.as_str()).await;
                 if self.still_pinned(peer).await? {
                     self.drop_cached(&peer.server_id, None).await?;
                 }
@@ -690,7 +695,7 @@ impl Federation {
         fields(peer.server_id = %peer.server_id, outcome = tracing::field::Empty)
     )]
     async fn sync_live(&self, peer: &PeerRecord) -> Result<(), ReplicaError> {
-        let _syncing = self.syncing.lock(&peer.server_id).await;
+        let _syncing = self.syncing.lock(peer.server_id.as_str()).await;
         let began = std::time::Instant::now();
         // The pair as it is now, under the lock: what the sync goes by.
         // Gone: its unpairing closes its connection, and one made after,
@@ -728,7 +733,7 @@ impl Federation {
         peer: &PeerRecord,
         deadline: tokio::time::Instant,
     ) -> Result<(), ReplicaError> {
-        let origin = peer.server_id.as_str();
+        let origin = &peer.server_id;
         let dialed = self
             .links
             .pinned(peer)
@@ -751,24 +756,28 @@ impl Federation {
         if let Some(name) = name {
             self.renamed_itself(peer, name).await?;
         }
-        let listed: Vec<(SharedLibrary, &str)> = listed
+        let listed: Vec<Listed> = listed
             .into_iter()
             .filter_map(|l| {
-                // One this build does not know is not cached.
-                let kind = l.kind.as_str()?;
-                Some((l, kind))
+                // One this build does not know, of a kind or under an id
+                // it cannot read, is not cached.
+                Some(Listed {
+                    kind: l.kind.as_str()?,
+                    id: l.id.parse().ok()?,
+                    title: l.title,
+                })
             })
             .collect();
         let cached = self.store().cached_libraries(Some(origin)).await?;
         // A library shared since the last sync: the clients list it.
         if listed
             .iter()
-            .any(|(l, _)| !cached.iter().any(|c| c.library == l.id))
+            .any(|l| !cached.iter().any(|c| c.library == l.id))
         {
             self.links.told();
         }
         for cached in cached {
-            if !listed.iter().any(|(l, _)| l.id == cached.library) {
+            if !listed.iter().any(|l| l.id == cached.library) {
                 tracing::info!(
                     peer = %peer.endpoint_id,
                     library = %cached.library,
@@ -781,10 +790,21 @@ impl Federation {
                     .await?;
             }
         }
+        // A library an older build cached under an id this one cannot
+        // read: never listed, and dropped here as one no longer shared.
+        for gone in self.store().unreadable_cached_libraries(origin).await? {
+            tracing::warn!(
+                peer = %peer.endpoint_id,
+                library = %gone,
+                title = %gone.title,
+                "a cached library whose id is not a library id: its cache is dropped"
+            );
+            self.drop_unreadable(origin, &peer.id, &gone).await?;
+        }
         self.cache.sync_began(origin);
-        for (library, kind) in &listed {
+        for library in &listed {
             self.store()
-                .cache_library(origin, &peer.id, library, kind)
+                .cache_library(origin, &peer.id, &library.id, &library.title, library.kind)
                 .await?;
             match self
                 .sync_library(peer, &dialed, &library.id, deadline)
@@ -824,10 +844,10 @@ impl Federation {
         &self,
         peer: &PeerRecord,
         dialed: &Dialed,
-        library: &str,
+        library: &LibraryId,
         deadline: tokio::time::Instant,
     ) -> Result<(), ReplicaError> {
-        let origin = peer.server_id.as_str();
+        let origin = &peer.server_id;
         let since = self
             .store()
             .cached_library(origin, library)
@@ -835,7 +855,7 @@ impl Federation {
             .and_then(|l| l.cursor);
         let mut pages = dialed
             .sync(SyncLibrary {
-                library: library.to_owned(),
+                library: library.to_string(),
                 since,
             })
             .await?;
@@ -851,11 +871,11 @@ impl Federation {
     pub(crate) async fn cache_sync(
         &self,
         peer: &PeerRecord,
-        library: &str,
+        library: &LibraryId,
         pages: &mut impl PageSource,
         deadline: tokio::time::Instant,
     ) -> Result<(), ReplicaError> {
-        let origin = peer.server_id.as_str();
+        let origin = &peer.server_id;
         let limits = self.limits().sync;
         let store = self.store();
         store.begin_cache_sync(origin, library).await?;
@@ -915,7 +935,8 @@ impl Federation {
             Ok(whole) => whole,
             Err(e) => {
                 if let Err(e) = store.abort_cache_sync(origin, library).await {
-                    tracing::warn!(origin, library, error = %e, "cannot drop a sync's pages");
+                    tracing::warn!(
+%origin, %library, error = %e, "cannot drop a sync's pages");
                 }
                 return Err(e);
             }
@@ -925,7 +946,7 @@ impl Federation {
         match store
             .finish_cache_sync(
                 origin,
-                (&peer.id, &peer.endpoint_id),
+                (&peer.id, &peer.endpoint_id.to_string()),
                 library,
                 &cursor,
                 mode == SyncMode::Snapshot,
@@ -952,15 +973,13 @@ impl Federation {
             }
         };
         let gone = store.forget_cached_files(origin, false).await?;
-        if let Ok(origin) = ServerId::parse(origin) {
-            self.cache.delete_files(&origin, &gone).await;
-        }
+        self.cache.delete_files(origin, &gone).await;
         tracing::debug!(
-            origin,
-            library,
-            ?mode,
-            "a paired server's library is synced"
-        );
+        %origin,
+                    %library,
+                    ?mode,
+                    "a paired server's library is synced"
+                );
         Ok(())
     }
 
@@ -968,20 +987,10 @@ impl Federation {
     /// items a user here holds are kept, unavailable and without artwork.
     pub(crate) async fn drop_cached(
         &self,
-        origin: &str,
-        library: Option<&str>,
+        origin: &ServerId,
+        library: Option<&LibraryId>,
     ) -> Result<(), StoreError> {
-        let keep: HashSet<String> = self
-            .store()
-            .held_federated_ids()
-            .await?
-            .iter()
-            .filter_map(|id| id.parse::<MediaId>().ok())
-            .filter_map(|id| {
-                let (of, remote) = id.remote()?;
-                (of == origin).then(|| remote.to_string())
-            })
-            .collect();
+        let keep = self.held_of(origin).await?;
         self.store().drop_cached(origin, library, &keep).await?;
         // Its downloads here stay, no longer available (P8-07).
         self.downloads_unavailable(origin, library).await;
@@ -989,14 +998,48 @@ impl Federation {
             .store()
             .forget_cached_files(origin, library.is_none())
             .await?;
-        // A name that is no server id has no directory here.
-        if let Ok(origin) = ServerId::parse(origin) {
-            self.cache.delete_files(&origin, &gone).await;
-            if library.is_none() {
-                self.cache.delete_origin(&origin).await;
-            }
+        self.cache.delete_files(origin, &gone).await;
+        if library.is_none() {
+            self.cache.delete_origin(origin).await;
         }
         // The clients list one library fewer (P8-02).
+        self.links.told();
+        Ok(())
+    }
+
+    /// The items of `origin`'s a user here holds, by their ids there: what
+    /// a drop of its cache keeps.
+    async fn held_of(&self, origin: &ServerId) -> Result<HashSet<String>, StoreError> {
+        Ok(self
+            .store()
+            .held_federated_ids()
+            .await?
+            .iter()
+            .filter_map(|id| id.parse::<MediaId>().ok())
+            .filter_map(|id| {
+                let (of, remote) = id.remote()?;
+                (of == *origin).then(|| remote.to_string())
+            })
+            .collect())
+    }
+
+    /// [`Self::drop_cached`] and a withdrawal, for a library an older build
+    /// cached under an id this one cannot read: its items go or are kept
+    /// unavailable, and its downloads here are no longer available, as for
+    /// any library withdrawn. The origin's download sessions stay open for
+    /// the libraries it still shares.
+    async fn drop_unreadable(
+        &self,
+        origin: &ServerId,
+        peer: &PeerId,
+        gone: &UnreadableLibrary,
+    ) -> Result<(), StoreError> {
+        let keep = self.held_of(origin).await?;
+        self.store()
+            .drop_unreadable_cached(origin, peer, gone, &keep)
+            .await?;
+        let gone = self.store().forget_cached_files(origin, false).await?;
+        self.cache.delete_files(origin, &gone).await;
         self.links.told();
         Ok(())
     }
@@ -1006,36 +1049,37 @@ impl Federation {
     /// pair with `origin` was made again meanwhile: it is the new pair's
     /// then. (Its link is dropped all the same, and dialled again at the
     /// next tick.)
-    pub(crate) async fn forget_origin(&self, origin: &str) {
+    pub(crate) async fn forget_origin(&self, origin: &ServerId) {
         self.links.drop_origin(origin);
         // After the origin's sync in flight, if any: one that wrote its
         // pages after the drop would bring the rows back. A new pair's
         // sync waits on the same lock, so what is read here holds until
         // the drop is done.
-        let _syncing = self.syncing.lock(origin).await;
+        let _syncing = self.syncing.lock(origin.as_str()).await;
         if self.paired_again(origin).await {
             return;
         }
         if let Err(e) = self.drop_cached(origin, None).await {
-            tracing::error!(origin, error = %e, "cannot drop an unpaired server's cache");
+            tracing::error!(%origin, error = %e, "cannot drop an unpaired server's cache");
         }
     }
 
     /// Whether `origin` has a live pair again, after its old one was
     /// revoked: logged, and so when the store cannot say, as nothing is
     /// dropped then.
-    async fn paired_again(&self, origin: &str) -> bool {
-        match self.store().live_peer_by_server_id(origin).await {
+    async fn paired_again(&self, origin: &ServerId) -> bool {
+        match self.live_peer_by_server_id(origin).await {
             Ok(None) => false,
             Ok(Some(_)) => {
                 tracing::info!(
-                    origin,
+                    %origin,
                     "paired again before the old pair was cleaned up after: its cache stays"
                 );
                 true
             }
             Err(e) => {
-                tracing::error!(origin, error = %e, "cannot tell whether a server paired again: its cache stays");
+                tracing::error!(
+%origin, error = %e, "cannot tell whether a server paired again: its cache stays");
                 true
             }
         }
@@ -1043,20 +1087,20 @@ impl Federation {
 
     /// Sync pair `id` now, as an admin's Refresh does: dial it if it is
     /// not connected, then sync every library it shares.
-    pub async fn refresh(&self, id: &str) -> Result<(), ReplicaError> {
+    pub async fn refresh(&self, id: &PeerId) -> Result<(), ReplicaError> {
         let peer = self
             .store()
             .federation_peer(id)
             .await?
             .filter(PeerRecord::live)
-            .ok_or_else(|| ReplicaError::NoSuchPeer(id.to_owned()))?;
+            .ok_or_else(|| ReplicaError::NoSuchPeer(id.clone()))?;
         self.connect(&peer).await?;
         self.sync_live(&peer).await
     }
 
     /// Whether the paired server whose server id is `origin` is online:
     /// this server holds a connection to it.
-    pub fn online(&self, origin: &str) -> bool {
+    pub fn online(&self, origin: &ServerId) -> bool {
         self.links.online(origin)
     }
 
@@ -1076,7 +1120,7 @@ impl Federation {
 
 #[cfg(test)]
 mod tests {
-    use spoolframe_protocol::federation::{RemoteItem, RemoteKind, RemoteLibraryKind};
+    use spoolframe_protocol::federation::{RemoteItem, RemoteKind};
 
     use super::*;
     use crate::announce::ServerName;
@@ -1150,7 +1194,7 @@ mod tests {
     }
 
     /// Bob's server, paired with Alice's (ORIGIN), whose Movies it caches.
-    async fn replica(test: &str) -> (crate::store::test_helpers::TestStore, Federation, String) {
+    async fn replica(test: &str) -> (crate::store::test_helpers::TestStore, Federation, PeerId) {
         let store = test_store(test).await;
         let federation = Federation::new(
             Auth::new(store.store.clone()),
@@ -1162,8 +1206,8 @@ mod tests {
         let peer = store
             .add_peer(
                 NewPeer {
-                    server_id: ORIGIN,
-                    endpoint_id: &"0a".repeat(32),
+                    server_id: &ORIGIN.parse().unwrap(),
+                    endpoint_id: &spoolframe_protocol::EndpointKey::from_bytes([0x0a; 32]),
                     display_name: "Alice's server",
                     addrs: &[],
                     relays: &[],
@@ -1174,13 +1218,10 @@ mod tests {
             .unwrap();
         store
             .cache_library(
-                ORIGIN,
+                &ORIGIN.parse().unwrap(),
                 &peer.id,
-                &SharedLibrary {
-                    id: "plex:1".into(),
-                    title: "Movies".into(),
-                    kind: RemoteLibraryKind::Movies,
-                },
+                &"plex:1".parse::<spoolframe_types::LibraryId>().unwrap(),
+                "Movies",
                 "movies",
             )
             .await
@@ -1189,7 +1230,7 @@ mod tests {
     }
 
     async fn sync(
-        (federation, peer): (&Federation, &str),
+        (federation, peer): (&Federation, &PeerId),
         pages: Vec<SyncPage>,
         endless: bool,
         limits: SyncLimits,
@@ -1209,11 +1250,11 @@ mod tests {
             .unwrap()
             .unwrap();
         federation
-            .cache_sync(&peer, "plex:1", &mut answer, in_budget())
+            .cache_sync(&peer, &"plex:1".parse().unwrap(), &mut answer, in_budget())
             .await
     }
 
-    async fn record_of(federation: &Federation, peer: &str) -> PeerRecord {
+    async fn record_of(federation: &Federation, peer: &PeerId) -> PeerRecord {
         federation
             .store()
             .federation_peer(peer)
@@ -1229,7 +1270,13 @@ mod tests {
     async fn cached(federation: &Federation) -> u32 {
         federation
             .store()
-            .cached_page(ORIGIN, "plex:1", "movie", 0, 100)
+            .cached_page(
+                &ORIGIN.parse().unwrap(),
+                &"plex:1".parse().unwrap(),
+                "movie",
+                0,
+                100,
+            )
             .await
             .unwrap()
             .1
@@ -1261,7 +1308,7 @@ mod tests {
         store
             .add_peer(
                 NewPeer {
-                    server_id: ORIGIN,
+                    server_id: &ORIGIN.parse().unwrap(),
                     endpoint_id: &old.endpoint_id,
                     display_name: "Alice's server",
                     addrs: &[],
@@ -1271,8 +1318,15 @@ mod tests {
             )
             .await
             .unwrap();
-        federation.forget_origin(ORIGIN).await;
-        assert_eq!(store.cached_libraries(Some(ORIGIN)).await.unwrap().len(), 1);
+        federation.forget_origin(&ORIGIN.parse().unwrap()).await;
+        assert_eq!(
+            store
+                .cached_libraries(Some(&ORIGIN.parse().unwrap()))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     /// The pair goes while a sync of it is in flight: the cache is dropped
@@ -1281,7 +1335,8 @@ mod tests {
     async fn an_unpairing_waits_for_the_sync_in_flight_then_drops_it() {
         let (store, federation, peer) = replica("fed-replica-forget").await;
         let syncing = federation.syncing.lock(ORIGIN).await;
-        let forget = federation.forget_origin(ORIGIN);
+        let origin = ORIGIN.parse().unwrap();
+        let forget = federation.forget_origin(&origin);
         tokio::pin!(forget);
         assert!(
             tokio::time::timeout(Duration::from_millis(100), &mut forget)
@@ -1311,7 +1366,7 @@ mod tests {
     async fn a_sync_of_the_old_key_written_after_a_new_one_is_confirmed_is_not_kept() {
         let (store, federation, peer) = replica("fed-replica-moved").await;
         let record = store.federation_peer(&peer).await.unwrap().unwrap();
-        let new = iroh::SecretKey::from_bytes(&[12; 32]).public().to_string();
+        let new = crate::identity::endpoint_key(&iroh::SecretKey::from_bytes(&[12; 32]).public());
         store.hold_peer_key(&peer, &new).await.unwrap();
         let mut answer = Answer {
             pages: vec![page(SyncMode::Snapshot, &["1", "2"], false)].into_iter(),
@@ -1323,14 +1378,15 @@ mod tests {
             federation.confirm_key(&peer, &new, "bob").await.unwrap();
             go.send(()).unwrap();
         };
+        let library = "plex:1".parse().unwrap();
         let (synced, ()) = tokio::join!(
-            federation.cache_sync(&record, "plex:1", &mut answer, in_budget()),
+            federation.cache_sync(&record, &library, &mut answer, in_budget()),
             confirm
         );
         assert!(matches!(synced, Err(ReplicaError::Moved)), "{synced:?}");
         assert_eq!(cached(&federation).await, 0);
         let cursor = store
-            .cached_library(ORIGIN, "plex:1")
+            .cached_library(&ORIGIN.parse().unwrap(), &"plex:1".parse().unwrap())
             .await
             .unwrap()
             .unwrap()
@@ -1371,7 +1427,7 @@ mod tests {
     #[tokio::test]
     async fn an_answer_past_the_limits_is_cut_off_and_the_cache_kept() {
         let (_store, federation, peer) = replica("fed-replica-limits").await;
-        let pair = (&federation, peer.as_str());
+        let pair = (&federation, &peer);
         let whole = vec![page(SyncMode::Snapshot, &["1", "2"], false)];
         sync(
             pair,
@@ -1427,7 +1483,7 @@ mod tests {
         assert_eq!(cached(&federation).await, 2);
         let cursor = federation
             .store()
-            .cached_library(ORIGIN, "plex:1")
+            .cached_library(&ORIGIN.parse().unwrap(), &"plex:1".parse().unwrap())
             .await
             .unwrap()
             .unwrap()
@@ -1474,7 +1530,7 @@ mod tests {
         let cut = federation
             .cache_sync(
                 &record_of(&federation, &peer).await,
-                "plex:1",
+                &"plex:1".parse().unwrap(),
                 &mut slow,
                 budget,
             )
@@ -1484,7 +1540,7 @@ mod tests {
         assert_eq!(cached(&federation).await, 2);
         let cursor = federation
             .store()
-            .cached_library(ORIGIN, "plex:1")
+            .cached_library(&ORIGIN.parse().unwrap(), &"plex:1".parse().unwrap())
             .await
             .unwrap()
             .unwrap()
@@ -1524,7 +1580,7 @@ mod tests {
     #[tokio::test]
     async fn an_answer_past_its_bytes_of_metadata_is_cut_off_at_that_page() {
         let (_store, federation, peer) = replica("fed-replica-bytes").await;
-        let pair = (&federation, peer.as_str());
+        let pair = (&federation, &peer);
         let whole = vec![page(SyncMode::Snapshot, &["1", "2"], false)];
         sync(
             pair,
@@ -1550,7 +1606,7 @@ mod tests {
         let cut = federation
             .cache_sync(
                 &record_of(&federation, &peer).await,
-                "plex:1",
+                &"plex:1".parse().unwrap(),
                 &mut padded,
                 in_budget(),
             )
@@ -1569,7 +1625,7 @@ mod tests {
         assert_eq!(cached(&federation).await, 2);
         let cursor = federation
             .store()
-            .cached_library(ORIGIN, "plex:1")
+            .cached_library(&ORIGIN.parse().unwrap(), &"plex:1".parse().unwrap())
             .await
             .unwrap()
             .unwrap()
@@ -1582,7 +1638,7 @@ mod tests {
     #[tokio::test]
     async fn an_answer_past_the_origin_s_bytes_of_metadata_is_not_kept() {
         let (_store, federation, peer) = replica("fed-replica-origin-bytes").await;
-        let pair = (&federation, peer.as_str());
+        let pair = (&federation, &peer);
         let defaults = crate::federation::Limits::default().sync;
         sync(
             pair,
@@ -1622,7 +1678,7 @@ mod tests {
     #[tokio::test]
     async fn a_sync_of_many_batches_is_written_whole() {
         let (store, federation, peer) = replica("fed-replica-batches").await;
-        let pair = (&federation, peer.as_str());
+        let pair = (&federation, &peer);
         let defaults = crate::federation::Limits::default().sync;
         let keys: Vec<String> = (0..350).map(|n| format!("{n:03}")).collect();
         let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
@@ -1638,7 +1694,13 @@ mod tests {
         .await
         .unwrap();
         let (_, total) = store
-            .cached_page(ORIGIN, "plex:1", "movie", 0, 1_000)
+            .cached_page(
+                &ORIGIN.parse().unwrap(),
+                &"plex:1".parse().unwrap(),
+                "movie",
+                0,
+                1_000,
+            )
             .await
             .unwrap();
         assert_eq!(total, 350);
@@ -1658,7 +1720,13 @@ mod tests {
             .collect();
         sync(pair, vec![changed], false, defaults).await.unwrap();
         let (items, total) = store
-            .cached_page(ORIGIN, "plex:1", "movie", 0, 1_000)
+            .cached_page(
+                &ORIGIN.parse().unwrap(),
+                &"plex:1".parse().unwrap(),
+                "movie",
+                0,
+                1_000,
+            )
             .await
             .unwrap();
         assert_eq!(total, 300);
@@ -1675,7 +1743,7 @@ mod tests {
     #[tokio::test]
     async fn a_300k_item_library_syncs_once_the_limits_are_raised() {
         let (_store, federation, peer) = replica("fed-replica-300k").await;
-        let pair = (&federation, peer.as_str());
+        let pair = (&federation, &peer);
         let keys: Vec<String> = (0..300_000).map(|i| i.to_string()).collect();
         let pages = || {
             let chunks: Vec<&[String]> = keys.chunks(1_000).collect();
@@ -1724,29 +1792,30 @@ mod tests {
     #[test]
     fn a_pair_s_notices_are_one_sync_per_interval_at_most() {
         let notices = Notices::default();
+        let (a, b) = (PeerId::from("a".to_owned()), PeerId::from("b".to_owned()));
         let start = Instant::now();
-        assert!(!notices.take("a", start), "none came");
-        notices.noticed("a");
-        assert!(notices.take("a", start));
-        assert!(!notices.take("a", start), "taken");
+        assert!(!notices.take(&a, start), "none came");
+        notices.noticed(&a);
+        assert!(notices.take(&a, start));
+        assert!(!notices.take(&a, start), "taken");
         for _ in 0..3 {
-            notices.noticed("a");
+            notices.noticed(&a);
         }
-        notices.noticed("b");
-        assert!(notices.take("b", start));
+        notices.noticed(&b);
+        assert!(notices.take(&b, start));
         let soon = start + SHARES_CHANGED_EVERY - Duration::from_secs(1);
-        assert!(!notices.take("a", soon));
+        assert!(!notices.take(&a, soon));
         let then = start + SHARES_CHANGED_EVERY;
-        assert!(notices.take("a", then));
+        assert!(notices.take(&a, then));
         assert!(
-            !notices.take("a", then + SHARES_CHANGED_EVERY),
+            !notices.take(&a, then + SHARES_CHANGED_EVERY),
             "the three were one"
         );
-        notices.noticed("a");
-        notices.answered("a");
-        assert!(!notices.take("a", then + SHARES_CHANGED_EVERY));
-        notices.retain(|peer| peer == "b");
-        notices.noticed("b");
-        assert!(!notices.take("b", start + Duration::from_secs(1)));
+        notices.noticed(&a);
+        notices.answered(&a);
+        assert!(!notices.take(&a, then + SHARES_CHANGED_EVERY));
+        notices.retain(|peer| *peer == b);
+        notices.noticed(&b);
+        assert!(!notices.take(&b, start + Duration::from_secs(1)));
     }
 }

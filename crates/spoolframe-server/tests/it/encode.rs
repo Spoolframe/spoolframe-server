@@ -87,7 +87,7 @@ fn ffmpeg_for(handle: &PlaybackHandle) -> Vec<u32> {
         .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
         .filter(|pid| {
             std::fs::read(format!("/proc/{pid}/cmdline"))
-                .is_ok_and(|cmd| String::from_utf8_lossy(&cmd).contains(&handle.0))
+                .is_ok_and(|cmd| String::from_utf8_lossy(&cmd).contains(handle.as_str()))
         })
         .collect()
 }
@@ -400,7 +400,9 @@ async fn a_revoked_session_s_hls_playback_ends_at_once() {
     .await;
     server
         .store
-        .revoke_session(&spoolframe_server::auth::SessionToken(session.0.clone()).hash())
+        .revoke_session(
+            &spoolframe_server::auth::SessionToken::from(session.expose().to_owned()).hash(),
+        )
         .await
         .unwrap();
     // At once, not at the next recheck: well within playback::RECHECK
@@ -1927,7 +1929,7 @@ async fn an_ended_playback_s_encode_stops_while_a_read_holds_it() {
     })
     .await;
     let playbacks = &server.debug.playbacks;
-    let endpoint = tv.endpoint.id().to_string();
+    let endpoint = spoolframe_protocol::EndpointKey::from_bytes(*tv.endpoint.id().as_bytes());
     let reading = playbacks
         .use_handle(
             &handle,

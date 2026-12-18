@@ -159,7 +159,7 @@ async fn the_sdk_saves_a_static_address_as_advertised() {
         capabilities: mkv_capabilities(),
     };
     let client = support::sdk_client(storage, device).await.unwrap();
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     client.add_address(&id, vec![first]).unwrap();
     client.connect(&id).await.unwrap();
     client.pin(&id, true).await.unwrap();

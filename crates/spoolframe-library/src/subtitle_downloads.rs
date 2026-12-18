@@ -46,12 +46,14 @@ use spoolframe_types::{
     SubtitleSourceState, SubtitleSourceStatus,
 };
 
-use crate::principal::Actor;
-use crate::store::subtitle_downloads::{DAY_SECS, DownloadRow};
+use crate::principal::{Actor, Principal};
+use crate::store::ids::SubtitleFileId;
+use crate::store::subtitle_downloads::{DAY_SECS, DownloadRow, Downloader};
 use crate::store::{Store, StoreError};
 use crate::subtitle_site::{SiteError, Source};
 use crate::subtitle_sync::{SubtitleTimings, TrackRef};
 use crate::{opensubtitles, subdl};
+use spoolframe_protocol::{ServerId, SubtitleDownloadId};
 
 /// How long a search is kept per site, item and language.
 pub const SEARCH_LIFE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -119,7 +121,7 @@ struct Site {
     /// so it may have spent the download, and nothing says so. Kept a day,
     /// or until the site next says what the account has left, which counts
     /// them; counted as spent by pairs' downloads.
-    uncertain: Mutex<Vec<(i64, String)>>,
+    uncertain: Mutex<Vec<(i64, Downloader)>>,
 }
 
 /// A site account's downloads, as the site counts them: every app's that
@@ -198,7 +200,7 @@ impl Site {
 
     /// How many downloads asked of it in the day to `now` are uncertain:
     /// everyone's, and `key`'s.
-    fn uncertain(&self, key: &str, now: i64) -> (usize, usize) {
+    fn uncertain(&self, key: &Downloader, now: i64) -> (usize, usize) {
         let mut uncertain = self.uncertain.lock();
         uncertain.retain(|(t, _)| now - t < DAY_SECS);
         let mine = uncertain.iter().filter(|(_, by)| by == key).count();
@@ -282,7 +284,7 @@ pub struct Asker {
 #[derive(Debug, Clone)]
 pub struct PairAsker {
     /// The pair's server id.
-    pub server_id: String,
+    pub server_id: ServerId,
     /// What the pair is called here: shown as who downloaded.
     pub name: String,
     /// The user's subtitle choices on their own server: what results are
@@ -295,9 +297,6 @@ pub struct PairAsker {
 /// unless the admin says none (0). Not the limit per user's default, which
 /// is none.
 pub const DEFAULT_DAILY_LIMIT_PER_PEER: u32 = 40;
-
-/// What a pair's downloads are kept under, in place of a principal.
-const PAIR_KEY: &str = "pair:";
 
 /// What a pair's download of a result kept already is logged as from: no
 /// site's, as no site was asked.
@@ -352,19 +351,19 @@ fn kept_for_own_users(
 struct Asking<'a> {
     site: &'a Site,
     at: i64,
-    by: String,
+    by: Downloader,
     answered: bool,
 }
 
 impl<'a> Asking<'a> {
-    fn new(site: &'a Site, by: &str, now: i64) -> Self {
+    fn new(site: &'a Site, by: &Downloader, now: i64) -> Self {
         let mut uncertain = site.uncertain.lock();
         uncertain.retain(|(t, _)| now - t < DAY_SECS);
-        uncertain.push((now, by.to_owned()));
+        uncertain.push((now, by.clone()));
         Self {
             site,
             at: now,
-            by: by.to_owned(),
+            by: by.clone(),
             answered: false,
         }
     }
@@ -386,7 +385,7 @@ impl<'a> Asking<'a> {
 /// one an [`Asking`] from when it goes out until the site answers it.
 struct Asks<'a> {
     site: &'a Site,
-    by: &'a str,
+    by: &'a Downloader,
     store: &'a Store,
     asking: Option<Asking<'a>>,
 }
@@ -415,16 +414,15 @@ impl Drop for Asking<'_> {
 
 impl PairAsker {
     /// What its downloads are counted and recorded under.
-    pub fn key(&self) -> String {
-        format!("{PAIR_KEY}{}", self.server_id)
+    pub fn key(&self) -> Downloader {
+        Downloader::Pair(self.server_id.clone())
     }
 }
 
 /// Who a download is made by, as it is counted and recorded.
 #[derive(Debug, Clone)]
 struct By {
-    /// A principal, or a pair's key.
-    key: String,
+    key: Downloader,
     name: String,
     admin: bool,
     /// A pair's: held to the limit per pair.
@@ -434,7 +432,7 @@ struct By {
 impl By {
     fn of(who: &Asker) -> Self {
         Self {
-            key: who.actor.principal.to_string(),
+            key: Downloader::User(who.actor.principal),
             name: who.name.clone(),
             admin: who.actor.admin,
             pair: false,
@@ -452,9 +450,9 @@ impl By {
 
     /// A user here, by `principal`, downloading a paired server's item
     /// there (P8-07): held to this server's limit per user.
-    fn elsewhere(principal: &str, name: &str) -> Self {
+    fn elsewhere(principal: Principal, name: &str) -> Self {
         Self {
-            key: principal.to_owned(),
+            key: Downloader::User(principal),
             name: name.to_owned(),
             admin: false,
             pair: false,
@@ -727,14 +725,14 @@ pub struct SubtitleDownloads {
     /// Downloads a start held, their file gone ([`Self::hold_lost`]): not
     /// given as tracks until their file is seen again
     /// ([`Self::give_back`]).
-    held: Mutex<HashSet<String>>,
+    held: Mutex<HashSet<SubtitleDownloadId>>,
     /// The downloads a site spent that are not kept as rows yet, by
     /// downloader: counted against its day as the rows are.
     spent: Arc<Spent>,
     /// Each pair's searches that reached a site in the last day, by its
     /// key, as Unix seconds (G8-03). Held here, not in the store: a
     /// restart forgets them, as it forgets the kept searches.
-    pair_searches: Mutex<HashMap<String, Vec<i64>>>,
+    pair_searches: Mutex<HashMap<Downloader, Vec<i64>>>,
     /// Where a test holds a download's keeping.
     #[cfg(any(test, feature = "test-support"))]
     pub holds: Arc<KeepHolds>,
@@ -760,24 +758,21 @@ pub struct KeepHolds {
 /// written, which counts it from then on, or for a day. Held here, not in
 /// the store: a restart forgets them, as it forgets the pairs' searches.
 #[derive(Debug, Default)]
-struct Spent(Mutex<HashMap<String, Vec<(i64, String)>>>);
+struct Spent(Mutex<HashMap<Downloader, Vec<(i64, SubtitleDownloadId)>>>);
 
 impl Spent {
     /// `key`'s download, to be kept as row `id`, spent at the site at `at`.
-    fn add(&self, key: &str, id: &str, at: i64) {
+    fn add(&self, key: &Downloader, id: &SubtitleDownloadId, at: i64) {
         let mut spent = self.0.lock();
         spent.retain(|_, of| {
             of.retain(|(t, _)| at - t < DAY_SECS);
             !of.is_empty()
         });
-        spent
-            .entry(key.to_owned())
-            .or_default()
-            .push((at, id.to_owned()));
+        spent.entry(key.clone()).or_default().push((at, id.clone()));
     }
 
     /// `key`'s download `id` is kept: its row counts it.
-    fn kept(&self, key: &str, id: &str) {
+    fn kept(&self, key: &Downloader, id: &SubtitleDownloadId) {
         let mut spent = self.0.lock();
         if let Some(of) = spent.get_mut(key) {
             of.retain(|(_, kept)| kept != id);
@@ -788,7 +783,7 @@ impl Spent {
     }
 
     /// When each of `key`'s spent in the day to `now` was.
-    fn of(&self, key: &str, now: i64) -> Vec<i64> {
+    fn of(&self, key: &Downloader, now: i64) -> Vec<i64> {
         self.0
             .lock()
             .get(key)
@@ -797,7 +792,7 @@ impl Spent {
 
     /// How many each downloader spent in the day to `now`, as [`Spent::of`]
     /// counts them: what the admin's usage adds to the rows.
-    fn counts(&self, now: i64) -> Vec<(String, usize)> {
+    fn counts(&self, now: i64) -> Vec<(Downloader, usize)> {
         self.0
             .lock()
             .iter()
@@ -808,7 +803,7 @@ impl Spent {
 }
 
 /// When each of `of` spent in the day to `now` was.
-fn in_the_day(of: &[(i64, String)], now: i64) -> impl Iterator<Item = i64> + '_ {
+fn in_the_day(of: &[(i64, SubtitleDownloadId)], now: i64) -> impl Iterator<Item = i64> + '_ {
     of.iter()
         .map(|(t, _)| *t)
         .filter(move |t| now - t < DAY_SECS)
@@ -829,7 +824,7 @@ struct Finishing {
     media: PathBuf,
     row: DownloadRow,
     /// The row this one replaces: the same result, its file lost.
-    replacing: Option<String>,
+    replacing: Option<SubtitleDownloadId>,
     bytes: Vec<u8>,
     limit: crate::keyed_locks::Guard,
     /// The site's one download at a time ([`Site::downloading`]): a
@@ -886,7 +881,7 @@ async fn finish(finishing: Finishing) -> Result<(), DownloadError> {
         #[cfg(any(test, feature = "test-support"))]
         holds.recording.wait().await;
         of_file = store
-            .replace_subtitle_download(&row, replacing.as_deref())
+            .replace_subtitle_download(&row, replacing.as_ref())
             .await?;
         #[cfg(any(test, feature = "test-support"))]
         holds.recorded.wait().await;
@@ -1342,7 +1337,7 @@ impl SubtitleDownloads {
         id: &MediaId,
         language: Option<&str>,
         wanted: &SubtitlePreferences,
-        pair: Option<(&str, u32)>,
+        pair: Option<(&Downloader, u32)>,
     ) -> Result<SubtitleSearch, DownloadError> {
         let asked = language.map(language_code).transpose()?;
         self.check_visible(id).await?;
@@ -1446,27 +1441,26 @@ impl SubtitleDownloads {
                 offer.hash_match = false;
             }
         }
-        let rejected: HashSet<(String, String)> = self
+        let rejected: HashSet<(String, SubtitleFileId)> = self
             .store
-            .subtitle_rejections(&id.to_string())
+            .subtitle_rejections(id)
             .await?
             .into_iter()
             .collect();
         // A held row, its file gone, is not downloaded: offered again, so
         // downloading it replaces the row (`download_by`).
-        let (kept, _held) = with_files(
-            &self.dir,
-            self.store.subtitle_downloads(&id.to_string()).await?,
-        )
-        .await;
+        let (kept, _held) = with_files(&self.dir, self.store.subtitle_downloads(id).await?).await;
         // Shown as downloaded only once it is a track again.
         self.give_back(&kept).await?;
-        let downloaded: HashSet<(String, String)> =
+        let downloaded: HashSet<(String, SubtitleFileId)> =
             kept.into_iter().map(|r| (r.source, r.file_id)).collect();
         let mut results: Vec<SubtitleResult> = offers
             .iter()
             .map(|offer| {
-                let key = (offer.source.id().to_owned(), offer.site_id.clone());
+                let key = (
+                    offer.source.id().to_owned(),
+                    SubtitleFileId::from(offer.site_id.as_str()),
+                );
                 result(offer, rejected.contains(&key), downloaded.contains(&key))
             })
             .collect();
@@ -1489,14 +1483,14 @@ impl SubtitleDownloads {
     /// Count a search of pair `key`'s that asks a site, under its day's
     /// `budget` (0 for none): refused past it, as its downloads are past
     /// their limit (G8-03). Every pair's searches older than a day go.
-    fn count_pair_search(&self, key: &str, budget: u32) -> Result<(), DownloadError> {
+    fn count_pair_search(&self, key: &Downloader, budget: u32) -> Result<(), DownloadError> {
         let now = self.store.now();
         let mut searches = self.pair_searches.lock();
         searches.retain(|_, at| {
             at.retain(|t| now - t < DAY_SECS);
             !at.is_empty()
         });
-        let at = searches.entry(key.to_owned()).or_default();
+        let at = searches.entry(key.clone()).or_default();
         if budget > 0 && at.len() >= budget as usize {
             return Err(DownloadError::QuotaExhausted {
                 whose: QuotaOf::User,
@@ -1762,13 +1756,13 @@ impl SubtitleDownloads {
         self.check_visible(id).await?;
         // The downloader's limit, held from its check to its count; then
         // the site's, one download at a time.
-        let held_limit = self.limits.lock(&who.key).await;
+        let held_limit = self.limits.lock(&who.key.to_string()).await;
         let one = site.downloading.clone().lock_owned().await;
         let principal = who.key.clone();
         let limit = who.limit(&live);
         let kept = self
             .store
-            .subtitle_download_of(&id.to_string(), source.id(), site_id)
+            .subtitle_download_of(id, source.id(), &SubtitleFileId::from(site_id))
             .await?;
         // Kept, but its file gone (a backup restored without the files,
         // whose rows a start held): downloaded again below, as a new one,
@@ -1826,7 +1820,7 @@ impl SubtitleDownloads {
         // the same name, which the row still names, so nothing is lost or
         // swept. Its timing stays too: the file is the same result's.
         let download_id = lost.as_ref().map_or_else(
-            || uuid::Uuid::new_v4().simple().to_string(),
+            || SubtitleDownloadId::from(uuid::Uuid::new_v4().simple().to_string()),
             |r| r.id.clone(),
         );
         let (got, account_remaining) = match &site.client {
@@ -1919,16 +1913,16 @@ impl SubtitleDownloads {
         let hash_match = hash_match && still_hashed(&offer, &media).await;
         let row = DownloadRow {
             id: download_id,
-            media_id: id.to_string(),
+            media_id: id.clone(),
             media_path: media.display().to_string(),
             source: source.id().into(),
-            file_id: offer.site_id.clone(),
+            file_id: SubtitleFileId::from(offer.site_id.as_str()),
             language: offer.language.clone(),
             release: offer.release.chars().take(300).collect(),
             format: kept.extension().into(),
             hearing_impaired: offer.hearing_impaired,
             forced: offer.forced,
-            origin: origin_text(offer.origin).into(),
+            origin: offer.origin,
             hash_match,
             downloaded_by: principal.clone(),
             downloaded_name: who.name.clone(),
@@ -1999,9 +1993,13 @@ impl SubtitleDownloads {
     /// paired server is asked, until the download is counted
     /// ([`Elsewhere::downloaded`]) or the hold dropped. This server needs
     /// no site of its own for it: the pair's are asked.
-    pub async fn elsewhere(&self, principal: &str, name: &str) -> Result<Elsewhere, DownloadError> {
+    pub async fn elsewhere(
+        &self,
+        principal: Principal,
+        name: &str,
+    ) -> Result<Elsewhere, DownloadError> {
         let who = By::elsewhere(principal, name);
-        let held = self.limits.lock(principal).await;
+        let held = self.limits.lock(&who.key.to_string()).await;
         let limit = who.limit(&self.live.lock());
         let used = self.check_may_download(&who, limit).await?;
         Ok(Elsewhere {
@@ -2037,21 +2035,19 @@ impl SubtitleDownloads {
         // In the order each first downloaded, for a stable sort below.
         let mut users: Vec<UserUsage> = Vec::new();
         let mut pairs: Vec<PairUsage> = Vec::new();
-        let mut user_at: HashMap<&str, usize> = HashMap::new();
-        let mut pair_at: HashMap<&str, usize> = HashMap::new();
+        let mut user_at: HashMap<&Principal, usize> = HashMap::new();
+        let mut pair_at: HashMap<&ServerId, usize> = HashMap::new();
         // Each kept download, by who and their name then; then each
         // downloader's spent ones, which have no name.
-        let kept = log
-            .iter()
-            .map(|l| (l.principal.as_str(), l.name.as_str(), 1));
-        let spent = spent.iter().map(|(key, n)| (key.as_str(), "", count(*n)));
-        for (principal, logged_name, n) in kept.chain(spent) {
+        let kept = log.iter().map(|l| (&l.principal, l.name.as_str(), 1));
+        let spent = spent.iter().map(|(key, n)| (key, "", count(*n)));
+        for (downloader, logged_name, n) in kept.chain(spent) {
             // A pair's users' downloads are one row, the pair's (P8-07).
-            let (downloads, name) = match principal.strip_prefix(PAIR_KEY) {
-                Some(server_id) => {
+            let (downloads, name) = match downloader {
+                Downloader::Pair(server_id) => {
                     let at = *pair_at.entry(server_id).or_insert_with(|| {
                         pairs.push(PairUsage {
-                            server_id: server_id.to_owned(),
+                            server_id: server_id.to_string(),
                             name: String::new(),
                             downloads: 0,
                             remaining: None,
@@ -2061,10 +2057,10 @@ impl SubtitleDownloads {
                     let pair = &mut pairs[at];
                     (&mut pair.downloads, &mut pair.name)
                 }
-                None => {
+                Downloader::User(principal) => {
                     let at = *user_at.entry(principal).or_insert_with(|| {
                         users.push(UserUsage {
-                            principal: principal.to_owned(),
+                            principal: principal.to_string(),
                             name: String::new(),
                             downloads: 0,
                             remaining: None,
@@ -2102,7 +2098,11 @@ impl SubtitleDownloads {
 
     /// The downloads `principal` has left today, under a limit of `limit`.
     /// [`remaining`] where the count is known.
-    async fn user_remaining(&self, principal: &str, limit: u32) -> Result<Option<u32>, StoreError> {
+    async fn user_remaining(
+        &self,
+        principal: &Downloader,
+        limit: u32,
+    ) -> Result<Option<u32>, StoreError> {
         if limit == 0 {
             return Ok(None);
         }
@@ -2112,7 +2112,7 @@ impl SubtitleDownloads {
 
     /// When each of `key`'s downloads of the day was: those kept, and
     /// those the site spent that are not kept ([`Spent`]), oldest first.
-    async fn today(&self, key: &str) -> Result<Vec<i64>, StoreError> {
+    async fn today(&self, key: &Downloader) -> Result<Vec<i64>, StoreError> {
         let mut today = self.store.subtitle_downloads_today(key).await?;
         today.extend(self.spent.of(key, self.store.now()));
         today.sort_unstable();
@@ -2150,7 +2150,7 @@ impl SubtitleDownloads {
         descriptor: &MediaDescriptor,
         actor: &Actor,
     ) -> Result<Vec<Option<SubtitleDownload>>, StoreError> {
-        let rows = self.store.subtitle_downloads(&id.to_string()).await?;
+        let rows = self.store.subtitle_downloads(id).await?;
         let by_file: HashMap<PathBuf, &DownloadRow> =
             rows.iter().map(|r| (file_of(&self.dir, r), r)).collect();
         Ok(descriptor
@@ -2168,10 +2168,10 @@ impl SubtitleDownloads {
     pub async fn remove(
         &self,
         id: &MediaId,
-        download: &str,
+        download: &SubtitleDownloadId,
         actor: &Actor,
     ) -> Result<(), DownloadError> {
-        self.remove_by(id, download, &actor.principal.to_string(), actor.admin)
+        self.remove_by(id, download, &actor.principal.into(), actor.admin)
             .await
     }
 
@@ -2180,7 +2180,7 @@ impl SubtitleDownloads {
     pub async fn remove_for_pair(
         &self,
         id: &MediaId,
-        download: &str,
+        download: &SubtitleDownloadId,
         who: &PairAsker,
     ) -> Result<(), DownloadError> {
         self.remove_by(id, download, &who.key(), false).await
@@ -2191,13 +2191,13 @@ impl SubtitleDownloads {
     async fn remove_by(
         &self,
         id: &MediaId,
-        download: &str,
-        principal: &str,
+        download: &SubtitleDownloadId,
+        principal: &Downloader,
         admin: bool,
     ) -> Result<(), DownloadError> {
         self.check_removable(id).await?;
-        let rows = self.store.subtitle_downloads(&id.to_string()).await?;
-        let Some(row) = rows.into_iter().find(|r| r.id == download) else {
+        let rows = self.store.subtitle_downloads(id).await?;
+        let Some(row) = rows.into_iter().find(|r| r.id == *download) else {
             return Ok(());
         };
         let principal = principal.to_owned();
@@ -2336,33 +2336,21 @@ fn subdl_query(
 
 /// `row` on the wire, for `actor`.
 fn wire(row: &DownloadRow, actor: &Actor) -> SubtitleDownload {
-    wire_for(row, actor.admin, &actor.principal.to_string())
+    wire_for(row, actor.admin, &actor.principal.into())
 }
 
 /// `row` on the wire, for `key` (a principal, or a pair's), an admin or
 /// not.
-fn wire_for(row: &DownloadRow, admin: bool, key: &str) -> SubtitleDownload {
+fn wire_for(row: &DownloadRow, admin: bool, key: &Downloader) -> SubtitleDownload {
     SubtitleDownload {
-        id: row.id.clone(),
+        id: row.id.to_string(),
         source: row.source.clone(),
         release: row.release.clone(),
         by: row.downloaded_name.clone(),
         at: row.downloaded_at,
         hash_match: row.hash_match,
-        origin: match row.origin.as_str() {
-            "machine_translated" => SubtitleOrigin::MachineTranslated,
-            "ai" => SubtitleOrigin::Ai,
-            _ => SubtitleOrigin::Human,
-        },
-        can_remove: admin || row.downloaded_by == key,
-    }
-}
-
-fn origin_text(origin: SubtitleOrigin) -> &'static str {
-    match origin {
-        SubtitleOrigin::MachineTranslated => "machine_translated",
-        SubtitleOrigin::Ai => "ai",
-        SubtitleOrigin::Human => "human",
+        origin: row.origin,
+        can_remove: admin || row.downloaded_by == *key,
     }
 }
 
@@ -2461,10 +2449,10 @@ fn file_format(name: &str) -> Option<&'static str> {
 
 /// The IMDb and TMDB ids among an item's `external_ids` (`imdb://tt…`,
 /// `tmdb://…`), as numbers.
-fn site_ids(external_ids: &[String]) -> (Option<u64>, Option<u64>) {
+fn site_ids(external_ids: &[spoolframe_types::ExternalId]) -> (Option<u64>, Option<u64>) {
     let number = |prefix: &str| {
         external_ids.iter().find_map(|id| {
-            let rest = id.strip_prefix(prefix)?;
+            let rest = id.as_str().strip_prefix(prefix)?;
             let digits = rest.strip_prefix("tt").unwrap_or(rest);
             digits.parse::<u64>().ok().filter(|n| *n > 0)
         })

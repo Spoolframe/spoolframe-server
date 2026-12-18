@@ -107,7 +107,7 @@ async fn audio_is_queued_for_the_manager_and_a_subtitle_fetched_in_the_call() {
     let dir = TestDir::new("spoolframe-sdk-download-addons").await;
     let storage = Arc::new(MemoryStorage::default());
     let client = phone(&server, &storage, &dir).await;
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     let session = client.sign_in(&id, "alice", PASSWORD, false).await.unwrap();
     let key = downloaded(&client, &session, 1).await.key;
     let downloads = client.downloads();
@@ -234,7 +234,7 @@ async fn an_audio_add_on_cut_off_goes_on_from_what_arrived() {
     let dir = TestDir::new("spoolframe-sdk-download-addons-resume").await;
     let storage = Arc::new(MemoryStorage::default());
     let first = phone(&server, &storage, &dir).await;
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     let session = first.sign_in(&id, "alice", PASSWORD, false).await.unwrap();
     let film = downloaded(&first, &session, 0).await;
     let film_bytes = film.size.expect("a done download's size");
@@ -294,7 +294,7 @@ async fn an_audio_add_on_the_server_failed_is_prepared_anew_when_added_again() {
     let dir = TestDir::new("spoolframe-sdk-download-addons-retry").await;
     let storage = Arc::new(MemoryStorage::default());
     let client = phone(&server, &storage, &dir).await;
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     let session = client.sign_in(&id, "alice", PASSWORD, false).await.unwrap();
     let key = downloaded(&client, &session, 1).await.key;
     let downloads = client.downloads();
@@ -440,7 +440,7 @@ async fn a_paused_download_whose_server_file_expired_is_prepared_anew_on_resume(
     let dir = TestDir::new("spoolframe-sdk-download-resume-expired").await;
     let storage = Arc::new(MemoryStorage::default());
     let client = phone(&server, &storage, &dir).await;
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     let session = client.sign_in(&id, "alice", PASSWORD, false).await.unwrap();
     let key = transferring(&client, &session).await;
     let downloads = client.downloads();
@@ -487,7 +487,7 @@ async fn a_server_failure_with_no_one_asking_stays_failed_until_retry() {
     let dir = TestDir::new("spoolframe-sdk-download-retry-expired").await;
     let storage = Arc::new(MemoryStorage::default());
     let first = phone(&server, &storage, &dir).await;
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     let session = first.sign_in(&id, "alice", PASSWORD, false).await.unwrap();
     let key = transferring(&first, &session).await;
     first.downloads().pause(&key).await.unwrap();
@@ -530,7 +530,7 @@ async fn a_download_whose_server_file_went_mid_transfer_is_prepared_anew() {
     let dir = TestDir::new("spoolframe-sdk-download-vanished").await;
     let storage = Arc::new(MemoryStorage::default());
     let first = phone(&server, &storage, &dir).await;
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     let session = first.sign_in(&id, "alice", PASSWORD, false).await.unwrap();
     let mut events = first.download_events();
     let key = first

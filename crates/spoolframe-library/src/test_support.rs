@@ -79,7 +79,7 @@ pub struct FakeCatalog {
     artwork_asks: std::sync::atomic::AtomicUsize,
     /// Agents' ids an item has besides its `test://` one (PX-02:
     /// `imdb://tt…`).
-    more_ids: Mutex<HashMap<MediaId, Vec<String>>>,
+    more_ids: Mutex<HashMap<MediaId, Vec<spoolframe_types::ExternalId>>>,
     /// Top-level items Movies lists after its film ([`FakeCatalog::list_too`]).
     listed_too: Mutex<Vec<Item>>,
     /// What a listing says of an item beyond its default facts
@@ -152,7 +152,7 @@ impl Gate {
 #[derive(Debug, Clone)]
 pub enum OldKey {
     /// Another item of the same kind, with these external ids.
-    AnotherItem(Vec<String>),
+    AnotherItem(Vec<spoolframe_types::ExternalId>),
     /// An item of another kind: `PlexCatalog` cannot read it as `item`,
     /// and has no `external_ids` for it.
     AnotherKind,
@@ -235,10 +235,10 @@ impl FakeCatalog {
     pub fn give_ids(&self, id: &MediaId, ids: &[&str]) {
         self.more_ids
             .lock()
-            .insert(id.clone(), ids.iter().map(|s| (*s).to_owned()).collect());
+            .insert(id.clone(), ids.iter().map(|s| (*s).into()).collect());
     }
 
-    fn ids_of(&self, item: &Item) -> Vec<String> {
+    fn ids_of(&self, item: &Item) -> Vec<spoolframe_types::ExternalId> {
         let mut ids = external_ids(item);
         if let Some(more) = self.more_ids.lock().get(item.id()) {
             ids.extend(more.iter().cloned());
@@ -352,7 +352,7 @@ impl FakeCatalog {
         // A paired server's copy ([`FED_ORIGIN`]) of an item of the tree,
         // as the composite's cache would serve it (P8-03).
         if let Some((origin, remote)) = id.remote() {
-            if origin != FED_ORIGIN || self.removed.lock().contains(id) {
+            if origin.as_str() != FED_ORIGIN || self.removed.lock().contains(id) {
                 return None;
             }
             return self
@@ -455,7 +455,7 @@ impl FakeCatalog {
 
 /// The external ids of an item of the fake's tree; a paired server's
 /// copy has its own's.
-fn external_ids(item: &Item) -> Vec<String> {
+fn external_ids(item: &Item) -> Vec<spoolframe_types::ExternalId> {
     let first = movie();
     let of = if item.id() == second_copy().id() {
         &first
@@ -466,7 +466,7 @@ fn external_ids(item: &Item) -> Vec<String> {
         Some((_, remote)) => remote.key().to_owned(),
         None => of.id().key().to_owned(),
     };
-    vec![format!("test://{key}")]
+    vec![format!("test://{key}").into()]
 }
 
 /// The paired server whose copies of the tree's items the fake serves
@@ -478,7 +478,7 @@ pub const FED_ORIGIN: &str = "aaaaaaaaaaaaaaaa";
 pub fn fed_copy() -> Item {
     with_id(
         movie(),
-        &MediaId::federated(FED_ORIGIN, movie().id()).unwrap(),
+        &MediaId::federated(&FED_ORIGIN.parse().unwrap(), movie().id()),
     )
 }
 
@@ -874,7 +874,7 @@ impl Catalog for FakeCatalog {
     async fn details(
         &self,
         id: &MediaId,
-    ) -> Result<(Vec<String>, spoolframe_catalog::Facts), CatalogError> {
+    ) -> Result<(Vec<spoolframe_types::ExternalId>, spoolframe_catalog::Facts), CatalogError> {
         self.called("details", id);
         if self.old_key(id).is_some() {
             return Ok((
@@ -896,7 +896,10 @@ impl Catalog for FakeCatalog {
         Ok((self.ids_of(&item), facts))
     }
 
-    async fn external_ids(&self, id: &MediaId) -> Result<Vec<String>, CatalogError> {
+    async fn external_ids(
+        &self,
+        id: &MediaId,
+    ) -> Result<Vec<spoolframe_types::ExternalId>, CatalogError> {
         self.called("external_ids", id);
         match self.old_key(id) {
             Some(OldKey::AnotherItem(external_ids)) => return Ok(external_ids),
@@ -937,7 +940,7 @@ impl Catalog for FakeCatalog {
     async fn find_external(
         &self,
         kind: MediaKind,
-        ids: &[String],
+        ids: &[spoolframe_types::ExternalId],
     ) -> Result<Option<MediaId>, CatalogError> {
         let rekeyed = self.rekeyed.lock().clone();
         for (item, _) in tree() {

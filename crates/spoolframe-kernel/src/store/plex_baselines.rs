@@ -9,6 +9,9 @@
 
 use std::collections::HashMap;
 
+use spoolframe_types::{ExternalId, MediaId};
+
+use super::ids::PlexServerId;
 use super::users::LocalUserId;
 use super::{Store, StoreError};
 
@@ -120,7 +123,7 @@ impl Store {
     pub async fn plex_sync_baseline(
         &self,
         user: LocalUserId,
-        server: &str,
+        server: &PlexServerId,
         generation: i64,
     ) -> Result<Option<PlexBaseline>, StoreError> {
         // One snapshot: a relink between the two reads cannot give a
@@ -158,7 +161,7 @@ impl Store {
     pub async fn replace_plex_sync_baseline(
         &self,
         user: LocalUserId,
-        server: &str,
+        server: &PlexServerId,
         link: PlexSyncLink,
         baseline: &PlexBaseline,
     ) -> Result<bool, StoreError> {
@@ -233,9 +236,9 @@ impl Store {
     pub async fn plex_sync_strangers(
         &self,
         user: LocalUserId,
-        server: &str,
-    ) -> Result<HashMap<String, Vec<String>>, StoreError> {
-        let rows: Vec<(String, String)> = sqlx::query_as(
+        server: &PlexServerId,
+    ) -> Result<HashMap<MediaId, Vec<ExternalId>>, StoreError> {
+        let rows: Vec<(MediaId, String)> = sqlx::query_as(
             "SELECT media_id, saved_ids FROM plex_sync_strangers \
              WHERE user_id = ?1 AND server_id = ?2",
         )
@@ -256,9 +259,9 @@ impl Store {
     pub async fn set_plex_sync_stranger(
         &self,
         user: LocalUserId,
-        server: &str,
-        media_id: &str,
-        ids: &[String],
+        server: &PlexServerId,
+        media_id: &MediaId,
+        ids: &[ExternalId],
     ) -> Result<(), StoreError> {
         let ids = serde_json::to_string(ids).expect("strings always serialize");
         sqlx::query(
@@ -280,8 +283,8 @@ impl Store {
     pub async fn forget_plex_sync_stranger(
         &self,
         user: LocalUserId,
-        server: &str,
-        media_id: &str,
+        server: &PlexServerId,
+        media_id: &MediaId,
     ) -> Result<(), StoreError> {
         sqlx::query(
             "DELETE FROM plex_sync_strangers \
@@ -300,7 +303,7 @@ impl Store {
 async fn listed(
     conn: &mut sqlx::SqliteConnection,
     user: LocalUserId,
-    server: &str,
+    server: &PlexServerId,
 ) -> Result<HashMap<String, ListedState>, sqlx::Error> {
     let rows: Vec<(String, bool, Option<i64>, Option<i64>)> = sqlx::query_as(
         "SELECT media_id, watched, position_ms, plex_at FROM plex_sync_listed \
@@ -367,7 +370,7 @@ mod tests {
         );
         assert!(
             store
-                .replace_plex_sync_baseline(alice, "plex", PlexSyncLink::default(), &first)
+                .replace_plex_sync_baseline(alice, &"plex".into(), PlexSyncLink::default(), &first)
                 .await
                 .unwrap()
         );
@@ -380,15 +383,21 @@ mod tests {
         );
         second.held_before = Some(100);
         store
-            .replace_plex_sync_baseline(alice, "plex", PlexSyncLink::default(), &second)
+            .replace_plex_sync_baseline(alice, &"plex".into(), PlexSyncLink::default(), &second)
             .await
             .unwrap();
         assert_eq!(
-            store.plex_sync_baseline(alice, "plex", 0).await.unwrap(),
+            store
+                .plex_sync_baseline(alice, &"plex".into(), 0)
+                .await
+                .unwrap(),
             Some(second)
         );
         assert_eq!(
-            store.plex_sync_baseline(alice, "cabin", 0).await.unwrap(),
+            store
+                .plex_sync_baseline(alice, &"cabin".into(), 0)
+                .await
+                .unwrap(),
             None
         );
     }
@@ -404,7 +413,7 @@ mod tests {
             .unwrap();
         let kept = baseline(100, &[("plex:movie:11", watched_at(50))]);
         store
-            .replace_plex_sync_baseline(alice, "plex", PlexSyncLink::default(), &kept)
+            .replace_plex_sync_baseline(alice, &"plex".into(), PlexSyncLink::default(), &kept)
             .await
             .unwrap();
         let generation = store.plex_sync_relinking(alice).await.unwrap();
@@ -417,26 +426,29 @@ mod tests {
         );
         assert_eq!(
             store
-                .plex_sync_baseline(alice, "plex", generation)
+                .plex_sync_baseline(alice, &"plex".into(), generation)
                 .await
                 .unwrap(),
             None
         );
         // Nor is anything left under the old generation.
         assert_eq!(
-            store.plex_sync_baseline(alice, "plex", 0).await.unwrap(),
+            store
+                .plex_sync_baseline(alice, &"plex".into(), 0)
+                .await
+                .unwrap(),
             None
         );
         // The old link's run ends after the relink: it keeps nothing.
         assert!(
             !store
-                .replace_plex_sync_baseline(alice, "plex", PlexSyncLink::default(), &kept)
+                .replace_plex_sync_baseline(alice, &"plex".into(), PlexSyncLink::default(), &kept)
                 .await
                 .unwrap()
         );
         assert_eq!(
             store
-                .plex_sync_baseline(alice, "plex", generation)
+                .plex_sync_baseline(alice, &"plex".into(), generation)
                 .await
                 .unwrap(),
             None
@@ -461,27 +473,27 @@ mod tests {
         let read = store.plex_sync_link(alice).await.unwrap();
         assert!(
             store
-                .replace_plex_sync_baseline(alice, "plex", read, &old)
+                .replace_plex_sync_baseline(alice, &"plex".into(), read, &old)
                 .await
                 .unwrap()
         );
         store.plex_sync_linked(alice, generation).await.unwrap();
         assert_eq!(
             store
-                .plex_sync_baseline(alice, "plex", generation)
+                .plex_sync_baseline(alice, &"plex".into(), generation)
                 .await
                 .unwrap(),
             None
         );
         assert!(
             !store
-                .replace_plex_sync_baseline(alice, "plex", read, &old)
+                .replace_plex_sync_baseline(alice, &"plex".into(), read, &old)
                 .await
                 .unwrap()
         );
         assert_eq!(
             store
-                .plex_sync_baseline(alice, "plex", generation)
+                .plex_sync_baseline(alice, &"plex".into(), generation)
                 .await
                 .unwrap(),
             None
@@ -497,30 +509,38 @@ mod tests {
             .add_user("alice", None, "phc", spoolframe_types::Role::Consumer)
             .await
             .unwrap();
-        let ids = ["plex://movie/film-12".to_owned()];
+        let ids = [ExternalId::from("plex://movie/film-12")];
         store
-            .set_plex_sync_stranger(alice, "plex", "plex:movie:11", &ids)
+            .set_plex_sync_stranger(
+                alice,
+                &"plex".into(),
+                &"plex:movie:11".parse().unwrap(),
+                &ids,
+            )
             .await
             .unwrap();
         store.plex_sync_relinking(alice).await.unwrap();
         assert_eq!(
-            store.plex_sync_strangers(alice, "plex").await.unwrap(),
-            HashMap::from([("plex:movie:11".to_owned(), ids.to_vec())])
+            store
+                .plex_sync_strangers(alice, &"plex".into())
+                .await
+                .unwrap(),
+            HashMap::from([("plex:movie:11".parse().unwrap(), ids.to_vec())])
         );
         assert!(
             store
-                .plex_sync_strangers(alice, "cabin")
+                .plex_sync_strangers(alice, &"cabin".into())
                 .await
                 .unwrap()
                 .is_empty()
         );
         store
-            .forget_plex_sync_stranger(alice, "plex", "plex:movie:11")
+            .forget_plex_sync_stranger(alice, &"plex".into(), &"plex:movie:11".parse().unwrap())
             .await
             .unwrap();
         assert!(
             store
-                .plex_sync_strangers(alice, "plex")
+                .plex_sync_strangers(alice, &"plex".into())
                 .await
                 .unwrap()
                 .is_empty()

@@ -31,15 +31,18 @@ pub(crate) async fn within<T>(test: impl Future<Output = T>) -> T {
 /// The film paired server `server_id` shares, as the user's own server
 /// names it.
 pub(crate) fn film(server_id: &str) -> MediaId {
-    MediaId::federated(server_id, &"plex:movie:1".parse().unwrap()).unwrap()
+    MediaId::federated(
+        &server_id.parse().unwrap(),
+        &"plex:movie:1".parse().unwrap(),
+    )
 }
 
 /// What the user's own server tells of the paired server `id`, known as
 /// `server_id`: dialled at `addrs`, with no relays, and online to it.
 pub(crate) fn hints(id: &str, server_id: &str, addrs: &[SocketAddr]) -> RemoteHints {
     RemoteHints {
-        server_id: server_id.to_owned(),
-        endpoint_id: id.to_owned(),
+        server_id: server_id.parse().unwrap(),
+        endpoint_id: id.parse().unwrap(),
         addrs: addrs.iter().map(ToString::to_string).collect(),
         relays: Vec::new(),
         online: true,
@@ -80,11 +83,30 @@ pub(crate) async fn signed_in_with(home: &Stub, timeouts: Timeouts) -> (Client, 
     let client = Client::open_with_options(Arc::new(MemoryStorage::default()), device, options)
         .await
         .unwrap();
-    client.add_address(&home.id(), home.addrs()).unwrap();
-    client.connect(&home.id()).await.unwrap();
-    client.pin(&home.id(), true).await.unwrap();
+    client
+        .add_address(
+            &spoolframe_client_sdk::parse_server_key(&home.id()).unwrap(),
+            home.addrs(),
+        )
+        .unwrap();
+    client
+        .connect(&spoolframe_client_sdk::parse_server_key(&home.id()).unwrap())
+        .await
+        .unwrap();
+    client
+        .pin(
+            &spoolframe_client_sdk::parse_server_key(&home.id()).unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
     let alice = client
-        .sign_in(&home.id(), "alice", "pw", false)
+        .sign_in(
+            &spoolframe_client_sdk::parse_server_key(&home.id()).unwrap(),
+            "alice",
+            "pw",
+            false,
+        )
         .await
         .unwrap();
     (client, alice)
@@ -150,7 +172,10 @@ async fn a_reachable_paired_server_is_played_from_directly() {
         for _ in 0..2 {
             let (remote, _) = start(&alice, &item).await;
             assert_eq!(remote.mode, RemoteMode::Direct);
-            assert_eq!(remote.session.server(), paired.id());
+            assert_eq!(
+                remote.session.server(),
+                spoolframe_client_sdk::parse_server_key(&paired.id()).unwrap()
+            );
         }
         assert_eq!(paired.playbacks_started(), 2);
         assert_eq!(home.playbacks_started(), 0);
@@ -206,7 +231,9 @@ async fn a_paired_server_that_answers_again_is_dialled_again_in_the_background()
         // The port opens: the paired server answers there from now on.
         drop(socket);
         let paired = Stub::start_on(key, &[at]).await;
-        let mut state = client.state(&origin).unwrap();
+        let mut state = client
+            .state(&spoolframe_client_sdk::parse_server_key(&origin).unwrap())
+            .unwrap();
         let (second, took) = start(&alice, &item).await;
         assert_eq!(second.mode, RemoteMode::Proxied);
         assert!(

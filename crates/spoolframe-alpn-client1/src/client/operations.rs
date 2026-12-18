@@ -107,8 +107,8 @@ pub(crate) fn refused(refusal: Refusal) -> Error {
 /// The operation `operation` names.
 pub(crate) fn named(operation: &Operation) -> OperationId<'_> {
     OperationId {
-        id: &operation.id,
-        instance: &operation.instance,
+        id: operation.id.as_str(),
+        instance: operation.instance.as_str(),
         expires_at_ms: operation.expires_at_ms,
     }
 }

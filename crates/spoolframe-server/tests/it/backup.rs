@@ -942,7 +942,7 @@ async fn a_restored_server_counts_its_key_as_saved() {
     let restored = restore(open(&file), &file, PASSWORD.as_bytes(), &target, false).unwrap();
     let store = Store::open(&target).await.unwrap();
     let saved = store
-        .key_saved(&restored.manifest.endpoint_id)
+        .key_saved(&restored.manifest.endpoint_id.parse().unwrap())
         .await
         .unwrap();
     store.close().await;
@@ -1027,7 +1027,7 @@ async fn the_recovery_phrase_restores_the_same_identity() {
     assert_eq!(server.id(), id);
     // The operator holds the phrase: the key counts as saved by it.
     let store = Store::open(&server.state).await.unwrap();
-    let saved = store.key_saved(&id.0).await.unwrap();
+    let saved = store.key_saved(&id.0.parse().unwrap()).await.unwrap();
     store.close().await;
     assert_eq!(saved.map(|s| s.by.as_str()), Some("phrase"));
     // Another identity is not written over without --replace.

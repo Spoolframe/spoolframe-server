@@ -158,8 +158,7 @@ pub enum InviteOrigin {
     Cli,
     /// An app, on the device whose `Hello` gave its name and platform.
     Device {
-        /// Hex `EndpointId`.
-        endpoint_id: String,
+        endpoint_id: spoolframe_protocol_types::EndpointKey,
         name: Option<String>,
         platform: Platform,
     },
@@ -194,7 +193,7 @@ pub struct NewInvite<'a> {
 /// An invite as the admin sees it: never its code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InviteRecord {
-    pub id: String,
+    pub id: spoolframe_protocol_types::InviteId,
     pub kind: InviteKind,
     pub role: Role,
     pub note: Option<String>,
@@ -294,7 +293,7 @@ fn origin(row: &sqlx::sqlite::SqliteRow) -> Result<InviteOrigin, sqlx::Error> {
         // with no endpoint.
         "device" => InviteOrigin::Device {
             endpoint_id: row
-                .try_get::<Option<String>, _>("origin_endpoint_id")?
+                .try_get::<Option<spoolframe_protocol_types::EndpointKey>, _>("origin_endpoint_id")?
                 .ok_or_else(|| sqlx::Error::ColumnDecode {
                     index: "origin_endpoint_id".into(),
                     source: "an invite made on a device has no endpoint".into(),
@@ -339,11 +338,7 @@ impl Store {
                 endpoint_id,
                 name,
                 platform,
-            } => (
-                Some(endpoint_id.as_str()),
-                name.as_deref(),
-                Some(platform.as_str()),
-            ),
+            } => (Some(endpoint_id), name.as_deref(), Some(platform.as_str())),
             InviteOrigin::Web | InviteOrigin::Cli => (None, None, None),
         };
         sqlx::query(
@@ -374,7 +369,7 @@ impl Store {
                 .await?
                 .flatten();
         Ok(InviteRecord {
-            id,
+            id: spoolframe_protocol::InviteId::from(id),
             kind: invite.kind,
             role: invite.role,
             note: invite.note.map(str::to_owned),
@@ -436,7 +431,10 @@ impl Store {
 
     /// Revoke invite `id`: its unused code stops working. The accounts it
     /// made stay. [`InviteError::NoSuchInvite`] for one that is not live.
-    pub async fn revoke_invite(&self, id: &str) -> Result<(), InviteError> {
+    pub async fn revoke_invite(
+        &self,
+        id: &spoolframe_protocol_types::InviteId,
+    ) -> Result<(), InviteError> {
         let revoked = sqlx::query(
             "UPDATE invites SET revoked_at = ?2 \
              WHERE id = ?1 AND revoked_at IS NULL AND expires_at > ?2 AND uses_left > 0",
@@ -446,7 +444,7 @@ impl Store {
         .execute(&self.pool)
         .await?;
         if revoked.rows_affected() == 0 {
-            return Err(InviteError::NoSuchInvite(id.to_owned()));
+            return Err(InviteError::NoSuchInvite(id.to_owned().into_string()));
         }
         Ok(())
     }
@@ -612,8 +610,14 @@ impl Store {
             }
             _ => {}
         }
-        let granted =
-            super::grants::upsert_grant(&mut *tx, &id, display, now, Some(&invite_id)).await?;
+        let granted = super::grants::upsert_grant(
+            &mut *tx,
+            &id,
+            display,
+            now,
+            Some(&spoolframe_protocol::InviteId::from(invite_id)),
+        )
+        .await?;
         if granted == 0 {
             tx.rollback().await?;
             return Ok(PortableRedeemed::AlreadyGranted);
@@ -742,7 +746,7 @@ pub struct InvitePasskey {
     pub display_name: Option<String>,
     /// The WebAuthn user handle the passkey was made with.
     pub handle: String,
-    pub credential_id: String,
+    pub credential_id: spoolframe_protocol_types::CredentialId,
     /// The credential, as JSON.
     pub credential: String,
     /// As [`passkey_name`](super::passkeys::passkey_name) gives it.
@@ -1038,7 +1042,13 @@ mod tests {
         let grant = store.grant_of(user(7)).await.unwrap().unwrap();
         assert_eq!(grant.display_name.as_deref(), Some("Sam"));
         let invite = &store.live_invites().await.unwrap()[0];
-        assert_eq!(grant.invite_id.as_deref(), Some(invite.id.as_str()));
+        assert_eq!(
+            grant
+                .invite_id
+                .as_ref()
+                .map(spoolframe_protocol_types::InviteId::as_str),
+            Some(invite.id.as_str())
+        );
         assert_eq!(invite.uses_left, 1);
         assert_eq!(store.user_count().await.unwrap(), 0);
         // Again: nothing changes, and the use is kept.

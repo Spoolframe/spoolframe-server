@@ -99,8 +99,8 @@ async fn at(server: &TestServer, username: &str, key: u32, position_ms: Option<i
         .find(|u| u.username == username)
         .unwrap()
         .id;
-    let id = episode(key).to_string();
-    let show = show().to_string();
+    let id = episode(key);
+    let show = show();
     let progress = WatchUpdate {
         media_id: &id,
         show_id: Some(&show),
@@ -512,11 +512,7 @@ async fn an_override_in_a_library_no_longer_shared_is_listed_without_its_title()
     };
     server
         .store
-        .set_track_override(
-            Principal::LocalUser(alice.id),
-            &show().to_string(),
-            &override_,
-        )
+        .set_track_override(Principal::LocalUser(alice.id), &show(), &override_)
         .await
         .unwrap();
     let alices_web = on_the_web(web, "alice", "correct horse").await;

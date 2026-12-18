@@ -253,7 +253,7 @@ impl Vod<'_> {
             .checked(
                 &read.handle,
                 &read.session,
-                &device.to_string(),
+                &spoolframe_protocol::EndpointKey::from_bytes(*device.as_bytes()),
                 Using::Plays,
                 RangeOf::of,
             )
@@ -381,9 +381,13 @@ impl Vod<'_> {
         revision: u64,
     ) -> Result<(), VodError> {
         let now = self
-            .checked(handle, session, &device.to_string(), Using::Plays, |p| {
-                p.revision
-            })
+            .checked(
+                handle,
+                session,
+                &spoolframe_protocol::EndpointKey::from_bytes(*device.as_bytes()),
+                Using::Plays,
+                |p| p.revision,
+            )
             .await?;
         if now != revision {
             return Err(VodError::RevisionConflict(now));
@@ -404,7 +408,11 @@ impl Vod<'_> {
         let control = self
             .services
             .playbacks
-            .control(handle, session, &device.to_string())
+            .control(
+                handle,
+                session,
+                &spoolframe_protocol::EndpointKey::from_bytes(*device.as_bytes()),
+            )
             .await
             .map_err(PlaybackError::from)?;
         self.check_revision(device, handle, session, revision)

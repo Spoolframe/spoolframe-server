@@ -673,7 +673,7 @@ async fn anonymous_pool(probe: &Probe, config: &Config) -> Result<Outcome, Probl
         })
     };
     let resume = Request::ResumeProfile {
-        user_id: format!("local:spoolframe-probe-pool-{hex}"),
+        user_id: format!("local:spoolframe-probe-pool-{hex}").into(),
     };
 
     // Baseline: a wrong login reaches auth before anyone spams.

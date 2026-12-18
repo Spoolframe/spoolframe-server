@@ -111,38 +111,62 @@ impl RelayAccess {
             .unwrap_or_else(|stranger| stranger)
     }
 
-    /// [`RelayAccess::tier`]: asked in turn, most answers ending at the
-    /// first; an answer that cannot be had ends it as a stranger's (`Err`).
-    async fn tier_of(&self, endpoint: &str, invite: Option<&str>) -> Result<Tier, Tier> {
-        if endpoint == self.server.to_string() {
-            return Ok(Tier::Owner);
+    /// The tier `endpoint` has as a device signed in or trusted here, one
+    /// with a portable session, a pair's, or a paired server's user's with
+    /// a session open: `None` when it is none of these.
+    async fn known_tier(
+        &self,
+        endpoint: &spoolframe_protocol::EndpointKey,
+    ) -> Result<Option<Tier>, Tier> {
+        if *endpoint.as_bytes() == *self.server.as_bytes() {
+            return Ok(Some(Tier::Owner));
         }
         let store = self.auth.store();
         // A device signed in here is the owner's; one trusted for a user
         // is too.
         if known(endpoint, store.endpoint_signed_in(endpoint).await)? {
-            return Ok(Tier::Owner);
+            return Ok(Some(Tier::Owner));
         }
         let trusted = self.auth.trusted_profiles(endpoint).await;
         if known(endpoint, trusted.map(|profiles| !profiles.is_empty()))? {
-            return Ok(Tier::Owner);
+            return Ok(Some(Tier::Owner));
         }
         if known(
             endpoint,
             store.endpoint_has_portable_session(endpoint).await,
         )? {
-            return Ok(Tier::Friend);
+            return Ok(Some(Tier::Friend));
+        }
+        if let Some(federation) = &self.federation {
+            if known(endpoint, federation.is_paired(endpoint).await)? {
+                return Ok(Some(Tier::Friend));
+            }
+            // P8-04: a paired server's user's device, while the session its
+            // play token opened lives.
+            if self.auth.remote_sessions().endpoint_has(endpoint) {
+                return Ok(Some(Tier::Friend));
+            }
+        }
+        Ok(None)
+    }
+
+    /// [`RelayAccess::tier`]: asked in turn, most answers ending at the
+    /// first; an answer that cannot be had ends it as a stranger's (`Err`).
+    async fn tier_of(&self, endpoint: &str, invite: Option<&str>) -> Result<Tier, Tier> {
+        // Only a key's lowercase hex names a device or a pair here, as the
+        // store's text matched it before: other text, a key or not, is
+        // none of theirs, and only a play token or an invite can still be
+        // checked for it.
+        if let Ok(key) = endpoint.parse::<spoolframe_protocol::EndpointKey>()
+            && key.to_string() == endpoint
+            && let Some(tier) = self.known_tier(&key).await?
+        {
+            return Ok(tier);
         }
         let id = endpoint.parse::<EndpointId>().ok();
         if let Some(federation) = &self.federation {
-            if known(endpoint, federation.is_paired(endpoint).await)? {
-                return Ok(Tier::Friend);
-            }
-            // P8-04: a paired server's user's device, while the session its
-            // play token opened lives, or holding the token to redeem.
-            if self.auth.remote_sessions().endpoint_has(endpoint) {
-                return Ok(Tier::Friend);
-            }
+            // P8-04: a paired server's user's device holding a play
+            // token to redeem.
             // A play token's relay token is checked as one alone: one that
             // does not hold stops here, as a stranger's, and is never tried
             // as an invite's.
@@ -171,10 +195,10 @@ impl RelayAccess {
 
 /// What the store said of `endpoint`, or, if it could not say, a
 /// stranger's tier as the error: no answer is had.
-fn known<T>(endpoint: &str, asked: Result<T, StoreError>) -> Result<T, Tier> {
+fn known<T>(endpoint: impl std::fmt::Display, asked: Result<T, StoreError>) -> Result<T, Tier> {
     asked.map_err(|e| {
         // Not known to be anyone's: refused, as a stranger.
-        tracing::warn!(error = %e, endpoint, "cannot tell the relay who an endpoint is");
+        tracing::warn!(error = %e, %endpoint, "cannot tell the relay who an endpoint is");
         Tier::Stranger
     })
 }
@@ -268,7 +292,7 @@ async fn tell_revoked(connection: Connection, endpoint: EndpointId) {
     let told = tokio::time::timeout(QUERY_WAIT, async {
         let mut send = connection.open_uni().await.map_err(|e| e.to_string())?;
         let revoked = AccessRevoked {
-            endpoint: endpoint.to_string(),
+            endpoint: crate::identity::endpoint_key(&endpoint),
         };
         write_frame(&mut send, &revoked)
             .await
@@ -320,7 +344,7 @@ mod tests {
     /// connection for a few seconds and carries on those it has.
     #[tokio::test]
     async fn a_question_the_store_cannot_answer_gets_no_answer() {
-        let (store, federation, bob_s) = sharing("relay-access-store-down").await;
+        let (store, federation, _) = sharing("relay-access-store-down").await;
         let server = endpoint()
             .alpns(vec![RELAY_ACCESS_ALPN.to_vec()])
             .bind()
@@ -343,8 +367,9 @@ mod tests {
             .unwrap();
         store.close().await;
         let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        // A device's key, which only the store can place.
         let query = AccessQuery {
-            endpoint: bob_s.to_string(),
+            endpoint: SecretKey::from_bytes(&[6; 32]).public().to_string(),
             invite: None,
         };
         write_frame(&mut send, &query).await.unwrap();
@@ -378,9 +403,11 @@ mod tests {
     #[tokio::test]
     async fn an_invite_lookup_the_store_fails_gets_no_answer() {
         let (store, access, device) = access_for_a_stranger("relay-access-invite-down").await;
-        let token =
-            spoolframe_protocol::relay_access::invite_token("QW7K2MFPXR4T", device.as_bytes())
-                .unwrap();
+        let token = spoolframe_protocol::relay_access::invite_token(
+            "QW7K2MFPXR4T",
+            &spoolframe_protocol::EndpointKey::from_bytes(*device.as_bytes()),
+        )
+        .unwrap();
         let found = access.tier_of(&device.to_string(), Some(&token)).await;
         assert_eq!(found, Ok(Tier::Stranger), "the lookup found nothing");
         sqlx::query("DROP TABLE invites")
@@ -395,8 +422,10 @@ mod tests {
     #[tokio::test]
     async fn a_play_token_lookup_the_store_fails_gets_no_answer() {
         let (store, access, device) = access_for_a_stranger("relay-access-play-down").await;
-        let token =
-            spoolframe_protocol::relay_access::play_relay_token("a-play-token", device.as_bytes());
+        let token = spoolframe_protocol::relay_access::play_relay_token(
+            &String::from("a-play-token").into(),
+            &spoolframe_protocol::EndpointKey::from_bytes(*device.as_bytes()),
+        );
         let found = access.tier_of(&device.to_string(), Some(&token)).await;
         assert_eq!(found, Ok(Tier::Stranger), "the lookup found nothing");
         sqlx::query("DROP TABLE federation_tokens")
@@ -414,11 +443,7 @@ mod tests {
     async fn a_relay_is_told_of_a_pair_s_old_key_and_of_an_unpairing_at_once() {
         let (store, federation, bob_s) = sharing("relay-access-revoked").await;
         let federation = Arc::new(federation);
-        let peer = store
-            .live_peer_by_server_id(bob_s.as_str())
-            .await
-            .unwrap()
-            .unwrap();
+        let peer = store.live_peer_by_server_id(&bob_s).await.unwrap().unwrap();
         let server = endpoint()
             .alpns(vec![RELAY_ACCESS_ALPN.to_vec()])
             .bind()
@@ -450,7 +475,7 @@ mod tests {
         let answer: AccessAnswer = read_frame_within(&mut recv, MAX_FRAME).await.unwrap();
         assert_eq!(answer.tier, Tier::Friend);
 
-        let new = SecretKey::from_bytes(&[12; 32]).public().to_string();
+        let new = crate::identity::endpoint_key(&SecretKey::from_bytes(&[12; 32]).public());
         assert_eq!(
             store.hold_peer_key(&peer.id, &new).await.unwrap(),
             KeyHold::New
@@ -459,7 +484,10 @@ mod tests {
             .confirm_key(&peer.id, &new, "alice")
             .await
             .unwrap();
-        assert_eq!(told(&connection).await.endpoint, bob_s_key().to_string());
+        assert_eq!(
+            told(&connection).await.endpoint,
+            crate::identity::endpoint_key(&bob_s_key())
+        );
         federation.unpair(&peer.id, "alice").await.unwrap().unwrap();
         assert_eq!(told(&connection).await.endpoint, new);
     }

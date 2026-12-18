@@ -176,7 +176,7 @@ async fn signed_in(test: &str, settings: UplinkSettings) -> (TestServer, Client,
     let client = client_on(&server, &Arc::new(MemoryStorage::default())).await;
     let alice = client
         .sign_in(
-            &server.server.id().to_string(),
+            &spoolframe_client_sdk::parse_server_key(&server.server.id().to_string()).unwrap(),
             "alice",
             "correct horse",
             false,

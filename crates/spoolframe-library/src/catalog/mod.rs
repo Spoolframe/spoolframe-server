@@ -455,7 +455,10 @@ impl Catalog for LiveCatalog {
         self.current()?.items_with_facts(library, page).await
     }
 
-    async fn details(&self, id: &MediaId) -> Result<(Vec<String>, Facts), CatalogError> {
+    async fn details(
+        &self,
+        id: &MediaId,
+    ) -> Result<(Vec<spoolframe_types::ExternalId>, Facts), CatalogError> {
         self.current()?.details(id).await
     }
 
@@ -554,7 +557,10 @@ impl Catalog for LiveCatalog {
         self.current()?.tracks(library).await
     }
 
-    async fn external_ids(&self, id: &MediaId) -> Result<Vec<String>, CatalogError> {
+    async fn external_ids(
+        &self,
+        id: &MediaId,
+    ) -> Result<Vec<spoolframe_types::ExternalId>, CatalogError> {
         let call = Call::ExternalIds(id.to_string());
         let tags = Self::item_tags(&call, id);
         self.shared
@@ -579,7 +585,7 @@ impl Catalog for LiveCatalog {
     async fn find_external(
         &self,
         kind: MediaKind,
-        external_ids: &[String],
+        external_ids: &[spoolframe_types::ExternalId],
     ) -> Result<Option<MediaId>, CatalogError> {
         self.current()?.find_external(kind, external_ids).await
     }
@@ -1433,7 +1439,10 @@ mod tests {
                 on_disc("d", None, Some(3)),
             ]))
         }
-        async fn external_ids(&self, _: &MediaId) -> Result<Vec<String>, CatalogError> {
+        async fn external_ids(
+            &self,
+            _: &MediaId,
+        ) -> Result<Vec<spoolframe_types::ExternalId>, CatalogError> {
             Ok(Vec::new())
         }
         async fn search(&self, _: &SearchQuery) -> Result<spoolframe_catalog::Found, CatalogError> {

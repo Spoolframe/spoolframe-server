@@ -505,7 +505,7 @@ async fn an_old_session_cannot_approve_a_fresh_session() {
     let server = server("dsi-recent", ServerOptions::default()).await;
     let (tv, _request, code) = tv_begins(&server).await;
     let (phone, session) = phone(&server).await;
-    let hash = spoolframe_server::auth::SessionToken(session.0.clone()).hash();
+    let hash = spoolframe_server::auth::SessionToken::from(session.expose().to_owned()).hash();
     crate::app_passkeys::sql(
         &server,
         "UPDATE sessions SET authenticated_at = authenticated_at - 3600 WHERE token_hash = ?1",

@@ -128,7 +128,7 @@ impl Session {
     pub async fn remove_subtitle_download(
         &self,
         id: &MediaId,
-        download: &str,
+        download: &spoolframe_protocol::SubtitleDownloadId,
     ) -> Result<(), SdkError> {
         match self
             .call(Request::RemoveSubtitleDownload {

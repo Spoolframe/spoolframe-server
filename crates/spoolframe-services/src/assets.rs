@@ -305,7 +305,7 @@ pub(crate) mod tests {
                 signed_in_with: None,
                 password_change_only: false,
             }),
-            session: SessionId("session".into()),
+            session: SessionId::from("session"),
             device: iroh::SecretKey::from_bytes(&[7; 32]).public(),
             origin: spoolframe_session::connection_id::ConnectionId::next(),
             unlocked: true,
@@ -348,7 +348,7 @@ pub(crate) mod tests {
             let mut held = Vec::new();
             for _ in 0..UPLOADS {
                 held.push(
-                    ArtUpload::begin(&playlists, &caller, &id, 1024)
+                    ArtUpload::begin(&playlists, &caller, id.as_str(), 1024)
                         .await
                         .unwrap(),
                 );
@@ -356,7 +356,7 @@ pub(crate) mod tests {
             assert!(!turn_free(&playlists), "each upload begun holds a turn");
             drop(held.pop());
             assert!(turn_free(&playlists), "the dropped upload's turn is back");
-            ArtUpload::begin(&playlists, &caller, &id, 1024)
+            ArtUpload::begin(&playlists, &caller, id.as_str(), 1024)
                 .await
                 .unwrap();
         })
@@ -388,7 +388,7 @@ pub(crate) mod tests {
             let mut held = Vec::new();
             for _ in 0..UPLOADS {
                 held.push(
-                    ArtUpload::begin(&playlists, &caller, &id, 1024)
+                    ArtUpload::begin(&playlists, &caller, id.as_str(), 1024)
                         .await
                         .unwrap(),
                 );
@@ -399,7 +399,7 @@ pub(crate) mod tests {
                 ArtUpload::begin(
                     &playlists,
                     &caller,
-                    &id,
+                    id.as_str(),
                     spoolframe_protocol::playlists::MAX_ART_BYTES + 1,
                 ),
             )

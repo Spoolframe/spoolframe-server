@@ -179,7 +179,7 @@ async fn revoking_a_device_s_session_elsewhere_closes_its_connection() {
     let session = client.login("alice", "correct horse").await;
     server
         .store
-        .revoke_session(&SessionToken(session.0).hash())
+        .revoke_session(&SessionToken::from(session.expose()).hash())
         .await
         .unwrap();
     assert_eq!(closed_with(&client.conn).await, Some(close::SIGNED_OUT));

@@ -22,12 +22,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use spoolframe_catalog::{Catalog, CatalogError, Page};
-use spoolframe_types::{Item, LibraryId, LibraryKind, MediaId, MediaKind};
+use spoolframe_types::{Item, LibraryKind, MediaId};
 use tokio::sync::watch;
 
 use super::{Inner, Lane, Pool, stopped};
 
 use crate::store::StoreError;
+use crate::store::ids::{OptimizedCopyId, OptimizedRequestId};
 use crate::store::optimized::requests::{NewRequest, RequestProgress, ScopeKind, UnaskedItem};
 use crate::store::optimized::{CopyTarget, CopyVideo, NewCopy, Profile};
 
@@ -39,56 +40,9 @@ pub const FOLLOW: Duration = Duration::from_secs(60 * 60);
 /// The catalog pages a library is read in.
 const PAGE: u32 = 200;
 
-/// What a request covers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Scope {
-    /// A film or an episode.
-    Item(MediaId),
-    Season(MediaId),
-    Show(MediaId),
-    Library(LibraryId),
-}
-
-impl Scope {
-    /// The scope `id` names as `kind`: refused, saying why, for an id that
-    /// is not one, or of another kind.
-    pub fn parse(kind: ScopeKind, id: &str) -> Result<Self, RequestError> {
-        let bad = |why: &str| RequestError::Scope(format!("{id} {why}"));
-        if kind == ScopeKind::Library {
-            return id
-                .parse()
-                .map(Self::Library)
-                .map_err(|_| bad("is not a library id"));
-        }
-        let media: MediaId = id.parse().map_err(|_| bad("is not a media id"))?;
-        match (kind, media.kind()) {
-            (ScopeKind::Item, MediaKind::Movie | MediaKind::Episode) => Ok(Self::Item(media)),
-            (ScopeKind::Season, MediaKind::Season) => Ok(Self::Season(media)),
-            (ScopeKind::Show, MediaKind::Show) => Ok(Self::Show(media)),
-            (ScopeKind::Item, _) => Err(bad("is not a film or an episode")),
-            (ScopeKind::Season, _) => Err(bad("is not a season")),
-            (ScopeKind::Show, _) => Err(bad("is not a show")),
-            (ScopeKind::Library, _) => unreachable!("read as a library id above"),
-        }
-    }
-
-    pub fn kind(&self) -> ScopeKind {
-        match self {
-            Self::Item(_) => ScopeKind::Item,
-            Self::Season(_) => ScopeKind::Season,
-            Self::Show(_) => ScopeKind::Show,
-            Self::Library(_) => ScopeKind::Library,
-        }
-    }
-
-    /// Its id, as the store keeps it.
-    pub fn id(&self) -> String {
-        match self {
-            Self::Item(id) | Self::Season(id) | Self::Show(id) => id.to_string(),
-            Self::Library(id) => id.to_string(),
-        }
-    }
-}
+/// What a request covers: the store's, so a kept request reads back as
+/// the scope it was asked for.
+pub use crate::store::optimized::requests::Scope;
 
 /// An admin's on-demand request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +78,12 @@ pub enum RequestError {
     Catalog(#[from] CatalogError),
     #[error(transparent)]
     Store(#[from] StoreError),
+}
+
+impl From<crate::store::optimized::requests::InvalidScope> for RequestError {
+    fn from(e: crate::store::optimized::requests::InvalidScope) -> Self {
+        Self::Scope(e.to_string())
+    }
 }
 
 /// `bytes` for the admin, in GiB to one decimal.
@@ -256,24 +216,21 @@ impl Pool {
             .ok_or_else(|| RequestError::NoProfile(asked.profile.clone()))?;
         let covered = expand(&*inner.catalog, &asked.scope).await?;
         let estimated_bytes = estimate(&profile, &covered);
-        let scope_id = asked.scope.id();
-        let kind = asked.scope.kind();
         if asked.pinned {
             let before = inner
                 .store
-                .optimized_request_for(kind, &scope_id, &profile.name)
+                .optimized_request_for(&asked.scope, &profile.name)
                 .await?;
             inner
-                .fits_pinned(before.as_ref().map(|r| r.id.as_str()), estimated_bytes)
+                .fits_pinned(before.as_ref().map(|r| &r.id), estimated_bytes)
                 .await?;
         }
-        let ids: Vec<String> = covered.iter().map(|c| c.id.to_string()).collect();
+        let ids: Vec<MediaId> = covered.iter().map(|c| c.id.clone()).collect();
         let (row, created) = inner
             .store
             .put_optimized_request(
                 &NewRequest {
-                    scope_kind: kind,
-                    scope_id: &scope_id,
+                    scope: &asked.scope,
                     profile: &profile.name,
                     pinned: asked.pinned,
                     estimated_bytes,
@@ -283,9 +240,9 @@ impl Pool {
             )
             .await?;
         tracing::info!(
-            request = row.id,
-            scope = scope_id,
-            kind = kind.as_str(),
+            request = %row.id,
+            scope = asked.scope.id(),
+            kind = asked.scope.kind().as_str(),
             profile = profile.name,
             pinned = row.pinned,
             items = ids.len(),
@@ -304,7 +261,7 @@ impl Pool {
     /// refuses one.
     pub async fn pin_request(
         &self,
-        id: &str,
+        id: &OptimizedRequestId,
         pinned: bool,
     ) -> Result<RequestProgress, RequestError> {
         let inner = &self.inner;
@@ -318,7 +275,7 @@ impl Pool {
         }
         inner.store.set_optimized_request_pinned(id, pinned).await?;
         tracing::info!(
-            request = id,
+            request = %id,
             pinned,
             "an on-demand optimize request pinned or unpinned"
         );
@@ -332,10 +289,10 @@ impl Pool {
     /// Delete request `id`: no item is asked for it from now on, and its
     /// copies stay, no longer pinned by it, evicted as any other copy.
     /// Whether it was there.
-    pub async fn delete_request(&self, id: &str) -> Result<bool, StoreError> {
+    pub async fn delete_request(&self, id: &OptimizedRequestId) -> Result<bool, StoreError> {
         let gone = self.inner.store.delete_optimized_request(id).await?;
         if gone {
-            tracing::info!(request = id, "an on-demand optimize request deleted");
+            tracing::info!(request = %id, "an on-demand optimize request deleted");
             self.inner.changed();
         }
         Ok(gone)
@@ -347,8 +304,11 @@ impl Pool {
     }
 
     /// Request `id` with how far it is.
-    pub async fn request_progress(&self, id: &str) -> Result<Option<RequestProgress>, StoreError> {
-        Ok(self.requests().await?.into_iter().find(|p| p.row.id == id))
+    pub async fn request_progress(
+        &self,
+        id: &OptimizedRequestId,
+    ) -> Result<Option<RequestProgress>, StoreError> {
+        Ok(self.requests().await?.into_iter().find(|p| p.row.id == *id))
     }
 
     /// Profile `profile`'s video changed: every item of its requests is
@@ -387,7 +347,11 @@ impl Pool {
 impl Inner {
     /// Refuse `wanted` more pinned bytes when the pinned requests but
     /// `except` already expect so much that the budget would not hold it.
-    async fn fits_pinned(&self, except: Option<&str>, wanted: u64) -> Result<(), RequestError> {
+    async fn fits_pinned(
+        &self,
+        except: Option<&OptimizedRequestId>,
+        wanted: u64,
+    ) -> Result<(), RequestError> {
         let pinned = self.store.pinned_optimized_bytes(except).await?;
         if pinned.saturating_add(wanted) > self.max_size {
             return Err(RequestError::OverBudget {
@@ -452,23 +416,19 @@ impl Inner {
     async fn follow(&self) -> Result<u64, StoreError> {
         let mut gained = 0;
         for request in self.store.optimized_requests().await? {
-            if request.scope_kind == ScopeKind::Item {
+            if request.scope.kind() == ScopeKind::Item {
                 continue;
             }
-            let covered = match Scope::parse(request.scope_kind, &request.scope_id) {
-                Ok(scope) => expand(&*self.catalog, &scope).await,
-                Err(e) => Err(e),
-            };
-            match covered {
+            match expand(&*self.catalog, &request.scope).await {
                 Ok(covered) => {
-                    let ids: Vec<String> = covered.iter().map(|c| c.id.to_string()).collect();
+                    let ids: Vec<MediaId> = covered.iter().map(|c| c.id.clone()).collect();
                     gained += self
                         .store
                         .add_optimized_request_items(&request.id, &ids)
                         .await?;
                 }
                 Err(e) => {
-                    tracing::warn!(request = request.id, scope = request.scope_id, error = %e, "cannot look at what an on-demand request covers");
+                    tracing::warn!(request = %request.id, scope = request.scope.id(), error = %e, "cannot look at what an on-demand request covers");
                 }
             }
         }
@@ -503,21 +463,21 @@ impl Inner {
                 Ok(copy) => (Some(copy), None),
                 Err(Failed::Kept(why)) => {
                     tracing::warn!(
-                        request = item.request_id,
-                        media = item.media_id,
+                        request = %item.request_id,
+                        media = %item.media_id,
                         reason = why,
                         "an on-demand item cannot be optimized"
                     );
                     (None, Some(why))
                 }
                 Err(Failed::Later(e)) => {
-                    tracing::warn!(request = item.request_id, media = item.media_id, error = %e, "an on-demand item waits for the catalog");
+                    tracing::warn!(request = %item.request_id, media = %item.media_id, error = %e, "an on-demand item waits for the catalog");
                     continue;
                 }
                 Err(Failed::Store(e)) => return Err(e),
             };
             self.store
-                .optimized_request_item_asked(&item, copy.as_deref(), failure.as_deref())
+                .optimized_request_item_asked(&item, copy.as_ref(), failure.as_deref())
                 .await?;
         }
         Ok(())
@@ -525,12 +485,13 @@ impl Inner {
 
     /// Ask the pool for `item`'s copy in `profile`, behind every other
     /// kind of copy: its id.
-    async fn ask_item(&self, item: &UnaskedItem, profile: &Profile) -> Result<String, Failed> {
-        let id: MediaId = item
-            .media_id
-            .parse()
-            .map_err(|_| Failed::Kept(format!("{} is not a media id", item.media_id)))?;
-        let path = match self.catalog.media_path(&id).await {
+    async fn ask_item(
+        &self,
+        item: &UnaskedItem,
+        profile: &Profile,
+    ) -> Result<OptimizedCopyId, Failed> {
+        let id = &item.media_id;
+        let path = match self.catalog.media_path(id).await {
             Ok(path) => path,
             Err(
                 e @ (CatalogError::NotFound(_)

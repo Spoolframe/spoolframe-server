@@ -64,7 +64,7 @@ async fn watched_and_in_progress_items_are_read_with_their_ids() {
         watched
             .external_ids
             .iter()
-            .any(|g| g.starts_with("imdb://"))
+            .any(|g| g.as_str().starts_with("imdb://"))
     );
 
     // 28 Days Later, 36 minutes in.

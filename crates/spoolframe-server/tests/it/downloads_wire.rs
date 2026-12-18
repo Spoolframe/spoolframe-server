@@ -123,7 +123,7 @@ pub(crate) async fn status(client: &TestClient, session: &SessionId, id: &str) -
         .call(
             Some(session),
             Request::DownloadStatus {
-                ids: vec![id.to_owned()],
+                ids: vec![id.to_owned().into()],
             },
         )
         .await
@@ -167,7 +167,7 @@ pub(crate) async fn read(
     client
         .resource(&ResourceRequest::Download {
             session: session.clone(),
-            id: id.to_owned(),
+            id: id.to_owned().into(),
             offset,
             length,
         })
@@ -334,10 +334,10 @@ async fn a_connection_signed_out_of_a_user_is_told_nothing_of_their_downloads() 
     let (other, alice) = device(&server, Platform::Linux, "alice").await;
     let mut other_events = events(&other).await;
     let info = prepared(&other, &alice, DownloadSource::Original, first_audio()).await;
-    moves_until_settled(&mut other_events, &info.id).await;
+    moves_until_settled(&mut other_events, info.id.as_str()).await;
     // Every event queued for the shared connection is out once this is
     // answered on it.
-    status(&shared, &bob, &info.id).await;
+    status(&shared, &bob, info.id.as_str()).await;
     let told = tokio::time::timeout(Duration::from_millis(500), async {
         loop {
             if let Event::DownloadChanged { .. } =
@@ -436,8 +436,8 @@ async fn a_file_sent_as_it_is_reads_whole_in_chunks_as_the_film_s_own_bytes() {
         DownloadTracks::All,
     )
     .await;
-    let (size, told) = ready(&linux, &session, &info.id).await;
-    let bytes = read_from(&linux, &session, &info.id, 0, 256 << 10).await;
+    let (size, told) = ready(&linux, &session, info.id.as_str()).await;
+    let bytes = read_from(&linux, &session, info.id.as_str(), 0, 256 << 10).await;
     let film = std::fs::read(&server.media).unwrap();
     assert_eq!(
         (
@@ -474,12 +474,13 @@ async fn the_status_says_the_expected_size_as_prepare_did() {
     )
     .await;
     assert!(info.expected_size.is_some());
-    let Response::Ok(Reply::Downloads { downloads, .. }) = status(&linux, &session, &info.id).await
+    let Response::Ok(Reply::Downloads { downloads, .. }) =
+        status(&linux, &session, info.id.as_str()).await
     else {
         panic!("no status");
     };
     assert_eq!(downloads[0].expected_size, info.expected_size);
-    let settled = settled(&linux, &session, &info.id).await;
+    let settled = settled(&linux, &session, info.id.as_str()).await;
     assert_eq!(settled.expected_size, info.expected_size);
     server.stop().await;
 }
@@ -498,9 +499,9 @@ async fn a_read_from_the_middle_of_the_file_returns_the_rest_of_it() {
         DownloadTracks::All,
     )
     .await;
-    let (size, _) = ready(&linux, &session, &info.id).await;
+    let (size, _) = ready(&linux, &session, info.id.as_str()).await;
     let half = size / 2 + 1;
-    let rest = read_from(&linux, &session, &info.id, half, 1 << 20).await;
+    let rest = read_from(&linux, &session, info.id.as_str(), half, 1 << 20).await;
     let film = std::fs::read(&server.media).unwrap();
     assert_eq!(sha256(&rest), sha256(&film[half as usize..]));
     server.stop().await;
@@ -529,15 +530,15 @@ async fn an_apple_download_of_dts_converts_the_audio_alone_and_only_once() {
         DownloadTracks::All,
     )
     .await;
-    let moves = moves_until_settled(&mut phone_events, &first.id).await;
-    let bytes = read_from(&phone, &session, &first.id, 0, 4 << 20).await;
+    let moves = moves_until_settled(&mut phone_events, first.id.as_str()).await;
+    let bytes = read_from(&phone, &session, first.id.as_str(), 0, 4 << 20).await;
     let file = server.dir.as_ref().join("dts-download.mp4");
     std::fs::write(&file, &bytes).unwrap();
     let tracks = server.store.optimized_tracks().await.unwrap().len();
 
     // The DTS alone: another file, from the same conversion.
     let second = prepared(&phone, &session, DownloadSource::Original, first_audio()).await;
-    let second_moves = moves_until_settled(&mut phone_events, &second.id).await;
+    let second_moves = moves_until_settled(&mut phone_events, second.id.as_str()).await;
     assert_eq!(
         (
             first.state,
@@ -584,8 +585,8 @@ async fn a_download_in_a_profile_is_made_from_its_copy() {
         first_audio(),
     )
     .await;
-    ready(&linux, &session, &info.id).await;
-    let bytes = read_from(&linux, &session, &info.id, 0, 4 << 20).await;
+    ready(&linux, &session, info.id.as_str()).await;
+    let bytes = read_from(&linux, &session, info.id.as_str(), 0, 4 << 20).await;
     let file = server.dir.as_ref().join("mobile-download.mkv");
     std::fs::write(&file, &bytes).unwrap();
     let copies = server.store.optimized_copies().await.unwrap();
@@ -630,7 +631,7 @@ async fn a_failed_conversion_fails_the_download_and_preparing_again_makes_it() {
         DownloadTracks::All,
     )
     .await;
-    let failed = settled(&phone, &session, &first.id).await.state;
+    let failed = settled(&phone, &session, first.id.as_str()).await.state;
     mode(0o644).unwrap();
     let again = prepared(
         &phone,
@@ -639,7 +640,7 @@ async fn a_failed_conversion_fails_the_download_and_preparing_again_makes_it() {
         DownloadTracks::All,
     )
     .await;
-    let then = settled(&phone, &session, &again.id).await.state;
+    let then = settled(&phone, &session, again.id.as_str()).await.state;
     assert_eq!(
         (
             matches!(
@@ -670,10 +671,10 @@ async fn another_user_s_download_is_gone_to_ask_about_and_not_found_to_read_or_c
         DownloadTracks::All,
     )
     .await;
-    ready(&linux, &alice, &info.id).await;
+    ready(&linux, &alice, info.id.as_str()).await;
     let bob = linux.login("bob", PASSWORD).await;
-    let asked = status(&linux, &bob, &info.id).await;
-    let (read_by_bob, _) = read(&linux, &bob, &info.id, 0, 1 << 20).await;
+    let asked = status(&linux, &bob, info.id.as_str()).await;
+    let (read_by_bob, _) = read(&linux, &bob, info.id.as_str(), 0, 1 << 20).await;
     let cancelled = linux
         .call(
             Some(&bob),
@@ -693,7 +694,7 @@ async fn another_user_s_download_is_gone_to_ask_about_and_not_found_to_read_or_c
             matches!(&read_by_bob, ResourceResponse::Error { error } if not_found(error)),
             matches!(&cancelled, Response::Err(e) if not_found(e)),
             matches!(
-                settled(&linux, &alice, &info.id).await.state,
+                settled(&linux, &alice, info.id.as_str()).await.state,
                 DownloadState::Ready { .. }
             )
         ),
@@ -715,7 +716,7 @@ async fn an_unknown_id_among_those_asked_about_is_gone_alone() {
         .call(
             Some(&alice),
             Request::DownloadStatus {
-                ids: vec![unknown.clone(), info.id.clone()],
+                ids: vec![unknown.clone().into(), info.id.clone()],
             },
         )
         .await;
@@ -727,7 +728,7 @@ async fn an_unknown_id_among_those_asked_about_is_gone_alone() {
             downloads.into_iter().map(|d| d.id).collect::<Vec<_>>(),
             gone
         ),
-        (vec![info.id], vec![unknown])
+        (vec![info.id], vec![unknown.into()])
     );
     server.stop().await;
 }
@@ -741,9 +742,14 @@ async fn a_cancelled_download_s_file_goes_once_no_download_names_it() {
     let (linux, alice) = device(&server, Platform::Linux, "alice").await;
     let bob = linux.login("bob", PASSWORD).await;
     let of_alice = prepared(&linux, &alice, DownloadSource::Original, first_audio()).await;
-    ready(&linux, &alice, &of_alice.id).await;
+    ready(&linux, &alice, of_alice.id.as_str()).await;
     let of_bob = prepared(&linux, &bob, DownloadSource::Original, first_audio()).await;
-    let row = server.store.download(&of_alice.id).await.unwrap().unwrap();
+    let row = server
+        .store
+        .download(&spoolframe_protocol::DownloadId::from(of_alice.id.as_str()))
+        .await
+        .unwrap()
+        .unwrap();
     let spoolframe_server::store::downloads::StoredState::Ready { file, .. } = row.state else {
         panic!("not ready: {row:?}");
     };
@@ -751,13 +757,13 @@ async fn a_cancelled_download_s_file_goes_once_no_download_names_it() {
         let linux = linux.clone();
         async move {
             linux
-                .call(Some(&session), Request::CancelDownload { id })
+                .call(Some(&session), Request::CancelDownload { id: id.into() })
                 .await
         }
     };
-    let first = cancel(alice.clone(), of_alice.id.clone()).await;
+    let first = cancel(alice.clone(), of_alice.id.to_string()).await;
     let kept = Path::new(&file).exists();
-    let second = cancel(bob.clone(), of_bob.id.clone()).await;
+    let second = cancel(bob.clone(), of_bob.id.to_string()).await;
     assert_eq!(
         (first, kept, second, Path::new(&file).exists()),
         (
@@ -838,8 +844,8 @@ async fn a_download_reads_whole_over_a_relay_alone() {
         DownloadTracks::All,
     )
     .await;
-    let (_, told) = ready(&linux, &session, &info.id).await;
-    let bytes = read_from(&linux, &session, &info.id, 0, 1 << 20).await;
+    let (_, told) = ready(&linux, &session, info.id.as_str()).await;
+    let bytes = read_from(&linux, &session, info.id.as_str(), 0, 1 << 20).await;
     let relayed = linux
         .conn
         .paths()
@@ -1026,7 +1032,7 @@ async fn a_profile_whose_copy_is_made_is_ready() {
         name: "Mobile (H.264)".into(),
     };
     let info = prepared(&linux, &session, h264.clone(), first_audio()).await;
-    ready(&linux, &session, &info.id).await;
+    ready(&linux, &session, info.id.as_str()).await;
     let estimates = options(&linux, &session).await.estimates;
     let made = estimates.iter().find(|e| e.source == h264).unwrap();
     assert_eq!(made.readiness, Ready, "{estimates:?}");

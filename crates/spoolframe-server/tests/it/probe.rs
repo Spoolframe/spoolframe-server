@@ -370,7 +370,7 @@ async fn another_device_and_another_user_are_refused_an_hls_playback_and_its_pro
         .into_iter()
         .find(|u| u.username == USER)
         .unwrap();
-    let id = support::movie().id().to_string();
+    let id = support::movie().id().clone();
     let written = server
         .store
         .watch_states(Principal::LocalUser(user.id), std::slice::from_ref(&id))

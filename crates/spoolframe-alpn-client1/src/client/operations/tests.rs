@@ -49,7 +49,7 @@ fn media() -> spoolframe_types::MediaId {
 
 fn change_subtitle() -> Request {
     Request::ChangeSubtitle {
-        handle: spoolframe_protocol::PlaybackHandle("h".into()),
+        handle: spoolframe_protocol::PlaybackHandle::from("h"),
         subtitle: None,
         bitmap: Default::default(),
         position_ms: 0,
@@ -93,7 +93,7 @@ fn confirm_at_once(cache: &ClientOperations, users: usize, reply: &RpcReply) {
     let begun: Vec<_> = (0..users)
         .map(|i| {
             let user = format!("user-{i}");
-            op.id = format!("{user}-confirm");
+            op.id = format!("{user}-confirm").into();
             cache
                 .begin(
                     of(&user, &user),
@@ -202,7 +202,7 @@ fn eight_strangers_refused_requests_leave_room_for_a_ninth_s_login() {
     for i in 0..spoolframe_services::operations::OWNER_SHARE {
         let endpoint = format!("stranger-{i}");
         for j in 0..share {
-            op.id = format!("{endpoint}-{j}");
+            op.id = format!("{endpoint}-{j}").into();
             let invocation = anonymous
                 .begin(
                     at(&endpoint),
@@ -292,7 +292,7 @@ fn device_sign_ins_waiting_leave_room_for_a_login() {
     for i in 0..spoolframe_services::operations::OWNER_SHARE {
         let endpoint = format!("stranger-{i}");
         for j in 0..share {
-            op.id = format!("{endpoint}-{j}");
+            op.id = format!("{endpoint}-{j}").into();
             pending.push(
                 cache
                     .begin(
@@ -327,7 +327,7 @@ fn device_sign_ins_waiting_leave_room_for_a_login() {
 fn progress_reports() -> [Request; 2] {
     [
         Request::UpdatePlaybackProgress {
-            handle: spoolframe_protocol::PlaybackHandle("h".into()),
+            handle: spoolframe_protocol::PlaybackHandle::from("h"),
             sequence: 1,
             position_ms: 0,
         },
@@ -352,7 +352,7 @@ fn reports_past_a_share_are_taken_and_a_start_still_is() {
         for n in 0..2 * share {
             now = 1 + n as u64 * 500;
             let op = Operation {
-                id: format!("report-{n}"),
+                id: format!("report-{n}").into(),
                 instance: "process-1".into(),
                 expires_at_ms: now + OPERATION_WINDOW_MS,
             };

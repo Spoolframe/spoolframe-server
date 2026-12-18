@@ -84,22 +84,22 @@ async fn a_report_is_sent_listed_read_and_deleted() {
     let listed = root.diagnostics_list().await.unwrap();
     assert_eq!(listed.len(), 1);
     let row = &listed[0];
-    assert_eq!(row.id, id);
+    assert_eq!(row.id, id.as_str());
     assert_eq!(row.user_name, "alice");
     assert!(row.user_id.starts_with("local:"), "{}", row.user_id);
     assert_eq!(row.endpoint_id, phone.endpoint.id().to_string());
     assert_eq!(row.device_model, "iPhone16,2");
     assert_eq!(row.log_bytes, log.len() as u64);
     assert!(row.has_note);
-    let detail = root.diagnostics(id.clone()).await.unwrap();
+    let detail = root.diagnostics(id.to_string()).await.unwrap();
     assert_eq!(detail.summary, *row);
     assert_eq!(detail.log, log);
     assert_eq!(detail.note.as_deref(), Some("It froze at the credits"));
-    root.diagnostics_delete(id.clone()).await.unwrap();
+    root.diagnostics_delete(id.to_string()).await.unwrap();
     assert!(root.diagnostics_list().await.unwrap().is_empty());
-    let gone = root.diagnostics(id.clone()).await.unwrap_err();
+    let gone = root.diagnostics(id.to_string()).await.unwrap_err();
     assert_eq!(code(gone), error_code::NO_SUCH_REPORT);
-    let gone = root.diagnostics_delete(id).await.unwrap_err();
+    let gone = root.diagnostics_delete(String::from(id)).await.unwrap_err();
     assert_eq!(code(gone), error_code::NO_SUCH_REPORT);
     server.stop().await;
 }
@@ -187,9 +187,12 @@ async fn a_consumer_cannot_read_them() {
     let alice = with_token(addr, &token).await;
     let refused = alice.diagnostics_list().await.unwrap_err();
     assert_eq!(code(refused), error_code::FORBIDDEN);
-    let refused = alice.diagnostics(id.clone()).await.unwrap_err();
+    let refused = alice.diagnostics(id.to_string()).await.unwrap_err();
     assert_eq!(code(refused), error_code::FORBIDDEN);
-    let refused = alice.diagnostics_delete(id).await.unwrap_err();
+    let refused = alice
+        .diagnostics_delete(String::from(id))
+        .await
+        .unwrap_err();
     assert_eq!(code(refused), error_code::FORBIDDEN);
     assert_eq!(root.diagnostics_list().await.unwrap().len(), 1);
     server.stop().await;
@@ -205,7 +208,12 @@ async fn the_sdk_sends_through_the_feature() {
     let storage = std::sync::Arc::new(MemoryStorage::default());
     let client = crate::sdk::client_on(&server, &storage).await;
     let alice = client
-        .sign_in(&server.server.id().to_string(), "alice", PASSWORD, false)
+        .sign_in(
+            &spoolframe_client_sdk::parse_server_key(&server.server.id().to_string()).unwrap(),
+            "alice",
+            PASSWORD,
+            false,
+        )
         .await
         .unwrap();
     let on = alice.feature::<Diagnostics>().unwrap();
@@ -232,7 +240,12 @@ async fn the_ffi_sends_through_the_feature() {
     let storage = std::sync::Arc::new(MemoryStorage::default());
     let client = crate::sdk::client_on(&server, &storage).await;
     let alice = client
-        .sign_in(&server.server.id().to_string(), "alice", PASSWORD, false)
+        .sign_in(
+            &spoolframe_client_sdk::parse_server_key(&server.server.id().to_string()).unwrap(),
+            "alice",
+            PASSWORD,
+            false,
+        )
         .await
         .unwrap();
     let alice = SpoolSession::from(alice);

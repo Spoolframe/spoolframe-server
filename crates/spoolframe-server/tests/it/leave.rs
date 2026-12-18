@@ -22,7 +22,7 @@ async fn watched(server: &TestServer, principal: Principal) {
         .save_watch(
             principal,
             WatchUpdate {
-                media_id: "plex:movie:1",
+                media_id: &"plex:movie:1".parse().unwrap(),
                 show_id: None,
                 external_ids: &[],
                 show_ids: &[],
@@ -52,7 +52,7 @@ async fn a_portable_user_who_leaves_loses_its_grant_and_its_data_here() {
     watched(&server, principal).await;
     server
         .store
-        .hide_continue(principal, "plex:movie:2", &[])
+        .hide_continue(principal, &"plex:movie:2".parse().unwrap(), &[])
         .await
         .unwrap();
     server

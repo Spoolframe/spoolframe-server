@@ -55,9 +55,10 @@ fn is_home(server: &TestServer, url: &url::Url) -> bool {
 /// reach it.
 fn relay_only_link(server: &TestServer) -> String {
     Invite {
-        server: server.server.id().to_string(),
         relays: server.server.told().relays(),
-        ..Invite::default()
+        ..Invite::new(spoolframe_kernel::identity::endpoint_key(
+            &server.server.id(),
+        ))
     }
     .link()
 }
@@ -159,7 +160,7 @@ pub(crate) async fn reaches(
 ) -> bool {
     forget_addresses(&storage).await;
     let client = device_on(relays, storage).await;
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     let reached = match client.connect(&id).await {
         Ok(_) => true,
         Err(SdkError::Unreachable(_)) => false,
@@ -189,7 +190,7 @@ async fn forget_addresses(storage: &MemoryStorage) {
 async fn a_server_s_relay_choice_wins_over_the_client_s_and_none_follows_it() {
     let (relay, url) = relay().await;
     let server = server_on("relay-choice", &url).await;
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     let storage = saved_through_relay(&server, false).await;
     // Chosen on by the invite: reached with the client's relays off.
     assert!(reaches(storage.clone(), false, &server).await);
@@ -217,7 +218,7 @@ async fn a_server_s_relay_choice_wins_over_the_client_s_and_none_follows_it() {
 async fn a_device_with_relays_off_never_reaches_a_server_without_a_choice_through_one() {
     let (relay, url) = relay().await;
     let server = server_on("relay-off", &url).await;
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     let storage = saved_through_relay(&server, true).await;
     let client = device_on(true, storage.clone()).await;
     client.set_server_relays(&id, None).await.unwrap();
@@ -234,7 +235,7 @@ async fn a_device_with_relays_off_never_reaches_a_server_without_a_choice_throug
 async fn turning_the_device_s_relays_on_reaches_a_server_without_a_choice_at_once() {
     let (relay, url) = relay().await;
     let server = server_on("relay-default-live", &url).await;
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     let storage = saved_through_relay(&server, true).await;
     let client = device_on(true, storage.clone()).await;
     client.set_server_relays(&id, None).await.unwrap();
@@ -259,7 +260,7 @@ async fn turning_the_device_s_relays_on_reaches_a_server_without_a_choice_at_onc
 async fn an_edited_relay_list_is_the_one_dialled() {
     let (relay, url) = relay().await;
     let server = server_on("relay-edited", &url).await;
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     let storage = saved_through_relay(&server, true).await;
     let client = device_on(true, storage.clone()).await;
     client
@@ -302,10 +303,11 @@ async fn a_relay_that_cannot_be_reached_does_not_stop_a_direct_connection() {
     let server = TestServer::start_with(support::fresh_dir("relay-dead").await, options).await;
     assert_eq!(server.server.told().relays(), [dead.to_string()]);
     let link = Invite {
-        server: server.server.id().to_string(),
         addrs: server.server.addr().ip_addrs().copied().collect(),
         relays: server.server.told().relays(),
-        ..Invite::default()
+        ..Invite::new(spoolframe_kernel::identity::endpoint_key(
+            &server.server.id(),
+        ))
     }
     .link();
     let client = device(true).await;
@@ -383,9 +385,10 @@ async fn a_device_with_only_the_key_finds_the_server_through_its_record() {
         "no record naming {relay_attr} was published"
     );
     let link = Invite {
-        server: server.server.id().to_string(),
         lookup: Some(lookup.to_string()),
-        ..Invite::default()
+        ..Invite::new(spoolframe_kernel::identity::endpoint_key(
+            &server.server.id(),
+        ))
     }
     .link();
     let client = device(true).await;

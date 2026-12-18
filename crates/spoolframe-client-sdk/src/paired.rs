@@ -222,9 +222,15 @@ mod tests {
     use spoolframe_protocol::ServerRow;
     use spoolframe_types::{LibraryId, LibraryKind, MediaKind, Namespace};
 
+    /// The server id a short name stands for: padded to a server id's
+    /// length.
+    fn sid(name: &str) -> spoolframe_protocol::ServerId {
+        spoolframe_protocol::ServerId::parse(&format!("{name:a<16}")).unwrap()
+    }
+
     fn server(id: &str, name: &str, online: bool) -> LibraryServer {
         LibraryServer {
-            server_id: id.into(),
+            server_id: sid(id),
             name: name.into(),
             online,
         }
@@ -234,7 +240,7 @@ mod tests {
         let own = LibraryId::new(Namespace::Plex, key).unwrap();
         Library {
             id: match &server {
-                Some(s) => LibraryId::federated(&s.server_id, &own).unwrap(),
+                Some(s) => LibraryId::federated(&s.server_id, &own),
                 None => own,
             },
             title: key.into(),
@@ -264,7 +270,7 @@ mod tests {
     fn movie(origin: Option<&str>, key: &str) -> MediaId {
         let own = MediaId::new(Namespace::Plex, MediaKind::Movie, key).unwrap();
         match origin {
-            Some(origin) => MediaId::federated(origin, &own).unwrap(),
+            Some(origin) => MediaId::federated(&sid(origin), &own),
             None => own,
         }
     }

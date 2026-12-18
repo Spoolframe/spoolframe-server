@@ -35,11 +35,30 @@ async fn alice(stub: &Stub) -> (Client, Session) {
     )
     .await
     .unwrap();
-    client.add_address(&stub.id(), stub.addrs()).unwrap();
-    client.connect(&stub.id()).await.unwrap();
-    client.pin(&stub.id(), true).await.unwrap();
+    client
+        .add_address(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            stub.addrs(),
+        )
+        .unwrap();
+    client
+        .connect(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+        .await
+        .unwrap();
+    client
+        .pin(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
     let session = client
-        .sign_in(&stub.id(), "alice", "correct horse", false)
+        .sign_in(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            "alice",
+            "correct horse",
+            false,
+        )
         .await
         .unwrap();
     (client, session)
@@ -58,19 +77,28 @@ async fn every_formerly_gated_call_is_sent() {
         .create_playlist("Heists", Kinds::default(), Visibility::Personal)
         .await;
     let _ = session.playlists().await;
-    let _ = session.remove_playlist_art("p").await;
-    let _ = session.upcoming_in_playlist("p", 10).await;
     let _ = session
-        .set_playlist_settings("p", spoolframe_client_sdk::PlaySettings::default())
+        .remove_playlist_art(&spoolframe_protocol::PlaylistId::from("p"))
+        .await;
+    let _ = session
+        .upcoming_in_playlist(&spoolframe_protocol::PlaylistId::from("p"), 10)
+        .await;
+    let _ = session
+        .set_playlist_settings(
+            &spoolframe_protocol::PlaylistId::from("p"),
+            spoolframe_client_sdk::PlaySettings::default(),
+        )
         .await;
     let _ = session.like(std::slice::from_ref(&album)).await;
-    let _ = session.share_candidates("p", "", 0, 10).await;
+    let _ = session
+        .share_candidates(&spoolframe_protocol::PlaylistId::from("p"), "", 0, 10)
+        .await;
     let _ = session.sync_subtitle(&film, 0).await;
     let _ = session.use_original_subtitle_timing(&film, 0).await;
     let _ = session.set_subtitle_offset(&film, 0, 1_500).await;
     let _ = session.search_subtitles(&film, None).await;
     let _ = session.download_subtitle(&film, "opensubtitles:101").await;
-    let _ = session.remove_subtitle_download(&film, "d1").await;
+    let _ = session.remove_subtitle_download(&film, &"d1".into()).await;
     let _ = session.recently_played(None, 0, 10).await;
     let sent: Vec<(&str, usize)> = [
         "create_playlist",

@@ -58,7 +58,10 @@ async fn who_am_i_names_the_user_by_a_uuidv7() {
     else {
         panic!("not WhoAmI");
     };
-    let uuid = user_id.strip_prefix("local:").expect(&user_id);
+    let uuid = user_id
+        .as_str()
+        .strip_prefix("local:")
+        .unwrap_or_else(|| panic!("{user_id}"));
     let groups: Vec<_> = uuid.split('-').map(str::len).collect();
     assert_eq!(groups, [8, 4, 4, 4, 12], "{user_id}");
     assert!(
@@ -169,7 +172,7 @@ async fn sessions_are_listed_with_device_names_and_no_tokens() {
         ]
     );
     let shown = format!("{sessions:?}");
-    assert!(!shown.contains(&on_tv.0), "a token leaked: {shown}");
+    assert!(!shown.contains(on_tv.expose()), "a token leaked: {shown}");
     tv.close().await;
     laptop.close().await;
     server.stop().await;
@@ -312,7 +315,7 @@ async fn devices_and_sessions_say_what_kind_of_client_each_device_runs() {
     let platform_of = |id: &str| {
         devices
             .iter()
-            .find(|d| d.endpoint_id == id)
+            .find(|d| d.endpoint_id.to_string() == id)
             .unwrap()
             .platform
     };
@@ -371,7 +374,7 @@ async fn a_device_from_before_platforms_were_kept_gets_one_when_it_connects() {
             };
             devices
                 .into_iter()
-                .find(|d| d.endpoint_id == tv_id)
+                .find(|d| d.endpoint_id.to_string() == tv_id)
                 .unwrap()
                 .platform
         }

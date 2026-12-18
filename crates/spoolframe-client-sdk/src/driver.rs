@@ -788,7 +788,7 @@ mod tests {
                 }
             };
             Ok(Playback {
-                handle: PlaybackHandle(n.to_string()),
+                handle: PlaybackHandle::from(n.to_string()),
                 plan,
                 size: 100,
                 chosen: None,
@@ -800,7 +800,7 @@ mod tests {
             })
         }
         async fn read(&self, h: &PlaybackHandle, _: u64, _: u64) -> Result<Vec<u8>, SdkError> {
-            if h.0 == "1" && self.expired.load(SeqCst) {
+            if h.as_str() == "1" && self.expired.load(SeqCst) {
                 return Err(SdkError::PlaybackExpired);
             }
             Ok(vec![1])
@@ -884,7 +884,7 @@ mod tests {
         fn subtitle_timings(
             &self,
         ) -> Option<(
-            String,
+            spoolframe_protocol::EndpointKey,
             tokio::sync::broadcast::Receiver<crate::SubtitleTimingEvent>,
         )> {
             None
@@ -904,7 +904,7 @@ mod tests {
             let resume = resume.map(|r| r.as_secs());
             self.0
                 .borrow_mut()
-                .push(format!("load:{}:{}:{resume:?}", p.handle.0, p.epoch));
+                .push(format!("load:{}:{}:{resume:?}", p.handle.as_str(), p.epoch));
         }
         fn play(&self) {
             self.0.borrow_mut().push("play".into());

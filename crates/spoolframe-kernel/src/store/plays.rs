@@ -5,10 +5,12 @@ use std::collections::HashMap;
 
 use spoolframe_protocol::recently_played::PlaySource;
 use spoolframe_types::{
-    MediaKind, RecentMoviesMode, RecentMusicMode, RecentShowsMode, RecentlyPlayedPreferences,
+    ExternalId, MediaId, MediaKind, RecentMoviesMode, RecentMusicMode, RecentShowsMode,
+    RecentlyPlayedPreferences,
 };
 use sqlx::{QueryBuilder, Sqlite};
 
+use super::ids::PlaybackId;
 use super::{Store, StoreError, push_in_list};
 use crate::principal::Principal;
 
@@ -43,48 +45,87 @@ impl PlayedKind {
 }
 
 /// One play, as stored.
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayRow {
     pub id: i64,
-    pub media_id: String,
+    pub media_id: MediaId,
     pub kind: String,
-    pub show_id: Option<String>,
-    pub album_id: Option<String>,
-    pub artist_id: Option<String>,
+    pub show_id: Option<MediaId>,
+    pub album_id: Option<MediaId>,
+    pub artist_id: Option<MediaId>,
     pub started_at: i64,
     pub ended_at: i64,
     pub played_ms: i64,
     pub duration_ms: Option<i64>,
     pub counted: bool,
     pub closed: bool,
-    pub endpoint_id: Option<String>,
+    pub endpoint_id: Option<spoolframe_protocol_types::EndpointKey>,
     pub device_name: Option<String>,
     pub path: String,
-    pub playback_id: Option<String>,
-    /// Where it was started: `album`, `playlist` or `queued`.
-    pub source_kind: Option<String>,
-    pub source_id: Option<String>,
+    pub playback_id: Option<PlaybackId>,
+    /// Where a track's play was started; `None` for one from before it
+    /// was kept, or of a source this build does not read.
+    pub source: Option<PlaySource>,
     /// An episode's season.
-    pub season_id: Option<String>,
+    pub season_id: Option<MediaId>,
+}
+
+impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for PlayRow {
+    fn from_row(row: &'r sqlx::sqlite::SqliteRow) -> Result<Self, sqlx::Error> {
+        use sqlx::Row;
+        let source_kind: Option<String> = row.try_get("source_kind")?;
+        let source_id: Option<String> = row.try_get("source_id")?;
+        Ok(Self {
+            id: row.try_get("id")?,
+            media_id: row.try_get("media_id")?,
+            kind: row.try_get("kind")?,
+            show_id: row.try_get("show_id")?,
+            album_id: row.try_get("album_id")?,
+            artist_id: row.try_get("artist_id")?,
+            started_at: row.try_get("started_at")?,
+            ended_at: row.try_get("ended_at")?,
+            played_ms: row.try_get("played_ms")?,
+            duration_ms: row.try_get("duration_ms")?,
+            counted: row.try_get("counted")?,
+            closed: row.try_get("closed")?,
+            endpoint_id: row.try_get("endpoint_id")?,
+            device_name: row.try_get("device_name")?,
+            path: row.try_get("path")?,
+            playback_id: row.try_get("playback_id")?,
+            source: source_of(source_kind.as_deref(), source_id.as_deref()),
+            season_id: row.try_get("season_id")?,
+        })
+    }
+}
+
+/// The source the `source_kind` and `source_id` columns keep, as
+/// [`source_columns`] wrote it: one this build does not read is none.
+fn source_of(kind: Option<&str>, id: Option<&str>) -> Option<PlaySource> {
+    match (kind?, id) {
+        ("album", Some(id)) => id.parse().ok().map(|id| PlaySource::Album { id }),
+        ("playlist", Some(id)) => Some(PlaySource::Playlist { id: id.into() }),
+        ("queued", _) => Some(PlaySource::Queued),
+        _ => None,
+    }
 }
 
 /// A play to open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewPlay<'a> {
-    pub media_id: &'a str,
+    pub media_id: &'a MediaId,
     pub kind: PlayedKind,
-    pub show_id: Option<&'a str>,
-    pub album_id: Option<&'a str>,
-    pub artist_id: Option<&'a str>,
-    pub external_ids: &'a [String],
+    pub show_id: Option<&'a MediaId>,
+    pub album_id: Option<&'a MediaId>,
+    pub artist_id: Option<&'a MediaId>,
+    pub external_ids: &'a [ExternalId],
     pub duration_ms: Option<i64>,
-    pub endpoint_id: Option<&'a str>,
+    pub endpoint_id: Option<&'a spoolframe_protocol_types::EndpointKey>,
     pub device_name: Option<&'a str>,
-    pub playback_id: Option<&'a str>,
+    pub playback_id: Option<&'a PlaybackId>,
     /// Where a track's play was started.
     pub source: Option<&'a PlaySource>,
     /// An episode's season.
-    pub season_id: Option<&'a str>,
+    pub season_id: Option<&'a MediaId>,
 }
 
 /// `source` as the `source_kind` and `source_id` columns keep it: an
@@ -92,7 +133,7 @@ pub struct NewPlay<'a> {
 fn source_columns(source: Option<&PlaySource>) -> (Option<&'static str>, Option<String>) {
     match source {
         Some(PlaySource::Album { id }) => (Some("album"), Some(id.to_string())),
-        Some(PlaySource::Playlist { id }) => (Some("playlist"), Some(id.clone())),
+        Some(PlaySource::Playlist { id }) => (Some("playlist"), Some(id.to_string())),
         Some(PlaySource::Queued) => (Some("queued"), None),
         _ => (None, None),
     }
@@ -101,23 +142,23 @@ fn source_columns(source: Option<&PlaySource>) -> (Option<&'static str>, Option<
 /// What a "Recently played" row card is of, by its id.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RowCard {
-    /// A film's MediaId.
-    Movie(String),
-    /// A show's MediaId.
-    Show(String),
-    /// A season's MediaId.
-    Season(String),
-    /// The season of the episode with this MediaId, to look up: its play
-    /// is from before plays kept the season.
-    SeasonOf(String),
-    /// An episode's MediaId.
-    Episode(String),
-    /// An album's MediaId.
-    Album(String),
-    /// A playlist's id.
+    /// A film.
+    Movie(MediaId),
+    /// A show.
+    Show(MediaId),
+    /// A season.
+    Season(MediaId),
+    /// The season of this episode, to look up: its play is from before
+    /// plays kept the season.
+    SeasonOf(MediaId),
+    /// An episode.
+    Episode(MediaId),
+    /// An album.
+    Album(MediaId),
+    /// A playlist, by its id.
     Playlist(String),
-    /// A track's MediaId.
-    Track(String),
+    /// A track.
+    Track(MediaId),
 }
 
 /// How [`Store::recently_played_row`] makes each play a card: by the
@@ -447,8 +488,8 @@ impl Store {
     pub async fn play_summaries(
         &self,
         principal: Principal,
-        media_ids: &[String],
-    ) -> Result<HashMap<String, PlaySummary>, StoreError> {
+        media_ids: &[MediaId],
+    ) -> Result<HashMap<MediaId, PlaySummary>, StoreError> {
         if media_ids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -461,7 +502,7 @@ impl Store {
             .push(" AND media_id IN ");
         push_in_list(&mut query, media_ids);
         query.push(" GROUP BY media_id");
-        let rows: Vec<(String, i64, i64)> = query.build_query_as().fetch_all(&self.pool).await?;
+        let rows: Vec<(MediaId, i64, i64)> = query.build_query_as().fetch_all(&self.pool).await?;
         Ok(rows
             .into_iter()
             .map(|(id, count, last)| {
@@ -481,7 +522,7 @@ impl Store {
         offset: u32,
         limit: u32,
         federated: bool,
-    ) -> Result<(Vec<String>, u32), StoreError> {
+    ) -> Result<(Vec<MediaId>, u32), StoreError> {
         let principal = principal.to_string();
         let filter = |query: &mut QueryBuilder<Sqlite>| {
             query
@@ -506,7 +547,7 @@ impl Store {
         let mut count: QueryBuilder<Sqlite> = QueryBuilder::new("SELECT count(DISTINCT media_id)");
         filter(&mut count);
         // Two reads of the pool, side by side.
-        let (ids, total): (Vec<String>, i64) = tokio::try_join!(
+        let (ids, total): (Vec<MediaId>, i64) = tokio::try_join!(
             page.build_query_scalar().fetch_all(&self.pool),
             count.build_query_scalar().fetch_one(&self.pool),
         )?;
@@ -553,15 +594,17 @@ impl Store {
         Ok(rows
             .into_iter()
             .filter_map(|(card, id)| {
+                // A card whose id does not read as its kind's is none.
+                let item = || id.parse::<MediaId>().ok();
                 Some(match card.as_str() {
-                    "movie" => RowCard::Movie(id),
-                    "show" => RowCard::Show(id),
-                    "season" => RowCard::Season(id),
-                    "season_of" => RowCard::SeasonOf(id),
-                    "episode" => RowCard::Episode(id),
-                    "album" => RowCard::Album(id),
+                    "movie" => RowCard::Movie(item()?),
+                    "show" => RowCard::Show(item()?),
+                    "season" => RowCard::Season(item()?),
+                    "season_of" => RowCard::SeasonOf(item()?),
+                    "episode" => RowCard::Episode(item()?),
+                    "album" => RowCard::Album(item()?),
                     "playlist" => RowCard::Playlist(id),
-                    "track" => RowCard::Track(id),
+                    "track" => RowCard::Track(item()?),
                     _ => return None,
                 })
             })
@@ -575,8 +618,8 @@ impl Store {
         &self,
         principal: Principal,
         limit: u32,
-    ) -> Result<Vec<String>, StoreError> {
-        Ok(sqlx::query_scalar(
+    ) -> Result<Vec<MediaId>, StoreError> {
+        let ids: Vec<String> = sqlx::query_scalar(
             "SELECT media_id FROM plays \
              WHERE principal = ?1 AND kind = 'episode' AND counted = 1 AND season_id IS NULL \
              GROUP BY media_id ORDER BY max(ended_at) DESC LIMIT ?2",
@@ -584,7 +627,10 @@ impl Store {
         .bind(principal.to_string())
         .bind(limit)
         .fetch_all(&self.pool)
-        .await?)
+        .await?;
+        // One an older build kept that is not a media id has no season to
+        // look up: left out, as its lookup failed then.
+        Ok(ids.into_iter().filter_map(|id| id.parse().ok()).collect())
     }
 
     /// Keep each `(episode, season)` of `seasons` as the season of
@@ -593,7 +639,7 @@ impl Store {
     pub async fn note_play_seasons(
         &self,
         principal: Principal,
-        seasons: &[(String, String)],
+        seasons: &[(MediaId, MediaId)],
     ) -> Result<(), StoreError> {
         if seasons.is_empty() {
             return Ok(());
@@ -623,9 +669,9 @@ impl Store {
     pub async fn plays_under_another_key(
         &self,
         principal: Principal,
-        media_id: &str,
-        external_ids: &[String],
-    ) -> Result<Option<String>, StoreError> {
+        media_id: &MediaId,
+        external_ids: &[ExternalId],
+    ) -> Result<Option<MediaId>, StoreError> {
         if external_ids.is_empty() {
             return Ok(None);
         }
@@ -650,8 +696,8 @@ impl Store {
     pub async fn move_plays(
         &self,
         principal: Principal,
-        from: &str,
-        to: &str,
+        from: &MediaId,
+        to: &MediaId,
     ) -> Result<(), StoreError> {
         let principal = principal.to_string();
         let mut tx = self.begin_write().await?;
@@ -685,19 +731,22 @@ mod tests {
 
     const ALICE: Principal = Principal::LocalUser(LocalUserId::from_uuid(uuid::Uuid::from_u128(1)));
     const BOB: Principal = Principal::LocalUser(LocalUserId::from_uuid(uuid::Uuid::from_u128(2)));
+    /// The device the plays here are played on.
+    const DEVICE: spoolframe_protocol_types::EndpointKey =
+        spoolframe_protocol_types::EndpointKey::from_bytes([0xe0; 32]);
 
-    fn play<'a>(media_id: &'a str, kind: PlayedKind, ids: &'a [String]) -> NewPlay<'a> {
+    fn play<'a>(media_id: &'a str, kind: PlayedKind, ids: &'a [ExternalId]) -> NewPlay<'a> {
         NewPlay {
-            media_id,
+            media_id: crate::store::test_helpers::parsed(media_id),
             kind,
             show_id: None,
             album_id: None,
             artist_id: None,
             external_ids: ids,
             duration_ms: Some(300_000),
-            endpoint_id: Some("e"),
+            endpoint_id: Some(&DEVICE),
             device_name: None,
-            playback_id: Some("p"),
+            playback_id: Some(crate::store::test_helpers::parsed("p")),
             source: None,
             season_id: None,
         }
@@ -706,7 +755,7 @@ mod tests {
     /// Alice's counted play of `track`, on `album`, from `source`.
     async fn played(store: &Store, track: &str, album: &str, source: Option<PlaySource>) {
         let mut new = play(track, PlayedKind::Track, &[]);
-        new.album_id = Some(album);
+        new.album_id = Some(crate::store::test_helpers::parsed(album));
         new.source = source.as_ref();
         let id = store.open_play(ALICE, new).await.unwrap();
         store.update_play(id, COUNTED).await.unwrap();
@@ -716,8 +765,8 @@ mod tests {
     /// (`None`: a play from before plays kept it).
     async fn watched(store: &Store, episode: &str, season: Option<&str>) {
         let mut new = play(episode, PlayedKind::Episode, &[]);
-        new.show_id = Some("plex:show:10");
-        new.season_id = season;
+        new.show_id = Some(crate::store::test_helpers::parsed("plex:show:10"));
+        new.season_id = season.map(crate::store::test_helpers::parsed);
         let id = store.open_play(ALICE, new).await.unwrap();
         store.update_play(id, COUNTED).await.unwrap();
     }
@@ -798,8 +847,8 @@ mod tests {
         }
     }
 
-    fn card(kind: fn(String) -> RowCard, id: &str) -> RowCard {
-        kind(id.to_owned())
+    fn card(kind: fn(MediaId) -> RowCard, id: &str) -> RowCard {
+        kind(id.parse().unwrap())
     }
 
     #[tokio::test]
@@ -810,7 +859,7 @@ mod tests {
             row(&store, with_music(RecentMusicMode::Sources)).await,
             [
                 card(RowCard::Track, "plex:track:3"),
-                card(RowCard::Playlist, "p1"),
+                RowCard::Playlist("p1".to_owned()),
                 card(RowCard::Album, "plex:album:1"),
             ]
         );
@@ -883,7 +932,7 @@ mod tests {
                 card(RowCard::Album, "plex:album:1"),
                 card(RowCard::Episode, "plex:episode:15"),
                 card(RowCard::Episode, "plex:episode:13"),
-                card(RowCard::Playlist, "p1"),
+                RowCard::Playlist("p1".to_owned()),
                 card(RowCard::Episode, "plex:episode:12"),
                 card(RowCard::Movie, "plex:movie:1"),
             ]
@@ -932,7 +981,7 @@ mod tests {
             row(&store, preferences).await,
             [
                 card(RowCard::Album, "plex:album:1"),
-                card(RowCard::Playlist, "p1"),
+                RowCard::Playlist("p1".to_owned()),
             ]
         );
     }
@@ -986,11 +1035,14 @@ mod tests {
         let rows = store.all_plays(ALICE).await.unwrap();
         assert_eq!(
             (
-                rows[0].source_kind.as_deref(),
-                rows[0].source_id.as_deref(),
-                rows[1].season_id.as_deref()
+                rows[0].source.clone(),
+                rows[1]
+                    .season_id
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .as_deref()
             ),
-            (Some("playlist"), Some("p1"), Some("plex:season:11"))
+            (Some(playlist("p1")), Some("plex:season:11"))
         );
     }
 
@@ -1078,6 +1130,7 @@ mod tests {
             .recently_played(ALICE, &[], 0, 10, false)
             .await
             .unwrap();
+        let all: Vec<String> = all.iter().map(ToString::to_string).collect();
         assert_eq!(all, ["plex:track:3", "plex:track:1", "plex:movie:2"]);
         assert_eq!(total, 3);
         let (tracks, total) = store
@@ -1086,20 +1139,26 @@ mod tests {
             .unwrap();
         assert_eq!(
             (tracks.as_slice(), total),
-            (&["plex:track:1".to_owned()][..], 2)
+            (&["plex:track:1".parse().unwrap()][..], 2)
         );
         let summaries = store
-            .play_summaries(ALICE, &["plex:track:1".into(), "plex:track:4".into()])
+            .play_summaries(
+                ALICE,
+                &[
+                    "plex:track:1".parse().unwrap(),
+                    "plex:track:4".parse().unwrap(),
+                ],
+            )
             .await
             .unwrap();
-        assert_eq!(summaries["plex:track:1"].count, 2);
-        assert!(!summaries.contains_key("plex:track:4"));
+        assert_eq!(summaries[&"plex:track:1".parse().unwrap()].count, 2);
+        assert!(!summaries.contains_key(&"plex:track:4".parse().unwrap()));
     }
 
     #[tokio::test]
     async fn plays_are_found_and_moved_through_their_external_ids() {
         let store = test_store("plays-relink").await;
-        let ids = vec!["mbid://1".to_owned()];
+        let ids = vec![ExternalId::from("mbid://1")];
         for _ in 0..2 {
             let id = store
                 .open_play(ALICE, play("plex:track:1", PlayedKind::Track, &ids))
@@ -1108,13 +1167,16 @@ mod tests {
             store.update_play(id, COUNTED).await.unwrap();
         }
         let old = store
-            .plays_under_another_key(ALICE, "plex:track:99", &ids)
+            .plays_under_another_key(ALICE, &"plex:track:99".parse().unwrap(), &ids)
             .await
             .unwrap();
-        assert_eq!(old.as_deref(), Some("plex:track:1"));
+        assert_eq!(
+            old.as_ref().map(ToString::to_string).as_deref(),
+            Some("plex:track:1")
+        );
         assert_eq!(
             store
-                .plays_under_another_key(BOB, "plex:track:99", &ids)
+                .plays_under_another_key(BOB, &"plex:track:99".parse().unwrap(), &ids)
                 .await
                 .unwrap(),
             None
@@ -1134,24 +1196,29 @@ mod tests {
             .unwrap();
         assert_eq!(
             store
-                .plays_under_another_key(ALICE, "plex:track:99", &ids)
+                .plays_under_another_key(ALICE, &"plex:track:99".parse().unwrap(), &ids)
                 .await
                 .unwrap()
+                .map(|id| id.to_string())
                 .as_deref(),
             Some("plex:track:1")
         );
         store
-            .move_plays(ALICE, "plex:track:1", "plex:track:99")
+            .move_plays(
+                ALICE,
+                &"plex:track:1".parse().unwrap(),
+                &"plex:track:99".parse().unwrap(),
+            )
             .await
             .unwrap();
         let summaries = store
-            .play_summaries(ALICE, &["plex:track:99".into()])
+            .play_summaries(ALICE, &["plex:track:99".parse().unwrap()])
             .await
             .unwrap();
-        assert_eq!(summaries["plex:track:99"].count, 2);
+        assert_eq!(summaries[&"plex:track:99".parse().unwrap()].count, 2);
         assert_eq!(
             store
-                .plays_under_another_key(ALICE, "plex:track:99", &ids)
+                .plays_under_another_key(ALICE, &"plex:track:99".parse().unwrap(), &ids)
                 .await
                 .unwrap(),
             None

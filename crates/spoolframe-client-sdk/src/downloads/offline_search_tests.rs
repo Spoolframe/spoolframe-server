@@ -74,7 +74,7 @@ impl Device {
         let mut m = Store::manifest(
             kind,
             super::super::store::key_hash(&[&format!("{user}-{}", item.id())]),
-            "server".into(),
+            crate::test_fixtures::key_of("server"),
             user.into(),
             user.into(),
             item,
@@ -85,7 +85,7 @@ impl Device {
             1,
         );
         m.show = show;
-        m.holds = vec![Hold::download(user)];
+        m.holds = vec![Hold::download(&spoolframe_protocol::UserId::from(user))];
         m.phase = DownloadPhase::Done;
         self.store.write(&m).unwrap();
     }
@@ -95,7 +95,7 @@ impl Device {
         let mut m = Store::manifest(
             EntryKind::Track,
             super::super::store::key_hash(&[&format!("track-{}", track.id())]),
-            "server".into(),
+            crate::test_fixtures::key_of("server"),
             "user".into(),
             "user".into(),
             track,
@@ -107,7 +107,7 @@ impl Device {
         );
         m.album = album;
         m.artist = artist;
-        m.holds = vec![Hold::download("user")];
+        m.holds = vec![Hold::download(&spoolframe_protocol::UserId::from("user"))];
         m.size = Some(3);
         m.offset = 3;
         m.phase = DownloadPhase::Done;
@@ -129,7 +129,7 @@ impl Device {
         let mut m = Store::manifest(
             EntryKind::Film,
             super::super::store::key_hash(&[&format!("{user}-elsewhere-{key}")]),
-            "server".into(),
+            crate::test_fixtures::key_of("server"),
             user.into(),
             user.into(),
             film(key, title, 2000),
@@ -139,7 +139,7 @@ impl Device {
             LocalWatch::default(),
             1,
         );
-        m.holds = vec![Hold::download(user)];
+        m.holds = vec![Hold::download(&spoolframe_protocol::UserId::from(user))];
         m.phase = DownloadPhase::Done;
         Store::new(self.store.root().to_path_buf())
             .write(&m)
@@ -147,7 +147,13 @@ impl Device {
     }
 
     fn search(&self, user: &str, request: SearchRequest) -> SearchResults {
-        search(&self.shared, "server", user, request).unwrap()
+        search(
+            &self.shared,
+            &crate::test_fixtures::key_of("server"),
+            &spoolframe_protocol::UserId::from(user),
+            request,
+        )
+        .unwrap()
     }
 }
 
@@ -384,9 +390,18 @@ fn a_profile_does_not_find_another_s_downloads() {
 fn a_locked_profile_finds_nothing() {
     let device = device("locked");
     device.video("user", film("1", "Alien", 1979), None);
-    device.shared.locks.seen("server", "user", true);
+    device.shared.locks.seen(
+        &crate::test_fixtures::key_of("server"),
+        &spoolframe_protocol::UserId::from("user"),
+        true,
+    );
     assert!(matches!(
-        search(&device.shared, "server", "user", all("alien")),
+        search(
+            &device.shared,
+            &crate::test_fixtures::key_of("server"),
+            &spoolframe_protocol::UserId::from("user"),
+            all("alien")
+        ),
         Err(SdkError::ProfileLocked)
     ));
 }

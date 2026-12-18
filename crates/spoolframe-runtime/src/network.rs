@@ -218,7 +218,12 @@ async fn close_signed_out(connections: Connections, auth: Auth, playbacks: Arc<P
         end_unplayed_remote_sessions(&auth, &playbacks);
         end_signed_out_playbacks(&auth, &playbacks).await;
         for endpoint in connections.known_endpoints() {
-            match auth.endpoint_has_any_session(&endpoint.to_string()).await {
+            match auth
+                .endpoint_has_any_session(&spoolframe_protocol::EndpointKey::from_bytes(
+                    *endpoint.as_bytes(),
+                ))
+                .await
+            {
                 Ok(true) => {}
                 Ok(false) => connections.sign_out(&endpoint),
                 Err(e) => tracing::warn!(error = %e, "cannot check a device's sessions"),
@@ -293,7 +298,7 @@ fn end_unplayed_remote_sessions(auth: &Auth, playbacks: &Playbacks) {
     let playing: std::collections::HashSet<String> = playbacks
         .sessions()
         .into_iter()
-        .map(|session| crate::auth::SessionToken(session.0).hash())
+        .map(|session| crate::auth::SessionToken::from(session.expose()).hash())
         .collect();
     let ended = auth
         .remote_sessions()
@@ -307,7 +312,7 @@ fn end_unplayed_remote_sessions(auth: &Auth, playbacks: &Playbacks) {
 /// looked up is left to the next check, and to each read's recheck.
 async fn end_signed_out_playbacks(auth: &Auth, playbacks: &Playbacks) {
     for session in playbacks.sessions() {
-        match auth.session_owner(&session.0).await {
+        match auth.session_owner(session.expose()).await {
             Ok(Some(owner)) if owner.live => {}
             Ok(_) => {
                 playbacks.end_session(&session);
@@ -777,7 +782,11 @@ mod tests {
             remote_requests_each: 1,
             ..Admission::default()
         });
-        let pairs = |p: &[&str]| p.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+        let pairs = |p: &[&str]| {
+            p.iter()
+                .map(|p| spoolframe_kernel::store::federation::PeerId::from((*p).to_owned()))
+                .collect::<Vec<_>>()
+        };
         let both = connections
             .take_remote_request(&pairs(&["a", "b"]))
             .expect("room for one");
@@ -805,7 +814,10 @@ mod tests {
         let (store, federation, bob_s) = sharing_from(test, catalog).await;
         let device = iroh::SecretKey::from_bytes(&[9; 32]).public().to_string();
         let token = minted(&federation, &bob_s, device.clone()).await;
-        let (session, _) = federation.redeem_play_token(&token, &device).await.unwrap();
+        let (session, _) = federation
+            .redeem_play_token(&token, &device.parse().unwrap())
+            .await
+            .unwrap();
         (store, Arc::new(federation), session, device)
     }
 
@@ -834,7 +846,7 @@ mod tests {
             federation
                 .auth()
                 .remote_sessions()
-                .owner(&session.0)
+                .owner(session.expose())
                 .is_none()
         );
         task.abort();
@@ -854,7 +866,11 @@ mod tests {
         while used < crate::remote_sessions::PLAY_MAX_AGE {
             store.clock().advance(step);
             used += step;
-            assert!(auth.remote_sessions().who(&session.0, &device).is_some());
+            assert!(
+                auth.remote_sessions()
+                    .who(session.expose(), &device.parse().unwrap())
+                    .is_some()
+            );
         }
         let sweep = tokio::spawn(close_signed_out(
             Connections::new(Admission::default()),
@@ -864,7 +880,7 @@ mod tests {
         // Until the sweep has subscribed, a nudge may go unseen: nudged
         // again until the session is gone.
         let ended = async {
-            while auth.remote_sessions().owner(&session.0).is_some() {
+            while auth.remote_sessions().owner(session.expose()).is_some() {
                 store.note_sessions_ended();
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }

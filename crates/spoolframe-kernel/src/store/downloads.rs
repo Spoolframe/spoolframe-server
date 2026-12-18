@@ -6,6 +6,8 @@
 
 use std::time::Duration;
 
+use spoolframe_types::MediaId;
+
 use super::{Store, StoreError};
 
 /// How long a ready file stays after it was last read.
@@ -94,10 +96,10 @@ impl StoredState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadRow {
     /// Random, 32 hex digits.
-    pub id: String,
+    pub id: spoolframe_protocol_types::DownloadId,
     /// Whose: [`crate::principal::Principal`] as it is stored.
-    pub principal: String,
-    pub media_id: String,
+    pub principal: crate::principal::Principal,
+    pub media_id: MediaId,
     /// The request, as JSON: the same principal asking for the same one
     /// gets the same id.
     pub request: String,
@@ -129,8 +131,8 @@ pub struct DownloadCap<'a> {
 /// A download asked for.
 #[derive(Debug, Clone, Copy)]
 pub struct NewDownload<'a> {
-    pub principal: &'a str,
-    pub media_id: &'a str,
+    pub principal: &'a crate::principal::Principal,
+    pub media_id: &'a MediaId,
     pub request: &'a str,
     pub content_key: &'a str,
     /// The tracks its file carries, as JSON.
@@ -145,7 +147,7 @@ pub struct NewDownload<'a> {
 #[derive(Debug, Clone, Copy)]
 pub enum Of<'a> {
     /// The one with this id.
-    Id(&'a str),
+    Id(&'a spoolframe_protocol_types::DownloadId),
     /// Every one with this content key: one file's.
     Content(&'a str),
 }
@@ -157,8 +159,23 @@ macro_rules! columns {
     };
 }
 
-fn row(r: &sqlx::sqlite::SqliteRow) -> Result<DownloadRow, sqlx::Error> {
+/// A download's row; `None`, with a warning, for one an older build kept
+/// whose principal or item is not one this build reads. Such a row is
+/// left out where it was read (or gone where it was deleted), as the
+/// catalog left its item out then: it never fails the rest. A state this
+/// build does not know is an error, as it was.
+fn row(r: &sqlx::sqlite::SqliteRow) -> Result<Option<DownloadRow>, sqlx::Error> {
     use sqlx::Row;
+    let principal: String = r.try_get("principal")?;
+    let media_id: String = r.try_get("media_id")?;
+    let (Ok(principal), Ok(media_id)) = (principal.parse(), media_id.parse::<MediaId>()) else {
+        tracing::warn!(
+            principal,
+            media_id,
+            "a download whose principal or item is not one is left out"
+        );
+        return Ok(None);
+    };
     let name: String = r.try_get("state")?;
     let state = match name.as_str() {
         "waiting" => StoredState::Waiting,
@@ -185,10 +202,10 @@ fn row(r: &sqlx::sqlite::SqliteRow) -> Result<DownloadRow, sqlx::Error> {
             });
         }
     };
-    Ok(DownloadRow {
+    Ok(Some(DownloadRow {
         id: r.try_get("id")?,
-        principal: r.try_get("principal")?,
-        media_id: r.try_get("media_id")?,
+        principal,
+        media_id,
         request: r.try_get("request")?,
         content_key: r.try_get("content_key")?,
         state,
@@ -199,7 +216,16 @@ fn row(r: &sqlx::sqlite::SqliteRow) -> Result<DownloadRow, sqlx::Error> {
         expected_size: r
             .try_get::<Option<i64>, _>("expected_size")?
             .and_then(|n| u64::try_from(n).ok()),
-    })
+    }))
+}
+
+/// Each of `rows` that reads ([`row`]).
+fn rows_read(rows: &[sqlx::sqlite::SqliteRow]) -> Result<Vec<DownloadRow>, sqlx::Error> {
+    let mut read = Vec::with_capacity(rows.len());
+    for r in rows {
+        read.extend(row(r)?);
+    }
+    Ok(read)
 }
 
 /// A new download id: 128 random bits.
@@ -283,7 +309,7 @@ impl Store {
                     .bind(cap.most.saturating_sub(1))
                     .fetch_all(&mut *tx)
                     .await?;
-                    displaced = gone.iter().map(row).collect::<Result<_, _>>()?;
+                    displaced = rows_read(&gone)?;
                 }
                 let id = new_id()?;
                 sqlx::query(
@@ -310,14 +336,18 @@ impl Store {
         };
         tx.commit().await?;
         let row = self
-            .download(&id)
+            .download(&spoolframe_protocol::DownloadId::from(id))
             .await?
             .ok_or(StoreError::Db(sqlx::Error::RowNotFound))?;
         Ok((row, displaced))
     }
 
     /// Record that download `id`'s item is in source `source` (P9-12).
-    pub async fn set_download_source(&self, id: &str, source: &str) -> Result<(), StoreError> {
+    pub async fn set_download_source(
+        &self,
+        id: &spoolframe_protocol_types::DownloadId,
+        source: &str,
+    ) -> Result<(), StoreError> {
         sqlx::query("UPDATE downloads SET source = ?2 WHERE id = ?1")
             .bind(id)
             .bind(source)
@@ -328,7 +358,10 @@ impl Store {
 
     /// The source download `id`'s item was in when it was prepared;
     /// `None` for one from before that was kept, or no such download.
-    pub async fn download_source(&self, id: &str) -> Result<Option<String>, StoreError> {
+    pub async fn download_source(
+        &self,
+        id: &spoolframe_protocol_types::DownloadId,
+    ) -> Result<Option<String>, StoreError> {
         let source: Option<Option<String>> =
             sqlx::query_scalar("SELECT source FROM downloads WHERE id = ?1")
                 .bind(id)
@@ -338,7 +371,10 @@ impl Store {
     }
 
     /// Download `id`, if there is one.
-    pub async fn download(&self, id: &str) -> Result<Option<DownloadRow>, StoreError> {
+    pub async fn download(
+        &self,
+        id: &spoolframe_protocol_types::DownloadId,
+    ) -> Result<Option<DownloadRow>, StoreError> {
         let found = sqlx::query(concat!(
             "SELECT ",
             columns!(),
@@ -347,12 +383,18 @@ impl Store {
         .bind(id)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(found.as_ref().map(row).transpose()?)
+        Ok(match found {
+            Some(found) => row(&found)?,
+            None => None,
+        })
     }
 
     /// The downloads of `ids` there are, in no order: one query, however
     /// many are asked about at once.
-    pub async fn downloads_by_id(&self, ids: &[String]) -> Result<Vec<DownloadRow>, StoreError> {
+    pub async fn downloads_by_id(
+        &self,
+        ids: &[spoolframe_protocol_types::DownloadId],
+    ) -> Result<Vec<DownloadRow>, StoreError> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -363,7 +405,7 @@ impl Store {
         ));
         super::push_in_list(&mut query, ids);
         let rows = query.build().fetch_all(&self.pool).await?;
-        Ok(rows.iter().map(row).collect::<Result<_, _>>()?)
+        Ok(rows_read(&rows)?)
     }
 
     /// The SHA-256 a ready download sent as it is has of `file` at
@@ -407,7 +449,7 @@ impl Store {
         ))
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows.iter().map(row).collect::<Result<_, _>>()?)
+        Ok(rows_read(&rows)?)
     }
 
     /// The downloads of the principals `prefix` begins: a paired server's
@@ -426,7 +468,7 @@ impl Store {
         .bind(past(prefix))
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows.iter().map(row).collect::<Result<_, _>>()?)
+        Ok(rows_read(&rows)?)
     }
 
     /// The downloads of content `key`: one file's.
@@ -439,7 +481,7 @@ impl Store {
         .bind(key)
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows.iter().map(row).collect::<Result<_, _>>()?)
+        Ok(rows_read(&rows)?)
     }
 
     /// `of` is in `state` now. Made ready, it counts as read now.
@@ -476,7 +518,7 @@ impl Store {
                 "UPDATE downloads SET state = ?2, file = ?3, size_bytes = ?4, sha256 = ?5, \
                  failure = ?6, failure_cause = ?8, last_read_at = COALESCE(?7, last_read_at) \
                  WHERE id = ?1",
-                id,
+                id.as_str(),
             ),
             Of::Content(key) => (
                 "UPDATE downloads SET state = ?2, file = ?3, size_bytes = ?4, sha256 = ?5, \
@@ -500,7 +542,10 @@ impl Store {
     }
 
     /// Download `id` was read now: its file stays another day.
-    pub async fn download_read(&self, id: &str) -> Result<(), StoreError> {
+    pub async fn download_read(
+        &self,
+        id: &spoolframe_protocol_types::DownloadId,
+    ) -> Result<(), StoreError> {
         sqlx::query("UPDATE downloads SET last_read_at = ?2 WHERE id = ?1")
             .bind(id)
             .bind(self.now())
@@ -510,7 +555,10 @@ impl Store {
     }
 
     /// Forget download `id`: its row, if there was one.
-    pub async fn delete_download(&self, id: &str) -> Result<Option<DownloadRow>, StoreError> {
+    pub async fn delete_download(
+        &self,
+        id: &spoolframe_protocol_types::DownloadId,
+    ) -> Result<Option<DownloadRow>, StoreError> {
         let found = sqlx::query(concat!(
             "DELETE FROM downloads WHERE id = ?1 RETURNING ",
             columns!()
@@ -518,7 +566,10 @@ impl Store {
         .bind(id)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(found.as_ref().map(row).transpose()?)
+        Ok(match found {
+            Some(found) => row(&found)?,
+            None => None,
+        })
     }
 
     /// Fail every download a stopped server was preparing, for `why`, of
@@ -545,7 +596,7 @@ impl Store {
 /// Delete `principal`'s downloads, for a user deleted: the rows that were.
 pub(super) async fn delete_downloads_of(
     tx: &mut sqlx::SqliteConnection,
-    principal: &str,
+    principal: &crate::principal::Principal,
 ) -> Result<Vec<DownloadRow>, sqlx::Error> {
     let rows = sqlx::query(concat!(
         "DELETE FROM downloads WHERE principal = ?1 RETURNING ",
@@ -554,7 +605,7 @@ pub(super) async fn delete_downloads_of(
     .bind(principal)
     .fetch_all(tx)
     .await?;
-    rows.iter().map(row).collect()
+    rows_read(&rows)
 }
 
 fn past(prefix: &str) -> String {
@@ -572,8 +623,8 @@ mod tests {
 
     fn asked<'a>(principal: &'a str, request: &'a str, key: &'a str) -> NewDownload<'a> {
         NewDownload {
-            principal,
-            media_id: "plex:movie:1",
+            principal: crate::store::test_helpers::parsed(principal),
+            media_id: crate::store::test_helpers::parsed("plex:movie:1"),
             request,
             content_key: key,
             carried: "{}",
@@ -582,12 +633,45 @@ mod tests {
         }
     }
 
+    /// A download an older build kept whose item is not a media id is left
+    /// out where downloads are listed, and goes when it is deleted: it
+    /// never fails the rest, nor its own deletion.
+    #[tokio::test]
+    async fn a_download_an_older_build_kept_under_another_id_hides_no_other() {
+        let store = test_store("downloads-old-row").await;
+        let alice = "local:00000000-0000-0000-0000-00000000000a";
+        let kept = store.put_download(asked(alice, "{}", "k")).await.unwrap();
+        let odd = store
+            .put_download(asked(alice, "{\"x\":1}", "k"))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE downloads SET media_id = 'future:1' WHERE id = ?1")
+            .bind(&odd.id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let listed: Vec<_> = store
+            .downloads()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        assert_eq!(listed, std::slice::from_ref(&kept.id));
+        assert_eq!(store.delete_download(&odd.id).await.unwrap(), None);
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM downloads")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(left, 1);
+    }
+
     #[tokio::test]
     async fn the_expected_size_is_kept_and_made_again_with_the_content() {
         let store = test_store("downloads-expected-size").await;
         let sized = |key, size| NewDownload {
             expected_size: size,
-            ..asked("local:a", "{}", key)
+            ..asked("local:00000000-0000-0000-0000-00000000000a", "{}", key)
         };
         let first = store.put_download(sized("k", Some(5))).await.unwrap();
         assert_eq!(first.expected_size, Some(5));
@@ -605,11 +689,19 @@ mod tests {
     async fn the_same_user_with_the_same_request_gets_the_same_id() {
         let store = test_store("downloads-same").await;
         let first = store
-            .put_download(asked("local:a", "{}", "k"))
+            .put_download(asked(
+                "local:00000000-0000-0000-0000-00000000000a",
+                "{}",
+                "k",
+            ))
             .await
             .unwrap();
         let again = store
-            .put_download(asked("local:a", "{}", "k"))
+            .put_download(asked(
+                "local:00000000-0000-0000-0000-00000000000a",
+                "{}",
+                "k",
+            ))
             .await
             .unwrap();
         assert_eq!(first.id, again.id);
@@ -619,11 +711,19 @@ mod tests {
     async fn another_user_with_the_same_request_gets_an_id_of_their_own() {
         let store = test_store("downloads-other").await;
         let first = store
-            .put_download(asked("local:a", "{}", "k"))
+            .put_download(asked(
+                "local:00000000-0000-0000-0000-00000000000a",
+                "{}",
+                "k",
+            ))
             .await
             .unwrap();
         let other = store
-            .put_download(asked("local:b", "{}", "k"))
+            .put_download(asked(
+                "local:00000000-0000-0000-0000-00000000000b",
+                "{}",
+                "k",
+            ))
             .await
             .unwrap();
         assert_ne!(first.id, other.id);
@@ -635,7 +735,11 @@ mod tests {
     async fn a_ready_file_s_sha256_is_found_by_its_file_and_stamp() {
         let store = test_store("downloads-sha-of").await;
         store
-            .put_download(asked("local:a", "{}", "k"))
+            .put_download(asked(
+                "local:00000000-0000-0000-0000-00000000000a",
+                "{}",
+                "k",
+            ))
             .await
             .unwrap();
         let ready = StoredState::Ready {
@@ -674,7 +778,11 @@ mod tests {
             (as_is.as_str(), "/films/Alien.mkv".to_owned()),
         ] {
             store
-                .put_download(asked("local:a", key, key))
+                .put_download(asked(
+                    "local:00000000-0000-0000-0000-00000000000a",
+                    key,
+                    key,
+                ))
                 .await
                 .unwrap();
             let ready = StoredState::Ready {
@@ -724,7 +832,11 @@ mod tests {
             .await
             .unwrap();
         store
-            .put_download(asked("local:a", "r5", "r5"))
+            .put_download(asked(
+                "local:00000000-0000-0000-0000-00000000000a",
+                "r5",
+                "r5",
+            ))
             .await
             .unwrap();
         // The first one read now is the most recently used.
@@ -742,7 +854,8 @@ mod tests {
             .put_download_held(asked(bob, "r6", "r6"), Some(cap))
             .await
             .unwrap();
-        let gone: Vec<String> = gone.into_iter().map(|row| row.id).collect();
+        let gone: Vec<spoolframe_protocol_types::DownloadId> =
+            gone.into_iter().map(|row| row.id).collect();
         assert_eq!(gone, [made[1].id.clone()]);
         assert_eq!(store.downloads().await.unwrap().len(), 5);
     }
@@ -751,11 +864,15 @@ mod tests {
     async fn an_id_is_128_random_bits_in_hex() {
         let store = test_store("downloads-id").await;
         let row = store
-            .put_download(asked("local:a", "{}", "k"))
+            .put_download(asked(
+                "local:00000000-0000-0000-0000-00000000000a",
+                "{}",
+                "k",
+            ))
             .await
             .unwrap();
         assert!(
-            row.id.len() == 32 && row.id.chars().all(|c| c.is_ascii_hexdigit()),
+            row.id.as_str().len() == 32 && row.id.as_str().chars().all(|c| c.is_ascii_hexdigit()),
             "{}",
             row.id
         );
@@ -765,7 +882,11 @@ mod tests {
     async fn a_request_whose_content_changed_waits_again_under_its_new_key() {
         let store = test_store("downloads-rekey").await;
         let row = store
-            .put_download(asked("local:a", "{}", "k1"))
+            .put_download(asked(
+                "local:00000000-0000-0000-0000-00000000000a",
+                "{}",
+                "k1",
+            ))
             .await
             .unwrap();
         let ready = StoredState::Ready {
@@ -778,7 +899,11 @@ mod tests {
             .await
             .unwrap();
         let again = store
-            .put_download(asked("local:a", "{}", "k2"))
+            .put_download(asked(
+                "local:00000000-0000-0000-0000-00000000000a",
+                "{}",
+                "k2",
+            ))
             .await
             .unwrap();
         assert_eq!(
@@ -791,11 +916,19 @@ mod tests {
     async fn a_file_made_ready_is_ready_for_every_download_of_it() {
         let store = test_store("downloads-shared").await;
         let a = store
-            .put_download(asked("local:a", "{}", "k"))
+            .put_download(asked(
+                "local:00000000-0000-0000-0000-00000000000a",
+                "{}",
+                "k",
+            ))
             .await
             .unwrap();
         let b = store
-            .put_download(asked("local:b", "{}", "k"))
+            .put_download(asked(
+                "local:00000000-0000-0000-0000-00000000000b",
+                "{}",
+                "k",
+            ))
             .await
             .unwrap();
         let ready = StoredState::Ready {
@@ -818,7 +951,11 @@ mod tests {
     async fn downloads_a_stopped_server_was_preparing_fail() {
         let store = test_store("downloads-unfinished").await;
         let row = store
-            .put_download(asked("local:a", "{}", "k"))
+            .put_download(asked(
+                "local:00000000-0000-0000-0000-00000000000a",
+                "{}",
+                "k",
+            ))
             .await
             .unwrap();
         store
@@ -837,7 +974,11 @@ mod tests {
     async fn a_failure_keeps_its_cause() {
         let store = test_store("downloads-cause").await;
         let row = store
-            .put_download(asked("local:a", "{}", "k"))
+            .put_download(asked(
+                "local:00000000-0000-0000-0000-00000000000a",
+                "{}",
+                "k",
+            ))
             .await
             .unwrap();
         let gone = StoredState::failed(FailureCause::SourceMissing, "the media file is gone");

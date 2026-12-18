@@ -10,6 +10,11 @@ use crate::storage::MemoryStorage;
 use crate::test_fixtures::{device, movie};
 
 const ALICE: &str = "local:alice";
+
+/// The server the downloads are of.
+fn server() -> spoolframe_protocol::EndpointKey {
+    crate::test_fixtures::key_of("server")
+}
 const BOB: &str = "local:bob";
 
 /// A client keeping downloads in a directory of `test`'s own, with a
@@ -35,7 +40,7 @@ fn film() -> Manifest {
     let mut m = Store::manifest(
         EntryKind::Film,
         "f11e".into(),
-        "server".into(),
+        server(),
         ALICE.into(),
         "alice".into(),
         movie("plex:movie:1", "Arrival"),
@@ -70,9 +75,15 @@ async fn delete_while(client: &Client, key: &str, meanwhile: impl FnOnce(&mut Ma
 #[tokio::test]
 async fn a_hold_taken_while_a_delete_is_under_way_stays() {
     let (client, key) = downloaded("hold").await;
-    delete_while(&client, &key, |m| m.add_hold(&Hold::download(BOB))).await;
+    delete_while(&client, &key, |m| {
+        m.add_hold(&Hold::download(&spoolframe_protocol::UserId::from(BOB)))
+    })
+    .await;
     let left = client.inner.downloads.store().unwrap().find(&key);
-    assert!(left.is_some_and(|m| m.held_by(BOB) && !m.held_by(ALICE)));
+    assert!(
+        left.is_some_and(|m| m.held_by(&spoolframe_protocol::UserId::from(BOB))
+            && !m.held_by(&spoolframe_protocol::UserId::from(ALICE)))
+    );
     client.close().await;
 }
 
@@ -159,7 +170,10 @@ async fn a_watch_written_while_a_delete_is_under_way_is_kept_to_send() {
         .downloads
         .store()
         .unwrap()
-        .carried("server", ALICE)
+        .carried(
+            &server().to_string(),
+            &spoolframe_protocol::UserId::from(ALICE),
+        )
         .unwrap();
     assert_eq!(carried.len(), 1, "{carried:?}");
     client.close().await;
@@ -200,16 +214,18 @@ async fn the_fetcher_letting_go_of_a_shared_unfinished_download_hands_it_on() {
     let mut m = store.find(&key).unwrap();
     m.phase = DownloadPhase::Transferring;
     m.id = Some("alice-s-download".into());
-    m.add_hold(&Hold::download(BOB));
+    m.add_hold(&Hold::download(&spoolframe_protocol::UserId::from(BOB)));
     store.write(&m).unwrap();
     client.downloads().delete(&key).await.unwrap();
     let left = store.find(&key).unwrap();
     assert_eq!(
         (
             left.user_id.as_str(),
-            left.id.as_deref(),
-            left.held_by(ALICE),
-            left.held_by(BOB),
+            left.id
+                .as_ref()
+                .map(spoolframe_protocol::DownloadId::as_str),
+            left.held_by(&spoolframe_protocol::UserId::from(ALICE)),
+            left.held_by(&spoolframe_protocol::UserId::from(BOB)),
             // Prepared anew; the manager may have moved it on since (this
             // test's server is no server, so it fails there).
             left.phase == DownloadPhase::Transferring,
@@ -231,14 +247,17 @@ async fn two_holders_letting_go_at_once_leave_no_file_held_by_none() {
     let shared = client.inner.downloads.clone();
     let store = shared.store().unwrap();
     let mut m = store.find(&key).unwrap();
-    m.holds = vec![Hold::download(BOB), Hold::download(CAROL)];
+    m.holds = vec![
+        Hold::download(&spoolframe_protocol::UserId::from(BOB)),
+        Hold::download(&spoolframe_protocol::UserId::from(CAROL)),
+    ];
     m.user_id = BOB.into();
     store.write(&m).unwrap();
     let downloads = client.downloads();
     let writing = shared.manifests.lock().await;
     let mut deletes = Vec::new();
     for user in [BOB, CAROL] {
-        downloads.set_profile("server", user);
+        downloads.set_profile(&server(), &spoolframe_protocol::UserId::from(user));
         deletes.push(tokio::spawn({
             let (downloads, key) = (downloads.clone(), key.clone());
             async move { downloads.delete(&key).await }
@@ -283,7 +302,7 @@ async fn the_fetcher_letting_go_of_a_finished_film_hands_its_add_ons_on() {
     let store = shared.store().unwrap();
     let mut m = store.find(&key).unwrap();
     m.addons.push(audio_on_its_way("alice-s-addon"));
-    m.add_hold(&Hold::download(BOB));
+    m.add_hold(&Hold::download(&spoolframe_protocol::UserId::from(BOB)));
     store.write(&m).unwrap();
     client.downloads().delete(&key).await.unwrap();
     let left = store.find(&key).unwrap();
@@ -291,7 +310,10 @@ async fn the_fetcher_letting_go_of_a_finished_film_hands_its_add_ons_on() {
         (
             left.user_id.as_str(),
             left.phase == DownloadPhase::Done,
-            left.addons[0].id.as_deref(),
+            left.addons[0]
+                .id
+                .as_ref()
+                .map(spoolframe_protocol::DownloadId::as_str),
             matches!(left.addons[0].addon.state, AddonState::Transferring { .. }),
         ),
         (BOB, true, None, false),
@@ -310,14 +332,16 @@ async fn a_paused_download_handed_on_stays_paused() {
     let mut m = store.find(&key).unwrap();
     m.phase = DownloadPhase::Paused;
     m.id = Some("alice-s-download".into());
-    m.add_hold(&Hold::download(BOB));
+    m.add_hold(&Hold::download(&spoolframe_protocol::UserId::from(BOB)));
     store.write(&m).unwrap();
     client.downloads().delete(&key).await.unwrap();
     let left = store.find(&key).unwrap();
     assert_eq!(
         (
             left.user_id.as_str(),
-            left.id.as_deref(),
+            left.id
+                .as_ref()
+                .map(spoolframe_protocol::DownloadId::as_str),
             left.phase.clone()
         ),
         (BOB, None, DownloadPhase::Paused),
@@ -363,7 +387,7 @@ async fn a_subtitle_cut_off_stays_so_when_handed_on() {
     subtitle.addon.kind = AddonKind::Subtitle;
     subtitle.addon.format = AddonFormat::WebVtt;
     m.addons.push(subtitle);
-    m.add_hold(&Hold::download(BOB));
+    m.add_hold(&Hold::download(&spoolframe_protocol::UserId::from(BOB)));
     store.write(&m).unwrap();
     client.downloads().delete(&key).await.unwrap();
     let left = store.find(&key).unwrap();
@@ -387,7 +411,7 @@ async fn a_finished_film_handed_on_is_named_for_its_next_holder() {
     let bob = Session {
         client: client.clone(),
         server: iroh::SecretKey::generate().public(),
-        token: spoolframe_protocol::SessionId("bob-session".into()),
+        token: spoolframe_protocol::SessionId::from("bob-session"),
         user: spoolframe_protocol::UserSummary {
             user_id: BOB.into(),
             display_name: "Bob".into(),
@@ -402,8 +426,8 @@ async fn a_finished_film_handed_on_is_named_for_its_next_holder() {
         password_change_required: Arc::default(),
     };
     let mut m = film();
-    m.server = bob.server();
-    m.add_hold(&Hold::download(BOB));
+    m.server = crate::client::parse_server_key(&bob.server().to_string()).unwrap();
+    m.add_hold(&Hold::download(&spoolframe_protocol::UserId::from(BOB)));
     store.write(&m).unwrap();
     shared.session_made(&bob);
     client.downloads().delete(&m.key).await.unwrap();

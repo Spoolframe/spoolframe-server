@@ -69,7 +69,7 @@ async fn sweep_loop(
         let everything = everything && now.cache.has_room();
         if ahead && (everything || newest) {
             let in_progress = match store.in_progress_anyone(FIRST).await {
-                Ok(ids) => ids.iter().filter_map(|id| id.parse().ok()).collect(),
+                Ok(ids) => ids,
                 Err(e) => {
                     tracing::warn!(error = %e, "cannot read what is in progress");
                     Vec::new()
@@ -232,7 +232,10 @@ mod tests {
                 markers: Vec::new(),
             })
         }
-        async fn external_ids(&self, _: &MediaId) -> Result<Vec<String>, CatalogError> {
+        async fn external_ids(
+            &self,
+            _: &MediaId,
+        ) -> Result<Vec<spoolframe_types::ExternalId>, CatalogError> {
             unreachable!()
         }
         async fn search(&self, _: &SearchQuery) -> Result<Found, CatalogError> {
@@ -320,7 +323,10 @@ mod tests {
             async fn item(&self, of: &MediaId) -> Result<ItemWithChildren, CatalogError> {
                 panic!("{of} fetched: a show walked")
             }
-            async fn external_ids(&self, _: &MediaId) -> Result<Vec<String>, CatalogError> {
+            async fn external_ids(
+                &self,
+                _: &MediaId,
+            ) -> Result<Vec<spoolframe_types::ExternalId>, CatalogError> {
                 unreachable!()
             }
             async fn search(&self, _: &SearchQuery) -> Result<Found, CatalogError> {

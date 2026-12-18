@@ -48,8 +48,8 @@ pub(super) fn server_info(
 ) -> ServerInfo {
     ServerInfo {
         name: name.get(),
-        endpoint_id: endpoint.id().to_string(),
-        server_id: services.app_passkeys.server_id().to_string(),
+        endpoint_id: spoolframe_kernel::identity::endpoint_key(&endpoint.id()),
+        server_id: services.app_passkeys.server_id().clone(),
         protocol_version: spoolframe_protocol::PROTOCOL_VERSION,
         server_version: env!("CARGO_PKG_VERSION").to_owned(),
         // The auth methods this server offers.

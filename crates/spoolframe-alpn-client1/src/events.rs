@@ -410,11 +410,13 @@ fn playlist_event(news: &PlaylistNews, who: &[Principal]) -> Option<Event> {
             };
             if sees(after) {
                 Some(Event::PlaylistChanged {
-                    id: id.clone(),
+                    id: id.clone().into(),
                     revision: *revision,
                 })
             } else if sees(before) {
-                Some(Event::PlaylistGone { id: id.clone() })
+                Some(Event::PlaylistGone {
+                    id: id.clone().into(),
+                })
             } else {
                 None
             }
@@ -676,7 +678,7 @@ pub(crate) async fn tell_download_news(
             streams.send(
                 id,
                 Event::DownloadChanged {
-                    id: told.id.clone(),
+                    id: told.id.clone().into(),
                     state: state.clone(),
                 },
             );
@@ -719,7 +721,7 @@ pub(crate) async fn tell_shares(
             streams.send(
                 t.connection,
                 spoolframe_protocol::Event::PlaybackShare {
-                    handle: spoolframe_protocol::PlaybackHandle(t.handle),
+                    handle: spoolframe_protocol::PlaybackHandle::from(t.handle),
                     max_bitrate: t.max_bitrate,
                 },
             );
@@ -729,7 +731,7 @@ pub(crate) async fn tell_shares(
 
 /// The event `news` is.
 fn profile_event(news: &ProfileNews) -> Event {
-    let user = Principal::LocalUser(news.user()).to_string();
+    let user = spoolframe_protocol::UserId::from(Principal::LocalUser(news.user()).to_string());
     match news {
         ProfileNews::Removed { .. } => Event::ProfileRemoved { user },
         ProfileNews::PinChanged { required, .. } => Event::PinChanged {
@@ -879,7 +881,7 @@ mod tests {
         let (one, _open) = open(&registry);
         registry.note_user(one, &session(1), alice, false);
         listeners.note(one);
-        registry.users().forget(&session(1).0);
+        registry.users().forget(session(1).expose());
         registry.note_user(one, &session(2), bob, false);
         let hers = crate::playlists::Seen::for_tests(alice, false, &[]);
         let changed = PlaylistNews::Playlist {
@@ -896,7 +898,7 @@ mod tests {
     }
 
     fn session(n: u8) -> SessionId {
-        SessionId(format!("session-{n}"))
+        SessionId::from(format!("session-{n}"))
     }
 
     fn item(n: u32) -> MediaId {
@@ -941,7 +943,7 @@ mod tests {
         ConnectionFeatures::new(registry.clone()).note(gone, Features::all());
         SubtitleListeners::new(registry.clone()).note(gone, &item(1), ());
         registry.note_user(gone, &session(1), alice, false);
-        registry.set_locked(gone, &session(1).0, true);
+        registry.set_locked(gone, session(1).expose(), true);
         assert!(registry.with(gone, |_| ()).is_none(), "no entry made again");
         assert!(registry.users().who(gone).is_empty());
         assert!(registry.users().of(&alice).is_empty());
@@ -1022,7 +1024,7 @@ mod tests {
     fn a_share_past_the_backlog_is_owed_the_last_for_each_playback() {
         let backlog = Backlog::default();
         let share = |handle: &str, max_bitrate| Event::PlaybackShare {
-            handle: spoolframe_protocol::PlaybackHandle(handle.into()),
+            handle: spoolframe_protocol::PlaybackHandle::from(handle),
             max_bitrate,
         };
         assert!(backlog.owe(&share("a", Some(4_000_000))));

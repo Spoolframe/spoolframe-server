@@ -50,7 +50,6 @@ impl Playlists {
         limit: u32,
         federated: bool,
     ) -> Result<Vec<RecentCard>, PlaylistsError> {
-        let principal = actor.principal.to_string();
         let preferences = self
             .store
             .recently_played_preferences(actor.principal)
@@ -61,10 +60,10 @@ impl Playlists {
         );
         let seen: HashMap<String, PlaylistRow> = if by_source {
             self.store
-                .playlists_seen_by(&principal)
+                .playlists_seen_by(&actor.principal)
                 .await?
                 .into_iter()
-                .map(|row| (row.id.clone(), row))
+                .map(|row| (row.id.to_string(), row))
                 .collect()
         } else {
             HashMap::new()
@@ -110,7 +109,8 @@ impl Playlists {
         self.watch.fill_plays(actor.principal, &mut items).await?;
         // The pins and names a playlist's card needs, only if one shows.
         let (pins, names) = if found.iter().any(|f| matches!(f, Found::Playlist(_))) {
-            let (pins, names) = tokio::join!(self.store.pins(&principal), Names::of(&self.store));
+            let (pins, names) =
+                tokio::join!(self.store.pins(&actor.principal), Names::of(&self.store));
             (pins?, names?)
         } else {
             (Vec::new(), Names::default())
@@ -183,19 +183,12 @@ impl Playlists {
             return Ok(());
         }
         tracing::Span::current().record("items", episodes.len());
-        let (episodes, ids): (Vec<String>, Vec<MediaId>) = episodes
-            .into_iter()
-            .filter_map(|episode| {
-                let id = episode.parse::<MediaId>().ok()?;
-                Some((episode, id))
-            })
-            .unzip();
         // At one go: a Plex server's episodes in one request.
-        let found = self.catalog.items_kept(&ids).await;
-        let mut seasons: Vec<(String, String)> = Vec::new();
+        let found = self.catalog.items_kept(&episodes).await;
+        let mut seasons: Vec<(MediaId, MediaId)> = Vec::new();
         for (episode, found) in episodes.into_iter().zip(found) {
             match found {
-                Ok((Item::Episode(e), _)) => seasons.push((episode, e.season_id.to_string())),
+                Ok((Item::Episode(e), _)) => seasons.push((episode, e.season_id)),
                 Ok(_) => {}
                 Err(e) if crate::catalog::unserved(&e) => {}
                 Err(e) => return Err(PlaylistsError::from(e)),
@@ -224,7 +217,7 @@ impl Playlists {
                 let Some(Item::Episode(e)) = self.served_item(actor, &episode).await? else {
                     return Ok(None);
                 };
-                e.season_id.to_string()
+                e.season_id
             }
             RowCard::Movie(id)
             | RowCard::Show(id)
@@ -238,10 +231,11 @@ impl Playlists {
 
     /// Item `id` (as stored) as the catalog serves it to `actor` now, if
     /// it does.
-    async fn served_item(&self, actor: &Actor, id: &str) -> Result<Option<Item>, PlaylistsError> {
-        let Ok(id) = id.parse::<MediaId>() else {
-            return Ok(None);
-        };
-        Ok(self.served(actor, &id).await?.map(|found| found.item))
+    async fn served_item(
+        &self,
+        actor: &Actor,
+        id: &MediaId,
+    ) -> Result<Option<Item>, PlaylistsError> {
+        Ok(self.served(actor, id).await?.map(|found| found.item))
     }
 }

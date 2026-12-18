@@ -6,7 +6,7 @@
 //! (`spoolframe://item?…`, from a Top Shelf or a widget). Read here, by
 //! the protocol's own parsers, instead of each app's looser checks.
 
-use spoolframe_protocol::{device_sign_in, invite, pairing};
+use spoolframe_protocol::{EndpointKey, device_sign_in, invite, pairing};
 use spoolframe_types::MediaId;
 
 /// What a link opens ([`parse_app_link`]).
@@ -16,17 +16,17 @@ pub enum AppLink {
     /// An invite, as the `spoolframe://` link the SDK's invite calls take
     /// ([`crate::Client::read_invite`]), whichever form it came in.
     Invite { link: String },
-    /// Approve the device showing `code` on `server` (a hex endpoint id)
+    /// Approve the device showing `code` on `server`
     /// ([`crate::Session::lookup_device_sign_in`]), as one of its
     /// profiles.
-    Approve { server: String, code: String },
+    Approve { server: EndpointKey, code: String },
     /// A device's pairing code, for the phone holding an identity to
     /// authorize it ([`crate::Portable`]): the link as it is.
     Pair { link: String },
-    /// Open item `id`, or play it with `play`, on `server` (a hex
-    /// endpoint id) or on the server open now with `None`.
+    /// Open item `id`, or play it with `play`, on `server` or on the
+    /// server open now with `None`.
     Item {
-        server: Option<String>,
+        server: Option<EndpointKey>,
         id: MediaId,
         play: bool,
     },
@@ -73,10 +73,12 @@ fn item(text: &str) -> Option<AppLink> {
     let (mut server, mut id, mut play) = (None, None, false);
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         match pair.split_once('=').unwrap_or((pair, "")) {
-            ("server", value) if spoolframe_protocol::fingerprint::is_endpoint_hex(value) => {
-                server = Some(value.to_ascii_lowercase());
+            // A server that is not one is passed over, as before.
+            ("server", value) => {
+                if let Ok(key) = EndpointKey::from_hex(value) {
+                    server = Some(key);
+                }
             }
-            ("server", _) => return None,
             ("id", value) => id = Some(value.parse::<MediaId>().ok()?),
             ("play", value) => play = value == "1",
             // A parameter a newer app added.
@@ -132,7 +134,7 @@ mod tests {
         assert_eq!(
             opened,
             Some(AppLink::Approve {
-                server: SERVER.into(),
+                server: SERVER.parse().unwrap(),
                 code: "BCDFGHJK".into()
             })
         );
@@ -146,11 +148,35 @@ mod tests {
         assert_eq!(
             opened,
             Some(AppLink::Item {
-                server: Some(SERVER.into()),
+                server: Some(SERVER.parse().unwrap()),
                 id: "plex:movie:1".parse().unwrap(),
                 play: true
             })
         );
+    }
+
+    /// An item link's server reads in either case; one that is not a key
+    /// is passed over and the item still opens, as before the key was
+    /// typed.
+    #[test]
+    fn an_item_s_server_is_read_in_either_case_or_passed_over() {
+        let item = |server: &str| {
+            parse_app_link(&format!(
+                "spoolframe://item?server={server}&id=plex:movie:1"
+            ))
+        };
+        let opened = |server| {
+            Some(AppLink::Item {
+                server,
+                id: "plex:movie:1".parse().unwrap(),
+                play: false,
+            })
+        };
+        assert_eq!(
+            item(&SERVER.to_ascii_uppercase()),
+            opened(Some(SERVER.parse().unwrap()))
+        );
+        assert_eq!(item("not-a-key"), opened(None));
     }
 
     #[test]

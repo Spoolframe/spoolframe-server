@@ -22,8 +22,9 @@
 //! one.
 
 use iroh::EndpointId;
-use spoolframe_protocol::federation::TokenScope;
-use spoolframe_types::MediaId;
+use spoolframe_protocol::EndpointKey;
+use spoolframe_protocol::federation::{FederationToken, TokenScope};
+use spoolframe_types::LibraryId;
 
 use super::Federation;
 use super::stats::Items;
@@ -31,6 +32,7 @@ use crate::auth::SessionToken;
 use crate::principal::Principal;
 use crate::remote_sessions::{MAX_PLAY_SESSIONS, PlayRoom, RemoteSessionUser};
 use crate::store::StoreError;
+use crate::store::federation::PeerId;
 
 /// Why a play token opened nothing.
 #[derive(Debug, thiserror::Error)]
@@ -80,8 +82,8 @@ impl Federation {
     )]
     pub async fn redeem_play_token(
         &self,
-        token: &str,
-        endpoint: &str,
+        token: &FederationToken,
+        endpoint: &spoolframe_protocol::EndpointKey,
     ) -> Result<(SessionToken, RemoteSessionUser), PlayTokenError> {
         let redeemed = self.redeem_token(token, endpoint).await;
         if let Ok((_, user)) = &redeemed {
@@ -102,28 +104,26 @@ impl Federation {
     /// [`Federation::redeem_play_token`], in its span.
     async fn redeem_token(
         &self,
-        token: &str,
-        endpoint: &str,
+        token: &FederationToken,
+        endpoint: &spoolframe_protocol::EndpointKey,
     ) -> Result<(SessionToken, RemoteSessionUser), PlayTokenError> {
         let store = self.store();
-        let hash = SessionToken(token.to_owned()).hash();
+        let hash = SessionToken::from(token.expose().to_owned()).hash();
+        let device = *endpoint;
         // Read before it is used up, for the session registered first; the
         // statement that uses it up checks all of it again.
         let kept = store
             .federation_token(&hash)
             .await?
-            .filter(|t| t.device == endpoint && t.used_at.is_none())
+            .filter(|t| t.device == device && t.used_at.is_none())
             .ok_or(PlayTokenError::Invalid)?;
-        let Ok(Principal::RemoteUser { server, user }) = kept.principal.parse() else {
+        let Principal::RemoteUser { server, user } = kept.principal else {
             return Err(PlayTokenError::Invalid);
         };
-        let item: MediaId = kept.item.parse().map_err(|_| PlayTokenError::Invalid)?;
-        // Mint keeps only plays and downloads of what plays; read back, it
-        // is held to that again.
-        let scope = [TokenScope::Play, TokenScope::Download]
-            .into_iter()
-            .find(|s| s.name() == kept.scope)
-            .ok_or(PlayTokenError::Invalid)?;
+        let item = kept.item;
+        // Mint keeps only plays and downloads of what plays (the column
+        // reads no other scope); read back, it is held to that again.
+        let scope = kept.scope;
         if !item.kind().plays() {
             return Err(PlayTokenError::Invalid);
         }
@@ -132,7 +132,7 @@ impl Federation {
             user,
             display_name: String::new(),
             peer: kept.peer,
-            library: kept.library,
+            library: kept.library.clone(),
             item: item.clone(),
             scope,
             proxied: false,
@@ -166,13 +166,13 @@ impl Federation {
             None => return Err(PlayTokenError::Unavailable),
         }
         let redeemed = store
-            .redeem_federation_token(&hash, endpoint)
+            .redeem_federation_token(&hash, &device)
             .await?
             .ok_or(PlayTokenError::Invalid)?;
         #[cfg(test)]
         self.holds.redeeming.here().await;
         // The redemption checked its pair is live, and read what it is.
-        let proxied = redeemed.peer_endpoint == endpoint;
+        let proxied = redeemed.peer_endpoint == device;
         // SA's admins manage servers, not people (P8-03): the Playback
         // page names the paired server, never its user.
         session_user.display_name = redeemed.peer_name;
@@ -225,7 +225,7 @@ impl Federation {
             return Ok(false);
         };
         let store = self.store();
-        let device = endpoint.to_string();
+        let device = EndpointKey::from_bytes(*endpoint.as_bytes());
         let hashes = store.federation_tokens_of(&device);
         Ok(
             crate::invites::mac_matches(&self.auth, endpoint, "play-token", mac, hashes)
@@ -262,11 +262,11 @@ impl Federation {
     /// alone if given, with their playbacks: at once, as signed-out
     /// sessions' are. Those still being redeemed end too, and open no
     /// more.
-    pub(crate) fn end_remote_sessions(&self, peer: &str, library: Option<&str>) {
+    pub(crate) fn end_remote_sessions(&self, peer: &PeerId, library: Option<&LibraryId>) {
         let ended = self
             .auth
             .remote_sessions()
-            .end_where(|u| u.peer == peer && library.is_none_or(|library| u.library == library));
+            .end_where(|u| &u.peer == peer && library.is_none_or(|library| u.library == *library));
         match library {
             Some(library) => self.auth.remote_sessions_ended(
                 ended,
@@ -301,8 +301,8 @@ mod tests {
     /// while `meanwhile` runs to its end: what the redemption opened.
     async fn redeemed_while<F: Future<Output = ()>>(
         federation: &Federation,
-        token: &str,
-        endpoint: &str,
+        token: &FederationToken,
+        endpoint: &spoolframe_protocol::EndpointKey,
         meanwhile: F,
     ) -> Result<(SessionToken, RemoteSessionUser), PlayTokenError> {
         let (held, go) = federation.holds.redeeming.next();
@@ -323,21 +323,17 @@ mod tests {
         for unpaired in [true, false] {
             let (store, federation, bob_s) = sharing("fed-redeem-race-revoke").await;
             let federation = Arc::new(federation);
-            let peer = store
-                .live_peer_by_server_id(bob_s.as_str())
-                .await
-                .unwrap()
-                .unwrap();
-            let device = device().to_string();
-            let open = minted(&federation, &bob_s, device.clone()).await;
+            let peer = store.live_peer_by_server_id(&bob_s).await.unwrap().unwrap();
+            let device = EndpointKey::from_bytes(*device().as_bytes());
+            let open = minted(&federation, &bob_s, device.clone().to_string()).await;
             let (before, _) = federation.redeem_play_token(&open, &device).await.unwrap();
-            let token = minted(&federation, &bob_s, device.clone()).await;
+            let token = minted(&federation, &bob_s, device.clone().to_string()).await;
             let revoke = async {
                 if unpaired {
                     federation.unpair(&peer.id, "alice").await.unwrap().unwrap();
                 } else {
                     federation
-                        .unshare(&peer.id, "plex:1", "alice")
+                        .unshare(&peer.id, &"plex:1".parse().unwrap(), "alice")
                         .await
                         .unwrap()
                         .unwrap();
@@ -350,14 +346,14 @@ mod tests {
             );
             let sessions = federation.auth.remote_sessions();
             assert_eq!(sessions.count(|_| true), 0, "unpaired {unpaired}");
-            assert!(sessions.owner(&before.0).is_none());
+            assert!(sessions.owner(before.expose()).is_none());
             let relay = crate::relay_access::RelayAccess::new(
                 Vec::new(),
                 iroh::SecretKey::from_bytes(&[1; 32]).public(),
                 federation.auth.clone(),
                 Some(federation.clone()),
             );
-            assert_eq!(relay.tier(&device, None).await, Tier::Stranger);
+            assert_eq!(relay.tier(&device.to_string(), None).await, Tier::Stranger);
         }
     }
 
@@ -368,18 +364,14 @@ mod tests {
     async fn a_session_outliving_its_pair_or_grant_authenticates_no_more() {
         for unpaired in [true, false] {
             let (store, federation, bob_s) = sharing("fed-redeem-stale").await;
-            let peer = store
-                .live_peer_by_server_id(bob_s.as_str())
-                .await
-                .unwrap()
-                .unwrap();
-            let device = device().to_string();
-            let token = minted(&federation, &bob_s, device.clone()).await;
+            let peer = store.live_peer_by_server_id(&bob_s).await.unwrap().unwrap();
+            let device = EndpointKey::from_bytes(*device().as_bytes());
+            let token = minted(&federation, &bob_s, device.clone().to_string()).await;
             let (session, _) = federation.redeem_play_token(&token, &device).await.unwrap();
             assert!(
                 federation
                     .auth
-                    .endpoint_who(&session.0, &device)
+                    .endpoint_who(session.expose(), &device)
                     .await
                     .unwrap()
                     .is_some()
@@ -388,17 +380,21 @@ mod tests {
                 store.revoke_peer(&peer.id).await.unwrap().unwrap();
             } else {
                 store
-                    .revoke_library_grant(&peer.id, "plex:1")
+                    .revoke_library_grant(&peer.id, &"plex:1".parse().unwrap())
                     .await
                     .unwrap()
                     .unwrap();
             }
-            let owner = federation.auth.session_owner(&session.0).await.unwrap();
+            let owner = federation
+                .auth
+                .session_owner(session.expose())
+                .await
+                .unwrap();
             assert!(owner.is_none_or(|o| !o.live), "unpaired {unpaired}");
             assert!(
                 federation
                     .auth
-                    .endpoint_who(&session.0, &device)
+                    .endpoint_who(session.expose(), &device)
                     .await
                     .unwrap()
                     .is_none(),
@@ -417,26 +413,26 @@ mod tests {
     async fn a_confirmed_key_ends_what_the_old_key_held() {
         let (store, federation, bob_s) = sharing("fed-redeem-rotated").await;
         let federation = Arc::new(federation);
-        let peer = store
-            .live_peer_by_server_id(bob_s.as_str())
-            .await
-            .unwrap()
-            .unwrap();
+        let peer = store.live_peer_by_server_id(&bob_s).await.unwrap().unwrap();
         let old = bob_s_key().to_string();
-        let device = device().to_string();
+        let device = EndpointKey::from_bytes(*device().as_bytes());
+        let old_key = EndpointKey::from_bytes(*bob_s_key().as_bytes());
         let proxied = minted(&federation, &bob_s, old.clone()).await;
-        let (proxied, user) = federation.redeem_play_token(&proxied, &old).await.unwrap();
+        let (proxied, user) = federation
+            .redeem_play_token(&proxied, &old_key)
+            .await
+            .unwrap();
         assert!(user.proxied);
         let unused = minted(&federation, &bob_s, old.clone()).await;
         let racing = minted(&federation, &bob_s, old.clone()).await;
-        let direct = minted(&federation, &bob_s, device.clone()).await;
+        let direct = minted(&federation, &bob_s, device.clone().to_string()).await;
         let (direct, _) = federation
             .redeem_play_token(&direct, &device)
             .await
             .unwrap();
-        let direct_unused = minted(&federation, &bob_s, device.clone()).await;
+        let direct_unused = minted(&federation, &bob_s, device.clone().to_string()).await;
 
-        let new = iroh::SecretKey::from_bytes(&[12; 32]).public().to_string();
+        let new = crate::identity::endpoint_key(&iroh::SecretKey::from_bytes(&[12; 32]).public());
         assert_eq!(
             store.hold_peer_key(&peer.id, &new).await.unwrap(),
             KeyHold::New
@@ -447,13 +443,18 @@ mod tests {
                 .await
                 .unwrap();
         };
-        let redeemed = redeemed_while(&federation, &racing, &old, confirm).await;
+        let redeemed = redeemed_while(&federation, &racing, &old_key, confirm).await;
         assert!(matches!(redeemed, Err(PlayTokenError::Invalid)));
 
         let auth = &federation.auth;
-        assert!(auth.endpoint_who(&proxied.0, &old).await.unwrap().is_none());
+        assert!(
+            auth.endpoint_who(proxied.expose(), &old_key)
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert!(matches!(
-            federation.redeem_play_token(&unused, &old).await,
+            federation.redeem_play_token(&unused, &old_key).await,
             Err(PlayTokenError::Invalid)
         ));
         let relay = crate::relay_access::RelayAccess::new(
@@ -462,11 +463,14 @@ mod tests {
             auth.clone(),
             Some(federation.clone()),
         );
-        let relay_token = play_relay_token(&unused, bob_s_key().as_bytes());
+        let relay_token = play_relay_token(
+            &unused,
+            &spoolframe_protocol::EndpointKey::from_bytes(*bob_s_key().as_bytes()),
+        );
         assert_eq!(relay.tier(&old, None).await, Tier::Stranger);
         assert_eq!(relay.tier(&old, Some(&relay_token)).await, Tier::Stranger);
         assert!(
-            auth.endpoint_who(&direct.0, &device)
+            auth.endpoint_who(direct.expose(), &device)
                 .await
                 .unwrap()
                 .is_some()
@@ -491,12 +495,12 @@ mod tests {
                 download_tokens: TokenLimits { per_user, per_peer },
                 ..federation.limits()
             });
-            let device = device().to_string();
+            let device = EndpointKey::from_bytes(*device().as_bytes());
             let token = federation
                 .mint(
                     &bob_s,
                     bob_s_key(),
-                    &bob_wants(device.clone(), TokenScope::Download, 7),
+                    &bob_wants(device.clone().to_string(), TokenScope::Download, 7),
                 )
                 .await
                 .unwrap()
@@ -508,7 +512,7 @@ mod tests {
                         .mint(
                             &bob_s,
                             bob_s_key(),
-                            &bob_wants(device.clone(), TokenScope::Download, next_user),
+                            &bob_wants(device.clone().to_string(), TokenScope::Download, next_user),
                         )
                         .await,
                 );
@@ -534,16 +538,12 @@ mod tests {
         let catalog = Arc::new(FakeCatalog::new("/nowhere/movie.mkv".into()));
         catalog.serve_music();
         let (store, federation, bob_s) = sharing_from("fed-redeem-moved", catalog.clone()).await;
-        let peer = store
-            .live_peer_by_server_id(bob_s.as_str())
-            .await
-            .unwrap()
-            .unwrap();
-        let device = device().to_string();
-        let open = minted(&federation, &bob_s, device.clone()).await;
+        let peer = store.live_peer_by_server_id(&bob_s).await.unwrap().unwrap();
+        let device = EndpointKey::from_bytes(*device().as_bytes());
+        let open = minted(&federation, &bob_s, device.clone().to_string()).await;
         let (session, _) = federation.redeem_play_token(&open, &device).await.unwrap();
-        let racing = minted(&federation, &bob_s, device.clone()).await;
-        let unused = minted(&federation, &bob_s, device.clone()).await;
+        let racing = minted(&federation, &bob_s, device.clone().to_string()).await;
+        let unused = minted(&federation, &bob_s, device.clone().to_string()).await;
 
         let moved = async {
             catalog.move_to(movie().id(), music_library().id);
@@ -554,7 +554,7 @@ mod tests {
         assert!(
             federation
                 .auth
-                .endpoint_who(&session.0, &device)
+                .endpoint_who(session.expose(), &device)
                 .await
                 .unwrap()
                 .is_none()
@@ -569,7 +569,7 @@ mod tests {
                 .mint(
                     &bob_s,
                     bob_s_key(),
-                    &bob_wants(device.clone(), TokenScope::Play, 7)
+                    &bob_wants(device.clone().to_string(), TokenScope::Play, 7)
                 )
                 .await
                 .map(|g| g.scope),
@@ -580,12 +580,12 @@ mod tests {
             .share(&peer.id, &[music_library().id], "alice")
             .await
             .unwrap();
-        let shared = minted(&federation, &bob_s, device.clone()).await;
+        let shared = minted(&federation, &bob_s, device.clone().to_string()).await;
         let (_, user) = federation
             .redeem_play_token(&shared, &device)
             .await
             .unwrap();
-        assert_eq!(user.library, music_library().id.to_string());
+        assert_eq!(user.library, music_library().id);
     }
 
     /// F8-06: a pair holds at most its setting's play sessions; past it a
@@ -598,10 +598,10 @@ mod tests {
             play_sessions: 2,
             ..federation.limits()
         });
-        let device = device().to_string();
+        let device = EndpointKey::from_bytes(*device().as_bytes());
         let mut open = Vec::new();
         for _ in 0..2 {
-            let token = minted(&federation, &bob_s, device.clone()).await;
+            let token = minted(&federation, &bob_s, device.clone().to_string()).await;
             open.push(
                 federation
                     .redeem_play_token(&token, &device)
@@ -610,7 +610,7 @@ mod tests {
                     .0,
             );
         }
-        let third = minted(&federation, &bob_s, device.clone()).await;
+        let third = minted(&federation, &bob_s, device.clone().to_string()).await;
         assert!(matches!(
             federation.redeem_play_token(&third, &device).await,
             Err(PlayTokenError::Busy)
@@ -619,7 +619,7 @@ mod tests {
             .mint(
                 &bob_s,
                 bob_s_key(),
-                &bob_wants(device.clone(), TokenScope::Download, 7),
+                &bob_wants(device.clone().to_string(), TokenScope::Download, 7),
             )
             .await
             .unwrap()
@@ -630,7 +630,7 @@ mod tests {
                 .await
                 .is_ok()
         );
-        assert!(federation.auth.remote_sessions().end(&open[0].0));
+        assert!(federation.auth.remote_sessions().end(open[0].expose()));
         assert!(federation.redeem_play_token(&third, &device).await.is_ok());
     }
 }

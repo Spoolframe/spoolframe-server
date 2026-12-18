@@ -68,7 +68,10 @@ async fn an_admin_makes_lists_and_revokes_an_invite_in_an_app() {
     );
     assert_eq!(made.code.len(), 14, "shown in groups: {}", made.code);
     let link = parse_link(&made.link).unwrap();
-    assert_eq!(link.server, desk.conn.remote_id().to_string());
+    assert_eq!(
+        link.server,
+        spoolframe_kernel::identity::endpoint_key(&desk.conn.remote_id())
+    );
     assert_eq!(
         link.code.as_deref(),
         Some(made.code.replace('-', "").as_str())
@@ -87,7 +90,9 @@ async fn an_admin_makes_lists_and_revokes_an_invite_in_an_app() {
     assert_eq!(
         invite.created_from,
         InviteOrigin::Device {
-            endpoint_id: desk.endpoint.id().to_string(),
+            endpoint_id: spoolframe_protocol::EndpointKey::from_bytes(
+                *desk.endpoint.id().as_bytes()
+            ),
             name: Some("desk".into()),
             platform: Platform::Linux,
         }
@@ -98,12 +103,12 @@ async fn an_admin_makes_lists_and_revokes_an_invite_in_an_app() {
     assert_eq!(web[0].created_by, "andrey");
 
     assert_eq!(
-        desk.call(Some(&session), revoke(&invite.id)).await,
+        desk.call(Some(&session), revoke(invite.id.as_str())).await,
         Response::Ok(Reply::Done)
     );
     assert!(list(&desk, &session).await.is_empty());
     assert!(matches!(
-        desk.call(Some(&session), revoke(&invite.id)).await,
+        desk.call(Some(&session), revoke(invite.id.as_str())).await,
         Response::Err(Error::NotFound { .. })
     ));
 }
@@ -227,7 +232,8 @@ async fn making_and_revoking_need_a_recent_confirmation_and_listing_does_not() {
         not_recent
     );
     assert_eq!(
-        desk.call(Some(&session), revoke(&made.invite.id)).await,
+        desk.call(Some(&session), revoke(made.invite.id.as_str()))
+            .await,
         not_recent
     );
     assert_eq!(list(&desk, &session).await.len(), 1);
@@ -248,7 +254,8 @@ async fn making_and_revoking_need_a_recent_confirmation_and_listing_does_not() {
             .await,
     );
     assert_eq!(
-        desk.call(Some(&session), revoke(&made.invite.id)).await,
+        desk.call(Some(&session), revoke(made.invite.id.as_str()))
+            .await,
         Response::Ok(Reply::Done)
     );
 }

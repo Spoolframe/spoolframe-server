@@ -25,11 +25,11 @@ impl SessionService<'_> {
         let hints = traced("remote_hints", async move {
             let federation = self.federation(caller.negotiated.federated, "remote_hints")?;
             self.services.catalog.item(id).await?;
-            let (peer, _) = federation
+            let routed = federation
                 .remote_peer(id)
                 .await
                 .map_err(SessionError::Assert)?;
-            Ok(federation.remote_hints(&peer))
+            Ok(federation.remote_hints(routed.peer()))
         });
         crate::catalog::scope::within_shared(caller.hidden.clone(), hints).await
     }
@@ -40,7 +40,7 @@ impl SessionService<'_> {
         &self,
         caller: &Caller,
         id: &MediaId,
-        download: Option<&str>,
+        download: Option<&spoolframe_protocol::DownloadId>,
     ) -> Result<RemoteGranted, SessionError> {
         // In the caller's scope, as the item is served them.
         let granted = traced("remote_grant", async move {
@@ -75,8 +75,7 @@ impl SessionService<'_> {
                 .await
                 .map_err(SessionError::Pair)?;
             Ok(PeerServer {
-                fingerprint: spoolframe_protocol::fingerprint::of_hex(&peer.endpoint_id)
-                    .unwrap_or_default(),
+                fingerprint: peer.endpoint_id.fingerprint(),
                 name: peer.display_name,
                 server_id: peer.server_id,
                 endpoint_id: peer.endpoint_id,
@@ -97,8 +96,10 @@ impl SessionService<'_> {
             let user = admin(caller)?;
             recently_signed_in(user, self.store().now())?;
             let share = share.within_bounds();
+            // `ShareLibraries` keeps its id as text: one that is not a
+            // server id is no pair's, `NotFound` as it always was.
             let peer = federation
-                .live_peer_by_server_id(&share.server_id)
+                .live_peer_named(&share.server_id)
                 .await
                 .map_err(internal)?
                 .ok_or_else(|| {
@@ -108,10 +109,7 @@ impl SessionService<'_> {
                 .share(&peer.id, &share.libraries, &user.username)
                 .await
                 .map_err(SessionError::Share)?;
-            Ok(grants
-                .into_iter()
-                .filter_map(|g| g.library.parse().ok())
-                .collect())
+            Ok(grants.into_iter().map(|g| g.library).collect())
         })
         .await
     }
@@ -129,7 +127,9 @@ impl SessionService<'_> {
             let user = admin(caller)?;
             recently_signed_in(user, self.store().now())?;
             let origin = crate::store::invites::InviteOrigin::Device {
-                endpoint_id: caller.device.to_string(),
+                endpoint_id: spoolframe_protocol::EndpointKey::from_bytes(
+                    *caller.device.as_bytes(),
+                ),
                 name: caller.client.device_name.clone(),
                 platform: caller.client.platform,
             };
@@ -154,7 +154,7 @@ impl SessionService<'_> {
             .await
             .map_err(SessionError::CreateInvite)?;
             let server = crate::invites::server_link(
-                self.desk.id.to_string(),
+                spoolframe_kernel::identity::endpoint_key(&self.desk.id),
                 self.desk.name.get(),
                 Some(self.desk.told.clone()),
             )
@@ -185,7 +185,11 @@ impl SessionService<'_> {
         traced("revoke_invite", async move {
             let user = admin(caller)?;
             recently_signed_in(user, self.store().now())?;
-            match self.store().revoke_invite(id).await {
+            match self
+                .store()
+                .revoke_invite(&spoolframe_protocol::InviteId::from(id))
+                .await
+            {
                 Ok(()) => {
                     tracing::info!(%id, by = %user.username, "invite revoked, in an app");
                     Ok(())

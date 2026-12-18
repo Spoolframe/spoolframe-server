@@ -1,9 +1,9 @@
 //! This device: its identity and its endpoint.
 
 use parking_lot::Mutex;
+use spoolframe_protocol::UserId;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::str::FromStr;
 use std::sync::Arc;
 
 use iroh::endpoint::{QuicTransportConfig, presets};
@@ -14,8 +14,8 @@ use iroh_mdns_address_lookup::MdnsAddressLookup;
 use std::time::{Duration, SystemTime};
 
 use spoolframe_protocol::{
-    Feature, Features, FinishPasskeySignIn, LoginPassword, PasskeyRequest, Reply, Request,
-    Response, ServerId, SessionId, TrustedProfile, device_sign_in, fingerprint, lan,
+    EndpointKey, Feature, Features, FinishPasskeySignIn, LoginPassword, PasskeyRequest, Reply,
+    Request, Response, ServerId, SessionId, TrustedProfile, device_sign_in, fingerprint, lan,
 };
 use spoolframe_types::{ClientCapabilities, Platform, serde_time};
 
@@ -31,6 +31,7 @@ use crate::relay_policy::{RelayFiltered, RelayPolicy};
 use crate::servers::{self, SavedServer, ServerEntry};
 use crate::session::{self, SavedProfile, Session, SignInMethod, StoredSession};
 use crate::storage::{Storage, StorageError, keys};
+use spoolframe_protocol::federation::FederationToken;
 use spoolframe_protocol::policy::retry_safe;
 use spoolframe_protocol::rpc::{OPERATION_WINDOW_MS, Operation, RpcRequest};
 pub use spoolframe_protocol::trace::TraceParent;
@@ -113,7 +114,7 @@ pub struct Device {
 #[derive(Clone, PartialEq, Eq)]
 pub struct DeviceSignIn {
     /// The server's key.
-    pub server: String,
+    pub server: EndpointKey,
     /// The code as typed (`BCDFGHJK`).
     pub code: String,
     /// The code as shown, large: `BCDF-GHJK`.
@@ -629,7 +630,7 @@ impl Client {
                 client.look_up_at(url);
             }
             client.look_up_fallback(&server);
-            if let Ok(id) = parse_id(&server.endpoint_id) {
+            if let Ok(id) = dial_id(&server.endpoint_id) {
                 client.inner.relay_policy.choose(id, server.use_relays);
             }
         }
@@ -656,7 +657,7 @@ impl Client {
         let mut entries: Vec<ServerEntry> = saved
             .into_iter()
             .map(|s| {
-                let on_lan = EndpointId::from_str(&s.endpoint_id)
+                let on_lan = dial_id(&s.endpoint_id)
                     .ok()
                     .and_then(|id| heard.remove(&id));
                 self.saved_entry(s, on_lan)
@@ -675,12 +676,12 @@ impl Client {
 
     /// Server `endpoint_id` as [`Client::servers`] lists it; `None` for
     /// one neither saved nor heard on the LAN.
-    pub async fn server(&self, endpoint_id: &str) -> Result<Option<ServerEntry>, SdkError> {
+    pub async fn server(&self, endpoint_id: &EndpointKey) -> Result<Option<ServerEntry>, SdkError> {
         let mut saved = servers::load(self.inner.storage.as_ref()).await?;
         let mut heard = self.inner.discovery.heard();
-        let id = EndpointId::from_str(endpoint_id).ok();
+        let id = dial_id(endpoint_id).ok();
         let on_lan = id.and_then(|id| heard.remove(&id));
-        if let Some(at) = saved.iter().position(|s| s.endpoint_id == endpoint_id) {
+        if let Some(at) = saved.iter().position(|s| s.endpoint_id == *endpoint_id) {
             return Ok(Some(self.saved_entry(saved.swap_remove(at), on_lan)));
         }
         heard.extend(id.zip(on_lan.clone()));
@@ -702,19 +703,19 @@ impl Client {
     /// Saved server `s` as [`Client::servers`] lists it, heard on the LAN
     /// as `on_lan` if it is.
     fn saved_entry(&self, s: SavedServer, on_lan: Option<Heard>) -> ServerEntry {
-        let id = EndpointId::from_str(&s.endpoint_id).ok();
+        let id = dial_id(&s.endpoint_id).ok();
         let addrs = listed([
             id.map(|id| self.in_use(id)).unwrap_or_default(),
             on_lan.as_ref().map(|h| h.addrs.clone()).unwrap_or_default(),
             s.addrs(),
         ]);
         ServerEntry {
-            fingerprint: fingerprint::of_hex(&s.endpoint_id).unwrap_or_default(),
+            fingerprint: s.endpoint_id.fingerprint(),
             pinned_at: s.pinned_at.map(servers::time),
             verified_at: s.verified_at.map(servers::time),
             last_connected_at: s.last_connected_at.map(servers::time),
             last_used_at: s.last_used_at_ms.map(servers::time_ms),
-            server_id: s.server_id,
+            server_id: s.pinned_id().cloned(),
             endpoint_id: s.endpoint_id,
             name: s.name,
             pinned: true,
@@ -772,9 +773,9 @@ impl Client {
     /// server event said so. Kept reads of them, of the shows and seasons
     /// of those kept, and Home are forgotten, for every user of that
     /// server. Nothing with the cache off.
-    pub fn watch_changed(&self, server: &str, items: &[spoolframe_types::MediaId]) {
+    pub fn watch_changed(&self, server: &EndpointKey, items: &[spoolframe_types::MediaId]) {
         if let Some(catalog) = &self.inner.catalog {
-            catalog.watch_changed(server, items);
+            catalog.watch_changed(&server.to_string(), items);
         }
     }
 
@@ -849,13 +850,20 @@ impl Client {
     /// them, they leave it, so a later connection to them never presents a
     /// token that is used up. None when `id` is not reached through
     /// relays.
-    pub(crate) async fn hold_play_token(&self, id: EndpointId, token: &str) -> Option<PlayRelays> {
+    pub(crate) async fn hold_play_token(
+        &self,
+        id: EndpointId,
+        token: &FederationToken,
+    ) -> Option<PlayRelays> {
         use spoolframe_protocol::relay_access::play_relay_token;
         let urls = self.relays_of(id, None);
         if urls.is_empty() {
             return None;
         }
-        let relay_token = play_relay_token(token, self.inner.endpoint.id().as_bytes());
+        let relay_token = play_relay_token(
+            token,
+            &spoolframe_protocol::EndpointKey::from_bytes(*self.inner.endpoint.id().as_bytes()),
+        );
         *self.inner.play_relays.lock().entry(id).or_default() += 1;
         for url in &urls {
             let config =
@@ -875,8 +883,12 @@ impl Client {
     /// Where to find server `endpoint_id`, from outside the LAN's records:
     /// typed in, or from an invite. A hint like any other: the key is
     /// still proven on connect.
-    pub fn add_address(&self, endpoint_id: &str, addrs: Vec<SocketAddr>) -> Result<(), SdkError> {
-        let id = parse_id(endpoint_id)?;
+    pub fn add_address(
+        &self,
+        endpoint_id: &EndpointKey,
+        addrs: Vec<SocketAddr>,
+    ) -> Result<(), SdkError> {
+        let id = dial_id(endpoint_id)?;
         self.inner.manual.lock().insert(id, addrs);
         // Somewhere new to try: the next call dials, though the last dial
         // failed a moment ago.
@@ -908,17 +920,20 @@ impl Client {
     /// key with another server id: refused, and nothing is saved. A key
     /// and a server id that are both new are another server: nothing
     /// pinned applies to it.
-    pub async fn connect(&self, endpoint_id: &str) -> Result<ServerEntry, SdkError> {
-        let id = parse_id(endpoint_id)?;
+    pub async fn connect(&self, endpoint_id: &EndpointKey) -> Result<ServerEntry, SdkError> {
+        let id = dial_id(endpoint_id)?;
         let saved = servers::load(self.inner.storage.as_ref()).await?;
-        let pinned = saved.iter().find(|s| s.endpoint_id == endpoint_id).cloned();
+        let pinned = saved
+            .iter()
+            .find(|s| s.endpoint_id == *endpoint_id)
+            .cloned();
         if pinned.is_none()
             && let Some(old) = self.replaced_by(&saved, id)
         {
             return Err(SdkError::IdentityChanged {
-                saved: old.endpoint_id.clone(),
-                now: endpoint_id.to_owned(),
-                server_id: old.server_id.clone(),
+                saved: old.endpoint_id,
+                now: *endpoint_id,
+                server_id: old.pinned_id().cloned(),
             });
         }
         let conn = match self.link(id).connection(self).await {
@@ -928,9 +943,9 @@ impl Client {
                     && let Some(now) = self.replacement(old)
                 {
                     return Err(SdkError::IdentityChanged {
-                        saved: old.endpoint_id.clone(),
-                        now: now.to_string(),
-                        server_id: old.server_id.clone(),
+                        saved: old.endpoint_id,
+                        now: endpoint_key(&now),
+                        server_id: old.pinned_id().cloned(),
                     });
                 }
                 return Err(e);
@@ -940,16 +955,16 @@ impl Client {
             && let Some(old) = same_server(&saved, id, &conn.info.server_id)
         {
             return Err(SdkError::IdentityChanged {
-                saved: old.endpoint_id.clone(),
-                now: endpoint_id.to_owned(),
-                server_id: old.server_id.clone(),
+                saved: old.endpoint_id,
+                now: *endpoint_id,
+                server_id: old.pinned_id().cloned(),
             });
         }
         // Read again: dialling it has just dated the connect.
         let pinned = servers::load(self.inner.storage.as_ref())
             .await?
             .into_iter()
-            .find(|s| s.endpoint_id == endpoint_id);
+            .find(|s| s.endpoint_id == *endpoint_id);
         Ok(self.entry(id, &conn, pinned.as_ref()))
     }
 
@@ -957,13 +972,17 @@ impl Client {
     /// `verified` saying whether the user confirmed its fingerprint.
     /// A saved server keeps its pin and only has `verified` set: "Verify
     /// now", with no reconnect.
-    pub async fn pin(&self, endpoint_id: &str, verified: bool) -> Result<ServerEntry, SdkError> {
-        let id = parse_id(endpoint_id)?;
+    pub async fn pin(
+        &self,
+        endpoint_id: &EndpointKey,
+        verified: bool,
+    ) -> Result<ServerEntry, SdkError> {
+        let id = dial_id(endpoint_id)?;
         {
             let storage = self.inner.storage.as_ref();
             let _saving = self.inner.saving.lock().await;
             let mut saved = servers::load(storage).await?;
-            if let Some(server) = saved.iter_mut().find(|s| s.endpoint_id == endpoint_id) {
+            if let Some(server) = saved.iter_mut().find(|s| s.endpoint_id == *endpoint_id) {
                 server.set_verified(verified);
                 self.apply_looked_up(id, server);
                 let entry = self.saved_entry(server.clone(), self.inner.discovery.get(&id));
@@ -975,9 +994,9 @@ impl Client {
             // `trust_new_identity`, which the user has to choose.
             if let Some(old) = self.replaced_by(&saved, id) {
                 return Err(SdkError::IdentityChanged {
-                    saved: old.endpoint_id.clone(),
-                    now: endpoint_id.to_owned(),
-                    server_id: old.server_id.clone(),
+                    saved: old.endpoint_id,
+                    now: *endpoint_id,
+                    server_id: old.pinned_id().cloned(),
                 });
             }
         }
@@ -999,14 +1018,14 @@ impl Client {
         // Nor this way, by a new key that says it is a saved server.
         if let Some(old) = same_server(&saved, id, &conn.info.server_id) {
             return Err(SdkError::IdentityChanged {
-                saved: old.endpoint_id.clone(),
-                now: endpoint_id.to_owned(),
-                server_id: old.server_id.clone(),
+                saved: old.endpoint_id,
+                now: *endpoint_id,
+                server_id: old.pinned_id().cloned(),
             });
         }
-        saved.retain(|s| s.endpoint_id != endpoint_id);
+        saved.retain(|s| s.endpoint_id != *endpoint_id);
         tracing::info!(
-            id = endpoint_id,
+            id = %endpoint_id,
             name = server.name,
             verified,
             "pinned a new server"
@@ -1028,11 +1047,11 @@ impl Client {
     /// SDK makes their challenges with the new key from now on.
     pub async fn trust_new_identity(
         &self,
-        saved_id: &str,
-        new_id: &str,
+        saved_id: &EndpointKey,
+        new_id: &EndpointKey,
     ) -> Result<ServerEntry, SdkError> {
-        let old = parse_id(saved_id)?;
-        let new = parse_id(new_id)?;
+        let old = dial_id(saved_id)?;
+        let new = dial_id(new_id)?;
         let conn = self.link(new).connection(self).await?;
         if let Some(link) = self.inner.links.lock().remove(&old) {
             link.close();
@@ -1049,8 +1068,8 @@ impl Client {
         );
         server.connected_over(conn.selected_addr());
         let mut saved = servers::load(storage).await?;
-        let Some(at) = saved.iter().position(|s| s.endpoint_id == saved_id) else {
-            return Err(SdkError::UnknownServer(saved_id.to_owned()));
+        let Some(at) = saved.iter().position(|s| s.endpoint_id == *saved_id) else {
+            return Err(SdkError::UnknownServer(saved_id.to_owned().to_string()));
         };
         // Still the server looked up there, now under its new key; and a
         // lookup's hints for the new key, as pinning saves them.
@@ -1058,13 +1077,15 @@ impl Client {
         server.user_addrs = saved[at].user_addrs.clone();
         self.apply_looked_up(new, &mut server);
         tracing::warn!(
-            old = saved_id,
-            new = new_id,
+            old = %saved_id,
+            new = %new_id,
             "replaced a server's pin, as the user asked"
         );
         // Sessions first: stopping between the two writes leaves the old
         // pin with no sessions, never tokens under a pin no longer saved.
-        storage.set_secret(&keys::sessions(saved_id), None).await?;
+        storage
+            .set_secret(&keys::sessions(&saved_id.to_string()), None)
+            .await?;
         saved[at] = server.clone();
         servers::save(storage, &saved).await?;
         self.inner.discovery.changed();
@@ -1079,8 +1100,8 @@ impl Client {
         saved.iter().find(|s| {
             s.server_id.is_none()
                 && s.name == heard.name
-                && s.endpoint_id != id.to_string()
-                && parse_id(&s.endpoint_id)
+                && s.endpoint_id != endpoint_key(&id)
+                && dial_id(&s.endpoint_id)
                     .map_or(true, |own| self.inner.discovery.get(&own).is_none())
         })
     }
@@ -1093,12 +1114,12 @@ impl Client {
             return None;
         }
         let heard = self.inner.discovery.heard();
-        if parse_id(&server.endpoint_id).is_ok_and(|own| heard.contains_key(&own)) {
+        if dial_id(&server.endpoint_id).is_ok_and(|own| heard.contains_key(&own)) {
             return None;
         }
         heard
             .into_iter()
-            .find(|(id, h)| h.name == server.name && id.to_string() != server.endpoint_id)
+            .find(|(id, h)| h.name == server.name && endpoint_key(id) != server.endpoint_id)
             .map(|(id, _)| id)
     }
 
@@ -1110,7 +1131,7 @@ impl Client {
         saved: Option<&SavedServer>,
     ) -> ServerEntry {
         ServerEntry {
-            endpoint_id: id.to_string(),
+            endpoint_id: endpoint_key(&id),
             name: conn.info.name.clone(),
             addrs: listed([
                 conn.remote_addrs(),
@@ -1161,16 +1182,16 @@ impl Client {
         let saved = servers::load(self.inner.storage.as_ref()).await?;
         let server_id = saved
             .into_iter()
-            .find(|s| s.endpoint_id == id.to_string())
-            .and_then(|s| s.server_id)
+            .find(|s| s.endpoint_id == endpoint_key(&id))
+            .and_then(|s| s.pinned_id().cloned())
             .ok_or_else(|| SdkError::NotPinned(id.to_string()))?;
-        ServerId::parse(&server_id).map_err(|e| SdkError::Protocol(e.to_string()))
+        Ok(server_id)
     }
 
     /// Requests other than `Hello` go only to a pinned server.
     pub(crate) async fn require_pinned(&self, id: EndpointId) -> Result<(), SdkError> {
         let saved = servers::load(self.inner.storage.as_ref()).await?;
-        if saved.iter().any(|s| s.endpoint_id == id.to_string()) {
+        if saved.iter().any(|s| s.endpoint_id == endpoint_key(&id)) {
             Ok(())
         } else {
             Err(SdkError::NotPinned(id.to_string()))
@@ -1178,8 +1199,8 @@ impl Client {
     }
 
     /// Forget server `endpoint_id`: its pin and every session on it.
-    pub async fn forget(&self, endpoint_id: &str) -> Result<(), SdkError> {
-        let id = parse_id(endpoint_id)?;
+    pub async fn forget(&self, endpoint_id: &EndpointKey) -> Result<(), SdkError> {
+        let id = dial_id(endpoint_id)?;
         // Closed before waiting for `saving`: no reconnect meanwhile.
         if let Some(link) = self.inner.links.lock().remove(&id) {
             link.close();
@@ -1188,7 +1209,7 @@ impl Client {
         self.forget_saved(id).await?;
         self.inner
             .downloads
-            .forget_playlists(endpoint_id, None)
+            .forget_playlists(&endpoint_id.to_string(), None)
             .await;
         Ok(())
     }
@@ -1207,7 +1228,7 @@ impl Client {
         let storage = self.inner.storage.as_ref();
         let _saving = self.inner.saving.lock().await;
         let mut stored = session::load(storage, &server).await?;
-        stored.retain(|s| s.token.as_deref() != Some(token.0.as_str()) && s.username != username);
+        stored.retain(|s| s.token.as_ref() != Some(token) && s.username != username);
         self.inner
             .downloads
             .forget_playlists(&server.to_string(), Some(username))
@@ -1222,7 +1243,8 @@ impl Client {
     /// Forget server `id`, its link, pin and sessions; the caller holds
     /// `saving`.
     async fn forget_saved(&self, id: EndpointId) -> Result<(), SdkError> {
-        let endpoint_id = id.to_string();
+        let key = endpoint_key(&id);
+        let endpoint_id = key.to_string();
         let endpoint_id = endpoint_id.as_str();
         if let Some(link) = self.inner.links.lock().remove(&id) {
             link.close();
@@ -1234,7 +1256,7 @@ impl Client {
             .set_secret(&keys::sessions(endpoint_id), None)
             .await?;
         let mut saved = servers::load(storage).await?;
-        saved.retain(|s| s.endpoint_id != endpoint_id);
+        saved.retain(|s| s.endpoint_id != key);
         servers::save(storage, &saved).await?;
         self.inner.relay_policy.choose(id, None);
         self.inner.discovery.changed();
@@ -1253,16 +1275,16 @@ impl Client {
     /// dials a new one.
     pub async fn set_server_relays(
         &self,
-        endpoint_id: &str,
+        endpoint_id: &EndpointKey,
         relays: Option<bool>,
     ) -> Result<(), SdkError> {
-        let id = parse_id(endpoint_id)?;
+        let id = dial_id(endpoint_id)?;
         {
             let storage = self.inner.storage.as_ref();
             let _saving = self.inner.saving.lock().await;
             let mut saved = servers::load(storage).await?;
-            let Some(server) = saved.iter_mut().find(|s| s.endpoint_id == endpoint_id) else {
-                return Err(SdkError::NotPinned(endpoint_id.to_owned()));
+            let Some(server) = saved.iter_mut().find(|s| s.endpoint_id == *endpoint_id) else {
+                return Err(SdkError::NotPinned(endpoint_id.to_owned().to_string()));
             };
             if server.use_relays == relays {
                 return Ok(());
@@ -1330,16 +1352,16 @@ impl Client {
     /// [`spoolframe_protocol::invite::MAX_HINTS`] are kept.
     pub async fn set_server_relay_urls(
         &self,
-        endpoint_id: &str,
+        endpoint_id: &EndpointKey,
         relays: Vec<String>,
     ) -> Result<(), SdkError> {
-        let id = parse_id(endpoint_id)?;
+        let id = dial_id(endpoint_id)?;
         {
             let storage = self.inner.storage.as_ref();
             let _saving = self.inner.saving.lock().await;
             let mut saved = servers::load(storage).await?;
-            let Some(server) = saved.iter_mut().find(|s| s.endpoint_id == endpoint_id) else {
-                return Err(SdkError::NotPinned(endpoint_id.to_owned()));
+            let Some(server) = saved.iter_mut().find(|s| s.endpoint_id == *endpoint_id) else {
+                return Err(SdkError::NotPinned(endpoint_id.to_owned().to_string()));
             };
             if !server.edit_relays(relays) {
                 return Err(SdkError::InvalidInput(
@@ -1365,16 +1387,16 @@ impl Client {
     /// server not saved.
     pub async fn set_server_addresses(
         &self,
-        endpoint_id: &str,
+        endpoint_id: &EndpointKey,
         addrs: Vec<SocketAddr>,
     ) -> Result<(), SdkError> {
-        let id = parse_id(endpoint_id)?;
+        let id = dial_id(endpoint_id)?;
         {
             let storage = self.inner.storage.as_ref();
             let _saving = self.inner.saving.lock().await;
             let mut saved = servers::load(storage).await?;
-            let Some(server) = saved.iter_mut().find(|s| s.endpoint_id == endpoint_id) else {
-                return Err(SdkError::NotPinned(endpoint_id.to_owned()));
+            let Some(server) = saved.iter_mut().find(|s| s.endpoint_id == *endpoint_id) else {
+                return Err(SdkError::NotPinned(endpoint_id.to_owned().to_string()));
             };
             let addrs = newest_first(&addrs, &[], spoolframe_protocol::invite::MAX_HINTS);
             if server.user_addrs == addrs {
@@ -1403,12 +1425,12 @@ impl Client {
     /// they sign out here.
     pub async fn sign_in(
         &self,
-        endpoint_id: &str,
+        endpoint_id: &EndpointKey,
         username: &str,
         password: &str,
         remember: bool,
     ) -> Result<Session, SdkError> {
-        let server = parse_id(endpoint_id)?;
+        let server = dial_id(endpoint_id)?;
         self.require_pinned(server).await?;
         let login = Request::LoginPassword(LoginPassword {
             username: username.to_owned(),
@@ -1446,9 +1468,9 @@ impl Client {
     /// Trust that lapsed or was removed is not listed.
     pub async fn trusted_profiles(
         &self,
-        endpoint_id: &str,
+        endpoint_id: &EndpointKey,
     ) -> Result<Vec<TrustedProfile>, SdkError> {
-        let server = parse_id(endpoint_id)?;
+        let server = dial_id(endpoint_id)?;
         self.require_pinned(server).await?;
         let asked = self.inner.downloads.locks.asking();
         match self.call(server, None, Request::TrustedProfiles).await? {
@@ -1459,7 +1481,7 @@ impl Client {
                 for p in &profiles {
                     self.inner.downloads.locks.seen_as_of(
                         asked,
-                        &server.to_string(),
+                        &endpoint_key(&server),
                         &p.user_id,
                         p.pin_required,
                     );
@@ -1482,10 +1504,10 @@ impl Client {
     /// disabled): they sign in again in full.
     pub async fn resume_profile(
         &self,
-        endpoint_id: &str,
-        user_id: &str,
+        endpoint_id: &EndpointKey,
+        user_id: &UserId,
     ) -> Result<Session, SdkError> {
-        let server = parse_id(endpoint_id)?;
+        let server = dial_id(endpoint_id)?;
         self.require_pinned(server).await?;
         let resume = Request::ResumeProfile {
             user_id: user_id.to_owned(),
@@ -1525,10 +1547,10 @@ impl Client {
     /// other refuses.
     pub async fn begin_passkey_sign_in(
         &self,
-        endpoint_id: &str,
+        endpoint_id: &EndpointKey,
         username: Option<&str>,
     ) -> Result<PasskeyRequest, SdkError> {
-        let server = parse_id(endpoint_id)?;
+        let server = dial_id(endpoint_id)?;
         self.require_pinned(server).await?;
         let begin = Request::BeginPasskeySignIn {
             username: username.map(str::to_owned),
@@ -1536,7 +1558,10 @@ impl Client {
         match self.call(server, None, begin).await? {
             Reply::PasskeySignInBegun(begun) => {
                 let server_id = self.pinned_server_id(server).await?;
-                Ok(begun.for_server(server.as_bytes(), &server_id))
+                Ok(begun.for_server(
+                    &spoolframe_protocol::EndpointKey::from_bytes(*server.as_bytes()),
+                    &server_id,
+                ))
             }
             other => Err(SdkError::Protocol(format!(
                 "BeginPasskeySignIn answered {}",
@@ -1557,11 +1582,11 @@ impl Client {
     /// (it refuses empty bytes).
     pub async fn finish_passkey_sign_in(
         &self,
-        endpoint_id: &str,
+        endpoint_id: &EndpointKey,
         signed: FinishPasskeySignIn,
         remember: bool,
     ) -> Result<Session, SdkError> {
-        let server = parse_id(endpoint_id)?;
+        let server = dial_id(endpoint_id)?;
         self.require_pinned(server).await?;
         let signed = without_empty_user_handle(signed);
         let (token, remembered) = match self
@@ -1598,10 +1623,10 @@ impl Client {
     /// decides.
     pub async fn begin_device_sign_in(
         &self,
-        endpoint_id: &str,
+        endpoint_id: &EndpointKey,
         remember: bool,
     ) -> Result<DeviceSignIn, SdkError> {
-        let server = parse_id(endpoint_id)?;
+        let server = dial_id(endpoint_id)?;
         self.require_pinned(server).await?;
         match self
             .call(server, None, Request::BeginDeviceSignIn { remember })
@@ -1614,8 +1639,8 @@ impl Client {
                 web_url,
             } => Ok(DeviceSignIn {
                 web_url: web_page(web_url),
-                server: server.to_string(),
-                link: device_sign_in::link(&server.to_string(), &code),
+                server: endpoint_key(&server),
+                link: device_sign_in::link(&endpoint_key(&server), &code),
                 display_code: device_sign_in::display(&code),
                 code,
                 request,
@@ -1643,7 +1668,7 @@ impl Client {
     /// connection answers in that time: call this again with the same
     /// `sign_in`, which lives on the server until it expires.
     pub async fn await_device_sign_in(&self, sign_in: &DeviceSignIn) -> Result<Session, SdkError> {
-        let server = parse_id(&sign_in.server)?;
+        let server = dial_id(&sign_in.server)?;
         let until = tokio::time::Instant::now() + ROUND_RETRY;
         self.await_device_request_until(server, &sign_in.request, Some(until))
             .await
@@ -1661,7 +1686,7 @@ impl Client {
         sign_in: &DeviceSignIn,
         mut cancelled: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Option<Session>, SdkError> {
-        let server = parse_id(&sign_in.server)?;
+        let server = dial_id(&sign_in.server)?;
         let until = tokio::time::Instant::now() + ROUND_RETRY;
         let approved = tokio::select! {
             biased;
@@ -1804,7 +1829,7 @@ impl Client {
         let pinned = servers::load(storage)
             .await?
             .iter()
-            .any(|s| s.endpoint_id == server.to_string());
+            .any(|s| s.endpoint_id == endpoint_key(&server));
         if !pinned {
             drop(_saving);
             tracing::info!(%server, "the server was forgotten during a sign-in; its session is not kept");
@@ -1813,7 +1838,7 @@ impl Client {
         }
         let mut stored = session::load(storage, &server).await?;
         let kept = StoredSession {
-            token: Some(token.0.clone()),
+            token: Some(token.clone()),
             username: user.username.clone(),
             display_name: user.display_name.clone(),
             method,
@@ -1856,7 +1881,7 @@ impl Client {
         // sessions kept is let go: a replaced session reads past the
         // cache.
         self.inner.newest_tokens.lock().insert(
-            (server, session.user.user_id.clone()),
+            (server, session.user.user_id.to_string()),
             session.token.clone(),
         );
         session.clear_catalog(&crate::catalog_cache::Clear::Everything);
@@ -1891,8 +1916,8 @@ impl Client {
     /// [`Client::saved_profiles`], to sign in again. So is one the server
     /// signs the device out of while this runs ([`Client::signed_out`]):
     /// it is left out, not an error.
-    pub async fn profiles(&self, endpoint_id: &str) -> Result<Vec<Session>, SdkError> {
-        let server = parse_id(endpoint_id)?;
+    pub async fn profiles(&self, endpoint_id: &EndpointKey) -> Result<Vec<Session>, SdkError> {
+        let server = dial_id(endpoint_id)?;
         self.require_pinned(server).await?;
         let mut stored = session::load(self.inner.storage.as_ref(), &server).await?;
         Ok(self
@@ -1919,7 +1944,6 @@ impl Client {
             let Some(token) = s.token.clone() else {
                 continue;
             };
-            let token = SessionId(token);
             // A sign-out already ended it here: not asked. The server may
             // also sign the device out (close::SIGNED_OUT) while it is
             // asked: then the call is SignInRequired. Either ended as surely
@@ -2082,8 +2106,11 @@ impl Client {
     /// "Who's watching" before, or without, a connection. In the order
     /// they first signed in. Nothing here asks the server; use
     /// [`Client::profiles`] for the sessions that still work.
-    pub async fn saved_profiles(&self, endpoint_id: &str) -> Result<Vec<SavedProfile>, SdkError> {
-        let server = parse_id(endpoint_id)?;
+    pub async fn saved_profiles(
+        &self,
+        endpoint_id: &EndpointKey,
+    ) -> Result<Vec<SavedProfile>, SdkError> {
+        let server = dial_id(endpoint_id)?;
         let stored = session::load(self.inner.storage.as_ref(), &server).await?;
         Ok(stored.iter().map(SavedProfile::from).collect())
     }
@@ -2091,8 +2118,12 @@ impl Client {
     /// Take `username` off this device's "Who's watching" for server
     /// `endpoint_id`. A session kept for them is only forgotten here, not
     /// ended on the server: [`Session::sign_out`] does both.
-    pub async fn forget_profile(&self, endpoint_id: &str, username: &str) -> Result<(), SdkError> {
-        let server = parse_id(endpoint_id)?;
+    pub async fn forget_profile(
+        &self,
+        endpoint_id: &EndpointKey,
+        username: &str,
+    ) -> Result<(), SdkError> {
+        let server = dial_id(endpoint_id)?;
         self.update_sessions(server, |stored| stored.retain(|s| s.username != username))
             .await?;
         self.inner
@@ -2128,7 +2159,7 @@ impl Client {
         let servers: Vec<EndpointId> = servers::load(storage)
             .await?
             .iter()
-            .filter_map(|saved| parse_id(&saved.endpoint_id).ok())
+            .filter_map(|saved| dial_id(&saved.endpoint_id).ok())
             .collect();
         // Each server's sessions read at once; theirs kept, by server.
         let loaded = futures_util::future::join_all(
@@ -2148,7 +2179,7 @@ impl Client {
         // Ended on every server at once, each given a few seconds.
         let ending = theirs.iter().flat_map(|(server, sessions)| {
             sessions.iter().filter_map(move |s| {
-                let token = SessionId(s.token.clone()?);
+                let token = s.token.clone()?;
                 Some(async move {
                     let ended = tokio::time::timeout(
                         SIGN_OUT,
@@ -2163,7 +2194,7 @@ impl Client {
         });
         futures_util::future::join_all(ending).await;
         for (server, sessions) in &theirs {
-            let endpoint_id = server.to_string();
+            let endpoint_id = endpoint_key(server);
             let mut usernames: Vec<&str> = sessions.iter().map(|s| s.username.as_str()).collect();
             usernames.sort_unstable();
             usernames.dedup();
@@ -2171,7 +2202,7 @@ impl Client {
                 self.forget_last(&endpoint_id, username).await?;
                 self.inner
                     .downloads
-                    .forget_playlists(&endpoint_id, Some(username))
+                    .forget_playlists(&endpoint_id.to_string(), Some(username))
                     .await;
             }
             self.update_sessions(*server, |stored| stored.retain(|s| s.portable != Some(id)))
@@ -2196,7 +2227,7 @@ impl Client {
     ) -> Result<(), SdkError> {
         self.update_sessions(server, |stored| {
             stored.retain(|s| {
-                let ours = s.token.as_deref().is_none_or(|t| t == token.0);
+                let ours = s.token.as_ref().is_none_or(|t| t == token);
                 !(s.username == username && ours)
             })
         })
@@ -2212,7 +2243,7 @@ impl Client {
     ) -> Result<(), SdkError> {
         self.update_sessions(server, |stored| {
             for s in stored {
-                if s.token.as_deref() == Some(token.0.as_str()) {
+                if s.token.as_ref() == Some(token) {
                     s.token = None;
                 }
             }
@@ -2226,7 +2257,7 @@ impl Client {
     pub(crate) async fn end_every_session(
         &self,
         server: EndpointId,
-    ) -> Result<Vec<String>, SdkError> {
+    ) -> Result<Vec<SessionId>, SdkError> {
         let mut ended = Vec::new();
         self.update_sessions(server, |stored| {
             ended.extend(stored.iter_mut().filter_map(|s| s.token.take()));
@@ -2249,8 +2280,8 @@ impl Client {
     }
 
     /// Where server `endpoint_id`'s connection stands, and its changes.
-    pub fn state(&self, endpoint_id: &str) -> Result<StateWatch, SdkError> {
-        Ok(self.link(parse_id(endpoint_id)?).watch())
+    pub fn state(&self, endpoint_id: &EndpointKey) -> Result<StateWatch, SdkError> {
+        Ok(self.link(dial_id(endpoint_id)?).watch())
     }
 
     /// Each time server `endpoint_id` signs this device out: it closed the
@@ -2264,8 +2295,8 @@ impl Client {
     /// server. The SDK does not dial again by itself: a device with no
     /// session has nothing to keep a connection for, and the server holds
     /// few of them. The next call dials.
-    pub fn signed_out(&self, endpoint_id: &str) -> Result<SignOutWatch, SdkError> {
-        Ok(self.link(parse_id(endpoint_id)?).sign_outs())
+    pub fn signed_out(&self, endpoint_id: &EndpointKey) -> Result<SignOutWatch, SdkError> {
+        Ok(self.link(dial_id(endpoint_id)?).sign_outs())
     }
 
     pub(crate) fn link(&self, id: EndpointId) -> Arc<Link> {
@@ -2280,8 +2311,8 @@ impl Client {
     /// How this device reaches server `endpoint_id` now, without dialling:
     /// for a "Who's watching" screen, before any profile is chosen.
     /// [`ConnectionPath::Unknown`] when there is no connection to it.
-    pub fn connection_path(&self, endpoint_id: &str) -> Result<ConnectionPath, SdkError> {
-        Ok(self.path_of(parse_id(endpoint_id)?))
+    pub fn connection_path(&self, endpoint_id: &EndpointKey) -> Result<ConnectionPath, SdkError> {
+        Ok(self.path_of(dial_id(endpoint_id)?))
     }
 
     /// The path of the connection to `id` now, without dialling.
@@ -2449,7 +2480,7 @@ impl Client {
         let replayed =
             spoolframe_protocol::policy::server_replays(&request, &conn.info.server_version);
         let operation = (!retry_safe(&request)).then(|| Operation {
-            id: uuid::Uuid::now_v7().to_string(),
+            id: spoolframe_protocol::OperationId::from(uuid::Uuid::now_v7().to_string()),
             instance: conn.instance.id.clone(),
             expires_at_ms: conn
                 .instance
@@ -2526,7 +2557,11 @@ impl Client {
     ) -> RevisionState {
         Self::cached_state(
             &self.inner.revisions,
-            (server, session.0.clone(), handle.0.clone()),
+            (
+                server,
+                session.expose().to_owned(),
+                handle.as_str().to_owned(),
+            ),
         )
     }
 
@@ -2551,7 +2586,11 @@ impl Client {
     ) -> Result<(u64, RevisionState), SdkError> {
         let state = Self::cached_state(
             &self.inner.progress_sequences,
-            (server, session.0.clone(), handle.0.clone()),
+            (
+                server,
+                session.expose().to_owned(),
+                handle.as_str().to_owned(),
+            ),
         );
         let mut sequence = state.lock().await;
         let previous = match *sequence {
@@ -2716,7 +2755,7 @@ impl Client {
     ) -> Result<T, SdkError> {
         match (done, session) {
             (Err(SdkError::SignInRequired), Some(session)) => {
-                link.end([session.0.clone()]);
+                link.end([session.expose().to_owned()]);
                 self.end_session(link.id(), session).await?;
                 Err(SdkError::SignInRequired)
             }
@@ -2840,7 +2879,7 @@ impl Client {
     /// is decided when they are saved ([`SavedServer::told`]), not here.
     pub(crate) async fn dial(&self, id: EndpointId) -> Result<ServerConnection, SdkError> {
         let saved = servers::load(self.inner.storage.as_ref()).await?;
-        let pinned = saved.iter().find(|s| s.endpoint_id == id.to_string());
+        let pinned = saved.iter().find(|s| s.endpoint_id == endpoint_key(&id));
         let heard = self.inner.discovery.get(&id);
         let manual = self.inner.manual.lock().get(&id).cloned();
         // An invite with only relays names a server too, dialled
@@ -2948,32 +2987,35 @@ impl Client {
         &self,
         id: EndpointId,
         name: &str,
-        server_id: &str,
+        server_id: &ServerId,
         addrs: Vec<SocketAddr>,
         path: Option<SocketAddr>,
     ) -> Result<(), SdkError> {
         let storage = self.inner.storage.as_ref();
         let _saving = self.inner.saving.lock().await;
         let mut saved = servers::load(storage).await?;
-        let Some(server) = saved.iter_mut().find(|s| s.endpoint_id == id.to_string()) else {
+        let Some(server) = saved
+            .iter_mut()
+            .find(|s| s.endpoint_id == endpoint_key(&id))
+        else {
             return Ok(());
         };
         match &server.server_id {
-            Some(pinned) if pinned != server_id => {
+            Some(pinned) if !pinned.is(server_id) => {
                 tracing::warn!(
                     server = %id,
-                    pinned,
-                    now = server_id,
+                    %pinned,
+                    now = %server_id,
                     "a saved server answered with another server id; refused"
                 );
                 return Err(SdkError::ServerIdChanged {
-                    endpoint_id: id.to_string(),
-                    saved: pinned.clone(),
-                    now: server_id.to_owned(),
+                    endpoint_id: endpoint_key(&id),
+                    saved: pinned.to_string(),
+                    now: server_id.clone(),
                 });
             }
             Some(_) => {}
-            None => server.server_id = Some(server_id.to_owned()),
+            None => server.server_id = Some(server_id.clone().into()),
         }
         server.name = name.to_owned();
         let now = servers::now();
@@ -3094,10 +3136,10 @@ impl Client {
     /// [`SdkError::UnknownServer`] for a server this device knows nothing
     /// of: not saved, not heard on the LAN, named by no address or invite,
     /// and never dialled.
-    pub async fn reachability(&self, endpoint_id: &str) -> Result<Reachability, SdkError> {
-        let id = parse_id(endpoint_id)?;
+    pub async fn reachability(&self, endpoint_id: &EndpointKey) -> Result<Reachability, SdkError> {
+        let id = dial_id(endpoint_id)?;
         let saved = servers::load(self.inner.storage.as_ref()).await?;
-        let pinned = saved.iter().find(|s| s.endpoint_id == endpoint_id);
+        let pinned = saved.iter().find(|s| s.endpoint_id == *endpoint_id);
         let heard = self.inner.discovery.get(&id);
         let hinted: Vec<String> = self
             .inner
@@ -3122,7 +3164,7 @@ impl Client {
             && last_dial.is_none()
             && link.is_none()
         {
-            return Err(SdkError::UnknownServer(endpoint_id.to_owned()));
+            return Err(SdkError::UnknownServer(endpoint_id.to_owned().to_string()));
         }
         let mut lookups: Vec<String> = Vec::new();
         if self.inner.lan_discovery {
@@ -3141,7 +3183,7 @@ impl Client {
             .or_else(|| link.as_ref().and_then(|l| l.info()).map(|i| i.name))
             .or_else(|| heard.as_ref().map(|h| h.name.clone()));
         Ok(Reachability {
-            endpoint_id: endpoint_id.to_owned(),
+            endpoint_id: *endpoint_id,
             name,
             saved: pinned.is_some(),
             addrs: pinned.map(reachability::saved_addrs).unwrap_or_default(),
@@ -3188,7 +3230,10 @@ impl Client {
         let storage = self.inner.storage.as_ref();
         let _saving = self.inner.saving.lock().await;
         let mut saved = servers::load(storage).await?;
-        let Some(server) = saved.iter_mut().find(|s| s.endpoint_id == id.to_string()) else {
+        let Some(server) = saved
+            .iter_mut()
+            .find(|s| s.endpoint_id == endpoint_key(&id))
+        else {
             return Ok(());
         };
         let new = change(server, servers::now());
@@ -3262,12 +3307,12 @@ impl Client {
 pub(crate) fn same_server<'a>(
     saved: &'a [SavedServer],
     id: EndpointId,
-    server_id: &str,
+    server_id: &ServerId,
 ) -> Option<&'a SavedServer> {
-    let id = id.to_string();
+    let id = endpoint_key(&id);
     saved
         .iter()
-        .find(|s| s.endpoint_id != id && s.server_id.as_deref() == Some(server_id))
+        .find(|s| s.endpoint_id != id && s.pinned_id() == Some(server_id))
 }
 
 /// How long [`Client::close`] waits for the addresses reached to be saved.
@@ -3446,9 +3491,36 @@ impl Drop for Unclaimed {
 /// connections, as the same operation, before it gives up.
 pub const ROUND_RETRY: Duration = Duration::from_secs(60);
 
-pub(crate) fn parse_id(endpoint_id: &str) -> Result<EndpointId, SdkError> {
-    EndpointId::from_str(endpoint_id)
-        .map_err(|e| SdkError::UnknownServer(format!("{endpoint_id:?} is not a server key: {e}")))
+/// A server's key as an app holds it as text (pasted, scanned, from a
+/// link, from Kotlin or Swift): what the SDK's calls take. The spellings
+/// [`EndpointKey`]'s `FromStr` reads (iroh's: lowercase hex, or base32),
+/// then a point on the curve, as iroh's `EndpointId` parse checked;
+/// anything else is [`SdkError::UnknownServer`].
+pub fn parse_server_key(text: &str) -> Result<EndpointKey, SdkError> {
+    let key = text
+        .parse::<EndpointKey>()
+        .map_err(|e| SdkError::UnknownServer(format!("{text:?} is not a server key: {e}")))?;
+    dial_id(&key)?;
+    Ok(key)
+}
+
+/// `id`'s key, as the wire carries it.
+pub(crate) fn endpoint_key(id: &EndpointId) -> EndpointKey {
+    EndpointKey::from_bytes(*id.as_bytes())
+}
+
+/// The key `key` names, to dial: [`SdkError::UnknownServer`], as
+/// [`parse_server_key`] says it, if its bytes are not a point on the curve.
+pub(crate) fn dial_id(key: &EndpointKey) -> Result<EndpointId, SdkError> {
+    EndpointId::from_bytes(key.as_bytes()).map_err(|e| {
+        SdkError::UnknownServer(format!("{:?} is not a server key: {e}", key.to_string()))
+    })
+}
+
+/// A key the SDK still keeps as text (the downloads' records), to dial:
+/// [`parse_server_key`], then [`dial_id`].
+pub(crate) fn dial_text(text: &str) -> Result<EndpointId, SdkError> {
+    dial_id(&parse_server_key(text)?)
 }
 
 /// Changes of the server list; see [`Client::watch_servers`].
@@ -3587,7 +3659,7 @@ fn away(saved: &[SavedServer], heard: &HashMap<EndpointId, Heard>) -> Vec<String
     saved
         .iter()
         .filter(|s| s.server_id.is_none())
-        .filter(|s| parse_id(&s.endpoint_id).map_or(true, |id| !heard.contains_key(&id)))
+        .filter(|s| dial_id(&s.endpoint_id).map_or(true, |id| !heard.contains_key(&id)))
         .map(|s| s.name.clone())
         .collect()
 }
@@ -3596,7 +3668,7 @@ fn away(saved: &[SavedServer], heard: &HashMap<EndpointId, Heard>) -> Vec<String
 /// it.
 fn heard_entry(id: EndpointId, h: Heard) -> ServerEntry {
     ServerEntry {
-        endpoint_id: id.to_string(),
+        endpoint_id: endpoint_key(&id),
         fingerprint: fingerprint::fingerprint(id.as_bytes()),
         name: h.name,
         addrs: h.addrs,
@@ -3624,6 +3696,43 @@ mod tests {
     use async_trait::async_trait;
 
     use super::*;
+
+    /// One grammar for a key's text: [`parse_server_key`] takes exactly the
+    /// spellings iroh 1.6's `EndpointId` parse took, which every FFI call
+    /// read keys with before, and reads them as the same key. A base32 pin
+    /// still dials; uppercase hex is still refused.
+    #[test]
+    fn a_server_key_is_read_as_iroh_read_it() {
+        let id = iroh::SecretKey::from_bytes(&[7; 32]).public();
+        let hex = id.to_string();
+        let base32 = data_encoding::BASE32_NOPAD.encode(id.as_bytes());
+        // Hex of 32 bytes that are not a point on the curve.
+        let off_curve = (0..=u8::MAX)
+            .map(|n| [n; 32])
+            .find(|bytes| EndpointId::from_bytes(bytes).is_err())
+            .map(|bytes| data_encoding::HEXLOWER.encode(&bytes))
+            .unwrap();
+        let mut mixed = base32.to_ascii_lowercase();
+        mixed.replace_range(..4, &base32[..4]);
+        for text in [
+            hex.clone(),
+            hex.to_ascii_uppercase(),
+            format!("{}{}", &hex[..32], hex[32..].to_ascii_uppercase()),
+            base32.clone(),
+            base32.to_ascii_lowercase(),
+            mixed,
+            format!("{base32}===="),
+            base32[..51].to_owned(),
+            hex[..62].to_owned(),
+            off_curve,
+            String::new(),
+        ] {
+            let iroh = <EndpointId as std::str::FromStr>::from_str(&text)
+                .ok()
+                .map(|id| endpoint_key(&id));
+            assert_eq!(parse_server_key(&text).ok(), iroh, "{text:?}");
+        }
+    }
 
     /// FD-100: a whole download read goes out at once to an endpoint with
     /// the SDK's transport. The server writes one read's bytes on a
@@ -3814,7 +3923,10 @@ mod tests {
         let id = SecretKey::generate().public();
         assert_eq!(
             Some(fingerprint::fingerprint(id.as_bytes())),
-            fingerprint::of_hex(&id.to_string())
+            id.to_string()
+                .parse::<EndpointKey>()
+                .ok()
+                .map(|key| key.fingerprint())
         );
     }
 
@@ -3839,8 +3951,14 @@ mod tests {
         let relay = "https://relay.example.net./";
         client.remember_paired_server(home, paired, &[], &[relay.into()]);
         let url: RelayUrl = relay.parse().unwrap();
-        let first = client.hold_play_token(paired, "one").await.expect("held");
-        let second = client.hold_play_token(paired, "two").await.expect("held");
+        let first = client
+            .hold_play_token(paired, &"one".into())
+            .await
+            .expect("held");
+        let second = client
+            .hold_play_token(paired, &"two".into())
+            .await
+            .expect("held");
         drop(first);
         assert_eq!(
             client.inner.play_relays.lock().get(&paired),
@@ -3916,7 +4034,7 @@ mod tests {
         client
             .store_session(
                 id,
-                SessionId("a-new-token".into()),
+                SessionId::from("a-new-token"),
                 spoolframe_protocol::WhoAmIReply {
                     user,
                     can_leave: true,
@@ -3972,7 +4090,7 @@ mod tests {
             .unwrap();
             client.store_session(
                 id,
-                SessionId(token.into()),
+                SessionId::from(token),
                 spoolframe_protocol::WhoAmIReply {
                     user,
                     can_leave: true,
@@ -4009,7 +4127,7 @@ mod tests {
                 .newest_tokens
                 .lock()
                 .get(&(id, "local:1".to_owned())),
-            Some(&SessionId("again".into()))
+            Some(&SessionId::from("again"))
         );
         let kept = catalog
             .read(&scope, crate::CatalogKey::Libraries, || async {
@@ -4057,7 +4175,7 @@ mod tests {
             .unwrap();
             client.store_session(
                 id,
-                SessionId(token.into()),
+                SessionId::from(token),
                 spoolframe_protocol::WhoAmIReply {
                     user,
                     can_leave: true,
@@ -4074,7 +4192,7 @@ mod tests {
         old.cached(
             crate::CatalogKey::Libraries,
             move |s| {
-                asking.lock().push(s.token.0.clone());
+                asking.lock().push(s.token.expose().to_owned());
                 async { Ok(Vec::new()) }
             },
             crate::catalog_cache::Value::Libraries,
@@ -4133,7 +4251,7 @@ mod tests {
             can_leave: true,
         };
         client
-            .store_session(id, SessionId(token.into()), who, method, true, None)
+            .store_session(id, SessionId::from(token), who, method, true, None)
             .await
             .unwrap()
     }
@@ -4146,7 +4264,7 @@ mod tests {
             .cached(
                 crate::CatalogKey::Libraries,
                 move |s| {
-                    asking.lock().push(s.token.0.clone());
+                    asking.lock().push(s.token.expose().to_owned());
                     async { Ok(Vec::new()) }
                 },
                 crate::catalog_cache::Value::Libraries,
@@ -4208,7 +4326,10 @@ mod tests {
         // Pinned when the sign-in was asked for...
         client.require_pinned(id).await.unwrap();
         // ...and forgotten before its reply was kept.
-        client.forget(&id.to_string()).await.unwrap();
+        client
+            .forget(&crate::client::endpoint_key(&id))
+            .await
+            .unwrap();
         let user = serde_json::from_value(serde_json::json!({
             "user_id": "local:1",
             "username": "sam",
@@ -4222,7 +4343,7 @@ mod tests {
         let kept = client
             .store_session(
                 id,
-                SessionId("a-token".into()),
+                SessionId::from("a-token"),
                 spoolframe_protocol::WhoAmIReply {
                     user,
                     can_leave: true,
@@ -4284,10 +4405,15 @@ mod tests {
             .await
             .unwrap();
         storage.broken.store(true, Ordering::SeqCst);
-        assert!(client.forget(&id.to_string()).await.is_err());
+        assert!(
+            client
+                .forget(&crate::client::endpoint_key(&id))
+                .await
+                .is_err()
+        );
         let saved = servers::load(storage.as_ref()).await.unwrap();
         assert!(
-            saved.iter().any(|s| s.endpoint_id == id.to_string()),
+            saved.iter().any(|s| s.endpoint_id == endpoint_key(&id)),
             "the pin went before its sessions"
         );
         client.close().await;

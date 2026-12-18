@@ -10,14 +10,18 @@ use iroh::endpoint::{Connection, ConnectionError, presets};
 use iroh::{Endpoint, RelayMode};
 use spoolframe_federation::{DialError, Dialed};
 use spoolframe_protocol::federation::{
-    PROTOCOL_VERSION, PairingRefused, PeerHello, PeerRequest, RedeemPairing, Standing, Unpaired,
+    FederationToken, PROTOCOL_VERSION, PairingRefused, PeerHello, PeerRequest, RedeemPairing,
+    Standing, Unpaired,
 };
 use spoolframe_protocol::invite::InviteLinkKind;
-use spoolframe_protocol::{CLIENT_ALPN, Error, FEDERATION_ALPN, RedeemInvite, Request, Response};
+use spoolframe_protocol::{
+    CLIENT_ALPN, Error, FEDERATION_ALPN, RedeemInvite, Request, Response, ServerId,
+};
 use spoolframe_protocol::{close, fingerprint};
 use spoolframe_server::admission::Admission;
 use spoolframe_server::federation::{Federation, PairError};
 use spoolframe_server::invites::{InviteRequest, create, server_link};
+use spoolframe_server::store::federation::PeerId;
 use spoolframe_server::store::invites::{InviteKind, InviteOrigin};
 
 use crate::support::{ServerOptions, TestClient, TestServer, fresh_dir};
@@ -67,7 +71,7 @@ async fn pairing_link(server: &TestServer, uses: Option<u32>) -> String {
     .await
     .unwrap();
     let link = server_link(
-        server.server.id().to_string(),
+        spoolframe_kernel::identity::endpoint_key(&server.server.id()),
         server.name.get(),
         Some(server.server.told()),
     )
@@ -144,7 +148,7 @@ async fn assertions_sa_may_not_answer_are_refused_and_counted() {
     dialed.redeem(redeem(&code_of(&link))).await.unwrap();
     let peer = sa
         .store
-        .live_peer_by_endpoint(&stranger.id().to_string())
+        .live_peer_by_endpoint(&spoolframe_kernel::identity::endpoint_key(&stranger.id()))
         .await
         .unwrap()
         .unwrap();
@@ -221,7 +225,7 @@ async fn a_pair_s_requests_are_counted_answered_and_refused() {
     dialed.redeem(redeem(&code_of(&link))).await.unwrap();
     let peer = sa
         .store
-        .live_peer_by_endpoint(&paired.id().to_string())
+        .live_peer_by_endpoint(&spoolframe_kernel::identity::endpoint_key(&paired.id()))
         .await
         .unwrap()
         .unwrap();
@@ -259,7 +263,7 @@ async fn lost_paired_reply_can_be_redeemed_again() {
     let sb = server("fed-replay-sb", "Bob's server").await;
     let link = pairing_link(&sa, None).await;
     let on_sb = federation(&sb).redeem_link(&link, "bob").await.unwrap();
-    let sb_key = sb.server.id().to_string();
+    let sb_key = spoolframe_kernel::identity::endpoint_key(&sb.server.id());
     let on_sa = sa
         .store
         .live_peer_by_endpoint(&sb_key)
@@ -271,9 +275,9 @@ async fn lost_paired_reply_can_be_redeemed_again() {
 
     // As the admin pages do it: looked up, then redeemed.
     let found = federation(&sb).look_up_link(&link).await.unwrap();
-    assert_eq!(found.server_id, sa.server_id.as_str());
+    assert_eq!(found.server_id, sa.server_id);
     let again = federation(&sb).redeem_link(&link, "bob").await.unwrap();
-    assert_eq!(again.server_id, sa.server_id.as_str());
+    assert_eq!(again.server_id, sa.server_id);
     assert_eq!(
         sa.store
             .live_peer_by_endpoint(&sb_key)
@@ -327,18 +331,21 @@ async fn two_servers_pair_with_an_invite_and_both_keep_the_pair() {
     assert_eq!((read.kind, read.role), (InviteLinkKind::Federation, None));
 
     let on_sb = federation(&sb).redeem_link(&link, "bob").await.unwrap();
-    assert_eq!(on_sb.endpoint_id, sa.server.id().to_string());
-    assert_eq!(on_sb.server_id, sa.server_id.as_str());
+    assert_eq!(
+        on_sb.endpoint_id,
+        spoolframe_kernel::identity::endpoint_key(&sa.server.id())
+    );
+    assert_eq!(on_sb.server_id, sa.server_id);
     assert_eq!(on_sb.display_name, "Alice's server");
     assert_eq!((on_sb.paired_by.as_str(), on_sb.invite_id), ("bob", None));
 
     let on_sa = sa
         .store
-        .live_peer_by_endpoint(&sb.server.id().to_string())
+        .live_peer_by_endpoint(&spoolframe_kernel::identity::endpoint_key(&sb.server.id()))
         .await
         .unwrap()
         .expect("SA keeps SB's row");
-    assert_eq!(on_sa.server_id, sb.server_id.as_str());
+    assert_eq!(on_sa.server_id, sb.server_id);
     assert_eq!(on_sa.display_name, "Bob's server");
     assert_eq!(on_sa.paired_by, "alice");
     let invites = sa.store.live_invites().await.unwrap();
@@ -349,12 +356,12 @@ async fn two_servers_pair_with_an_invite_and_both_keep_the_pair() {
 
     // What each admin reads off the other's row is the other's own key.
     assert_eq!(
-        fingerprint::of_hex(&on_sb.endpoint_id),
-        Some(fingerprint::fingerprint(sa.server.id().as_bytes()))
+        on_sb.endpoint_id.fingerprint(),
+        fingerprint::fingerprint(sa.server.id().as_bytes())
     );
     assert_eq!(
-        fingerprint::of_hex(&on_sa.endpoint_id),
-        Some(fingerprint::fingerprint(sb.server.id().as_bytes()))
+        on_sa.endpoint_id.fingerprint(),
+        fingerprint::fingerprint(sb.server.id().as_bytes())
     );
 
     // Paired already: the second link is not redeemed, and keeps its use.
@@ -607,11 +614,11 @@ async fn a_paired_key_under_another_server_id_is_refused_every_time() {
     // The pin is as it was.
     let row = sa
         .store
-        .live_peer_by_endpoint(&sb.id().to_string())
+        .live_peer_by_endpoint(&spoolframe_kernel::identity::endpoint_key(&sb.id()))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(row.server_id, "bbbbbbbbbbbbbbbb");
+    assert_eq!(row.server_id.as_str(), "bbbbbbbbbbbbbbbb");
     // Kept for the Federation page, which says so with Unpair.
     let (_, refused_at) = sa.store.peer_presence(&row.id).await.unwrap();
     assert!(refused_at.is_some());
@@ -636,15 +643,18 @@ async fn a_new_key_for_a_paired_server_id_is_held_and_reaches_only_hello() {
     assert_eq!(info.standing, Standing::KeyHeld);
     let row = sa
         .store
-        .live_peer_by_server_id("bbbbbbbbbbbbbbbb")
+        .live_peer_by_server_id(&"bbbbbbbbbbbbbbbb".parse().unwrap())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(row.endpoint_id, old.id().to_string());
+    assert_eq!(
+        row.endpoint_id,
+        spoolframe_kernel::identity::endpoint_key(&old.id())
+    );
     let held = sa.store.held_peer_keys(&row.id).await.unwrap();
     assert_eq!(
         held.iter()
-            .map(|k| k.endpoint_id.clone())
+            .map(|k| k.endpoint_id.to_string())
             .collect::<Vec<_>>(),
         [new.id().to_string()]
     );
@@ -655,7 +665,7 @@ async fn a_new_key_for_a_paired_server_id_is_held_and_reaches_only_hello() {
     assert_eq!(sa.store.live_invites().await.unwrap()[0].uses_left, 1);
     assert!(
         sa.store
-            .live_peer_by_endpoint(&new.id().to_string())
+            .live_peer_by_endpoint(&spoolframe_kernel::identity::endpoint_key(&new.id()))
             .await
             .unwrap()
             .is_none()
@@ -707,14 +717,14 @@ async fn new_keys_for_a_paired_server_id_spend_the_strangers_budget_and_are_capp
     ));
     let row = sa
         .store
-        .live_peer_by_server_id("bbbbbbbbbbbbbbbb")
+        .live_peer_by_server_id(&"bbbbbbbbbbbbbbbb".parse().unwrap())
         .await
         .unwrap()
         .unwrap();
     let held = sa.store.held_peer_keys(&row.id).await.unwrap();
     assert_eq!(
         held.iter()
-            .map(|k| k.endpoint_id.clone())
+            .map(|k| k.endpoint_id.to_string())
             .collect::<Vec<_>>(),
         keys
     );
@@ -1028,7 +1038,7 @@ async fn an_admin_s_app_shares_libraries_with_a_paired_server() {
     );
     let peer = sb
         .store
-        .live_peer_by_server_id(sa_id)
+        .live_peer_by_server_id(&sa_id.parse().unwrap())
         .await
         .unwrap()
         .unwrap();
@@ -1036,9 +1046,9 @@ async fn an_admin_s_app_shares_libraries_with_a_paired_server() {
     assert_eq!(
         grants
             .iter()
-            .map(|g| (g.library.as_str(), g.granted_by.as_str()))
+            .map(|g| (g.library.to_string(), g.granted_by.as_str()))
             .collect::<Vec<_>>(),
-        [("plex:1", "bob")]
+        [("plex:1".to_owned(), "bob")]
     );
     assert!(matches!(
         app.call(Some(&bob), share(sa_id, &"plex:9".parse().unwrap()))
@@ -1150,7 +1160,9 @@ mod admin {
                 server.server_id.clone(),
                 support::transcoding(),
             );
-            status.set_endpoint_id(server.server.id().to_string());
+            status.set_endpoint_id(spoolframe_kernel::identity::endpoint_key(
+                &server.server.id(),
+            ));
             status.set_told(server.server.told());
             let (addr, handle) = spoolframe_server::admin::serve(
                 "127.0.0.1:0".parse().unwrap(),
@@ -1497,15 +1509,17 @@ mod admin {
             ))
         );
 
-        // A key that is not held is neither confirmed nor rejected.
+        // A key that is not held is neither confirmed nor rejected, nor is
+        // text that is not a key (parsed at the admin API's edge, refused
+        // as the store refused it before).
         let stranger = endpoint().await.id().to_string();
-        for refused in [
-            sa.admin
-                .key_confirm(peer.id.clone(), stranger.clone())
-                .await,
-            sa.admin.key_reject(peer.id.clone(), stranger.clone()).await,
-        ] {
-            assert_eq!(code(refused.unwrap_err()), error_code::KEY_NOT_HELD);
+        for typed in [stranger, "not a key".to_owned()] {
+            for refused in [
+                sa.admin.key_confirm(peer.id.clone(), typed.clone()).await,
+                sa.admin.key_reject(peer.id.clone(), typed.clone()).await,
+            ] {
+                assert_eq!(code(refused.unwrap_err()), error_code::KEY_NOT_HELD);
+            }
         }
         assert_eq!(sa.peers().await.remove(0), peer);
 
@@ -1748,7 +1762,7 @@ mod admin {
         );
         sb.server
             .store
-            .revoke_peer(&on_sb.id)
+            .revoke_peer(&PeerId::from(on_sb.id.clone()))
             .await
             .unwrap()
             .unwrap();
@@ -1789,7 +1803,7 @@ mod admin {
         let record = sa
             .server
             .store
-            .federation_peer(&sb_on_sa.id)
+            .federation_peer(&PeerId::from(sb_on_sa.id.clone()))
             .await
             .unwrap()
             .unwrap();
@@ -1818,7 +1832,7 @@ mod admin {
         let sb = Site::start("fed-admin-renamed-live-sb", "Bob's server", "bob", true).await;
         pair(&sa, &sb).await;
         let (on_sa, on_sb) = (federation(&sa.server), federation(&sb.server));
-        let (sa_id, sb_id) = (sa.server.server_id.as_str(), sb.server.server_id.as_str());
+        let (sa_id, sb_id) = (&sa.server.server_id, &sb.server.server_id);
         let connected = || on_sa.online(sb_id) && on_sb.online(sa_id);
         for _ in 0..300 {
             if connected() {
@@ -1943,7 +1957,14 @@ mod admin {
             .await
             .unwrap();
         sa.admin.peer_revoke(peer.clone()).await.unwrap();
-        assert!(sa.server.store.live_grants(&peer).await.unwrap().is_empty());
+        assert!(
+            sa.server
+                .store
+                .live_grants(&PeerId::from(peer.clone()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             code(sa.admin.peer_grant_list(peer).await.unwrap_err()),
             error_code::NO_SUCH_PEER
@@ -2236,7 +2257,7 @@ pub(crate) mod app {
             .find(|addr| addr.is_ipv4())
             .expect("an IPv4 address")
             .port();
-        let id = server.server.id().to_string();
+        let id = crate::support::key(server.server.id());
         client
             .add_address(&id, vec![([127, 0, 0, 1], port).into()])
             .unwrap();
@@ -2300,10 +2321,10 @@ pub(crate) mod app {
         let paired = bob.pair_server(&minted.link).await.unwrap();
         assert_eq!(paired.fingerprint, sa_print);
         assert_eq!(paired.name, "Alice's server");
-        assert_eq!(paired.server_id, sa.server_id.as_str());
+        assert_eq!(paired.server_id, sa.server_id);
         let on_sb = sb
             .store
-            .live_peer_by_endpoint(&sa.server.id().to_string())
+            .live_peer_by_endpoint(&spoolframe_kernel::identity::endpoint_key(&sa.server.id()))
             .await
             .unwrap()
             .unwrap();
@@ -2404,7 +2425,7 @@ mod sharing {
     /// connection, and the pair's id on SA. The endpoint is kept in the
     /// connection's place: dropped, it closes. SA walks its library at
     /// each sync, for the tests that change it between two.
-    async fn paired(test: &str) -> (TestServer, Dialed, String, Endpoint) {
+    async fn paired(test: &str) -> (TestServer, Dialed, PeerId, Endpoint) {
         let sa = server(test, "Alice's server").await;
         no_walk_reuse(&sa);
         let link = pairing_link(&sa, None).await;
@@ -2415,7 +2436,7 @@ mod sharing {
         dialed.redeem(redeem(&code_of(&link))).await.unwrap();
         let peer = sa
             .store
-            .live_peer_by_server_id("bbbbbbbbbbbbbbbb")
+            .live_peer_by_server_id(&"bbbbbbbbbbbbbbbb".parse().unwrap())
             .await
             .unwrap()
             .unwrap()
@@ -2423,7 +2444,7 @@ mod sharing {
         (sa, dialed, peer, sb)
     }
 
-    async fn share(sa: &TestServer, peer: &str, library: &str) {
+    async fn share(sa: &TestServer, peer: &PeerId, library: &str) {
         federation(sa)
             .share(peer, &[library.parse().unwrap()], "alice")
             .await
@@ -2642,7 +2663,7 @@ mod sharing {
         ));
 
         federation(&sa)
-            .unshare(&peer, "plex:1", "alice")
+            .unshare(&peer, &"plex:1".parse().unwrap(), "alice")
             .await
             .unwrap();
         assert!(dialed.libraries().await.unwrap().is_empty());
@@ -2842,8 +2863,8 @@ mod replica {
         sa: TestServer,
         sb: TestServer,
         cache: Arc<LiveCatalog>,
-        sb_on_sa: String,
-        sa_on_sb: String,
+        sb_on_sa: PeerId,
+        sa_on_sb: PeerId,
     }
 
     impl Pair {
@@ -2937,7 +2958,7 @@ mod replica {
                 .id;
             let sb_on_sa = sa
                 .store
-                .live_peer_by_endpoint(&sb.server.id().to_string())
+                .live_peer_by_endpoint(&spoolframe_kernel::identity::endpoint_key(&sb.server.id()))
                 .await
                 .unwrap()
                 .unwrap()
@@ -2962,8 +2983,8 @@ mod replica {
             federation(&self.sb).refresh(&self.sa_on_sb).await.unwrap();
         }
 
-        fn origin(&self) -> &str {
-            self.sa.server_id.as_str()
+        fn origin(&self) -> &ServerId {
+            &self.sa.server_id
         }
 
         /// SA's `id` as SB serves it.
@@ -3013,19 +3034,19 @@ mod replica {
                 .dir
                 .join("cache")
                 .join("federation")
-                .join(self.origin())
+                .join(self.origin().as_str())
         }
 
         fn fed(&self, id: &MediaId) -> MediaId {
-            MediaId::federated(self.origin(), id).unwrap()
+            MediaId::federated(self.origin(), id)
         }
 
         fn fed_library(&self, id: &str) -> LibraryId {
-            LibraryId::federated(self.origin(), &id.parse().unwrap()).unwrap()
+            LibraryId::federated(self.origin(), &id.parse().unwrap())
         }
 
         fn fed_artwork(&self, id: &ArtworkId) -> ArtworkId {
-            ArtworkId::federated(self.origin(), id).unwrap()
+            ArtworkId::federated(self.origin(), id)
         }
 
         /// The titles of the first page of SA's `library` in SB's cache.
@@ -3472,7 +3493,7 @@ mod replica {
             error_code::INVALID_INPUT
         );
         // SA gone offline: the cache still answers, marked offline.
-        let origin = pair.origin().to_owned();
+        let origin = pair.origin().clone();
         pair.sa.stop().await;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         while federation(&pair.sb).online(&origin) && tokio::time::Instant::now() < deadline {
@@ -3511,10 +3532,10 @@ mod replica {
             assert_eq!(image.content_type, "image/png");
             // Its file gone, it is fetched from SA again when asked for.
             let files = pair.sb.dir.join("cache").join("federation");
-            assert!(files.join(pair.origin()).is_dir());
+            assert!(files.join(pair.origin().as_str()).is_dir());
             std::fs::remove_dir_all(&files).unwrap();
             assert_eq!(pair.cache.artwork(&poster).await.unwrap(), image);
-            assert!(files.join(pair.origin()).is_dir());
+            assert!(files.join(pair.origin().as_str()).is_dir());
             assert_eq!(
                 pair.cache.library_of(&alien).await.unwrap(),
                 Some(pair.fed_library("plex:1"))
@@ -3616,7 +3637,7 @@ mod replica {
             .save_watch(
                 spoolframe_server::principal::Principal::LocalUser(bob),
                 WatchUpdate {
-                    media_id: &id.to_string(),
+                    media_id: id,
                     show_id: None,
                     external_ids: &[],
                     show_ids: &[],
@@ -3691,7 +3712,7 @@ mod replica {
         let (app, bob) = bob_on(&pair, true).await;
         bob_watched(&pair, &alien).await;
         let server = spoolframe_types::LibraryServer {
-            server_id: pair.origin().to_owned(),
+            server_id: pair.origin().clone(),
             name: "Alice's server".into(),
             online: true,
         };
@@ -3711,7 +3732,7 @@ mod replica {
             std::slice::from_ref(&alien)
         );
         let turned = |shown: bool| Request::SetServerRow {
-            server_id: pair.origin().to_owned(),
+            server_id: pair.origin().to_string(),
             shown,
         };
         assert_eq!(
@@ -3799,7 +3820,7 @@ mod replica {
             app.call(
                 Some(&bob),
                 Request::SetServerRow {
-                    server_id: pair.origin().to_owned(),
+                    server_id: pair.origin().to_string(),
                     shown: false,
                 },
             )
@@ -3943,7 +3964,7 @@ mod replica {
             tv.call(
                 Some(&sam),
                 Request::SetServerRow {
-                    server_id: pair.origin().to_owned(),
+                    server_id: pair.origin().to_string(),
                     shown: false,
                 },
             )
@@ -4036,7 +4057,7 @@ mod replica {
             }
         };
         federation(&pair.sa)
-            .unshare(&pair.sb_on_sa, "plex:1", "alice")
+            .unshare(&pair.sb_on_sa, &"plex:1".parse().unwrap(), "alice")
             .await
             .unwrap();
         pair.refresh().await;
@@ -4068,7 +4089,7 @@ mod replica {
                 .dir
                 .join("cache")
                 .join("federation")
-                .join(pair.origin());
+                .join(pair.origin().as_str());
             let kept = |dir: &std::path::Path| {
                 std::fs::read_dir(dir).map_or(0, |d| d.filter(|f| f.is_ok()).count())
             };
@@ -4183,7 +4204,7 @@ mod replica {
             let alien = pair.fed(movie().id());
             assert!(pair.cache.item(&alien).await.is_ok());
             federation(&pair.sa)
-                .unshare(&pair.sb_on_sa, "plex:1", "alice")
+                .unshare(&pair.sb_on_sa, &"plex:1".parse().unwrap(), "alice")
                 .await
                 .unwrap();
             pair.refresh().await;
@@ -4217,12 +4238,12 @@ mod replica {
             pair.refresh().await;
             pair.posters_fetched(1).await;
             let Pair { sa, sb, cache, .. } = pair;
-            let origin = sa.server_id.to_string();
+            let origin = sa.server_id.clone();
             sa.stop().await;
             until(|| async { !federation(&sb).online(&origin) }).await;
-            let alien = MediaId::federated(&origin, movie().id()).unwrap();
+            let alien = MediaId::federated(&origin, movie().id());
             assert_eq!(title(&cache.item(&alien).await.unwrap().item), "Alien");
-            let poster = ArtworkId::federated(&origin, &poster_of("1")).unwrap();
+            let poster = ArtworkId::federated(&origin, &poster_of("1"));
             assert!(cache.artwork(&poster).await.is_ok());
             sb.stop().await;
         })
@@ -4328,7 +4349,7 @@ mod replica {
         let now = pair.sa.store.clock().unix_secs();
         let lifetime = PLAY_TOKEN_LIFETIME.as_secs() as i64;
         assert!((now..=now + lifetime).contains(&granted.expires_at));
-        let hash = SessionToken(granted.token.clone()).hash();
+        let hash = SessionToken::from(granted.token.expose().to_owned()).hash();
         let kept = pair
             .sa
             .store
@@ -4337,23 +4358,23 @@ mod replica {
             .unwrap()
             .expect("kept by its hash");
         assert_eq!(
-            kept.principal,
+            kept.principal.to_string(),
             format!("remote:{}:{bob}", pair.sb.server_id)
         );
         assert_eq!(
             (
-                kept.item.as_str(),
-                kept.library.as_str(),
-                kept.device.as_str(),
+                kept.item.to_string().as_str(),
+                kept.library.to_string().as_str(),
+                kept.device.to_string().as_str(),
                 kept.peer.as_str(),
-                kept.scope.as_str(),
+                kept.scope,
             ),
             (
                 "plex:movie:1",
                 "plex:1",
                 device.to_string().as_str(),
                 pair.sb_on_sa.as_str(),
-                "play",
+                spoolframe_protocol::federation::TokenScope::Play,
             )
         );
         // Plays and refusals: SA's of SB's users, SB's of its users on SA.
@@ -4392,7 +4413,7 @@ mod replica {
         assert_eq!(served(PlaySide::Asserted).await, (1, 2));
 
         federation(&pair.sa)
-            .unshare(&pair.sb_on_sa, "plex:1", "alice")
+            .unshare(&pair.sb_on_sa, &"plex:1".parse().unwrap(), "alice")
             .await
             .unwrap();
         assert_eq!(pair.sa.store.federation_token(&hash).await.unwrap(), None);
@@ -4435,7 +4456,7 @@ mod replica {
         // An artist does not play: refused, and counted on both sides.
         let artist = pair.fed(&MediaId::new(Namespace::Plex, MediaKind::Artist, "30").unwrap());
         assert!(sb.assert_play(bob, &artist, device).await.is_err());
-        let counted = |federation: &Arc<Federation>, peer: String| {
+        let counted = |federation: &Arc<Federation>, peer: PeerId| {
             let federation = federation.clone();
             async move {
                 let (here, there) = federation.play_counts(&peer).await.unwrap();
@@ -4476,7 +4497,10 @@ mod replica {
         let shown = page().await;
         assert_eq!(shown.received.len(), 1, "{shown:?}");
         let movies = &shown.received[0];
-        assert_eq!((movies.library.as_str(), movies.revision), ("plex:1", 1));
+        assert_eq!(
+            (movies.library.to_string().as_str(), movies.revision),
+            ("plex:1", 1)
+        );
         assert!(movies.items > 0 && movies.synced_at.is_some(), "{movies:?}");
         assert_eq!(shown.week.len(), 7);
         let today = shown.week[6];
@@ -4485,7 +4509,7 @@ mod replica {
         assert!(shown.withdrawn.is_empty());
 
         federation(&pair.sa)
-            .unshare(&pair.sb_on_sa, "plex:1", "alice")
+            .unshare(&pair.sb_on_sa, &"plex:1".parse().unwrap(), "alice")
             .await
             .unwrap();
         pair.refresh().await;
@@ -4496,6 +4520,49 @@ mod replica {
         pair.share("plex:1").await;
         pair.refresh().await;
         assert!(page().await.withdrawn.is_empty());
+        pair.stop().await;
+    }
+
+    /// A database an older build wrote: it cached a pair's library under
+    /// the id the pair listed, checking only its kind, so SB can hold a
+    /// library under text that is not a library id. It stops nothing: the
+    /// refresh runs, the libraries SA shares are still kept and listed,
+    /// and the one SB cannot read is dropped and said to be withdrawn.
+    #[tokio::test]
+    async fn a_library_cached_by_an_older_build_under_another_id_is_dropped_by_a_refresh() {
+        let pair = Pair::start("fed-unreadable-library").await;
+        let sb = federation(&pair.sb);
+        pair.share("plex:1").await;
+        pair.refresh().await;
+        sqlx::query(
+            "INSERT INTO federation_cache_libraries (origin, library, peer, title, kind) \
+             VALUES (?1, 'future:42', ?2, 'Future', 'movies')",
+        )
+        .bind(pair.origin().as_str())
+        .bind(pair.sa_on_sb.as_str())
+        .execute(pair.sb.store.pool())
+        .await
+        .unwrap();
+
+        pair.refresh().await;
+        let peer = sb.peer(&pair.sa_on_sb).await.unwrap().unwrap();
+        let shown = sb.peer_page(&peer).await.unwrap();
+        assert_eq!(
+            shown
+                .received
+                .iter()
+                .map(|l| l.library.to_string())
+                .collect::<Vec<_>>(),
+            ["plex:1"]
+        );
+        assert_eq!(
+            shown
+                .withdrawn
+                .iter()
+                .map(|(library, title, _)| (library.as_str(), title.as_str()))
+                .collect::<Vec<_>>(),
+            [("future:42", "Future")]
+        );
         pair.stop().await;
     }
 
@@ -4561,7 +4628,7 @@ mod replica {
 
     fn alices(pair: &Pair) -> spoolframe_types::LibraryServer {
         spoolframe_types::LibraryServer {
-            server_id: pair.origin().to_owned(),
+            server_id: pair.origin().clone(),
             name: "Alice's server".into(),
             online: true,
         }
@@ -4645,7 +4712,8 @@ mod replica {
             from: from.map(str::to_owned),
         };
         assert_eq!(
-            app.call(Some(&bob), play_from(Some(pair.origin()))).await,
+            app.call(Some(&bob), play_from(Some(pair.origin().as_str())))
+                .await,
             Response::Ok(Reply::Done)
         );
         assert_eq!(copies(&app, &bob, &sb_alien()).await.play_from, sa_alien);
@@ -4658,11 +4726,16 @@ mod replica {
             copies(&again, &bob_again, &sa_alien).await.play_from,
             sa_alien
         );
-        assert!(matches!(
-            app.call(Some(&bob), play_from(Some("bbbbbbbbbbbbbbbb")))
-                .await,
-            Response::Err(Error::NotFound { .. })
-        ));
+        // Text that is not a server id names no pair either.
+        for from in ["bbbbbbbbbbbbbbbb", "not a server"] {
+            assert!(
+                matches!(
+                    app.call(Some(&bob), play_from(Some(from))).await,
+                    Response::Err(Error::NotFound { .. })
+                ),
+                "{from}"
+            );
+        }
         app.call(Some(&bob), play_from(None)).await;
         assert_eq!(copies(&app, &bob, &sa_alien).await.play_from, sb_alien());
         let (old, bob_old) = bob_on(&pair, false).await;
@@ -4670,6 +4743,35 @@ mod replica {
             old.call(Some(&bob_old), play_from(None)).await,
             Response::Err(Error::Unsupported { .. })
         ));
+        pair.stop().await;
+    }
+
+    /// A title with no ids to match copies by is refused before the server
+    /// to play it from is looked at, as it was before the server was a
+    /// typed id: the same reply for a server that is not paired and for
+    /// text that is not a server id at all.
+    #[tokio::test]
+    async fn play_from_a_title_with_no_ids_is_refused_before_its_server_is_read() {
+        let pair = Pair::start("fed-play-from-no-title").await;
+        pair.share("plex:1").await;
+        pair.refresh().await;
+        let (app, bob) = bob_on(&pair, true).await;
+        for from in ["bbbbbbbbbbbbbbbb", "not a server"] {
+            assert!(
+                matches!(
+                    app.call(
+                        Some(&bob),
+                        Request::SetPlayFrom {
+                            title: pair.fed(movie().id()),
+                            from: Some(from.into()),
+                        },
+                    )
+                    .await,
+                    Response::Err(Error::InvalidInput { .. })
+                ),
+                "{from}"
+            );
+        }
         pair.stop().await;
     }
 
@@ -4734,7 +4836,7 @@ mod replica {
         until(|| async { !pair.sb.store.all_plays(principal).await.unwrap().is_empty() }).await;
         let plays = pair.sb.store.all_plays(principal).await.unwrap();
         assert_eq!(plays.len(), 1);
-        assert_eq!(plays[0].media_id, alien.to_string());
+        assert_eq!(plays[0].media_id, alien.clone());
         assert!(
             pair.sa
                 .store
@@ -4828,28 +4930,28 @@ mod replica {
             }
         }
         let (old, bob_old) = bob_on(&pair, false).await;
-        let refused = add(&old, &bob_old, &made.id, &alien).await;
+        let refused = add(&old, &bob_old, made.id.as_str(), &alien).await;
         assert!(
             matches!(refused, Response::Err(Error::NotFound { .. })),
             "{refused:?}"
         );
-        let added = add(&app, &bob, &made.id, &alien).await;
+        let added = add(&app, &bob, made.id.as_str(), &alien).await;
         assert!(
             matches!(added, Response::Ok(Reply::PlaylistEdited { .. })),
             "{added:?}"
         );
-        let listed = page(&app, &bob, &made.id).await;
+        let listed = page(&app, &bob, made.id.as_str()).await;
         assert_eq!(listed.entries.len(), 1);
         assert_eq!(listed.entries[0].item.id(), &alien);
         assert!(!listed.entries[0].unavailable);
-        let unseen = page(&old, &bob_old, &made.id).await;
+        let unseen = page(&old, &bob_old, made.id.as_str()).await;
         assert!(unseen.entries.is_empty() && unseen.total == 0, "{unseen:?}");
         federation(&pair.sb)
             .unpair(&pair.sa_on_sb, "bob")
             .await
             .unwrap()
             .unwrap();
-        let kept = page(&app, &bob, &made.id).await;
+        let kept = page(&app, &bob, made.id.as_str()).await;
         assert_eq!(kept.entries.len(), 1);
         assert_eq!(kept.entries[0].item.id(), &alien);
         assert!(kept.entries[0].unavailable);
@@ -4870,7 +4972,7 @@ mod replica {
         pair.sb.add_user("bob", "correct horse", None).await;
         let bob_id = pair.sb.store.user_by_name("bob").await.unwrap().unwrap().id;
         let principal = spoolframe_server::principal::Principal::LocalUser(bob_id);
-        let media_id = alien.to_string();
+        let media_id = alien.clone();
         let play = pair
             .sb
             .store
@@ -4969,7 +5071,7 @@ mod replica {
         let library: LibraryId = "plex:1".parse().unwrap();
         assert_eq!(
             alice
-                .share_libraries(pair.sb.server_id.as_str(), std::slice::from_ref(&library))
+                .share_libraries(&pair.sb.server_id, std::slice::from_ref(&library))
                 .await
                 .unwrap(),
             [library]
@@ -4989,7 +5091,7 @@ mod replica {
                 server.name.as_str(),
                 server.online
             ),
-            (pair.origin(), "Alice's server", true)
+            (pair.origin().as_str(), "Alice's server", true)
         );
         bob.set_server_row(pair.origin(), false).await.unwrap();
         assert!(!bob.home().await.unwrap().servers[0].shown);
@@ -5005,7 +5107,7 @@ mod replica {
             Err(spoolframe_client_sdk::SdkError::InvalidInput(_))
         ));
         federation(&pair.sa)
-            .unshare(&pair.sb_on_sa, "plex:1", "alice")
+            .unshare(&pair.sb_on_sa, &"plex:1".parse().unwrap(), "alice")
             .await
             .unwrap();
         pair.refresh().await;
@@ -5013,7 +5115,7 @@ mod replica {
             .await
             .expect("told within 10 s")
             .unwrap();
-        assert_eq!(event.server, pair.sb.server.id().to_string());
+        assert_eq!(event.server, crate::support::key(pair.sb.server.id()));
         assert!(bob.libraries().await.unwrap().is_empty());
         pair.stop().await;
     }
@@ -5035,7 +5137,7 @@ mod replica {
         assert_eq!(every.len(), 1);
         let sa_alien = pair.fed(movie().id());
         assert_eq!(every[0].also_on[0].id, sa_alien);
-        bob.set_play_from(&sb_alien(), Some(pair.origin()))
+        bob.set_play_from(&sb_alien(), Some(pair.origin().into()))
             .await
             .unwrap();
         let detail = bob.item(&sb_alien()).await.unwrap();
@@ -5044,6 +5146,57 @@ mod replica {
         assert!(matches!(
             plain.top,
             Some(spoolframe_protocol::TopResult::Item(ref item)) if item.id() == &sb_alien()
+        ));
+        pair.stop().await;
+    }
+
+    /// Text an app passes that is not a server id (Kotlin and Swift pass
+    /// text) is refused as it was before the SDK took a typed id: without
+    /// the feature, `Unsupported` and nothing sent; with it, the server's
+    /// own answer, a title's missing ids before a server not paired.
+    #[tokio::test]
+    async fn a_server_named_by_text_that_is_not_an_id_gets_the_old_answers() {
+        use super::app::{FEDERATION, PASSWORD, signed_in};
+        use spoolframe_client_sdk::{SdkError, ServerRef};
+        let pair = Pair::start("fed-sdk-server-text").await;
+        pair.share("plex:1").await;
+        pair.refresh().await;
+        pair.sb.add_user("bob", PASSWORD, None).await;
+        let text = ServerRef::Text("not a server");
+        let no_ids = pair.fed(movie().id());
+
+        let (_tv, plain) = signed_in(
+            &pair.sb,
+            "bob",
+            spoolframe_client_sdk::Experimental::default(),
+        )
+        .await;
+        assert!(matches!(
+            plain.set_server_row(text, false).await,
+            Err(SdkError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            plain.share_libraries(text, &[]).await,
+            Err(SdkError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            plain.set_play_from(&no_ids, Some(text)).await,
+            Err(SdkError::Unsupported { .. })
+        ));
+
+        let (_phone, bob) = signed_in(&pair.sb, "bob", FEDERATION).await;
+        assert!(matches!(
+            bob.set_server_row(text, false).await,
+            Err(SdkError::NotFound(_))
+        ));
+        assert!(matches!(
+            bob.set_play_from(&no_ids, Some(text)).await,
+            Err(SdkError::InvalidInput(_))
+        ));
+        // Sharing is an admin's: Bob is refused that first.
+        assert!(!matches!(
+            bob.share_libraries(text, &[]).await,
+            Err(SdkError::NotFound(_)) | Ok(_)
         ));
         pair.stop().await;
     }
@@ -5066,7 +5219,7 @@ mod replica {
                 .assert_play(bob, &alien, device)
                 .await
                 .unwrap();
-            SessionToken(granted.token.clone()).hash()
+            SessionToken::from(granted.token.expose().to_owned()).hash()
         };
         let first = play().await;
         pair.sa
@@ -5114,7 +5267,7 @@ mod replica {
                 .save_watch(
                     spoolframe_server::principal::Principal::LocalUser(bob),
                     WatchUpdate {
-                        media_id: &alien.to_string(),
+                        media_id: &alien,
                         show_id: None,
                         external_ids: &[],
                         show_ids: &[],
@@ -5175,9 +5328,9 @@ mod replica {
             let dir = sb.dir.clone();
             sb.stop().await;
             let (sb, cache) = sb_in(dir).await;
-            let alien = MediaId::federated(sa.server_id.as_str(), movie().id()).unwrap();
+            let alien = MediaId::federated(&sa.server_id, movie().id());
             until(|| async { cache.item(&alien).await.is_ok() }).await;
-            assert!(federation(&sb).online(sa.server_id.as_str()));
+            assert!(federation(&sb).online(&sa.server_id));
             sa.stop().await;
             sb.stop().await;
         })
@@ -5192,7 +5345,9 @@ mod replica {
             let pair = Pair::start("fed-replica-refresh").await;
             pair.share("plex:1").await;
             assert!(matches!(
-                federation(&pair.sb).refresh("no-such").await,
+                federation(&pair.sb)
+                    .refresh(&PeerId::from("no-such".to_owned()))
+                    .await,
                 Err(spoolframe_server::federation::ReplicaError::NoSuchPeer(_))
             ));
             pair.refresh().await;
@@ -5209,7 +5364,7 @@ mod replica {
         async fn settled(&self) {
             self.share("plex:1").await;
             self.refresh().await;
-            let sb = self.sb.server_id.as_str();
+            let sb = &self.sb.server_id;
             // SA dials SB at its replica's next tick: woken, at once.
             federation(&self.sa).set_replica(
                 std::time::Duration::from_secs(3600),
@@ -5236,7 +5391,7 @@ mod replica {
                 .await
                 .unwrap()
                 .into_iter()
-                .find(|l| l.library == library)
+                .find(|l| l.library.to_string() == library)
                 .and_then(|l| l.synced_at)
         }
 
@@ -5262,7 +5417,7 @@ mod replica {
         // Past the least time between two syncs a notice sets off.
         pair.later(SHARES_CHANGED_EVERY + Duration::from_secs(1));
         federation(&pair.sa)
-            .unshare(&pair.sb_on_sa, "plex:2", "alice")
+            .unshare(&pair.sb_on_sa, &"plex:2".parse().unwrap(), "alice")
             .await
             .unwrap()
             .unwrap();
@@ -5376,7 +5531,7 @@ mod replica {
         }
 
         /// SB vouches for Bob on `device`: SA's token for its film.
-        async fn token(pair: &Pair, bob: LocalUserId, device: &TestClient) -> String {
+        async fn token(pair: &Pair, bob: LocalUserId, device: &TestClient) -> FederationToken {
             federation(&pair.sb)
                 .assert_play(bob, &pair.fed(movie().id()), device.endpoint.id())
                 .await
@@ -5384,18 +5539,18 @@ mod replica {
                 .token
         }
 
-        async fn redeem(device: &TestClient, token: &str) -> Response {
+        async fn redeem(device: &TestClient, token: &FederationToken) -> Response {
             device
                 .call(
                     None,
                     Request::RedeemPlayToken(RedeemPlayToken {
-                        token: token.to_owned(),
+                        token: token.clone(),
                     }),
                 )
                 .await
         }
 
-        async fn redeemed(device: &TestClient, token: &str) -> PlayTokenRedeemed {
+        async fn redeemed(device: &TestClient, token: &FederationToken) -> PlayTokenRedeemed {
             match redeem(device, token).await {
                 Response::Ok(Reply::PlayTokenRedeemed(redeemed)) => redeemed,
                 other => panic!("not redeemed: {other:?}"),
@@ -5460,7 +5615,7 @@ mod replica {
             let states = pair
                 .sa
                 .store
-                .watch_states(principal, &[movie().id().to_string()])
+                .watch_states(principal, &[movie().id().clone()])
                 .await
                 .unwrap();
             assert!(states.is_empty(), "SA keeps nothing for Bob: {states:?}");
@@ -5564,7 +5719,8 @@ mod replica {
                 .await
                 .session;
             let sb = federation(&pair.sb);
-            let sa = sb.peer(&pair.sa_on_sb).await.unwrap().unwrap();
+            let routed = sb.remote_peer(&pair.fed(movie().id())).await.unwrap();
+            assert_eq!(routed.peer().id, pair.sa_on_sb);
             let who = Who::Local(SessionUser {
                 user: bob,
                 username: "bob".into(),
@@ -5576,13 +5732,7 @@ mod replica {
                 password_change_only: false,
             });
             let granted = sb
-                .assert_download_for(
-                    &who,
-                    &sa,
-                    &pair.fed(movie().id()),
-                    device.endpoint.id(),
-                    None,
-                )
+                .assert_download_for(&who, &routed, device.endpoint.id(), None)
                 .await
                 .unwrap();
             let download = redeemed(&device, &granted.token).await;
@@ -5973,7 +6123,9 @@ mod replica {
             let dave_on_sa = pair
                 .sa
                 .store
-                .live_peer_by_endpoint(&dave_s.server.id().to_string())
+                .live_peer_by_endpoint(&spoolframe_kernel::identity::endpoint_key(
+                    &dave_s.server.id(),
+                ))
                 .await
                 .unwrap()
                 .unwrap();
@@ -6067,7 +6219,7 @@ mod replica {
             until(|| async {
                 pair.sa
                     .auth
-                    .session_owner(&session.0)
+                    .session_owner(session.expose())
                     .await
                     .unwrap()
                     .is_none()
@@ -6095,7 +6247,7 @@ mod replica {
                 .session;
             let handle = started(&device, &session).await;
             federation(&pair.sa)
-                .unshare(&pair.sb_on_sa, "plex:1", "alice")
+                .unshare(&pair.sb_on_sa, &"plex:1".parse().unwrap(), "alice")
                 .await
                 .unwrap();
             ended(&pair, &device, &session, &handle).await;
@@ -6129,7 +6281,10 @@ mod replica {
                 super::super::app::signed_in(&pair.sb, "bob", super::super::app::FEDERATION).await;
             let alien = pair.fed(movie().id());
             let hints = bob.remote_hints(&alien).await.unwrap();
-            assert_eq!(hints.endpoint_id, pair.sa.server.id().to_string());
+            assert_eq!(
+                hints.endpoint_id,
+                spoolframe_kernel::identity::endpoint_key(&pair.sa.server.id())
+            );
             assert!(hints.online);
             let remote = bob
                 .start_remote_playback(
@@ -6141,7 +6296,10 @@ mod replica {
                 .unwrap();
             assert_eq!(remote.mode, RemoteMode::Direct);
             assert_eq!(&remote.item, movie().id());
-            assert_eq!(remote.session.server(), pair.sa.server.id().to_string());
+            assert_eq!(
+                remote.session.server(),
+                crate::support::key(pair.sa.server.id())
+            );
             let bytes = remote
                 .session
                 .read(&remote.playback.handle, 0, 4096)
@@ -6297,7 +6455,7 @@ mod replica {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
             let played: Vec<_> = plays.iter().map(|play| play.media_id.clone()).collect();
-            assert_eq!(played, [alien.to_string()]);
+            assert_eq!(played, std::slice::from_ref(&alien));
             client.close().await;
             pair.stop().await;
         }
@@ -6521,7 +6679,7 @@ mod replica {
             let kept = pair
                 .sb
                 .store
-                .watch_states(principal, &[item.to_string()])
+                .watch_states(principal, std::slice::from_ref(item))
                 .await
                 .unwrap();
             !kept.is_empty()
@@ -6808,7 +6966,10 @@ mod replica {
             assert_eq!(
                 tier(
                     probe_id,
-                    Some(play_relay_token(&token, probe_id.as_bytes()))
+                    Some(play_relay_token(
+                        &token,
+                        &spoolframe_protocol::EndpointKey::from_bytes(*probe_id.as_bytes())
+                    ))
                 )
                 .await,
                 Tier::Friend
@@ -6816,7 +6977,10 @@ mod replica {
             assert_eq!(
                 tier(
                     probe_id,
-                    Some(play_relay_token("not it", probe_id.as_bytes()))
+                    Some(play_relay_token(
+                        &String::from("not it").into(),
+                        &spoolframe_protocol::EndpointKey::from_bytes(*probe_id.as_bytes()),
+                    ))
                 )
                 .await,
                 Tier::Stranger
@@ -7263,7 +7427,9 @@ mod replica {
             let carol_on_sa = pair
                 .sa
                 .store
-                .live_peer_by_endpoint(&carol_s.server.id().to_string())
+                .live_peer_by_endpoint(&spoolframe_kernel::identity::endpoint_key(
+                    &carol_s.server.id(),
+                ))
                 .await
                 .unwrap()
                 .unwrap();
@@ -7337,7 +7503,9 @@ mod replica {
             let carol_on_sa = pair
                 .sa
                 .store
-                .live_peer_by_endpoint(&carol_s.server.id().to_string())
+                .live_peer_by_endpoint(&spoolframe_kernel::identity::endpoint_key(
+                    &carol_s.server.id(),
+                ))
                 .await
                 .unwrap()
                 .unwrap();
@@ -7437,7 +7605,9 @@ mod replica {
             let carol_on_sa = pair
                 .sa
                 .store
-                .live_peer_by_endpoint(&carol_s.server.id().to_string())
+                .live_peer_by_endpoint(&spoolframe_kernel::identity::endpoint_key(
+                    &carol_s.server.id(),
+                ))
                 .await
                 .unwrap()
                 .unwrap();
@@ -7478,7 +7648,7 @@ mod replica {
                 super::super::app::signed_in(&pair.sb, "bob", super::super::app::FEDERATION).await;
             let alien = pair.fed(movie().id());
             let Pair { sa, sb, .. } = pair;
-            let origin = sa.server_id.to_string();
+            let origin = sa.server_id.clone();
             sa.stop().await;
             until(|| async { !federation(&sb).online(&origin) }).await;
             assert!(!bob.remote_hints(&alien).await.unwrap().online);
@@ -7621,7 +7791,10 @@ mod replica {
                 .unwrap();
             assert_eq!(remote.mode, RemoteMode::Proxied);
             assert_eq!(remote.item, alien);
-            assert_eq!(remote.session.server(), pair.sb.server.id().to_string());
+            assert_eq!(
+                remote.session.server(),
+                crate::support::key(pair.sb.server.id())
+            );
             let bytes = remote
                 .session
                 .read(&remote.playback.handle, 1000, 4096)
@@ -8047,7 +8220,9 @@ mod replica {
             let (device, bob) = on_sb(&pair, "bob").await;
             proxied(&pair, &device, &bob).await;
             assert_eq!(sb.play_connections(), 1);
-            let new = iroh::SecretKey::from_bytes(&[12; 32]).public().to_string();
+            let new = spoolframe_kernel::identity::endpoint_key(
+                &iroh::SecretKey::from_bytes(&[12; 32]).public(),
+            );
             pair.sb
                 .store
                 .hold_peer_key(&pair.sa_on_sb, &new)

@@ -48,7 +48,12 @@ spoolframe-protocol = { workspace = true, features = ["soft-key"] }
 sha2 = { workspace = true }
 spoolframe-types = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+# The `Hello` answer as a CBOR value, read as text before as typed
+# (connection.rs), so a malformed one is refused as it was; and the
+# stub's `ServerInfo` patched in the tests.
+ciborium = { workspace = true }
+# raw_value: the saved servers read one row at a time (servers.rs).
+serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = { workspace = true }
 parking_lot = { workspace = true }
 # Fetches a server's document at the address a person typed
@@ -88,6 +93,8 @@ uuid = { workspace = true }
 netdev = { workspace = true }
 
 [dev-dependencies]
+# Base32 spellings of keys, to hold parse_server_key to iroh's parse.
+data-encoding = { workspace = true }
 # A server on loopback with a certificate no root signed, for a lookup's
 # TLS failure (server_lookup.rs). Already in the tree through iroh-relay
 # and hyper-rustls, rcgen with ring as iroh-relay builds it: its aws-lc-rs

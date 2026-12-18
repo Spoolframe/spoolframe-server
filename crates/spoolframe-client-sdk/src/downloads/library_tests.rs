@@ -34,7 +34,7 @@ fn episode(show: &str, season: u32, episode: u32) -> Item {
 fn download(key: &str, item: Item, phase: DownloadPhase, created_at: i64) -> LocalDownload {
     LocalDownload {
         key: key.into(),
-        server: "s".into(),
+        server: crate::test_fixtures::key_of("s"),
         user_id: "u".into(),
         username: "alice".into(),
         item,
@@ -232,7 +232,7 @@ fn the_finished_copy_of_an_item_wins_over_a_newer_one() {
                 5,
             ),
         ],
-        "s",
+        &crate::test_fixtures::key_of("s").to_string(),
         &id.parse().unwrap(),
     );
     assert_eq!(copy.map(|d| d.key), Some("old".into()));
@@ -244,7 +244,7 @@ fn stored(shared: &Shared, key: &str, size: u64, holds: Vec<Hold>) {
     let mut m = Store::manifest(
         EntryKind::Film,
         key.into(),
-        "s".into(),
+        crate::test_fixtures::key_of("s"),
         "u1".into(),
         "alice".into(),
         movie(&format!("plex:movie:{key}"), "Up"),
@@ -273,9 +273,17 @@ fn a_file_two_profiles_hold_is_counted_once_and_owned_by_neither() {
         &shared,
         "aa",
         100,
-        vec![Hold::download("u1"), Hold::download("u2")],
+        vec![
+            Hold::download(&spoolframe_protocol::UserId::from("u1")),
+            Hold::download(&spoolframe_protocol::UserId::from("u2")),
+        ],
     );
-    stored(&shared, "bb", 10, vec![Hold::download("u1")]);
+    stored(
+        &shared,
+        "bb",
+        10,
+        vec![Hold::download(&spoolframe_protocol::UserId::from("u1"))],
+    );
     let here = profiles_here(&shared);
     let tally: Vec<_> = here
         .profiles
@@ -295,7 +303,10 @@ fn a_file_also_kept_from_listening_is_not_the_profiles_own() {
         &shared,
         "aa",
         100,
-        vec![Hold::download("u1"), Hold::listening()],
+        vec![
+            Hold::download(&spoolframe_protocol::UserId::from("u1")),
+            Hold::listening(),
+        ],
     );
     let here = profiles_here(&shared);
     assert_eq!(here.profiles[0].own_bytes, 0);
@@ -304,7 +315,12 @@ fn a_file_also_kept_from_listening_is_not_the_profiles_own() {
 #[test]
 fn a_profile_is_named_by_a_download_it_fetched() {
     let shared = store("named");
-    stored(&shared, "aa", 1, vec![Hold::download("u1")]);
+    stored(
+        &shared,
+        "aa",
+        1,
+        vec![Hold::download(&spoolframe_protocol::UserId::from("u1"))],
+    );
     let here = profiles_here(&shared);
     assert_eq!(here.profiles[0].username, "alice");
 }

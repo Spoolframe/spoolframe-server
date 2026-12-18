@@ -297,10 +297,13 @@ impl SpoolClient {
     }
 
     /// Server `endpoint_id` as `servers()` lists it; `None` for one
-    /// neither saved nor heard on the LAN.
+    /// neither saved nor heard on the LAN, as for text that is not a key.
     pub async fn server(&self, endpoint_id: String) -> Result<Option<ServerEntry>, SpoolError> {
+        let Ok(key) = sdk::parse_server_key(&endpoint_id) else {
+            return Ok(None);
+        };
         let client = self.client.clone();
-        Ok(run(async move { client.server(&endpoint_id).await }).await?)
+        Ok(run(async move { client.server(&key).await }).await?)
     }
 
     /// The servers heard on the LAN now, saved or not, by name.
@@ -320,7 +323,9 @@ impl SpoolClient {
     /// Server `endpoint_id`'s connection state, sign-outs and a needed
     /// update, as one stream: what a connection banner shows.
     pub fn watch_server(&self, endpoint_id: String) -> Result<Arc<ServerEventWatch>, SpoolError> {
-        let events = self.client.server_events(&endpoint_id)?;
+        let events = self
+            .client
+            .server_events(&sdk::parse_server_key(&endpoint_id)?)?;
         Ok(Arc::new(ServerEventWatch {
             current: events.current(),
             events: Arc::new(Mutex::new(events)),
@@ -331,14 +336,16 @@ impl SpoolClient {
     /// ("host:port").
     pub fn add_address(&self, endpoint_id: String, addrs: Vec<String>) -> Result<(), SpoolError> {
         let addrs = self::addrs(&addrs)?;
-        Ok(self.client.add_address(&endpoint_id, addrs)?)
+        Ok(self
+            .client
+            .add_address(&sdk::parse_server_key(&endpoint_id)?, addrs)?)
     }
 
     /// Reach a server and hear who it is (before it's pinned, only
     /// `Hello`).
     pub async fn connect(&self, endpoint_id: String) -> Result<ServerEntry, SpoolError> {
         let client = self.client.clone();
-        Ok(run(async move { client.connect(&endpoint_id).await }).await?)
+        Ok(run(async move { client.connect(&sdk::parse_server_key(&endpoint_id)?).await }).await?)
     }
 
     /// Save a server with its key pinned, `verified` if the user confirmed
@@ -349,7 +356,12 @@ impl SpoolClient {
         verified: bool,
     ) -> Result<ServerEntry, SpoolError> {
         let client = self.client.clone();
-        Ok(run(async move { client.pin(&endpoint_id, verified).await }).await?)
+        Ok(run(async move {
+            client
+                .pin(&sdk::parse_server_key(&endpoint_id)?, verified)
+                .await
+        })
+        .await?)
     }
 
     /// Replace saved server `saved_id`'s pin with `new_id`, after the user
@@ -360,6 +372,10 @@ impl SpoolClient {
         new_id: String,
     ) -> Result<ServerEntry, SpoolError> {
         let client = self.client.clone();
+        let (saved_id, new_id) = (
+            sdk::parse_server_key(&saved_id)?,
+            sdk::parse_server_key(&new_id)?,
+        );
         Ok(run(async move { client.trust_new_identity(&saved_id, &new_id).await }).await?)
     }
 
@@ -368,7 +384,12 @@ impl SpoolClient {
     /// now. Never dials. `UnknownServer` for one never seen.
     pub async fn reachability(&self, endpoint_id: String) -> Result<Reachability, SpoolError> {
         let client = self.client.clone();
-        Ok(run(async move { client.reachability(&endpoint_id).await }).await?)
+        Ok(run(async move {
+            client
+                .reachability(&sdk::parse_server_key(&endpoint_id)?)
+                .await
+        })
+        .await?)
     }
 
     /// The device's "Use relays" now: what every server with no choice of
@@ -395,7 +416,12 @@ impl SpoolClient {
         relays: Option<bool>,
     ) -> Result<(), SpoolError> {
         let client = self.client.clone();
-        Ok(run(async move { client.set_server_relays(&endpoint_id, relays).await }).await?)
+        Ok(run(async move {
+            client
+                .set_server_relays(&sdk::parse_server_key(&endpoint_id)?, relays)
+                .await
+        })
+        .await?)
     }
 
     /// Saved server `endpoint_id`'s relay URLs from now on. Empty gives
@@ -406,7 +432,12 @@ impl SpoolClient {
         relays: Vec<String>,
     ) -> Result<(), SpoolError> {
         let client = self.client.clone();
-        Ok(run(async move { client.set_server_relay_urls(&endpoint_id, relays).await }).await?)
+        Ok(run(async move {
+            client
+                .set_server_relay_urls(&sdk::parse_server_key(&endpoint_id)?, relays)
+                .await
+        })
+        .await?)
     }
 
     /// Saved server `endpoint_id`'s own addresses ("ip:port"), as the
@@ -420,13 +451,18 @@ impl SpoolClient {
     ) -> Result<(), SpoolError> {
         let addrs = self::addrs(&addrs)?;
         let client = self.client.clone();
-        Ok(run(async move { client.set_server_addresses(&endpoint_id, addrs).await }).await?)
+        Ok(run(async move {
+            client
+                .set_server_addresses(&sdk::parse_server_key(&endpoint_id)?, addrs)
+                .await
+        })
+        .await?)
     }
 
     /// Forget a saved server and its sessions.
     pub async fn forget(&self, endpoint_id: String) -> Result<(), SpoolError> {
         let client = self.client.clone();
-        Ok(run(async move { client.forget(&endpoint_id).await }).await?)
+        Ok(run(async move { client.forget(&sdk::parse_server_key(&endpoint_id)?).await }).await?)
     }
 
     /// Sign in with a password, and keep the session. With `remember`
@@ -443,7 +479,12 @@ impl SpoolClient {
         let client = self.client.clone();
         let signed_in = run(async move {
             client
-                .sign_in(&endpoint_id, &username, &password, remember)
+                .sign_in(
+                    &sdk::parse_server_key(&endpoint_id)?,
+                    &username,
+                    &password,
+                    remember,
+                )
                 .await
         })
         .await?;
@@ -460,7 +501,7 @@ impl SpoolClient {
         let client = self.client.clone();
         Ok(run(async move {
             client
-                .begin_passkey_sign_in(&endpoint_id, username.as_deref())
+                .begin_passkey_sign_in(&sdk::parse_server_key(&endpoint_id)?, username.as_deref())
                 .await
         })
         .await?)
@@ -477,7 +518,7 @@ impl SpoolClient {
         let client = self.client.clone();
         let signed_in = run(async move {
             client
-                .finish_passkey_sign_in(&endpoint_id, assertion, remember)
+                .finish_passkey_sign_in(&sdk::parse_server_key(&endpoint_id)?, assertion, remember)
                 .await
         })
         .await?;
@@ -500,7 +541,9 @@ impl SpoolClient {
         endpoint_id: String,
     ) -> Result<Vec<Arc<SpoolSession>>, SpoolError> {
         let client = self.client.clone();
-        let profiles = run(async move { client.profiles(&endpoint_id).await }).await?;
+        let profiles =
+            run(async move { client.profiles(&sdk::parse_server_key(&endpoint_id)?).await })
+                .await?;
         Ok(profiles.into_iter().map(session).collect())
     }
 
@@ -512,7 +555,12 @@ impl SpoolClient {
         endpoint_id: String,
     ) -> Result<Vec<TrustedProfile>, SpoolError> {
         let client = self.client.clone();
-        Ok(run(async move { client.trusted_profiles(&endpoint_id).await }).await?)
+        Ok(run(async move {
+            client
+                .trusted_profiles(&sdk::parse_server_key(&endpoint_id)?)
+                .await
+        })
+        .await?)
     }
 
     /// Open a trusted profile again without a password, kept like a
@@ -524,8 +572,12 @@ impl SpoolClient {
         user_id: String,
     ) -> Result<Arc<SpoolSession>, SpoolError> {
         let client = self.client.clone();
-        let resumed =
-            run(async move { client.resume_profile(&endpoint_id, &user_id).await }).await?;
+        let resumed = run(async move {
+            client
+                .resume_profile(&sdk::parse_server_key(&endpoint_id)?, &user_id.into())
+                .await
+        })
+        .await?;
         Ok(session(resumed))
     }
 
@@ -564,8 +616,12 @@ impl SpoolClient {
     ) -> Result<Arc<SpoolSession>, SpoolError> {
         let identity = crate::portable::identity(&identity)?;
         let client = self.client.clone();
-        let signed_in =
-            run(async move { client.sign_in_portable(&endpoint_id, identity).await }).await?;
+        let signed_in = run(async move {
+            client
+                .sign_in_portable(&sdk::parse_server_key(&endpoint_id)?, identity)
+                .await
+        })
+        .await?;
         Ok(session(signed_in))
     }
 
@@ -577,7 +633,12 @@ impl SpoolClient {
         endpoint_id: String,
     ) -> Result<Vec<PortableProfile>, SpoolError> {
         let client = self.client.clone();
-        let saved = run(async move { client.saved_profiles(&endpoint_id).await }).await?;
+        let saved = run(async move {
+            client
+                .saved_profiles(&sdk::parse_server_key(&endpoint_id)?)
+                .await
+        })
+        .await?;
         Ok(saved
             .into_iter()
             .filter(|p| p.method == Some(sdk::SignInMethod::Portable))
@@ -603,7 +664,12 @@ impl SpoolClient {
         endpoint_id: String,
     ) -> Result<Vec<SavedProfileName>, SpoolError> {
         let client = self.client.clone();
-        let saved = run(async move { client.saved_profiles(&endpoint_id).await }).await?;
+        let saved = run(async move {
+            client
+                .saved_profiles(&sdk::parse_server_key(&endpoint_id)?)
+                .await
+        })
+        .await?;
         Ok(saved.into_iter().map(SavedProfileName::from).collect())
     }
 
@@ -647,7 +713,7 @@ impl SpoolClient {
         let client = self.client.clone();
         Ok(run(async move {
             client
-                .look_up_invite_code(&endpoint_id, addrs, &typed)
+                .look_up_invite_code(&sdk::parse_server_key(&endpoint_id)?, addrs, &typed)
                 .await
         })
         .await?)
@@ -698,7 +764,12 @@ impl SpoolClient {
     /// Only `Hello` is sent; nothing is saved.
     pub async fn lan_server_info(&self, endpoint_id: String) -> Result<LanServerInfo, SpoolError> {
         let client = self.client.clone();
-        Ok(run(async move { client.lan_server_info(&endpoint_id).await }).await?)
+        Ok(run(async move {
+            client
+                .lan_server_info(&sdk::parse_server_key(&endpoint_id)?)
+                .await
+        })
+        .await?)
     }
 
     /// Save the invite's server (pinned, verified by the link) without
@@ -730,7 +801,7 @@ impl SpoolClient {
 
     /// A server's connection state and its changes.
     pub fn state(&self, endpoint_id: String) -> Result<Arc<StateWatch>, SpoolError> {
-        let watch = self.client.state(&endpoint_id)?;
+        let watch = self.client.state(&sdk::parse_server_key(&endpoint_id)?)?;
         Ok(Arc::new(StateWatch {
             current: watch.clone(),
             changes: Arc::new(Mutex::new(watch)),
@@ -741,7 +812,9 @@ impl SpoolClient {
     /// last session ended: a sign-out, a revoke, a password change), with
     /// every stored session for it already ended.
     pub fn signed_out(&self, endpoint_id: String) -> Result<Arc<SignOutWatch>, SpoolError> {
-        let watch = self.client.signed_out(&endpoint_id)?;
+        let watch = self
+            .client
+            .signed_out(&sdk::parse_server_key(&endpoint_id)?)?;
         Ok(Arc::new(SignOutWatch(Arc::new(Mutex::new(watch)))))
     }
 
@@ -754,8 +827,12 @@ impl SpoolClient {
         remember: bool,
     ) -> Result<Arc<PendingSignIn>, SpoolError> {
         let client = self.client.clone();
-        let sign_in =
-            run(async move { client.begin_device_sign_in(&endpoint_id, remember).await }).await?;
+        let sign_in = run(async move {
+            client
+                .begin_device_sign_in(&sdk::parse_server_key(&endpoint_id)?, remember)
+                .await
+        })
+        .await?;
         Ok(Arc::new(PendingSignIn {
             client: self.client.clone(),
             sign_in,
@@ -1023,6 +1100,56 @@ mod tests {
 
         assert_eq!(first.id(), second.id());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A client on fresh file storage under the temporary directory
+    /// `name`, made off the async threads, and that directory.
+    async fn on_files(name: &str) -> (std::path::PathBuf, Arc<SpoolClient>) {
+        let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        let root = dir.clone();
+        let storage = tokio::task::spawn_blocking(move || {
+            let _ = std::fs::remove_dir_all(&root);
+            FileStorage::new(root.display().to_string(), Arc::new(PlainCipher)).unwrap()
+        })
+        .await
+        .unwrap();
+        let client = SpoolClient::open_files(storage, device(None), None)
+            .await
+            .unwrap();
+        (dir, client)
+    }
+
+    /// Kotlin and Swift still pass a server's key as text: what is not a
+    /// key is `UnknownServer`, naming the text, as before the SDK took a
+    /// typed key.
+    #[tokio::test]
+    async fn text_that_is_not_a_server_key_is_an_unknown_server() {
+        let (dir, client) = on_files("spoolframe-ffi-bad-key").await;
+
+        let refused = client.connect("not a key".into()).await.unwrap_err();
+
+        tokio::fs::remove_dir_all(&dir).await.unwrap();
+        assert!(
+            matches!(&refused, SpoolError::UnknownServer { server } if server.contains("\"not a key\"")),
+            "{refused:?}"
+        );
+    }
+
+    /// A download profile is set for a server's key only: other text is
+    /// `UnknownServer`, as the calls that dial say it.
+    #[tokio::test]
+    async fn a_download_profile_of_text_that_is_not_a_key_is_an_unknown_server() {
+        let (dir, client) = on_files("spoolframe-ffi-bad-profile-key").await;
+
+        let refused = client
+            .set_download_profile("not a key".into(), "local:1".into())
+            .unwrap_err();
+
+        tokio::fs::remove_dir_all(&dir).await.unwrap();
+        assert!(
+            matches!(&refused, SpoolError::UnknownServer { .. }),
+            "{refused:?}"
+        );
     }
 
     /// The app turns the catalog cache on with a capacity; off by default.

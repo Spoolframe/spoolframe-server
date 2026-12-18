@@ -144,12 +144,12 @@ async fn downloaded(
     name: &str,
 ) -> (PathBuf, DownloadInfo) {
     let info = prepared(client, session, key, source).await;
-    let (_, sha) = ready(client, session, &info.id).await;
-    let bytes = read_from(client, session, &info.id, 0, 4 << 20).await;
+    let (_, sha) = ready(client, session, info.id.as_str()).await;
+    let bytes = read_from(client, session, info.id.as_str(), 0, 4 << 20).await;
     assert_eq!(sha256(&bytes), sha, "the file read is not the one hashed");
     let file = server.dir.as_ref().join(name);
     std::fs::write(&file, &bytes).unwrap();
-    (file, settled(client, session, &info.id).await)
+    (file, settled(client, session, info.id.as_str()).await)
 }
 
 /// The MD5 of `file`'s audio decoded to 32-bit samples: the same for two
@@ -308,7 +308,7 @@ async fn a_second_device_of_the_same_class_encodes_nothing() {
     write_wavpack(&server, "32");
     let (phone, alice) = device(&server, Platform::Ios, "alice").await;
     let first = prepared(&phone, &alice, "32", DownloadSource::Original).await;
-    let (size, sha256) = ready(&phone, &alice, &first.id).await;
+    let (size, sha256) = ready(&phone, &alice, first.id.as_str()).await;
     let tracks = server.store.optimized_tracks().await.unwrap();
     let (mac, bob) = device(&server, Platform::Macos, "bob").await;
     let second = prepared(&mac, &bob, "32", DownloadSource::Original).await;
@@ -484,7 +484,7 @@ async fn a_track_added_to_or_removed_from_a_followed_playlist_shows_up() {
             before: None,
         };
         let revision = playlists
-            .edit(&actor, &made.id, made.revision, vec![add("32")])
+            .edit(&actor, made.id.as_str(), made.revision, vec![add("32")])
             .await
             .unwrap()
             .0;
@@ -494,14 +494,14 @@ async fn a_track_added_to_or_removed_from_a_followed_playlist_shows_up() {
                 &laptop,
                 &session,
                 vec![],
-                vec![made.id.clone()],
+                vec![made.id.to_string()],
                 false,
                 since,
             )
         };
         let (first, cursor) = ask(None).await;
         let revision = playlists
-            .edit(&actor, &made.id, revision, vec![add("35")])
+            .edit(&actor, made.id.as_str(), revision, vec![add("35")])
             .await
             .unwrap()
             .0;
@@ -510,7 +510,7 @@ async fn a_track_added_to_or_removed_from_a_followed_playlist_shows_up() {
         playlists
             .edit(
                 &actor,
-                &made.id,
+                made.id.as_str(),
                 revision,
                 vec![PlaylistEdit::Remove { entry }],
             )
@@ -708,11 +708,8 @@ async fn a_play_made_offline_keeps_its_source() {
         .await
         .unwrap();
     assert_eq!(
-        (
-            plays[0].source_kind.as_deref(),
-            plays[0].source_id.as_deref()
-        ),
-        (Some("playlist"), Some("p1"))
+        plays[0].source,
+        Some(spoolframe_protocol::recently_played::PlaySource::Playlist { id: "p1".into() })
     );
 }
 
@@ -752,7 +749,7 @@ async fn a_play_made_offline_reaches_the_server_once_at_its_time() {
         (
             vec![OfflineWatchOutcome::Applied],
             vec![OfflineWatchOutcome::Applied],
-            vec![(track_id("32").to_string(), true, "offline".to_owned())],
+            vec![(track_id("32"), true, "offline".to_owned())],
         )
     );
     // An hour before the server's now, not the device's 100 s fast one.
@@ -772,7 +769,7 @@ async fn is_liked(server: &TestServer, key: &str) -> bool {
         .liked_media(&principal)
         .await
         .unwrap()
-        .contains(&track_id(key).to_string())
+        .contains(&track_id(key))
 }
 
 #[tokio::test]

@@ -49,7 +49,10 @@ async fn client_with(
         .unwrap();
     let addrs = server.server.addr().ip_addrs().copied().collect();
     client
-        .add_address(&server.server.id().to_string(), addrs)
+        .add_address(
+            &spoolframe_client_sdk::parse_server_key(&server.server.id().to_string()).unwrap(),
+            addrs,
+        )
         .unwrap();
     pin(&client, server).await;
     client
@@ -58,9 +61,18 @@ async fn client_with(
 /// Connect and pin, as an app does once the user has checked the
 /// fingerprint (P1-21).
 async fn pin(client: &Client, server: &TestServer) {
-    let entry = client.connect(&id(server)).await.unwrap();
+    let entry = client
+        .connect(&spoolframe_client_sdk::parse_server_key(&id(server).to_string()).unwrap())
+        .await
+        .unwrap();
     assert!(!entry.pinned || entry.verified, "{entry:?}");
-    client.pin(&id(server), true).await.unwrap();
+    client
+        .pin(
+            &spoolframe_client_sdk::parse_server_key(&id(server).to_string()).unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
 }
 
 /// A server with alice and bob, and a client of it.
@@ -75,13 +87,18 @@ async fn ready(test: &str) -> (TestServer, Client, Arc<MemoryStorage>) {
     (server, client, storage)
 }
 
-fn id(server: &TestServer) -> String {
-    server.server.id().to_string()
+fn id(server: &TestServer) -> spoolframe_protocol::EndpointKey {
+    crate::support::key(server.server.id())
 }
 
 async fn alice(server: &TestServer, client: &Client) -> Session {
     client
-        .sign_in(&id(server), "alice", "correct horse", false)
+        .sign_in(
+            &spoolframe_client_sdk::parse_server_key(&id(server).to_string()).unwrap(),
+            "alice",
+            "correct horse",
+            false,
+        )
         .await
         .unwrap()
 }
@@ -97,7 +114,7 @@ async fn the_watches_end_once_the_client_is_dropped() {
     let session = SpoolSession::from(alice(&server, &client).await);
     let client = SpoolClient::from(client);
     let servers = client.watch_servers();
-    let banner = client.watch_server(id(&server)).unwrap();
+    let banner = client.watch_server(id(&server).to_string()).unwrap();
     let own = session.watch_own_profile();
     let catalog = session.watch_catalog();
     drop((session, client));
@@ -180,7 +197,13 @@ async fn a_server_is_looked_up_as_the_list_has_it() {
     );
     assert_eq!(alice.server_entry().await.unwrap(), one);
     let stranger = iroh::SecretKey::generate().public().to_string();
-    assert_eq!(client.server(&stranger).await.unwrap(), None);
+    assert_eq!(
+        client
+            .server(&spoolframe_client_sdk::parse_server_key(&stranger).unwrap())
+            .await
+            .unwrap(),
+        None
+    );
     client.close().await;
     server.stop().await;
 }
@@ -402,7 +425,11 @@ async fn a_session_tells_its_direct_path_as_lan_or_not() {
         client.connection_path(&id(&server)).unwrap(),
         alice.connection_path()
     );
-    assert!(client.connection_path("not an endpoint").is_err());
+    // Text that is not a key is refused where it is parsed.
+    assert!(matches!(
+        spoolframe_client_sdk::parse_server_key("not an endpoint"),
+        Err(SdkError::UnknownServer(_))
+    ));
     client.close().await;
     assert_eq!(alice.connection_path(), ConnectionPath::Unknown);
     assert_eq!(
@@ -464,7 +491,7 @@ async fn sessions_outlive_the_app() {
 /// in.
 async fn saved(client: &Client, server: &TestServer) -> Vec<(String, ProfileSignIn)> {
     client
-        .saved_profiles(&id(server))
+        .saved_profiles(&spoolframe_client_sdk::parse_server_key(&id(server).to_string()).unwrap())
         .await
         .unwrap()
         .into_iter()
@@ -475,7 +502,7 @@ async fn saved(client: &Client, server: &TestServer) -> Vec<(String, ProfileSign
 /// How each profile this device keeps last signed in.
 async fn methods(client: &Client, server: &TestServer) -> Vec<(String, Option<SignInMethod>)> {
     client
-        .saved_profiles(&id(server))
+        .saved_profiles(&spoolframe_client_sdk::parse_server_key(&id(server).to_string()).unwrap())
         .await
         .unwrap()
         .into_iter()
@@ -588,7 +615,10 @@ async fn a_session_ended_here_is_not_asked_so_an_unreached_server_is_offline() {
     let endpoint = id(&server);
     server.stop().await;
 
-    let watching = client.whos_watching(&endpoint).await.unwrap();
+    let watching = client
+        .whos_watching(&spoolframe_client_sdk::parse_server_key(&endpoint.to_string()).unwrap())
+        .await
+        .unwrap();
     assert!(watching.offline, "{watching:?}");
     client.close().await;
 }
@@ -647,7 +677,10 @@ async fn saved_profiles_are_read_without_the_server() {
     let again = crate::support::sdk_client(storage.clone(), device(mkv_capabilities()))
         .await
         .unwrap();
-    let profiles = again.saved_profiles(&key).await.unwrap();
+    let profiles = again
+        .saved_profiles(&spoolframe_client_sdk::parse_server_key(&key.to_string()).unwrap())
+        .await
+        .unwrap();
     assert_eq!(profiles.len(), 1);
     assert_eq!(profiles[0].display_name, "Alice");
     assert_eq!(profiles[0].sign_in, ProfileSignIn::Automatic);
@@ -898,7 +931,9 @@ async fn an_unknown_server_is_refused_without_dialling() {
         .unwrap();
     let stranger = iroh::SecretKey::generate().public().to_string();
     assert!(matches!(
-        client.connect(&stranger).await,
+        client
+            .connect(&spoolframe_client_sdk::parse_server_key(&stranger).unwrap())
+            .await,
         Err(SdkError::UnknownServer(_))
     ));
     client.close().await;
@@ -2054,7 +2089,7 @@ async fn ffi_device_sign_in(
     let alice = alice(&server, &phone).await;
     let tv = client_on(&server, &Arc::new(MemoryStorage::default())).await;
     let pending = spoolframe_client_ffi::SpoolClient::from(tv.clone())
-        .begin_device_sign_in(id(&server), false)
+        .begin_device_sign_in(id(&server).to_string(), false)
         .await
         .unwrap();
     let code = spoolframe_client_sdk::device_sign_in::parse_link(&pending.link())
@@ -2241,7 +2276,7 @@ async fn gated_device_sign_in(
     tv.add_address(&id(&server), addrs).unwrap();
     pin(&tv, &server).await;
     let pending = spoolframe_client_ffi::SpoolClient::from(tv.clone())
-        .begin_device_sign_in(id(&server), false)
+        .begin_device_sign_in(id(&server).to_string(), false)
         .await
         .unwrap();
     let code = spoolframe_client_sdk::device_sign_in::parse_link(&pending.link())
@@ -2275,9 +2310,9 @@ async fn a_device_sign_in_cancelled_as_its_session_is_written_keeps_nothing() {
         .unwrap();
     let kept = storage
         .inner
-        .secret(&spoolframe_client_sdk::storage::keys::sessions(&id(
-            &server,
-        )))
+        .secret(&spoolframe_client_sdk::storage::keys::sessions(
+            &(id(&server)).to_string(),
+        ))
         .await
         .unwrap();
     assert!(
@@ -2308,7 +2343,7 @@ async fn a_device_sign_in_dropped_as_its_session_is_written_keeps_nothing() {
     // The session written, then forgotten. The server's notice that it
     // ended may be written in between, taking only its token: each write
     // is looked at until one leaves nothing kept.
-    let key = spoolframe_client_sdk::storage::keys::sessions(&id(&server));
+    let key = spoolframe_client_sdk::storage::keys::sessions(&(id(&server)).to_string());
     let mut written = storage.written.subscribe();
     let mut kept = None;
     let forgotten = tokio::time::timeout(Duration::from_secs(10), async {
@@ -2691,19 +2726,32 @@ async fn the_app_manages_its_user_s_passkeys() {
     );
     let (made, web) = (app_one(&listed).id.clone(), web_one(&listed).id.clone());
 
-    alice.rename_passkey(&made, "Kitchen iPad").await.unwrap();
+    alice
+        .rename_passkey(
+            &spoolframe_protocol::CredentialId::from(made.as_str()),
+            "Kitchen iPad",
+        )
+        .await
+        .unwrap();
     let listed = alice.passkeys().await.unwrap();
     assert_eq!(app_one(&listed).name, "Kitchen iPad");
     assert!(matches!(
-        alice.rename_passkey(&made, "").await,
+        alice
+            .rename_passkey(&spoolframe_protocol::CredentialId::from(made.as_str()), "")
+            .await,
         Err(SdkError::InvalidInput(_))
     ));
     assert!(matches!(
-        alice.remove_passkey("bm9wZQ").await,
+        alice
+            .remove_passkey(&spoolframe_protocol::CredentialId::from("bm9wZQ"))
+            .await,
         Err(SdkError::NotFound(_))
     ));
 
-    alice.remove_passkey(&web).await.unwrap();
+    alice
+        .remove_passkey(&spoolframe_protocol::CredentialId::from(web.as_str()))
+        .await
+        .unwrap();
     assert_eq!(alice.passkeys().await.unwrap().len(), 1);
     // With no password, the one left is her way in.
     sql(
@@ -2714,7 +2762,9 @@ async fn the_app_manages_its_user_s_passkeys() {
     )
     .await;
     assert_eq!(
-        alice.remove_passkey(&made).await,
+        alice
+            .remove_passkey(&spoolframe_protocol::CredentialId::from(made.as_str()))
+            .await,
         Err(SdkError::LastSignInMethod)
     );
     // Signed in an hour ago, she signs in again first.
@@ -2726,7 +2776,9 @@ async fn the_app_manages_its_user_s_passkeys() {
     )
     .await;
     assert_eq!(
-        alice.remove_passkey(&made).await,
+        alice
+            .remove_passkey(&spoolframe_protocol::CredentialId::from(made.as_str()))
+            .await,
         Err(SdkError::RecentSignInRequired)
     );
     assert_eq!(alice.passkeys().await.unwrap().len(), 1);
@@ -3238,19 +3290,24 @@ async fn a_session_deletes_another_of_its_user_s_devices() {
     let tv = client_on(&server, &Arc::new(MemoryStorage::default())).await;
     let on_tv = alice(&server, &tv).await;
     assert!(matches!(
-        on_phone.forget_device(&phone.id()).await,
+        on_phone.forget_device(&phone.id().parse().unwrap()).await,
         Err(SdkError::InvalidInput(_))
     ));
     assert!(matches!(
-        on_phone.forget_device(&"ab".repeat(32)).await,
+        on_phone
+            .forget_device(&"ab".repeat(32).parse().unwrap())
+            .await,
         Err(SdkError::NotFound(_))
     ));
 
-    on_phone.forget_device(&tv.id()).await.unwrap();
+    on_phone
+        .forget_device(&tv.id().parse().unwrap())
+        .await
+        .unwrap();
 
     let devices = on_phone.devices().await.unwrap();
     assert!(
-        devices.iter().all(|d| d.endpoint_id != tv.id()),
+        devices.iter().all(|d| d.endpoint_id.to_string() != tv.id()),
         "{devices:?}"
     );
     assert_eq!(
@@ -3350,7 +3407,13 @@ async fn a_managed_playback_whose_device_was_let_go_resumes() {
     let file = server.write_media(1000);
     let alice = alice(&server, &client).await;
     let playback = managed_at_42(&alice, Some(Selection::default())).await;
-    assert_eq!(server.debug.playbacks.end_device(&client.id()), 1);
+    assert_eq!(
+        server
+            .debug
+            .playbacks
+            .end_device(&client.id().parse().unwrap()),
+        1
+    );
     assert_eq!(playback.read(0, 1000).await.unwrap(), file);
     playback.flush().await.unwrap();
     let open = server_playbacks(&server);
@@ -3814,7 +3877,7 @@ async fn two_devices_see_each_other_s_playlist_changes() {
         .unwrap();
     let revision = on_phone
         .edit_playlist(
-            &made.id,
+            &spoolframe_protocol::PlaylistId::from(made.id.as_str()),
             made.revision,
             vec![PlaylistEdit::Add {
                 id: show().id().clone(),
@@ -3828,7 +3891,10 @@ async fn two_devices_see_each_other_s_playlist_changes() {
     assert_eq!(on_laptop.playlists().await.unwrap().playlists.len(), 1);
     let mut laptop_events = laptop.playlist_events();
     let mut phone_events = phone.playlist_events();
-    on_phone.pin_playlist(&made.id, 0).await.unwrap();
+    on_phone
+        .pin_playlist(&spoolframe_protocol::PlaylistId::from(made.id.as_str()), 0)
+        .await
+        .unwrap();
     let told = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let event = laptop_events.recv().await.unwrap();
@@ -3843,11 +3909,18 @@ async fn two_devices_see_each_other_s_playlist_changes() {
     let listed = on_laptop.playlists().await.unwrap();
     assert_eq!(listed.playlists[0].pinned, Some(0));
 
-    let page = on_laptop.playlist(&made.id, 0, 10).await.unwrap();
+    let page = on_laptop
+        .playlist(
+            &spoolframe_protocol::PlaylistId::from(made.id.as_str()),
+            0,
+            10,
+        )
+        .await
+        .unwrap();
     let first = page.entries[0].entry;
     on_laptop
         .edit_playlist(
-            &made.id,
+            &spoolframe_protocol::PlaylistId::from(made.id.as_str()),
             revision,
             vec![PlaylistEdit::Remove { entry: first }],
         )
@@ -3862,10 +3935,10 @@ async fn two_devices_see_each_other_s_playlist_changes() {
     })
     .await
     .expect("the phone was not told of the edit");
-    assert_eq!(changed, made.id);
+    assert_eq!(changed, made.id.as_str());
     let refused = on_phone
         .edit_playlist(
-            &made.id,
+            &spoolframe_protocol::PlaylistId::from(made.id.as_str()),
             revision,
             vec![PlaylistEdit::Move {
                 entry: first,

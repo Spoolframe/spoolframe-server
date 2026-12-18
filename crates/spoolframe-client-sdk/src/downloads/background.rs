@@ -3,6 +3,7 @@
 //! date, and a background run's progress, as a task scheduler shows it.
 //! Moved here from the Apple app, which had its own.
 
+use spoolframe_protocol::UserId;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -34,18 +35,18 @@ pub struct RefreshReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct RefreshMissed {
-    pub server: String,
-    pub user_id: String,
+    pub server: spoolframe_protocol::EndpointKey,
+    pub user_id: UserId,
     pub reason: String,
 }
 
 /// The servers and users with a watch, play or like here not sent yet.
-fn to_send(shared: &Shared) -> Vec<(String, String)> {
+fn to_send(shared: &Shared) -> Vec<(spoolframe_protocol::EndpointKey, UserId)> {
     shared.store.as_ref().map(to_send_in).unwrap_or_default()
 }
 
 /// [`to_send`], from `store`.
-fn to_send_in(store: &Store) -> Vec<(String, String)> {
+fn to_send_in(store: &Store) -> Vec<(spoolframe_protocol::EndpointKey, UserId)> {
     let mut users = store.carried_users();
     users.extend(music::plays_to_send(store));
     users.sort();
@@ -54,7 +55,7 @@ fn to_send_in(store: &Store) -> Vec<(String, String)> {
 }
 
 /// The servers and users who follow an artist, a playlist or Liked here.
-fn following(shared: &Shared) -> Vec<(String, String)> {
+fn following(shared: &Shared) -> Vec<(spoolframe_protocol::EndpointKey, UserId)> {
     shared
         .store
         .as_ref()
@@ -93,18 +94,24 @@ impl Downloads {
         let mut report = RefreshReport::default();
         for (server, user_id) in users {
             let missed = |reason: String| RefreshMissed {
-                server: server.clone(),
+                server,
                 user_id: user_id.clone(),
                 reason,
             };
-            let session =
-                match super::manager::session_for(&self.client, shared, &server, &user_id).await {
-                    Ok(session) => session,
-                    Err(e) => {
-                        report.missed.push(missed(e.to_string()));
-                        continue;
-                    }
-                };
+            let session = match super::manager::session_for(
+                &self.client,
+                shared,
+                &server.to_string(),
+                &user_id,
+            )
+            .await
+            {
+                Ok(session) => session,
+                Err(e) => {
+                    report.missed.push(missed(e.to_string()));
+                    continue;
+                }
+            };
             // Each its own requests, and the store keeps its own lock.
             let (watched, music) = tokio::join!(
                 super::manager::sync(shared, &session),

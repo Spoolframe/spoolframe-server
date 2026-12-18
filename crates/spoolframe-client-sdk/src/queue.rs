@@ -95,7 +95,7 @@ pub struct PlayQueue<T> {
     /// The playlist the context is, if it is one
     /// ([`PlayQueue::set_context_playlist`]).
     #[serde(default)]
-    playlist: Option<String>,
+    playlist: Option<spoolframe_protocol::PlaylistId>,
     /// The context's play order, as positions in `context`.
     order: Vec<usize>,
     /// Where the context is in `order`: the context item playing, or the
@@ -207,7 +207,7 @@ impl<T: Clone> PlayQueue<T> {
     /// Names the context playlist `id`, or none: set after
     /// [`Self::set_context`] (or [`Self::new`]), which forgets it, for
     /// [`Self::current_source`].
-    pub fn set_context_playlist(&mut self, id: Option<String>) {
+    pub fn set_context_playlist(&mut self, id: Option<spoolframe_protocol::PlaylistId>) {
         self.playlist = id;
     }
 

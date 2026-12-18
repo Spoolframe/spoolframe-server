@@ -13,12 +13,21 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 
 use crate::storage::Storage;
-use crate::{Client, SdkError};
+use crate::{Client, EndpointKey, SdkError};
 
 /// The hash a profile's values are kept under: SHA-256 of
-/// `"<server>/<username>"`, in lowercase hex. `server` is the hex endpoint
-/// id.
-pub fn profile_hash(server: &str, username: &str) -> String {
+/// `"<server>/<username>"`, in lowercase hex. `server` is the key's
+/// lowercase hex, as iroh prints it.
+pub fn profile_hash(server: &EndpointKey, username: &str) -> String {
+    profile_hash_as_spelled(&server.to_string(), username)
+}
+
+/// [`profile_hash`] of the server's key as an app spells it: the hash of
+/// that text, whatever it is. Before the SDK typed the key, the hash was of
+/// the text an app passed (from Kotlin or Swift, text), so values an app
+/// kept under another spelling of a key (base32, which iroh also reads)
+/// are under this hash, and stay there.
+pub fn profile_hash_as_spelled(server: &str, username: &str) -> String {
     Sha256::digest(format!("{server}/{username}"))
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -102,10 +111,16 @@ impl ProfileStore {
 impl Client {
     /// What the app keeps for `username` on server `endpoint_id`, by name.
     /// Nothing is read until asked.
-    pub fn profile_store(&self, endpoint_id: &str, username: &str) -> ProfileStore {
+    pub fn profile_store(&self, endpoint_id: &EndpointKey, username: &str) -> ProfileStore {
+        self.profile_store_as_spelled(&endpoint_id.to_string(), username)
+    }
+
+    /// [`Client::profile_store`] under the hash of the key as an app spells
+    /// it ([`profile_hash_as_spelled`]), for the apps that pass it as text.
+    pub fn profile_store_as_spelled(&self, server: &str, username: &str) -> ProfileStore {
         ProfileStore {
             storage: self.inner.storage.clone(),
-            hash: profile_hash(endpoint_id, username),
+            hash: profile_hash_as_spelled(server, username),
         }
     }
 }
@@ -115,21 +130,43 @@ mod tests {
     use super::*;
     use crate::MemoryStorage;
 
+    fn server() -> EndpointKey {
+        EndpointKey::from_bytes([0xab; 32])
+    }
+
     fn store(username: &str) -> ProfileStore {
         ProfileStore {
             storage: Arc::new(MemoryStorage::default()),
-            hash: profile_hash("ab", username),
+            hash: profile_hash(&server(), username),
         }
     }
 
+    /// The hash of a key's text is the hash of that text, as an app spelled
+    /// it: a base32 spelling keeps the values kept under it before, and
+    /// the key's hex is what [`profile_hash`] hashes.
+    #[test]
+    fn a_key_spelled_otherwise_keeps_its_own_hash() {
+        let base32 = "VOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOVQ";
+        assert_eq!(base32.parse::<EndpointKey>(), Ok(server()));
+        assert_eq!(
+            profile_hash_as_spelled(base32, "alice"),
+            "d94e8bc07cfb27f3842af67ee958424fdb911510f7ddb8389d8169710599613a"
+        );
+        assert_eq!(
+            profile_hash_as_spelled(&server().to_string(), "alice"),
+            profile_hash(&server(), "alice")
+        );
+    }
+
     /// The Linux app's hash, `glib::compute_checksum_for_string(Sha256,
-    /// "<server>/<username>")` (`printf server/alice | sha256sum`): its
+    /// "<server>/<username>")` of the key's lowercase hex
+    /// (`printf "$(printf 'ab%.0s' $(seq 32))/alice" | sha256sum`): its
     /// files move over as they are.
     #[test]
     fn the_hash_is_the_linux_apps() {
         assert_eq!(
-            profile_hash("server", "alice"),
-            "c793d7683c8e69e36999e9efbc74f3264ea65c407c336b37502882e3a8785d58"
+            profile_hash(&server(), "alice"),
+            "e1023d7232d531f92f55a3a400e8ef1d3ac565cf6bd5d78ad21573bd133ca2e8"
         );
     }
 
@@ -147,7 +184,7 @@ mod tests {
         let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::default());
         let of = |username: &str| ProfileStore {
             storage: storage.clone(),
-            hash: profile_hash("ab", username),
+            hash: profile_hash(&server(), username),
         };
         of("alice").set_json("searches", &["dune"]).await.unwrap();
         assert_eq!(

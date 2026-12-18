@@ -98,7 +98,10 @@ pub struct PairedSignIn {
 }
 
 impl PairedSignIn {
-    pub(crate) fn new(sessions: Vec<sdk::Session>, failed: Vec<(String, sdk::SdkError)>) -> Self {
+    pub(crate) fn new(
+        sessions: Vec<sdk::Session>,
+        failed: Vec<(Option<sdk::EndpointKey>, sdk::SdkError)>,
+    ) -> Self {
         Self {
             sessions: sessions
                 .into_iter()
@@ -106,7 +109,7 @@ impl PairedSignIn {
                 .collect(),
             failed: failed
                 .into_iter()
-                .map(|(server, error)| ServerFailure::new(server, error))
+                .map(|(server, error)| ServerFailure::new(key_text(server), error))
                 .collect(),
         }
     }
@@ -124,15 +127,30 @@ pub enum ServerSignIn {
     },
 }
 
+/// A server's key as the apps see it: hex, or empty for a phone's offer
+/// of text that was not a key.
+fn key_text(key: Option<sdk::EndpointKey>) -> String {
+    key.map(|k| k.to_string()).unwrap_or_default()
+}
+
+/// The apps' server keys, each read as one: `UnknownServer` for the first
+/// that is not.
+fn server_keys(servers: &[String]) -> Result<Vec<sdk::EndpointKey>, SpoolError> {
+    Ok(servers
+        .iter()
+        .map(|s| sdk::parse_server_key(s))
+        .collect::<Result<_, _>>()?)
+}
+
 impl From<sdk::ServerSignIn> for ServerSignIn {
     fn from(done: sdk::ServerSignIn) -> Self {
         match done.result {
             Ok(session) => Self::SignedIn {
-                server: done.server,
+                server: key_text(done.server),
                 session: Arc::new(SpoolSession::new(session)),
             },
             Err(error) => Self::Failed {
-                failure: ServerFailure::new(done.server, error),
+                failure: ServerFailure::new(key_text(done.server), error),
             },
         }
     }
@@ -194,7 +212,12 @@ impl SpoolClient {
         open_last: bool,
     ) -> Result<WhosWatching, SpoolError> {
         let client = self.client.clone();
-        let watching = run(async move { client.whos_watching(&endpoint_id).await }).await?;
+        let watching = run(async move {
+            client
+                .whos_watching(&sdk::parse_server_key(&endpoint_id)?)
+                .await
+        })
+        .await?;
         let launch = watching.launch_target(open_last);
         Ok(WhosWatching {
             launch,
@@ -209,7 +232,9 @@ impl SpoolClient {
                         sdk::ProfileOpens::Session(s) => ProfileOpens::Session {
                             session: Arc::new(SpoolSession::new(s)),
                         },
-                        sdk::ProfileOpens::Trusted { user_id } => ProfileOpens::Trusted { user_id },
+                        sdk::ProfileOpens::Trusted { user_id } => ProfileOpens::Trusted {
+                            user_id: user_id.into_string(),
+                        },
                         sdk::ProfileOpens::Portable { identity } => ProfileOpens::Portable {
                             identity: identity.to_string(),
                         },
@@ -238,8 +263,12 @@ impl SpoolClient {
         username: String,
     ) -> Result<Arc<SpoolSession>, SpoolError> {
         let client = self.client.clone();
-        let session =
-            run(async move { client.open_profile(&endpoint_id, &username).await }).await?;
+        let session = run(async move {
+            client
+                .open_profile(&sdk::parse_server_key(&endpoint_id)?, &username)
+                .await
+        })
+        .await?;
         Ok(Arc::new(SpoolSession::new(session)))
     }
 
@@ -252,7 +281,12 @@ impl SpoolClient {
         username: String,
     ) -> Result<(), SpoolError> {
         let client = self.client.clone();
-        Ok(run(async move { client.forget_profile(&endpoint_id, &username).await }).await?)
+        Ok(run(async move {
+            client
+                .forget_profile(&sdk::parse_server_key(&endpoint_id)?, &username)
+                .await
+        })
+        .await?)
     }
 
     /// Keep `username` on `endpoint_id` as the profile browsed last.
@@ -262,7 +296,12 @@ impl SpoolClient {
         username: String,
     ) -> Result<(), SpoolError> {
         let client = self.client.clone();
-        Ok(run(async move { client.remember_last(&endpoint_id, &username).await }).await?)
+        Ok(run(async move {
+            client
+                .remember_last(&sdk::parse_server_key(&endpoint_id)?, &username)
+                .await
+        })
+        .await?)
     }
 
     /// The profile browsed last, on any server.
@@ -278,7 +317,12 @@ impl SpoolClient {
         username: String,
     ) -> Result<(), SpoolError> {
         let client = self.client.clone();
-        Ok(run(async move { client.forget_last(&endpoint_id, &username).await }).await?)
+        Ok(run(async move {
+            client
+                .forget_last(&sdk::parse_server_key(&endpoint_id)?, &username)
+                .await
+        })
+        .await?)
     }
 
     /// Sign in as `identity` (hex) on each of `servers`; one failing never
@@ -289,6 +333,7 @@ impl SpoolClient {
         servers: Vec<String>,
     ) -> Result<PairedSignIn, SpoolError> {
         let identity = crate::portable::identity(&identity)?;
+        let servers = server_keys(&servers)?;
         let client = self.client.clone();
         let signed = run(async move {
             Ok::<_, sdk::SdkError>(client.sign_in_paired(identity, &servers).await)
@@ -305,6 +350,7 @@ impl SpoolClient {
         servers: Vec<String>,
     ) -> Result<Arc<ServerSignInWatch>, SpoolError> {
         let identity = crate::portable::identity(&identity)?;
+        let servers = server_keys(&servers)?;
         let client = self.client.clone();
         // Started on the core's runtime, where its task runs.
         let sign_ins = run(async move { client.sign_in_paired_progress(identity, servers) }).await;
@@ -326,7 +372,7 @@ impl SpoolClient {
         let session = run(async move {
             client
                 .redeem_invite_code(
-                    &endpoint_id,
+                    &sdk::parse_server_key(&endpoint_id)?,
                     addrs,
                     &typed,
                     &username,
@@ -339,10 +385,12 @@ impl SpoolClient {
         Ok(Arc::new(SpoolSession::new(session)))
     }
 
-    /// What the app keeps for `username` on `endpoint_id`.
+    /// What the app keeps for `username` on `endpoint_id`, under the hash
+    /// of `endpoint_id` as the app spells it.
     pub fn profile_values(&self, endpoint_id: String, username: String) -> Arc<ProfileValues> {
         Arc::new(ProfileValues(
-            self.client.profile_store(&endpoint_id, &username),
+            self.client
+                .profile_store_as_spelled(&endpoint_id, &username),
         ))
     }
 }
@@ -468,10 +516,11 @@ pub fn invite_next(
     sdk::invite_next(&info, lookup.as_ref(), identities_here)
 }
 
-/// The hash a profile's values are kept under: the Linux app's.
+/// The hash a profile's values are kept under: the Linux app's, of
+/// `server` as the app spells it.
 #[uniffi::export]
 pub fn profile_hash(server: String, username: String) -> String {
-    sdk::profile_hash(&server, &username)
+    sdk::profile_hash_as_spelled(&server, &username)
 }
 
 /// `request` as WebAuthn's request options JSON.

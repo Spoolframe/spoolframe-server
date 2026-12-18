@@ -633,7 +633,7 @@ mod tests {
         let alice = Principal::LocalUser(crate::store::users::LocalUserId::from_uuid(
             uuid::Uuid::from_u128(1),
         ));
-        let session = spoolframe_protocol::SessionId("alice".into());
+        let session = spoolframe_protocol::SessionId::from("alice");
         registry.note_user(one, &session, alice, false);
         features.note(one, spoolframe_protocol::Features::all());
         let teller = Teller {
@@ -655,7 +655,7 @@ mod tests {
         for _ in 0..10 {
             tokio::task::yield_now().await;
         }
-        users.set_locked(one, &session.0, true);
+        users.set_locked(one, session.expose(), true);
         drop(held);
         telling.await.unwrap();
         assert_eq!(live.told().counts(), (0, 0), "told as she browsed before");

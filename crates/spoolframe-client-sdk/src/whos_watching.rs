@@ -5,6 +5,8 @@
 //! app merged these itself, and in its own order.
 
 use serde::{Deserialize, Serialize};
+use spoolframe_protocol::EndpointKey;
+use spoolframe_protocol::UserId;
 
 use crate::portable::PortableUserId;
 use crate::session::{ProfileSignIn, SignInMethod};
@@ -47,7 +49,7 @@ pub enum ProfileOpens {
     Session(Session),
     /// Its session ended, and the server trusts this device for them:
     /// [`Client::resume_profile`] with `user_id`, no password.
-    Trusted { user_id: String },
+    Trusted { user_id: UserId },
     /// Signed in as a portable identity: [`Client::sign_in_portable`]
     /// with `identity`, nothing asked.
     Portable { identity: PortableUserId },
@@ -126,7 +128,7 @@ impl WhosWatching {
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct LastProfile {
     /// The server, a hex endpoint id.
-    pub server: String,
+    pub server: EndpointKey,
     pub username: String,
 }
 
@@ -137,8 +139,8 @@ impl Client {
     /// none from a server that cannot say); and the saved sign-ins
     /// ([`Client::saved_profiles`]), merged by username. The profile
     /// browsed last is marked.
-    pub async fn whos_watching(&self, endpoint_id: &str) -> Result<WhosWatching, SdkError> {
-        let server = crate::client::parse_id(endpoint_id)?;
+    pub async fn whos_watching(&self, endpoint_id: &EndpointKey) -> Result<WhosWatching, SdkError> {
+        let server = crate::client::dial_id(endpoint_id)?;
         self.require_pinned(server).await?;
         // One load: the sessions asked of the server and the saved
         // sign-ins are both of it, with any that ended left unsigned.
@@ -150,7 +152,7 @@ impl Client {
         );
         let saved = stored.iter().map(crate::SavedProfile::from).collect();
         let last = last?
-            .filter(|l| l.server == endpoint_id)
+            .filter(|l| l.server == *endpoint_id)
             .map(|l| l.username);
         // With no session asked of the server, the trusted profiles are
         // all that says whether it is reached.
@@ -167,10 +169,10 @@ impl Client {
     /// the server is not reached.
     pub async fn open_profile(
         &self,
-        endpoint_id: &str,
+        endpoint_id: &EndpointKey,
         username: &str,
     ) -> Result<Session, SdkError> {
-        let server = crate::client::parse_id(endpoint_id)?;
+        let server = crate::client::dial_id(endpoint_id)?;
         self.require_pinned(server).await?;
         // Only `username`'s own: its kept session, asked of the server
         // alone, then what "Who's watching" would fall back to, in the
@@ -215,9 +217,13 @@ impl Client {
     /// last: [`Client::whos_watching`] marks it, and
     /// [`WhosWatching::launch_target`] opens it at start. Kept in the
     /// app's plain data, not its secrets.
-    pub async fn remember_last(&self, endpoint_id: &str, username: &str) -> Result<(), SdkError> {
+    pub async fn remember_last(
+        &self,
+        endpoint_id: &EndpointKey,
+        username: &str,
+    ) -> Result<(), SdkError> {
         let last = LastProfile {
-            server: endpoint_id.to_owned(),
+            server: *endpoint_id,
             username: username.to_owned(),
         };
         let bytes = serde_json::to_vec(&last).expect("a last profile serializes");
@@ -237,11 +243,15 @@ impl Client {
 
     /// Forget the profile browsed last, if it is `username` on
     /// `endpoint_id`: they signed out, or the server was forgotten.
-    pub async fn forget_last(&self, endpoint_id: &str, username: &str) -> Result<(), SdkError> {
+    pub async fn forget_last(
+        &self,
+        endpoint_id: &EndpointKey,
+        username: &str,
+    ) -> Result<(), SdkError> {
         let is_it = self
             .last_profile()
             .await?
-            .is_some_and(|l| l.server == endpoint_id && l.username == username);
+            .is_some_and(|l| l.server == *endpoint_id && l.username == username);
         if is_it {
             self.inner
                 .storage
@@ -259,17 +269,18 @@ impl Client {
     pub async fn sign_in_paired(
         &self,
         identity: PortableUserId,
-        servers: &[String],
+        servers: &[EndpointKey],
     ) -> PairedSignIn {
-        // All at once, as `sign_in_paired_progress` does; the results in
-        // `servers`' order whichever finishes first.
+        // All at once, as `sign_in_paired_progress` does, each server once;
+        // the results in `servers`' order whichever finishes first.
+        let servers = &crate::server_sign_ins::distinct(servers.to_vec());
         let (tally, _) = tokio::sync::watch::channel(Default::default());
         let signing = servers
             .iter()
             .map(|server| {
-                (server.clone(), async move {
+                (server.to_string(), async move {
                     crate::server_sign_ins::ServerSignIn {
-                        server: server.clone(),
+                        server: Some(*server),
                         result: self.sign_in_portable(server, identity).await,
                     }
                 })
@@ -280,7 +291,7 @@ impl Client {
         for (server, result) in servers.iter().zip(results) {
             match result {
                 Ok(session) => signed.sessions.push(session),
-                Err(error) => signed.failed.push((server.clone(), error)),
+                Err(error) => signed.failed.push((Some(*server), error)),
             }
         }
         signed
@@ -294,8 +305,10 @@ pub struct PairedSignIn {
     /// In order (the servers', or the phone's): open the first, its
     /// server the one to show.
     pub sessions: Vec<Session>,
-    /// Each server not signed in to, a hex endpoint id, and why.
-    pub failed: Vec<(String, SdkError)>,
+    /// Each server not signed in to, and why. `None` only for a phone
+    /// sign-in's offer whose server the phone handed as text that is not
+    /// a key.
+    pub failed: Vec<(Option<EndpointKey>, SdkError)>,
 }
 
 impl Session {
@@ -413,7 +426,7 @@ fn merge(
                 username: t.username.clone(),
                 display_name: t.display_name.clone(),
                 opens: ProfileOpens::Trusted {
-                    user_id: t.user_id.clone(),
+                    user_id: spoolframe_protocol::UserId::from(t.user_id.to_string()),
                 },
                 locked: t.pin_required,
                 pin_required: t.pin_required,

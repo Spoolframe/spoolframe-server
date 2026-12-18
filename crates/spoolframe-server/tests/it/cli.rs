@@ -631,7 +631,10 @@ async fn the_fingerprint_is_the_key_s_and_the_server_logs_it() {
     let fingerprint = printed(&config, "fingerprint");
     let (id, _) = ids(&config);
     assert_eq!(
-        spoolframe_protocol::fingerprint::of_hex(&id).as_deref(),
+        id.parse::<spoolframe_protocol::EndpointKey>()
+            .ok()
+            .map(|key| key.fingerprint())
+            .as_deref(),
         Some(fingerprint.as_str())
     );
     let (running, log) = Running::start(&config);
@@ -906,7 +909,7 @@ async fn config_set_and_unset_change_the_running_server_through_its_admin_api() 
         .find_map(|l| l.strip_prefix("dns record: _spoolframe.<your domain> TXT "))
         .unwrap_or_else(|| panic!("no dns record line: {status}"));
     let read = spoolframe_protocol::dns_record::select(&[record]).unwrap();
-    assert_eq!(read.endpoint, endpoint_id);
+    assert_eq!(read.endpoint.to_string(), endpoint_id);
     assert_eq!(read.pkarr, None);
     // The record for a domain typed loosely: its name, and a value that
     // reads back as an app reads it.
@@ -921,7 +924,7 @@ async fn config_set_and_unset_change_the_running_server_through_its_admin_api() 
     assert_eq!(line("name:"), "_spoolframe.sf.example.com");
     assert_eq!(line("type:"), "TXT");
     let value = spoolframe_protocol::dns_record::parse(&line("value:")).unwrap();
-    assert_eq!(value.endpoint, endpoint_id);
+    assert_eq!(value.endpoint.to_string(), endpoint_id);
     assert!(
         line("zone:").starts_with("_spoolframe.sf.example.com. 300 IN TXT \"v=1;"),
         "{dns}"

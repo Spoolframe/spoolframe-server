@@ -7,9 +7,10 @@
 use std::collections::{BTreeSet, HashMap};
 
 use spoolframe_protocol::{ConvertedVideo, PlaybackPlan};
-use spoolframe_types::{AudioCodec, VideoCodec};
+use spoolframe_types::{AudioCodec, MediaId, VideoCodec};
 
 use super::device_class::DeviceClass;
+use super::ids::{OptimizedCopyId, OptimizedTrackId};
 use super::{Store, StoreError};
 
 pub mod requests;
@@ -260,7 +261,7 @@ impl CopyState {
 /// A copy asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewCopy {
-    pub media_id: String,
+    pub media_id: MediaId,
     pub media_path: String,
     /// The media file's size and modification time now.
     pub source_stamp: String,
@@ -273,8 +274,8 @@ pub struct NewCopy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyRow {
     /// The server's own.
-    pub id: String,
-    pub media_id: String,
+    pub id: OptimizedCopyId,
+    pub media_id: MediaId,
     pub media_path: String,
     pub source_stamp: String,
     pub target: CopyTarget,
@@ -379,7 +380,7 @@ impl Recipe {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackRow {
     /// The server's own; it names the file.
-    pub id: String,
+    pub id: OptimizedTrackId,
     pub media_path: String,
     pub source_stamp: String,
     pub recipe: Recipe,
@@ -779,7 +780,7 @@ impl Store {
     ) -> Result<(CopyRow, bool), StoreError> {
         let target = target_key(&copy.target, &copy.video);
         let mut tx = self.begin_write().await?;
-        let live: Option<(String, String)> = sqlx::query_as(
+        let live: Option<(OptimizedCopyId, String)> = sqlx::query_as(
             "SELECT id, source_stamp FROM optimized_copies \
              WHERE media_path = ?1 AND target = ?2 AND outdated = 0",
         )
@@ -797,9 +798,9 @@ impl Store {
                     .bind(&id)
                     .execute(&mut *tx)
                     .await?;
-                uuid::Uuid::new_v4().simple().to_string()
+                OptimizedCopyId::from(uuid::Uuid::new_v4().simple().to_string())
             }
-            None => uuid::Uuid::new_v4().simple().to_string(),
+            None => OptimizedCopyId::from(uuid::Uuid::new_v4().simple().to_string()),
         };
         // The file's tracks as it was are of no copy from now on.
         sqlx::query(
@@ -883,7 +884,7 @@ impl Store {
         target: &CopyTarget,
         video: &CopyVideo,
     ) -> Result<Option<CopyRow>, StoreError> {
-        let id: Option<String> = sqlx::query_scalar(
+        let id: Option<OptimizedCopyId> = sqlx::query_scalar(
             "SELECT id FROM optimized_copies \
              WHERE media_path = ?1 AND target = ?2 AND outdated = 0",
         )
@@ -897,14 +898,17 @@ impl Store {
         }
     }
 
-    async fn copy_there(&self, id: &str) -> Result<CopyRow, StoreError> {
+    async fn copy_there(&self, id: &OptimizedCopyId) -> Result<CopyRow, StoreError> {
         self.optimized_copy(id)
             .await?
             .ok_or(StoreError::Db(sqlx::Error::RowNotFound))
     }
 
     /// Copy `id`, if there is one.
-    pub async fn optimized_copy(&self, id: &str) -> Result<Option<CopyRow>, StoreError> {
+    pub async fn optimized_copy(
+        &self,
+        id: &OptimizedCopyId,
+    ) -> Result<Option<CopyRow>, StoreError> {
         let found = sqlx::query(concat!(
             "SELECT ",
             columns!(),
@@ -971,7 +975,7 @@ impl Store {
 
     /// The outdated copies, by id: what the pool's sweep removes once no
     /// lease holds them.
-    pub async fn outdated_optimized_copies(&self) -> Result<Vec<String>, StoreError> {
+    pub async fn outdated_optimized_copies(&self) -> Result<Vec<OptimizedCopyId>, StoreError> {
         Ok(
             sqlx::query_scalar("SELECT id FROM optimized_copies WHERE outdated = 1 ORDER BY id")
                 .fetch_all(&self.pool)
@@ -1012,7 +1016,10 @@ impl Store {
 
     /// Copy `id`'s tracks, in the order it asked for them: its video
     /// first.
-    pub async fn optimized_copy_tracks(&self, id: &str) -> Result<Vec<TrackRow>, StoreError> {
+    pub async fn optimized_copy_tracks(
+        &self,
+        id: &OptimizedCopyId,
+    ) -> Result<Vec<TrackRow>, StoreError> {
         let rows = sqlx::query(concat!(
             "SELECT ",
             track_columns!(),
@@ -1026,7 +1033,10 @@ impl Store {
     }
 
     /// Track `id`, if there is one.
-    pub async fn optimized_track(&self, id: &str) -> Result<Option<TrackRow>, StoreError> {
+    pub async fn optimized_track(
+        &self,
+        id: &OptimizedTrackId,
+    ) -> Result<Option<TrackRow>, StoreError> {
         let found = sqlx::query(concat!(
             "SELECT ",
             track_columns!(),
@@ -1056,7 +1066,11 @@ impl Store {
 
     /// Copy `id` cannot be made, for `failure`: its file could not be
     /// read to say which tracks it needs.
-    pub async fn optimized_copy_failed(&self, id: &str, failure: &str) -> Result<(), StoreError> {
+    pub async fn optimized_copy_failed(
+        &self,
+        id: &OptimizedCopyId,
+        failure: &str,
+    ) -> Result<(), StoreError> {
         sqlx::query("UPDATE optimized_copies SET failure = ?2 WHERE id = ?1")
             .bind(id)
             .bind(failure)
@@ -1066,19 +1080,27 @@ impl Store {
     }
 
     /// Track `id` is being made.
-    pub async fn optimized_track_making(&self, id: &str) -> Result<(), StoreError> {
+    pub async fn optimized_track_making(&self, id: &OptimizedTrackId) -> Result<(), StoreError> {
         self.set_track_state(id, CopyState::Making, None, None)
             .await
     }
 
     /// Track `id`'s file is whole, `size_bytes` long.
-    pub async fn optimized_track_ready(&self, id: &str, size_bytes: u64) -> Result<(), StoreError> {
+    pub async fn optimized_track_ready(
+        &self,
+        id: &OptimizedTrackId,
+        size_bytes: u64,
+    ) -> Result<(), StoreError> {
         self.set_track_state(id, CopyState::Ready, Some(size_bytes), None)
             .await
     }
 
     /// Track `id` could not be made, for `failure`.
-    pub async fn optimized_track_failed(&self, id: &str, failure: &str) -> Result<(), StoreError> {
+    pub async fn optimized_track_failed(
+        &self,
+        id: &OptimizedTrackId,
+        failure: &str,
+    ) -> Result<(), StoreError> {
         self.set_track_state(id, CopyState::Failed, None, Some(failure))
             .await
     }
@@ -1086,14 +1108,14 @@ impl Store {
     /// Track `id` waits again: live playback took its place in the
     /// budget, or it failed and is asked for again. It starts over (a
     /// Matroska file half written cannot be resumed).
-    pub async fn optimized_track_requeued(&self, id: &str) -> Result<(), StoreError> {
+    pub async fn optimized_track_requeued(&self, id: &OptimizedTrackId) -> Result<(), StoreError> {
         self.set_track_state(id, CopyState::Waiting, None, None)
             .await
     }
 
     async fn set_track_state(
         &self,
-        id: &str,
+        id: &OptimizedTrackId,
         state: CopyState,
         size_bytes: Option<u64>,
         failure: Option<&str>,
@@ -1115,7 +1137,7 @@ impl Store {
 
     /// Track `id` was made or read now: the least recently used are
     /// evicted first.
-    pub async fn optimized_track_used(&self, id: &str) -> Result<(), StoreError> {
+    pub async fn optimized_track_used(&self, id: &OptimizedTrackId) -> Result<(), StoreError> {
         sqlx::query("UPDATE optimized_tracks SET last_used_at = ?2 WHERE id = ?1")
             .bind(id)
             .bind(self.now())
@@ -1126,7 +1148,7 @@ impl Store {
 
     /// Copy `id` was read now.
     #[cfg(test)]
-    pub async fn optimized_copy_used(&self, id: &str) -> Result<(), StoreError> {
+    pub async fn optimized_copy_used(&self, id: &OptimizedCopyId) -> Result<(), StoreError> {
         sqlx::query("UPDATE optimized_copies SET last_used_at = ?2 WHERE id = ?1")
             .bind(id)
             .bind(self.now())
@@ -1137,7 +1159,10 @@ impl Store {
 
     /// Copy `id` was lent now, if it is ready and not outdated, nor any
     /// of its tracks: whether it was. It and its tracks count as used.
-    pub async fn optimized_copy_used_if_ready(&self, id: &str) -> Result<bool, StoreError> {
+    pub async fn optimized_copy_used_if_ready(
+        &self,
+        id: &OptimizedCopyId,
+    ) -> Result<bool, StoreError> {
         let mut tx = self.begin_write().await?;
         let lendable: Option<i64> = sqlx::query_scalar(
             "SELECT 1 FROM optimized_copies c WHERE c.id = ?1 AND c.outdated = 0 \
@@ -1171,7 +1196,7 @@ impl Store {
 
     /// Copy `id` is never lent again, nor holds its place: it was
     /// deleted while read, and goes once its readers are done.
-    pub async fn outdate_optimized_copy(&self, id: &str) -> Result<(), StoreError> {
+    pub async fn outdate_optimized_copy(&self, id: &OptimizedCopyId) -> Result<(), StoreError> {
         sqlx::query("UPDATE optimized_copies SET outdated = 1 WHERE id = ?1")
             .bind(id)
             .execute(&self.pool)
@@ -1183,9 +1208,9 @@ impl Store {
     /// deleted: their ids.
     pub async fn outdate_unshared_optimized_tracks(
         &self,
-        id: &str,
-    ) -> Result<Vec<String>, StoreError> {
-        let ids: Vec<String> = sqlx::query_scalar(
+        id: &OptimizedCopyId,
+    ) -> Result<Vec<OptimizedTrackId>, StoreError> {
+        let ids: Vec<OptimizedTrackId> = sqlx::query_scalar(
             "UPDATE optimized_tracks SET outdated = 1 WHERE outdated = 0 \
              AND id IN (SELECT track_id FROM optimized_copy_tracks WHERE copy_id = ?1) \
              AND NOT EXISTS (SELECT 1 FROM optimized_copy_tracks m \
@@ -1202,7 +1227,7 @@ impl Store {
     /// Forget copy `id`; its tracks stay, for the pool to judge, and an
     /// on-demand request's item made into it has none now. Whether it was
     /// there.
-    pub async fn delete_optimized_copy(&self, id: &str) -> Result<bool, StoreError> {
+    pub async fn delete_optimized_copy(&self, id: &OptimizedCopyId) -> Result<bool, StoreError> {
         let mut tx = self.begin_write().await?;
         requests::forget_copy(&mut tx, id).await?;
         sqlx::query("DELETE FROM optimized_copy_tracks WHERE copy_id = ?1")
@@ -1219,9 +1244,12 @@ impl Store {
 
     /// Forget track `id`, and every copy made with it, which is no longer
     /// whole; its file is the caller's to remove. The copies' ids.
-    pub async fn delete_optimized_track(&self, id: &str) -> Result<Vec<String>, StoreError> {
+    pub async fn delete_optimized_track(
+        &self,
+        id: &OptimizedTrackId,
+    ) -> Result<Vec<OptimizedCopyId>, StoreError> {
         let mut tx = self.begin_write().await?;
-        let copies: Vec<String> =
+        let copies: Vec<OptimizedCopyId> =
             sqlx::query_scalar("SELECT copy_id FROM optimized_copy_tracks WHERE track_id = ?1")
                 .bind(id)
                 .fetch_all(&mut *tx)
@@ -1313,7 +1341,7 @@ mod tests {
 
     fn film(target: CopyTarget) -> NewCopy {
         NewCopy {
-            media_id: "plex:movie:1".into(),
+            media_id: "plex:movie:1".parse().unwrap(),
             media_path: "/films/Alien.mkv".into(),
             source_stamp: "100 5".into(),
             target,

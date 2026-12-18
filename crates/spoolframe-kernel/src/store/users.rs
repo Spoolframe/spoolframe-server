@@ -490,8 +490,9 @@ impl Store {
         let mut tx = self.begin_write().await?;
         let id = user_id(&mut tx, &name).await?;
         keep_an_admin(&mut tx, id, &name).await?;
-        let principal = crate::principal::Principal::LocalUser(id).to_string();
-        let downloads = super::downloads::delete_downloads_of(&mut tx, &principal).await?;
+        let who = crate::principal::Principal::LocalUser(id);
+        let principal = who.to_string();
+        let downloads = super::downloads::delete_downloads_of(&mut tx, &who).await?;
         let playlists = super::playlists::owned_by(&mut tx, &principal).await?;
         delete_principal_rows(&mut tx, &principal, self.now()).await?;
         // What only a local user keeps.
@@ -978,7 +979,7 @@ pub(super) async fn delete_principal_rows(
 ) -> Result<(), sqlx::Error> {
     super::playlists::note_pins(
         tx,
-        principal,
+        &spoolframe_protocol::PlaylistId::from(principal),
         "p.owner = ?1",
         Some(principal),
         super::playlists::PinNoteReason::Deleted,
@@ -1522,30 +1523,30 @@ mod tests {
                 vec![&u],
             ),
             (
-                "INSERT INTO watch_state (principal, media_id, updated_at) VALUES (?1, 'm', 0)",
+                "INSERT INTO watch_state (principal, media_id, updated_at) VALUES (?1, 'plex:movie:1', 0)",
                 vec![&p],
             ),
             (
                 "INSERT INTO watch_state_ids (principal, media_id, external_id) \
-                 VALUES (?1, 'm', 'x')",
+                 VALUES (?1, 'plex:movie:1', 'x')",
                 vec![&p],
             ),
             (
                 "INSERT INTO plays (principal, media_id, kind, started_at, ended_at) \
-                 VALUES (?1, 'm', 'movie', 0, 0)",
+                 VALUES (?1, 'plex:movie:1', 'movie', 0, 0)",
                 vec![&p],
             ),
             (
-                "INSERT INTO play_ids (principal, media_id, external_id) VALUES (?1, 'm', 'x')",
+                "INSERT INTO play_ids (principal, media_id, external_id) VALUES (?1, 'plex:movie:1', 'x')",
                 vec![&p],
             ),
             (
-                "INSERT INTO continue_hidden (principal, media_id, hidden_at) VALUES (?1, 'm', 0)",
+                "INSERT INTO continue_hidden (principal, media_id, hidden_at) VALUES (?1, 'plex:movie:1', 0)",
                 vec![&p],
             ),
             (
                 "INSERT INTO continue_hidden_ids (principal, media_id, external_id) \
-                 VALUES (?1, 'm', 'x')",
+                 VALUES (?1, 'plex:movie:1', 'x')",
                 vec![&p],
             ),
             (
@@ -1569,13 +1570,13 @@ mod tests {
                 vec![&p],
             ),
             (
-                "INSERT INTO liked_changes (principal, media_id, liked, at) VALUES (?1, 'm', 1, 0)",
+                "INSERT INTO liked_changes (principal, media_id, liked, at) VALUES (?1, 'plex:movie:1', 1, 0)",
                 vec![&p],
             ),
             (
                 "INSERT INTO downloads (id, principal, media_id, request, content_key, state, \
                  created_at, carried, stamp) \
-                 VALUES ('d', ?1, 'm', '{}', 'k', 'waiting', 0, '[]', 's')",
+                 VALUES ('d', ?1, 'plex:movie:1', '{}', 'k', 'waiting', 0, '[]', 's')",
                 vec![&p],
             ),
             (
@@ -1678,7 +1679,9 @@ mod tests {
                 &a,
                 false,
                 vec![ShareRow {
-                    principal: b.clone(),
+                    principal: *crate::store::test_helpers::parsed::<crate::principal::Principal>(
+                        &b,
+                    ),
                     can_edit: false,
                 }],
             ))
@@ -1693,15 +1696,26 @@ mod tests {
                 &b,
                 false,
                 vec![ShareRow {
-                    principal: a.clone(),
+                    principal: *crate::store::test_helpers::parsed::<crate::principal::Principal>(
+                        &a,
+                    ),
                     can_edit: true,
                 }],
             ))
             .await
             .unwrap();
-        store.pin_playlist(&b, &hers.id, 0).await.unwrap();
-        store.pin_playlist(&b, &everyones.id, 1).await.unwrap();
-        store.pin_playlist(&a, &bobs.id, 0).await.unwrap();
+        store
+            .pin_playlist(crate::store::test_helpers::parsed(&b), &hers.id, 0)
+            .await
+            .unwrap();
+        store
+            .pin_playlist(crate::store::test_helpers::parsed(&b), &everyones.id, 1)
+            .await
+            .unwrap();
+        store
+            .pin_playlist(crate::store::test_helpers::parsed(&a), &bobs.id, 0)
+            .await
+            .unwrap();
         sqlx::query(
             "INSERT INTO playlist_places (principal, playlist_id, updated_at) VALUES (?1, ?2, 0)",
         )
@@ -1736,7 +1750,14 @@ mod tests {
                 .is_empty()
         );
         // Bob had pinned both of hers: he is told each went.
-        assert_eq!(store.pin_notes(&b).await.unwrap().len(), 2);
+        assert_eq!(
+            store
+                .pin_notes(crate::store::test_helpers::parsed(&b))
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
         assert!(store.user_by_id(bob).await.unwrap().is_some());
     }
 

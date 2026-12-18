@@ -191,7 +191,7 @@ async fn an_hls_remux_served_through_the_bridge_is_kept() {
     assert_eq!(
         (
             kept.map(|k| k == served),
-            marks(&offline(&client, &server, &session.user().user_id)),
+            marks(&offline(&client, &server, session.user().user_id.as_str())),
         ),
         (Some(true), vec![("32".to_owned(), OfflineMark::Kept)])
     );

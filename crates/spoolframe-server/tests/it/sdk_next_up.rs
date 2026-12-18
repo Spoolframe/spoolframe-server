@@ -41,7 +41,7 @@ async fn with_the_catalog_cache(server: &TestServer) -> spoolframe_client_sdk::C
     )
     .await
     .unwrap();
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     client
         .add_address(&id, server.server.addr().ip_addrs().copied().collect())
         .unwrap();
@@ -59,7 +59,7 @@ async fn next_up(session: &Session) -> Vec<MediaId> {
 async fn sign_in(server: &TestServer, client: &spoolframe_client_sdk::Client) -> Session {
     client
         .sign_in(
-            &server.server.id().to_string(),
+            &spoolframe_client_sdk::parse_server_key(&server.server.id().to_string()).unwrap(),
             "alice",
             "correct horse",
             false,
@@ -128,7 +128,7 @@ async fn the_ffi_asks_through_the_feature() {
 #[tokio::test]
 async fn without_the_feature_there_are_no_calls() {
     let (server, _pms) = crate::next_episode::server("next-up-sdk-off").await;
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     let client = spoolframe_client_sdk::Client::open_with_options(
         Arc::new(MemoryStorage::default()),
         spoolframe_client_sdk::Device {

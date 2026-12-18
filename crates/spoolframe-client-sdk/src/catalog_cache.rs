@@ -82,7 +82,7 @@ pub enum CatalogKey {
     Playlists,
     /// A page of a playlist's entries.
     Playlist {
-        id: String,
+        id: spoolframe_protocol::PlaylistId,
         offset: u32,
         limit: u32,
     },
@@ -265,7 +265,7 @@ pub(crate) enum Clear {
     Items,
     /// Playlist `id` changed or went: its pages, the list, the items
     /// (which name their playlists) and Home.
-    Playlist(String),
+    Playlist(spoolframe_protocol::PlaylistId),
     /// Pinned changed: the list and Home.
     Pins,
     /// A Home row.
@@ -2009,7 +2009,7 @@ mod tests {
         let server = Arc::new(Gated::default());
         let many = futures_util::future::join_all((0..FLIGHTS).map(|i| {
             let key = CatalogKey::Playlist {
-                id: i.to_string(),
+                id: spoolframe_protocol::PlaylistId::from(i.to_string()),
                 offset: 0,
                 limit: 50,
             };

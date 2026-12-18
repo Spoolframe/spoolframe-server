@@ -13,6 +13,7 @@ use spoolframe_types::{Library, LibraryId, MediaId, Namespace};
 
 use super::Federation;
 use crate::store::StoreError;
+use crate::store::federation::PeerId;
 use crate::store::federation_grants::GrantRecord;
 
 /// Why libraries were not shared.
@@ -20,7 +21,7 @@ use crate::store::federation_grants::GrantRecord;
 pub enum ShareError {
     /// No live pair has that id.
     #[error("no paired server {0:?}")]
-    NoSuchPeer(String),
+    NoSuchPeer(PeerId),
     /// Not a library this server serves: unknown, or a paired server's.
     #[error("no library {0}")]
     NoSuchLibrary(String),
@@ -39,7 +40,7 @@ const BY_GRANTS: &str = "a paired server's item is placed, then held to its gran
 impl Federation {
     /// The libraries shared with live pair `peer` now, the oldest grant
     /// first.
-    pub async fn grants(&self, peer: &str) -> Result<Vec<GrantRecord>, StoreError> {
+    pub async fn grants(&self, peer: &PeerId) -> Result<Vec<GrantRecord>, StoreError> {
         self.store().live_grants(peer).await
     }
 
@@ -49,9 +50,9 @@ impl Federation {
     /// item's library now, not one it was sent from.
     pub(crate) async fn unshared_with(
         &self,
-        peer: &str,
+        peer: &PeerId,
     ) -> Result<std::collections::BTreeSet<LibraryId>, ShareError> {
-        let granted: std::collections::HashSet<String> = self
+        let granted: std::collections::HashSet<LibraryId> = self
             .grants(peer)
             .await?
             .into_iter()
@@ -62,7 +63,7 @@ impl Federation {
                 .await?
                 .into_iter()
                 .map(|l| l.id)
-                .filter(|id| !granted.contains(&id.to_string()))
+                .filter(|id| !granted.contains(id))
                 .collect(),
         )
     }
@@ -85,7 +86,7 @@ impl Federation {
     /// the order asked.
     pub async fn share(
         &self,
-        peer: &str,
+        peer: &PeerId,
         libraries: &[LibraryId],
         by: &str,
     ) -> Result<Vec<GrantRecord>, ShareError> {
@@ -100,11 +101,11 @@ impl Federation {
         for library in libraries {
             let grant = self
                 .store()
-                .grant_library(peer, &library.to_string(), by)
+                .grant_library(peer, library, by)
                 .await?
-                .ok_or_else(|| ShareError::NoSuchPeer(peer.to_owned()))?;
+                .ok_or_else(|| ShareError::NoSuchPeer(peer.clone()))?;
             tracing::info!(
-                peer,
+                peer = %peer,
                 library = %library,
                 by,
                 "a library is shared with a paired server"
@@ -123,9 +124,9 @@ impl Federation {
     #[tracing::instrument(
         name = "federation shares changed",
         skip_all,
-        fields(peer.id = peer, outcome = tracing::field::Empty)
+        fields(peer.id = %peer, outcome = tracing::field::Empty)
     )]
-    pub(crate) async fn tell_shares_changed(&self, peer: &str) {
+    pub(crate) async fn tell_shares_changed(&self, peer: &PeerId) {
         use tracing::Instrument as _;
         let span = tracing::Span::current();
         let record = match self.store().federation_peer(peer).await {
@@ -136,7 +137,7 @@ impl Federation {
             }
             Err(e) => {
                 span.record("outcome", "store");
-                tracing::warn!(peer, error = %e, "cannot look a pair up to tell it its shares changed");
+                tracing::warn!(peer = %peer, error = %e, "cannot look a pair up to tell it its shares changed");
                 return;
             }
         };
@@ -164,16 +165,16 @@ impl Federation {
     /// revoked, if there was one.
     pub async fn unshare(
         &self,
-        peer: &str,
-        library: &str,
+        peer: &PeerId,
+        library: &LibraryId,
         by: &str,
     ) -> Result<Option<GrantRecord>, StoreError> {
         let Some(grant) = self.store().revoke_library_grant(peer, library).await? else {
             return Ok(None);
         };
         tracing::info!(
-            peer,
-            library,
+            peer = %peer,
+            library = %library,
             by,
             "a library is no longer shared with a paired server"
         );
@@ -216,8 +217,8 @@ impl Federation {
     /// answers).
     pub(crate) async fn granted(
         &self,
-        peer: &str,
-        library: &str,
+        peer: &PeerId,
+        library: &LibraryId,
     ) -> Result<Option<Library>, ShareError> {
         if !self.store().is_granted(peer, library).await? {
             return Ok(None);
@@ -225,7 +226,7 @@ impl Federation {
         Ok(crate::catalog::scope::whole(BY_GRANTS, self.shareable())
             .await?
             .into_iter()
-            .find(|l| l.id.to_string() == library))
+            .find(|l| l.id == *library))
     }
 
     /// The library shared with live pair `peer` that item `id` is in now:
@@ -235,7 +236,7 @@ impl Federation {
     /// shared on.
     pub async fn shared_library_of(
         &self,
-        peer: &str,
+        peer: &PeerId,
         id: &MediaId,
     ) -> Result<Option<LibraryId>, ShareError> {
         if id.namespace() == Namespace::Federated {
@@ -246,18 +247,20 @@ impl Federation {
         else {
             return Ok(None);
         };
-        Ok(self
-            .granted(peer, &library.to_string())
-            .await?
-            .map(|l| l.id))
+        Ok(self.granted(peer, &library).await?.map(|l| l.id))
     }
 
     /// Whether item `id` is in `library` now, shared with live pair
     /// `peer`: what a paired server's token and sessions are held to as
     /// the catalog changes (F8-04). `None` when the catalog cannot say now.
-    pub async fn shared_in(&self, peer: &str, id: &MediaId, library: &str) -> Option<bool> {
+    pub async fn shared_in(
+        &self,
+        peer: &PeerId,
+        id: &MediaId,
+        library: &LibraryId,
+    ) -> Option<bool> {
         match self.placed_shared(peer, id).await {
-            Ok(found) => Some(found.is_some_and(|l| l.to_string() == library)),
+            Ok(found) => Some(found.is_some_and(|l| l == *library)),
             Err(e) => {
                 tracing::warn!(%id, error = %e, "cannot place a paired server's session's item");
                 None
@@ -270,7 +273,7 @@ impl Federation {
     /// what keeps the catalog from saying is an error.
     pub(crate) async fn placed_shared(
         &self,
-        peer: &str,
+        peer: &PeerId,
         id: &MediaId,
     ) -> Result<Option<LibraryId>, ShareError> {
         match self.shared_library_of(peer, id).await {
@@ -310,8 +313,8 @@ mod tests {
         let peer = store
             .add_peer(
                 NewPeer {
-                    server_id: "mzxw6ytbojtg633c",
-                    endpoint_id: &"0b".repeat(32),
+                    server_id: &"mzxw6ytbojtg633c".parse().unwrap(),
+                    endpoint_id: &spoolframe_protocol::EndpointKey::from_bytes([0x0b; 32]),
                     display_name: "Bob's server",
                     addrs: &[],
                     relays: &[],
@@ -345,7 +348,7 @@ mod tests {
         assert!(!shared(artist()).await, "music is not shared");
         assert!(!shared(episode("12", "11", 1, 1)).await, "in no library");
         federation
-            .unshare(&peer.id, "plex:1", "alice")
+            .unshare(&peer.id, &"plex:1".parse().unwrap(), "alice")
             .await
             .unwrap();
         assert!(!shared(movie()).await);

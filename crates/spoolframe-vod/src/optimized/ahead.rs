@@ -53,7 +53,7 @@ pub struct Seen {
     /// Its encode has caught up with its reader.
     pub caught_up: bool,
     /// The optimized copy it plays in the film's place, by id.
-    pub copy: Option<String>,
+    pub copy: Option<crate::store::ids::OptimizedCopyId>,
     /// When its encode catches up, if it has one.
     pub signal: Option<CaughtUp>,
 }
@@ -162,7 +162,7 @@ impl Watcher {
             }
         };
         let copy = NewCopy {
-            media_id: next.to_string(),
+            media_id: next.clone(),
             media_path: path.display().to_string(),
             source_stamp,
             target: CopyTarget::Ahead,
@@ -170,7 +170,7 @@ impl Watcher {
         };
         match pool.request_ahead(&self.viewer, &self.show, copy).await {
             Ok(row) => {
-                tracing::info!(copy = row.id, episode = %next, "the next episode is made ahead");
+                tracing::info!(copy = %row.id, episode = %next, "the next episode is made ahead");
                 Some(row)
             }
             Err(e) => {
@@ -238,12 +238,12 @@ pub fn spawn(
 }
 
 /// The video copy `id` was made with, if it is an `ahead` one.
-async fn ahead_video(pool: &Pool, id: &str) -> Option<CopyVideo> {
+async fn ahead_video(pool: &Pool, id: &crate::store::ids::OptimizedCopyId) -> Option<CopyVideo> {
     match pool.inner.store.optimized_copy(id).await {
         Ok(Some(row)) if row.target == CopyTarget::Ahead => Some(row.video),
         Ok(_) => None,
         Err(e) => {
-            tracing::warn!(copy = id, error = %e, "cannot read the copy a playback plays");
+            tracing::warn!(copy = %id, error = %e, "cannot read the copy a playback plays");
             None
         }
     }

@@ -31,6 +31,7 @@ use crate::catalog::{Composite, LiveCatalog, PlexSource, Synced, ids};
 use crate::plex_accounts::{AccountLink, Link, PlexAccounts};
 use crate::principal::Principal;
 use crate::store::StoreError;
+use crate::store::ids::PlexServerId;
 use crate::store::plex_baselines::{ListedState, PlexBaseline, PlexSyncLink};
 use crate::store::users::LocalUserId;
 use crate::store::watch::{WatchRow, WatchUpdate};
@@ -269,7 +270,11 @@ async fn held_by_key(
 /// was found to hold another item at an earlier run (`strange`: the ids
 /// the state had then, which a pull of the item at its new key may since
 /// have taken with it). Then only a shared id will do.
-fn same_item(saved_for: &[String], strange: Option<&[String]>, there: &[String]) -> bool {
+fn same_item(
+    saved_for: &[spoolframe_types::ExternalId],
+    strange: Option<&[spoolframe_types::ExternalId]>,
+    there: &[spoolframe_types::ExternalId],
+) -> bool {
     match strange {
         Some(before) => share_an_id(saved_for, there) || share_an_id(before, there),
         None => saved_for.is_empty() || there.is_empty() || share_an_id(saved_for, there),
@@ -316,13 +321,13 @@ fn described(
 /// Whether `a` and `b` have an id in common, a legacy agent's id counting
 /// as its current form: an item moved off the legacy agents is the item
 /// its state was saved for.
-fn share_an_id(a: &[String], b: &[String]) -> bool {
+fn share_an_id(a: &[spoolframe_types::ExternalId], b: &[spoolframe_types::ExternalId]) -> bool {
     let a: HashSet<String> = a
         .iter()
-        .map(|id| spoolframe_plex::normalized_guid(id))
+        .map(|id| spoolframe_plex::normalized_guid(id.as_str()))
         .collect();
     b.iter()
-        .any(|id| a.contains(&spoolframe_plex::normalized_guid(id)))
+        .any(|id| a.contains(&spoolframe_plex::normalized_guid(id.as_str())))
 }
 
 /// Whether `id` takes part at all: a Plex movie or episode. A paired
@@ -342,7 +347,7 @@ pub fn only_here(rows: &[WatchRow], plex: &[PlexWatch], started: Duration) -> Ve
     let listed: HashSet<&MediaId> = plex.iter().map(|w| &w.id).collect();
     rows.iter()
         .filter(|row| ours(row, started_ms(started)).is_some())
-        .filter_map(|row| row.media_id.parse::<MediaId>().ok())
+        .map(|row| row.media_id.clone())
         .filter(|id| synced_kind(id) && !listed.contains(id))
         .collect()
 }
@@ -361,7 +366,7 @@ pub fn plan(
     let ours: HashMap<MediaId, State> = rows
         .iter()
         .filter_map(|row| {
-            let id: MediaId = row.media_id.parse().ok()?;
+            let id = row.media_id.clone();
             synced_kind(&id).then(|| Some((id, ours(row, started_ms)?)))?
         })
         .collect();
@@ -484,7 +489,7 @@ impl UserRuns {
 #[derive(Clone, Copy)]
 struct Read<'a> {
     rows: &'a [WatchRow],
-    ids: &'a HashMap<String, Vec<String>>,
+    ids: &'a HashMap<MediaId, Vec<spoolframe_types::ExternalId>>,
     at: i64,
     /// The link the run began under as the baselines follow it.
     stored: PlexSyncLink,
@@ -779,7 +784,7 @@ impl WatchSync {
         let way = match self
             .accounts
             .store()
-            .plex_sync_direction(Principal::LocalUser(user), &server.id)
+            .plex_sync_direction(Principal::LocalUser(user), &server.id.as_str().into())
             .await
         {
             Ok(way) => way,
@@ -995,11 +1000,12 @@ impl WatchSync {
         // The rules as they are now: they change at run time.
         let started = self.started.get();
         let store = self.accounts.store();
+        let server_id = PlexServerId::from(server.id.as_str());
         let known = async {
             let kept = store
-                .plex_sync_baseline(user, &server.id, read.stored.generation)
+                .plex_sync_baseline(user, &server_id, read.stored.generation)
                 .await?;
-            let strangers = store.plex_sync_strangers(user, &server.id).await?;
+            let strangers = store.plex_sync_strangers(user, &server_id).await?;
             Ok::<_, StoreError>((kept, strangers))
         };
         let (kept, mut strangers) = match known.await {
@@ -1027,18 +1033,15 @@ impl WatchSync {
         report.libraries += u32::try_from(on.libraries.len()).unwrap_or(u32::MAX);
         // The rows as read, by their own IDs: a pull writes only over the
         // row it was planned from.
-        let seen: HashMap<&str, &WatchRow> = rows
-            .iter()
-            .map(|row| (row.media_id.as_str(), row))
-            .collect();
+        let seen: HashMap<&MediaId, &WatchRow> =
+            rows.iter().map(|row| (&row.media_id, row)).collect();
         // Both sides in the server's own IDs: the rows of its items only.
         let rows: Vec<WatchRow> = rows
             .iter()
             .filter_map(|row| {
-                let id: MediaId = row.media_id.parse().ok()?;
-                let (from, local) = ids::media_local(&id);
+                let (from, local) = ids::media_local(&row.media_id);
                 (from == server.id).then(|| WatchRow {
-                    media_id: local.to_string(),
+                    media_id: local,
                     ..row.clone()
                 })
             })
@@ -1269,7 +1272,7 @@ impl WatchSync {
         // one, and so does a link made since (it may be another account
         // than the one this run listed).
         if let Err(e) = store
-            .replace_plex_sync_baseline(user, &server.id, read.stored, &baseline)
+            .replace_plex_sync_baseline(user, &server_id, read.stored, &baseline)
             .await
         {
             tracing::warn!(user = %user, server = %server.id, error = %e, "cannot keep what Plex listed");
@@ -1301,15 +1304,15 @@ impl WatchSync {
         action: &Action,
         listed: Option<&PlexWatch>,
         read: &Read<'_>,
-        strangers: &mut HashMap<String, Vec<String>>,
+        strangers: &mut HashMap<MediaId, Vec<spoolframe_types::ExternalId>>,
         line: &str,
     ) -> Result<Option<PlexWatch>, String> {
         let store = self.accounts.store();
         let clearing = matches!(action, Action::Clear { .. });
         let unlisted_watch = listed.is_none() && matches!(action, Action::PushWatched { .. });
-        let key = ids::media(server, action.id().clone()).to_string();
+        let key = ids::media(server, action.id().clone());
         let saved_for = read.ids.get(&key).map_or(&[][..], Vec::as_slice);
-        let local = action.id().to_string();
+        let local = action.id().clone();
         let strange = strangers.get(&local).cloned();
         let there = if listed.is_some()
             || clearing
@@ -1335,7 +1338,10 @@ impl WatchSync {
         };
         if same && strange.is_some() {
             strangers.remove(&local);
-            if let Err(e) = store.forget_plex_sync_stranger(user, server, &local).await {
+            if let Err(e) = store
+                .forget_plex_sync_stranger(user, &server.into(), &local)
+                .await
+            {
                 tracing::warn!(user = %user, item = line, error = %e, "Plex watch sync: cannot forget a key found to be another item's");
             }
         }
@@ -1348,7 +1354,7 @@ impl WatchSync {
             // to tell by still knows it is another item's.
             if !was.is_empty() {
                 if let Err(e) = store
-                    .set_plex_sync_stranger(user, server, &local, &was)
+                    .set_plex_sync_stranger(user, &server.into(), &local, &was)
                     .await
                 {
                     tracing::warn!(user = %user, item = line, error = %e, "Plex watch sync: cannot keep a key found to be another item's");
@@ -1381,16 +1387,13 @@ impl WatchSync {
         plex: &PlexCatalog,
         action: &Action,
         theirs: &HashMap<&MediaId, &PlexWatch>,
-        seen: &HashMap<&str, &WatchRow>,
+        seen: &HashMap<&MediaId, &WatchRow>,
     ) -> Result<bool, SyncError> {
         match action {
             Action::Pull { id } => {
                 let w = theirs[id];
-                let media_id = ids::media(server, id.clone()).to_string();
-                let show = w
-                    .show
-                    .as_ref()
-                    .map(|s| ids::media(server, s.clone()).to_string());
+                let media_id = ids::media(server, id.clone());
+                let show = w.show.as_ref().map(|s| ids::media(server, s.clone()));
                 let saved = self
                     .accounts
                     .store()
@@ -1398,7 +1401,7 @@ impl WatchSync {
                         principal,
                         WatchUpdate {
                             media_id: &media_id,
-                            show_id: show.as_deref(),
+                            show_id: show.as_ref(),
                             external_ids: &w.external_ids,
                             show_ids: &[],
                             position_ms: w.position_ms.map(|p| p as i64),
@@ -1408,7 +1411,7 @@ impl WatchSync {
                             unhide: false,
                         },
                         w.last_viewed_at.unwrap_or(0),
-                        seen.get(media_id.as_str()).copied(),
+                        seen.get(&media_id).copied(),
                     )
                     .await?;
                 // A finish from Plex may end a removed Next up run: the
@@ -1420,7 +1423,7 @@ impl WatchSync {
                 return Ok(saved);
             }
             Action::Clear { id } => {
-                let media_id = ids::media(server, id.clone()).to_string();
+                let media_id = ids::media(server, id.clone());
                 let store = self.accounts.store();
                 let saved = store
                     .save_watch_unless_changed(
@@ -1437,7 +1440,7 @@ impl WatchSync {
                         },
                         // Plex says no time it was cleared: now.
                         store.now(),
-                        seen.get(media_id.as_str()).copied(),
+                        seen.get(&media_id).copied(),
                     )
                     .await?;
                 // An unwatch from Plex changes Next up as a finish does:
@@ -1863,7 +1866,7 @@ mod tests {
             STARTED,
         );
         let film = id(MediaKind::Movie, "7");
-        let media_id = ids::media("plex", film.clone()).to_string();
+        let media_id = ids::media("plex", film.clone());
         let save = |position_ms: i64, at: i64| {
             let (store, media_id) = (store.clone(), media_id.clone());
             async move {
@@ -1883,7 +1886,7 @@ mod tests {
         // What the run read, older than Plex's: a pull is planned.
         save(600_000, 100).await;
         let planned = store.all_watch(principal).await.unwrap();
-        let seen = HashMap::from([(media_id.as_str(), &planned[0])]);
+        let seen = HashMap::from([(&media_id, &planned[0])]);
         // The player saves while the run waits on Plex.
         save(1_800_000, 300).await;
         let there = plex(&film, false, Some(900_000), 200);
@@ -1928,7 +1931,7 @@ mod tests {
             STARTED,
         );
         let film = id(MediaKind::Movie, "7");
-        let media_id = ids::media("plex", film.clone()).to_string();
+        let media_id = ids::media("plex", film.clone());
         let update = WatchUpdate {
             media_id: &media_id,
             show_id: None,
@@ -1941,7 +1944,7 @@ mod tests {
         };
         store.save_watch_at(principal, update, 50).await.unwrap();
         let planned = store.all_watch(principal).await.unwrap();
-        let seen = HashMap::from([(media_id.as_str(), &planned[0])]);
+        let seen = HashMap::from([(&media_id, &planned[0])]);
         let pms = PlexCatalog::new("http://127.0.0.1:9".parse().unwrap(), None).unwrap();
         let cleared = Action::Clear { id: film.clone() };
         let written = sync
@@ -1955,7 +1958,7 @@ mod tests {
             (false, None, Some(3_600_000))
         );
         let local = [WatchRow {
-            media_id: film.to_string(),
+            media_id: film.clone(),
             ..rows[0].clone()
         }];
         assert!(both(&local, &[], STARTED).is_empty());
@@ -1966,10 +1969,10 @@ mod tests {
     #[test]
     fn a_legacy_agent_s_id_is_the_same_item_as_its_current_form() {
         let there = [
-            "plex://movie/5d776c85fb0d55001f589f07".to_owned(),
-            "imdb://tt0111161".to_owned(),
+            spoolframe_types::ExternalId::from("plex://movie/5d776c85fb0d55001f589f07"),
+            spoolframe_types::ExternalId::from("imdb://tt0111161"),
         ];
-        let saved = ["com.plexapp.agents.imdb://tt0111161?lang=en".to_owned()];
+        let saved = ["com.plexapp.agents.imdb://tt0111161?lang=en".into()];
         assert!(same_item(&saved, None, &there));
     }
 
@@ -1978,10 +1981,10 @@ mod tests {
     /// key is another item.
     #[test]
     fn two_episodes_of_one_show_are_not_the_same_item() {
-        let saved = ["com.plexapp.agents.thetvdb://121361?lang=en#s1e2".to_owned()];
-        let other = ["com.plexapp.agents.thetvdb://121361?lang=en#s1e3".to_owned()];
+        let saved = ["com.plexapp.agents.thetvdb://121361?lang=en#s1e2".into()];
+        let other = ["com.plexapp.agents.thetvdb://121361?lang=en#s1e3".into()];
         assert!(!same_item(&saved, None, &other));
-        assert!(same_item(&saved, None, &["tvdb://121361#s1e2".to_owned()]));
+        assert!(same_item(&saved, None, &["tvdb://121361#s1e2".into()]));
     }
 
     fn id(kind: MediaKind, key: &str) -> MediaId {
@@ -1994,7 +1997,7 @@ mod tests {
 
     fn row(media: &MediaId, watched: bool, position_ms: Option<i64>, at: i64) -> WatchRow {
         WatchRow {
-            media_id: media.to_string(),
+            media_id: media.clone(),
             show_id: None,
             position_ms,
             duration_ms: Some(3_600_000),
@@ -2437,11 +2440,14 @@ mod tests {
     /// is never sent to Plex, nor looked up there.
     #[test]
     fn a_paired_server_s_progress_never_goes_to_plex() {
-        let fed = MediaId::federated("aaaaaaaaaaaaaaaa", &id(MediaKind::Movie, "1")).unwrap();
+        let fed = MediaId::federated(
+            &"aaaaaaaaaaaaaaaa".parse().unwrap(),
+            &id(MediaKind::Movie, "1"),
+        );
         let rows = [
             row(&fed, false, Some(2_400_000), 10),
             row(
-                &MediaId::federated("aaaaaaaaaaaaaaaa", &episode("2")).unwrap(),
+                &MediaId::federated(&"aaaaaaaaaaaaaaaa".parse().unwrap(), &episode("2")),
                 true,
                 None,
                 10,

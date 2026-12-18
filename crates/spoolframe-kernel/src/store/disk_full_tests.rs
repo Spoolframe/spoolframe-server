@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use spoolframe_types::Role;
+use spoolframe_types::{ExternalId, Role};
 
 use super::Store;
 use super::sessions::{RENEW_EVERY_SECS, SessionBinding};
@@ -53,15 +53,15 @@ fn assert_disk_full(e: &str) {
 }
 
 /// Ids enough to grow the database by many pages.
-fn big_ids() -> Vec<String> {
+fn big_ids() -> Vec<ExternalId> {
     (0..200)
-        .map(|i| format!("big://{i}/{}", "x".repeat(1000)))
+        .map(|i| ExternalId::from(format!("big://{i}/{}", "x".repeat(1000))))
         .collect()
 }
 
-fn progress<'a>(media_id: &'a str, ids: &'a [String]) -> WatchUpdate<'a> {
+fn progress<'a>(media_id: &'a str, ids: &'a [ExternalId]) -> WatchUpdate<'a> {
     WatchUpdate {
-        media_id,
+        media_id: crate::store::test_helpers::parsed(media_id),
         show_id: None,
         external_ids: ids,
         show_ids: &[],

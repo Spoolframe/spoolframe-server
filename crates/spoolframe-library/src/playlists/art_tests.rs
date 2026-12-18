@@ -104,11 +104,11 @@ impl Harness {
                 })
                 .collect();
             self.playlists
-                .edit(&self.alice, &made.id, made.revision, edits)
+                .edit(&self.alice, made.id.as_str(), made.revision, edits)
                 .await
                 .unwrap();
         }
-        made.id
+        String::from(made.id)
     }
 
     /// Playlist `id` as `who` sees it.
@@ -462,12 +462,12 @@ async fn a_viewer_and_liked_and_all_are_not_allowed() {
             assert_eq!(p.artwork, Some(covers::tile_id(tile)));
             assert!(matches!(
                 h.playlists
-                    .set_art(&h.alice, &p.id, &picture("tall.png"))
+                    .set_art(&h.alice, p.id.as_str(), &picture("tall.png"))
                     .await,
                 Err(PlaylistsError::NotAllowed)
             ));
             assert!(matches!(
-                h.playlists.remove_art(&h.alice, &p.id).await,
+                h.playlists.remove_art(&h.alice, p.id.as_str()).await,
                 Err(PlaylistsError::NotAllowed)
             ));
         }
@@ -534,7 +534,7 @@ async fn an_item_s_playlists_carry_their_covers() {
             .unwrap();
         let art = |refs: Vec<spoolframe_protocol::playlists::PlaylistRef>| {
             refs.into_iter()
-                .map(|r| (r.id, r.artwork))
+                .map(|r| (r.id.into_string(), r.artwork))
                 .collect::<std::collections::HashMap<_, _>>()
         };
         let screen = crate::test_support::movie();

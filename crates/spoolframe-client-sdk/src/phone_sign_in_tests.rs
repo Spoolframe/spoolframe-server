@@ -356,8 +356,8 @@ async fn save_server(storage: &MemoryStorage, n: u8) -> EndpointId {
     let mut saved = crate::servers::load(storage).await.unwrap();
     saved.push(crate::servers::SavedServer::pinned_now(
         format!("Server {n}"),
-        endpoint.to_string(),
-        format!("server-{n}"),
+        crate::client::endpoint_key(&endpoint),
+        spoolframe_protocol::ServerId::from_bytes([n; 10]),
         vec!["127.0.0.1:9".parse().unwrap()],
         true,
     ));
@@ -426,9 +426,9 @@ fn live(client: &Client, username: &str) -> Session {
     Session {
         client: client.clone(),
         server: iroh::SecretKey::from_bytes(&[5; 32]).public(),
-        token: spoolframe_protocol::SessionId(format!("token-{username}")),
+        token: spoolframe_protocol::SessionId::from(format!("token-{username}")),
         user: spoolframe_protocol::UserSummary {
-            user_id: format!("local:{username}"),
+            user_id: format!("local:{username}").into(),
             username: username.into(),
             display_name: username.to_uppercase(),
             role: spoolframe_types::Role::Consumer,
@@ -445,7 +445,7 @@ fn live(client: &Client, username: &str) -> Session {
 /// A profile kept with the session [`live`] makes for `username`.
 fn kept(username: &str) -> crate::session::StoredSession {
     crate::session::StoredSession {
-        token: Some(format!("token-{username}")),
+        token: Some(format!("token-{username}").into()),
         ..ended(username)
     }
 }

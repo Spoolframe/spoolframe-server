@@ -33,6 +33,7 @@
 //! the relay whom the invite is for. Once redeemed, or the server saved
 //! without it, the token is dropped: the session says who the device is.
 
+use spoolframe_protocol::EndpointKey;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -43,11 +44,10 @@ use spoolframe_protocol::relay_access::invite_token;
 use spoolframe_protocol::{
     BeginInvitePasskey, FinishPasskeyRegistration, InviteLookupOutcome, LookupInvite,
     PasskeyCreation, RedeemInvite, RedeemInviteWithPasskey, RedeemPortableInvite, Reply, Request,
-    ServerId, fingerprint,
 };
 use spoolframe_types::Role;
 
-use crate::client::{Client, newest_first, parse_id, same_server};
+use crate::client::{Client, dial_id, endpoint_key, newest_first, same_server};
 use crate::connection::ServerConnection;
 use crate::gate::{Gate, Invited, October2026};
 use crate::invite_admin::InviteKind;
@@ -74,7 +74,7 @@ fn code_of(invite: &Invite) -> Result<String, SdkError> {
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct InviteInfo {
     /// The server's key, hex: what the link pins.
-    pub endpoint_id: String,
+    pub endpoint_id: EndpointKey,
     /// The key's fingerprint, for "Is this the server you were
     /// invited to?".
     pub fingerprint: String,
@@ -204,6 +204,7 @@ fn outcome_of(outcome: InviteLookupOutcome) -> InviteOutcome {
 /// name, `addrs` and relays (at most [`MAX_HINTS`] of each, as a link is
 /// read), its pkarr `lookup`, and what the server said of the code.
 fn code_link(
+    id: EndpointId,
     server: &ServerEntry,
     addrs: Vec<SocketAddr>,
     lookup: Option<String>,
@@ -211,13 +212,12 @@ fn code_link(
     outcome: &InviteOutcome,
 ) -> String {
     let mut invite = Invite {
-        server: server.endpoint_id.clone(),
         name: Some(server.name.clone()),
         addrs: addrs.into_iter().take(MAX_HINTS).collect(),
         relays: server.relays.iter().take(MAX_HINTS).cloned().collect(),
         lookup,
         code: Some(code),
-        ..Invite::default()
+        ..Invite::new(endpoint_key(&id))
     };
     if let InviteOutcome::Valid {
         kind,
@@ -339,7 +339,7 @@ pub fn invite_next(
 /// `link` read, and the key it names.
 fn parsed(link: &str) -> Result<(Invite, EndpointId), SdkError> {
     let invite = parse_link(link).ok_or(SdkError::NotAnInvite)?;
-    let id = parse_id(&invite.server).map_err(|_| SdkError::NotAnInvite)?;
+    let id = dial_id(&invite.server).map_err(|_| SdkError::NotAnInvite)?;
     Ok((invite, id))
 }
 
@@ -364,7 +364,7 @@ impl Client {
             .iter()
             .any(|s| s.endpoint_id == invite.server);
         Ok(InviteInfo {
-            fingerprint: fingerprint::of_hex(&invite.server).unwrap_or_default(),
+            fingerprint: invite.server.fingerprint(),
             endpoint_id: invite.server,
             name: invite.name,
             addrs: invite.addrs,
@@ -435,14 +435,14 @@ impl Client {
     /// [`Client::connect`]'s.
     pub async fn look_up_invite_code(
         &self,
-        endpoint_id: &str,
+        endpoint_id: &EndpointKey,
         addrs: Vec<SocketAddr>,
         typed: &str,
     ) -> Result<InviteLookup, SdkError> {
         let code = parse_code(typed)?;
-        let id = parse_id(endpoint_id)?;
+        let id = dial_id(endpoint_id)?;
         self.hint_addrs(id, &addrs);
-        let server = self.connect(&id.to_string()).await?;
+        let server = self.connect(&endpoint_key(&id)).await?;
         let outcome = self.look_up(id, code.clone()).await?;
         let lookup = servers::load(self.inner.storage.as_ref())
             .await?
@@ -454,7 +454,7 @@ impl Client {
         } else {
             addrs
         };
-        let link = code_link(&server, addrs, lookup, code, &outcome);
+        let link = code_link(id, &server, addrs, lookup, code, &outcome);
         Ok(InviteLookup {
             server,
             outcome,
@@ -471,7 +471,7 @@ impl Client {
     /// a portable identity is [`SdkError::WrongInviteKind`].
     pub async fn redeem_invite_code(
         &self,
-        endpoint_id: &str,
+        endpoint_id: &EndpointKey,
         addrs: Vec<SocketAddr>,
         typed: &str,
         username: &str,
@@ -536,7 +536,7 @@ impl Client {
                 refuse_another_key(&saved, id, &conn)?;
                 let mut server = SavedServer::pinned_now(
                     conn.info.name.clone(),
-                    invite.server.clone(),
+                    invite.server,
                     conn.info.server_id.clone(),
                     conn.reached(),
                     true,
@@ -757,7 +757,10 @@ impl Client {
     /// token: none for a link without a code. Whatever the client's
     /// relays: redeeming the invite is consent to them (see `reach`).
     fn token_relays(&self, invite: &Invite) -> Option<(String, Vec<RelayUrl>)> {
-        let token = invite_token(invite.code.as_deref()?, self.inner.endpoint.id().as_bytes())?;
+        let token = invite_token(
+            invite.code.as_deref()?,
+            &spoolframe_protocol::EndpointKey::from_bytes(*self.inner.endpoint.id().as_bytes()),
+        )?;
         let urls = invite
             .relays
             .iter()
@@ -824,9 +827,9 @@ fn refuse_another_key(
 ) -> Result<(), SdkError> {
     match same_server(saved, id, &conn.info.server_id) {
         Some(old) => Err(SdkError::IdentityChanged {
-            saved: old.endpoint_id.clone(),
-            now: id.to_string(),
-            server_id: old.server_id.clone(),
+            saved: old.endpoint_id,
+            now: endpoint_key(&id),
+            server_id: old.pinned_id().cloned(),
         }),
         None => Ok(()),
     }
@@ -876,18 +879,17 @@ impl Invited<October2026> {
         // A key claiming a saved server's id is refused before a passkey is
         // made for it.
         let (conn, _) = client.reach_checked(invite, id).await?;
-        let server_id: ServerId = conn.info.server_id.parse().map_err(|_| {
-            SdkError::Protocol(format!("{:?} is not a server id", conn.info.server_id))
-        })?;
+        let server_id = conn.info.server_id.clone();
         let request = Request::BeginInvitePasskey(BeginInvitePasskey {
             code,
             username: username.to_owned(),
             display_name: display_name.map(str::to_owned),
         });
         match client.call(id, None, request).await? {
-            Reply::PasskeyRegistrationBegun(begun) => {
-                Ok(begun.for_server(id.as_bytes(), &server_id))
-            }
+            Reply::PasskeyRegistrationBegun(begun) => Ok(begun.for_server(
+                &spoolframe_protocol::EndpointKey::from_bytes(*id.as_bytes()),
+                &server_id,
+            )),
             other => Err(SdkError::Protocol(format!(
                 "BeginInvitePasskey answered {}",
                 other.name()
@@ -1018,7 +1020,7 @@ mod tests {
 
     fn info(kind: InviteLinkKind, has_code: bool) -> InviteInfo {
         InviteInfo {
-            endpoint_id: "ab".into(),
+            endpoint_id: "ab".repeat(32).parse().unwrap(),
             fingerprint: String::new(),
             name: None,
             addrs: Vec::new(),
@@ -1070,7 +1072,7 @@ mod tests {
     #[test]
     fn what_the_server_said_of_the_code_comes_first() {
         let server = ServerEntry {
-            endpoint_id: "ab".into(),
+            endpoint_id: "ab".repeat(32).parse().unwrap(),
             name: "Home Media".into(),
             addrs: Vec::new(),
             advertised_addrs: Vec::new(),

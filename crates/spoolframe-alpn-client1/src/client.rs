@@ -540,7 +540,7 @@ impl ClientProtocol {
             streams.send(
                 device,
                 spoolframe_protocol::Event::PlaybackEnded {
-                    handle: PlaybackHandle(handle.to_owned()),
+                    handle: PlaybackHandle::from(handle.to_owned()),
                     error: playback_refusal(playbacks.gone(handle)),
                 },
             );
@@ -900,7 +900,7 @@ impl ClientProtocol {
 
     fn instance(&self) -> ServerInstance {
         ServerInstance {
-            id: self.instance.clone(),
+            id: self.instance.clone().into(),
             time_ms: crate::operations::now_ms(),
         }
     }
@@ -1173,8 +1173,8 @@ impl ProtocolHandler for ClientProtocol {
         // One store query for both (CR-11 L17): every connection asks it
         // before the strangers' cap is checked. A store error makes it a
         // stranger, which fails safe.
-        let id_text = connection.remote_id().to_string();
-        let (known, local) = match self.store().endpoint_sessions(&id_text).await {
+        let key = spoolframe_protocol::EndpointKey::from_bytes(*connection.remote_id().as_bytes());
+        let (known, local) = match self.store().endpoint_sessions(&key).await {
             Ok(found) => (found.any(), found.local),
             Err(e) => {
                 tracing::warn!(error = %e, "cannot look the device's sessions up");
@@ -1188,10 +1188,7 @@ impl ProtocolHandler for ClientProtocol {
         let remote = if known {
             Vec::new()
         } else {
-            self.services
-                .auth
-                .remote_sessions()
-                .endpoint_pairs(&id_text)
+            self.services.auth.remote_sessions().endpoint_pairs(&key)
         };
         let admitted = if remote.is_empty() {
             self.connections.admit(&connection, known, local)
@@ -1257,7 +1254,7 @@ impl ProtocolHandler for ClientProtocol {
         ));
         tokio::spawn(watch_link(
             connection.weak_handle(),
-            connection.remote_id().to_string(),
+            spoolframe_protocol::EndpointKey::from_bytes(*connection.remote_id().as_bytes()),
             Arc::downgrade(&state),
             self.services.playbacks.clone(),
         ));

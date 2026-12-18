@@ -213,15 +213,15 @@ mod tests {
         INSERT INTO password_credentials (user_id, phc, updated_at)
             VALUES (1, 'phc-root', 1), (2, 'phc-alice', 2);
         INSERT INTO devices (endpoint_id, first_seen_at, last_seen_at, platform)
-            VALUES ('ep-tv', 1, 2, 'tvos');
+            VALUES ('e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7', 1, 2, 'tvos');
         INSERT INTO sessions (token_hash, user_id, kind, endpoint_id, created_at,
                               expires_at, last_used_at, authenticated_at)
-            VALUES ('h-alice-tv', 2, 'endpoint', 'ep-tv', 10, 99999999999, 11, 10),
+            VALUES ('h-alice-tv', 2, 'endpoint', 'e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7', 10, 99999999999, 11, 10),
                    ('h-root-api', 1, 'api', NULL, 20, 99999999999, 21, 20),
-                   ('h-bob-tv', 3, 'endpoint', 'ep-tv', 30, 31, 30, 30);
+                   ('h-bob-tv', 3, 'endpoint', 'e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7', 30, 31, 30, 30);
         INSERT INTO pin_credentials (user_id, phc, updated_at, digits)
             VALUES (2, 'pin-alice', 3, 4);
-        INSERT INTO pin_required (user_id, endpoint_id, set_at) VALUES (2, 'ep-tv', 4);
+        INSERT INTO pin_required (user_id, endpoint_id, set_at) VALUES (2, 'e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7', 4);
         INSERT INTO passkey_users (user_id, handle)
             VALUES (2, '3f0d7c0e-4a8e-4d0b-9c7e-0d6a8b1e2f3a');
         INSERT INTO passkeys (credential_id, user_id, name, credential, rp_id, created_at)
@@ -326,7 +326,11 @@ mod tests {
             Some("phc-alice")
         );
         let session = store
-            .use_endpoint_session("h-alice-tv", "ep-tv", 3600)
+            .use_endpoint_session(
+                "h-alice-tv",
+                &spoolframe_protocol_types::EndpointKey::from_bytes([0xe7; 32]),
+                3600,
+            )
             .await
             .unwrap()
             .unwrap();
@@ -382,7 +386,7 @@ mod tests {
                 .hidden(Principal::LocalUser(bob))
                 .await
                 .unwrap()
-                .contains("plex:episode:5")
+                .contains(&"plex:episode:5".parse().unwrap())
         );
         assert_eq!(
             count(
@@ -404,7 +408,7 @@ mod tests {
         );
         assert!(
             store
-                .track_override(Principal::LocalUser(alice), "plex:show:4")
+                .track_override(Principal::LocalUser(alice), &"plex:show:4".parse().unwrap())
                 .await
                 .unwrap()
                 .is_some()

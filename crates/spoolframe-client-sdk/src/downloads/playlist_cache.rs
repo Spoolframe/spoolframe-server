@@ -35,6 +35,7 @@
 //! sent through the session, and Liked read whole: a track kept as liked
 //! that Liked no longer holds is unliked.
 
+use spoolframe_protocol::UserId;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Weak};
@@ -71,7 +72,7 @@ pub(super) enum Job {
     Playlist(String),
 }
 
-type ServerUser = (EndpointId, String);
+type ServerUser = (EndpointId, UserId);
 
 /// The background reader's queue, and the profiles' generations.
 #[derive(Debug, Default)]
@@ -90,7 +91,7 @@ pub(super) struct Reader {
 #[derive(Debug, Default)]
 struct Generations {
     servers: HashMap<String, u64>,
-    users: HashMap<(String, String), u64>,
+    users: HashMap<(String, UserId), u64>,
 }
 
 /// A generation ([`Generations`]) of one profile.
@@ -102,7 +103,10 @@ impl Generations {
         Generation(
             self.servers.get(server).copied().unwrap_or_default(),
             self.users
-                .get(&(server.to_owned(), username.to_owned()))
+                .get(&(
+                    server.to_owned(),
+                    spoolframe_protocol::UserId::from(username.to_owned()),
+                ))
                 .copied()
                 .unwrap_or_default(),
         )
@@ -113,7 +117,10 @@ impl Generations {
             Some(username) => {
                 *self
                     .users
-                    .entry((server.to_owned(), username.to_owned()))
+                    .entry((
+                        server.to_owned(),
+                        spoolframe_protocol::UserId::from(username.to_owned()),
+                    ))
                     .or_default() += 1;
             }
             None => *self.servers.entry(server.to_owned()).or_default() += 1,
@@ -127,7 +134,7 @@ impl Generations {
 #[derive(Debug, Clone)]
 pub(crate) struct Writer {
     pub server: EndpointId,
-    pub user_id: String,
+    pub user_id: UserId,
     pub username: String,
     generation: Generation,
 }
@@ -200,7 +207,7 @@ fn page_hearts(page: &PlaylistPage) -> Vec<(MediaId, bool)> {
 impl Shared {
     /// The writer for `server`'s `user_id` (`username`) now: take it
     /// before asking the server what is to be written.
-    pub(crate) fn writer(&self, server: EndpointId, user_id: &str, username: &str) -> Writer {
+    pub(crate) fn writer(&self, server: EndpointId, user_id: &UserId, username: &str) -> Writer {
         let generation = self
             .playlists
             .generations
@@ -287,7 +294,7 @@ impl Shared {
             }
             let mut queued = Vec::new();
             for (position, summary) in summaries.iter().enumerate() {
-                let old = before.get(&summary.id);
+                let old = before.get(summary.id.as_str());
                 let read = old.and_then(|(read_at, _, _)| *read_at);
                 let cover = old.and_then(|(_, art, _)| art.as_deref());
                 // A list answered after a later read of one of its
@@ -303,14 +310,19 @@ impl Shared {
                         tx.execute(
                             "INSERT INTO playlists (id, position, summary, revision)
                              VALUES (?1, ?2, ?3, ?4)",
-                            params![summary.id, position, json(summary), revision(summary)],
+                            params![
+                                summary.id.as_str(),
+                                position,
+                                json(summary),
+                                revision(summary)
+                            ],
                         )?;
                         local_db::put_summary_row(&tx, summary)?;
                     }
                     Some((_, _, kept_revision)) => {
                         tx.execute(
                             "UPDATE playlists SET position = ?2 WHERE id = ?1 AND position != ?2",
-                            params![summary.id, position],
+                            params![summary.id.as_str(), position],
                         )?;
                         local_db::put_summary_if_newer(&tx, summary, *kept_revision)?;
                     }
@@ -319,7 +331,7 @@ impl Shared {
             tx.commit()?;
             local_db::sweep_art(conn, &local_db::art_dir(store, &key.0.to_string(), &key.1))?;
             for id in queued {
-                reader.push(key.clone(), Job::Playlist(id));
+                reader.push(key.clone(), Job::Playlist(id.to_string()));
             }
             Ok(())
         });
@@ -354,7 +366,7 @@ impl Shared {
             let now: Option<(Option<i64>, i64, Option<String>, String)> = if kept {
                 Some(tx.query_row(
                     "SELECT read_at, revision, cover_artwork, summary FROM playlists WHERE id = ?1",
-                    [&summary.id],
+                    [summary.id.as_str()],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )?)
             } else {
@@ -369,7 +381,7 @@ impl Shared {
             let stale_cover = serde_json::from_str::<PlaylistSummary>(&kept_summary)
                 .map_or(true, |kept| cover_stale(cover.as_deref(), &kept));
             if stale_cover || read_at != Some(kept_revision) {
-                reader.push(key, Job::Playlist(summary.id.clone()));
+                reader.push(key, Job::Playlist(summary.id.to_string()));
             }
             Ok(())
         });
@@ -437,7 +449,7 @@ impl Shared {
 
     /// A session of `server`'s `user_id` was made or found: read their
     /// list, unless the SDK did within [`LIST_EVERY`].
-    pub(super) fn playlists_due(&self, server: EndpointId, user_id: &str) {
+    pub(super) fn playlists_due(&self, server: EndpointId, user_id: &UserId) {
         let key = (server, user_id.to_owned());
         let recent = self
             .playlists
@@ -461,7 +473,7 @@ impl Shared {
         self.playlists.generations.lock().forget(server, username);
         // Whose: the sessions' users of that name (or every one of the
         // server's), and the databases kept under it.
-        let mut gone: Vec<String> = self
+        let mut gone: Vec<UserId> = self
             .sessions
             .lock()
             .iter()
@@ -479,7 +491,7 @@ impl Shared {
                 gone.extend(users);
             }
         }
-        let theirs = |s: &EndpointId, user: &String| {
+        let theirs = |s: &EndpointId, user: &UserId| {
             s.to_string() == server && (username.is_none() || gone.contains(user))
         };
         self.playlists
@@ -562,7 +574,8 @@ pub(super) trait Pages {
 
 impl Pages for Session {
     async fn page(&self, id: &str, offset: u32, limit: u32) -> Result<PlaylistPage, SdkError> {
-        self.playlist_raw(id, offset, limit).await
+        self.playlist_raw(&spoolframe_protocol::PlaylistId::from(id), offset, limit)
+            .await
     }
 
     async fn cover(&self, art: &ArtworkId) -> Result<Vec<u8>, SdkError> {
@@ -776,7 +789,7 @@ async fn commit(
         on_db(shared, writer, move |conn, _| {
             conn.query_row(
                 "SELECT cover_artwork, cover_file FROM playlists WHERE id = ?1",
-                [&id],
+                [id.as_str()],
                 |r| Ok(r.get::<_, Option<String>>(0)?.zip(r.get(1)?)),
             )
             .optional()

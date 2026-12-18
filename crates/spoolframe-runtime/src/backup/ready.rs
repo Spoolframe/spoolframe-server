@@ -38,7 +38,7 @@ pub struct Backups {
     ready_for: Duration,
     /// The identity key's public half, once read: it never changes while
     /// the server runs, but may be made after the backups are.
-    endpoint_id: OnceLock<String>,
+    endpoint_id: OnceLock<spoolframe_protocol::EndpointKey>,
     /// Where the master key that wraps the secrets comes from: the
     /// running server's, known since its start ([`Self::with_sealing`]),
     /// else the plain one in the state directory.
@@ -255,9 +255,11 @@ impl Backups {
     /// The identity key's public half, as the apps pin it; `None` before
     /// the server has one. Read once there is one, on the blocking pool,
     /// then kept.
-    pub async fn endpoint_id(&self) -> Result<Option<String>, crate::identity::IdentityError> {
+    pub async fn endpoint_id(
+        &self,
+    ) -> Result<Option<spoolframe_protocol::EndpointKey>, crate::identity::IdentityError> {
         if let Some(id) = self.endpoint_id.get() {
-            return Ok(Some(id.clone()));
+            return Ok(Some(*id));
         }
         let (state_dir, keys) = (self.state_dir.clone(), self.keys.clone());
         let loaded = crate::files::run_blocking(move || {
@@ -272,11 +274,9 @@ impl Backups {
         let Some(key) = loaded? else {
             return Ok(None);
         };
-        Ok(Some(
-            self.endpoint_id
-                .get_or_init(|| key.public().to_string())
-                .clone(),
-        ))
+        Ok(Some(*self.endpoint_id.get_or_init(|| {
+            spoolframe_protocol::EndpointKey::from_bytes(*key.public().as_bytes())
+        })))
     }
 
     /// Make a backup for `user_id` of the server called `server`, under
@@ -369,7 +369,7 @@ impl Backups {
         // pool the first time and kept: what each backup after names.
         let secrets = archive::Secrets {
             keys: self.keys.clone(),
-            endpoint_id: self.endpoint_id().await?,
+            endpoint_id: self.endpoint_id().await?.map(|key| key.to_string()),
         };
         let token = crate::files::random_hex(32)?;
         if let Some(generated) = remembered {

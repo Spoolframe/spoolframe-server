@@ -128,7 +128,7 @@ async fn a_portable_user_s_device_is_a_friend_s() {
         |m| root.sign(m),
     );
     let proof = device.sign(&device_proof_message(
-        tv.conn.remote_id().as_bytes(),
+        &spoolframe_protocol::EndpointKey::from_bytes(*tv.conn.remote_id().as_bytes()),
         &nonce,
     ));
     let signed_in = tv
@@ -172,7 +172,7 @@ async fn invite(server: &TestServer, role: Role, uses: u32) -> (InviteCode, Stri
         })
         .await
         .unwrap();
-    (code, made.id)
+    (code, made.id.into_string())
 }
 
 /// A live `portable-account` invite (P7), put in the database by hand:
@@ -192,7 +192,13 @@ async fn portable_invite(server: &TestServer) -> InviteCode {
 
 /// `code`'s token, as `endpoint` would connect with it.
 fn token(code: &InviteCode, endpoint: &iroh::EndpointId) -> Option<String> {
-    Some(invite_token(code.as_str(), endpoint.as_bytes()).unwrap())
+    Some(
+        invite_token(
+            code.as_str(),
+            &spoolframe_protocol::EndpointKey::from_bytes(*endpoint.as_bytes()),
+        )
+        .unwrap(),
+    )
 }
 
 fn redeem(code: &InviteCode, username: &str) -> Request {
@@ -216,7 +222,11 @@ async fn a_live_invite_s_token_is_its_kind_s_tier_and_any_other_a_stranger() {
     let (admin, _) = invite(&server, Role::Admin, 1).await;
     let portable = portable_invite(&server).await;
     let (revoked, id) = invite(&server, Role::Consumer, 1).await;
-    server.store.revoke_invite(&id).await.unwrap();
+    server
+        .store
+        .revoke_invite(&spoolframe_protocol::InviteId::from(id))
+        .await
+        .unwrap();
     let (used_up, _) = invite(&server, Role::Consumer, 1).await;
     server
         .store
@@ -438,10 +448,11 @@ async fn device() -> Client {
 /// the relay can reach it, as from a phone on cellular.
 fn relay_only_link(server: &TestServer, code: &InviteCode) -> String {
     Invite {
-        server: server.server.id().to_string(),
         relays: server.server.told().relays(),
         code: Some(code.as_str().to_owned()),
-        ..Invite::default()
+        ..Invite::new(spoolframe_kernel::identity::endpoint_key(
+            &server.server.id(),
+        ))
     }
     .link()
 }

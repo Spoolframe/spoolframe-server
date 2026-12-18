@@ -12,6 +12,7 @@ use iroh::endpoint::Connection;
 use tokio::sync::watch;
 
 use crate::admission::{self, Admission, Peer, PeerKind};
+use crate::store::federation::PeerId;
 
 /// What the server knows about who is on the other end of a connection.
 /// Only the endpoint is proven by the connection itself; which user is
@@ -49,7 +50,7 @@ pub struct Connections {
 #[derive(Debug)]
 struct RemoteRequests {
     all: watch::Sender<usize>,
-    by_pair: HashMap<String, usize>,
+    by_pair: HashMap<PeerId, usize>,
 }
 
 impl Default for RemoteRequests {
@@ -66,7 +67,7 @@ impl Default for RemoteRequests {
 #[derive(Debug)]
 pub struct RemotePlace {
     requests: Arc<Mutex<RemoteRequests>>,
-    pairs: Vec<String>,
+    pairs: Vec<PeerId>,
 }
 
 impl Drop for RemotePlace {
@@ -108,10 +109,10 @@ impl Connections {
     /// A connection held under several pairs' sessions takes a place of
     /// each of them (D8-02), so it never spends one pair's share as
     /// another's. Held while it is kept.
-    pub fn take_remote_request(&self, pairs: &[String]) -> Option<RemotePlace> {
+    pub fn take_remote_request(&self, pairs: &[PeerId]) -> Option<RemotePlace> {
         let each = self.admission.remote_requests_each;
         let mut requests = self.remote_requests.lock();
-        let full = |pair: &String| {
+        let full = |pair: &PeerId| {
             requests.by_pair.get(pair).copied().unwrap_or(0)
                 >= self.admission.max_pair_remote_connections * each
         };
@@ -203,7 +204,7 @@ impl Connections {
     /// several pairs' sessions counts in each pair's share (D8-02). "Known"
     /// is not a local user here: a paired server holding one session must
     /// not hold connections without end.
-    pub fn admit_remote(&self, connection: &Connection, pairs: Vec<String>) -> Option<Arc<Peer>> {
+    pub fn admit_remote(&self, connection: &Connection, pairs: Vec<PeerId>) -> Option<Arc<Peer>> {
         self.hold(Peer::remote(connection, pairs), connection, true, false)
     }
 
@@ -272,9 +273,9 @@ impl Connections {
         &self,
         peers: &HashMap<usize, Arc<Peer>>,
         endpoint: &EndpointId,
-        pairs: &[String],
+        pairs: &[PeerId],
     ) -> bool {
-        let held: Vec<(EndpointId, Vec<String>)> = peers
+        let held: Vec<(EndpointId, Vec<PeerId>)> = peers
             .values()
             .map(|held| (held.endpoint, held.remote_pairs()))
             .filter(|(_, of)| !of.is_empty())
@@ -287,7 +288,7 @@ impl Connections {
 
     /// Whether each of `pairs` holds fewer than
     /// [`Admission::max_pair_remote_connections`] of `peers`.
-    fn pairs_have_room(&self, peers: &HashMap<usize, Arc<Peer>>, pairs: &[String]) -> bool {
+    fn pairs_have_room(&self, peers: &HashMap<usize, Arc<Peer>>, pairs: &[PeerId]) -> bool {
         pairs.iter().all(|pair| {
             peers
                 .values()
@@ -307,7 +308,7 @@ impl Connections {
     /// streams are answered otherwise ([`Peer::refuse`]), as one more past
     /// the caps is. A device signed
     /// in here is left as it is. The ids raised.
-    pub fn remote_signed_in(&self, endpoint: &EndpointId, pairs: &[String]) -> Vec<usize> {
+    pub fn remote_signed_in(&self, endpoint: &EndpointId, pairs: &[PeerId]) -> Vec<usize> {
         let mut raised = Vec::new();
         if pairs.is_empty() {
             return raised;
@@ -323,7 +324,7 @@ impl Connections {
                 // Already counted, so the caps it fills are not asked
                 // again; only the pairs it joins now, whose shares it
                 // would spend without a place (W4).
-                let joined: Vec<String> = pairs
+                let joined: Vec<PeerId> = pairs
                     .iter()
                     .filter(|pair| !held_by.contains(pair))
                     .cloned()

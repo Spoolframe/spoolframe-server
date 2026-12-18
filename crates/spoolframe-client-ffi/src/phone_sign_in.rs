@@ -283,7 +283,10 @@ pub struct SignInOfferResult {
 impl From<sdk::SignInOfferResult> for SignInOfferResult {
     fn from(result: sdk::SignInOfferResult) -> Self {
         Self {
-            endpoint_id: result.endpoint_id,
+            endpoint_id: result
+                .endpoint_id
+                .map(|k| k.to_string())
+                .unwrap_or_default(),
             server_name: result.server_name,
             user_name: result.user_name,
             outcome: match result.outcome {
@@ -420,7 +423,7 @@ mod tests {
 
     fn result(outcome: sdk::SignInOfferOutcome) -> SignInOfferResult {
         sdk::SignInOfferResult {
-            endpoint_id: "ab".repeat(32),
+            endpoint_id: Some(sdk::EndpointKey::from_bytes([0xab; 32])),
             server_name: "Home".into(),
             user_name: "Alice".into(),
             outcome,
@@ -432,7 +435,7 @@ mod tests {
     #[test]
     fn a_failed_server_sign_in_names_its_server() {
         let done: crate::sign_in::ServerSignIn = sdk::ServerSignIn {
-            server: "ab".repeat(32),
+            server: Some(sdk::EndpointKey::from_bytes([0xab; 32])),
             result: Err(sdk::SdkError::RecentSignInRequired),
         }
         .into();

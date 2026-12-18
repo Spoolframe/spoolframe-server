@@ -64,7 +64,7 @@ impl ClientProtocol {
                     || locks
                         .active
                         .as_ref()
-                        .is_some_and(|active| active != &session.0)
+                        .is_some_and(|active| *active != session)
                 {
                     return Err(Error::ProfileLocked);
                 }
@@ -159,7 +159,7 @@ impl ClientProtocol {
                             && locks
                                 .active
                                 .as_ref()
-                                .is_none_or(|active| active == &session.0)
+                                .is_none_or(|active| *active == session)
                         {
                             locks.unlock(&session);
                         }
@@ -184,7 +184,7 @@ impl ClientProtocol {
                 }
                 // Told of the user's playlists, downloads and likes no
                 // more, at once.
-                self.users.forget(&session.0);
+                self.users.forget(session.expose());
                 Ok(Reply::LoggedOut)
             }
             Request::SetDeviceTrust {
@@ -224,7 +224,7 @@ impl ClientProtocol {
     pub(in crate::client) fn note_locks(&self, id: ConnectionId, locks: &Locks) {
         for session in locks.needs_pin.keys() {
             self.registry
-                .set_locked(id, session, locks.locked(&SessionId(session.clone())));
+                .set_locked(id, session.expose(), locks.locked(session));
         }
     }
 
@@ -252,9 +252,11 @@ impl ClientProtocol {
         let sender = Sender {
             principal: who.principal(),
             user_name,
-            endpoint_id: connection.remote_id().to_string(),
+            endpoint_id: spoolframe_protocol::EndpointKey::from_bytes(
+                *connection.remote_id().as_bytes(),
+            ),
             device_name: hello.device_name.clone(),
-            session_hash: crate::auth::SessionToken(session.0.clone()).hash(),
+            session_hash: crate::auth::SessionToken::from(session.expose().to_owned()).hash(),
         };
         match self
             .services
@@ -274,7 +276,7 @@ impl ClientProtocol {
                     log_bytes = report.log.len(),
                     "diagnostics received"
                 );
-                Ok(Reply::DiagnosticsSent { id })
+                Ok(Reply::DiagnosticsSent { id: id.into() })
             }
             Err(retry_after) => Err(Error::RateLimited {
                 retry_after_ms: retry_after.as_millis() as u64,
@@ -296,11 +298,14 @@ impl ClientProtocol {
             }
             // A playback a player fetches over HTTP plays on without its
             // device: a locked phone that AirPlays (PX-49).
-            playbacks.end_device_but(&endpoint.to_string(), |handle| {
-                http_playback
-                    .as_ref()
-                    .is_some_and(|http| http.holds(handle))
-            });
+            playbacks.end_device_but(
+                &spoolframe_protocol::EndpointKey::from_bytes(*endpoint.as_bytes()),
+                |handle| {
+                    http_playback
+                        .as_ref()
+                        .is_some_and(|http| http.holds(handle))
+                },
+            );
         });
     }
 }

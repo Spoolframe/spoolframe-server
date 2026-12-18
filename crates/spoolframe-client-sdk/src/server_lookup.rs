@@ -28,6 +28,7 @@
 //! against the fingerprint the server's web UI shows before saying it is
 //! verified.
 
+use spoolframe_protocol::EndpointKey;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -37,7 +38,7 @@ use spoolframe_protocol::fingerprint;
 use spoolframe_protocol::invite::Invite;
 use spoolframe_protocol::well_known::{MAX_DOCUMENT, PATH, ServerDocument};
 
-use crate::client::{Client, parse_id};
+use crate::client::Client;
 use crate::servers::{self, SavedServer};
 use crate::{LookupFailure, SdkError, is_invite_link};
 
@@ -55,7 +56,7 @@ const MAX_REDIRECTS: usize = 3;
 pub struct ServerLookup {
     /// The server's key, hex: what [`Client::connect`] and
     /// [`Client::pin`] take.
-    pub endpoint_id: String,
+    pub endpoint_id: EndpointKey,
     /// What the server calls itself.
     pub name: String,
     /// The key's fingerprint, as an invite lookup shows it
@@ -372,7 +373,7 @@ fn read_document(body: &[u8], origin: &str) -> Result<ServerDocument, SdkError> 
         serde_json::from_value(value).map_err(|e| SdkError::MalformedServerDocument {
             reason: e.to_string(),
         })?;
-    if parse_id(&doc.endpoint_id).is_err() {
+    if crate::client::dial_id(&doc.endpoint_id).is_err() {
         return Err(SdkError::MalformedServerDocument {
             reason: "its endpoint_id is not a server key".into(),
         });
@@ -426,21 +427,21 @@ impl Client {
         let (origin, url) = document_url(address, allow_http)?;
         let http = http_client(self.inner.endpoint.tls_config().clone(), allow_http)?;
         let doc = fetch_document(&http, &url, &origin).await?;
-        let id: EndpointId =
-            parse_id(&doc.endpoint_id).map_err(|_| SdkError::MalformedServerDocument {
+        let id: EndpointId = crate::client::dial_id(&doc.endpoint_id).map_err(|_| {
+            SdkError::MalformedServerDocument {
                 reason: "its endpoint_id is not a server key".into(),
-            })?;
+            }
+        })?;
         let invite = Invite {
-            server: id.to_string(),
             name: Some(doc.name.clone()),
             addrs: doc.socket_addrs(),
             relays: doc.relay_urls(),
             lookup: doc.lookup_url(),
-            ..Invite::default()
+            ..Invite::new(doc.endpoint_id)
         };
         self.record_lookup(origin, id, invite.clone()).await?;
         Ok(ServerLookup {
-            endpoint_id: id.to_string(),
+            endpoint_id: crate::client::endpoint_key(&id),
             name: doc.name,
             fingerprint: fingerprint::fingerprint(id.as_bytes()),
             addrs: invite.addrs,
@@ -477,14 +478,14 @@ impl Client {
         if let Some(old) = key_changed(&saved, &origin, id) {
             tracing::warn!(
                 origin,
-                saved = old.endpoint_id,
+                saved = %old.endpoint_id,
                 now = %id,
                 "the place a saved server was looked up at names another key"
             );
             return Err(SdkError::IdentityChanged {
-                saved: old.endpoint_id.clone(),
-                now: id.to_string(),
-                server_id: old.server_id.clone(),
+                saved: old.endpoint_id,
+                now: crate::client::endpoint_key(&id),
+                server_id: old.pinned_id().cloned(),
             });
         }
         Ok(())
@@ -510,7 +511,7 @@ pub(crate) fn key_changed<'a>(
     origin: &str,
     id: EndpointId,
 ) -> Option<&'a SavedServer> {
-    let id = id.to_string();
+    let id = crate::client::endpoint_key(&id);
     let mut here = saved
         .iter()
         .filter(|s| s.looked_up_at.as_deref() == Some(origin));
@@ -718,7 +719,10 @@ mod tests {
             r#"{{"endpoint_id":"{id}","name":"Home Media","addrs":["198.51.100.1:7420"]}}"#
         );
         let doc = fetched(http("200 OK", body.as_bytes())).await.unwrap();
-        assert_eq!((doc.endpoint_id, doc.name), (id, "Home Media".to_owned()));
+        assert_eq!(
+            (doc.endpoint_id.to_string(), doc.name),
+            (id, "Home Media".to_owned())
+        );
     }
 
     /// What `origin`'s lookup failed with, by `client`; `None` when it
@@ -874,8 +878,8 @@ mod tests {
         let new_id = iroh::SecretKey::generate().public();
         let mut server = SavedServer::pinned_now(
             "Home Media".into(),
-            saved_id.to_string(),
-            "sid".into(),
+            crate::client::endpoint_key(&saved_id),
+            spoolframe_protocol::ServerId::from_bytes([5; 10]),
             Vec::new(),
             true,
         );
@@ -893,13 +897,21 @@ mod tests {
         let a = iroh::SecretKey::generate().public();
         let b = iroh::SecretKey::generate().public();
         let pinned = |id: EndpointId, at: Option<&str>| {
-            let mut server =
-                SavedServer::pinned_now("S".into(), id.to_string(), "sid".into(), Vec::new(), true);
+            let mut server = SavedServer::pinned_now(
+                "S".into(),
+                crate::client::endpoint_key(&id),
+                spoolframe_protocol::ServerId::from_bytes([5; 10]),
+                Vec::new(),
+                true,
+            );
             server.looked_up_at = at.map(Into::into);
             server
         };
         let saved = vec![pinned(a, Some("dns:sf.example.org")), pinned(b, None)];
         let changed = key_changed(&saved, "dns:sf.example.org", b);
-        assert_eq!(changed.map(|s| s.endpoint_id.clone()), Some(a.to_string()));
+        assert_eq!(
+            changed.map(|s| s.endpoint_id),
+            Some(crate::client::endpoint_key(&a))
+        );
     }
 }

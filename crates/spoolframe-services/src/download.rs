@@ -98,7 +98,7 @@ pub fn offered(platform: Platform) -> Result<DeviceClass, DownloadError> {
 #[derive(Debug)]
 pub struct Statuses {
     pub downloads: Vec<DownloadInfo>,
-    pub gone: Vec<String>,
+    pub gone: Vec<spoolframe_protocol::DownloadId>,
 }
 
 /// A download's read opened: its file's size, the bytes to send, and
@@ -314,7 +314,7 @@ impl Download<'_> {
         .selection
         .subtitle;
         let caps = device_caps.or_else(|| capabilities(caller));
-        let media_id = id.to_string();
+        let media_id = id.clone();
         let prepared = self
             .services
             .downloads
@@ -363,7 +363,7 @@ impl Download<'_> {
             }
         };
         let (path, descriptor) = self.services.media().describe(id).await?;
-        let media_id = id.to_string();
+        let media_id = id.clone();
         let prepared = self
             .services
             .downloads
@@ -498,7 +498,7 @@ impl Download<'_> {
             let class = offered(caller.client.platform)?;
             addon_item(id)?;
             let (path, descriptor) = self.services.media().describe(id).await?;
-            let media_id = id.to_string();
+            let media_id = id.clone();
             let prepared = self
                 .services
                 .downloads
@@ -523,7 +523,7 @@ impl Download<'_> {
     pub async fn statuses(
         &self,
         caller: &Caller,
-        ids: Vec<String>,
+        ids: Vec<spoolframe_protocol::DownloadId>,
     ) -> Result<Statuses, DownloadError> {
         crate::traced::call("download", "statuses", async move {
             if ids.len() > spoolframe_protocol::downloads::MAX_ASKED {
@@ -555,15 +555,17 @@ impl Download<'_> {
                 }
                 // A download token's session (P8-07) sees its own item's.
                 let status = statuses.get(&id).cloned().filter(|status| match who {
-                    Who::Remote(remote) => {
-                        crate::remote_sessions::reaches_download(remote, &id, &status.media_id)
-                    }
+                    Who::Remote(remote) => crate::remote_sessions::reaches_download(
+                        remote,
+                        id.as_str(),
+                        &status.media_id,
+                    ),
                     _ => true,
                 });
                 match status {
                     Some(status) => {
                         let mut info = download_info(
-                            id,
+                            id.into_string(),
                             &status.state,
                             status.class,
                             status.carried,
@@ -591,21 +593,32 @@ impl Download<'_> {
             // P8-07: a paired server's item's, told to that server.
             if let Some(federation) = self.federation(caller)
                 && !matches!(who, Who::Remote(_))
-                && federation.cancel_download(who, id).await?
+                && federation
+                    .cancel_download(who, &spoolframe_protocol::DownloadId::from(id))
+                    .await?
             {
                 return Ok(());
             }
             // A download token's session cancels its own item's, and ends
             // with it: its download's tokens end at its cancel.
             if let Who::Remote(remote) = who {
-                let status = self.services.downloads.status(&principal, id).await?;
+                let status = self
+                    .services
+                    .downloads
+                    .status(&principal, &spoolframe_protocol::DownloadId::from(id))
+                    .await?;
                 if !status.is_some_and(|status| {
                     crate::remote_sessions::reaches_download(remote, id, &status.media_id)
                 }) {
                     return Err(DownloadError::NoSuchDownload);
                 }
             }
-            if self.services.downloads.cancel(&principal, id).await? {
+            if self
+                .services
+                .downloads
+                .cancel(&principal, &spoolframe_protocol::DownloadId::from(id))
+                .await?
+            {
                 if let Who::Remote(remote) = who {
                     self.end_download_sessions(remote, id);
                 }
@@ -628,7 +641,7 @@ impl Download<'_> {
             u.scope == TokenScope::Download
                 && u.principal() == principal
                 && u.item == remote.item
-                && u.download.as_deref().is_none_or(|one| one == id)
+                && u.download.as_ref().is_none_or(|one| one.as_str() == id)
         });
         tracing::debug!(
             download = id,
@@ -724,7 +737,7 @@ impl Download<'_> {
             }
             let principal = caller.principal();
             let actor = actor(caller);
-            let endpoint = caller.device.to_string();
+            let endpoint = spoolframe_protocol::EndpointKey::from_bytes(*caller.device.as_bytes());
             let mut played = Vec::with_capacity(plays.len());
             for play in plays {
                 let synced = self
@@ -781,13 +794,17 @@ impl Download<'_> {
         // read, as any download does. Its source was recorded when it was
         // prepared, so no read asks the catalog.
         let hidden = &caller.hidden;
-        if !hidden.is_empty() && !self.download_shown(who, id, hidden).await {
+        if !hidden.is_empty()
+            && !self
+                .download_shown(who, &spoolframe_protocol::DownloadId::from(id), hidden)
+                .await
+        {
             return Err(DownloadError::NoSuchDownload);
         }
         let read = match self
             .services
             .downloads
-            .open_read(&who.principal(), id)
+            .open_read(&who.principal(), &spoolframe_protocol::DownloadId::from(id))
             .await
         {
             Ok(read) => read,
@@ -799,7 +816,12 @@ impl Download<'_> {
                     && !matches!(who, Who::Remote(_)) =>
             {
                 let read = federation
-                    .read_download(who, id, offset, length.min(MAX_READ))
+                    .read_download(
+                        who,
+                        &spoolframe_protocol::DownloadId::from(id),
+                        offset,
+                        length.min(MAX_READ),
+                    )
                     .await?
                     .ok_or(DownloadError::NoSuchDownload)?;
                 return Ok(DownloadRead {
@@ -844,7 +866,12 @@ impl Download<'_> {
     /// kept is placed now and recorded; one that cannot be placed is held
     /// hidden (fails closed). Not `who`'s, or gone: shown, for the read to
     /// say so.
-    async fn download_shown(&self, who: &Who, id: &str, hidden: &BTreeSet<LibraryId>) -> bool {
+    async fn download_shown(
+        &self,
+        who: &Who,
+        id: &spoolframe_protocol::DownloadId,
+        hidden: &BTreeSet<LibraryId>,
+    ) -> bool {
         let downloads = &self.services.downloads;
         let source = match downloads.source(id).await {
             Ok(Some(source)) => source,
@@ -856,7 +883,7 @@ impl Download<'_> {
                 match self.source_of_item(&status.media_id).await {
                     Some(source) => {
                         if let Err(e) = downloads.set_source(id, &source).await {
-                            tracing::warn!(error = %e, download = id, "cannot record a download's source");
+                            tracing::warn!(error = %e, download = %id, "cannot record a download's source");
                         }
                         source
                     }
@@ -864,7 +891,7 @@ impl Download<'_> {
                 }
             }
             Err(e) => {
-                tracing::warn!(error = %e, download = id, "cannot read a download's source");
+                tracing::warn!(error = %e, download = %id, "cannot read a download's source");
                 return false;
             }
         };
@@ -873,12 +900,11 @@ impl Download<'_> {
 
     /// The source item `media_id` (as written) is in, by the whole
     /// catalog; `None` when it cannot be placed now.
-    async fn source_of_item(&self, media_id: &str) -> Option<String> {
-        let id: MediaId = media_id.parse().ok()?;
+    async fn source_of_item(&self, media_id: &MediaId) -> Option<String> {
         let catalog = &self.services.catalog;
         match crate::catalog::scope::whole(
             "a download's source is placed by the whole catalog, hidden or not",
-            async { catalog.library_of(&id).await },
+            async { catalog.library_of(media_id).await },
         )
         .await
         {
@@ -892,7 +918,7 @@ impl Download<'_> {
     async fn record_download_source(
         &self,
         prepared: &Result<crate::downloads::Prepared, crate::downloads::DownloadError>,
-        media_id: &str,
+        media_id: &MediaId,
     ) {
         let Ok(prepared) = prepared else {
             return;
@@ -904,7 +930,7 @@ impl Download<'_> {
                 .set_source(&prepared.id, &source)
                 .await
         {
-            tracing::warn!(error = %e, download = prepared.id, "cannot record a download's source");
+            tracing::warn!(error = %e, download = %prepared.id, "cannot record a download's source");
         }
     }
 
@@ -917,8 +943,8 @@ impl Download<'_> {
     async fn hidden_downloads<'a>(
         &self,
         who: &Who,
-        ids: impl Iterator<Item = &'a String>,
-    ) -> HashSet<String> {
+        ids: impl Iterator<Item = &'a spoolframe_protocol::DownloadId>,
+    ) -> HashSet<spoolframe_protocol::DownloadId> {
         use crate::catalog::scope::{Seen, seen_now};
         let hidden = match seen_now() {
             Seen::Everything => return HashSet::new(),
@@ -1085,7 +1111,7 @@ fn prepared_info(
 ) -> Result<DownloadInfo, DownloadError> {
     let prepared = prepared?;
     Ok(download_info(
-        prepared.id,
+        prepared.id.into_string(),
         &prepared.state,
         Some(class),
         Some(prepared.carried),
@@ -1104,7 +1130,7 @@ fn download_info(
 ) -> DownloadInfo {
     use spoolframe_protocol::downloads::{DownloadFile, FileTracks};
     DownloadInfo {
-        id,
+        id: id.into(),
         state: state.to_wire(),
         file: class.zip(carried).map(|(class, carried)| DownloadFile {
             container: carried.container.unwrap_or_else(|| class.container()),

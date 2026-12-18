@@ -76,7 +76,7 @@ impl Store {
     pub async fn device_trusted(
         &self,
         user: LocalUserId,
-        endpoint_id: &str,
+        endpoint_id: &spoolframe_protocol_types::EndpointKey,
     ) -> Result<bool, StoreError> {
         let (trusted,): (bool,) = sqlx::query_as(
             "SELECT EXISTS (SELECT 1 FROM trusted_endpoints \
@@ -94,7 +94,7 @@ impl Store {
     pub async fn forget_device(
         &self,
         user: LocalUserId,
-        endpoint_id: &str,
+        endpoint_id: &spoolframe_protocol_types::EndpointKey,
     ) -> Result<(), StoreError> {
         sqlx::query("DELETE FROM trusted_endpoints WHERE user_id = ?1 AND endpoint_id = ?2")
             .bind(user)
@@ -112,7 +112,7 @@ impl Store {
     pub async fn set_device_trust(
         &self,
         user: LocalUserId,
-        endpoint_id: &str,
+        endpoint_id: &spoolframe_protocol_types::EndpointKey,
         trusted: bool,
         auto_login: bool,
     ) -> Result<u64, TrustError> {
@@ -168,7 +168,7 @@ impl Store {
     /// this endpoint's rows, and only enabled users.
     pub async fn trusted_profiles(
         &self,
-        endpoint_id: &str,
+        endpoint_id: &spoolframe_protocol_types::EndpointKey,
         idle_secs: i64,
     ) -> Result<Vec<TrustedProfile>, StoreError> {
         let lapsed_before = self.now() - idle_secs;
@@ -299,7 +299,12 @@ impl Store {
 
     /// Make trust older by `secs`, as if unused that long.
     #[cfg(test)]
-    pub(crate) async fn age_trust(&self, user: LocalUserId, endpoint_id: &str, secs: i64) {
+    pub(crate) async fn age_trust(
+        &self,
+        user: LocalUserId,
+        endpoint_id: &spoolframe_protocol_types::EndpointKey,
+        secs: i64,
+    ) {
         sqlx::query(
             "UPDATE trusted_endpoints SET last_used_at = last_used_at - ?3 \
              WHERE user_id = ?1 AND endpoint_id = ?2",
@@ -325,7 +330,7 @@ mod tests {
 
     fn on(endpoint: &str) -> SessionBinding {
         SessionBinding::Endpoint {
-            endpoint_id: endpoint.into(),
+            endpoint_id: crate::store::test_helpers::key(endpoint),
             device_name: Some(format!("device {endpoint}")),
             platform: Platform::Linux,
         }
@@ -360,7 +365,7 @@ mod tests {
 
     async fn listed(store: &Store, endpoint: &str) -> Vec<String> {
         store
-            .trusted_profiles(endpoint, IDLE)
+            .trusted_profiles(&crate::store::test_helpers::key(endpoint), IDLE)
             .await
             .unwrap()
             .into_iter()
@@ -375,7 +380,7 @@ mod tests {
         assert_eq!(resume(&store, "r1", alice, "tv").await, Resumed::Session);
         assert_eq!(
             store
-                .use_endpoint_session("r1", "tv", 60)
+                .use_endpoint_session("r1", &crate::store::test_helpers::key("tv"), 60)
                 .await
                 .unwrap()
                 .map(|u| u.user),
@@ -412,7 +417,12 @@ mod tests {
             .unwrap();
         store.revoke_session("h").await.unwrap();
         assert!(!store.remember_session_device("h").await.unwrap());
-        assert!(!store.device_trusted(alice, "tv").await.unwrap());
+        assert!(
+            !store
+                .device_trusted(alice, &crate::store::test_helpers::key("tv"))
+                .await
+                .unwrap()
+        );
         // Nor does an API session, which has no device.
         store
             .create_session("web", alice, &SessionBinding::Api, now() + 3600, None)
@@ -424,11 +434,20 @@ mod tests {
     #[tokio::test]
     async fn trust_unused_past_the_limit_lapses_and_is_removed() {
         let (store, alice) = alice_trusted_on_tv("trust-lapse").await;
-        store.age_trust(alice, "tv", IDLE - 60).await;
+        store
+            .age_trust(alice, &crate::store::test_helpers::key("tv"), IDLE - 60)
+            .await;
         assert_eq!(listed(&store, "tv").await, ["alice"]);
-        store.age_trust(alice, "tv", 120).await;
+        store
+            .age_trust(alice, &crate::store::test_helpers::key("tv"), 120)
+            .await;
         assert_eq!(resume(&store, "r", alice, "tv").await, Resumed::Refused);
-        assert!(!store.device_trusted(alice, "tv").await.unwrap());
+        assert!(
+            !store
+                .device_trusted(alice, &crate::store::test_helpers::key("tv"))
+                .await
+                .unwrap()
+        );
         assert!(listed(&store, "tv").await.is_empty());
     }
 
@@ -445,7 +464,7 @@ mod tests {
             .unwrap();
         let listed = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            store.trusted_profiles("tv", IDLE),
+            store.trusted_profiles(&crate::store::test_helpers::key("tv"), IDLE),
         )
         .await
         .expect("listing profiles waited for the writer")
@@ -457,26 +476,37 @@ mod tests {
     #[tokio::test]
     async fn a_lapsed_row_is_removed_when_the_device_lists_its_profiles() {
         let (store, alice) = alice_trusted_on_tv("trust-lapse-list").await;
-        store.age_trust(alice, "tv", IDLE + 1).await;
+        store
+            .age_trust(alice, &crate::store::test_helpers::key("tv"), IDLE + 1)
+            .await;
         assert!(listed(&store, "tv").await.is_empty());
-        assert!(!store.device_trusted(alice, "tv").await.unwrap());
+        assert!(
+            !store
+                .device_trusted(alice, &crate::store::test_helpers::key("tv"))
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]
     async fn using_the_session_keeps_trust_from_lapsing() {
         let (store, alice) = alice_trusted_on_tv("trust-used").await;
-        store.age_trust(alice, "tv", IDLE - 10).await;
+        store
+            .age_trust(alice, &crate::store::test_helpers::key("tv"), IDLE - 10)
+            .await;
         // As if the session was last used two minutes ago.
         sqlx::query("UPDATE sessions SET last_used_at = last_used_at - 120")
             .execute(&store.pool)
             .await
             .unwrap();
         store
-            .use_endpoint_session("alice-tv", "tv", 3600)
+            .use_endpoint_session("alice-tv", &crate::store::test_helpers::key("tv"), 3600)
             .await
             .unwrap()
             .unwrap();
-        store.age_trust(alice, "tv", 60).await;
+        store
+            .age_trust(alice, &crate::store::test_helpers::key("tv"), 60)
+            .await;
         assert_eq!(resume(&store, "r", alice, "tv").await, Resumed::Session);
     }
 
@@ -544,7 +574,10 @@ mod tests {
     #[tokio::test]
     async fn too_many_wrong_pins_end_that_device_s_trust() {
         let (store, alice) = alice_trusted_on_tv("trust-pins").await;
-        store.revoke_device_sessions(alice, "tv").await.unwrap();
+        store
+            .revoke_device_sessions(alice, &crate::store::test_helpers::key("tv"))
+            .await
+            .unwrap();
         assert_eq!(resume(&store, "r", alice, "tv").await, Resumed::Refused);
     }
 
@@ -556,7 +589,12 @@ mod tests {
             .await
             .unwrap();
         store.discard_unheld_session("unheld").await.unwrap();
-        assert!(store.device_trusted(alice, "tv").await.unwrap());
+        assert!(
+            store
+                .device_trusted(alice, &crate::store::test_helpers::key("tv"))
+                .await
+                .unwrap()
+        );
         assert_eq!(store.api_session("unheld").await.unwrap(), None);
     }
 
@@ -564,13 +602,13 @@ mod tests {
     async fn stopping_trust_revokes_the_user_s_sessions_on_that_device() {
         let (store, alice) = alice_trusted_on_tv("trust-off").await;
         let revoked = store
-            .set_device_trust(alice, "tv", false, false)
+            .set_device_trust(alice, &crate::store::test_helpers::key("tv"), false, false)
             .await
             .unwrap();
         assert_eq!(revoked, 1);
         assert_eq!(
             store
-                .use_endpoint_session("alice-tv", "tv", 60)
+                .use_endpoint_session("alice-tv", &crate::store::test_helpers::key("tv"), 60)
                 .await
                 .unwrap(),
             None
@@ -588,15 +626,19 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            store.set_device_trust(alice, "tv", true, false).await,
+            store
+                .set_device_trust(alice, &crate::store::test_helpers::key("tv"), true, false)
+                .await,
             Err(TrustError::NoSuchDevice)
         ));
         assert!(matches!(
-            store.set_device_trust(bob, "tv", false, true).await,
+            store
+                .set_device_trust(bob, &crate::store::test_helpers::key("tv"), false, true)
+                .await,
             Err(TrustError::AutoLoginUntrusted)
         ));
         store
-            .set_device_trust(bob, "tv", true, false)
+            .set_device_trust(bob, &crate::store::test_helpers::key("tv"), true, false)
             .await
             .unwrap();
         assert_eq!(listed(&store, "tv").await, ["bob"]);
@@ -611,12 +653,18 @@ mod tests {
             .await
             .unwrap();
         store.set_pin(alice, "pin", 4).await.unwrap();
-        store.set_pin_required(alice, "tv", true).await.unwrap();
         store
-            .set_device_trust(alice, "tv", true, true)
+            .set_pin_required(alice, &crate::store::test_helpers::key("tv"), true)
             .await
             .unwrap();
-        let profiles = store.trusted_profiles("tv", IDLE).await.unwrap();
+        store
+            .set_device_trust(alice, &crate::store::test_helpers::key("tv"), true, true)
+            .await
+            .unwrap();
+        let profiles = store
+            .trusted_profiles(&crate::store::test_helpers::key("tv"), IDLE)
+            .await
+            .unwrap();
         assert_eq!(
             profiles
                 .iter()
@@ -624,9 +672,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("alice", true, false)]
         );
-        store.set_device_trust(bob, "tv", true, true).await.unwrap();
+        store
+            .set_device_trust(bob, &crate::store::test_helpers::key("tv"), true, true)
+            .await
+            .unwrap();
         let auto: Vec<_> = store
-            .trusted_profiles("tv", IDLE)
+            .trusted_profiles(&crate::store::test_helpers::key("tv"), IDLE)
             .await
             .unwrap()
             .into_iter()
@@ -640,11 +691,17 @@ mod tests {
         let (store, alice) = alice_trusted_on_tv("trust-pin-on").await;
         store.set_pin(alice, "pin", 4).await.unwrap();
         store
-            .set_device_trust(alice, "tv", true, true)
+            .set_device_trust(alice, &crate::store::test_helpers::key("tv"), true, true)
             .await
             .unwrap();
-        store.set_pin_required(alice, "tv", true).await.unwrap();
-        let profile = &store.trusted_profiles("tv", IDLE).await.unwrap()[0];
+        store
+            .set_pin_required(alice, &crate::store::test_helpers::key("tv"), true)
+            .await
+            .unwrap();
+        let profile = &store
+            .trusted_profiles(&crate::store::test_helpers::key("tv"), IDLE)
+            .await
+            .unwrap()[0];
         assert!(!profile.auto_login);
         assert!(profile.pin_required);
     }
@@ -657,7 +714,7 @@ mod tests {
             .await
             .unwrap();
         store
-            .set_device_trust(alice, "tv", true, true)
+            .set_device_trust(alice, &crate::store::test_helpers::key("tv"), true, true)
             .await
             .unwrap();
         let mut devices: Vec<_> = store
@@ -668,10 +725,12 @@ mod tests {
             .map(|d| (d.endpoint_id, d.trusted, d.auto_login))
             .collect();
         devices.sort();
-        assert_eq!(
-            devices,
-            [("laptop".into(), false, false), ("tv".into(), true, true)]
-        );
+        let mut expected = [
+            (crate::store::test_helpers::key("laptop"), false, false),
+            (crate::store::test_helpers::key("tv"), true, true),
+        ];
+        expected.sort();
+        assert_eq!(devices, expected);
     }
 
     /// A password reset forgets the devices trusted from a password's
@@ -710,7 +769,11 @@ mod tests {
             Resumed::Session
         );
         let resumed = store
-            .use_endpoint_session("again-phone", "phone", 3600)
+            .use_endpoint_session(
+                "again-phone",
+                &crate::store::test_helpers::key("phone"),
+                3600,
+            )
             .await
             .unwrap()
             .unwrap();

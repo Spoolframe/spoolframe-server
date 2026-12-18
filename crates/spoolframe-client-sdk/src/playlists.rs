@@ -21,6 +21,8 @@
 
 pub mod view;
 
+use spoolframe_protocol::EndpointKey;
+use spoolframe_protocol::PlaylistId;
 use spoolframe_protocol::playlists::{
     EntryId, Kinds, PinNote, PlaySettings, PlaylistEdit, PlaylistEntry, PlaylistNext, PlaylistPage,
     PlaylistSummary, ShareCandidatePage, Visibility,
@@ -71,7 +73,7 @@ pub struct PlaylistUpdate {
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct PlaylistEvent {
     /// The server's key.
-    pub server: String,
+    pub server: EndpointKey,
     pub change: PlaylistChange,
 }
 
@@ -79,9 +81,9 @@ pub struct PlaylistEvent {
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum PlaylistChange {
     /// A playlist the user sees was made or changed.
-    Changed { id: String, revision: u64 },
+    Changed { id: PlaylistId, revision: u64 },
     /// A playlist the user saw is no longer theirs to see.
-    Gone { id: String },
+    Gone { id: PlaylistId },
     /// Their Pinned, or its notes, changed: list them again.
     PinsChanged,
 }
@@ -125,7 +127,7 @@ impl Session {
     /// `limit` (200), with the user's place and settings.
     pub async fn playlist(
         &self,
-        id: &str,
+        id: &PlaylistId,
         offset: u32,
         limit: u32,
     ) -> Result<PlaylistPage, SdkError> {
@@ -133,7 +135,7 @@ impl Session {
         let asked = id.to_owned();
         self.cached(
             crate::CatalogKey::Playlist {
-                id: id.into(),
+                id: id.clone(),
                 offset,
                 limit,
             },
@@ -154,7 +156,7 @@ impl Session {
     /// ([`crate::downloads::playlist_cache`]).
     async fn playlist_fresh(
         &self,
-        id: &str,
+        id: &PlaylistId,
         offset: u32,
         limit: u32,
     ) -> Result<PlaylistPage, SdkError> {
@@ -167,12 +169,12 @@ impl Session {
     /// A page read from the server, and nothing more.
     pub(crate) async fn playlist_raw(
         &self,
-        id: &str,
+        id: &PlaylistId,
         offset: u32,
         limit: u32,
     ) -> Result<PlaylistPage, SdkError> {
         let request = Request::GetPlaylist {
-            id: id.into(),
+            id: id.clone(),
             offset,
             limit,
         };
@@ -206,11 +208,11 @@ impl Session {
     /// [`SdkError::PlaylistReadOnly`].
     pub async fn update_playlist(
         &self,
-        id: &str,
+        id: &PlaylistId,
         update: PlaylistUpdate,
     ) -> Result<PlaylistSummary, SdkError> {
         let request = Request::UpdatePlaylist {
-            id: id.into(),
+            id: id.clone(),
             name: update.name,
             kinds: update.kinds,
             visibility: update.visibility,
@@ -227,12 +229,12 @@ impl Session {
     /// playlist; reload".
     pub async fn edit_playlist(
         &self,
-        id: &str,
+        id: &PlaylistId,
         revision: u64,
         edits: Vec<PlaylistEdit>,
     ) -> Result<PlaylistEdited, SdkError> {
         let request = Request::EditPlaylist {
-            id: id.into(),
+            id: id.clone(),
             revision,
             edits,
         };
@@ -252,10 +254,14 @@ impl Session {
     /// the limits [`SdkError::ImageTooLarge`], one the server cannot
     /// decode [`SdkError::ImageUnreadable`]. Every user who sees the
     /// playlist is told it changed.
-    pub async fn set_playlist_art(&self, id: &str, bytes: Vec<u8>) -> Result<ArtworkId, SdkError> {
+    pub async fn set_playlist_art(
+        &self,
+        id: &PlaylistId,
+        bytes: Vec<u8>,
+    ) -> Result<ArtworkId, SdkError> {
         let request = ResourceRequest::SetPlaylistArt {
             session: self.token.clone(),
-            id: id.into(),
+            id: id.clone(),
             length: bytes.len() as u64,
         };
         let (request, bytes) = (&request, &bytes);
@@ -281,16 +287,16 @@ impl Session {
     /// Take playlist `id`'s uploaded cover away: the playlist
     /// after, its `artwork` the mosaic again. Who may is as for
     /// [`Session::set_playlist_art`].
-    pub async fn remove_playlist_art(&self, id: &str) -> Result<PlaylistSummary, SdkError> {
-        let request = Request::RemovePlaylistArt { id: id.into() };
+    pub async fn remove_playlist_art(&self, id: &PlaylistId) -> Result<PlaylistSummary, SdkError> {
+        let request = Request::RemovePlaylistArt { id: id.clone() };
         match self.call(request).await? {
             Reply::PlaylistInfo(summary) => Ok(summary),
             other => Err(unexpected(other)),
         }
     }
 
-    pub async fn delete_playlist(&self, id: &str) -> Result<(), SdkError> {
-        let request = Request::DeletePlaylist { id: id.into() };
+    pub async fn delete_playlist(&self, id: &PlaylistId) -> Result<(), SdkError> {
+        let request = Request::DeletePlaylist { id: id.clone() };
         match self.call(request).await? {
             Reply::Done => Ok(()),
             other => Err(unexpected(other)),
@@ -299,9 +305,9 @@ impl Session {
 
     /// Pin a playlist at `position` in the user's Pinned (0 first), or
     /// move it there. Every device of theirs sees it.
-    pub async fn pin_playlist(&self, id: &str, position: u32) -> Result<(), SdkError> {
+    pub async fn pin_playlist(&self, id: &PlaylistId, position: u32) -> Result<(), SdkError> {
         let request = Request::PinPlaylist {
-            id: id.into(),
+            id: id.clone(),
             position,
         };
         match self.call(request).await? {
@@ -310,8 +316,8 @@ impl Session {
         }
     }
 
-    pub async fn unpin_playlist(&self, id: &str) -> Result<(), SdkError> {
-        let request = Request::UnpinPlaylist { id: id.into() };
+    pub async fn unpin_playlist(&self, id: &PlaylistId) -> Result<(), SdkError> {
+        let request = Request::UnpinPlaylist { id: id.clone() };
         match self.call(request).await? {
             Reply::Done => Ok(()),
             other => Err(unexpected(other)),
@@ -332,12 +338,12 @@ impl Session {
     /// and ask [`Session::next_in_playlist`] when it ends.
     pub async fn play_playlist(
         &self,
-        id: &str,
+        id: &PlaylistId,
         from: Option<EntryId>,
         settings: PlaySettings,
     ) -> Result<Option<PlaylistNext>, SdkError> {
         let request = Request::PlayPlaylist {
-            id: id.into(),
+            id: id.clone(),
             from,
             shuffle: settings.shuffle,
             repeat: settings.repeat,
@@ -350,11 +356,11 @@ impl Session {
     /// end, which starts the next play at the top.
     pub async fn next_in_playlist(
         &self,
-        id: &str,
+        id: &PlaylistId,
         after: EntryId,
     ) -> Result<Option<PlaylistNext>, SdkError> {
         let request = Request::NextInPlaylist {
-            id: id.into(),
+            id: id.clone(),
             after,
         };
         next_of(self.call(request).await?)
@@ -376,11 +382,11 @@ impl Session {
     /// `skip_watched` watched ones, are passed.
     pub async fn upcoming_in_playlist(
         &self,
-        id: &str,
+        id: &PlaylistId,
         limit: u32,
     ) -> Result<Vec<PlaylistEntry>, SdkError> {
         let request = Request::UpcomingInPlaylist {
-            id: id.into(),
+            id: id.clone(),
             limit,
         };
         match self.upcoming_call(request).await? {
@@ -395,11 +401,11 @@ impl Session {
     /// playlist's order from the place.
     pub async fn set_playlist_settings(
         &self,
-        id: &str,
+        id: &PlaylistId,
         settings: PlaySettings,
     ) -> Result<(), SdkError> {
         let request = Request::SetPlaylistSettings {
-            id: id.into(),
+            id: id.clone(),
             shuffle: settings.shuffle,
             repeat: settings.repeat,
             skip_watched: settings.skip_watched,
@@ -476,13 +482,13 @@ impl Session {
     /// playlist may ask ([`SdkError::PlaylistReadOnly`] otherwise).
     pub async fn share_candidates(
         &self,
-        id: &str,
+        id: &PlaylistId,
         query: &str,
         offset: u32,
         limit: u32,
     ) -> Result<ShareCandidatePage, SdkError> {
         let request = Request::ListShareCandidates {
-            id: id.into(),
+            id: id.clone(),
             query: query.into(),
             offset,
             limit,

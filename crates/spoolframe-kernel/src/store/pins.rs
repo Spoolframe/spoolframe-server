@@ -9,8 +9,7 @@ use super::{Store, StoreError};
 /// One of a user's devices: an endpoint they have signed in from.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct DeviceRecord {
-    /// Hex `EndpointId`.
-    pub endpoint_id: String,
+    pub endpoint_id: spoolframe_protocol_types::EndpointKey,
     /// What the client called itself.
     pub name: Option<String>,
     /// Its [`Platform`] by name; see [`DeviceRecord::platform`].
@@ -119,7 +118,7 @@ impl Store {
     pub async fn set_pin_required(
         &self,
         user: LocalUserId,
-        endpoint_id: &str,
+        endpoint_id: &spoolframe_protocol_types::EndpointKey,
         required: bool,
     ) -> Result<(), PinError> {
         let mut tx = self.begin_write().await?;
@@ -187,7 +186,7 @@ impl Store {
     pub async fn revoke_device_sessions(
         &self,
         user: LocalUserId,
-        endpoint_id: &str,
+        endpoint_id: &spoolframe_protocol_types::EndpointKey,
     ) -> Result<u64, StoreError> {
         let mut tx = self.begin_write().await?;
         let revoked = super::end_device(&mut tx, user, endpoint_id, self.now()).await?;
@@ -205,7 +204,7 @@ impl Store {
     pub async fn delete_device(
         &self,
         user: LocalUserId,
-        endpoint_id: &str,
+        endpoint_id: &spoolframe_protocol_types::EndpointKey,
     ) -> Result<u64, PinError> {
         let mut tx = self.begin_write().await?;
         if !super::user_has_device(&mut tx, user, endpoint_id).await? {
@@ -255,7 +254,7 @@ mod tests {
                     &format!("token-{n}"),
                     alice,
                     &SessionBinding::Endpoint {
-                        endpoint_id: (*endpoint).into(),
+                        endpoint_id: crate::store::test_helpers::key(endpoint),
                         device_name: Some(format!("device {n}")),
                         platform: Platform::Linux,
                     },
@@ -274,11 +273,16 @@ mod tests {
         let alice = alice_on(&store, &["tv", "desktop"]).await;
         // Required needs a PIN to ask for.
         assert!(matches!(
-            store.set_pin_required(alice, "tv", true).await,
+            store
+                .set_pin_required(alice, &crate::store::test_helpers::key("tv"), true)
+                .await,
             Err(PinError::NoPin)
         ));
         store.set_pin(alice, "pin-phc", 4).await.unwrap();
-        store.set_pin_required(alice, "tv", true).await.unwrap();
+        store
+            .set_pin_required(alice, &crate::store::test_helpers::key("tv"), true)
+            .await
+            .unwrap();
         let required: Vec<_> = store
             .user_devices(alice)
             .await
@@ -286,11 +290,13 @@ mod tests {
             .into_iter()
             .map(|d| (d.endpoint_id, d.pin_required))
             .collect();
-        assert!(required.contains(&("tv".into(), true)));
-        assert!(required.contains(&("desktop".into(), false)));
+        assert!(required.contains(&(crate::store::test_helpers::key("tv"), true)));
+        assert!(required.contains(&(crate::store::test_helpers::key("desktop"), false)));
         // Not a device of hers.
         assert!(matches!(
-            store.set_pin_required(alice, "elsewhere", true).await,
+            store
+                .set_pin_required(alice, &crate::store::test_helpers::key("elsewhere"), true)
+                .await,
             Err(PinError::NoSuchDevice)
         ));
 
@@ -338,7 +344,13 @@ mod tests {
     async fn too_many_wrong_pins_revoke_that_device_s_sessions_only() {
         let store = test_store("pin-revoke").await;
         let alice = alice_on(&store, &["tv", "desktop"]).await;
-        assert_eq!(store.revoke_device_sessions(alice, "tv").await.unwrap(), 1);
+        assert_eq!(
+            store
+                .revoke_device_sessions(alice, &crate::store::test_helpers::key("tv"))
+                .await
+                .unwrap(),
+            1
+        );
         let live: i64 =
             sqlx::query_scalar("SELECT count(*) FROM sessions WHERE revoked_at IS NULL")
                 .fetch_one(&store.pool)
@@ -347,8 +359,10 @@ mod tests {
         assert_eq!(live, 1);
     }
 
-    async fn count(store: &Store, query: &'static str) -> i64 {
+    /// What `query` counts of the device `endpoint` (its `?1`).
+    async fn count(store: &Store, query: &'static str, endpoint: &str) -> i64 {
         sqlx::query_scalar(query)
+            .bind(crate::store::test_helpers::key(endpoint))
             .fetch_one(&store.pool)
             .await
             .unwrap()
@@ -369,7 +383,7 @@ mod tests {
                 "bob-tv",
                 bob,
                 &SessionBinding::Endpoint {
-                    endpoint_id: "tv".into(),
+                    endpoint_id: crate::store::test_helpers::key("tv"),
                     device_name: Some("device 0".into()),
                     platform: Platform::Linux,
                 },
@@ -384,7 +398,7 @@ mod tests {
                 "token-old",
                 alice,
                 &SessionBinding::Endpoint {
-                    endpoint_id: "tv".into(),
+                    endpoint_id: crate::store::test_helpers::key("tv"),
                     device_name: None,
                     platform: Platform::Linux,
                 },
@@ -393,13 +407,16 @@ mod tests {
             )
             .await
             .unwrap();
-        store.revoke_device_sessions(alice, "tv").await.unwrap();
+        store
+            .revoke_device_sessions(alice, &crate::store::test_helpers::key("tv"))
+            .await
+            .unwrap();
         store
             .create_session(
                 "token-new",
                 alice,
                 &SessionBinding::Endpoint {
-                    endpoint_id: "tv".into(),
+                    endpoint_id: crate::store::test_helpers::key("tv"),
                     device_name: None,
                     platform: Platform::Linux,
                 },
@@ -410,16 +427,25 @@ mod tests {
             .unwrap();
         for user in [alice, bob] {
             store.set_pin(user, "pin-phc", 4).await.unwrap();
-            store.set_pin_required(user, "tv", true).await.unwrap();
             store
-                .set_device_trust(user, "tv", true, false)
+                .set_pin_required(user, &crate::store::test_helpers::key("tv"), true)
+                .await
+                .unwrap();
+            store
+                .set_device_trust(user, &crate::store::test_helpers::key("tv"), true, false)
                 .await
                 .unwrap();
         }
         let mut ended = store.sessions_ended();
         ended.borrow_and_update();
 
-        assert_eq!(store.delete_device(alice, "tv").await.unwrap(), 3);
+        assert_eq!(
+            store
+                .delete_device(alice, &crate::store::test_helpers::key("tv"))
+                .await
+                .unwrap(),
+            3
+        );
 
         let hers: Vec<_> = store
             .user_devices(alice)
@@ -428,12 +454,13 @@ mod tests {
             .into_iter()
             .map(|d| d.endpoint_id)
             .collect();
-        assert_eq!(hers, ["desktop"]);
+        assert_eq!(hers, [crate::store::test_helpers::key("desktop")]);
         assert!(ended.has_changed().unwrap(), "the connections are checked");
         assert_eq!(
             count(
                 &store,
-                "SELECT count(*) FROM sessions WHERE endpoint_id = 'tv'"
+                "SELECT count(*) FROM sessions WHERE endpoint_id = ?1",
+                "tv"
             )
             .await,
             1
@@ -441,7 +468,8 @@ mod tests {
         assert_eq!(
             count(
                 &store,
-                "SELECT count(*) FROM trusted_endpoints WHERE endpoint_id = 'tv'"
+                "SELECT count(*) FROM trusted_endpoints WHERE endpoint_id = ?1",
+                "tv"
             )
             .await,
             1
@@ -449,7 +477,8 @@ mod tests {
         assert_eq!(
             count(
                 &store,
-                "SELECT count(*) FROM pin_required WHERE endpoint_id = 'tv'"
+                "SELECT count(*) FROM pin_required WHERE endpoint_id = ?1",
+                "tv"
             )
             .await,
             1
@@ -459,11 +488,18 @@ mod tests {
             his.len() == 1 && his[0].trusted && his[0].pin_required,
             "{his:?}"
         );
-        assert!(store.endpoint_signed_in("tv").await.unwrap());
+        assert!(
+            store
+                .endpoint_signed_in(&crate::store::test_helpers::key("tv"))
+                .await
+                .unwrap()
+        );
         // Gone, it is no longer hers to delete; nor is one she never used.
         for endpoint in ["tv", "elsewhere"] {
             assert!(matches!(
-                store.delete_device(alice, endpoint).await,
+                store
+                    .delete_device(alice, &crate::store::test_helpers::key(endpoint))
+                    .await,
                 Err(PinError::NoSuchDevice)
             ));
         }

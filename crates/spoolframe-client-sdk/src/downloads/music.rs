@@ -35,6 +35,7 @@
 //! a track of it is here: [`Downloads::offline_music`] shows the album's
 //! songs not on the device beside those that are.
 
+use spoolframe_protocol::UserId;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
@@ -159,7 +160,7 @@ pub enum MusicTarget {
     /// A playlist, in sync: tracks added come down, tracks
     /// removed go unless another download holds them.
     Playlist {
-        id: String,
+        id: spoolframe_protocol::PlaylistId,
     },
     /// The user's Liked, in sync as a playlist.
     Liked,
@@ -175,19 +176,21 @@ impl MusicTarget {
             "download" => Some(Self::Track { id: track.clone() }),
             "album" => media().map(|id| Self::Album { id }),
             "artist" => media().map(|id| Self::Artist { id }),
-            "playlist" => hold.id.clone().map(|id| Self::Playlist { id }),
+            "playlist" => hold.id.clone().map(|id| Self::Playlist {
+                id: spoolframe_protocol::PlaylistId::from(id),
+            }),
             "liked" => Some(Self::Liked),
             _ => None,
         }
     }
 
     /// The hold its tracks get.
-    pub(super) fn hold(&self, user_id: &str) -> Hold {
+    pub(super) fn hold(&self, user_id: &UserId) -> Hold {
         let (by, id) = match self {
             Self::Track { .. } => return Hold::download(user_id),
             Self::Album { id } => ("album", Some(id.to_string())),
             Self::Artist { id } => ("artist", Some(id.to_string())),
-            Self::Playlist { id } => ("playlist", Some(id.clone())),
+            Self::Playlist { id } => ("playlist", Some(id.to_string())),
             Self::Liked => ("liked", None),
         };
         Hold {
@@ -234,8 +237,8 @@ fn expect_kind(id: &MediaId, kind: MediaKind) -> Result<(), SdkError> {
 pub struct MusicDownload {
     /// Its key here: what [`Downloads::remove_music`] takes.
     pub key: String,
-    pub server: String,
-    pub user_id: String,
+    pub server: spoolframe_protocol::EndpointKey,
+    pub user_id: UserId,
     pub target: MusicTarget,
     /// The track's or album's title, the artist's or playlist's name, or
     /// "Liked".
@@ -590,8 +593,8 @@ impl Downloads {
         let quality = shared.settings().music_quality;
         let mut parents = Parents::default();
         let (name, tracks) = listed(session, &target, &mut parents).await?;
-        let key = music_key(&server, &user_id, &target);
-        let path = store.music_path(&server, &user_id);
+        let key = music_key(&server.to_string(), &user_id, &target);
+        let path = store.music_path(&server.to_string(), &user_id);
         let ids: Vec<MediaId> = tracks.iter().map(|(id, _)| id.clone()).collect();
         let started = target.clone();
         let (stored, dropped) = shared
@@ -631,7 +634,7 @@ impl Downloads {
             .map_err(disk)?;
         let hold = target.hold(&user_id);
         let source = stored.quality.source();
-        self.release_tracks(&server, &source, &dropped, &hold)
+        self.release_tracks(&server.to_string(), &source, &dropped, &hold)
             .await?;
         for (place, (id, item)) in (0..).zip(tracks) {
             if let Err(e) = hold_track(
@@ -651,7 +654,7 @@ impl Downloads {
         }
         // The download stands without them: only the songs not here go
         // unshown.
-        if let Err(e) = record_albums(shared, &server, &user_id, parents.albums).await {
+        if let Err(e) = record_albums(shared, &server.to_string(), &user_id, parents.albums).await {
             tracing::warn!(error = %e, "the tracklists of a music download's albums not kept");
         }
         shared.wake.notify_one();
@@ -695,7 +698,7 @@ impl Downloads {
             return Err(SdkError::NotFound(format!("music download {key}")));
         };
         {
-            let path = store.music_path(&server, &user_id);
+            let path = store.music_path(&server.to_string(), &user_id);
             let key = key.to_owned();
             shared
                 .writing(move || {
@@ -708,7 +711,7 @@ impl Downloads {
         }
         let source = stored.quality.source();
         self.release_tracks(
-            &server,
+            &server.to_string(),
             &source,
             &stored.tracks,
             &stored.target.hold(&user_id),
@@ -766,17 +769,17 @@ impl Downloads {
             let Some((server, user_id, stored)) = find_music(&store, &key) else {
                 return Err(SdkError::NotFound(format!("music download {key}")));
             };
-            if active.is_some_and(|active| active != (server.clone(), user_id.clone())) {
+            if active.is_some_and(|active| active != (server, user_id.clone())) {
                 return Err(SdkError::NotFound(format!("music download {key}")));
             }
             let source = stored.quality.source();
             let tracks = stored
                 .tracks
                 .iter()
-                .map(|id| track_key(&server, id, &source))
+                .map(|id| track_key(&server.to_string(), id, &source))
                 .filter(|track| {
                     store
-                        .find_track(&server, track)
+                        .find_track(&server.to_string(), track)
                         .is_some_and(|m| which(&m.phase))
                 })
                 .collect();
@@ -826,12 +829,12 @@ impl Downloads {
         for (server, user_id) in store.users_with(store::MUSIC_FILE) {
             if active
                 .as_ref()
-                .is_some_and(|a| *a != (server.clone(), user_id.clone()))
+                .is_some_and(|a| *a != (server, user_id.clone()))
                 || shared.locks.is_locked(&server, &user_id)
             {
                 continue;
             }
-            let state: MusicState = read_json(&store.music_path(&server, &user_id));
+            let state: MusicState = read_json(&store.music_path(&server.to_string(), &user_id));
             for stored in &state.downloads {
                 all.push(shared.music_view(store, &server, &user_id, stored));
             }
@@ -859,7 +862,11 @@ impl Downloads {
     /// from what is on this device: artists, their albums and tracks, and
     /// the playlists and Liked downloaded. Each track is marked a
     /// download or kept. Needs no server.
-    pub fn offline_music(&self, server: &str, user_id: &str) -> OfflineMusic {
+    pub fn offline_music(
+        &self,
+        server: &spoolframe_protocol::EndpointKey,
+        user_id: &UserId,
+    ) -> OfflineMusic {
         self.shared().offline_music(server, user_id)
     }
 
@@ -964,7 +971,9 @@ impl Downloads {
             source,
         };
         shared
-            .pending(store, &m.server, &user_id, |p| p.plays.push(play))
+            .pending(store, &m.server.to_string(), &user_id, |p| {
+                p.plays.push(play)
+            })
             .await
     }
 
@@ -984,7 +993,7 @@ impl Downloads {
             at: now(),
         };
         shared
-            .pending(store, &m.server, &shared.acting(&m), |p| {
+            .pending(store, &m.server.to_string(), &shared.acting(&m), |p| {
                 p.liked.retain(|l| l.track != like.track);
                 p.liked.push(like);
             })
@@ -1077,7 +1086,7 @@ async fn changes(
     for f in followed {
         match f {
             Followed::Artist { id } => artists.push(id.clone()),
-            Followed::Playlist { id } => playlists.push(id.clone()),
+            Followed::Playlist { id } => playlists.push(id.to_string()),
             Followed::Liked => liked = true,
             _ => {}
         }
@@ -1151,10 +1160,10 @@ async fn hold_track(
     let store = shared.store()?;
     let server = session.server();
     let user = session.user().clone();
-    let key = track_key(&server, id, source);
+    let key = track_key(&server.to_string(), id, source);
     let there = {
-        let (store, server, key) = (store.clone(), server.clone(), key.clone());
-        on_disk(move || store.find_track(&server, &key).is_some()).await?
+        let (store, server, key) = (store.clone(), server, key.clone());
+        on_disk(move || store.find_track(&server.to_string(), &key).is_some()).await?
     };
     if there {
         shared
@@ -1197,7 +1206,7 @@ async fn hold_track(
         .writing(move || {
             let store = on_disk_store;
             // Made meanwhile by another download: held by both.
-            if let Some(mut there) = store.find_track(&m.server, &m.key) {
+            if let Some(mut there) = store.find_track(&m.server.to_string(), &m.key) {
                 there.add_hold(&hold);
                 store.write(&there).map(|()| there)
             } else {
@@ -1226,22 +1235,22 @@ pub(super) fn track_key(server: &str, id: &MediaId, source: &DownloadSource) -> 
 }
 
 /// The key of a music download: one per server, user and target.
-fn music_key(server: &str, user_id: &str, target: &MusicTarget) -> String {
+fn music_key(server: &str, user_id: &UserId, target: &MusicTarget) -> String {
     store::key_hash(&[
         "music:1",
         server,
-        user_id,
+        user_id.as_str(),
         &serde_json::to_string(target).expect("a target serializes"),
     ])
 }
 
 /// A music download found ([`find_music`]): its server, its user, and it.
-type FoundMusic = (String, String, StoredMusic);
+type FoundMusic = (spoolframe_protocol::EndpointKey, UserId, StoredMusic);
 
 /// Music download `key`, whoever's it is.
 fn find_music(store: &Store, key: &str) -> Option<FoundMusic> {
     for (server, user_id) in store.users_with(store::MUSIC_FILE) {
-        let state: MusicState = read_json(&store.music_path(&server, &user_id));
+        let state: MusicState = read_json(&store.music_path(&server.to_string(), &user_id));
         if let Some(stored) = state.downloads.into_iter().find(|d| d.key == key) {
             return Some((server, user_id, stored));
         }
@@ -1302,7 +1311,7 @@ pub(super) async fn evict(shared: &Shared, keeping: Option<&str>) -> Result<(), 
         // written on the blocking pool.
         let removed = {
             // Taken on by a profile meanwhile, it is named for them.
-            let names = shared.names_on(&m.server);
+            let names = shared.names_on(&m.server.to_string());
             let on_disk = store.clone();
             // The manifests' lock goes with the work: a caller cut off
             // meanwhile does not let a download add a hold before it is
@@ -1349,16 +1358,16 @@ impl Shared {
         // Whether `user_id`'s downloads are for the profile shown now:
         // asked before the read, and again before each event, as the
         // profile may be switched or locked while the disk is read.
-        let visible = |user_id: &str| {
+        let visible = |user_id: &UserId| {
             let active = self.locks.active();
             !(active
                 .as_ref()
-                .is_some_and(|a| *a != (m.server.clone(), user_id.to_owned()))
+                .is_some_and(|a| *a != (m.server, user_id.to_owned()))
                 || self.locks.is_locked(&m.server, user_id))
         };
         let mut wanted = Vec::new();
         for hold in &m.holds {
-            let Some(user_id) = hold.user.as_deref() else {
+            let Some(user_id) = hold.user.as_ref() else {
                 continue;
             };
             if !visible(user_id) {
@@ -1367,19 +1376,19 @@ impl Shared {
             let Some(target) = MusicTarget::of_hold(hold, m.item.id()) else {
                 continue;
             };
-            let key = music_key(&m.server, user_id, &target);
+            let key = music_key(&m.server.to_string(), user_id, &target);
             wanted.push((user_id.to_owned(), key));
         }
         if wanted.is_empty() {
             return;
         }
-        let (store, server) = (store.clone(), m.server.clone());
+        let (store, server) = (store.clone(), m.server);
         let read = on_disk(move || {
             let mut found = Vec::new();
             for (user_id, key) in wanted {
-                let state: MusicState = read_json(&store.music_path(&server, &user_id));
+                let state: MusicState = read_json(&store.music_path(&server.to_string(), &user_id));
                 if let Some(stored) = state.downloads.into_iter().find(|d| d.key == key) {
-                    let tracks = music_tracks(&store, &server, &stored);
+                    let tracks = music_tracks(&store, &server.to_string(), &stored);
                     found.push((user_id, stored, tracks));
                 }
             }
@@ -1407,15 +1416,15 @@ impl Shared {
     fn music_view(
         &self,
         store: &Store,
-        server: &str,
-        user_id: &str,
+        server: &spoolframe_protocol::EndpointKey,
+        user_id: &UserId,
         stored: &StoredMusic,
     ) -> MusicDownload {
         self.music_view_of(
             server,
             user_id,
             stored,
-            &music_tracks(store, server, stored),
+            &music_tracks(store, &server.to_string(), stored),
         )
     }
 
@@ -1423,13 +1432,13 @@ impl Shared {
     async fn music_view_now(
         &self,
         store: &Store,
-        server: &str,
-        user_id: &str,
+        server: &spoolframe_protocol::EndpointKey,
+        user_id: &UserId,
         stored: &StoredMusic,
     ) -> Result<MusicDownload, SdkError> {
         let tracks = {
             let (store, server, stored) = (store.clone(), server.to_owned(), stored.clone());
-            on_disk(move || music_tracks(&store, &server, &stored)).await?
+            on_disk(move || music_tracks(&store, &server.to_string(), &stored)).await?
         };
         Ok(self.music_view_of(server, user_id, stored, &tracks))
     }
@@ -1438,8 +1447,8 @@ impl Shared {
     /// tracks here ([`music_tracks`]).
     fn music_view_of(
         &self,
-        server: &str,
-        user_id: &str,
+        server: &spoolframe_protocol::EndpointKey,
+        user_id: &UserId,
         stored: &StoredMusic,
         tracks: &[Manifest],
     ) -> MusicDownload {
@@ -1462,7 +1471,7 @@ impl Shared {
         let total = stored.tracks.len() as u32;
         MusicDownload {
             key: stored.key.clone(),
-            server: server.to_owned(),
+            server: *server,
             user_id: user_id.to_owned(),
             target: stored.target.clone(),
             name: stored.name.clone(),
@@ -1478,7 +1487,11 @@ impl Shared {
     }
 
     /// [`Downloads::offline_music`].
-    pub(super) fn offline_music(&self, server: &str, user_id: &str) -> OfflineMusic {
+    pub(super) fn offline_music(
+        &self,
+        server: &spoolframe_protocol::EndpointKey,
+        user_id: &UserId,
+    ) -> OfflineMusic {
         self.music_of(server, user_id, None, true)
     }
 
@@ -1488,8 +1501,8 @@ impl Shared {
     /// artists and albums.
     pub(super) fn offline_playlists_of(
         &self,
-        server: &str,
-        user_id: &str,
+        server: &spoolframe_protocol::EndpointKey,
+        user_id: &UserId,
         only: Vec<String>,
     ) -> Vec<OfflinePlaylist> {
         self.music_of(server, user_id, Some(only), false).playlists
@@ -1500,8 +1513,8 @@ impl Shared {
     /// and albums.
     fn music_of(
         &self,
-        server: &str,
-        user_id: &str,
+        server: &spoolframe_protocol::EndpointKey,
+        user_id: &UserId,
         only: Option<Vec<String>>,
         artists: bool,
     ) -> OfflineMusic {
@@ -1516,7 +1529,7 @@ impl Shared {
         // What holds each track, over all its entries (one per quality).
         let mut held_by: HashMap<MediaId, Vec<MusicTarget>> = HashMap::new();
         for m in store.scan() {
-            if m.kind != EntryKind::Track || m.server != server || !m.is_for(user_id) {
+            if m.kind != EntryKind::Track || m.server != *server || !m.is_for(user_id) {
                 continue;
             }
             let Some(track) = self.offline_track(&m) else {
@@ -1532,15 +1545,17 @@ impl Shared {
                 by_track.insert(id, (m, track));
             }
         }
-        let pending = pending_likes(&read_json(&store.offline_plays_path(server, user_id)));
+        let pending = pending_likes(&read_json(
+            &store.offline_plays_path(&server.to_string(), user_id),
+        ));
         let ids: HashSet<MediaId> = by_track.keys().cloned().collect();
-        let view = self.playlists_view(server, user_id, ids, only);
+        let view = self.playlists_view(&server.to_string(), user_id, ids, only);
         let hearts = &view.hearts;
         for (id, (_, track)) in &mut by_track {
             track.held_by = held_by.remove(id).unwrap_or_default();
             track.liked = heart(&pending, hearts, id, &track.held_by);
         }
-        let state: MusicState = read_json(&store.music_path(server, user_id));
+        let state: MusicState = read_json(&store.music_path(&server.to_string(), user_id));
         let mut artists: HashMap<MediaId, OfflineArtist> = HashMap::new();
         for (m, track) in by_track.values().filter(|_| with_artists) {
             let Item::Track(t) = &m.item else {
@@ -1638,7 +1653,7 @@ impl Shared {
         &self,
         store: &Store,
         server: &str,
-        user_id: &str,
+        user_id: &UserId,
         change: impl FnOnce(&mut PendingPlays) + Send + 'static,
     ) -> Result<(), SdkError> {
         let path = store.offline_plays_path(server, user_id);
@@ -1713,7 +1728,7 @@ impl Shared {
     pub(super) fn playlists_view(
         &self,
         server: &str,
-        user_id: &str,
+        user_id: &UserId,
         here: HashSet<MediaId>,
         only: Option<Vec<String>>,
     ) -> PlaylistsView {
@@ -1731,7 +1746,7 @@ impl Shared {
                 for kept in local_db::playlists(conn, only.as_deref())? {
                     let id = kept.summary.id.clone();
                     let (inline, liked): (Vec<Item>, Vec<Option<bool>>) =
-                        local_db::entries(conn, &id, 0, playlist_cache::INLINE_ENTRIES)?
+                        local_db::entries(conn, id.as_str(), 0, playlist_cache::INLINE_ENTRIES)?
                             .into_iter()
                             .unzip();
                     for (item, liked) in inline.iter().zip(liked) {
@@ -1749,7 +1764,7 @@ impl Shared {
                         .map(|(_, file)| art.join(file))
                         .filter(|p| p.exists());
                     playlists.push(PlaylistData {
-                        here: local_db::entries_here(conn, &id)?,
+                        here: local_db::entries_here(conn, id.as_str())?,
                         kept,
                         inline,
                         cover,
@@ -1761,7 +1776,9 @@ impl Shared {
                         .filter(|(id, _)| !only.contains(id))
                         .map(|(id, liked)| match liked {
                             true => MusicTarget::Liked,
-                            false => MusicTarget::Playlist { id },
+                            false => MusicTarget::Playlist {
+                                id: spoolframe_protocol::PlaylistId::from(id),
+                            },
                         })
                         .collect(),
                     None => Vec::new(),
@@ -1783,8 +1800,8 @@ impl Shared {
     /// [`Downloads::offline_playlist_entries`].
     pub(super) fn playlist_entries(
         &self,
-        server: &str,
-        user_id: &str,
+        server: &spoolframe_protocol::EndpointKey,
+        user_id: &UserId,
         playlist: &str,
         offset: u32,
         limit: u32,
@@ -1798,7 +1815,7 @@ impl Shared {
         let (s, u, p) = (server.to_owned(), user_id.to_owned(), playlist.to_owned());
         let page = dbs
             .call(move |local: &mut local_db::Local| {
-                let conn = local.db(&s, &u)?;
+                let conn = local.db(&s.to_string(), &u)?;
                 let entries = local_db::entries(conn, &p, offset, limit).ok()?;
                 let hearts: HashMap<MediaId, bool> = entries
                     .iter()
@@ -1811,7 +1828,9 @@ impl Shared {
         let Some((items, hearts)) = page else {
             return Vec::new();
         };
-        let pending = pending_likes(&read_json(&store.offline_plays_path(server, user_id)));
+        let pending = pending_likes(&read_json(
+            &store.offline_plays_path(&server.to_string(), user_id),
+        ));
         items
             .into_iter()
             .map(|item| {
@@ -1820,7 +1839,7 @@ impl Shared {
                 let mut held_by = Vec::new();
                 let track = matches!(item, Item::Track(_))
                     .then(|| {
-                        track_entries(store, server, item.id())
+                        track_entries(store, &server.to_string(), item.id())
                             .into_iter()
                             .filter(|m| m.is_for(user_id))
                             .filter_map(|m| {
@@ -1874,13 +1893,9 @@ fn pending_likes(pending: &PendingPlays) -> HashMap<MediaId, bool> {
 }
 
 /// Add the user's downloads holding entry `m` to `targets`, once each.
-fn add_holds(targets: &mut Vec<MusicTarget>, m: &Manifest, user_id: &str) {
+fn add_holds(targets: &mut Vec<MusicTarget>, m: &Manifest, user_id: &UserId) {
     let id = m.item.id();
-    for hold in m
-        .holds
-        .iter()
-        .filter(|h| h.user.as_deref() == Some(user_id))
-    {
+    for hold in m.holds.iter().filter(|h| h.user.as_ref() == Some(user_id)) {
         if let Some(target) = MusicTarget::of_hold(hold, id)
             && !targets.contains(&target)
         {
@@ -1906,8 +1921,8 @@ impl Downloads {
     /// locked profile.
     pub fn offline_playlist_entries(
         &self,
-        server: &str,
-        user_id: &str,
+        server: &spoolframe_protocol::EndpointKey,
+        user_id: &UserId,
         playlist: &str,
         offset: u32,
         limit: u32,
@@ -1935,7 +1950,7 @@ fn offline_playlists(
     let target_of = |summary: &PlaylistSummary| match summary.builtin {
         Some(Builtin::Liked) => MusicTarget::Liked,
         _ => MusicTarget::Playlist {
-            id: summary.id.clone(),
+            id: spoolframe_protocol::PlaylistId::from(summary.id.to_string()),
         },
     };
     let entry = |item: &Item| {
@@ -2028,7 +2043,7 @@ fn offline_playlists(
 
 /// The servers and users with music state or plays to send: synced at
 /// the manager's start.
-pub(super) fn users_to_sync(store: &Store) -> Vec<(String, String)> {
+pub(super) fn users_to_sync(store: &Store) -> Vec<(spoolframe_protocol::EndpointKey, UserId)> {
     let mut users = store.users_with(store::MUSIC_FILE);
     users.extend(store.users_with(store::OFFLINE_PLAYS_FILE));
     users.sort();
@@ -2037,12 +2052,13 @@ pub(super) fn users_to_sync(store: &Store) -> Vec<(String, String)> {
 }
 
 /// The servers and users with plays or likes here not sent yet.
-pub(super) fn plays_to_send(store: &Store) -> Vec<(String, String)> {
+pub(super) fn plays_to_send(store: &Store) -> Vec<(spoolframe_protocol::EndpointKey, UserId)> {
     store
         .users_with(store::OFFLINE_PLAYS_FILE)
         .into_iter()
         .filter(|(server, user_id)| {
-            let pending: PendingPlays = read_json(&store.offline_plays_path(server, user_id));
+            let pending: PendingPlays =
+                read_json(&store.offline_plays_path(&server.to_string(), user_id));
             !pending.plays.is_empty() || !pending.liked.is_empty()
         })
         .collect()
@@ -2050,12 +2066,12 @@ pub(super) fn plays_to_send(store: &Store) -> Vec<(String, String)> {
 
 /// The servers and users with an artist, a playlist or Liked downloaded:
 /// followed, so brought up to date now and then.
-pub(super) fn following(store: &Store) -> Vec<(String, String)> {
+pub(super) fn following(store: &Store) -> Vec<(spoolframe_protocol::EndpointKey, UserId)> {
     store
         .users_with(store::MUSIC_FILE)
         .into_iter()
         .filter(|(server, user_id)| {
-            let state: MusicState = read_json(&store.music_path(server, user_id));
+            let state: MusicState = read_json(&store.music_path(&server.to_string(), user_id));
             state
                 .downloads
                 .iter()
@@ -2083,7 +2099,7 @@ async fn send_plays(shared: &Shared, session: &Session) -> Result<MusicSynced, S
     let store = shared.store()?;
     let server = session.server();
     let user_id = session.user().user_id.clone();
-    let path = store.offline_plays_path(&server, &user_id);
+    let path = store.offline_plays_path(&server.to_string(), &user_id);
     let pending: PendingPlays = on_disk(move || read_json(&path)).await?;
     let likes = pending.liked.clone();
     let mut synced = MusicSynced::default();
@@ -2135,7 +2151,7 @@ async fn send_plays(shared: &Shared, session: &Session) -> Result<MusicSynced, S
     }
     if !sent_plays.is_empty() || !sent_likes.is_empty() {
         shared
-            .pending(store, &server, &user_id, move |p| {
+            .pending(store, &server.to_string(), &user_id, move |p| {
                 p.plays
                     .retain(|play| !sent_plays.contains(&(play.track.clone(), play.at)));
                 p.liked
@@ -2161,8 +2177,8 @@ async fn refresh(
     let user_id = session.user().user_id.clone();
     // What an earlier refresh failed to let go of first, whatever the
     // server says changed now.
-    release_dropped(shared, session, &server, &user_id).await?;
-    let path = store.music_path(&server, &user_id);
+    release_dropped(shared, session, &server.to_string(), &user_id).await?;
+    let path = store.music_path(&server.to_string(), &user_id);
     let state: MusicState = {
         let path = path.clone();
         on_disk(move || read_json(&path)).await?
@@ -2212,8 +2228,8 @@ async fn refresh(
         }
     }
     let here = {
-        let (store, server, user_id) = (store.clone(), server.clone(), user_id.clone());
-        on_disk(move || albums_here(&store, &server, &user_id)).await?
+        let (store, server, user_id) = (store.clone(), server, user_id.clone());
+        on_disk(move || albums_here(&store, &server.to_string(), &user_id)).await?
     };
     let albums = parents.albums;
     shared
@@ -2232,7 +2248,7 @@ async fn refresh(
 async fn record_albums(
     shared: &Shared,
     server: &str,
-    user_id: &str,
+    user_id: &UserId,
     read: HashMap<MediaId, Vec<Item>>,
 ) -> Result<(), SdkError> {
     if read.is_empty() {
@@ -2255,11 +2271,13 @@ async fn record_albums(
 }
 
 /// The albums of the tracks `server`'s `user_id` has here.
-fn albums_here(store: &Store, server: &str, user_id: &str) -> HashSet<MediaId> {
+fn albums_here(store: &Store, server: &str, user_id: &UserId) -> HashSet<MediaId> {
     store
         .scan()
         .into_iter()
-        .filter(|m| m.kind == EntryKind::Track && m.server == server && m.is_for(user_id))
+        .filter(|m| {
+            m.kind == EntryKind::Track && m.server.to_string() == server && m.is_for(user_id)
+        })
         .filter_map(|m| match m.item {
             Item::Track(t) => Some(t.album_id),
             _ => None,
@@ -2280,7 +2298,7 @@ fn keep_albums(state: &mut MusicState, read: HashMap<MediaId, Vec<Item>>, here: 
 }
 
 /// A user on a server.
-type ServerUser = (EndpointId, String);
+type ServerUser = (EndpointId, UserId);
 
 /// Which followed downloads to ask about: `None`, every one.
 type Asked = Option<Vec<Followed>>;
@@ -2330,7 +2348,7 @@ impl Shared {
         if self.store.is_none() {
             return;
         }
-        let users: Vec<String> = self
+        let users: Vec<UserId> = self
             .sessions
             .lock()
             .keys()
@@ -2350,10 +2368,11 @@ impl Shared {
                     .iter()
                     .any(|d| d.target.followed().as_ref() == Some(&followed))
                 {
-                    shared
-                        .follow_due
-                        .lock()
-                        .mark((server, user), Some(followed.clone()), at);
+                    shared.follow_due.lock().mark(
+                        (server, user.clone()),
+                        Some(followed.clone()),
+                        at,
+                    );
                     shared.follow_wake.notify_one();
                 }
             }
@@ -2451,7 +2470,7 @@ async fn follow(
     // download listing a track already gone. The gone ones are recorded
     // in the same write, so a letting go that fails is tried again.
     {
-        let path = store.music_path(&server, &user_id);
+        let path = store.music_path(&server.to_string(), &user_id);
         let download = stored.key.clone();
         shared
             .writing(move || {
@@ -2472,7 +2491,7 @@ async fn follow(
             .await?
             .map_err(disk)?;
     }
-    release_dropped(shared, session, &server, &user_id).await?;
+    release_dropped(shared, session, &server.to_string(), &user_id).await?;
     shared.wake.notify_one();
     Ok(())
 }
@@ -2484,7 +2503,7 @@ async fn release_dropped(
     shared: &Shared,
     session: &Session,
     server: &str,
-    user_id: &str,
+    user_id: &UserId,
 ) -> Result<(), SdkError> {
     let store = shared.store()?;
     let path = store.music_path(server, user_id);
@@ -2589,7 +2608,7 @@ mod tests {
         let mut m = Store::manifest(
             EntryKind::Track,
             format!("{key:0>4}"),
-            "server".into(),
+            crate::test_fixtures::key_of("server"),
             "user".into(),
             "alice".into(),
             track(key),
@@ -2645,7 +2664,13 @@ mod tests {
         let (shared, store) = shared("evict", 150);
         entry(&store, "1", Hold::listening(), 100, 10);
         entry(&store, "2", Hold::listening(), 100, 20);
-        entry(&store, "3", Hold::download("user"), 1000, 1);
+        entry(
+            &store,
+            "3",
+            Hold::download(&spoolframe_protocol::UserId::from("user")),
+            1000,
+            1,
+        );
         evict(&shared, None).await.unwrap();
         assert_eq!(keys(&store), ["0002", "0003"]);
     }
@@ -2662,12 +2687,16 @@ mod tests {
         let writing = shared.manifests.lock().await;
         let mut trimming = std::pin::pin!(evict(&shared, None));
         assert!((&mut trimming).now_or_never().is_none());
-        taken.add_hold(&Hold::download("user"));
+        taken.add_hold(&Hold::download(&spoolframe_protocol::UserId::from("user")));
         store.write(&taken).unwrap();
         drop(writing);
         trimming.await.unwrap();
         let left = store.find(&taken.key);
-        assert!(left.as_ref().is_some_and(|m| m.held_by("user")), "{left:?}");
+        assert!(
+            left.as_ref()
+                .is_some_and(|m| m.held_by(&spoolframe_protocol::UserId::from("user"))),
+            "{left:?}"
+        );
     }
 
     /// The track just kept goes after every other, and only when it alone
@@ -2700,7 +2729,7 @@ mod tests {
             MusicTarget::Album {
                 id: MediaId::new(Namespace::Plex, MediaKind::Album, "31").unwrap(),
             }
-            .hold("user"),
+            .hold(&spoolframe_protocol::UserId::from("user")),
         );
         store.write(&m).unwrap();
         evict(&shared, None).await.unwrap();
@@ -2714,9 +2743,15 @@ mod tests {
         let (shared, store) = shared("played", 1);
         let id = MediaId::new(Namespace::Plex, MediaKind::Track, "7").unwrap();
         let put = |key: String, server: &str, done: bool| {
-            let mut m = entry(&store, "7", Hold::download("user"), 10, 1);
+            let mut m = entry(
+                &store,
+                "7",
+                Hold::download(&spoolframe_protocol::UserId::from("user")),
+                10,
+                1,
+            );
             store.remove(&m).unwrap();
-            (m.key, m.server) = (key, server.into());
+            (m.key, m.server) = (key, server.parse().unwrap());
             if !done {
                 m.phase = super::super::DownloadPhase::Paused;
             }
@@ -2724,13 +2759,24 @@ mod tests {
             m.key
         };
         let aac = put(
-            track_key("server", &id, &DownloadSource::Aac256),
-            "server",
+            track_key(
+                &crate::test_fixtures::key_of("server").to_string(),
+                &id,
+                &DownloadSource::Aac256,
+            ),
+            &crate::test_fixtures::key_of("server").to_string(),
             false,
         );
-        let kept = put(kept_key("server", &id), "server", true);
-        let other = put(kept_key("other", &id), "other", true);
-        let before = shared.played("server", &id).await;
+        let kept = put(
+            kept_key(&crate::test_fixtures::key_of("server").to_string(), &id),
+            &crate::test_fixtures::key_of("server").to_string(),
+            true,
+        );
+        let other_server = crate::test_fixtures::key_of("other").to_string();
+        let other = put(kept_key(&other_server, &id), &other_server, true);
+        let before = shared
+            .played(&crate::test_fixtures::key_of("server").to_string(), &id)
+            .await;
         let played = |key: &str, server: &str| {
             store
                 .find_track(server, key)
@@ -2740,9 +2786,9 @@ mod tests {
         assert_eq!(
             (
                 before,
-                played(&aac, "server"),
-                played(&kept, "server"),
-                played(&other, "other")
+                played(&aac, &crate::test_fixtures::key_of("server").to_string()),
+                played(&kept, &crate::test_fixtures::key_of("server").to_string()),
+                played(&other, &other_server)
             ),
             (true, true, true, false)
         );
@@ -2801,7 +2847,7 @@ mod tests {
         ];
         let named: Vec<Option<MusicTarget>> = targets
             .iter()
-            .map(|t| MusicTarget::of_hold(&t.hold("u"), &track))
+            .map(|t| MusicTarget::of_hold(&t.hold(&spoolframe_protocol::UserId::from("u")), &track))
             .collect();
         assert_eq!(
             (named, MusicTarget::of_hold(&Hold::listening(), &track)),
@@ -2838,12 +2884,19 @@ mod tests {
             &store,
             "1",
             vec![
-                album.hold("user"),
-                playlist.hold("user"),
-                Hold::download("bob"),
+                album.hold(&spoolframe_protocol::UserId::from("user")),
+                playlist.hold(&spoolframe_protocol::UserId::from("user")),
+                Hold::download(&spoolframe_protocol::UserId::from("bob")),
             ],
         );
-        playable(&store, "3", vec![Hold::download("user"), Hold::listening()]);
+        playable(
+            &store,
+            "3",
+            vec![
+                Hold::download(&spoolframe_protocol::UserId::from("user")),
+                Hold::listening(),
+            ],
+        );
         let state = MusicState {
             albums: vec![StoredAlbum {
                 id: album_id(),
@@ -2851,8 +2904,18 @@ mod tests {
             }],
             ..MusicState::default()
         };
-        write_json(&store.music_path("server", "user"), &state).unwrap();
-        let music = shared.offline_music("server", "user");
+        write_json(
+            &store.music_path(
+                &crate::test_fixtures::key_of("server").to_string(),
+                &spoolframe_protocol::UserId::from("user"),
+            ),
+            &state,
+        )
+        .unwrap();
+        let music = shared.offline_music(
+            &crate::test_fixtures::key_of("server"),
+            &spoolframe_protocol::UserId::from("user"),
+        );
         let album_here = &music.artists[0].albums[0];
         let three = MediaId::new(Namespace::Plex, MediaKind::Track, "3").unwrap();
         assert_eq!(
@@ -2889,10 +2952,21 @@ mod tests {
     #[test]
     fn offline_a_tracks_heart_is_the_like_made_here_first() {
         let (shared, store) = shared("offline-hearts", 1 << 30);
-        playable(&store, "1", vec![MusicTarget::Liked.hold("user")]);
-        playable(&store, "3", vec![Hold::download("user")]);
+        playable(
+            &store,
+            "1",
+            vec![MusicTarget::Liked.hold(&spoolframe_protocol::UserId::from("user"))],
+        );
+        playable(
+            &store,
+            "3",
+            vec![Hold::download(&spoolframe_protocol::UserId::from("user"))],
+        );
         let hearts = |shared: &Shared| -> Vec<Option<bool>> {
-            let music = shared.offline_music("server", "user");
+            let music = shared.offline_music(
+                &crate::test_fixtures::key_of("server"),
+                &spoolframe_protocol::UserId::from("user"),
+            );
             let mut tracks: Vec<_> = music.artists[0].albums[0].tracks.clone();
             tracks.sort_by_key(|t| t.key.clone());
             tracks.iter().map(|t| t.liked).collect()
@@ -2906,7 +2980,14 @@ mod tests {
             }],
             ..PendingPlays::default()
         };
-        write_json(&store.offline_plays_path("server", "user"), &pending).unwrap();
+        write_json(
+            &store.offline_plays_path(
+                &crate::test_fixtures::key_of("server").to_string(),
+                &spoolframe_protocol::UserId::from("user"),
+            ),
+            &pending,
+        )
+        .unwrap();
         assert_eq!(hearts(&shared), [Some(false), None]);
     }
 
@@ -2920,7 +3001,10 @@ mod tests {
             t.album_track_count = Some(9);
         }
         store.write(&m).unwrap();
-        let music = shared.offline_music("server", "user");
+        let music = shared.offline_music(
+            &crate::test_fixtures::key_of("server"),
+            &spoolframe_protocol::UserId::from("user"),
+        );
         let album = &music.artists[0].albums[0];
         assert_eq!(
             (
@@ -3006,14 +3090,14 @@ mod tests {
         let album =
             MediaId::new(spoolframe_types::Namespace::Plex, MediaKind::Album, "31").unwrap();
         let holds = [
-            MusicTarget::Album { id: album.clone() }.hold("u"),
-            MusicTarget::Playlist { id: "p".into() }.hold("u"),
-            MusicTarget::Liked.hold("u"),
+            MusicTarget::Album { id: album.clone() }.hold(&spoolframe_protocol::UserId::from("u")),
+            MusicTarget::Playlist { id: "p".into() }.hold(&spoolframe_protocol::UserId::from("u")),
+            MusicTarget::Liked.hold(&spoolframe_protocol::UserId::from("u")),
             MusicTarget::Track {
                 id: MediaId::new(spoolframe_types::Namespace::Plex, MediaKind::Track, "32")
                     .unwrap(),
             }
-            .hold("u"),
+            .hold(&spoolframe_protocol::UserId::from("u")),
         ];
         assert_eq!(
             holds.map(|h| (h.by, h.id)),
@@ -3026,7 +3110,7 @@ mod tests {
         );
     }
 
-    fn user() -> (EndpointId, String) {
+    fn user() -> (EndpointId, UserId) {
         (
             iroh::SecretKey::from_bytes(&[7; 32]).public(),
             "user".into(),
@@ -3076,7 +3160,11 @@ mod tests {
     fn a_music_download_s_key_does_not_change() {
         let album = MediaId::new(Namespace::Plex, MediaKind::Album, "31").unwrap();
         assert_eq!(
-            music_key("s", "u", &MusicTarget::Album { id: album }),
+            music_key(
+                "s",
+                &spoolframe_protocol::UserId::from("u"),
+                &MusicTarget::Album { id: album }
+            ),
             "9d6c9945d20fad11fb2489e6ba10833d"
         );
     }

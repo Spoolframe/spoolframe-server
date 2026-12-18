@@ -459,10 +459,10 @@ impl PlaybackBackend for TestBackend {
         }
         let handle = n.to_string();
         self.state.lock().handles.insert(handle.clone(), (0, 0));
-        Ok(self.playback(PlaybackHandle(handle), 0))
+        Ok(self.playback(PlaybackHandle::from(handle), 0))
     }
     async fn read(&self, h: &PlaybackHandle, o: u64, n: u64) -> Result<Vec<u8>, SdkError> {
-        if !self.state.lock().handles.contains_key(&h.0) {
+        if !self.state.lock().handles.contains_key(h.as_str()) {
             return Err(SdkError::PlaybackExpired);
         }
         let (from, to) = self.span(o, n);
@@ -480,7 +480,7 @@ impl PlaybackBackend for TestBackend {
         o: u64,
         n: u64,
     ) -> Result<crate::ChunkStream, SdkError> {
-        if !self.state.lock().handles.contains_key(&h.0) {
+        if !self.state.lock().handles.contains_key(h.as_str()) {
             return Err(SdkError::PlaybackExpired);
         }
         if let Some(gate) = &self.open_gate {
@@ -521,7 +521,10 @@ impl PlaybackBackend for TestBackend {
         n: u64,
     ) -> Result<Chunk, SdkError> {
         let mut s = self.state.lock();
-        let (epoch, written) = s.handles.get_mut(&h.0).ok_or(SdkError::PlaybackExpired)?;
+        let (epoch, written) = s
+            .handles
+            .get_mut(h.as_str())
+            .ok_or(SdkError::PlaybackExpired)?;
         if *epoch != e {
             return Err(SdkError::PlaybackRestarted { epoch: *epoch });
         }
@@ -539,7 +542,10 @@ impl PlaybackBackend for TestBackend {
     }
     async fn seek(&self, h: &PlaybackHandle, _: Duration) -> Result<u32, SdkError> {
         let mut s = self.state.lock();
-        let (epoch, written) = s.handles.get_mut(&h.0).ok_or(SdkError::PlaybackExpired)?;
+        let (epoch, written) = s
+            .handles
+            .get_mut(h.as_str())
+            .ok_or(SdkError::PlaybackExpired)?;
         *epoch += 1;
         *written = 0;
         Ok(*epoch)
@@ -561,8 +567,8 @@ impl PlaybackBackend for TestBackend {
         Ok(())
     }
     async fn stop(&self, h: &PlaybackHandle) -> Result<(), SdkError> {
-        self.sent.lock().push(format!("stop:{}", h.0));
-        self.state.lock().handles.remove(&h.0);
+        self.sent.lock().push(format!("stop:{}", h.as_str()));
+        self.state.lock().handles.remove(h.as_str());
         Ok(())
     }
     fn link_meter(&self) -> Option<Arc<crate::LinkMeter>> {
@@ -621,7 +627,7 @@ impl PlaybackBackend for TestBackend {
     fn subtitle_timings(
         &self,
     ) -> Option<(
-        String,
+        spoolframe_protocol::EndpointKey,
         tokio::sync::broadcast::Receiver<crate::SubtitleTimingEvent>,
     )> {
         None

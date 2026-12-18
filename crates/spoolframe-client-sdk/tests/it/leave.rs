@@ -34,11 +34,30 @@ async fn signed_in(stub: &Stub) -> (Client, Session) {
     )
     .await
     .unwrap();
-    client.add_address(&stub.id(), stub.addrs()).unwrap();
-    client.connect(&stub.id()).await.unwrap();
-    client.pin(&stub.id(), true).await.unwrap();
+    client
+        .add_address(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            stub.addrs(),
+        )
+        .unwrap();
+    client
+        .connect(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+        .await
+        .unwrap();
+    client
+        .pin(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
     let session = client
-        .sign_in(&stub.id(), "alice", "correct horse", false)
+        .sign_in(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            "alice",
+            "correct horse",
+            false,
+        )
         .await
         .unwrap();
     (client, session)
@@ -53,12 +72,9 @@ async fn leave(refused: bool) -> (Result<(), SdkError>, bool) {
     }
     let (client, session) = signed_in(&stub).await;
     let left = session.leave_server().await;
-    let saved = client
-        .servers()
-        .await
-        .unwrap()
-        .iter()
-        .any(|s| s.endpoint_id == stub.id() && s.pinned);
+    let saved = client.servers().await.unwrap().iter().any(|s| {
+        s.endpoint_id == spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap() && s.pinned
+    });
     client.close().await;
     stub.stop().await;
     (left, saved)
@@ -117,7 +133,12 @@ async fn can_leave_is_as_of_sign_in_until_asked_again() {
 async fn two_signed_in(stub: &Stub) -> (Client, Session, Session) {
     let (client, alice) = signed_in(stub).await;
     let bob = client
-        .sign_in(&stub.id(), "bob", "correct horse", false)
+        .sign_in(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            "bob",
+            "correct horse",
+            false,
+        )
         .await
         .unwrap();
     (client, alice, bob)
@@ -126,18 +147,15 @@ async fn two_signed_in(stub: &Stub) -> (Client, Session, Session) {
 /// The usernames kept for `stub` here, and whether it is still pinned.
 async fn kept(client: &Client, stub: &Stub) -> (Vec<String>, bool) {
     let profiles = client
-        .saved_profiles(&stub.id())
+        .saved_profiles(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
         .await
         .unwrap()
         .into_iter()
         .map(|p| p.username)
         .collect();
-    let pinned = client
-        .servers()
-        .await
-        .unwrap()
-        .iter()
-        .any(|s| s.endpoint_id == stub.id() && s.pinned);
+    let pinned = client.servers().await.unwrap().iter().any(|s| {
+        s.endpoint_id == spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap() && s.pinned
+    });
     (profiles, pinned)
 }
 

@@ -15,8 +15,9 @@ use crate::session::Session;
 /// One server's sign-in, done.
 #[derive(Debug, Clone)]
 pub struct ServerSignIn {
-    /// The server, a hex endpoint id.
-    pub server: String,
+    /// The server; `None` only for a phone sign-in's offer whose server
+    /// the phone handed as text that is not a key (its `result` says so).
+    pub server: Option<spoolframe_protocol::EndpointKey>,
     /// Its session, or why there is none.
     pub result: Result<Session, SdkError>,
 }
@@ -154,13 +155,16 @@ where
 impl Client {
     /// [`Client::sign_in_paired`], each server's result as it finishes:
     /// all are signed in to at once, on a task of their own, which goes
-    /// on whether or not the [`ServerSignIns`] is read.
-    /// [`ServerSignIns::total`] is `servers.len()`.
+    /// on whether or not the [`ServerSignIns`] is read. A server named
+    /// twice (its key in two spellings, as an app may pass it) is signed in
+    /// to once, so [`ServerSignIns::total`] is the number of servers, and
+    /// each has its one result.
     pub fn sign_in_paired_progress(
         &self,
         identity: PortableUserId,
-        servers: Vec<String>,
+        servers: Vec<spoolframe_protocol::EndpointKey>,
     ) -> ServerSignIns {
+        let servers = distinct(servers);
         let (tally, watching) = watch::channel(Tally {
             total: Some(servers.len()),
             done: Vec::new(),
@@ -172,9 +176,12 @@ impl Client {
                 .into_iter()
                 .map(|server| {
                     let client = &client;
-                    (server.clone(), async move {
+                    (server.to_string(), async move {
                         let result = client.sign_in_portable(&server, identity).await;
-                        ServerSignIn { server, result }
+                        ServerSignIn {
+                            server: Some(server),
+                            result,
+                        }
                     })
                 })
                 .collect();
@@ -184,19 +191,40 @@ impl Client {
     }
 }
 
+/// `servers` each once, in their first order.
+pub(crate) fn distinct(
+    servers: Vec<spoolframe_protocol::EndpointKey>,
+) -> Vec<spoolframe_protocol::EndpointKey> {
+    let mut seen = std::collections::HashSet::new();
+    servers.into_iter().filter(|s| seen.insert(*s)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn failed(server: &str) -> ServerSignIn {
+    /// A server named twice is one server: signed in to once, and counted
+    /// once, so the total is the results there are.
+    #[test]
+    fn a_server_named_twice_is_one() {
+        let (a, b) = (key(1).unwrap(), key(2).unwrap());
+        assert_eq!(distinct(vec![a, b, a]), [a, b]);
+    }
+
+    /// Server `n`'s key.
+    fn key(n: u8) -> Option<spoolframe_protocol::EndpointKey> {
+        Some(spoolframe_protocol::EndpointKey::from_bytes([n; 32]))
+    }
+
+    fn failed(n: u8) -> ServerSignIn {
         ServerSignIn {
-            server: server.into(),
-            result: Err(SdkError::Unreachable(server.into())),
+            server: key(n),
+            result: Err(SdkError::Unreachable(n.to_string())),
         }
     }
 
-    fn servers(got: &[ServerSignIn]) -> Vec<&str> {
-        got.iter().map(|s| s.server.as_str()).collect()
+    fn servers(got: &[ServerSignIn]) -> Vec<Option<spoolframe_protocol::EndpointKey>> {
+        got.iter().map(|s| s.server).collect()
     }
 
     /// Each as it comes, then `None` once the total is reached.
@@ -207,18 +235,18 @@ mod tests {
         assert_eq!(sign_ins.total(), None);
         tally.send_modify(|t| t.total = Some(2));
         assert_eq!(sign_ins.total(), Some(2));
-        tally.send_modify(|t| t.record("a".into(), failed("a")));
+        tally.send_modify(|t| t.record("a".into(), failed(1)));
         let first = sign_ins.next().await.unwrap();
         let waiting = tokio::spawn(async move {
             let second = sign_ins.next().await;
             (second, sign_ins.next().await)
         });
         tally.send_modify(|t| {
-            t.record("b".into(), failed("b"));
+            t.record("b".into(), failed(2));
             t.settled = true;
         });
         let (second, end) = waiting.await.unwrap();
-        assert_eq!(servers(&[first, second.unwrap()]), ["a", "b"]);
+        assert_eq!(servers(&[first, second.unwrap()]), [key(1), key(2)]);
         assert!(end.is_none());
     }
 
@@ -230,9 +258,9 @@ mod tests {
         let mut sign_ins = ServerSignIns::new(watching);
         tally.send_modify(|t| {
             t.total = Some(1);
-            t.record("a".into(), failed("a"));
+            t.record("a".into(), failed(1));
         });
-        assert_eq!(sign_ins.next().await.unwrap().server, "a");
+        assert_eq!(sign_ins.next().await.unwrap().server, key(1));
         let waiting = tokio::spawn(async move {
             let next = sign_ins.next().await;
             (next, sign_ins.next().await, sign_ins.total())
@@ -240,11 +268,11 @@ mod tests {
         tokio::task::yield_now().await;
         tally.send_modify(|t| {
             t.total = Some(2);
-            t.record("b".into(), failed("b"));
+            t.record("b".into(), failed(2));
         });
         tally.send_modify(|t| t.settled = true);
         let (next, end, total) = waiting.await.unwrap();
-        assert_eq!(next.unwrap().server, "b");
+        assert_eq!(next.unwrap().server, key(2));
         assert!(end.is_none());
         assert_eq!(total, Some(2));
     }
@@ -257,14 +285,14 @@ mod tests {
         let mut sign_ins = ServerSignIns::new(watching);
         tally.send_modify(|t| {
             t.total = Some(1);
-            t.record("a".into(), failed("a"));
+            t.record("a".into(), failed(1));
         });
         assert!(sign_ins.next().await.unwrap().result.is_err());
         tally.send_modify(|t| {
             t.record(
                 "a".into(),
                 ServerSignIn {
-                    server: "a".into(),
+                    server: key(1),
                     result: Err(SdkError::TimedOut("again".into())),
                 },
             );
@@ -283,10 +311,10 @@ mod tests {
         let mut sign_ins = ServerSignIns::new(watching);
         tally.send_modify(|t| {
             t.total = Some(3);
-            t.record("a".into(), failed("a"));
+            t.record("a".into(), failed(1));
         });
         drop(tally);
-        assert_eq!(sign_ins.next().await.unwrap().server, "a");
+        assert_eq!(sign_ins.next().await.unwrap().server, key(1));
         assert!(sign_ins.next().await.is_none());
     }
 }

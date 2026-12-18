@@ -280,7 +280,7 @@ impl Server {
     async fn age(&self, browser: &Browser) {
         use spoolframe_server::auth::SessionToken;
         let token = browser.session.as_ref().unwrap().split_once('=').unwrap().1;
-        let hash = SessionToken(token.to_owned()).hash();
+        let hash = SessionToken::from(token.to_owned()).hash();
         self.sql(
             "UPDATE sessions SET authenticated_at = authenticated_at - 3600 WHERE token_hash = ?1",
             &hash,

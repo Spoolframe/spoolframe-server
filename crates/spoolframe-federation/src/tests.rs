@@ -327,7 +327,7 @@ impl Shares for FakeShares {
             return Err(AssertionRefused::NotShared);
         }
         Ok(TokenGranted {
-            token: format!("token for {}", assertion.user),
+            token: format!("token for {}", assertion.user).into(),
             scope: assertion.scope,
             expires_at: 300,
         })
@@ -543,6 +543,44 @@ async fn a_hello_with_this_server_s_own_id_is_refused() {
         Dialed::connect(&sb, sa.router.endpoint().addr(), hello(SA_ID)).await,
         Err(DialError::Refused(PairingRefused::SameServerId))
     ));
+    assert!(sa.peers.paired.lock().is_empty());
+}
+
+/// A hello whose server id is not one is reset as `BAD_REQUEST` and
+/// counted, and the store is never asked. It is still the connection's one
+/// hello: a good one after it on the same connection is not allowed, as
+/// before the id was typed.
+#[tokio::test]
+async fn a_hello_with_a_server_id_that_is_not_one_is_reset_and_was_the_hello() {
+    use iroh::endpoint::{ReadError, ReadToEndError, VarInt};
+    use spoolframe_protocol::federation::reset;
+
+    let sa = Sa::start().await;
+    let sb = endpoint(Vec::new()).await;
+    let connection = sb
+        .connect(sa.router.endpoint().addr(), FEDERATION_ALPN)
+        .await
+        .unwrap();
+    let said = async |hello: PeerHello| {
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        spoolframe_protocol::codec::write_frame(&mut send, &PeerRequest::Hello(hello))
+            .await
+            .unwrap();
+        send.finish().unwrap();
+        recv.read_to_end(usize::MAX).await
+    };
+    let reset_as = |read: &Result<Vec<u8>, ReadToEndError>, code: u32| {
+        matches!(
+            read,
+            Err(ReadToEndError::Read(ReadError::Reset(c))) if *c == VarInt::from_u32(code)
+        )
+    };
+    // SB's id uppercased: a spelling a server id does not have.
+    let read = said(hello(&SB_ID.to_ascii_uppercase())).await;
+    assert!(reset_as(&read, reset::BAD_REQUEST), "{read:?}");
+    assert_eq!(sa.strays(), 1);
+    let read = said(hello(SB_ID)).await;
+    assert!(reset_as(&read, reset::NOT_ALLOWED), "{read:?}");
     assert!(sa.peers.paired.lock().is_empty());
 }
 
@@ -1044,7 +1082,7 @@ async fn a_paired_server_s_assertion_gets_a_token_and_a_stranger_s_is_reset() {
     let (dialed, _) = dial(&sa, &sb, SB_ID).await;
     let granted = dialed.assert_user(assertion("plex:movie:1")).await.unwrap();
     assert_eq!(
-        (granted.token.as_str(), granted.scope),
+        (granted.token.expose(), granted.scope),
         (
             "token for 0192f1c4-5b6e-7a3d-9c41-2e8f7b6a5d4c",
             TokenScope::Play

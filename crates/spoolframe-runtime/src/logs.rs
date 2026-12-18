@@ -473,9 +473,11 @@ mod tests {
         let server = iroh::SecretKey::from_bytes(&[1; 32]).public();
         let device = iroh::SecretKey::from_bytes(&[7; 32]).public();
         let access = crate::relay_access::RelayAccess::new(Vec::new(), server, auth.clone(), None);
-        let invite =
-            spoolframe_protocol::relay_access::invite_token("QW7K2MFPXR4T", device.as_bytes())
-                .unwrap();
+        let invite = spoolframe_protocol::relay_access::invite_token(
+            "QW7K2MFPXR4T",
+            &spoolframe_protocol::EndpointKey::from_bytes(*device.as_bytes()),
+        )
+        .unwrap();
         runtime
             .block_on(sqlx::query("DROP TABLE invites").execute(store.store.pool()))
             .unwrap();

@@ -193,7 +193,7 @@ impl AccountState {
                     account.username,
                     endpoint.id().fmt_short()
                 ));
-                session.0
+                session.expose().to_owned()
             }
             other => {
                 let why = format!(
@@ -654,7 +654,9 @@ pub(crate) async fn recent_sign_in(
         .request(
             &signed.conn,
             Some(&signed.session),
-            Request::RemovePasskey { id: id.clone() },
+            Request::RemovePasskey {
+                id: id.clone().into(),
+            },
         )
         .await?;
     f.expect(

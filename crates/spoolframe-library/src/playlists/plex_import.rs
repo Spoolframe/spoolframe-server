@@ -155,7 +155,7 @@ pub async fn import(
             }
             made.push(PlexImported {
                 name: list.title.clone(),
-                playlist_id,
+                playlist_id: playlist_id.map(Into::into),
                 entries: count,
             });
         }
@@ -170,7 +170,7 @@ pub async fn import(
         if count > 0 {
             made.push(PlexImported {
                 name: LIKED.into(),
-                playlist_id,
+                playlist_id: playlist_id.map(Into::into),
                 entries: count,
             });
         }

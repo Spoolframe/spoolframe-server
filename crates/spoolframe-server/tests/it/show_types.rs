@@ -168,7 +168,7 @@ pub(crate) async fn meta_app(server: &TestServer) -> (Client, spoolframe_client_
     let client = Client::open_with_options(Arc::new(MemoryStorage::default()), device, options)
         .await
         .unwrap();
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     client
         .add_address(&id, server.server.addr().ip_addrs().copied().collect())
         .unwrap();

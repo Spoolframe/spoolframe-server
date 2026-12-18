@@ -204,12 +204,12 @@ async fn an_audio_track_is_an_m4a_of_its_own() {
             (file.container, file.tracks.audio),
             (Container::Mp4, vec![audio])
         );
-        let moves = moves_until_settled(&mut phone_events, &info.id).await;
+        let moves = moves_until_settled(&mut phone_events, info.id.as_str()).await;
         assert!(
             matches!(moves.last(), Some(DownloadState::Ready { .. })),
             "{moves:?}"
         );
-        let bytes = read_from(&phone, &session, &info.id, 0, 4 << 20).await;
+        let bytes = read_from(&phone, &session, info.id.as_str(), 0, 4 << 20).await;
         let path = server.dir.as_ref().join(format!("addon-{audio}.m4a"));
         std::fs::write(&path, &bytes).unwrap();
         files.push(path);

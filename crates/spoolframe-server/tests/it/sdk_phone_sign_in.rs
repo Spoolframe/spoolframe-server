@@ -64,11 +64,30 @@ async fn phone(servers: &[TestServer]) -> Client {
     let phone = new_client("phone", Platform::Ios).await;
     for server in servers {
         let addrs = server.server.addr().ip_addrs().copied().collect();
-        phone.add_address(&id(server), addrs).unwrap();
-        phone.connect(&id(server)).await.unwrap();
-        phone.pin(&id(server), true).await.unwrap();
         phone
-            .sign_in(&id(server), "alice", PASSWORD, false)
+            .add_address(
+                &spoolframe_client_sdk::parse_server_key(&id(server)).unwrap(),
+                addrs,
+            )
+            .unwrap();
+        phone
+            .connect(&spoolframe_client_sdk::parse_server_key(&id(server)).unwrap())
+            .await
+            .unwrap();
+        phone
+            .pin(
+                &spoolframe_client_sdk::parse_server_key(&id(server)).unwrap(),
+                true,
+            )
+            .await
+            .unwrap();
+        phone
+            .sign_in(
+                &spoolframe_client_sdk::parse_server_key(&id(server)).unwrap(),
+                "alice",
+                PASSWORD,
+                false,
+            )
             .await
             .unwrap();
     }
@@ -145,7 +164,7 @@ async fn a_tv_is_signed_in_to_the_servers_picked_on_the_phone() {
     let mut each = Vec::new();
     while let Some(done) = progress.next().await {
         assert!(done.result.is_ok(), "{done:?}");
-        each.push(done.server);
+        each.push(key_text(done.server));
     }
     assert_eq!(progress.total(), Some(2));
     each.sort();
@@ -153,7 +172,11 @@ async fn a_tv_is_signed_in_to_the_servers_picked_on_the_phone() {
     expected_each.sort();
     assert_eq!(each, expected_each);
     assert!(signed.failed.is_empty(), "{:?}", signed.failed);
-    let mut on_tv: Vec<String> = signed.sessions.iter().map(|s| s.server()).collect();
+    let mut on_tv: Vec<String> = signed
+        .sessions
+        .iter()
+        .map(|s| s.server().to_string())
+        .collect();
     on_tv.sort();
     let mut expected = picked.clone();
     expected.sort();
@@ -169,7 +192,7 @@ async fn a_tv_is_signed_in_to_the_servers_picked_on_the_phone() {
     let saved = tv.servers().await.unwrap();
     assert_eq!(saved.len(), 2);
     for entry in &saved {
-        assert!(picked.contains(&entry.endpoint_id), "{entry:?}");
+        assert!(picked.contains(&entry.endpoint_id.to_string()), "{entry:?}");
         assert!(entry.pinned && !entry.verified, "{entry:?}");
         // Signed in, not used: nobody at the TV opened a profile yet.
         assert_eq!(entry.last_used_at, None, "{entry:?}");
@@ -294,7 +317,7 @@ async fn a_server_that_failed_is_retried_alone_with_no_new_scan() {
     });
     let results = results.unwrap();
     for result in &results {
-        if result.endpoint_id == stale {
+        if result.endpoint_id.map(|k| k.to_string()).as_ref() == Some(&stale) {
             assert!(
                 matches!(
                     result.outcome,
@@ -332,7 +355,7 @@ async fn a_server_that_failed_is_retried_alone_with_no_new_scan() {
     let mut each = Vec::new();
     while let Some(done) = progress.next().await {
         assert!(done.result.is_ok(), "{done:?}");
-        each.push(done.server);
+        each.push(key_text(done.server));
     }
     assert_eq!(progress.total(), Some(3));
     each.sort();
@@ -344,12 +367,18 @@ async fn a_server_that_failed_is_retried_alone_with_no_new_scan() {
         .await
         .unwrap()
         .into_iter()
-        .map(|s| s.endpoint_id)
+        .map(|s| s.endpoint_id.to_string())
         .collect();
     saved.sort();
     assert_eq!(saved, all);
     for server in &all {
-        assert_eq!(tv.saved_profiles(server).await.unwrap().len(), 1);
+        assert_eq!(
+            tv.saved_profiles(&spoolframe_client_sdk::parse_server_key(server).unwrap())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
     tv.close().await;
     phone.close().await;
@@ -383,7 +412,7 @@ async fn a_server_retried_after_failing_on_the_tv_counts_once() {
     let failed: Vec<_> = results
         .iter()
         .filter(|r| r.outcome != SignInOfferOutcome::SignedIn)
-        .map(|r| r.endpoint_id.clone())
+        .map(|r| r.endpoint_id.map(|k| k.to_string()).unwrap_or_default())
         .collect();
     assert_eq!(failed, std::slice::from_ref(&late), "{results:?}");
     // The TV said one did not sign in: it waits for another round, the
@@ -423,7 +452,11 @@ async fn a_server_retried_after_failing_on_the_tv_counts_once() {
     // The sign-in as it ended: every server signed in, none failed.
     let signed = held.confirm().await.unwrap();
     assert!(signed.failed.is_empty(), "{:?}", signed.failed);
-    let mut on_tv: Vec<String> = signed.sessions.iter().map(|s| s.server()).collect();
+    let mut on_tv: Vec<String> = signed
+        .sessions
+        .iter()
+        .map(|s| s.server().to_string())
+        .collect();
     on_tv.sort();
     let mut all: Vec<String> = servers.iter().map(id).collect();
     all.sort();
@@ -486,7 +519,7 @@ async fn a_retry_lands_after_the_code_s_screen_is_gone_and_a_new_code_shows() {
     let mut done = Vec::new();
     while let Some(each) = progress.next().await {
         assert!(each.result.is_ok(), "{each:?}");
-        done.push(each.server);
+        done.push(key_text(each.server));
     }
     done.sort();
     let mut all: Vec<String> = servers.iter().map(id).collect();
@@ -508,12 +541,31 @@ async fn two_accounts_with_one_display_name_both_sign_in() {
     server.add_user("alice2", PASSWORD, Some("Alice")).await;
     let phone = new_client("phone", Platform::Ios).await;
     let addrs = server.server.addr().ip_addrs().copied().collect();
-    phone.add_address(&id(&server), addrs).unwrap();
-    phone.connect(&id(&server)).await.unwrap();
-    phone.pin(&id(&server), true).await.unwrap();
+    phone
+        .add_address(
+            &spoolframe_client_sdk::parse_server_key(&id(&server)).unwrap(),
+            addrs,
+        )
+        .unwrap();
+    phone
+        .connect(&spoolframe_client_sdk::parse_server_key(&id(&server)).unwrap())
+        .await
+        .unwrap();
+    phone
+        .pin(
+            &spoolframe_client_sdk::parse_server_key(&id(&server)).unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
     for username in ["alice", "alice2"] {
         phone
-            .sign_in(&id(&server), username, PASSWORD, false)
+            .sign_in(
+                &spoolframe_client_sdk::parse_server_key(&id(&server)).unwrap(),
+                username,
+                PASSWORD,
+                false,
+            )
             .await
             .unwrap();
     }
@@ -698,14 +750,18 @@ async fn a_sign_in_turned_down_on_the_tv_keeps_nothing() {
         assert!(!offer.takes_another_round().await);
         assert!(tv.servers().await.unwrap().is_empty());
         assert!(
-            tv.saved_profiles(&id(&servers[0]))
+            tv.saved_profiles(&spoolframe_client_sdk::parse_server_key(&id(&servers[0])).unwrap())
                 .await
                 .unwrap()
                 .is_empty()
         );
         assert!(progress.next().await.is_none());
         // Nothing made for the TV on the server either.
-        let alice = phone.profiles(&id(&servers[0])).await.unwrap().remove(0);
+        let alice = phone
+            .profiles(&spoolframe_client_sdk::parse_server_key(&id(&servers[0])).unwrap())
+            .await
+            .unwrap()
+            .remove(0);
         let devices = alice.devices().await.unwrap();
         assert!(
             !devices.iter().any(|d| d.name.as_deref() == Some("TV")),
@@ -828,7 +884,7 @@ async fn a_session_that_ends_before_approving_is_session_ended() {
     let outcome_of = |server: &TestServer| {
         results
             .iter()
-            .find(|r| r.endpoint_id == id(server))
+            .find(|r| r.endpoint_id.map(|k| k.to_string()) == Some(id(server)))
             .map(|r| r.outcome.clone())
             .unwrap()
     };
@@ -879,7 +935,7 @@ async fn a_server_whose_session_ended_is_listed_as_such() {
     let results = results.unwrap();
     let ended = results
         .iter()
-        .find(|r| r.endpoint_id == id(&servers[0]))
+        .find(|r| r.endpoint_id.map(|k| k.to_string()) == Some(id(&servers[0])))
         .unwrap();
     assert_eq!(
         ended.outcome,
@@ -1036,11 +1092,30 @@ async fn a_server_that_signs_the_phone_out_while_another_is_asked_is_listed_ende
         .unwrap();
     for server in &servers {
         let addrs = server.server.addr().ip_addrs().copied().collect();
-        phone.add_address(&id(server), addrs).unwrap();
-        phone.connect(&id(server)).await.unwrap();
-        phone.pin(&id(server), true).await.unwrap();
         phone
-            .sign_in(&id(server), "alice", PASSWORD, false)
+            .add_address(
+                &spoolframe_client_sdk::parse_server_key(&id(server)).unwrap(),
+                addrs,
+            )
+            .unwrap();
+        phone
+            .connect(&spoolframe_client_sdk::parse_server_key(&id(server)).unwrap())
+            .await
+            .unwrap();
+        phone
+            .pin(
+                &spoolframe_client_sdk::parse_server_key(&id(server)).unwrap(),
+                true,
+            )
+            .await
+            .unwrap();
+        phone
+            .sign_in(
+                &spoolframe_client_sdk::parse_server_key(&id(server)).unwrap(),
+                "alice",
+                PASSWORD,
+                false,
+            )
             .await
             .unwrap();
     }
@@ -1132,4 +1207,9 @@ async fn approving_only_servers_signed_in_already_ends_the_rounds() {
     tv.close().await;
     phone.close().await;
     stop(servers).await;
+}
+
+/// A sign-in's server as hex, as the tests list them.
+fn key_text(key: Option<spoolframe_protocol::EndpointKey>) -> String {
+    key.map(|k| k.to_string()).unwrap_or_default()
 }

@@ -6,18 +6,18 @@ use spoolframe_types::{Item, MediaId, MediaKind};
 
 /// What a track override for `id` applies to: its show for an episode,
 /// so a pick carries to the rest of the series; else `id` itself.
-pub async fn override_scope(catalog: &dyn Catalog, id: &MediaId) -> Result<String, CatalogError> {
+pub async fn override_scope(catalog: &dyn Catalog, id: &MediaId) -> Result<MediaId, CatalogError> {
     if id.kind() != MediaKind::Episode {
-        return Ok(id.to_string());
+        return Ok(id.clone());
     }
     Ok(scope_of(&catalog.item(id).await?.item))
 }
 
 /// [`override_scope`] of `item`, already read.
-pub fn scope_of(item: &Item) -> String {
+pub fn scope_of(item: &Item) -> MediaId {
     match item {
-        Item::Episode(e) => e.show_id.to_string(),
-        other => other.id().to_string(),
+        Item::Episode(e) => e.show_id.clone(),
+        other => other.id().clone(),
     }
 }
 
@@ -605,12 +605,12 @@ mod tests {
             let movie = crate::test_support::movie();
             assert_eq!(
                 override_scope(&catalog, movie.id()).await.unwrap(),
-                movie.id().to_string()
+                *movie.id()
             );
             let e15 = episode("15", "14", 2, 1);
             assert_eq!(
                 override_scope(&catalog, e15.id()).await.unwrap(),
-                "plex:show:10"
+                "plex:show:10".parse::<MediaId>().unwrap()
             );
         })
         .await

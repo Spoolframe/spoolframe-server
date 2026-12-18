@@ -329,14 +329,14 @@ fn recently_signed_in(user: &SessionUser, now: i64) -> Result<(), SessionError> 
 
 /// The session's token hash: what ceremonies and the store know it by.
 fn hashed(caller: &Caller) -> String {
-    SessionToken(caller.session.0.clone()).hash()
+    SessionToken::from(caller.session.expose().to_owned()).hash()
 }
 
 /// The session binding of `stranger`'s sign-in on its device, as its
 /// client names it.
 fn binding_of(stranger: &Stranger) -> SessionBinding {
     SessionBinding::Endpoint {
-        endpoint_id: stranger.device.to_string(),
+        endpoint_id: spoolframe_protocol::EndpointKey::from_bytes(*stranger.device.as_bytes()),
         device_name: stranger.client.device_name.clone(),
         platform: stranger.client.platform,
     }

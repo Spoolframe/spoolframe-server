@@ -1764,7 +1764,7 @@ impl TestServer {
             .join("cache")
             .join("transcode")
             .join(spoolframe_server::encode::job::JOBS_DIR)
-            .join(&handle.0)
+            .join(handle.as_str())
             .join(epoch.to_string())
     }
 
@@ -1940,8 +1940,8 @@ impl TestClient {
     pub fn operation(&self) -> spoolframe_protocol::rpc::Operation {
         let instance = self.instance.lock().clone();
         spoolframe_protocol::rpc::Operation {
-            id: uuid::Uuid::now_v7().to_string(),
-            instance: instance.map(|i| i.id).unwrap_or_default(),
+            id: spoolframe_protocol::OperationId::from(uuid::Uuid::now_v7().to_string()),
+            instance: instance.map_or_else(|| "".into(), |i| i.id),
             expires_at_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -2253,7 +2253,7 @@ impl TestClient {
     /// makes its passkeys' relying party of, once pinned.
     pub async fn server_id(&self) -> spoolframe_protocol::ServerId {
         match self.hello_as(None).await {
-            Response::Ok(Reply::ServerInfo(info)) => info.server_id.parse().unwrap(),
+            Response::Ok(Reply::ServerInfo(info)) => info.server_id,
             other => panic!("no ServerInfo: {other:?}"),
         }
     }
@@ -2609,7 +2609,7 @@ pub async fn pinned_sdk_client(
     let client = spoolframe_client_sdk::Client::open_with_options(storage.clone(), device, options)
         .await
         .unwrap();
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     let addrs = server.server.addr().ip_addrs().copied().collect();
     client.add_address(&id, addrs).unwrap();
     client.connect(&id).await.unwrap();
@@ -2908,4 +2908,14 @@ pub fn read_secret(path: &Path) -> String {
         .get_blocking(&name)
         .unwrap()
         .unwrap_or_default()
+}
+
+/// Server `id`'s key as the SDK's calls take it.
+pub fn key(id: iroh::EndpointId) -> spoolframe_protocol::EndpointKey {
+    spoolframe_protocol::EndpointKey::from_bytes(*id.as_bytes())
+}
+
+/// Servers' keys as the apps hold them, as hex text, read as keys.
+pub fn keys(texts: &[String]) -> Vec<spoolframe_protocol::EndpointKey> {
+    texts.iter().map(|t| t.parse().unwrap()).collect()
 }

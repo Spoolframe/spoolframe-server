@@ -412,10 +412,16 @@ async fn intrude(
             format!("{who}: {what}: {}", describe(&response)),
         );
     }
-    let own = || SessionId(intruder.session.clone());
+    let own = || SessionId::from(intruder.session.clone());
     let reads = [
-        ("init segment read", segment(&own().0, handle, revision, 0)),
-        ("segment 1 read", segment(&own().0, handle, revision, 1)),
+        (
+            "init segment read",
+            segment(own().expose(), handle, revision, 0),
+        ),
+        (
+            "segment 1 read",
+            segment(own().expose(), handle, revision, 1),
+        ),
         (
             "subtitle segment read",
             ResourceRequest::SubtitleSegment {
@@ -451,7 +457,7 @@ async fn intrude(
 fn segment(session: &str, handle: &PlaybackHandle, revision: u64, n: u32) -> ResourceRequest {
     ResourceRequest::media(
         MediaRead {
-            session: SessionId(session.to_owned()),
+            session: SessionId::from(session.to_owned()),
             handle: handle.clone(),
             offset: 0,
             length: READ,

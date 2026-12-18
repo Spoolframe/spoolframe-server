@@ -68,8 +68,14 @@ impl SpoolClient {
     }
 
     /// `user_id`'s music on `server` playable here.
+    /// Nothing for text that is not a server key: no download is of it.
     pub fn offline_music(&self, server: String, user_id: String) -> OfflineMusic {
-        self.client.downloads().offline_music(&server, &user_id)
+        let Ok(server) = sdk::parse_server_key(&server) else {
+            return OfflineMusic::default();
+        };
+        self.client
+            .downloads()
+            .offline_music(&server, &user_id.into())
     }
 
     /// Search what `user_id` of `server` holds on this device, with no
@@ -92,7 +98,18 @@ impl SpoolClient {
             kind,
             library: None,
         };
-        let results = self.client.search_offline(&server, &user_id, request)?;
+        // Nothing for text that is not a server key: no download is of it.
+        let Ok(server) = sdk::parse_server_key(&server) else {
+            return Ok(sdk::search_results(spoolframe_protocol::SearchResults::<
+                spoolframe_client_sdk::types::Item,
+            >::default())
+            .into());
+        };
+        let results = self.client.search_offline(
+            &server,
+            &spoolframe_protocol::UserId::from(user_id),
+            request,
+        )?;
         Ok(sdk::search_results(results).into())
     }
 
@@ -105,9 +122,15 @@ impl SpoolClient {
         user_id: String,
         query: String,
     ) -> Result<Vec<OfflinePlaylist>, SpoolError> {
-        Ok(self
-            .client
-            .search_offline_playlists(&server, &user_id, &query)?)
+        // Nothing for text that is not a server key: no download is of it.
+        let Ok(server) = sdk::parse_server_key(&server) else {
+            return Ok(Vec::new());
+        };
+        Ok(self.client.search_offline_playlists(
+            &server,
+            &spoolframe_protocol::UserId::from(user_id),
+            &query,
+        )?)
     }
 
     /// Entries of playlist `playlist_id` offline, from `offset`, at most
@@ -120,9 +143,13 @@ impl SpoolClient {
         offset: u32,
         limit: u32,
     ) -> Vec<OfflinePlaylistEntry> {
+        // Nothing for text that is not a server key: no download is of it.
+        let Ok(server) = sdk::parse_server_key(&server) else {
+            return Vec::new();
+        };
         self.client.downloads().offline_playlist_entries(
             &server,
-            &user_id,
+            &user_id.into(),
             &playlist_id,
             offset,
             limit,
@@ -307,8 +334,14 @@ impl SpoolClient {
     /// The app shows `server`'s `user_id`: the downloads, their watch
     /// state and events are theirs from now on. Another profile than
     /// before starts locked if its PIN is asked for on this device.
-    pub fn set_download_profile(&self, server: String, user_id: String) {
-        self.client.downloads().set_profile(&server, &user_id);
+    /// `UnknownServer` for text that is not a server key, and the profile
+    /// shown is left as it was.
+    pub fn set_download_profile(&self, server: String, user_id: String) -> Result<(), SpoolError> {
+        let server = sdk::parse_server_key(&server)?;
+        self.client
+            .downloads()
+            .set_profile(&server, &user_id.into());
+        Ok(())
     }
 
     /// No profile shown: every profile's downloads.
@@ -390,6 +423,7 @@ impl SpoolClient {
     /// The download of `id` on `server` to play in place of the
     /// server's: the finished copy wins.
     pub fn download_of_item(&self, server: String, id: MediaId) -> Option<LocalDownload> {
+        let server = sdk::parse_server_key(&server).ok()?;
         self.client.downloads().of_item(&server, &id)
     }
 
@@ -576,8 +610,8 @@ impl DownloadWatch {
                     user,
                     items,
                 }) => DownloadNotice::WatchSynced {
-                    server,
-                    user,
+                    server: server.to_string(),
+                    user: user.into_string(),
                     items,
                 },
                 Err(RecvError::Lagged(missed)) => DownloadNotice::Lagged { missed },

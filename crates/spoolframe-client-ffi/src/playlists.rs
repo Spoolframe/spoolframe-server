@@ -23,8 +23,11 @@ impl SpoolSession {
         offset: u32,
         limit: u32,
     ) -> Result<PlaylistPage, SpoolError> {
-        self.call(|s| async move { s.playlist(&id, offset, limit).await })
-            .await
+        self.call(|s| async move {
+            s.playlist(&spoolframe_protocol::PlaylistId::from(id), offset, limit)
+                .await
+        })
+        .await
     }
 
     /// A playlist of the user's.
@@ -44,8 +47,11 @@ impl SpoolSession {
         id: String,
         update: PlaylistUpdate,
     ) -> Result<PlaylistSummary, SpoolError> {
-        self.call(|s| async move { s.update_playlist(&id, update).await })
-            .await
+        self.call(|s| async move {
+            s.update_playlist(&spoolframe_protocol::PlaylistId::from(id), update)
+                .await
+        })
+        .await
     }
 
     /// `edits` on the playlist as seen at `revision`: its new revision,
@@ -57,23 +63,35 @@ impl SpoolSession {
         revision: u64,
         edits: Vec<PlaylistEdit>,
     ) -> Result<spoolframe_client_sdk::PlaylistEdited, SpoolError> {
-        self.call(|s| async move { s.edit_playlist(&id, revision, edits).await })
-            .await
+        self.call(|s| async move {
+            s.edit_playlist(&spoolframe_protocol::PlaylistId::from(id), revision, edits)
+                .await
+        })
+        .await
     }
 
     pub async fn delete_playlist(&self, id: String) -> Result<(), SpoolError> {
-        self.call(|s| async move { s.delete_playlist(&id).await })
-            .await
+        self.call(|s| async move {
+            s.delete_playlist(&spoolframe_protocol::PlaylistId::from(id))
+                .await
+        })
+        .await
     }
 
     pub async fn pin_playlist(&self, id: String, position: u32) -> Result<(), SpoolError> {
-        self.call(|s| async move { s.pin_playlist(&id, position).await })
-            .await
+        self.call(|s| async move {
+            s.pin_playlist(&spoolframe_protocol::PlaylistId::from(id), position)
+                .await
+        })
+        .await
     }
 
     pub async fn unpin_playlist(&self, id: String) -> Result<(), SpoolError> {
-        self.call(|s| async move { s.unpin_playlist(&id).await })
-            .await
+        self.call(|s| async move {
+            s.unpin_playlist(&spoolframe_protocol::PlaylistId::from(id))
+                .await
+        })
+        .await
     }
 
     pub async fn dismiss_pin_notes(&self) -> Result<(), SpoolError> {
@@ -89,8 +107,11 @@ impl SpoolSession {
         from: Option<u64>,
         settings: PlaySettings,
     ) -> Result<Option<PlaylistNext>, SpoolError> {
-        self.call(|s| async move { s.play_playlist(&id, from, settings).await })
-            .await
+        self.call(|s| async move {
+            s.play_playlist(&spoolframe_protocol::PlaylistId::from(id), from, settings)
+                .await
+        })
+        .await
     }
 
     /// What plays after entry `after`; `None` at the end.
@@ -99,8 +120,11 @@ impl SpoolSession {
         id: String,
         after: u64,
     ) -> Result<Option<PlaylistNext>, SpoolError> {
-        self.call(|s| async move { s.next_in_playlist(&id, after).await })
-            .await
+        self.call(|s| async move {
+            s.next_in_playlist(&spoolframe_protocol::PlaylistId::from(id), after)
+                .await
+        })
+        .await
     }
 
     /// What plays next, without playing it: at most `limit` (100) after
@@ -111,8 +135,11 @@ impl SpoolSession {
         id: String,
         limit: u32,
     ) -> Result<Vec<PlaylistEntry>, SpoolError> {
-        self.call(|s| async move { s.upcoming_in_playlist(&id, limit).await })
-            .await
+        self.call(|s| async move {
+            s.upcoming_in_playlist(&spoolframe_protocol::PlaylistId::from(id), limit)
+                .await
+        })
+        .await
     }
 
     /// Keep `settings` as how the user plays the playlist, playing
@@ -122,8 +149,11 @@ impl SpoolSession {
         id: String,
         settings: PlaySettings,
     ) -> Result<(), SpoolError> {
-        self.call(|s| async move { s.set_playlist_settings(&id, settings).await })
-            .await
+        self.call(|s| async move {
+            s.set_playlist_settings(&spoolframe_protocol::PlaylistId::from(id), settings)
+                .await
+        })
+        .await
     }
 
     /// Heart tracks or albums: Liked after.

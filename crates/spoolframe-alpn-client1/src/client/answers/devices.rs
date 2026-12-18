@@ -54,7 +54,7 @@ impl ClientProtocol {
                 .await
                 .map(|begun| Reply::TieChallenge {
                     nonce: begun.nonce,
-                    server: begun.server,
+                    server: spoolframe_protocol::EndpointKey::from_bytes(begun.server),
                     expires_in_secs: begun.lasts.as_secs(),
                 })
                 .map_err(session_error),
@@ -95,7 +95,7 @@ impl ClientProtocol {
                 .map_err(session_error),
             Request::RevokeInvite { id } => self
                 .session()
-                .revoke_invite(&caller, &id)
+                .revoke_invite(&caller, id.as_str())
                 .await
                 .map(|()| Reply::Done)
                 .map_err(session_error),

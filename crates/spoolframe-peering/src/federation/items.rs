@@ -12,10 +12,11 @@ use std::time::Duration;
 
 use spoolframe_catalog::Facts;
 use spoolframe_protocol::federation::{RemoteArtwork, RemoteArtworkKind, RemoteItem, RemoteKind};
+use spoolframe_types::ExternalId;
 use spoolframe_types::serde_time::unix_seconds;
 use spoolframe_types::{
     Album, Artist, Artwork, ArtworkId, ArtworkKind, CalendarDate, Episode, Item, MediaId,
-    MediaKind, MergeFacts, Movie, Namespace, PlaybackState, Season, Show, Track,
+    MediaKind, MergeFacts, Movie, Namespace, PlaybackState, Season, ServerId, Show, Track,
 };
 
 fn artwork(artwork: &[Artwork]) -> Vec<RemoteArtwork> {
@@ -43,7 +44,7 @@ fn date(date: Option<CalendarDate>) -> Option<String> {
 /// `item` as federation/1 carries it, with `external_ids` and what `facts`
 /// says of it to sort and filter by, cut to the bounds a pair keeps, and
 /// hashed: the hash covers what is sent.
-pub fn remote(item: &Item, external_ids: Vec<String>, facts: &Facts) -> RemoteItem {
+pub fn remote(item: &Item, external_ids: Vec<ExternalId>, facts: &Facts) -> RemoteItem {
     let blank = |id: &MediaId, kind, title: &str| RemoteItem {
         id: id.to_string(),
         kind,
@@ -172,7 +173,7 @@ pub fn remote(item: &Item, external_ids: Vec<String>, facts: &Facts) -> RemoteIt
         _ => remote,
     };
     RemoteItem {
-        external_ids,
+        external_ids: external_ids.into_iter().map(String::from).collect(),
         ..remote
     }
     .within_bounds()
@@ -198,20 +199,22 @@ pub fn kind(kind: RemoteKind) -> Option<MediaKind> {
 /// in the federated namespace (`fed:`), well formed or not, is no item of
 /// the origin's own, and is refused (G8-06): a server shares only what it
 /// serves.
-pub fn media_id(origin: &str, kind: MediaKind, id: &str) -> Option<MediaId> {
+pub fn media_id(origin: &ServerId, kind: MediaKind, id: &str) -> Option<MediaId> {
+    Some(MediaId::federated(origin, &own_id(kind, id)?))
+}
+
+/// Item `id`, of `kind`, read as an id of the origin's own: `None` for
+/// text that is no id, one of another kind, or a `fed:` one.
+fn own_id(kind: MediaKind, id: &str) -> Option<MediaId> {
     let remote: MediaId = id.parse().ok()?;
-    (remote.kind() == kind && remote.namespace() != Namespace::Federated)
-        .then(|| MediaId::federated(origin, &remote).ok())
-        .flatten()
+    (remote.kind() == kind && remote.namespace() != Namespace::Federated).then_some(remote)
 }
 
 /// Origin `origin`'s artwork `id`, as this server names it; a `fed:` one
 /// is refused, as [`media_id`] refuses one.
-pub fn artwork_id(origin: &str, id: &str) -> Option<ArtworkId> {
+pub fn artwork_id(origin: &ServerId, id: &str) -> Option<ArtworkId> {
     let remote: ArtworkId = id.parse().ok()?;
-    (remote.namespace() != Namespace::Federated)
-        .then(|| ArtworkId::federated(origin, &remote).ok())
-        .flatten()
+    (remote.namespace() != Namespace::Federated).then(|| ArtworkId::federated(origin, &remote))
 }
 
 /// Whether `item`, as a sync page gave it, is one to keep: an item of a
@@ -220,10 +223,10 @@ pub fn artwork_id(origin: &str, id: &str) -> Option<ArtworkId> {
 /// as it is shown. One of a kind this build does not read is kept, and
 /// left out as it is shown, as before.
 pub fn keepable(item: &RemoteItem) -> bool {
-    kind(item.kind).is_none_or(|kind| media_id("origin", kind, &item.id).is_some())
+    kind(item.kind).is_none_or(|kind| own_id(kind, &item.id).is_some())
 }
 
-fn local_artwork(origin: &str, artwork: &[RemoteArtwork]) -> Vec<Artwork> {
+fn local_artwork(origin: &ServerId, artwork: &[RemoteArtwork]) -> Vec<Artwork> {
     artwork
         .iter()
         .filter_map(|a| {
@@ -244,7 +247,7 @@ fn local_artwork(origin: &str, artwork: &[RemoteArtwork]) -> Vec<Artwork> {
 /// it the origin's ([`MediaId::federated`]), no playback state. `None`
 /// for an item this build cannot read: an unknown kind, an id that is
 /// not one, a parent missing where its kind has one.
-pub fn local(origin: &str, remote: &RemoteItem) -> Option<Item> {
+pub fn local(origin: &ServerId, remote: &RemoteItem) -> Option<Item> {
     let kind = kind(remote.kind)?;
     let id = media_id(origin, kind, &remote.id)?;
     let parent = |kind| media_id(origin, kind, remote.parent.as_deref()?);
@@ -263,7 +266,7 @@ pub fn local(origin: &str, remote: &RemoteItem) -> Option<Item> {
         rating_source: remote.rating_source.clone(),
         audience_rating_source: remote.audience_rating_source.clone(),
         size: remote.size,
-        external_ids: remote.external_ids.clone(),
+        external_ids: ExternalId::all(&remote.external_ids),
     };
     Some(match kind {
         MediaKind::Movie => Item::Movie(Movie {
@@ -369,12 +372,12 @@ mod tests {
     /// What the origin's item becomes here: the same item, every id the
     /// origin's, with [`EXTERNAL_ID`].
     fn federated(item: Item) -> Item {
-        let f = |id: &MediaId| MediaId::federated(ORIGIN, id).unwrap();
+        let f = |id: &MediaId| MediaId::federated(&ORIGIN.parse().unwrap(), id);
         let a = |artwork: Vec<Artwork>| {
             artwork
                 .into_iter()
                 .map(|a| Artwork {
-                    id: ArtworkId::federated(ORIGIN, &a.id).unwrap(),
+                    id: ArtworkId::federated(&ORIGIN.parse().unwrap(), &a.id),
                     ..a
                 })
                 .collect()
@@ -426,7 +429,7 @@ mod tests {
             }),
         };
         if let Some(merge) = here.merge_mut() {
-            merge.external_ids = vec![EXTERNAL_ID.to_owned()];
+            merge.external_ids = vec![EXTERNAL_ID.into()];
         }
         here
     }
@@ -453,7 +456,10 @@ mod tests {
             let sent = remote(&item, vec![EXTERNAL_ID.into()], &Facts::default());
             assert_eq!(sent.external_ids, [EXTERNAL_ID]);
             assert_eq!(sent.hash, sent.digest());
-            assert_eq!(local(ORIGIN, &sent), Some(federated(item)));
+            assert_eq!(
+                local(&ORIGIN.parse().unwrap(), &sent),
+                Some(federated(item))
+            );
         }
     }
 
@@ -475,7 +481,7 @@ mod tests {
             spoolframe_protocol::codec::decode(&wire).unwrap();
         let cached: spoolframe_protocol::federation::RemoteItem =
             serde_json::from_str(&serde_json::to_string(&replicated).unwrap()).unwrap();
-        let Some(Item::Movie(film)) = local(ORIGIN, &cached) else {
+        let Some(Item::Movie(film)) = local(&ORIGIN.parse().unwrap(), &cached) else {
             panic!("not a film")
         };
         assert_eq!(film.merge.rating_source, source);
@@ -495,7 +501,10 @@ mod tests {
             ..Facts::default()
         };
         let added = Some(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
-        let Some(Item::Movie(film)) = local(ORIGIN, &remote(&movie(), Vec::new(), &facts)) else {
+        let Some(Item::Movie(film)) = local(
+            &ORIGIN.parse().unwrap(),
+            &remote(&movie(), Vec::new(), &facts),
+        ) else {
             panic!("not a film")
         };
         assert_eq!(
@@ -507,7 +516,10 @@ mod tests {
             ),
             (added, Some(98), Some(94), Some(50 << 30))
         );
-        let Some(Item::Show(tv)) = local(ORIGIN, &remote(&show(), Vec::new(), &facts)) else {
+        let Some(Item::Show(tv)) = local(
+            &ORIGIN.parse().unwrap(),
+            &remote(&show(), Vec::new(), &facts),
+        ) else {
             panic!("not a show")
         };
         assert_eq!(
@@ -518,7 +530,10 @@ mod tests {
             ),
             (added, Some(98), Some(94))
         );
-        let Some(Item::Artist(band)) = local(ORIGIN, &remote(&artist(), Vec::new(), &facts)) else {
+        let Some(Item::Artist(band)) = local(
+            &ORIGIN.parse().unwrap(),
+            &remote(&artist(), Vec::new(), &facts),
+        ) else {
             panic!("not an artist")
         };
         assert_eq!(band.merge.added_at, added);
@@ -529,16 +544,23 @@ mod tests {
     #[test]
     fn an_id_of_a_paired_server_s_own_is_left_out() {
         let own = movie().id().clone();
-        let nested = MediaId::federated("aaaaaaaaaaaaaaaa", &own).unwrap();
+        let nested = MediaId::federated(&"aaaaaaaaaaaaaaaa".parse().unwrap(), &own);
         assert_eq!(
-            media_id(ORIGIN, MediaKind::Movie, &nested.to_string()),
+            media_id(
+                &ORIGIN.parse().unwrap(),
+                MediaKind::Movie,
+                &nested.to_string()
+            ),
             None
         );
-        assert!(media_id(ORIGIN, MediaKind::Movie, &own.to_string()).is_some());
+        assert!(media_id(&ORIGIN.parse().unwrap(), MediaKind::Movie, &own.to_string()).is_some());
         let poster = crate::test_support::poster();
-        let nested = ArtworkId::federated("aaaaaaaaaaaaaaaa", &poster).unwrap();
-        assert_eq!(artwork_id(ORIGIN, &nested.to_string()), None);
-        assert!(artwork_id(ORIGIN, &poster.to_string()).is_some());
+        let nested = ArtworkId::federated(&"aaaaaaaaaaaaaaaa".parse().unwrap(), &poster);
+        assert_eq!(
+            artwork_id(&ORIGIN.parse().unwrap(), &nested.to_string()),
+            None
+        );
+        assert!(artwork_id(&ORIGIN.parse().unwrap(), &poster.to_string()).is_some());
     }
 
     /// The fourth Codex pass on G8-06: an id in the federated namespace
@@ -546,8 +568,11 @@ mod tests {
     /// an item's, and such an item is not kept from a sync page.
     #[test]
     fn a_malformed_federated_id_is_left_out_and_not_kept() {
-        assert_eq!(media_id(ORIGIN, MediaKind::Movie, "fed:movie:x"), None);
-        assert_eq!(artwork_id(ORIGIN, "fed:x"), None);
+        assert_eq!(
+            media_id(&ORIGIN.parse().unwrap(), MediaKind::Movie, "fed:movie:x"),
+            None
+        );
+        assert_eq!(artwork_id(&ORIGIN.parse().unwrap(), "fed:x"), None);
         let sent = remote(&movie(), Vec::new(), &Facts::default());
         assert!(keepable(&sent));
         for id in ["fed:movie:x", "fed:movie:aaaaaaaaaaaaaaaa:plex:1"] {
@@ -679,7 +704,7 @@ mod tests {
         let sent = remote(&episode("12", "11", 1, 1), Vec::new(), &Facts::default());
         assert_eq!(
             local(
-                ORIGIN,
+                &ORIGIN.parse().unwrap(),
                 &RemoteItem {
                     kind: RemoteKind::Unknown,
                     ..sent.clone()
@@ -689,7 +714,7 @@ mod tests {
         );
         assert_eq!(
             local(
-                ORIGIN,
+                &ORIGIN.parse().unwrap(),
                 &RemoteItem {
                     parent: None,
                     ..sent.clone()
@@ -699,7 +724,7 @@ mod tests {
         );
         assert_eq!(
             local(
-                ORIGIN,
+                &ORIGIN.parse().unwrap(),
                 &RemoteItem {
                     id: "plex:movie:12".into(),
                     ..sent

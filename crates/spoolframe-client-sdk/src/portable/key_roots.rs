@@ -1166,7 +1166,12 @@ mod tests {
         let (phone, id, k) = phrase_removed().await;
         let credential = phone.pair_self(id, RootSigner::Key(&k)).await.unwrap();
         let proof = phone
-            .tie_proof(id, &[0x5a; 32], &[0xa5; 32], "sam")
+            .tie_proof(
+                id,
+                &spoolframe_protocol::EndpointKey::from_bytes([0x5a; 32]),
+                &[0xa5; 32],
+                "sam",
+            )
             .await
             .unwrap();
         match proof {
@@ -1399,12 +1404,19 @@ mod tests {
             assert_eq!(tv.credential(id).await.unwrap(), Some(genuine.clone()));
         }
         // The guest still signs in with the credential it was given.
-        let (sent, signature) = tv.prove(id, &[0x5a; 32], &[0xa5; 32]).await.unwrap();
+        let (sent, signature) = tv
+            .prove(
+                id,
+                &spoolframe_protocol::EndpointKey::from_bytes([0x5a; 32]),
+                &[0xa5; 32],
+            )
+            .await
+            .unwrap();
         assert_eq!(sent, genuine);
         assert_eq!(
             spoolframe_protocol::portable::verify_device_proof(
                 &sent,
-                &[0x5a; 32],
+                &spoolframe_protocol::EndpointKey::from_bytes([0x5a; 32]),
                 &[0xa5; 32],
                 &signature
             ),

@@ -267,12 +267,12 @@ fn merge(m: &Metadata) -> MergeFacts {
 /// The item's stable ids: Plex's guid, then the other agents'. Local-only
 /// guids (`local://…`, from items Plex could not match) are not stable
 /// across a rebuild and are left out.
-pub fn external_ids(m: &Metadata) -> Vec<String> {
+pub fn external_ids(m: &Metadata) -> Vec<spoolframe_types::ExternalId> {
     m.guid
         .iter()
         .chain(m.guids.iter().map(|g| &g.id))
         .filter(|id| !id.starts_with("local://"))
-        .cloned()
+        .map(|id| spoolframe_types::ExternalId::from(id.as_str()))
         .collect()
 }
 
@@ -1239,11 +1239,7 @@ mod tests {
             show.merge.external_ids[0],
             "plex://show/5d9c083d7b5c2e001e6578f9"
         );
-        assert!(
-            show.merge
-                .external_ids
-                .contains(&"tvdb://272644".to_owned())
-        );
+        assert!(show.merge.external_ids.contains(&"tvdb://272644".into()));
         let Item::Episode(episode) = only_item("metadata-episode") else {
             panic!("not an episode")
         };
@@ -1252,7 +1248,7 @@ mod tests {
             episode
                 .merge
                 .external_ids
-                .contains(&"tvdb://4961780".to_owned())
+                .contains(&"tvdb://4961780".into())
         );
         let Item::Artist(artist) = only_item("metadata-artist") else {
             panic!("not an artist")
@@ -1262,7 +1258,7 @@ mod tests {
             artist
                 .merge
                 .external_ids
-                .contains(&"mbid://c98d40fd-f6cf-4b26-883e-eaa515ee2851".to_owned())
+                .contains(&"mbid://c98d40fd-f6cf-4b26-883e-eaa515ee2851".into())
         );
         let Item::Album(album) = only_item("metadata-album") else {
             panic!("not an album")
@@ -1272,7 +1268,7 @@ mod tests {
             album
                 .merge
                 .external_ids
-                .contains(&"mbid://10cd56cf-7f76-408f-bde6-8008014e9cc9".to_owned())
+                .contains(&"mbid://10cd56cf-7f76-408f-bde6-8008014e9cc9".into())
         );
         let Item::Track(track) = only_item("metadata-track") else {
             panic!("not a track")
@@ -1282,7 +1278,7 @@ mod tests {
             track
                 .merge
                 .external_ids
-                .contains(&"mbid://d3f3bf31-5955-4c00-8083-eaecaaf4fee8".to_owned())
+                .contains(&"mbid://d3f3bf31-5955-4c00-8083-eaecaaf4fee8".into())
         );
     }
 

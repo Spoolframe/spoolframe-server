@@ -249,8 +249,8 @@ impl Lying {
         Response::Ok(match request {
             Request::Hello(_) => Reply::ServerInfo(ServerInfo {
                 name: "Alice's server".into(),
-                endpoint_id: String::new(),
-                server_id: SA_ID.into(),
+                endpoint_id: spoolframe_protocol::EndpointKey::from_bytes([0; 32]),
+                server_id: SA_ID.parse().unwrap(),
                 protocol_version: spoolframe_protocol::PROTOCOL_VERSION,
                 server_version: "0.0.0".into(),
                 auth_methods: Vec::new(),
@@ -260,12 +260,12 @@ impl Lying {
                 invite_only: true,
             }),
             Request::RedeemPlayToken(_) => Reply::PlayTokenRedeemed(PlayTokenRedeemed {
-                session: SessionId("sa's session".into()),
+                session: SessionId::from("sa's session"),
                 item: "plex:movie:1".parse().unwrap(),
                 scope: TokenScope::Play,
             }),
             Request::StartPlayback { .. } => Reply::PlaybackStarted {
-                handle: PlaybackHandle("sa's playback".into()),
+                handle: PlaybackHandle::from("sa's playback"),
                 plan: PlaybackPlan::Direct {
                     container: Container::Matroska,
                     video: None,
@@ -393,8 +393,8 @@ async fn sb_paired_with(test: &str, sa: &iroh::protocol::Router) -> TestServer {
         .store
         .add_peer(
             NewPeer {
-                server_id: SA_ID,
-                endpoint_id: &sa.endpoint().id().to_string(),
+                server_id: &SA_ID.parse().unwrap(),
+                endpoint_id: &spoolframe_kernel::identity::endpoint_key(&sa.endpoint().id()),
                 display_name: "Alice's server",
                 addrs: &addrs,
                 relays: &[],
@@ -414,7 +414,7 @@ async fn bob_plays(sb: &TestServer, features: &[&str]) -> (TestClient, SessionId
     let device = sb.loopback_client().await;
     device.hello_naming(mkv_capabilities(), features).await;
     let bob = device.login("bob", "correct horse").await;
-    let alien = MediaId::federated(SA_ID, &"plex:movie:1".parse().unwrap()).unwrap();
+    let alien = MediaId::federated(&SA_ID.parse().unwrap(), &"plex:movie:1".parse().unwrap());
     let start = Request::StartPlayback {
         id: alien,
         selection: Some(Selection::default()),
@@ -441,7 +441,7 @@ async fn both_answer(sb: &TestServer, device: &TestClient) {
         Response::Ok(Reply::Pong)
     );
     let sa = federation(sb)
-        .live_peer_by_server_id(SA_ID)
+        .live_peer_by_server_id(&SA_ID.parse().unwrap())
         .await
         .unwrap()
         .unwrap();

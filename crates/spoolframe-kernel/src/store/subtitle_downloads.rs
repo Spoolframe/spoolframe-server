@@ -3,20 +3,93 @@
 
 use sqlx::Row;
 
+use spoolframe_types::MediaId;
+
+use super::ids::SubtitleFileId;
 use super::{Store, StoreError};
+use crate::principal::{InvalidPrincipal, Principal};
+use spoolframe_protocol_types::{InvalidServerId, ServerId, SubtitleDownloadId};
+
+/// Who a subtitle download is counted and recorded under: a user here, or
+/// a paired server for its users (P8-07). Kept as the principal's text,
+/// or `pair:` and the server's id.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Downloader {
+    User(Principal),
+    Pair(ServerId),
+}
+
+/// What a pair's downloads are kept under, before its server id.
+const PAIR_PREFIX: &str = "pair:";
+
+/// Why text is no [`Downloader`].
+#[derive(Debug, thiserror::Error)]
+pub enum InvalidDownloader {
+    #[error(transparent)]
+    User(#[from] InvalidPrincipal),
+    #[error(transparent)]
+    Pair(#[from] InvalidServerId),
+}
+
+impl std::fmt::Display for Downloader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::User(principal) => principal.fmt(f),
+            Self::Pair(server) => write!(f, "{PAIR_PREFIX}{server}"),
+        }
+    }
+}
+
+impl std::str::FromStr for Downloader {
+    type Err = InvalidDownloader;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Ok(match text.strip_prefix(PAIR_PREFIX) {
+            Some(server) => Self::Pair(ServerId::parse(server)?),
+            None => Self::User(text.parse()?),
+        })
+    }
+}
+
+impl From<Principal> for Downloader {
+    fn from(principal: Principal) -> Self {
+        Self::User(principal)
+    }
+}
+
+impl sqlx::Type<sqlx::Sqlite> for Downloader {
+    fn type_info() -> sqlx::sqlite::SqliteTypeInfo {
+        <String as sqlx::Type<sqlx::Sqlite>>::type_info()
+    }
+}
+
+impl sqlx::Encode<'_, sqlx::Sqlite> for Downloader {
+    fn encode_by_ref(
+        &self,
+        buf: &mut sqlx::sqlite::SqliteArgumentsBuffer,
+    ) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
+        <String as sqlx::Encode<sqlx::Sqlite>>::encode(self.to_string(), buf)
+    }
+}
+
+impl<'r> sqlx::Decode<'r, sqlx::Sqlite> for Downloader {
+    fn decode(value: sqlx::sqlite::SqliteValueRef<'r>) -> Result<Self, sqlx::error::BoxDynError> {
+        Ok(<&str as sqlx::Decode<sqlx::Sqlite>>::decode(value)?.parse()?)
+    }
+}
 
 /// One downloaded subtitle (migrations 0036, 0037 and 0045).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadRow {
     /// The server's own id: its file's name.
-    pub id: String,
-    pub media_id: String,
+    pub id: SubtitleDownloadId,
+    pub media_id: MediaId,
     /// The media file it was downloaded for.
     pub media_path: String,
     /// `opensubtitles` or `subdl`: [`crate::subtitle_site::Source::id`].
     pub source: String,
     /// The site's id of the file: `5338574`, `3172974-3188291`.
-    pub file_id: String,
+    pub file_id: SubtitleFileId,
     pub language: String,
     pub release: String,
     /// `srt`, `ass` or `vtt`: its file's extension.
@@ -25,11 +98,10 @@ pub struct DownloadRow {
     /// A forced track: foreign parts and signs only. False in a row from
     /// before 0045.
     pub forced: bool,
-    /// `human`, `machine_translated` or `ai`.
-    pub origin: String,
+    /// Who made it.
+    pub origin: spoolframe_types::SubtitleOrigin,
     pub hash_match: bool,
-    /// A principal.
-    pub downloaded_by: String,
+    pub downloaded_by: Downloader,
     /// Their display name then.
     pub downloaded_name: String,
     pub downloaded_at: i64,
@@ -39,7 +111,7 @@ pub struct DownloadRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoggedDownload {
     /// Who downloaded it.
-    pub principal: String,
+    pub principal: Downloader,
     /// Their display name then; empty in a row from before 0044.
     pub name: String,
     /// `opensubtitles` or `subdl`; empty in a row from before 0044.
@@ -112,7 +184,10 @@ impl Store {
 
     /// Item `media_id`'s downloads in the order they were made (rowid): the order their tracks
     /// come in.
-    pub async fn subtitle_downloads(&self, media_id: &str) -> Result<Vec<DownloadRow>, StoreError> {
+    pub async fn subtitle_downloads(
+        &self,
+        media_id: &MediaId,
+    ) -> Result<Vec<DownloadRow>, StoreError> {
         let rows = sqlx::query(concat!(
             "SELECT ",
             columns!(),
@@ -137,9 +212,9 @@ impl Store {
     /// Item `media_id`'s download of the site's `file_id`, if it has one.
     pub async fn subtitle_download_of(
         &self,
-        media_id: &str,
+        media_id: &MediaId,
         source: &str,
-        file_id: &str,
+        file_id: &SubtitleFileId,
     ) -> Result<Option<DownloadRow>, StoreError> {
         let found = sqlx::query(concat!(
             "SELECT ",
@@ -173,7 +248,7 @@ impl Store {
     pub async fn replace_subtitle_download(
         &self,
         download: &DownloadRow,
-        replacing: Option<&str>,
+        replacing: Option<&SubtitleDownloadId>,
     ) -> Result<Vec<DownloadRow>, StoreError> {
         let mut tx = self.pool.begin().await?;
         if let Some(old) = replacing {
@@ -197,7 +272,7 @@ impl Store {
         .bind(&download.format)
         .bind(download.hearing_impaired)
         .bind(download.forced)
-        .bind(&download.origin)
+        .bind(download.origin)
         .bind(download.hash_match)
         .bind(&download.downloaded_by)
         .bind(&download.downloaded_name)
@@ -240,7 +315,7 @@ impl Store {
     /// counts under the user's daily limit here as their own do.
     pub async fn log_subtitle_download(
         &self,
-        principal: &str,
+        principal: &Downloader,
         name: &str,
         source: &str,
     ) -> Result<(), StoreError> {
@@ -256,7 +331,7 @@ impl Store {
     async fn log_download(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-        principal: &str,
+        principal: &Downloader,
         at: i64,
         source: &str,
         name: &str,
@@ -284,8 +359,8 @@ impl Store {
     /// there was none.
     pub async fn remove_subtitle_download(
         &self,
-        id: &str,
-        by: &str,
+        id: &SubtitleDownloadId,
+        by: &Downloader,
     ) -> Result<Option<(DownloadRow, Vec<DownloadRow>)>, StoreError> {
         let mut tx = self.pool.begin().await?;
         let found = sqlx::query(concat!(
@@ -318,8 +393,8 @@ impl Store {
     /// (site, the site's file id).
     pub async fn subtitle_rejections(
         &self,
-        media_id: &str,
-    ) -> Result<Vec<(String, String)>, StoreError> {
+        media_id: &MediaId,
+    ) -> Result<Vec<(String, SubtitleFileId)>, StoreError> {
         let rows =
             sqlx::query("SELECT source, file_id FROM subtitle_rejections WHERE media_id = ?1")
                 .bind(media_id)
@@ -333,7 +408,10 @@ impl Store {
 
     /// When each of `principal`'s downloads of the last day was made,
     /// oldest first.
-    pub async fn subtitle_downloads_today(&self, principal: &str) -> Result<Vec<i64>, StoreError> {
+    pub async fn subtitle_downloads_today(
+        &self,
+        principal: &Downloader,
+    ) -> Result<Vec<i64>, StoreError> {
         let rows = sqlx::query(
             "SELECT at FROM subtitle_download_log WHERE principal = ?1 AND at > ?2 ORDER BY at",
         )
@@ -373,7 +451,7 @@ impl Store {
 
     /// Whether `principal` may download subtitles: unless an admin took
     /// it from them.
-    pub async fn may_download_subtitles(&self, principal: &str) -> Result<bool, StoreError> {
+    pub async fn may_download_subtitles(&self, principal: &Downloader) -> Result<bool, StoreError> {
         let denied = sqlx::query("SELECT 1 FROM subtitle_download_denied WHERE principal = ?1")
             .bind(principal)
             .fetch_optional(&self.pool)
@@ -384,9 +462,9 @@ impl Store {
     /// Let `principal` download subtitles, or not, as admin `by` says.
     pub async fn set_may_download_subtitles(
         &self,
-        principal: &str,
+        principal: &Downloader,
         allowed: bool,
-        by: &str,
+        by: &Principal,
     ) -> Result<(), StoreError> {
         if allowed {
             sqlx::query("DELETE FROM subtitle_download_denied WHERE principal = ?1")
@@ -408,19 +486,52 @@ impl Store {
     }
 
     /// Every principal an admin took downloading from.
-    pub async fn subtitle_download_denied(&self) -> Result<Vec<String>, StoreError> {
+    pub async fn subtitle_download_denied(&self) -> Result<Vec<Downloader>, StoreError> {
         let rows = sqlx::query("SELECT principal FROM subtitle_download_denied ORDER BY principal")
             .fetch_all(&self.pool)
             .await?;
         Ok(rows
             .iter()
-            .map(|r| r.try_get::<String, _>("principal"))
+            .map(|r| r.try_get::<Downloader, _>("principal"))
             .collect::<Result<_, _>>()?)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    /// Test user `n`'s downloads: a principal's.
+    fn by(n: &str) -> &'static Downloader {
+        crate::store::test_helpers::parsed(&format!("local:00000000-0000-0000-0000-00000000000{n}"))
+    }
+
+    /// A downloader is kept as the text the log always held: a user's
+    /// principal, or `pair:` and the server's id; and read back from it.
+    #[test]
+    fn a_downloader_is_its_principal_or_its_pair_s_text() {
+        let pair: Downloader = "pair:mzxw6ytbojtg633c".parse().unwrap();
+        assert_eq!(
+            (
+                by("1").to_string(),
+                pair.to_string(),
+                matches!(pair, Downloader::Pair(_)),
+                "pair:not-a-server".parse::<Downloader>().is_err(),
+            ),
+            (
+                "local:00000000-0000-0000-0000-000000000001".to_owned(),
+                "pair:mzxw6ytbojtg633c".to_owned(),
+                true,
+                true,
+            )
+        );
+    }
+
+    fn user(n: &str) -> Principal {
+        match by(n) {
+            Downloader::User(principal) => *principal,
+            Downloader::Pair(_) => unreachable!("a user's"),
+        }
+    }
+
     use std::time::Duration;
 
     use super::super::test_helpers::test_store;
@@ -429,19 +540,19 @@ mod tests {
     /// Item 1's rejected file ids at `source`.
     async fn rejected(store: &Store, source: &str) -> Vec<String> {
         store
-            .subtitle_rejections("plex:movie:1")
+            .subtitle_rejections(&"plex:movie:1".parse().unwrap())
             .await
             .unwrap()
             .into_iter()
             .filter(|(s, _)| s == source)
-            .map(|(_, id)| id)
+            .map(|(_, id)| id.into_string())
             .collect()
     }
 
     fn download(id: &str, file_id: &str, by: &str, at: i64) -> DownloadRow {
         DownloadRow {
             id: id.into(),
-            media_id: "plex:movie:1".into(),
+            media_id: "plex:movie:1".parse().unwrap(),
             media_path: "/films/Film.mkv".into(),
             source: "opensubtitles".into(),
             file_id: file_id.into(),
@@ -450,9 +561,9 @@ mod tests {
             format: "srt".into(),
             hearing_impaired: false,
             forced: false,
-            origin: "human".into(),
+            origin: spoolframe_types::SubtitleOrigin::Human,
             hash_match: false,
-            downloaded_by: by.into(),
+            downloaded_by: by.parse().unwrap(),
             downloaded_name: "Alice".into(),
             downloaded_at: at,
         }
@@ -463,19 +574,37 @@ mod tests {
         let store = test_store("subtitle-downloads").await;
         let now = store.now();
         store
-            .put_subtitle_download(&download("d1", "7", "local:1", now))
+            .put_subtitle_download(&download(
+                "d1",
+                "7",
+                "local:00000000-0000-0000-0000-000000000001",
+                now,
+            ))
             .await
             .unwrap();
         assert_eq!(
             store
-                .subtitle_download_of("plex:movie:1", "opensubtitles", "7")
+                .subtitle_download_of(
+                    &"plex:movie:1".parse().unwrap(),
+                    "opensubtitles",
+                    &"7".into()
+                )
                 .await
                 .unwrap(),
-            Some(download("d1", "7", "local:1", now))
+            Some(download(
+                "d1",
+                "7",
+                "local:00000000-0000-0000-0000-000000000001",
+                now
+            ))
         );
         assert_eq!(
             store
-                .subtitle_download_of("plex:movie:2", "opensubtitles", "7")
+                .subtitle_download_of(
+                    &"plex:movie:2".parse().unwrap(),
+                    "opensubtitles",
+                    &"7".into()
+                )
                 .await
                 .unwrap(),
             None
@@ -483,7 +612,12 @@ mod tests {
         // One result once per item.
         assert!(
             store
-                .put_subtitle_download(&download("d2", "7", "local:1", now))
+                .put_subtitle_download(&download(
+                    "d2",
+                    "7",
+                    "local:00000000-0000-0000-0000-000000000001",
+                    now
+                ))
                 .await
                 .is_err()
         );
@@ -496,28 +630,41 @@ mod tests {
         let store = test_store("subtitle-downloads-removed").await;
         let now = store.now();
         store
-            .put_subtitle_download(&download("d1", "7", "local:1", now))
+            .put_subtitle_download(&download(
+                "d1",
+                "7",
+                "local:00000000-0000-0000-0000-000000000001",
+                now,
+            ))
             .await
             .unwrap();
         let removed = store
-            .remove_subtitle_download("d1", "local:1")
+            .remove_subtitle_download(&"d1".into(), by("1"))
             .await
             .unwrap();
-        assert_eq!(removed.map(|(r, _)| r.file_id).as_deref(), Some("7"));
+        assert_eq!(
+            removed.map(|(r, _)| r.file_id.into_string()).as_deref(),
+            Some("7")
+        );
         assert_eq!(
             store
-                .remove_subtitle_download("d1", "local:1")
+                .remove_subtitle_download(&"d1".into(), by("1"))
                 .await
                 .unwrap(),
             None
         );
         assert_eq!(rejected(&store, "opensubtitles").await, ["7"]);
         assert_eq!(
-            store.subtitle_downloads_today("local:1").await.unwrap(),
+            store.subtitle_downloads_today(by("1")).await.unwrap(),
             [now]
         );
         store
-            .put_subtitle_download(&download("d3", "7", "local:2", now))
+            .put_subtitle_download(&download(
+                "d3",
+                "7",
+                "local:00000000-0000-0000-0000-000000000002",
+                now,
+            ))
             .await
             .unwrap();
         assert!(rejected(&store, "opensubtitles").await.is_empty());
@@ -532,20 +679,30 @@ mod tests {
         let now = store.now();
         let ids = |rows: &[DownloadRow]| rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
         let kept = store
-            .put_subtitle_download(&download("d1", "7", "local:1", now))
+            .put_subtitle_download(&download(
+                "d1",
+                "7",
+                "local:00000000-0000-0000-0000-000000000001",
+                now,
+            ))
             .await
             .unwrap();
         assert_eq!(ids(&kept), ["d1"]);
-        let mut elsewhere = download("d9", "9", "local:1", now);
+        let mut elsewhere = download("d9", "9", "local:00000000-0000-0000-0000-000000000001", now);
         elsewhere.media_path = "/media/Other.mkv".into();
         store.put_subtitle_download(&elsewhere).await.unwrap();
         let kept = store
-            .put_subtitle_download(&download("d2", "8", "local:2", now))
+            .put_subtitle_download(&download(
+                "d2",
+                "8",
+                "local:00000000-0000-0000-0000-000000000002",
+                now,
+            ))
             .await
             .unwrap();
         assert_eq!(ids(&kept), ["d1", "d2"], "not another file's");
         let (removed, left) = store
-            .remove_subtitle_download("d1", "local:1")
+            .remove_subtitle_download(&"d1".into(), by("1"))
             .await
             .unwrap()
             .unwrap();
@@ -558,22 +715,36 @@ mod tests {
     async fn a_subdl_id_is_kept_as_it_is_and_apart_from_opensubtitles() {
         let store = test_store("subtitle-downloads-subdl").await;
         let now = store.now();
-        let mut subdl = download("d1", "3172974-3188291", "local:1", now);
+        let mut subdl = download(
+            "d1",
+            "3172974-3188291",
+            "local:00000000-0000-0000-0000-000000000001",
+            now,
+        );
         subdl.source = "subdl".into();
         store.put_subtitle_download(&subdl).await.unwrap();
         store
-            .put_subtitle_download(&download("d2", "3172974-3188291", "local:1", now))
+            .put_subtitle_download(&download(
+                "d2",
+                "3172974-3188291",
+                "local:00000000-0000-0000-0000-000000000001",
+                now,
+            ))
             .await
             .unwrap();
         assert_eq!(
             store
-                .subtitle_download_of("plex:movie:1", "subdl", "3172974-3188291")
+                .subtitle_download_of(
+                    &"plex:movie:1".parse().unwrap(),
+                    "subdl",
+                    &"3172974-3188291".into()
+                )
                 .await
                 .unwrap(),
             Some(subdl)
         );
         store
-            .remove_subtitle_download("d1", "local:1")
+            .remove_subtitle_download(&"d1".into(), by("1"))
             .await
             .unwrap();
         assert_eq!(rejected(&store, "subdl").await, ["3172974-3188291"]);
@@ -607,11 +778,11 @@ mod tests {
                language, release, format, hearing_impaired, origin, hash_match, \
                downloaded_by, downloaded_name, downloaded_at) VALUES \
                ('b', 'plex:movie:1', '/f.mkv', 'opensubtitles', 5338574, 'en', 'R', 'srt', \
-                0, 'human', 0, 'local:1', 'Alice', 5), \
+                0, 'human', 0, 'local:00000000-0000-0000-0000-000000000001', 'Alice', 5), \
                ('a', 'plex:movie:1', '/f.mkv', 'opensubtitles', 42, 'en', 'R', 'srt', \
-                0, 'human', 0, 'local:1', 'Alice', 5); \
+                0, 'human', 0, 'local:00000000-0000-0000-0000-000000000001', 'Alice', 5); \
              INSERT INTO subtitle_rejections (media_id, source, file_id, rejected_by, \
-               rejected_at) VALUES ('plex:movie:1', 'opensubtitles', 7, 'local:1', 6);",
+               rejected_at) VALUES ('plex:movie:1', 'opensubtitles', 7, 'local:00000000-0000-0000-0000-000000000001', 6);",
         )
         .execute(&pool)
         .await
@@ -619,7 +790,10 @@ mod tests {
         pool.close().await;
 
         let store = Store::open(dir.as_ref()).await.unwrap();
-        let kept = store.subtitle_downloads("plex:movie:1").await.unwrap();
+        let kept = store
+            .subtitle_downloads(&"plex:movie:1".parse().unwrap())
+            .await
+            .unwrap();
         assert_eq!(
             kept.iter()
                 .map(|r| (r.id.as_str(), r.file_id.as_str()))
@@ -638,19 +812,29 @@ mod tests {
         let store = test_store("subtitle-downloads-log").await;
         let now = store.now();
         store
-            .put_subtitle_download(&download("d1", "7", "local:1", now))
+            .put_subtitle_download(&download(
+                "d1",
+                "7",
+                "local:00000000-0000-0000-0000-000000000001",
+                now,
+            ))
             .await
             .unwrap();
-        let mut subdl = download("d2", "3172974-3188291", "local:2", now);
+        let mut subdl = download(
+            "d2",
+            "3172974-3188291",
+            "local:00000000-0000-0000-0000-000000000002",
+            now,
+        );
         subdl.source = "subdl".into();
         subdl.downloaded_name = "Bob".into();
         store.put_subtitle_download(&subdl).await.unwrap();
         store
-            .remove_subtitle_download("d1", "local:1")
+            .remove_subtitle_download(&"d1".into(), by("1"))
             .await
             .unwrap();
         let logged = |principal: &str, name: &str, source: &str| LoggedDownload {
-            principal: principal.into(),
+            principal: principal.parse().unwrap(),
             name: name.into(),
             source: source.into(),
             at: now,
@@ -658,8 +842,12 @@ mod tests {
         assert_eq!(
             store.subtitle_download_log().await.unwrap(),
             [
-                logged("local:1", "Alice", "opensubtitles"),
-                logged("local:2", "Bob", "subdl"),
+                logged(
+                    "local:00000000-0000-0000-0000-000000000001",
+                    "Alice",
+                    "opensubtitles"
+                ),
+                logged("local:00000000-0000-0000-0000-000000000002", "Bob", "subdl"),
             ]
         );
         store
@@ -673,7 +861,12 @@ mod tests {
         let store = test_store("subtitle-downloads-day").await;
         let now = store.now();
         store
-            .put_subtitle_download(&download("d1", "7", "local:1", now))
+            .put_subtitle_download(&download(
+                "d1",
+                "7",
+                "local:00000000-0000-0000-0000-000000000001",
+                now,
+            ))
             .await
             .unwrap();
         store
@@ -681,7 +874,7 @@ mod tests {
             .advance(Duration::from_secs(DAY_SECS as u64 + 1));
         assert!(
             store
-                .subtitle_downloads_today("local:1")
+                .subtitle_downloads_today(by("1"))
                 .await
                 .unwrap()
                 .is_empty()
@@ -691,18 +884,21 @@ mod tests {
     #[tokio::test]
     async fn an_admin_takes_downloading_away_and_gives_it_back() {
         let store = test_store("subtitle-downloads-denied").await;
-        assert!(store.may_download_subtitles("local:2").await.unwrap());
+        assert!(store.may_download_subtitles(by("2")).await.unwrap());
         store
-            .set_may_download_subtitles("local:2", false, "local:1")
+            .set_may_download_subtitles(by("2"), false, &user("1"))
             .await
             .unwrap();
-        assert!(!store.may_download_subtitles("local:2").await.unwrap());
-        assert!(store.may_download_subtitles("local:3").await.unwrap());
-        assert_eq!(store.subtitle_download_denied().await.unwrap(), ["local:2"]);
+        assert!(!store.may_download_subtitles(by("2")).await.unwrap());
+        assert!(store.may_download_subtitles(by("3")).await.unwrap());
+        assert_eq!(
+            store.subtitle_download_denied().await.unwrap(),
+            [by("2").clone()]
+        );
         store
-            .set_may_download_subtitles("local:2", true, "local:1")
+            .set_may_download_subtitles(by("2"), true, &user("1"))
             .await
             .unwrap();
-        assert!(store.may_download_subtitles("local:2").await.unwrap());
+        assert!(store.may_download_subtitles(by("2")).await.unwrap());
     }
 }

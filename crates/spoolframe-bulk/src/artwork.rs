@@ -732,7 +732,10 @@ mod tests {
         async fn item(&self, _: &MediaId) -> Result<ItemWithChildren, CatalogError> {
             unreachable!()
         }
-        async fn external_ids(&self, _: &MediaId) -> Result<Vec<String>, CatalogError> {
+        async fn external_ids(
+            &self,
+            _: &MediaId,
+        ) -> Result<Vec<spoolframe_types::ExternalId>, CatalogError> {
             unreachable!()
         }
         async fn search(&self, _: &SearchQuery) -> Result<Found, CatalogError> {
@@ -862,7 +865,7 @@ mod tests {
     async fn a_paired_server_s_backdrop_is_scanned_when_it_is_fetched() {
         crate::catalog::scope::as_person(async move {
             let (cache, _, _kept) = scanning("faces-federated").await;
-            let id = ArtworkId::federated("mzxw6ytbojtg633c", &backdrop(1)).unwrap();
+            let id = ArtworkId::federated(&"mzxw6ytbojtg633c".parse().unwrap(), &backdrop(1));
             cache.get(&id, ArtworkSize::Original).await.unwrap();
             assert_eq!(scans(&cache, &id).await, Some(0));
         })
@@ -1062,7 +1065,7 @@ mod tests {
     async fn a_paired_server_s_original_is_not_kept_twice() {
         crate::catalog::scope::as_person(async move {
             let (cache, catalog, _dir) = cache("fed-originals", ROOMY).await;
-            let theirs = ArtworkId::federated("aaaaaaaaaaaaaaaa", &id(1)).unwrap();
+            let theirs = ArtworkId::federated(&"aaaaaaaaaaaaaaaa".parse().unwrap(), &id(1));
             for _ in 0..2 {
                 cache.get(&theirs, ArtworkSize::Original).await.unwrap();
             }

@@ -208,7 +208,14 @@ impl AppPasskeys {
             .start_passkey_registration(handle, user_name, display_name, exclude)
             .map_err(|e| e.to_string())?;
         let nonce = nonce().map_err(|e| e.to_string())?;
-        let state = with_challenge(state, "rs", &app_passkey_challenge(server, &nonce))?;
+        let state = with_challenge(
+            state,
+            "rs",
+            &app_passkey_challenge(
+                &spoolframe_protocol::EndpointKey::from_bytes(*server),
+                &nonce,
+            ),
+        )?;
         Ok(Started {
             user_id: options.public_key.user.id.to_vec(),
             nonce,
@@ -312,7 +319,13 @@ impl AppPasskeys {
             .ok_or(CeremonyError::NoCeremony)?;
         let (id, json) = self.party.made(&registered(made), &state)?;
         let record = store
-            .add_passkey(user.id, &id, name, &json, &self.party.rp_id)
+            .add_passkey(
+                user.id,
+                &spoolframe_protocol::CredentialId::from(id),
+                name,
+                &json,
+                &self.party.rp_id,
+            )
             .await?;
         tracing::info!(username = %user.username, passkey = %record.name, "app passkey added");
         Ok(record)
@@ -392,7 +405,7 @@ impl AppPasskeys {
             username: begun.username,
             display_name: begun.display_name,
             handle: begun.handle,
-            credential_id,
+            credential_id: spoolframe_protocol::CredentialId::from(credential_id),
             credential,
             name,
             rp_id: self.party.rp_id.clone(),
@@ -421,8 +434,15 @@ impl AppPasskeys {
             .start_discoverable_authentication()
             .map_err(|e| SignInError::Internal(e.to_string()))?;
         let nonce = nonce().map_err(|e| SignInError::Internal(e.to_string()))?;
-        let state = with_challenge(state, "ast", &app_passkey_challenge(server, &nonce))
-            .map_err(SignInError::Internal)?;
+        let state = with_challenge(
+            state,
+            "ast",
+            &app_passkey_challenge(
+                &spoolframe_protocol::EndpointKey::from_bytes(*server),
+                &nonce,
+            ),
+        )
+        .map_err(SignInError::Internal)?;
         let mut sign_ins = self.sign_ins.lock();
         let now = self.clock.now();
         self.room_for(&mut sign_ins, endpoint, now)?;
@@ -482,7 +502,7 @@ impl AppPasskeys {
             .await?
             .into_iter()
             .filter(|p| p.rp_id == self.party.rp_id)
-            .map(|p| p.credential_id)
+            .map(|p| p.credential_id.into_string())
             .collect();
         if allowed.is_empty() {
             return Ok(None);
@@ -498,8 +518,15 @@ impl AppPasskeys {
             .start_discoverable_authentication()
             .map_err(|e| SignInError::Internal(e.to_string()))?;
         let nonce = nonce().map_err(|e| SignInError::Internal(e.to_string()))?;
-        let state = with_challenge(state, "ast", &app_passkey_challenge(server, &nonce))
-            .map_err(SignInError::Internal)?;
+        let state = with_challenge(
+            state,
+            "ast",
+            &app_passkey_challenge(
+                &spoolframe_protocol::EndpointKey::from_bytes(*server),
+                &nonce,
+            ),
+        )
+        .map_err(SignInError::Internal)?;
         let mut confirms = self.confirms.lock();
         let now = self.clock.now();
         confirms.retain(|_, (_, expires_at)| *expires_at > now);
@@ -648,7 +675,10 @@ mod tests {
             .webauthn
             .start_passkey_registration(handle, "alice", "Alice", None)
             .unwrap();
-        let challenge = app_passkey_challenge(&SERVER, &nonce().unwrap());
+        let challenge = app_passkey_challenge(
+            &spoolframe_protocol::EndpointKey::from_bytes(SERVER),
+            &nonce().unwrap(),
+        );
         let unchanged = copy(&state);
         let state = with_challenge(state, "rs", &challenge).unwrap();
         let mut options = creation.public_key;
@@ -670,7 +700,10 @@ mod tests {
 
         // Sign-in: the same, with the discoverable ceremony's state.
         let (_, state) = party.webauthn.start_discoverable_authentication().unwrap();
-        let challenge = app_passkey_challenge(&SERVER, &nonce().unwrap());
+        let challenge = app_passkey_challenge(
+            &spoolframe_protocol::EndpointKey::from_bytes(SERVER),
+            &nonce().unwrap(),
+        );
         let unchanged = copy(&state);
         let state = with_challenge(state, "ast", &challenge).unwrap();
         let options = serde_json::from_value(json!({

@@ -18,6 +18,7 @@
 //! show the device's name and [`RelayOffer::fingerprint`]; on "yes",
 //! [`Client::answer_relay_pairing`] (one touch on the key).
 
+use spoolframe_protocol::EndpointKey;
 use std::time::{Duration, Instant};
 
 use iroh::EndpointId;
@@ -27,7 +28,7 @@ use spoolframe_protocol::pairing::{
 use spoolframe_protocol::{Reply, Request};
 
 use crate::SdkError;
-use crate::client::{Client, parse_id};
+use crate::client::{Client, dial_id, endpoint_key};
 use crate::pairing::Paired;
 use crate::portable::{
     DeviceKey, DevicePublicKey, GuestServer, IdentityRecord, PortableIdentityState, PortableUserId,
@@ -70,7 +71,7 @@ impl RelayPairing {
 /// A pairing request a root terminal fetched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayOffer {
-    pub server: String,
+    pub server: EndpointKey,
     pub offer: PairingOffer,
 }
 
@@ -114,10 +115,10 @@ impl Client {
     /// the identity is not known.
     pub async fn fetch_identity_record(
         &self,
-        endpoint_id: &str,
+        endpoint_id: &EndpointKey,
         user: PortableUserId,
     ) -> Result<IdentityRecord, SdkError> {
-        let server = parse_id(endpoint_id)?;
+        let server = dial_id(endpoint_id)?;
         match self
             .call(server, None, Request::IdentityRecord { user })
             .await?
@@ -139,10 +140,10 @@ impl Client {
     /// known there has it.
     pub async fn fetch_identity_record_by_handle(
         &self,
-        endpoint_id: &str,
+        endpoint_id: &EndpointKey,
         handle: [u8; HANDLE_LEN],
     ) -> Result<IdentityRecord, SdkError> {
-        let server = parse_id(endpoint_id)?;
+        let server = dial_id(endpoint_id)?;
         match self
             .call(server, None, Request::IdentityRecordByHandle { handle })
             .await?
@@ -172,7 +173,7 @@ impl Client {
     /// no credential under [`PORTABLE_RP`] at all.
     pub async fn recover_with_key(
         &self,
-        endpoint_id: &str,
+        endpoint_id: &EndpointKey,
         key: &dyn SecurityKey,
         name: &str,
     ) -> Result<PortableUserId, SdkError> {
@@ -228,10 +229,10 @@ impl Client {
     /// known, and becomes the identity's when the answer is accepted.
     pub async fn offer_relay_pairing(
         &self,
-        endpoint_id: &str,
+        endpoint_id: &EndpointKey,
         name: &str,
     ) -> Result<RelayPairing, SdkError> {
-        let server = parse_id(endpoint_id)?;
+        let server = dial_id(endpoint_id)?;
         self.guests_allowed().await?;
         let device_key = self.portable().pending_device_key().await?;
         let mut random = [0u8; RELAY_CODE_LEN];
@@ -266,7 +267,7 @@ impl Client {
         };
         saved
             .into_iter()
-            .find(|s| s.endpoint_id == id.to_string())
+            .find(|s| s.endpoint_id == endpoint_key(&id))
             .map(|s| s.name)
             .or_else(|| self.hello(id).map(|info| info.name))
     }
@@ -380,7 +381,7 @@ impl Client {
             .server_name(answer.server)
             .await
             .map(|name| GuestServer {
-                endpoint_id: answer.server.to_string(),
+                endpoint_id: endpoint_key(&answer.server),
                 name,
             });
         if let Err(e) = self.portable().note_paired(identity, server).await {
@@ -404,10 +405,10 @@ impl Client {
     /// answering.
     pub async fn fetch_relay_pairing(
         &self,
-        endpoint_id: &str,
+        endpoint_id: &EndpointKey,
         code: &str,
     ) -> Result<RelayOffer, SdkError> {
-        let server = parse_id(endpoint_id)?;
+        let server = dial_id(endpoint_id)?;
         let code = RelayCode::parse(code).ok_or_else(|| {
             SdkError::InvalidInput("a pairing code is 10 letters and digits".into())
         })?;
@@ -416,7 +417,7 @@ impl Client {
             .await?
         {
             Reply::PairingOffered(offer) if offer.code == code => Ok(RelayOffer {
-                server: endpoint_id.to_owned(),
+                server: *endpoint_id,
                 offer,
             }),
             other => Err(SdkError::Protocol(format!(
@@ -437,7 +438,7 @@ impl Client {
         signer: RootSigner<'_>,
         label: Option<&str>,
     ) -> Result<(), SdkError> {
-        let server = parse_id(&offer.server)?;
+        let server = dial_id(&offer.server)?;
         let portable = self.portable();
         let credential = portable
             .issue_credential_by(identity, signer, offer.offer.device_key, label)
@@ -567,10 +568,22 @@ mod tests {
             guest.credential(id).await.unwrap(),
             Some(credential.clone())
         );
-        let (sent, signature) = guest.prove(id, &SERVER, &NONCE).await.unwrap();
+        let (sent, signature) = guest
+            .prove(
+                id,
+                &spoolframe_protocol::EndpointKey::from_bytes(SERVER),
+                &NONCE,
+            )
+            .await
+            .unwrap();
         assert_eq!(sent, credential);
         assert_eq!(
-            spoolframe_protocol::portable::verify_device_proof(&sent, &SERVER, &NONCE, &signature),
+            spoolframe_protocol::portable::verify_device_proof(
+                &sent,
+                &spoolframe_protocol::EndpointKey::from_bytes(SERVER),
+                &NONCE,
+                &signature
+            ),
             Ok(())
         );
         tv.close().await;
@@ -637,8 +650,8 @@ mod tests {
             storage,
             &[crate::servers::SavedServer::pinned_now(
                 "Friend's server".into(),
-                server.to_string(),
-                "friend-id".into(),
+                crate::client::endpoint_key(&server),
+                spoolframe_protocol::ServerId::parse("friendaaaaaaaaaa").unwrap(),
                 Vec::new(),
                 true,
             )],
@@ -660,7 +673,7 @@ mod tests {
         assert_eq!(
             listed[0].server,
             Some(crate::portable::GuestServer {
-                endpoint_id: server.to_string(),
+                endpoint_id: crate::client::endpoint_key(&server),
                 name: "Friend's server".into(),
             })
         );

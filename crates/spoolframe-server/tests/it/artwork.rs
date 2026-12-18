@@ -41,7 +41,7 @@ async fn artwork_needs_a_valid_session() {
     let server = TestServer::start("artwork-no-session").await;
     let tv = server.client().await;
     tv.hello().await;
-    let made_up = spoolframe_protocol::SessionId("made-up".into());
+    let made_up = spoolframe_protocol::SessionId::from("made-up");
     let (response, bytes) = tv.artwork(&made_up, poster(), ArtworkSize::Small).await;
     assert_eq!(response, ArtworkResponse::Err(Error::Unauthenticated));
     assert!(bytes.is_empty());

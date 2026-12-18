@@ -12,6 +12,7 @@ use spoolframe_types::LibraryId;
 use super::{AdminApi, IntoRpc, error, internal};
 use crate::principal::Principal;
 use crate::sharing::Sharing;
+use crate::store::federation::PeerId;
 
 impl AdminApi {
     /// Who each source is shared with, or why there is no telling.
@@ -41,10 +42,10 @@ impl AdminApi {
                     continue;
                 }
                 by_source
-                    .entry(grant.library)
+                    .entry(grant.library.to_string())
                     .or_default()
                     .push(SharedPair {
-                        peer: peer.id.clone(),
+                        peer: peer.id.clone().into(),
                         name: name.clone(),
                     });
             }
@@ -200,7 +201,7 @@ impl AdminApi {
             for pair in &granted {
                 if !wanted.contains(pair.peer.as_str()) {
                     federation
-                        .unshare(&pair.peer, source, by)
+                        .unshare(&PeerId::from(pair.peer.clone()), id, by)
                         .await
                         .map_err(internal)?;
                 }
@@ -208,7 +209,7 @@ impl AdminApi {
             for peer in wanted {
                 if !granted.iter().any(|p| p.peer == peer) {
                     federation
-                        .share(peer, std::slice::from_ref(id), by)
+                        .share(&PeerId::from(peer.to_owned()), std::slice::from_ref(id), by)
                         .await
                         .map_err(super::federation::share_error)?;
                 }
@@ -290,7 +291,7 @@ impl AdminApi {
                 .map_err(internal)?
                 .into_iter()
                 .filter(|p| p.live())
-                .map(|p| p.id)
+                .map(|p| p.id.into())
                 .collect(),
         ))
     }
@@ -344,7 +345,10 @@ impl AdminApi {
         Ok(servers
             .iter()
             .map(|(server, server_name)| PlexServerDirection {
-                direction: chosen.get(server).copied().unwrap_or(SyncDirection::Both),
+                direction: chosen
+                    .get(&server.as_str().into())
+                    .copied()
+                    .unwrap_or(SyncDirection::Both),
                 server: server.clone(),
                 server_name: server_name.clone(),
             })
@@ -366,7 +370,7 @@ impl AdminApi {
         }
         self.auth
             .store()
-            .set_plex_sync_direction(principal, server, direction)
+            .set_plex_sync_direction(principal, &server.into(), direction)
             .await
             .map_err(internal)
     }

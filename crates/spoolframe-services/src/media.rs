@@ -83,7 +83,7 @@ impl Media<'_> {
 
     /// What a track override for `id` applies to: its show for an episode,
     /// so a pick carries to the rest of the series; else `id` itself.
-    pub async fn override_scope(&self, id: &MediaId) -> Result<String, MediaError> {
+    pub async fn override_scope(&self, id: &MediaId) -> Result<MediaId, MediaError> {
         Ok(crate::tracks::override_scope(self.services.catalog.as_ref(), id).await?)
     }
 

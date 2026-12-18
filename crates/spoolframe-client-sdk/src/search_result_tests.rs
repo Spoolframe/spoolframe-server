@@ -7,6 +7,13 @@ use spoolframe_types::{MediaId, Namespace, Person, PersonId, PersonRole, SearchK
 use super::*;
 use crate::test_fixtures::{hit, movie};
 
+/// A paired server's id, as a hit from it names it.
+const SA: &str = "saaaaaaaaaaaaaaa";
+
+fn sa() -> spoolframe_protocol::ServerId {
+    spoolframe_protocol::ServerId::parse(SA).unwrap()
+}
+
 fn movies<T>(items: Vec<T>) -> SearchResults<T> {
     SearchResults {
         groups: vec![SearchGroup {
@@ -36,7 +43,7 @@ fn a_plain_search_s_items_are_this_server_s() {
         (
             own.groups[0].items[0].copies.is_none(),
             own.counts.movies,
-            results.clone().only_from(Some("sa")).counts.movies,
+            results.clone().only_from(Some(&sa())).counts.movies,
         ),
         (true, Some(1), Some(0))
     );
@@ -47,12 +54,12 @@ fn a_plain_search_s_items_are_this_server_s() {
 #[test]
 fn a_hit_s_copies_say_where_it_is_from() {
     let own: MediaId = "plex:movie:3".parse().unwrap();
-    let fed = MediaId::federated("sa", &own).unwrap();
+    let fed = MediaId::federated(&SA.parse().unwrap(), &own);
     let results = search_results(movies(vec![
         hit(movie("plex:movie:2", "Aliens"), None),
-        hit(movie(&fed.to_string(), "Alien 3"), Some("sa")),
+        hit(movie(&fed.to_string(), "Alien 3"), Some(SA)),
     ]));
-    let sa = results.clone().only_from(Some("sa"));
+    let sa = results.clone().only_from(Some(&sa()));
     let kept = &sa.groups[0].items[0];
     assert_eq!(
         (
@@ -160,7 +167,7 @@ fn the_filter_counts_a_listed_top_person_once() {
         vec![weaver("other")],
     ));
     let own = results.clone().only_from(None);
-    let sa = results.clone().only_from(Some("sa"));
+    let sa = results.clone().only_from(Some(&sa()));
     assert_eq!(
         (
             own.counts.all,

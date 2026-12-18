@@ -9,7 +9,7 @@ use super::{Store, StoreError};
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct PasskeyRecord {
     /// base64url.
-    pub credential_id: String,
+    pub credential_id: spoolframe_protocol_types::CredentialId,
     pub user: LocalUserId,
     pub name: String,
     /// webauthn-rs' credential, as JSON.
@@ -36,7 +36,7 @@ pub enum PasskeyUse {
 /// over the one the sign-in read and checked.
 #[derive(Debug, Clone, Copy)]
 pub struct UsedPasskey<'a, F> {
-    pub credential_id: &'a str,
+    pub credential_id: &'a spoolframe_protocol_types::CredentialId,
     /// Whose the sign-in found it to be.
     pub user: LocalUserId,
     /// Whether the credential stored now is still the one checked. The
@@ -62,7 +62,7 @@ pub struct OwnedPasskey {
 pub struct NewPasskey<'a> {
     /// The WebAuthn user handle it was made with.
     pub handle: &'a str,
-    pub credential_id: &'a str,
+    pub credential_id: &'a spoolframe_protocol_types::CredentialId,
     /// As [`passkey_name`] gives it.
     pub name: &'a str,
     pub credential: &'a str,
@@ -138,7 +138,7 @@ impl Store {
     pub async fn add_passkey(
         &self,
         user: LocalUserId,
-        credential_id: &str,
+        credential_id: &spoolframe_protocol_types::CredentialId,
         name: &str,
         credential: &str,
         rp_id: &str,
@@ -185,7 +185,10 @@ impl Store {
     }
 
     /// The passkey with this credential id, whoever's it is.
-    pub async fn passkey(&self, credential_id: &str) -> Result<Option<PasskeyRecord>, StoreError> {
+    pub async fn passkey(
+        &self,
+        credential_id: &spoolframe_protocol_types::CredentialId,
+    ) -> Result<Option<PasskeyRecord>, StoreError> {
         Ok(sqlx::query_as(
             "SELECT credential_id, user_id AS user, name, credential, rp_id, created_at, \
                     last_used_at \
@@ -216,7 +219,7 @@ impl Store {
     pub async fn rename_passkey(
         &self,
         user: LocalUserId,
-        credential_id: &str,
+        credential_id: &spoolframe_protocol_types::CredentialId,
         name: &str,
     ) -> Result<(), PasskeyError> {
         let name = passkey_name(name)?;
@@ -239,7 +242,7 @@ impl Store {
     pub async fn remove_passkey(
         &self,
         user: LocalUserId,
-        credential_id: &str,
+        credential_id: &spoolframe_protocol_types::CredentialId,
     ) -> Result<(), PasskeyError> {
         let mut tx = self.begin_write().await?;
         let (theirs, others, has_password): (bool, i64, bool) = sqlx::query_as(
@@ -449,7 +452,13 @@ mod tests {
 
     async fn add(store: &Store, user: LocalUserId, id: &str) -> PasskeyRecord {
         store
-            .add_passkey(user, id, "MacBook", "{}", "media.example.org")
+            .add_passkey(
+                user,
+                &spoolframe_protocol::CredentialId::from(id),
+                "MacBook",
+                "{}",
+                "media.example.org",
+            )
             .await
             .unwrap()
     }
@@ -462,16 +471,29 @@ mod tests {
             store.list_passkeys(alice).await.unwrap(),
             std::slice::from_ref(&added)
         );
-        assert_eq!(store.passkey("cred-1").await.unwrap(), Some(added));
+        assert_eq!(
+            store
+                .passkey(&spoolframe_protocol::CredentialId::from("cred-1"))
+                .await
+                .unwrap(),
+            Some(added)
+        );
         store
-            .rename_passkey(alice, "cred-1", "  Work laptop ")
+            .rename_passkey(
+                alice,
+                &spoolframe_protocol::CredentialId::from("cred-1"),
+                "  Work laptop ",
+            )
             .await
             .unwrap();
         assert_eq!(
             store.list_passkeys(alice).await.unwrap()[0].name,
             "Work laptop"
         );
-        store.remove_passkey(alice, "cred-1").await.unwrap();
+        store
+            .remove_passkey(alice, &spoolframe_protocol::CredentialId::from("cred-1"))
+            .await
+            .unwrap();
         assert_eq!(store.list_passkeys(alice).await.unwrap(), []);
     }
 
@@ -485,7 +507,13 @@ mod tests {
         add(&store, alice, "cred-1").await;
         assert!(matches!(
             store
-                .add_passkey(bob, "cred-1", "Stolen", "{}", "media.example.org")
+                .add_passkey(
+                    bob,
+                    &spoolframe_protocol::CredentialId::from("cred-1"),
+                    "Stolen",
+                    "{}",
+                    "media.example.org"
+                )
                 .await,
             Err(PasskeyError::Exists)
         ));
@@ -500,11 +528,19 @@ mod tests {
             .unwrap();
         add(&store, alice, "cred-1").await;
         assert!(matches!(
-            store.rename_passkey(bob, "cred-1", "Mine now").await,
+            store
+                .rename_passkey(
+                    bob,
+                    &spoolframe_protocol::CredentialId::from("cred-1"),
+                    "Mine now"
+                )
+                .await,
             Err(PasskeyError::NoSuchPasskey)
         ));
         assert!(matches!(
-            store.remove_passkey(bob, "cred-1").await,
+            store
+                .remove_passkey(bob, &spoolframe_protocol::CredentialId::from("cred-1"))
+                .await,
             Err(PasskeyError::NoSuchPasskey)
         ));
         assert_eq!(store.list_passkeys(alice).await.unwrap().len(), 1);
@@ -516,14 +552,26 @@ mod tests {
         for bad in ["", "   ", &"x".repeat(MAX_NAME_LEN + 1)] {
             assert!(matches!(
                 store
-                    .add_passkey(alice, "cred-1", bad, "{}", "media.example.org")
+                    .add_passkey(
+                        alice,
+                        &spoolframe_protocol::CredentialId::from("cred-1"),
+                        bad,
+                        "{}",
+                        "media.example.org"
+                    )
                     .await,
                 Err(PasskeyError::InvalidName)
             ));
         }
         add(&store, alice, "cred-1").await;
         assert!(matches!(
-            store.rename_passkey(alice, "cred-1", " ").await,
+            store
+                .rename_passkey(
+                    alice,
+                    &spoolframe_protocol::CredentialId::from("cred-1"),
+                    " "
+                )
+                .await,
             Err(PasskeyError::InvalidName)
         ));
     }
@@ -541,9 +589,14 @@ mod tests {
             .await
             .unwrap();
         // One of two: the other still signs them in.
-        store.remove_passkey(alice, "cred-1").await.unwrap();
+        store
+            .remove_passkey(alice, &spoolframe_protocol::CredentialId::from("cred-1"))
+            .await
+            .unwrap();
         assert!(matches!(
-            store.remove_passkey(alice, "cred-2").await,
+            store
+                .remove_passkey(alice, &spoolframe_protocol::CredentialId::from("cred-2"))
+                .await,
             Err(PasskeyError::LastSignInMethod)
         ));
         assert_eq!(store.list_passkeys(alice).await.unwrap().len(), 1);
@@ -552,7 +605,9 @@ mod tests {
     fn first(credential_id: &'static str) -> NewPasskey<'static> {
         NewPasskey {
             handle: "handle-1",
-            credential_id,
+            credential_id: Box::leak(Box::new(spoolframe_protocol::CredentialId::from(
+                credential_id,
+            ))),
             name: "iPhone",
             credential: "{}",
             rp_id: "media.example.org",
@@ -577,7 +632,9 @@ mod tests {
         );
         // Their only passkey stays.
         assert!(matches!(
-            store.remove_passkey(root, "cred-1").await,
+            store
+                .remove_passkey(root, &spoolframe_protocol::CredentialId::from("cred-1"))
+                .await,
             Err(PasskeyError::LastSignInMethod)
         ));
         // Setup is over, and the refused one kept nothing.
@@ -587,7 +644,13 @@ mod tests {
                 .await,
             Err(UserError::AlreadySetUp)
         ));
-        assert_eq!(store.passkey("cred-2").await.unwrap(), None);
+        assert_eq!(
+            store
+                .passkey(&spoolframe_protocol::CredentialId::from("cred-2"))
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
@@ -613,11 +676,23 @@ mod tests {
         let (store, alice) = store_with_alice("passkey-ids-of").await;
         add(&store, alice, "web-1").await;
         store
-            .add_passkey(alice, "app-1", "iPhone", "{}", APP_RP)
+            .add_passkey(
+                alice,
+                &spoolframe_protocol::CredentialId::from("app-1"),
+                "iPhone",
+                "{}",
+                APP_RP,
+            )
             .await
             .unwrap();
         store
-            .add_passkey(alice, "app-2", "iPad", "{}", APP_RP)
+            .add_passkey(
+                alice,
+                &spoolframe_protocol::CredentialId::from("app-2"),
+                "iPad",
+                "{}",
+                APP_RP,
+            )
             .await
             .unwrap();
         let ids = |name: &'static str| {
@@ -641,7 +716,11 @@ mod tests {
                 .unwrap(),
             PasskeyUse::Recorded
         );
-        let used = store.passkey("cred-1").await.unwrap().unwrap();
+        let used = store
+            .passkey(&spoolframe_protocol::CredentialId::from("cred-1"))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(used.credential, r#"{"counter":2}"#);
         assert!(used.last_used_at.is_some());
     }
@@ -652,7 +731,7 @@ mod tests {
         now_is: &'a str,
     ) -> UsedPasskey<'a, impl FnOnce(&str) -> bool + Send> {
         UsedPasskey {
-            credential_id: "cred-1",
+            credential_id: Box::leak(Box::new(spoolframe_protocol::CredentialId::from("cred-1"))),
             user,
             unchanged,
             now_is,
@@ -683,7 +762,12 @@ mod tests {
             PasskeyUse::Changed
         );
         assert_eq!(
-            store.passkey("cred-1").await.unwrap().unwrap().credential,
+            store
+                .passkey(&spoolframe_protocol::CredentialId::from("cred-1"))
+                .await
+                .unwrap()
+                .unwrap()
+                .credential,
             two
         );
         // Another user's: not hers to use.
@@ -697,7 +781,10 @@ mod tests {
         );
         // Removed: there is nothing to write over. alice keeps her
         // password, so it is not her last way to sign in.
-        store.remove_passkey(alice, "cred-1").await.unwrap();
+        store
+            .remove_passkey(alice, &spoolframe_protocol::CredentialId::from("cred-1"))
+            .await
+            .unwrap();
         assert_eq!(
             store.passkey_used(used(alice, is(two), one)).await.unwrap(),
             PasskeyUse::Changed
@@ -734,7 +821,10 @@ mod tests {
         assert_eq!(open("h2", true).await, PasskeyUse::Disabled);
         assert_eq!(store.api_session("h2").await.unwrap(), None);
         store.enable_user("alice").await.unwrap();
-        store.remove_passkey(alice, "cred-1").await.unwrap();
+        store
+            .remove_passkey(alice, &spoolframe_protocol::CredentialId::from("cred-1"))
+            .await
+            .unwrap();
         assert_eq!(open("h3", true).await, PasskeyUse::Changed);
         assert_eq!(store.api_session("h3").await.unwrap(), None);
     }
@@ -744,17 +834,35 @@ mod tests {
         let (store, alice) = store_with_alice("passkey-orphans").await;
         add(&store, alice, "cred-1").await;
         store
-            .add_passkey(alice, "cred-2", "Tunnel", "{}", "localhost")
+            .add_passkey(
+                alice,
+                &spoolframe_protocol::CredentialId::from("cred-2"),
+                "Tunnel",
+                "{}",
+                "localhost",
+            )
             .await
             .unwrap();
         // An app's (P3-19) works whatever the web UI's host is; one made
         // for the relying party every server once shared (PX-14) does not.
         store
-            .add_passkey(alice, "cred-3", "iPhone", "{}", APP_RP)
+            .add_passkey(
+                alice,
+                &spoolframe_protocol::CredentialId::from("cred-3"),
+                "iPhone",
+                "{}",
+                APP_RP,
+            )
             .await
             .unwrap();
         store
-            .add_passkey(alice, "cred-4", "iPad", "{}", "spoolframe.app")
+            .add_passkey(
+                alice,
+                &spoolframe_protocol::CredentialId::from("cred-4"),
+                "iPad",
+                "{}",
+                "spoolframe.app",
+            )
             .await
             .unwrap();
         // Made in the same second, they are in no set order.

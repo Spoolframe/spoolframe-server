@@ -3,22 +3,25 @@
 //! server's (SA's) id of it. SA makes and keeps the file; this keeps what
 //! SA last said of it, so the device asks SB alone.
 
+use spoolframe_types::{LibraryId, MediaId, ServerId};
+
 use super::{Store, StoreError};
+use crate::principal::Principal;
 
 /// A download of a paired server's item, as SB keeps it.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct RemoteDownloadRow {
     /// SB's id: what the device names.
-    pub id: String,
-    pub principal: String,
+    pub id: spoolframe_protocol_types::DownloadId,
+    pub principal: crate::principal::Principal,
     /// The paired server's ServerId.
-    pub origin: String,
+    pub origin: ServerId,
     /// The library the item is in, by SA's own id.
-    pub library: String,
+    pub library: spoolframe_types::LibraryId,
     /// The item's `fed:` id.
-    pub item: String,
+    pub item: MediaId,
     /// SA's id of the download.
-    pub remote_id: String,
+    pub remote_id: spoolframe_protocol_types::DownloadId,
     /// The wire's `DownloadState`, as JSON.
     pub state: String,
     /// The wire's `DownloadFile`, as JSON.
@@ -32,11 +35,14 @@ pub struct RemoteDownloadRow {
 /// A download to keep, as SA answered its preparation.
 #[derive(Debug, Clone, Copy)]
 pub struct NewRemoteDownload<'a> {
-    pub principal: &'a str,
-    pub origin: &'a str,
-    pub library: &'a str,
-    pub item: &'a str,
-    pub remote_id: &'a str,
+    pub principal: &'a Principal,
+    /// The paired server's ServerId.
+    pub origin: &'a ServerId,
+    /// The library the item is in, by SA's own id.
+    pub library: &'a LibraryId,
+    /// The item's `fed:` id.
+    pub item: &'a MediaId,
+    pub remote_id: &'a spoolframe_protocol_types::DownloadId,
     pub state: &'a str,
     pub file: Option<&'a str>,
     pub expected_size: Option<u64>,
@@ -115,8 +121,8 @@ impl Store {
     /// `principal`'s downloads of paired servers' items among `ids`.
     pub async fn remote_downloads(
         &self,
-        principal: &str,
-        ids: &[String],
+        principal: &crate::principal::Principal,
+        ids: &[spoolframe_protocol_types::DownloadId],
     ) -> Result<Vec<RemoteDownloadRow>, StoreError> {
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -137,8 +143,8 @@ impl Store {
     /// `principal`'s download `id` of a paired server's item.
     pub async fn remote_download(
         &self,
-        principal: &str,
-        id: &str,
+        principal: &crate::principal::Principal,
+        id: &spoolframe_protocol_types::DownloadId,
     ) -> Result<Option<RemoteDownloadRow>, StoreError> {
         Ok(sqlx::query_as(concat!(
             "SELECT ",
@@ -155,8 +161,8 @@ impl Store {
     /// SA's `DownloadChanged` is told to.
     pub async fn remote_downloads_by_remote_id(
         &self,
-        origin: &str,
-        remote_id: &str,
+        origin: &ServerId,
+        remote_id: &spoolframe_protocol_types::DownloadId,
     ) -> Result<Vec<RemoteDownloadRow>, StoreError> {
         Ok(sqlx::query_as(concat!(
             "SELECT ",
@@ -176,7 +182,7 @@ impl Store {
     /// Whether it was kept.
     pub async fn set_remote_download_state(
         &self,
-        id: &str,
+        id: &spoolframe_protocol_types::DownloadId,
         revision: i64,
         state: &str,
         file: Option<&str>,
@@ -202,8 +208,8 @@ impl Store {
     /// Delete `principal`'s download `id`: whether there was one.
     pub async fn delete_remote_download(
         &self,
-        principal: &str,
-        id: &str,
+        principal: &crate::principal::Principal,
+        id: &spoolframe_protocol_types::DownloadId,
     ) -> Result<Option<RemoteDownloadRow>, StoreError> {
         Ok(sqlx::query_as(concat!(
             "DELETE FROM federation_downloads WHERE principal = ?1 AND id = ?2 RETURNING ",
@@ -219,9 +225,24 @@ impl Store {
     /// available: it stopped sharing it, or the pair ended. How many.
     pub async fn remote_downloads_unavailable(
         &self,
-        origin: &str,
-        library: Option<&str>,
+        origin: &ServerId,
+        library: Option<&spoolframe_types::LibraryId>,
     ) -> Result<u64, StoreError> {
+        self.remote_downloads_unavailable_bound(origin, library)
+            .await
+    }
+
+    /// [`Store::remote_downloads_unavailable`], the library bound as
+    /// `library`: a `LibraryId`, or the text of a cached library whose id
+    /// this build cannot read.
+    pub(super) async fn remote_downloads_unavailable_bound<'q, L>(
+        &self,
+        origin: &ServerId,
+        library: Option<L>,
+    ) -> Result<u64, StoreError>
+    where
+        L: sqlx::Encode<'q, sqlx::Sqlite> + sqlx::Type<sqlx::Sqlite> + Send + 'q,
+    {
         Ok(sqlx::query(
             "UPDATE federation_downloads SET unavailable_at = ?3 \
              WHERE origin = ?1 AND (?2 IS NULL OR library = ?2) AND unavailable_at IS NULL",
@@ -256,16 +277,16 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_helpers::test_store;
+    use super::super::test_helpers::{parsed, test_store};
     use super::*;
 
-    fn new<'a>(remote_id: &'a str, library: &'a str) -> NewRemoteDownload<'a> {
+    fn new<'a>(remote_id: &'a str, library: &str) -> NewRemoteDownload<'a> {
         NewRemoteDownload {
-            principal: "local:00000000-0000-0000-0000-000000000007",
-            origin: "mzxw6ytbojtg633c",
-            library,
-            item: "fed:movie:mzxw6ytbojtg633c:plex:1",
-            remote_id,
+            principal: parsed("local:00000000-0000-0000-0000-000000000007"),
+            origin: parsed("mzxw6ytbojtg633c"),
+            library: parsed(library),
+            item: parsed("fed:movie:mzxw6ytbojtg633c:plex:1"),
+            remote_id: parsed(remote_id),
             state: r#"{"type":"waiting"}"#,
             file: None,
             expected_size: Some(10),
@@ -280,8 +301,8 @@ mod tests {
         let store = test_store("fed-downloads-most").await;
         let other = store
             .put_remote_download(NewRemoteDownload {
-                origin: "cccccccccccccccc",
-                item: "fed:movie:cccccccccccccccc:plex:9",
+                origin: &"cccccccccccccccc".parse().unwrap(),
+                item: parsed("fed:movie:cccccccccccccccc:plex:9"),
                 ..new("c1", "plex:9")
             })
             .await
@@ -335,9 +356,10 @@ mod tests {
         for id in &ids {
             kept.push(store.put_remote_download(new(id, "plex:1")).await.unwrap());
         }
-        let principal = kept[0].principal.clone();
+        let principal = kept[0].principal;
         let count = || async {
-            let ids: Vec<String> = kept.iter().map(|r| r.id.clone()).collect();
+            let ids: Vec<spoolframe_protocol_types::DownloadId> =
+                kept.iter().map(|r| r.id.clone()).collect();
             store
                 .remote_downloads(&principal, &ids)
                 .await
@@ -448,7 +470,10 @@ mod tests {
             .await
             .unwrap();
         store
-            .remote_downloads_unavailable(&gone.origin, Some("plex:2"))
+            .remote_downloads_unavailable(
+                &gone.origin,
+                Some(crate::store::test_helpers::parsed("plex:2")),
+            )
             .await
             .unwrap();
         let kept = std::time::Duration::from_secs(30 * 86_400);
@@ -515,7 +540,10 @@ mod tests {
         assert_ne!(one.id, two.id);
         assert_eq!(
             store
-                .remote_downloads_unavailable("mzxw6ytbojtg633c", Some("plex:1"))
+                .remote_downloads_unavailable(
+                    &"mzxw6ytbojtg633c".parse().unwrap(),
+                    Some(crate::store::test_helpers::parsed("plex:1"))
+                )
                 .await
                 .unwrap(),
             1
@@ -525,8 +553,8 @@ mod tests {
             .await
             .unwrap();
         let of = |id: &str| rows.iter().find(|r| r.id == id).unwrap().unavailable_at;
-        assert!(of(&one.id).is_some());
-        assert!(of(&two.id).is_none());
+        assert!(of(one.id.as_str()).is_some());
+        assert!(of(two.id.as_str()).is_none());
         let back = store
             .put_remote_download(new("r1", "plex:1"))
             .await
@@ -564,8 +592,8 @@ mod tests {
             .unwrap();
         let carol_s = store
             .put_remote_download(NewRemoteDownload {
-                origin: "cccccccccccccccc",
-                item: "fed:movie:cccccccccccccccc:plex:9",
+                origin: &"cccccccccccccccc".parse().unwrap(),
+                item: parsed("fed:movie:cccccccccccccccc:plex:9"),
                 ..new("r1", "plex:9")
             })
             .await
@@ -577,22 +605,22 @@ mod tests {
             .await
             .unwrap();
         let row = |id: &str| rows.iter().find(|r| r.id == id).unwrap().clone();
-        assert_eq!(row(&alice_s.id), alice_s);
+        assert_eq!(row(alice_s.id.as_str()), alice_s);
         assert_eq!(
             (
-                row(&carol_s.id).origin.as_str(),
-                row(&carol_s.id).item.as_str()
+                row(carol_s.id.as_str()).origin.as_str(),
+                &*row(carol_s.id.as_str()).item.to_string()
             ),
             ("cccccccccccccccc", "fed:movie:cccccccccccccccc:plex:9")
         );
         let told = store
-            .remote_downloads_by_remote_id("mzxw6ytbojtg633c", "r1")
+            .remote_downloads_by_remote_id(&"mzxw6ytbojtg633c".parse().unwrap(), &"r1".into())
             .await
             .unwrap();
         assert_eq!(told, std::slice::from_ref(&alice_s));
         assert_eq!(
             store
-                .remote_downloads_unavailable("cccccccccccccccc", None)
+                .remote_downloads_unavailable(&"cccccccccccccccc".parse().unwrap(), None)
                 .await
                 .unwrap(),
             1
@@ -642,15 +670,24 @@ mod tests {
 
         let store = Store::open(dir.as_ref()).await.unwrap();
         let principal = "local:00000000-0000-0000-0000-000000000007";
-        let kept = store.remote_download(principal, "d1").await.unwrap();
+        let kept = store
+            .remote_download(
+                crate::store::test_helpers::parsed(principal),
+                &spoolframe_protocol::DownloadId::from("d1"),
+            )
+            .await
+            .unwrap();
         assert_eq!(
             kept,
             Some(RemoteDownloadRow {
                 id: "d1".into(),
-                principal: principal.into(),
-                origin: "mzxw6ytbojtg633c".into(),
-                library: "plex:1".into(),
-                item: "fed:movie:mzxw6ytbojtg633c:plex:1".into(),
+                principal: *crate::store::test_helpers::parsed::<Principal>(principal),
+                origin: "mzxw6ytbojtg633c".parse().unwrap(),
+                library: crate::store::test_helpers::parsed::<spoolframe_types::LibraryId>(
+                    "plex:1"
+                )
+                .clone(),
+                item: "fed:movie:mzxw6ytbojtg633c:plex:1".parse().unwrap(),
                 remote_id: "r1".into(),
                 state: r#"{"type":"waiting"}"#.into(),
                 file: None,
@@ -661,7 +698,7 @@ mod tests {
         );
         let other = store
             .put_remote_download(NewRemoteDownload {
-                origin: "nbswy3dpo5xxe3de",
+                origin: &"nbswy3dpo5xxe3de".parse().unwrap(),
                 ..new("r1", "plex:1")
             })
             .await
@@ -669,7 +706,10 @@ mod tests {
         assert_ne!(other.id, "d1");
         assert!(
             store
-                .remote_download(principal, "d1")
+                .remote_download(
+                    crate::store::test_helpers::parsed(principal),
+                    &spoolframe_protocol::DownloadId::from("d1")
+                )
                 .await
                 .unwrap()
                 .is_some()

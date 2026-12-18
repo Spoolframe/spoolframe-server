@@ -90,7 +90,7 @@ impl std::fmt::Debug for Started {
 /// The device behind a code, for the approver to confirm.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Waiting {
-    pub endpoint: String,
+    pub endpoint: spoolframe_protocol::EndpointKey,
     pub device_name: Option<String>,
     pub client_name: String,
     pub platform: Platform,
@@ -222,7 +222,7 @@ pub fn device_address(ip: IpAddr) -> DeviceAddress {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Claim {
     pub request: String,
-    pub endpoint: String,
+    pub endpoint: spoolframe_protocol::EndpointKey,
     pub device_name: Option<String>,
     pub platform: Platform,
     /// The device asked to be trusted (P4-01).
@@ -363,13 +363,17 @@ impl Inner {
     /// sign-in: counted in one pass. A device's own codes and the offers
     /// made to it are counted apart ([`MAX_PENDING_PER_DEVICE`],
     /// [`MAX_OFFERS_PER_DEVICE`]).
-    fn has_room_for(&self, endpoint: &str, offering: Option<LocalUserId>) -> bool {
+    fn has_room_for(
+        &self,
+        endpoint: &spoolframe_protocol::EndpointKey,
+        offering: Option<LocalUserId>,
+    ) -> bool {
         if self.by_request.len() >= MAX_PENDING {
             return false;
         }
         let (mut codes, mut offers, mut user) = (0, 0, 0);
         for p in self.by_request.values() {
-            if p.waiting.endpoint == endpoint {
+            if p.waiting.endpoint == *endpoint {
                 // An offer has no code, whatever state it has reached.
                 if p.code.is_some() {
                     codes += 1;
@@ -398,7 +402,7 @@ impl Inner {
         state: State,
         expires_at: Instant,
     ) -> String {
-        let request = request.0;
+        let request = request.expose().to_owned();
         if let Some(code) = &code {
             self.by_code.insert(code.clone(), request.clone());
         }
@@ -412,7 +416,7 @@ impl Inner {
                 waits: watch::Sender::new(0),
             },
         );
-        request
+        request.to_string()
     }
 
     fn sweep(&mut self, now: Instant) {
@@ -423,9 +427,9 @@ impl Inner {
 
     /// Drop `endpoint`'s codes still waiting; one dropped tells its wait
     /// it expired. One being approved is left to finish.
-    fn replace_waiting(&mut self, endpoint: &str) {
+    fn replace_waiting(&mut self, endpoint: &spoolframe_protocol::EndpointKey) {
         self.by_request.retain(|_, p| {
-            p.waiting.endpoint != endpoint || !matches!(*p.state.borrow(), State::Waiting)
+            p.waiting.endpoint != *endpoint || !matches!(*p.state.borrow(), State::Waiting)
         });
         let live = &self.by_request;
         self.by_code.retain(|_, request| live.contains_key(request));
@@ -494,7 +498,7 @@ impl DeviceSignIns {
     /// approved, or the server [`MAX_PENDING`]. An error, with nothing
     /// begun, if the OS gave no random bytes for its code or request.
     pub fn begin(&self, waiting: Waiting) -> Result<Option<Started>, NoRandomness> {
-        let request = SessionToken::generate()?;
+        let request = crate::auth::new_session_token()?;
         self.begin_with(request, waiting, new_code)
     }
 
@@ -544,7 +548,7 @@ impl DeviceSignIns {
     /// An error, with nothing offered, if the OS gave no random bytes for
     /// the request id.
     pub fn offer(&self, waiting: Waiting, grant: Grant) -> Result<Option<String>, NoRandomness> {
-        let request = SessionToken::generate()?;
+        let request = crate::auth::new_session_token()?;
         let mut inner = self.lock();
         if !inner.has_room_for(&waiting.endpoint, Some(grant.user)) {
             return Ok(None);
@@ -569,20 +573,24 @@ impl DeviceSignIns {
     /// Take `code` to approve from `approver`: from now on nobody else can
     /// claim or deny it. The approver is an endpoint, or `None` for a web
     /// session, which is no endpoint and so never the one waiting.
-    pub fn claim(&self, code: &str, approver: Option<&str>) -> Result<Claim, ClaimError> {
+    pub fn claim(
+        &self,
+        code: &str,
+        approver: Option<&spoolframe_protocol::EndpointKey>,
+    ) -> Result<Claim, ClaimError> {
         let mut inner = self.lock();
         let request = inner.by_code.get(code).ok_or(ClaimError::Unknown)?.clone();
         let pending = inner
             .by_request
             .get_mut(&request)
             .expect("swept with its code");
-        if approver == Some(pending.waiting.endpoint.as_str()) {
+        if approver == Some(&pending.waiting.endpoint) {
             return Err(ClaimError::SameDevice);
         }
         pending.state.send_replace(State::Claimed);
         let claim = Claim {
             request,
-            endpoint: pending.waiting.endpoint.clone(),
+            endpoint: pending.waiting.endpoint,
             device_name: pending.waiting.device_name.clone(),
             platform: pending.waiting.platform,
             remember: pending.waiting.remember,
@@ -638,14 +646,19 @@ impl DeviceSignIns {
     /// [`Outcome::Pending`]. Each wait holds an operation in the anonymous
     /// pool for its long poll, so a device can hold no more of it than it
     /// has requests pending (finding 48).
-    pub async fn wait(&self, request: &str, endpoint: &str, max: Duration) -> Outcome {
+    pub async fn wait(
+        &self,
+        request: &str,
+        endpoint: &spoolframe_protocol::EndpointKey,
+        max: Duration,
+    ) -> Outcome {
         let until = tokio::time::Instant::now() + max;
         let (mut state, mut waits, this) = {
             let inner = self.lock();
             match inner.by_request.get(request) {
                 // An offer is claimed by the first wait of its device,
                 // under the lock: one wait redeems it.
-                Some(p) if p.waiting.endpoint == endpoint => {
+                Some(p) if p.waiting.endpoint == *endpoint => {
                     let offered = match &*p.state.borrow() {
                         State::Offered(grant) => Some(grant.clone()),
                         _ => None,
@@ -654,7 +667,7 @@ impl DeviceSignIns {
                         let redeeming = Redeeming {
                             claim: Claim {
                                 request: request.to_owned(),
-                                endpoint: p.waiting.endpoint.clone(),
+                                endpoint: p.waiting.endpoint,
                                 device_name: p.waiting.device_name.clone(),
                                 platform: p.waiting.platform,
                                 // The device asked by taking the offer;
@@ -745,15 +758,15 @@ mod tests {
 
     fn handover(token: &str) -> Handover {
         Handover {
-            token: SessionToken(token.into()),
+            token: SessionToken::from(token),
             remembered: false,
         }
     }
 
-    fn tv(endpoint: &str) -> Waiting {
+    fn tv(name: &str) -> Waiting {
         Waiting {
             address: None,
-            endpoint: endpoint.into(),
+            endpoint: crate::test_keys::test_key(name),
             device_name: Some("Living room TV".into()),
             client_name: "spoolframe-tvos".into(),
             platform: Platform::Tvos,
@@ -812,18 +825,28 @@ mod tests {
         let sign_ins = DeviceSignIns::default();
         let grant = grant();
         let request = sign_ins.offer(tv("tv"), grant.clone()).unwrap().unwrap();
-        let Outcome::Offered(redeeming) = sign_ins.wait(&request, "tv", AWAIT).await else {
+        let Outcome::Offered(redeeming) = sign_ins
+            .wait(&request, &crate::test_keys::test_key("tv"), AWAIT)
+            .await
+        else {
             panic!("not offered");
         };
         assert_eq!(redeeming.grant, grant);
-        assert_eq!(redeeming.claim.endpoint, "tv");
+        assert_eq!(redeeming.claim.endpoint, crate::test_keys::test_key("tv"));
         assert_eq!(redeeming.claim.platform, Platform::Tvos);
         assert!(sign_ins.fulfil(&request, Some(handover("t"))));
         assert_eq!(
-            sign_ins.wait(&request, "tv", AWAIT).await,
+            sign_ins
+                .wait(&request, &crate::test_keys::test_key("tv"), AWAIT)
+                .await,
             Outcome::Approved(handover("t"))
         );
-        assert_eq!(sign_ins.wait(&request, "tv", AWAIT).await, Outcome::Expired);
+        assert_eq!(
+            sign_ins
+                .wait(&request, &crate::test_keys::test_key("tv"), AWAIT)
+                .await,
+            Outcome::Expired
+        );
     }
 
     #[tokio::test]
@@ -831,11 +854,15 @@ mod tests {
         let sign_ins = DeviceSignIns::default();
         let request = sign_ins.offer(tv("tv"), grant()).unwrap().unwrap();
         assert_eq!(
-            sign_ins.wait(&request, "elsewhere", AWAIT).await,
+            sign_ins
+                .wait(&request, &crate::test_keys::test_key("elsewhere"), AWAIT)
+                .await,
             Outcome::Expired
         );
         assert!(matches!(
-            sign_ins.wait(&request, "tv", AWAIT).await,
+            sign_ins
+                .wait(&request, &crate::test_keys::test_key("tv"), AWAIT)
+                .await,
             Outcome::Offered(_)
         ));
     }
@@ -852,7 +879,9 @@ mod tests {
         assert_eq!(sign_ins.claim("", None), Err(ClaimError::Unknown));
         assert!(!sign_ins.deny(""));
         assert!(matches!(
-            sign_ins.wait(&request, "tv", AWAIT).await,
+            sign_ins
+                .wait(&request, &crate::test_keys::test_key("tv"), AWAIT)
+                .await,
             Outcome::Offered(_)
         ));
     }
@@ -910,7 +939,12 @@ mod tests {
         let sign_ins = DeviceSignIns::default().with_clock(clock.clone());
         let request = sign_ins.offer(tv("tv"), grant()).unwrap().unwrap();
         clock.advance(LIFETIME);
-        assert_eq!(sign_ins.wait(&request, "tv", AWAIT).await, Outcome::Expired);
+        assert_eq!(
+            sign_ins
+                .wait(&request, &crate::test_keys::test_key("tv"), AWAIT)
+                .await,
+            Outcome::Expired
+        );
         assert!(sign_ins.lock().by_request.is_empty());
     }
 
@@ -922,11 +956,18 @@ mod tests {
         let sign_ins = DeviceSignIns::default().with_clock(clock.clone());
         let request = sign_ins.offer(tv("tv"), grant()).unwrap().unwrap();
         assert!(matches!(
-            sign_ins.wait(&request, "tv", AWAIT).await,
+            sign_ins
+                .wait(&request, &crate::test_keys::test_key("tv"), AWAIT)
+                .await,
             Outcome::Offered(_)
         ));
         clock.advance(LIFETIME);
-        assert_eq!(sign_ins.wait(&request, "tv", AWAIT).await, Outcome::Expired);
+        assert_eq!(
+            sign_ins
+                .wait(&request, &crate::test_keys::test_key("tv"), AWAIT)
+                .await,
+            Outcome::Expired
+        );
         assert!(!sign_ins.fulfil(&request, Some(handover("t"))));
     }
 
@@ -945,24 +986,30 @@ mod tests {
     async fn an_approved_sign_in_is_handed_over_once() {
         let sign_ins = DeviceSignIns::default();
         let started = sign_ins.begin(tv("tv")).unwrap().unwrap();
-        let claim = sign_ins.claim(&started.code, Some("phone")).unwrap();
-        assert_eq!(claim.endpoint, "tv");
+        let claim = sign_ins
+            .claim(&started.code, Some(&crate::test_keys::test_key("phone")))
+            .unwrap();
+        assert_eq!(claim.endpoint, crate::test_keys::test_key("tv"));
         // The session made for it is on a device of the platform it said.
         assert_eq!(claim.platform, Platform::Tvos);
         // Claimed: nobody can claim, deny or look it up again.
         assert_eq!(
-            sign_ins.claim(&started.code, Some("phone")),
+            sign_ins.claim(&started.code, Some(&crate::test_keys::test_key("phone"))),
             Err(ClaimError::Unknown)
         );
         assert!(!sign_ins.deny(&started.code));
         assert_eq!(sign_ins.lookup(&started.code), None);
         assert!(sign_ins.fulfil(&claim.request, Some(handover("t"))));
         assert_eq!(
-            sign_ins.wait(&started.request, "tv", AWAIT).await,
+            sign_ins
+                .wait(&started.request, &crate::test_keys::test_key("tv"), AWAIT)
+                .await,
             Outcome::Approved(handover("t"))
         );
         assert_eq!(
-            sign_ins.wait(&started.request, "tv", AWAIT).await,
+            sign_ins
+                .wait(&started.request, &crate::test_keys::test_key("tv"), AWAIT)
+                .await,
             Outcome::Expired
         );
     }
@@ -972,7 +1019,13 @@ mod tests {
         let sign_ins = DeviceSignIns::default();
         let started = sign_ins.begin(tv("tv")).unwrap().unwrap();
         assert_eq!(
-            sign_ins.wait(&started.request, "elsewhere", AWAIT).await,
+            sign_ins
+                .wait(
+                    &started.request,
+                    &crate::test_keys::test_key("elsewhere"),
+                    AWAIT
+                )
+                .await,
             Outcome::Expired
         );
     }
@@ -982,11 +1035,14 @@ mod tests {
         let sign_ins = DeviceSignIns::default();
         let started = sign_ins.begin(tv("tv")).unwrap().unwrap();
         assert_eq!(
-            sign_ins.claim(&started.code, Some("tv")),
+            sign_ins.claim(&started.code, Some(&crate::test_keys::test_key("tv"))),
             Err(ClaimError::SameDevice)
         );
         // A web session is no device at all.
-        assert_eq!(sign_ins.claim(&started.code, None).unwrap().endpoint, "tv");
+        assert_eq!(
+            sign_ins.claim(&started.code, None).unwrap().endpoint,
+            crate::test_keys::test_key("tv")
+        );
     }
 
     /// Looking through the ways to sign in shows a code each time: the
@@ -1015,7 +1071,7 @@ mod tests {
     fn a_begin_with_no_code_keeps_the_waiting_one() {
         let sign_ins = DeviceSignIns::default();
         let first = sign_ins.begin(tv("tv")).unwrap().unwrap();
-        let request = SessionToken::generate().unwrap();
+        let request = crate::auth::new_session_token().unwrap();
         let refused = sign_ins.begin_with(request, tv("tv"), || Err("no random bytes"));
         assert!(matches!(refused, Err("no random bytes")));
         assert!(sign_ins.lookup(&first.code).is_some());
@@ -1027,7 +1083,9 @@ mod tests {
         let first = sign_ins.begin(tv("tv")).unwrap().unwrap();
         sign_ins.begin(tv("tv")).unwrap().unwrap();
         assert_eq!(
-            sign_ins.wait(&first.request, "tv", AWAIT).await,
+            sign_ins
+                .wait(&first.request, &crate::test_keys::test_key("tv"), AWAIT)
+                .await,
             Outcome::Expired
         );
     }
@@ -1069,7 +1127,12 @@ mod tests {
                     (sign_ins.clone(), barrier.clone(), started.code.clone());
                 std::thread::spawn(move || {
                     barrier.wait();
-                    sign_ins.claim(&code, Some(&format!("phone {i}"))).is_ok()
+                    sign_ins
+                        .claim(
+                            &code,
+                            Some(&crate::test_keys::test_key(&format!("phone {i}"))),
+                        )
+                        .is_ok()
                 })
             })
             .collect();
@@ -1093,7 +1156,9 @@ mod tests {
                     (sign_ins.clone(), barrier.clone(), started.code.clone());
                 std::thread::spawn(move || {
                     barrier.wait();
-                    sign_ins.claim(&code, Some("phone")).is_ok()
+                    sign_ins
+                        .claim(&code, Some(&crate::test_keys::test_key("phone")))
+                        .is_ok()
                 })
             };
             barrier.wait();
@@ -1112,11 +1177,15 @@ mod tests {
         let lifetime = HANDOVER / 2;
         let sign_ins = DeviceSignIns::with_lifetime(lifetime).with_clock(clock.clone());
         let started = sign_ins.begin(tv("tv")).unwrap().unwrap();
-        let claim = sign_ins.claim(&started.code, Some("phone")).unwrap();
+        let claim = sign_ins
+            .claim(&started.code, Some(&crate::test_keys::test_key("phone")))
+            .unwrap();
         assert!(sign_ins.fulfil(&claim.request, Some(handover("t"))));
         clock.advance(lifetime * 3 / 2);
         assert_eq!(
-            sign_ins.wait(&started.request, "tv", AWAIT).await,
+            sign_ins
+                .wait(&started.request, &crate::test_keys::test_key("tv"), AWAIT)
+                .await,
             Outcome::Approved(handover("t"))
         );
     }
@@ -1128,10 +1197,14 @@ mod tests {
         let clock = Clock::frozen();
         let sign_ins = DeviceSignIns::default().with_clock(clock.clone());
         let started = sign_ins.begin(tv("tv")).unwrap().unwrap();
-        let claim = sign_ins.claim(&started.code, Some("phone")).unwrap();
+        let claim = sign_ins
+            .claim(&started.code, Some(&crate::test_keys::test_key("phone")))
+            .unwrap();
         clock.advance(LIFETIME);
         assert_eq!(
-            sign_ins.wait(&started.request, "tv", AWAIT).await,
+            sign_ins
+                .wait(&started.request, &crate::test_keys::test_key("tv"), AWAIT)
+                .await,
             Outcome::Expired
         );
         assert!(!sign_ins.fulfil(&claim.request, Some(handover("t"))));
@@ -1145,7 +1218,11 @@ mod tests {
         let waits: Vec<_> = (0..2)
             .map(|_| {
                 let (sign_ins, request) = (sign_ins.clone(), started.request.clone());
-                tokio::spawn(async move { sign_ins.wait(&request, "tv", AWAIT).await })
+                tokio::spawn(async move {
+                    sign_ins
+                        .wait(&request, &crate::test_keys::test_key("tv"), AWAIT)
+                        .await
+                })
             })
             .collect();
         let claim = sign_ins.claim(&started.code, None).unwrap();
@@ -1171,12 +1248,20 @@ mod tests {
         let started = sign_ins.begin(tv("tv")).unwrap().unwrap();
         let first = {
             let (sign_ins, request) = (sign_ins.clone(), started.request.clone());
-            tokio::spawn(async move { sign_ins.wait(&request, "tv", AWAIT).await })
+            tokio::spawn(async move {
+                sign_ins
+                    .wait(&request, &crate::test_keys::test_key("tv"), AWAIT)
+                    .await
+            })
         };
         tokio::task::yield_now().await;
         let second = {
             let (sign_ins, request) = (sign_ins.clone(), started.request.clone());
-            tokio::spawn(async move { sign_ins.wait(&request, "tv", AWAIT).await })
+            tokio::spawn(async move {
+                sign_ins
+                    .wait(&request, &crate::test_keys::test_key("tv"), AWAIT)
+                    .await
+            })
         };
         let first = tokio::time::timeout(Duration::from_secs(1), first).await;
         assert!(
@@ -1195,13 +1280,19 @@ mod tests {
         let started = sign_ins.begin(tv("tv")).unwrap().unwrap();
         assert_eq!(
             sign_ins
-                .wait(&started.request, "tv", Duration::from_millis(50))
+                .wait(
+                    &started.request,
+                    &crate::test_keys::test_key("tv"),
+                    Duration::from_millis(50)
+                )
                 .await,
             Outcome::Pending
         );
         clock.advance(LIFETIME);
         assert_eq!(
-            sign_ins.wait(&started.request, "tv", AWAIT).await,
+            sign_ins
+                .wait(&started.request, &crate::test_keys::test_key("tv"), AWAIT)
+                .await,
             Outcome::Expired
         );
         assert_eq!(sign_ins.lookup(&started.code), None);

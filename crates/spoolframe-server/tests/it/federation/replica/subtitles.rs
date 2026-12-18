@@ -336,7 +336,7 @@ async fn any_of_sb_s_users_removes_the_pair_s_download() {
     let kept = pair.sa.store.all_subtitle_downloads().await.unwrap();
     let request = Request::RemoveSubtitleDownload {
         id: alien.clone(),
-        download: kept[0].id.clone(),
+        download: kept[0].id.to_string().into(),
     };
     assert!(matches!(
         carol_app.call(Some(&carol), request).await,
@@ -352,7 +352,7 @@ async fn any_of_sb_s_users_removes_the_pair_s_download() {
     );
 
     federation(&pair.sa)
-        .unshare(&pair.sb_on_sa, "plex:1", "alice")
+        .unshare(&pair.sb_on_sa, &"plex:1".parse().unwrap(), "alice")
         .await
         .unwrap();
     let request = Request::SearchSubtitles {

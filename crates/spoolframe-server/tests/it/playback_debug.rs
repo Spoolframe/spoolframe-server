@@ -205,7 +205,7 @@ async fn a_converted_playback_is_listed_with_its_plan_and_reads() {
         row.reasons
     );
     assert_eq!(row.epoch, 0);
-    assert_ne!(row.id, handle.0);
+    assert_ne!(row.id, handle.as_str());
     assert!(row.read_to_ms.is_none(), "nothing read yet");
 
     let first = read_some(&client, &session, &handle, 0, 4096).await;
@@ -238,7 +238,7 @@ async fn a_converted_playback_is_listed_with_its_plan_and_reads() {
     assert!(command.starts_with("ffmpeg "), "{command}");
     assert!(command.contains("<hidden>"), "{command}");
     let whole = serde_json::to_string(&detail).unwrap();
-    assert!(!whole.contains(&handle.0), "the handle is in {whole}");
+    assert!(!whole.contains(handle.as_str()), "the handle is in {whole}");
     assert!(!detail.reads.is_empty());
     assert!(
         detail

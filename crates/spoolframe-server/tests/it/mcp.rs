@@ -203,7 +203,11 @@ pub(crate) fn ids(list: &Value) -> Vec<String> {
         .collect()
 }
 
-fn progress<'a>(media_id: &'a str, show_id: Option<&'a str>, minutes: i64) -> WatchUpdate<'a> {
+fn progress<'a>(
+    media_id: &'a spoolframe_types::MediaId,
+    show_id: Option<&'a spoolframe_types::MediaId>,
+    minutes: i64,
+) -> WatchUpdate<'a> {
     WatchUpdate {
         media_id,
         show_id,
@@ -360,12 +364,19 @@ async fn continue_watching_gives_the_user_s_unfinished_items_and_nobody_else_s()
     let bob = user(&server, "bob", Role::Consumer).await;
     server
         .store
-        .save_watch(alice, progress("plex:episode:12", Some("plex:show:10"), 10))
+        .save_watch(
+            alice,
+            progress(
+                &"plex:episode:12".parse().unwrap(),
+                Some(&"plex:show:10".parse().unwrap()),
+                10,
+            ),
+        )
         .await
         .unwrap();
     server
         .store
-        .save_watch(bob, progress("plex:movie:1", None, 30))
+        .save_watch(bob, progress(&"plex:movie:1".parse().unwrap(), None, 30))
         .await
         .unwrap();
     let mcp = Mcp::connect(addr, "alice", &["library:read"]).await;
@@ -384,7 +395,7 @@ async fn the_watch_history_is_the_user_s_newest_first_a_page_at_a_time() {
     for (id, at) in [("plex:movie:1", 100), ("plex:episode:13", 200)] {
         server
             .store
-            .save_watch_at(alice, progress(id, None, 5), at)
+            .save_watch_at(alice, progress(&id.parse().unwrap(), None, 5), at)
             .await
             .unwrap();
     }
@@ -1610,7 +1621,7 @@ async fn mcp_reads_change_no_playlist_or_watch_row() {
             .playlists
             .edit(
                 &actor,
-                &made.id,
+                made.id.as_str(),
                 made.revision,
                 vec![
                     spoolframe_protocol::playlists::PlaylistEdit::Add {
@@ -1633,8 +1644,8 @@ async fn mcp_reads_change_no_playlist_or_watch_row() {
             .save_watch(
                 alice,
                 WatchUpdate {
-                    external_ids: &["imdb://tt0078748".to_owned()],
-                    ..progress("plex:movie:7", None, 30)
+                    external_ids: &["imdb://tt0078748".into()],
+                    ..progress(&"plex:movie:7".parse().unwrap(), None, 30)
                 },
             )
             .await
@@ -1643,7 +1654,6 @@ async fn mcp_reads_change_no_playlist_or_watch_row() {
             .catalog
             .give_ids(&"plex:movie:1".parse().unwrap(), &["imdb://tt0078748"]);
 
-        let principal = alice.to_string();
         let store = &server.store;
         let snapshot = async || {
             let revision = store.playlist(&made.id).await.unwrap().unwrap().revision;
@@ -1652,14 +1662,21 @@ async fn mcp_reads_change_no_playlist_or_watch_row() {
                 .await
                 .unwrap()
                 .into_iter()
-                .map(|e| e.media_id)
+                .map(|e| e.media_id.to_string())
                 .collect();
-            let playlists = store.playlists_seen_by(&principal).await.unwrap().len();
+            let playlists = store.playlists_seen_by(&alice).await.unwrap().len();
             let watch: Vec<String> = store
-                .watch_states(alice, &["plex:movie:7".into(), "plex:movie:1".into()])
+                .watch_states(
+                    alice,
+                    &[
+                        "plex:movie:7".parse().unwrap(),
+                        "plex:movie:1".parse().unwrap(),
+                    ],
+                )
                 .await
                 .unwrap()
                 .into_keys()
+                .map(|id| id.to_string())
                 .collect();
             (revision, entries, playlists, watch)
         };

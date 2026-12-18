@@ -33,7 +33,7 @@ pub(crate) const MAX_LISTED: usize = 16;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Reachability {
-    pub endpoint_id: String,
+    pub endpoint_id: spoolframe_protocol::EndpointKey,
     /// The name it last answered with, or was heard as on the LAN.
     pub name: Option<String>,
     /// Pinned on this device.
@@ -342,7 +342,7 @@ impl Reachability {
     /// the Apple and Linux apps write it: a header naming when it failed
     /// (`now` when it has not), the `build` and the `device`, then the
     /// facts ([`Self`]'s `Display`). Nothing about the account.
-    pub fn report(&self, now: SystemTime, build: &str, device: &str) -> String {
+    pub fn report(&self, now: SystemTime, build: &str, device_name: &str) -> String {
         let failed_at = self
             .last_dial
             .as_ref()
@@ -354,7 +354,7 @@ impl Reachability {
             .and_then(|d| d.error.as_deref())
             .unwrap_or("none");
         format!(
-            "Spoolframe reach diagnostics · {} · build {build} · {device}\nnetwork: unknown\nerror: {error}\n{self}",
+            "Spoolframe reach diagnostics · {} · build {build} · {device_name}\nnetwork: unknown\nerror: {error}\n{self}",
             iso_utc(failed_at)
         )
     }
@@ -365,7 +365,7 @@ impl Reachability {
 impl std::fmt::Display for Reachability {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut out: Vec<String> = Vec::new();
-        let id: String = self.endpoint_id.chars().take(16).collect();
+        let id: String = self.endpoint_id.to_string().chars().take(16).collect();
         out.push(format!(
             "server: {} · {id}… · saved: {}",
             self.name.as_deref().unwrap_or("?"),
@@ -506,7 +506,7 @@ mod tests {
     /// Cabin, last dialled 30 s ago and not reached (the Linux app's).
     fn cabin() -> Reachability {
         Reachability {
-            endpoint_id: "c4b1".repeat(16),
+            endpoint_id: "c4b1".repeat(16).parse().unwrap(),
             name: Some("Cabin".into()),
             saved: true,
             addrs: vec![

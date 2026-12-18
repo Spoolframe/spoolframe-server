@@ -23,7 +23,7 @@ use crate::{SdkError, Session};
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct SubtitleTimingEvent {
     /// The server's key.
-    pub server: String,
+    pub server: spoolframe_protocol::EndpointKey,
     pub id: MediaId,
     /// The track's place in the item's `subtitles`.
     pub track: u32,

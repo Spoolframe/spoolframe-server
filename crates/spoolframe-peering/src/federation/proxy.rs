@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use iroh::EndpointId;
 use spoolframe_federation::{DialError, PlayClient};
-use spoolframe_protocol::federation::RedeemPlayToken;
+use spoolframe_protocol::federation::{FederationToken, RedeemPlayToken};
 use spoolframe_protocol::media::MediaRead;
 use spoolframe_protocol::resource::{ResourceMetadata, ResourceRequest, ResourceResponse};
 use spoolframe_protocol::{
@@ -46,7 +46,7 @@ use crate::playback::{
     OriginStream, OriginSubtitle, RemoteOrigin,
 };
 use crate::principal::Who;
-use crate::store::federation::PeerRecord;
+use crate::store::federation::{PeerId, PeerRecord};
 
 /// What the device asked to start, as SB plays it from SA.
 #[derive(Debug, Clone)]
@@ -127,7 +127,7 @@ pub const PLAY_IDLE: Duration = Duration::from_secs(60);
 /// pair's is closed at once.
 #[derive(Debug)]
 pub(super) struct PlayClients {
-    open: parking_lot::Mutex<HashMap<String, Pooled>>,
+    open: parking_lot::Mutex<HashMap<PeerId, Pooled>>,
     /// One dial at a time to each pair.
     dialing: KeyedLocks,
     idle: parking_lot::Mutex<Duration>,
@@ -172,9 +172,9 @@ impl PlayClients {
     }
 
     /// `client`, just dialled to `peer`, kept and held for a play.
-    fn keep(self: &Arc<Self>, peer: &str, client: Arc<PlayClient>) -> Held {
+    fn keep(self: &Arc<Self>, peer: &PeerId, client: Arc<PlayClient>) -> Held {
         let replaced = self.open.lock().insert(
-            peer.to_owned(),
+            peer.clone(),
             Pooled {
                 client: client.clone(),
                 plays: 1,
@@ -185,14 +185,14 @@ impl PlayClients {
         }
         Held {
             pool: Arc::downgrade(self),
-            peer: peer.to_owned(),
+            peer: peer.clone(),
             client,
         }
     }
 
     /// A play on `peer`'s `client` ended: with none left, the connection
     /// is closed once it has stayed so for the idle time.
-    fn release(self: Arc<Self>, peer: &str, client: &Arc<PlayClient>) {
+    fn release(self: Arc<Self>, peer: &PeerId, client: &Arc<PlayClient>) {
         let idle = {
             let mut open = self.open.lock();
             let Some(pooled) = open
@@ -210,7 +210,7 @@ impl PlayClients {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let (peer, client) = (peer.to_owned(), client.clone());
+        let (peer, client) = (peer.clone(), client.clone());
         runtime.spawn(async move {
             tokio::time::sleep(idle).await;
             let mut open = self.open.lock();
@@ -220,20 +220,20 @@ impl PlayClients {
             {
                 open.remove(&peer);
                 client.close();
-                tracing::debug!(peer, "a pair's connection with no play on it is closed");
+                tracing::debug!(%peer, "a pair's connection with no play on it is closed");
             }
         });
     }
 
     /// Close `peer`'s connection: the pair is gone. Its plays end with it.
-    fn close(&self, peer: &str) {
+    fn close(&self, peer: &PeerId) {
         if let Some(pooled) = self.open.lock().remove(peer) {
             pooled.client.close();
         }
     }
 
     /// Close `client`, and forget it as `peer`'s if it still is.
-    fn forget(&self, peer: &str, client: &Arc<PlayClient>) {
+    fn forget(&self, peer: &PeerId, client: &Arc<PlayClient>) {
         super::forget_kept(&mut self.open.lock(), peer, client, |p| &p.client);
         client.close();
     }
@@ -249,7 +249,7 @@ impl PlayClients {
 #[derive(Debug)]
 pub(super) struct Held {
     pool: std::sync::Weak<PlayClients>,
-    peer: String,
+    peer: PeerId,
     pub(super) client: Arc<PlayClient>,
 }
 
@@ -274,7 +274,7 @@ pub struct RemotePlay {
     /// SA's playback's revision, as its last answer said.
     revision: AtomicU64,
     /// The pair's row here.
-    peer: String,
+    peer: PeerId,
     /// Told once it is dropped: what follows it stops.
     ended: Arc<Notify>,
     /// Its hold on the connection, let go of after its session's end.
@@ -352,7 +352,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for Stalling<R> {
 
 impl RemotePlay {
     /// The pair's row here.
-    pub fn peer(&self) -> &str {
+    pub fn peer(&self) -> &PeerId {
         &self.peer
     }
 
@@ -602,7 +602,7 @@ impl OriginEvents for Followed {
 
 #[async_trait::async_trait]
 impl RemoteOrigin for RemotePlay {
-    fn peer(&self) -> &str {
+    fn peer(&self) -> &PeerId {
         RemotePlay::peer(self)
     }
 
@@ -791,7 +791,8 @@ impl Federation {
 
     /// [`Federation::start_proxy`], in its span.
     async fn proxy(&self, who: &Who, start: ProxyStart) -> Result<ProxyStarted, ProxyError> {
-        let (peer, remote) = self.remote_peer(&start.item).await?;
+        let routed = self.remote_peer(&start.item).await?;
+        let (peer, remote) = (routed.peer(), routed.remote());
         tracing::Span::current().record("peer.server_id", peer.server_id.as_str());
         let endpoint = self
             .attached
@@ -804,9 +805,9 @@ impl Federation {
         // it, plays the same play: counted once, as SA counts it once.
         let counted = !self.took_device_grant(who, &start.item, start.device);
         let granted = self
-            .assert_play_for(who, &peer, &start.item, endpoint.id(), counted)
+            .assert_play_for(who, &routed, endpoint.id(), counted)
             .await?;
-        let held = self.play_client(&endpoint, &peer).await?;
+        let held = self.play_client(&endpoint, peer).await?;
         let client = held.client.clone();
         let started = async {
             let session = redeem(&client, granted.token).await?;
@@ -815,7 +816,7 @@ impl Federation {
             let mut play = RemotePlay {
                 client: client.clone(),
                 session,
-                handle: PlaybackHandle(String::new()),
+                handle: PlaybackHandle::from(String::new()),
                 revision: AtomicU64::new(0),
                 peer: peer.id.clone(),
                 ended: Arc::default(),
@@ -827,7 +828,7 @@ impl Federation {
                 .call(
                     Some(&play.session),
                     Request::StartPlayback {
-                        id: remote,
+                        id: remote.clone(),
                         selection: start.selection,
                         start_ms: start.start_ms,
                         bitmap: start.bitmap,
@@ -908,7 +909,7 @@ impl Federation {
         if let Some(held) = self.plays.held(peer) {
             return Ok(held);
         }
-        let _dialing = self.plays.dialing.lock(&peer.id).await;
+        let _dialing = self.plays.dialing.lock(peer.id.as_str()).await;
         // Read again under the lock every dial to it takes: a key
         // confirmed since the caller read it is dialled, not the old one.
         let not_paired = || AssertError::NotPaired(peer.server_id.clone());
@@ -928,7 +929,7 @@ impl Federation {
         let (client, info) = PlayClient::connect(endpoint, addr, hello).await?;
         if info.server_id != peer.server_id {
             client.close();
-            self.identity_refused(peer, &info.server_id).await;
+            self.identity_refused(peer, info.server_id.as_str()).await;
             return Err(not_paired().into());
         }
         #[cfg(test)]
@@ -953,7 +954,7 @@ impl Federation {
 
     /// Close this server's connection to pair `peer`'s client protocol
     /// (its row here): the pair is gone, and the plays on it end.
-    pub(crate) fn close_plays(&self, peer: &str) {
+    pub(crate) fn close_plays(&self, peer: &PeerId) {
         self.plays.close(peer);
     }
 
@@ -990,7 +991,10 @@ pub(super) fn origin_error(e: DialError) -> Error {
 
 /// `token` redeemed on SA's client protocol over `client`: the session it
 /// opens there (P8-04, P8-07).
-pub(super) async fn redeem(client: &PlayClient, token: String) -> Result<SessionId, ProxyError> {
+pub(super) async fn redeem(
+    client: &PlayClient,
+    token: FederationToken,
+) -> Result<SessionId, ProxyError> {
     let redeemed = client
         .call(
             None,
@@ -1068,8 +1072,8 @@ mod tests {
 
     fn read_of(offset: u64, length: u64) -> MediaRead {
         MediaRead {
-            session: SessionId("s".into()),
-            handle: PlaybackHandle("h".into()),
+            session: SessionId::from("s"),
+            handle: PlaybackHandle::from("h"),
             offset,
             length,
             epoch: 0,

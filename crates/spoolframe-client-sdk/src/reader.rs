@@ -1668,7 +1668,7 @@ mod tests {
         let item = MediaId::new(Namespace::Plex, MediaKind::Movie, "1").unwrap();
         // A handle the fake never issued reads as expired.
         let stale = PlaybackStart {
-            handle: PlaybackHandle("long-gone".into()),
+            handle: PlaybackHandle::from("long-gone"),
             plan: direct_plan(),
             size: 3_000,
             chosen: None,
@@ -3282,7 +3282,7 @@ mod tests {
         let item = MediaId::new(Namespace::Plex, MediaKind::Movie, "1").unwrap();
         // A handle the fake never issued reads as expired.
         let stale = PlaybackStart {
-            handle: PlaybackHandle("long-gone".into()),
+            handle: PlaybackHandle::from("long-gone"),
             plan: direct_plan(),
             size: 64 * BLOCK,
             chosen: None,

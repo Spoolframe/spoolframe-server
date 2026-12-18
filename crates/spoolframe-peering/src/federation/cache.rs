@@ -27,8 +27,8 @@ use spoolframe_federation::{DialError, Dialed};
 use spoolframe_protocol::ServerId;
 use spoolframe_protocol::federation::{RemoteItem, RemoteKind};
 use spoolframe_types::{
-    ArtworkId, FilterPart, Item, ItemFilterValues, Library, LibraryId, LibraryKind, MediaId,
-    MediaKind, PersonId, SearchKind,
+    ArtworkId, ExternalId, FilterPart, Item, ItemFilterValues, Library, LibraryId, LibraryKind,
+    MediaId, MediaKind, PersonId, SearchKind,
 };
 
 use super::items::{self, local};
@@ -49,7 +49,7 @@ pub const DEFAULT_TOTAL_BYTES: u64 = 8 << 30;
 /// artwork over, and what says whether an origin is online.
 #[derive(Debug)]
 pub struct Links {
-    open: parking_lot::Mutex<HashMap<String, Arc<Dialed>>>,
+    open: parking_lot::Mutex<HashMap<ServerId, Arc<Dialed>>>,
     /// Told when an origin comes online or goes offline (P8-02's
     /// `LibrariesChanged`).
     changed: tokio::sync::broadcast::Sender<()>,
@@ -87,7 +87,7 @@ impl Links {
 
     /// The connection to `origin` that is open now, whatever key it is
     /// to; one that closed is forgotten.
-    fn open(&self, origin: &str) -> Option<Arc<Dialed>> {
+    fn open(&self, origin: &ServerId) -> Option<Arc<Dialed>> {
         let mut open = self.open.lock();
         let dialed = open.get(origin)?;
         if dialed.connection().close_reason().is_some() {
@@ -98,7 +98,7 @@ impl Links {
     }
 
     /// `origin` is online over `dialed`, until that connection closes.
-    pub(crate) fn set(&self, origin: &str, dialed: Arc<Dialed>) {
+    pub(crate) fn set(&self, origin: &ServerId, dialed: Arc<Dialed>) {
         let connection = dialed.connection().clone();
         if let Some(old) = self.open.lock().insert(origin.to_owned(), dialed) {
             close(&old);
@@ -112,21 +112,23 @@ impl Links {
     }
 
     /// Close and forget the connection to `origin`.
-    pub(crate) fn drop_origin(&self, origin: &str) {
+    pub(crate) fn drop_origin(&self, origin: &ServerId) {
         if let Some(old) = self.open.lock().remove(origin) {
             close(&old);
         }
     }
 
     /// Close `dialed`, and forget it as `origin`'s if it still is.
-    pub(crate) fn forget(&self, origin: &str, dialed: &Arc<Dialed>) {
-        super::forget_kept(&mut self.open.lock(), origin, dialed, |kept| kept);
+    pub(crate) fn forget(&self, origin: &ServerId, dialed: &Arc<Dialed>) {
+        super::forget_kept(&mut self.open.lock(), &origin.to_owned(), dialed, |kept| {
+            kept
+        });
         close(dialed);
     }
 
     /// Whether `origin` is online: a connection to it is open. Only what
     /// the pages say: anything sent goes over [`Links::pinned`].
-    pub fn online(&self, origin: &str) -> bool {
+    pub fn online(&self, origin: &ServerId) -> bool {
         self.open(origin).is_some()
     }
 }
@@ -150,7 +152,7 @@ pub struct PeerCache {
     links: Arc<Links>,
     /// Each origin's posters that failed, by id: each is not asked for
     /// again until its wait is over, a longer one each time it fails.
-    misses: parking_lot::Mutex<HashMap<String, HashMap<String, Miss>>>,
+    misses: parking_lot::Mutex<HashMap<ServerId, HashMap<String, Miss>>>,
     /// The most of a hierarchy browsed at once; the default but in tests.
     browse: BrowseLimits,
     /// Held while an image is written and accounted for (M8-05), by work
@@ -257,7 +259,7 @@ fn search_kind(kind: SearchKind) -> Option<&'static str> {
     })
 }
 
-fn locals(origin: &str, items: &[RemoteItem]) -> Vec<Item> {
+fn locals(origin: &ServerId, items: &[RemoteItem]) -> Vec<Item> {
     items.iter().filter_map(|i| local(origin, i)).collect()
 }
 
@@ -270,14 +272,14 @@ fn file_name(artwork: &str) -> String {
 impl PeerCache {
     /// The cached library `library` names: its origin, its id there, and
     /// the kind of its top-level items.
-    async fn cached_of<'a>(
+    async fn cached_of(
         &self,
-        library: &'a LibraryId,
-    ) -> Result<(&'a str, String, &'static str), CatalogError> {
+        library: &LibraryId,
+    ) -> Result<(ServerId, LibraryId, &'static str), CatalogError> {
         let (origin, remote) = library.remote().ok_or_else(|| foreign(library))?;
         let cached = self
             .store
-            .cached_library(origin, &remote.to_string())
+            .cached_library(&origin, &remote)
             .await
             .map_err(store_failure)?
             .ok_or_else(|| CatalogError::NotFound(library.to_string()))?;
@@ -290,7 +292,11 @@ impl PeerCache {
     /// one of, by its id there: from their rows, as this server's own
     /// libraries' ([`Seen::of_rows`]), a show judged by its episodes
     /// cached.
-    async fn seen(&self, origin: &str, viewer: &Viewer) -> Result<Vec<SeenCached>, CatalogError> {
+    async fn seen(
+        &self,
+        origin: &ServerId,
+        viewer: &Viewer,
+    ) -> Result<Vec<SeenCached>, CatalogError> {
         let Ok(principal) = viewer.principal.parse::<crate::principal::Principal>() else {
             return Ok(Vec::new());
         };
@@ -303,9 +309,8 @@ impl PeerCache {
         let seen: Vec<(String, MediaKind, Seen)> = Seen::of_rows(&rows, started_ms)
             .into_iter()
             .filter_map(|(id, seen)| {
-                let id: MediaId = id.parse().ok()?;
                 let (of, remote) = id.remote()?;
-                (of == origin).then(|| (remote.to_string(), id.kind(), seen))
+                (of == *origin).then(|| (remote.to_string(), id.kind(), seen))
             })
             .collect();
         let shows: Vec<&str> = seen
@@ -356,11 +361,11 @@ impl PeerCache {
     /// item's, with no file yet, and not waiting after a failure.
     pub(crate) async fn missing_posters(
         &self,
-        origin: &str,
+        origin: &ServerId,
         limit: u32,
     ) -> Result<Vec<String>, StoreError> {
         let now = self.store.clock().now();
-        let waiting = |misses: &HashMap<String, HashMap<String, Miss>>| -> HashSet<String> {
+        let waiting = |misses: &HashMap<ServerId, HashMap<String, Miss>>| -> HashSet<String> {
             misses.get(origin).map_or_else(HashSet::new, |m| {
                 m.iter()
                     .filter(|(_, miss)| now < miss.retry_at)
@@ -382,7 +387,7 @@ impl PeerCache {
 
     /// `origin`'s `poster` could not be fetched, again: how long it waits
     /// before it is asked for again.
-    pub(crate) fn missed(&self, origin: &str, poster: String) -> std::time::Duration {
+    pub(crate) fn missed(&self, origin: &ServerId, poster: String) -> std::time::Duration {
         let now = self.store.clock().now();
         let mut misses = self.misses.lock();
         let miss = misses
@@ -401,7 +406,7 @@ impl PeerCache {
 
     /// `origin`'s `artwork` was fetched: a wait of its after failures
     /// starts afresh.
-    fn fetched(&self, origin: &str, artwork: &str) {
+    fn fetched(&self, origin: &ServerId, artwork: &str) {
         let mut misses = self.misses.lock();
         if let Some(missed) = misses.get_mut(origin) {
             missed.remove(artwork);
@@ -414,7 +419,7 @@ impl PeerCache {
     /// `origin` syncs: its posters that failed are asked for again after
     /// it, what the sync brought maybe new. Their failures are kept, so
     /// one that fails again waits longer still.
-    pub(crate) fn sync_began(&self, origin: &str) {
+    pub(crate) fn sync_began(&self, origin: &ServerId) {
         let now = self.store.clock().now();
         if let Some(missed) = self.misses.lock().get_mut(origin) {
             for miss in missed.values_mut() {
@@ -448,7 +453,7 @@ impl PeerCache {
     }
 
     /// Delete the files `gone` names, each of its origin.
-    async fn delete_gone(&self, gone: &[(String, String)]) {
+    async fn delete_gone(&self, gone: &[(ServerId, String)]) {
         remove_gone(&self.dir, gone).await;
     }
 
@@ -512,7 +517,7 @@ impl PeerCache {
                 swept.skipped += 1;
                 continue;
             };
-            let named: HashSet<String> = match self.store.cached_file_names(origin.as_str()).await {
+            let named: HashSet<String> = match self.store.cached_file_names(&origin).await {
                 Ok(named) => named.into_iter().collect(),
                 Err(e) => {
                     tracing::warn!(%origin, error = %e, "cannot list a paired server's cached images");
@@ -559,7 +564,7 @@ impl PeerCache {
     async fn read_file(&self, origin: &ServerId, artwork: &str) -> Option<Image> {
         let kept = self
             .store
-            .cached_file(origin.as_str(), artwork)
+            .cached_file(origin, artwork)
             .await
             .inspect_err(|e| tracing::warn!(%origin, error = %e, "cannot look a cached image up"))
             .ok()??;
@@ -589,7 +594,7 @@ impl PeerCache {
             tracing::warn!(%origin, content_type, "a paired server's image is not one");
             return Err(DialError::NotFound);
         }
-        self.fetched(origin.as_str(), artwork);
+        self.fetched(origin, artwork);
         if let Err(e) = self.keep_file(origin, artwork, &content_type, &bytes).await {
             tracing::warn!(%origin, error = %e, "cannot keep a paired server's image");
         }
@@ -638,12 +643,17 @@ impl PeerCache {
     }
 
     /// Cached item `id`, available: `NotServed` once its library or pair
-    /// went, `NotFound` when nothing is cached under it.
-    async fn available(&self, id: &MediaId) -> Result<(String, RemoteItem, String), CatalogError> {
+    /// went, `NotFound` when nothing is cached under it. Its library is
+    /// `None` when the cached text is not a library id this build reads;
+    /// the item is served all the same.
+    async fn available(
+        &self,
+        id: &MediaId,
+    ) -> Result<(ServerId, RemoteItem, Option<LibraryId>), CatalogError> {
         let (origin, remote) = id.remote().ok_or_else(|| foreign(id))?;
         let cached = self
             .store
-            .cached_item(origin, &remote.to_string())
+            .cached_item(&origin, &remote.to_string())
             .await
             .map_err(store_failure)?
             .ok_or_else(|| CatalogError::NotFound(id.to_string()))?;
@@ -653,14 +663,18 @@ impl PeerCache {
         if items::kind(cached.item.kind) != Some(id.kind()) {
             return Err(CatalogError::NotFound(id.to_string()));
         }
-        Ok((origin.to_owned(), cached.item, cached.library))
+        Ok((origin, cached.item, cached.library))
     }
 
     /// The title `remote` of `origin`'s is a copy of ([`Found::titles`]):
     /// its external ids, and an episode's show's with its season and
     /// number. A show not cached adds none.
-    async fn title(&self, origin: &str, remote: &RemoteItem) -> Result<Vec<String>, StoreError> {
-        let mut ids = remote.external_ids.clone();
+    async fn title(
+        &self,
+        origin: &ServerId,
+        remote: &RemoteItem,
+    ) -> Result<Vec<ExternalId>, StoreError> {
+        let mut ids = ExternalId::all(&remote.external_ids);
         if let (RemoteKind::Episode, Some(show), Some(season), Some(episode)) = (
             remote.kind,
             &remote.grandparent,
@@ -668,13 +682,17 @@ impl PeerCache {
             remote.index,
         ) && let Some(show) = self.store.cached_item(origin, show).await?
         {
-            ids.extend(episode_ids(&show.item.external_ids, season, episode));
+            ids.extend(episode_ids(
+                &ExternalId::all(&show.item.external_ids),
+                season,
+                episode,
+            ));
         }
         Ok(ids)
     }
 
     /// Whether `origin` is online: its items play now (P8-03).
-    pub fn online(&self, origin: &str) -> bool {
+    pub fn online(&self, origin: &ServerId) -> bool {
         self.links.online(origin)
     }
 
@@ -682,7 +700,7 @@ impl PeerCache {
     /// gives it for every origin: its own Home row (P8-02).
     pub async fn recently_added_from(
         &self,
-        origin: &str,
+        origin: &ServerId,
         limit: u32,
     ) -> Result<Vec<Item>, StoreError> {
         let recent = self.store.recent_cached(Some(origin), limit).await?;
@@ -720,14 +738,9 @@ async fn remove_files(root: &Path, origin: &ServerId, files: &[impl AsRef<Path>]
 
 /// Delete the files `gone` names under `root`, as `(origin, file)` rows
 /// give them; a row whose origin is no server id names no file here.
-async fn remove_gone(root: &Path, gone: &[(String, String)]) {
+async fn remove_gone(root: &Path, gone: &[(ServerId, String)]) {
     for (origin, file) in gone {
-        match ServerId::parse(origin) {
-            Ok(origin) => {
-                remove_files(root, &origin, std::slice::from_ref(file)).await;
-            }
-            Err(_) => tracing::warn!(origin, "a cached image's row names no server: left alone"),
-        }
+        remove_files(root, origin, std::slice::from_ref(file)).await;
     }
 }
 
@@ -771,7 +784,7 @@ async fn keep(keeping: Keeping) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let kept = store
         .keep_cached_file(
-            origin.as_str(),
+            &origin,
             &artwork,
             &CachedFile {
                 file: file.clone(),
@@ -819,7 +832,7 @@ impl Catalog for PeerCache {
             .into_iter()
             .filter_map(|l| {
                 Some(Library {
-                    id: LibraryId::federated(&l.origin, &l.library.parse().ok()?).ok()?,
+                    id: LibraryId::federated(&l.origin, &l.library),
                     title: l.title,
                     kind: library_kind(&l.kind)?,
                     server: None,
@@ -833,7 +846,7 @@ impl Catalog for PeerCache {
         let (origin, remote) = library.remote().ok_or_else(|| foreign(library))?;
         let cached = self
             .store
-            .cached_library(origin, &remote.to_string())
+            .cached_library(&origin, &remote)
             .await
             .map_err(store_failure)?
             .ok_or_else(|| CatalogError::NotFound(library.to_string()))?;
@@ -841,11 +854,11 @@ impl Catalog for PeerCache {
             top_kind(&cached.kind).ok_or_else(|| CatalogError::NotFound(library.to_string()))?;
         let (items, total) = self
             .store
-            .cached_page(origin, &cached.library, kind, page.offset, page.limit)
+            .cached_page(&origin, &cached.library, kind, page.offset, page.limit)
             .await
             .map_err(store_failure)?;
         Ok(ItemPage {
-            items: locals(origin, &items),
+            items: locals(&origin, &items),
             total,
             left_out: Vec::new(),
         })
@@ -860,7 +873,7 @@ impl Catalog for PeerCache {
     async fn filter_values(&self, library: &Library) -> Result<ItemFilterValues, CatalogError> {
         let (origin, cached, kind) = self.cached_of(&library.id).await?;
         let of = CachedLibraryOf {
-            origin,
+            origin: &origin,
             library: &cached,
             kind,
         };
@@ -892,12 +905,12 @@ impl Catalog for PeerCache {
     ) -> Result<ItemPage, CatalogError> {
         let (origin, cached, kind) = self.cached_of(library).await?;
         let of = CachedLibraryOf {
-            origin,
+            origin: &origin,
             library: &cached,
             kind,
         };
         let seen = match &query.viewer {
-            Some(viewer) if query.needs_viewer() => self.seen(origin, viewer).await?,
+            Some(viewer) if query.needs_viewer() => self.seen(&origin, viewer).await?,
             _ => Vec::new(),
         };
         let (items, total) = self
@@ -913,7 +926,7 @@ impl Catalog for PeerCache {
             .await
             .map_err(store_failure)?;
         Ok(ItemPage {
-            items: locals(origin, &items),
+            items: locals(&origin, &items),
             total,
             left_out: Vec::new(),
         })
@@ -931,7 +944,7 @@ impl Catalog for PeerCache {
         Ok(ItemWithChildren {
             item,
             children: locals(&origin, &children),
-            external_ids: remote.external_ids,
+            external_ids: ExternalId::all(&remote.external_ids),
             markers: Vec::new(),
         })
     }
@@ -949,24 +962,26 @@ impl Catalog for PeerCache {
 
     async fn tracks(&self, library: &LibraryId) -> Result<Vec<Item>, CatalogError> {
         let (origin, remote) = library.remote().ok_or_else(|| foreign(library))?;
-        let remote = remote.to_string();
         let tracks = self
             .store
-            .cached_all(origin, &remote, "track", self.browse)
+            .cached_all(&origin, &remote, "track", self.browse)
             .await
             .map_err(store_failure)?;
-        let tracks = within_browse(&remote, tracks)?;
-        Ok(locals(origin, &tracks))
+        let tracks = within_browse(&remote.to_string(), tracks)?;
+        Ok(locals(&origin, &tracks))
     }
 
-    async fn external_ids(&self, id: &MediaId) -> Result<Vec<String>, CatalogError> {
-        Ok(self.available(id).await?.1.external_ids)
+    async fn external_ids(
+        &self,
+        id: &MediaId,
+    ) -> Result<Vec<spoolframe_types::ExternalId>, CatalogError> {
+        Ok(ExternalId::all(&self.available(id).await?.1.external_ids))
     }
 
     async fn find_external(
         &self,
         kind: MediaKind,
-        external_ids: &[String],
+        external_ids: &[spoolframe_types::ExternalId],
     ) -> Result<Option<MediaId>, CatalogError> {
         let found = self
             .store
@@ -980,25 +995,25 @@ impl Catalog for PeerCache {
         let (origin, remote) = id.remote().ok_or_else(|| foreign(id))?;
         let cached = self
             .store
-            .cached_item(origin, &remote.to_string())
+            .cached_item(&origin, &remote.to_string())
             .await
             .map_err(store_failure)?
             .ok_or_else(|| CatalogError::NotFound(id.to_string()))?;
         if !cached.unavailable {
-            let reach = if self.online(origin) {
+            let reach = if self.online(&origin) {
                 Reach::Here
             } else {
                 Reach::Offline
             };
             return Ok((self.item(id).await?, reach));
         }
-        let item = local(origin, &cached.item)
+        let item = local(&origin, &cached.item)
             .filter(|item| item.id().kind() == id.kind())
             .ok_or_else(|| CatalogError::NotFound(id.to_string()))?;
         let kept = ItemWithChildren {
             item,
             children: Vec::new(),
-            external_ids: cached.item.external_ids,
+            external_ids: ExternalId::all(&cached.item.external_ids),
             markers: Vec::new(),
         };
         Ok((kept, Reach::Gone))
@@ -1006,10 +1021,7 @@ impl Catalog for PeerCache {
 
     async fn library_of(&self, id: &MediaId) -> Result<Option<LibraryId>, CatalogError> {
         let (origin, _, library) = self.available(id).await?;
-        Ok(library
-            .parse()
-            .ok()
-            .and_then(|l| LibraryId::federated(&origin, &l).ok()))
+        Ok(library.map(|library| LibraryId::federated(&origin, &library)))
     }
 
     /// Each kind asked for, by title, year and library, over the cache
@@ -1022,7 +1034,7 @@ impl Catalog for PeerCache {
     async fn search(&self, query: &SearchQuery) -> Result<Found, CatalogError> {
         let scope = match &query.library {
             Some(library) => match library.remote() {
-                Some((origin, remote)) => Some((origin.to_owned(), remote.to_string())),
+                Some((origin, remote)) => Some((origin, remote)),
                 None => {
                     return Ok(Found::of(
                         query.kinds.iter().map(|&k| FoundGroup::empty(k)).collect(),
@@ -1044,7 +1056,7 @@ impl Catalog for PeerCache {
                     name,
                     &query.text,
                     query.year,
-                    scope.as_ref().map(|(o, l)| (o.as_str(), l.as_str())),
+                    scope.as_ref().map(|(o, l)| (o, l)),
                     query.limit,
                 )
                 .await
@@ -1100,7 +1112,7 @@ impl Catalog for PeerCache {
         let (origin, remote) = id.remote().ok_or_else(|| foreign(id))?;
         let named = self
             .store
-            .cached_artwork_named(origin, &remote.to_string())
+            .cached_artwork_named(&origin, &remote.to_string())
             .await
             .map_err(store_failure)?;
         if named {
@@ -1114,7 +1126,6 @@ impl Catalog for PeerCache {
         self.authorize_artwork(id).await?;
         let (origin, remote) = id.remote().ok_or_else(|| foreign(id))?;
         let remote = remote.to_string();
-        let origin = ServerId::parse(origin).map_err(|_| CatalogError::NotFound(id.to_string()))?;
         if let Some(image) = self.read_file(&origin, &remote).await {
             return Ok(image);
         }
@@ -1125,7 +1136,7 @@ impl Catalog for PeerCache {
         };
         let peer = self
             .store
-            .live_peer_by_server_id(origin.as_str())
+            .live_peer_by_server_id(&origin)
             .await
             .map_err(store_failure)?
             .ok_or_else(|| unreachable("it is not paired".into()))?;
@@ -1148,7 +1159,7 @@ mod browse_tests;
 
 #[cfg(test)]
 mod tests {
-    use spoolframe_protocol::federation::{RemoteKind, RemoteLibraryKind, SharedLibrary};
+    use spoolframe_protocol::federation::RemoteKind;
 
     use super::*;
     use crate::store::federation::NewPeer;
@@ -1202,13 +1213,13 @@ mod tests {
     /// A show of one season of four episodes in Shows (`plex:2`), and an
     /// artist of one album of four tracks in Music (`plex:3`), cached
     /// from the origin, whole, within the sync limits.
-    async fn cached_hierarchies(test: &str) -> (TestStore, String) {
+    async fn cached_hierarchies(test: &str) -> (TestStore, crate::store::federation::PeerId) {
         let store = test_store(test).await;
         let peer = store
             .add_peer(
                 NewPeer {
-                    server_id: ORIGIN,
-                    endpoint_id: &"0a".repeat(32),
+                    server_id: &ORIGIN.parse().unwrap(),
+                    endpoint_id: &spoolframe_protocol::EndpointKey::from_bytes([0x0a; 32]),
                     display_name: "Alice's server",
                     addrs: &[],
                     relays: &[],
@@ -1265,33 +1276,28 @@ mod tests {
             .into_iter()
             .chain(tracks)
             .collect();
-        for (library, title, kind, name, items) in [
-            ("plex:2", "Shows", RemoteLibraryKind::Shows, "shows", shows),
-            ("plex:3", "Music", RemoteLibraryKind::Music, "music", music),
+        for (library, title, name, items) in [
+            ("plex:2", "Shows", "shows", shows),
+            ("plex:3", "Music", "music", music),
         ] {
+            let library: spoolframe_types::LibraryId = library.parse().unwrap();
             store
-                .cache_library(
-                    ORIGIN,
-                    &peer.id,
-                    &SharedLibrary {
-                        id: library.into(),
-                        title: title.into(),
-                        kind,
-                    },
-                    name,
-                )
+                .cache_library(&ORIGIN.parse().unwrap(), &peer.id, &library, title, name)
                 .await
                 .unwrap();
-            store.begin_cache_sync(ORIGIN, library).await.unwrap();
             store
-                .stage_cache_page(ORIGIN, library, &items, &[])
+                .begin_cache_sync(&ORIGIN.parse().unwrap(), &library)
+                .await
+                .unwrap();
+            store
+                .stage_cache_page(&ORIGIN.parse().unwrap(), &library, &items, &[])
                 .await
                 .unwrap();
             let synced = store
                 .finish_cache_sync(
-                    ORIGIN,
-                    (&peer.id, &key),
-                    library,
+                    &ORIGIN.parse().unwrap(),
+                    (&peer.id, &key.to_string()),
+                    &library,
                     "c1",
                     true,
                     OriginLimits::NONE,
@@ -1319,7 +1325,7 @@ mod tests {
     }
 
     fn fed(id: &str) -> MediaId {
-        MediaId::federated(ORIGIN, &id.parse().unwrap()).unwrap()
+        MediaId::federated(&ORIGIN.parse().unwrap(), &id.parse().unwrap())
     }
 
     /// [`ORIGIN`], as a server id.
@@ -1328,11 +1334,9 @@ mod tests {
     }
 
     /// The files in `origin`'s directory of `cache`'s, by name.
-    async fn files_of(cache: &PeerCache, origin: &str) -> Vec<String> {
+    async fn files_of(cache: &PeerCache, origin: &ServerId) -> Vec<String> {
         let mut names = Vec::new();
-        let Ok(mut dir) =
-            tokio::fs::read_dir(cache.origin_dir(&ServerId::parse(origin).unwrap())).await
-        else {
+        let Ok(mut dir) = tokio::fs::read_dir(cache.origin_dir(origin)).await else {
             return names;
         };
         while let Some(entry) = dir.next_entry().await.unwrap() {
@@ -1357,9 +1361,12 @@ mod tests {
             .keep_file(&origin(), "image:poster:1", "image/png", b"png")
             .await
             .unwrap();
-        assert!(files_of(&cache, ORIGIN).await.is_empty());
+        assert!(files_of(&cache, &ORIGIN.parse().unwrap()).await.is_empty());
         assert_eq!(
-            store.cached_file(ORIGIN, "image:poster:1").await.unwrap(),
+            store
+                .cached_file(&ORIGIN.parse().unwrap(), "image:poster:1")
+                .await
+                .unwrap(),
             None
         );
         drop(held);
@@ -1368,11 +1375,14 @@ mod tests {
             .await
             .unwrap();
         let kept = store
-            .cached_file(ORIGIN, "image:poster:1")
+            .cached_file(&ORIGIN.parse().unwrap(), "image:poster:1")
             .await
             .unwrap()
             .expect("kept");
-        assert_eq!(files_of(&cache, ORIGIN).await, [kept.file]);
+        assert_eq!(
+            files_of(&cache, &ORIGIN.parse().unwrap()).await,
+            [kept.file]
+        );
     }
 
     /// Z8-04: an image kept again is a file of its own, and the one it
@@ -1391,12 +1401,12 @@ mod tests {
                 .unwrap();
         }
         let kept = store
-            .cached_file(ORIGIN, "image:poster:1")
+            .cached_file(&ORIGIN.parse().unwrap(), "image:poster:1")
             .await
             .unwrap()
             .expect("kept");
         assert_eq!(
-            files_of(&cache, ORIGIN).await,
+            files_of(&cache, &ORIGIN.parse().unwrap()).await,
             std::slice::from_ref(&kept.file)
         );
         let on_disk = tokio::fs::read(cache.origin_dir(&origin()).join(&kept.file))
@@ -1426,11 +1436,14 @@ mod tests {
                 .unwrap(),
         );
         let kept = store
-            .cached_file(ORIGIN, "image:poster:1")
+            .cached_file(&ORIGIN.parse().unwrap(), "image:poster:1")
             .await
             .unwrap()
             .expect("kept whole");
-        assert_eq!(files_of(&cache, ORIGIN).await, [kept.file]);
+        assert_eq!(
+            files_of(&cache, &ORIGIN.parse().unwrap()).await,
+            [kept.file]
+        );
     }
 
     /// Z8-03: the sweep deletes what no row names, a part and a file
@@ -1449,11 +1462,14 @@ mod tests {
         }
         assert_eq!(cache.sweep_orphans().await.deleted, 2);
         let kept = store
-            .cached_file(ORIGIN, "image:poster:1")
+            .cached_file(&ORIGIN.parse().unwrap(), "image:poster:1")
             .await
             .unwrap()
             .expect("kept");
-        assert_eq!(files_of(&cache, ORIGIN).await, [kept.file]);
+        assert_eq!(
+            files_of(&cache, &ORIGIN.parse().unwrap()).await,
+            [kept.file]
+        );
     }
 
     /// A link at the cache's root named as a server, to a directory
@@ -1501,7 +1517,7 @@ mod tests {
     }
 
     fn fed_library(id: &str) -> LibraryId {
-        LibraryId::federated(ORIGIN, &id.parse().unwrap()).unwrap()
+        LibraryId::federated(&ORIGIN.parse().unwrap(), &id.parse().unwrap())
     }
 
     /// The refusal: too large, naming what was browsed.
@@ -1644,8 +1660,8 @@ mod tests {
         let peer = store
             .add_peer(
                 NewPeer {
-                    server_id: ORIGIN,
-                    endpoint_id: &"0a".repeat(32),
+                    server_id: &ORIGIN.parse().unwrap(),
+                    endpoint_id: &spoolframe_protocol::EndpointKey::from_bytes([0x0a; 32]),
                     display_name: "Alice's server",
                     addrs: &[],
                     relays: &[],
@@ -1662,18 +1678,18 @@ mod tests {
             .endpoint_id;
         store
             .cache_library(
-                ORIGIN,
+                &ORIGIN.parse().unwrap(),
                 &peer.id,
-                &SharedLibrary {
-                    id: "plex:3".into(),
-                    title: "Music".into(),
-                    kind: RemoteLibraryKind::Music,
-                },
+                &"plex:3".parse::<spoolframe_types::LibraryId>().unwrap(),
+                "Music",
                 "music",
             )
             .await
             .unwrap();
-        store.begin_cache_sync(ORIGIN, "plex:3").await.unwrap();
+        store
+            .begin_cache_sync(&ORIGIN.parse().unwrap(), &"plex:3".parse().unwrap())
+            .await
+            .unwrap();
         let track = |n: u32| {
             RemoteItem {
                 id: format!("plex:track:{n}"),
@@ -1716,15 +1732,20 @@ mod tests {
         for page in 0..50 {
             let items: Vec<RemoteItem> = (page * 1000..(page + 1) * 1000).map(track).collect();
             store
-                .stage_cache_page(ORIGIN, "plex:3", &items, &[])
+                .stage_cache_page(
+                    &ORIGIN.parse().unwrap(),
+                    &"plex:3".parse().unwrap(),
+                    &items,
+                    &[],
+                )
                 .await
                 .unwrap();
         }
         let synced = store
             .finish_cache_sync(
-                ORIGIN,
-                (&peer.id, &key),
-                "plex:3",
+                &ORIGIN.parse().unwrap(),
+                (&peer.id, &key.to_string()),
+                &"plex:3".parse().unwrap(),
                 "c1",
                 true,
                 OriginLimits::NONE,

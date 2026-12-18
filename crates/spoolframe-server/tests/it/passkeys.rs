@@ -1080,7 +1080,13 @@ impl KeptPasskey {
         );
         server
             .store
-            .add_passkey(user.id, &id, "Kept", &self.credential, rp_id)
+            .add_passkey(
+                user.id,
+                &spoolframe_protocol::CredentialId::from(id),
+                "Kept",
+                &self.credential,
+                rp_id,
+            )
             .await
             .unwrap();
     }
@@ -1173,7 +1179,12 @@ async fn a_passkey_webauthn_0_5_5_stored_signs_in() {
     assert_eq!(signed_in.status(), reqwest::StatusCode::OK);
     assert_eq!(who(addr, &cookie(&signed_in)).await["username"], "alice");
     let id = URL_SAFE_NO_PAD.encode(&kept.id);
-    let stored = server.store.passkey(&id).await.unwrap().unwrap();
+    let stored = server
+        .store
+        .passkey(&spoolframe_protocol::CredentialId::from(id))
+        .await
+        .unwrap()
+        .unwrap();
     let mut expected: Value = serde_json::from_str(&kept.credential).unwrap();
     expected["cred"]["counter"] = json!(1);
     assert_eq!(

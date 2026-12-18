@@ -181,7 +181,7 @@ async fn a_sign_in_that_remembers_trusts_the_device_and_one_that_does_not_does_n
     assert_eq!(
         trusted(&tv).await,
         [TrustedProfile {
-            user_id: user_id(&server, "alice").await,
+            user_id: user_id(&server, "alice").await.into(),
             username: "alice".into(),
             display_name: "Alice".into(),
             pin_required: false,

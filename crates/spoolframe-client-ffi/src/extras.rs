@@ -39,6 +39,7 @@ impl SpoolSession {
         id: MediaId,
         download: String,
     ) -> Result<(), SpoolError> {
+        let download = spoolframe_client_sdk::SubtitleDownloadId::from(download);
         self.call(|s| async move { s.remove_subtitle_download(&id, &download).await })
             .await
     }
@@ -81,14 +82,20 @@ impl SpoolSession {
         id: String,
         bytes: Vec<u8>,
     ) -> Result<ArtworkId, SpoolError> {
-        self.call(|s| async move { s.set_playlist_art(&id, bytes).await })
-            .await
+        self.call(|s| async move {
+            s.set_playlist_art(&spoolframe_protocol::PlaylistId::from(id), bytes)
+                .await
+        })
+        .await
     }
 
     /// Back to the server's cover.
     pub async fn remove_playlist_art(&self, id: String) -> Result<PlaylistSummary, SpoolError> {
-        self.call(|s| async move { s.remove_playlist_art(&id).await })
-            .await
+        self.call(|s| async move {
+            s.remove_playlist_art(&spoolframe_protocol::PlaylistId::from(id))
+                .await
+        })
+        .await
     }
 
     /// What the user played lately, newest first; `kinds` (tracks only

@@ -42,13 +42,27 @@ async fn client() -> Client {
 async fn a_server_s_info_is_what_its_hello_says() {
     let stub = Stub::start().await;
     let client = client().await;
-    client.add_address(&stub.id(), stub.addrs()).unwrap();
-    let info = client.lan_server_info(&stub.id()).await.unwrap();
-    assert_eq!(info.endpoint_id, stub.id());
+    client
+        .add_address(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            stub.addrs(),
+        )
+        .unwrap();
+    let info = client
+        .lan_server_info(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        info.endpoint_id,
+        spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap()
+    );
     assert_eq!(info.name, "Stub");
     assert_eq!(
         Some(info.fingerprint.clone()),
-        spoolframe_client_sdk::fingerprint::of_hex(&stub.id())
+        stub.id()
+            .parse::<spoolframe_protocol::EndpointKey>()
+            .ok()
+            .map(|key| key.fingerprint())
     );
     assert_eq!(info.server_version, "0");
     assert_eq!(info.protocol_version, PROTOCOL_VERSION);
@@ -62,8 +76,16 @@ async fn a_server_that_is_not_invite_only_says_so() {
     let stub = Stub::start().await;
     stub.open_sign_up();
     let client = client().await;
-    client.add_address(&stub.id(), stub.addrs()).unwrap();
-    let info = client.lan_server_info(&stub.id()).await.unwrap();
+    client
+        .add_address(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            stub.addrs(),
+        )
+        .unwrap();
+    let info = client
+        .lan_server_info(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+        .await
+        .unwrap();
     assert!(!info.invite_only);
     client.close().await;
     stub.stop().await;
@@ -73,11 +95,21 @@ async fn a_server_that_is_not_invite_only_says_so() {
 async fn asking_saves_nothing() {
     let stub = Stub::start().await;
     let client = client().await;
-    client.add_address(&stub.id(), stub.addrs()).unwrap();
-    client.lan_server_info(&stub.id()).await.unwrap();
+    client
+        .add_address(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            stub.addrs(),
+        )
+        .unwrap();
+    client
+        .lan_server_info(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+        .await
+        .unwrap();
     assert!(client.servers().await.unwrap().iter().all(|e| !e.pinned));
     assert!(matches!(
-        client.profiles(&stub.id()).await,
+        client
+            .profiles(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+            .await,
         Err(SdkError::NotPinned(_))
     ));
     client.close().await;
@@ -87,8 +119,9 @@ async fn asking_saves_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_key_that_is_not_one_is_refused() {
     let client = client().await;
+    // Refused where the text is parsed, before any call can take it.
     assert!(matches!(
-        client.lan_server_info("not a key").await,
+        spoolframe_client_sdk::parse_server_key("not a key"),
         Err(SdkError::UnknownServer(_))
     ));
     client.close().await;
@@ -99,9 +132,23 @@ async fn a_key_that_is_not_one_is_refused() {
 async fn a_client_off_the_lan_hears_no_server() {
     let stub = Stub::start().await;
     let client = client().await;
-    client.add_address(&stub.id(), stub.addrs()).unwrap();
-    client.connect(&stub.id()).await.unwrap();
-    client.pin(&stub.id(), true).await.unwrap();
+    client
+        .add_address(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            stub.addrs(),
+        )
+        .unwrap();
+    client
+        .connect(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+        .await
+        .unwrap();
+    client
+        .pin(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
     assert!(client.lan_servers().await.unwrap().is_empty());
     client.close().await;
     stub.stop().await;

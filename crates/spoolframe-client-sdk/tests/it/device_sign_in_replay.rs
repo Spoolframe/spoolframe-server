@@ -33,10 +33,27 @@ async fn an_answer_lost_to_cut_connections_is_replayed_to_the_same_operation() {
     )
     .await
     .unwrap();
-    tv.add_address(&stub.id(), stub.addrs()).unwrap();
-    tv.connect(&stub.id()).await.unwrap();
-    tv.pin(&stub.id(), true).await.unwrap();
-    let sign_in = tv.begin_device_sign_in(&stub.id(), false).await.unwrap();
+    tv.add_address(
+        &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+        stub.addrs(),
+    )
+    .unwrap();
+    tv.connect(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+        .await
+        .unwrap();
+    tv.pin(
+        &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+        true,
+    )
+    .await
+    .unwrap();
+    let sign_in = tv
+        .begin_device_sign_in(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
     // More cuts than one reconnect covers.
     stub.approve_and_lose_answers(3);
 

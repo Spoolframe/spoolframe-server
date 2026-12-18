@@ -37,18 +37,34 @@ async fn a_sign_out_the_server_s_notice_reaches_first_keeps_no_profile() {
     )
     .await
     .unwrap();
-    tv.add_address(&stub.id(), stub.addrs()).unwrap();
-    tv.connect(&stub.id()).await.unwrap();
-    tv.pin(&stub.id(), true).await.unwrap();
+    tv.add_address(
+        &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+        stub.addrs(),
+    )
+    .unwrap();
+    tv.connect(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+        .await
+        .unwrap();
+    tv.pin(
+        &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+        true,
+    )
+    .await
+    .unwrap();
     let session = tv
-        .sign_in(&stub.id(), "alice", "correct horse", false)
+        .sign_in(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            "alice",
+            "correct horse",
+            false,
+        )
         .await
         .unwrap();
 
     session.sign_out().await.unwrap();
 
     let kept: Vec<_> = tv
-        .saved_profiles(&stub.id())
+        .saved_profiles(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
         .await
         .unwrap()
         .into_iter()

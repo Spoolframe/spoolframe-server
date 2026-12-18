@@ -55,7 +55,9 @@ use spoolframe_protocol::federation::{
     PairServer, PeerServer, PlayTokenRedeemed, RedeemPlayToken, RemoteGranted, RemoteHints,
     ShareLibraries,
 };
-use spoolframe_protocol::{Reply, Request, SearchHit, SearchRequest, SearchResults, Selection};
+use spoolframe_protocol::{
+    EndpointKey, Reply, Request, SearchHit, SearchRequest, SearchResults, Selection, ServerId,
+};
 use spoolframe_types::{LibraryId, MediaId, Namespace};
 
 use crate::session::unexpected;
@@ -101,7 +103,7 @@ pub struct RemoteDownload {
     /// A session on the paired server that reads that download alone.
     pub session: Session,
     /// The download, as the paired server names it: what to read there.
-    pub id: String,
+    pub id: spoolframe_protocol::DownloadId,
     /// The paired server's relays, held with the token while it is read.
     _relays: Option<std::sync::Arc<crate::client::PlayRelays>>,
 }
@@ -134,14 +136,14 @@ struct Opened {
 /// The paired server a dial is to reach: its key, and the server id its
 /// pair knows it by.
 struct Expected {
-    endpoint_id: String,
-    server_id: String,
+    endpoint_id: EndpointKey,
+    server_id: ServerId,
 }
 
 impl Expected {
     fn of(hints: &RemoteHints) -> Self {
         Self {
-            endpoint_id: hints.endpoint_id.clone(),
+            endpoint_id: hints.endpoint_id,
             server_id: hints.server_id.clone(),
         }
     }
@@ -160,8 +162,8 @@ impl Expected {
             })??;
         if conn.info.server_id != self.server_id {
             return Err(SdkError::ServerIdChanged {
-                endpoint_id: self.endpoint_id.clone(),
-                saved: self.server_id.clone(),
+                endpoint_id: self.endpoint_id,
+                saved: self.server_id.to_string(),
                 now: conn.info.server_id.clone(),
             });
         }
@@ -176,7 +178,36 @@ impl Expected {
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct LibrariesChanged {
     /// The server's key: the one whose libraries changed.
-    pub server: String,
+    pub server: spoolframe_protocol::EndpointKey,
+}
+
+/// A paired server as [`Session::share_libraries`],
+/// [`Session::set_server_row`] and [`Session::set_play_from`] name it: its
+/// id, or text an app passed (from Kotlin or Swift) that is not one. Text
+/// is sent as it is, and the server answers it as it did before the SDK
+/// took a typed id: after its own checks (an admin's, a recent sign-in, a
+/// title's ids), as a server not paired. A `&ServerId` converts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerRef<'a> {
+    Id(&'a ServerId),
+    /// Text that is not a server id, as an app gave it.
+    Text(&'a str),
+}
+
+impl<'a> From<&'a ServerId> for ServerRef<'a> {
+    fn from(id: &'a ServerId) -> Self {
+        Self::Id(id)
+    }
+}
+
+impl ServerRef<'_> {
+    /// As the request carries it.
+    fn wire(self) -> String {
+        match self {
+            Self::Id(id) => id.to_string(),
+            Self::Text(text) => text.to_owned(),
+        }
+    }
 }
 
 impl Session {
@@ -216,12 +247,12 @@ impl Session {
     /// [`crate::Experimental::federation`], and nothing is sent.
     pub async fn share_libraries(
         &self,
-        server_id: &str,
+        server_id: impl Into<ServerRef<'_>>,
         libraries: &[LibraryId],
     ) -> Result<Vec<LibraryId>, SdkError> {
         self.federated()?;
         let request = Request::ShareLibraries(ShareLibraries {
-            server_id: server_id.to_owned(),
+            server_id: server_id.into().wire(),
             libraries: libraries.to_vec(),
         });
         match self.call(request).await? {
@@ -235,10 +266,14 @@ impl Session {
     /// [`SdkError::NotFound`] for a server not paired;
     /// [`SdkError::Unsupported`] without
     /// [`crate::Experimental::federation`].
-    pub async fn set_server_row(&self, server_id: &str, shown: bool) -> Result<(), SdkError> {
+    pub async fn set_server_row(
+        &self,
+        server_id: impl Into<ServerRef<'_>>,
+        shown: bool,
+    ) -> Result<(), SdkError> {
         self.federated()?;
         let request = Request::SetServerRow {
-            server_id: server_id.to_owned(),
+            server_id: server_id.into().wire(),
             shown,
         };
         self.done(request).await
@@ -273,11 +308,15 @@ impl Session {
     /// has one copy; [`SdkError::NotFound`] for a server not paired or an
     /// item not found. [`SdkError::Unsupported`] without
     /// [`crate::Experimental::federation`], and nothing is sent.
-    pub async fn set_play_from(&self, title: &MediaId, from: Option<&str>) -> Result<(), SdkError> {
+    pub async fn set_play_from(
+        &self,
+        title: &MediaId,
+        from: Option<ServerRef<'_>>,
+    ) -> Result<(), SdkError> {
         self.federated()?;
         let request = Request::SetPlayFrom {
             title: title.clone(),
-            from: from.map(str::to_owned),
+            from: from.map(ServerRef::wire),
         };
         self.done(request).await
     }
@@ -334,10 +373,14 @@ impl Session {
     /// that one download. A server with no download tokens ignores
     /// `download` and grants a play token, which reads no download:
     /// [`SdkError::Unsupported`].
-    async fn grant(&self, id: &MediaId, download: Option<&str>) -> Result<RemoteGranted, SdkError> {
+    async fn grant(
+        &self,
+        id: &MediaId,
+        download: Option<&spoolframe_protocol::DownloadId>,
+    ) -> Result<RemoteGranted, SdkError> {
         let request = Request::RemoteGrant {
             id: id.clone(),
-            download: download.map(str::to_owned),
+            download: download.cloned(),
         };
         match self.call(request).await? {
             Reply::RemoteGranted(granted) if download.is_some() && granted.download.is_none() => {
@@ -361,7 +404,11 @@ impl Session {
     /// server asks for none. [`SdkError::OriginOffline`] when the paired
     /// server is offline to this session's server; another server answering
     /// at its key is [`SdkError::ServerIdChanged`], never gone around.
-    async fn open_origin(&self, id: &MediaId, download: Option<&str>) -> Result<Opening, SdkError> {
+    async fn open_origin(
+        &self,
+        id: &MediaId,
+        download: Option<&spoolframe_protocol::DownloadId>,
+    ) -> Result<Opening, SdkError> {
         self.federated()?;
         if id.namespace() != Namespace::Federated {
             return Err(SdkError::InvalidInput(format!(
@@ -372,7 +419,7 @@ impl Session {
         if !hints.online {
             return Err(SdkError::OriginOffline);
         }
-        let origin = crate::client::parse_id(&hints.endpoint_id)?;
+        let origin = crate::client::dial_id(&hints.endpoint_id)?;
         self.client
             .remember_paired_server(self.server, origin, &hints.addrs, &hints.relays);
         let open = self.client.link(origin).open().is_some();
@@ -471,7 +518,7 @@ impl Session {
     pub async fn remote_download(
         &self,
         id: &MediaId,
-        download: &str,
+        download: &spoolframe_protocol::DownloadId,
     ) -> Result<RemoteDownload, SdkError> {
         let opened = match self.open_origin(id, Some(download)).await? {
             Opening::Reached(opened) => opened,

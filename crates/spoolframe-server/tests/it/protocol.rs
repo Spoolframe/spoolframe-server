@@ -42,8 +42,11 @@ async fn hello_is_answered_with_server_info() {
         panic!("no ServerInfo");
     };
     assert_eq!(info.name, "Home Media");
-    assert_eq!(info.endpoint_id, server.server.id().to_string());
-    assert_eq!(info.server_id, server.server_id.as_str());
+    assert_eq!(
+        info.endpoint_id,
+        spoolframe_kernel::identity::endpoint_key(&server.server.id())
+    );
+    assert_eq!(info.server_id, server.server_id);
     assert_eq!(info.protocol_version, PROTOCOL_VERSION);
     assert_eq!(
         info.auth_methods,
@@ -213,7 +216,7 @@ async fn the_right_password_opens_a_session() {
     server.add_user("alice", "correct horse", None).await;
     client.hello().await;
     let session = client.login("alice", "correct horse").await;
-    assert_eq!(session.0.len(), 64);
+    assert_eq!(session.expose().len(), 64);
     close(server, client).await;
 }
 
@@ -275,7 +278,7 @@ async fn every_other_request_needs_a_session() {
             display: None,
         },
     ];
-    let made_up = SessionId("made-up".into());
+    let made_up = SessionId::from("made-up");
     for request in gated {
         for session in [None, Some(&made_up)] {
             assert_eq!(

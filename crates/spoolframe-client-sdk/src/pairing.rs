@@ -510,7 +510,7 @@ impl Shared {
         self.refusals.refused(refusals::Refusal {
             request,
             source,
-            user: user.map(|u| u.to_string()),
+            user,
             reason,
         });
     }
@@ -612,7 +612,7 @@ impl Client {
         crate::error::fill_random(&mut bytes)?;
         let code = PairingCode::from_bytes(bytes);
         let link = PairingLink {
-            endpoint: *endpoint.id().as_bytes(),
+            endpoint: crate::client::endpoint_key(&endpoint.id()),
             code,
             name: name.to_owned(),
             addrs: self.pairing_addrs(),
@@ -687,9 +687,11 @@ impl Client {
             }
         }
         // For the guest's row: the first server its phone handed.
-        let server = paired.servers.first().map(|s| GuestServer {
-            endpoint_id: s.endpoint_id.clone(),
-            name: s.name.clone(),
+        let server = paired.servers.first().and_then(|s| {
+            Some(GuestServer {
+                endpoint_id: crate::client::parse_server_key(&s.endpoint_id).ok()?,
+                name: s.name.clone(),
+            })
         });
         if let Err(e) = self.portable().note_paired(paired.identity, server).await {
             tracing::warn!(identity = %paired.identity, error = %e, "could not keep where the guest was paired");
@@ -720,7 +722,7 @@ impl Client {
         alpn: &[u8],
         relays: bool,
     ) -> Result<Connection, SdkError> {
-        let device = EndpointId::from_bytes(&link.endpoint)
+        let device = EndpointId::from_bytes(link.endpoint.as_bytes())
             .map_err(|_| PairingError::NotALink(LinkError::Damaged("not an endpoint id")))?;
         let relays: Vec<RelayUrl> = if relays {
             link.relays

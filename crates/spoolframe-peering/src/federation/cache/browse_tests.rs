@@ -6,7 +6,7 @@
 use std::cmp::Ordering;
 
 use spoolframe_catalog::{Catalog, CatalogError, ItemQuery, Page, Viewer};
-use spoolframe_protocol::federation::{RemoteKind, RemoteLibraryKind, SharedLibrary};
+use spoolframe_protocol::federation::RemoteKind;
 use spoolframe_types::{
     DynamicRange, FilterPart, ItemFilter, ItemSort, Library, LibraryId, LibraryKind, MediaId,
     Resolution, SortKey, WatchedState,
@@ -276,12 +276,12 @@ struct Harness {
 }
 
 fn fed(id: &str) -> MediaId {
-    MediaId::federated(ORIGIN, &id.parse().unwrap()).unwrap()
+    MediaId::federated(&ORIGIN.parse().unwrap(), &id.parse().unwrap())
 }
 
 fn movies() -> Library {
     Library {
-        id: LibraryId::federated(ORIGIN, &"plex:1".parse().unwrap()).unwrap(),
+        id: LibraryId::federated(&ORIGIN.parse().unwrap(), &"plex:1".parse().unwrap()),
         title: "Movies".into(),
         kind: LibraryKind::Movies,
         server: None,
@@ -291,7 +291,7 @@ fn movies() -> Library {
 
 fn shows() -> Library {
     Library {
-        id: LibraryId::federated(ORIGIN, &"plex:2".parse().unwrap()).unwrap(),
+        id: LibraryId::federated(&ORIGIN.parse().unwrap(), &"plex:2".parse().unwrap()),
         title: "Shows".into(),
         kind: LibraryKind::Shows,
         server: None,
@@ -328,8 +328,8 @@ async fn harness(test: &str) -> Harness {
     let peer = store
         .add_peer(
             NewPeer {
-                server_id: ORIGIN,
-                endpoint_id: &"0a".repeat(32),
+                server_id: &ORIGIN.parse().unwrap(),
+                endpoint_id: &spoolframe_protocol::EndpointKey::from_bytes([0x0a; 32]),
                 display_name: "Alice's server",
                 addrs: &[],
                 relays: &[],
@@ -345,39 +345,28 @@ async fn harness(test: &str) -> Harness {
         .unwrap()
         .endpoint_id;
     let films: Vec<RemoteItem> = films().iter().map(Film::remote).collect();
-    for (library, title, kind, name, items) in [
-        (
-            "plex:1",
-            "Movies",
-            RemoteLibraryKind::Movies,
-            "movies",
-            films,
-        ),
-        ("plex:2", "Shows", RemoteLibraryKind::Shows, "shows", tv()),
+    for (library, title, name, items) in [
+        ("plex:1", "Movies", "movies", films),
+        ("plex:2", "Shows", "shows", tv()),
     ] {
+        let library: spoolframe_types::LibraryId = library.parse().unwrap();
         store
-            .cache_library(
-                ORIGIN,
-                &peer.id,
-                &SharedLibrary {
-                    id: library.into(),
-                    title: title.into(),
-                    kind,
-                },
-                name,
-            )
+            .cache_library(&ORIGIN.parse().unwrap(), &peer.id, &library, title, name)
             .await
             .unwrap();
-        store.begin_cache_sync(ORIGIN, library).await.unwrap();
         store
-            .stage_cache_page(ORIGIN, library, &items, &[])
+            .begin_cache_sync(&ORIGIN.parse().unwrap(), &library)
+            .await
+            .unwrap();
+        store
+            .stage_cache_page(&ORIGIN.parse().unwrap(), &library, &items, &[])
             .await
             .unwrap();
         let synced = store
             .finish_cache_sync(
-                ORIGIN,
-                (&peer.id, &key),
-                library,
+                &ORIGIN.parse().unwrap(),
+                (&peer.id, &key.to_string()),
+                &library,
                 "c1",
                 true,
                 OriginLimits::NONE,
@@ -422,8 +411,8 @@ enum State {
 
 impl Harness {
     async fn saw(&self, who: Principal, id: &str, show: Option<&str>, state: State, at: i64) {
-        let media = fed(id).to_string();
-        let show = show.map(|s| fed(s).to_string());
+        let media = fed(id);
+        let show = show.map(fed);
         let (position_ms, watched) = match state {
             State::Watched => (None, true),
             State::Started => (Some(600_000), false),
@@ -433,7 +422,7 @@ impl Harness {
                 who,
                 WatchUpdate {
                     media_id: &media,
-                    show_id: show.as_deref(),
+                    show_id: show.as_ref(),
                     external_ids: &[],
                     show_ids: &[],
                     position_ms,
@@ -863,7 +852,7 @@ async fn filter_values_are_what_the_cached_items_have() {
 async fn a_library_not_cached_is_not_found() {
     let h = harness("fed-browse-gone").await;
     let gone = Library {
-        id: LibraryId::federated(ORIGIN, &"plex:9".parse().unwrap()).unwrap(),
+        id: LibraryId::federated(&ORIGIN.parse().unwrap(), &"plex:9".parse().unwrap()),
         ..movies()
     };
     let query = ItemQuery {

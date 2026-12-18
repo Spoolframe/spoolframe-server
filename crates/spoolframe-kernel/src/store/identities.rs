@@ -265,11 +265,20 @@ mod tests {
         ));
         // A passkey is another way in.
         store
-            .add_passkey(alice, "cred-1", "MacBook", "{}", "media.example.org")
+            .add_passkey(
+                alice,
+                &spoolframe_protocol::CredentialId::from("cred-1"),
+                "MacBook",
+                "{}",
+                "media.example.org",
+            )
             .await
             .unwrap();
         // And the identity counts for the passkey's sake.
-        store.remove_passkey(alice, "cred-1").await.unwrap();
+        store
+            .remove_passkey(alice, &spoolframe_protocol::CredentialId::from("cred-1"))
+            .await
+            .unwrap();
         assert!(matches!(
             store.unlink_identity(alice, ISSUER).await,
             Err(IdentityError::LastSignInMethod)

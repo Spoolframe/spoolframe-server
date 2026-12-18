@@ -28,7 +28,7 @@ pub enum SessionBinding {
     /// An Iroh client endpoint (hex `EndpointId`); usable only from it
     /// (P1-12). `device_name` is what the client calls itself.
     Endpoint {
-        endpoint_id: String,
+        endpoint_id: spoolframe_protocol_types::EndpointKey,
         device_name: Option<String>,
         /// What kind of client it runs, from its `Hello`.
         platform: Platform,
@@ -97,7 +97,7 @@ pub struct ApiSessionUser {
 pub struct SessionOwner {
     pub username: String,
     /// The device's endpoint it is bound to; `None` for an API session.
-    pub endpoint_id: Option<String>,
+    pub endpoint_id: Option<spoolframe_protocol_types::EndpointKey>,
     /// Not revoked, not expired, and its user not disabled.
     pub live: bool,
 }
@@ -128,7 +128,7 @@ pub struct SessionRecord {
     pub token_hash: String,
     /// `None` for an admin API session.
     pub device_name: Option<String>,
-    pub endpoint_id: Option<String>,
+    pub endpoint_id: Option<spoolframe_protocol_types::EndpointKey>,
     /// The device's [`Platform`] by name, or for an API session what
     /// signed it in; see [`SessionRecord::platform`].
     platform: Option<String>,
@@ -335,7 +335,7 @@ impl Store {
                 .bind(platform.as_str())
                 .execute(&mut **tx)
                 .await?;
-                ("endpoint", Some(endpoint_id.as_str()))
+                ("endpoint", Some(endpoint_id))
             }
             SessionBinding::Api => ("api", None),
         };
@@ -465,7 +465,7 @@ impl Store {
         &self,
         user: LocalUserId,
         token_hash: &str,
-        endpoint_id: &str,
+        endpoint_id: &spoolframe_protocol_types::EndpointKey,
         now: i64,
         lifetime_secs: i64,
     ) -> Result<bool, StoreError> {
@@ -509,16 +509,17 @@ impl Store {
         &self,
         token_hash: &str,
     ) -> Result<Option<SessionOwner>, StoreError> {
-        let row: Option<(String, Option<String>, bool)> = sqlx::query_as(
-            "SELECT u.username, s.endpoint_id, \
+        let row: Option<(String, Option<spoolframe_protocol_types::EndpointKey>, bool)> =
+            sqlx::query_as(
+                "SELECT u.username, s.endpoint_id, \
                     s.revoked_at IS NULL AND s.expires_at > ?2 AND u.disabled_at IS NULL \
              FROM sessions s JOIN users u ON u.id = s.user_id \
              WHERE s.token_hash = ?1",
-        )
-        .bind(token_hash)
-        .bind(self.now())
-        .fetch_optional(&self.pool)
-        .await?;
+            )
+            .bind(token_hash)
+            .bind(self.now())
+            .fetch_optional(&self.pool)
+            .await?;
         if let Some((username, endpoint_id, live)) = row {
             return Ok(Some(SessionOwner {
                 username,
@@ -577,7 +578,7 @@ impl Store {
     pub async fn use_endpoint_session(
         &self,
         token_hash: &str,
-        endpoint_id: &str,
+        endpoint_id: &spoolframe_protocol_types::EndpointKey,
         lifetime_secs: i64,
     ) -> Result<Option<SessionUser>, StoreError> {
         let now = self.now();
@@ -689,7 +690,10 @@ impl Store {
 
     /// The name device `endpoint_id` gave when someone signed in from it;
     /// `None` for a device no one signed in from, or one with no name.
-    pub async fn device_name(&self, endpoint_id: &str) -> Result<Option<String>, StoreError> {
+    pub async fn device_name(
+        &self,
+        endpoint_id: &spoolframe_protocol_types::EndpointKey,
+    ) -> Result<Option<String>, StoreError> {
         Ok(
             sqlx::query_scalar("SELECT display_name FROM devices WHERE endpoint_id = ?1")
                 .bind(endpoint_id)
@@ -704,7 +708,7 @@ impl Store {
     /// before the server kept platforms gets one when it next connects.
     pub async fn note_device_platform(
         &self,
-        endpoint_id: &str,
+        endpoint_id: &spoolframe_protocol_types::EndpointKey,
         platform: Platform,
     ) -> Result<(), StoreError> {
         sqlx::query(
@@ -876,7 +880,10 @@ impl Store {
     /// is its owner's on the server's relay; one with only a portable
     /// user's session ([`Store::endpoint_has_portable_session`]) is a
     /// friend's there.
-    pub async fn endpoint_signed_in(&self, endpoint_id: &str) -> Result<bool, StoreError> {
+    pub async fn endpoint_signed_in(
+        &self,
+        endpoint_id: &spoolframe_protocol_types::EndpointKey,
+    ) -> Result<bool, StoreError> {
         let (live,): (bool,) = sqlx::query_as(
             "SELECT EXISTS (SELECT 1 FROM sessions s JOIN users u ON u.id = s.user_id \
                WHERE s.kind = 'endpoint' AND s.endpoint_id = ?1 AND s.revoked_at IS NULL \
@@ -981,7 +988,13 @@ mod tests {
         assert_eq!(store.api_session("h2").await.unwrap(), None);
         // Removed (a passkey keeps her a way in).
         store
-            .add_passkey(alice, "cred", "Key", "{}", "media.example.org")
+            .add_passkey(
+                alice,
+                &spoolframe_protocol::CredentialId::from("cred"),
+                "Key",
+                "{}",
+                "media.example.org",
+            )
             .await
             .unwrap();
         let before = read().await;
@@ -1057,7 +1070,7 @@ mod tests {
 
     fn endpoint(id: &str) -> SessionBinding {
         SessionBinding::Endpoint {
-            endpoint_id: id.into(),
+            endpoint_id: crate::store::test_helpers::key(id),
             device_name: Some(format!("device {id}")),
             platform: Platform::Tvos,
         }
@@ -1109,7 +1122,7 @@ mod tests {
         let devices = |store: &Store| {
             let store = store.clone();
             async move {
-                let mut d: Vec<String> = store
+                let mut d: Vec<spoolframe_protocol_types::EndpointKey> = store
                     .user_devices(alice)
                     .await
                     .unwrap()
@@ -1216,14 +1229,17 @@ mod tests {
             .await
             .unwrap();
         let user = store
-            .use_endpoint_session("h", "t", 60)
+            .use_endpoint_session("h", &crate::store::test_helpers::key("t"), 60)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(user.user, alice);
         assert_eq!(user.display_name, "alice");
         assert_eq!(
-            store.use_endpoint_session("h", "x", 60).await.unwrap(),
+            store
+                .use_endpoint_session("h", &crate::store::test_helpers::key("x"), 60)
+                .await
+                .unwrap(),
             None
         );
     }
@@ -1236,7 +1252,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            store.use_endpoint_session("h", "t", 60).await.unwrap(),
+            store
+                .use_endpoint_session("h", &crate::store::test_helpers::key("t"), 60)
+                .await
+                .unwrap(),
             None
         );
     }
@@ -1249,7 +1268,10 @@ mod tests {
             .await
             .unwrap();
         // Just created: no write yet.
-        store.use_endpoint_session("h", "t", 1000).await.unwrap();
+        store
+            .use_endpoint_session("h", &crate::store::test_helpers::key("t"), 1000)
+            .await
+            .unwrap();
         let (_, expires) = last_used(&store, "h").await;
         assert!(expires <= now() + 60, "renewed too early");
 
@@ -1258,7 +1280,10 @@ mod tests {
             .execute(&store.pool)
             .await
             .unwrap();
-        store.use_endpoint_session("h", "t", 1000).await.unwrap();
+        store
+            .use_endpoint_session("h", &crate::store::test_helpers::key("t"), 1000)
+            .await
+            .unwrap();
         let (used, expires) = last_used(&store, "h").await;
         assert!(now() - used < RENEW_EVERY_SECS);
         assert!(expires >= now() + 999);
@@ -1284,13 +1309,25 @@ mod tests {
         let now = store.now();
         assert!(
             store
-                .renew_endpoint_session(alice, "tv", "t", now, 1000)
+                .renew_endpoint_session(
+                    alice,
+                    "tv",
+                    &crate::store::test_helpers::key("t"),
+                    now,
+                    1000
+                )
                 .await
                 .unwrap()
         );
         assert!(
             !store
-                .renew_endpoint_session(alice, "tv", "t", now, 1000)
+                .renew_endpoint_session(
+                    alice,
+                    "tv",
+                    &crate::store::test_helpers::key("t"),
+                    now,
+                    1000
+                )
                 .await
                 .unwrap()
         );
@@ -1378,7 +1415,7 @@ mod tests {
     async fn an_endpoint_session_records_its_device_and_is_not_an_api_session() {
         let (store, alice) = store_with_alice("endpoint").await;
         let binding = SessionBinding::Endpoint {
-            endpoint_id: "e9c1".into(),
+            endpoint_id: crate::store::test_helpers::key("e9c1"),
             device_name: Some("Living room".into()),
             platform: Platform::Tvos,
         };
@@ -1387,7 +1424,8 @@ mod tests {
             .await
             .unwrap();
         let name: Option<String> =
-            sqlx::query_scalar("SELECT display_name FROM devices WHERE endpoint_id = 'e9c1'")
+            sqlx::query_scalar("SELECT display_name FROM devices WHERE endpoint_id = ?1")
+                .bind(crate::store::test_helpers::key("e9c1"))
                 .fetch_one(&store.pool)
                 .await
                 .unwrap();

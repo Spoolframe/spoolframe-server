@@ -89,12 +89,12 @@ impl ConnectionUsers {
     /// `principal`'s, locked there or not.
     pub fn note(&self, id: ConnectionId, session: &SessionId, principal: Principal, locked: bool) {
         let mut users = self.0.lock();
-        users.set_locked(id, &session.0, locked);
+        users.set_locked(id, session.expose(), locked);
         let before = users
             .sessions
             .entry(id)
             .or_default()
-            .insert(session.0.clone(), principal);
+            .insert(session.expose().to_owned(), principal);
         users.connections.entry(principal).or_default().insert(id);
         if let Some(before) = before.filter(|before| *before != principal) {
             users.let_go(id, before);
@@ -216,7 +216,7 @@ mod tests {
     }
 
     fn session(n: u8) -> SessionId {
-        SessionId(format!("session-{n}"))
+        SessionId::from(format!("session-{n}"))
     }
 
     /// Its Debug counts sessions, and never shows a session's token.
@@ -224,8 +224,8 @@ mod tests {
     fn debug_shows_counts_not_session_tokens() {
         let users = ConnectionUsers::default();
         let (one, two) = (ConnectionId::next(), ConnectionId::next());
-        users.note(one, &SessionId("tok-secret-1".into()), principal(1), true);
-        users.note(two, &SessionId("tok-secret-2".into()), principal(1), false);
+        users.note(one, &SessionId::from("tok-secret-1"), principal(1), true);
+        users.note(two, &SessionId::from("tok-secret-2"), principal(1), false);
         let shown = format!("{users:?}");
         assert!(!shown.contains("tok-secret"), "{shown}");
         assert_eq!(
@@ -260,7 +260,7 @@ mod tests {
         let one = ConnectionId::next();
         let (alice, bob) = (principal(1), principal(2));
         users.note(one, &session(1), alice, false);
-        users.forget(&session(1).0);
+        users.forget(session(1).expose());
         users.note(one, &session(2), bob, false);
         assert_eq!(
             (users.of(&alice), users.of(&bob), users.who(one)),
@@ -277,10 +277,10 @@ mod tests {
         let (alice, bob) = (principal(1), principal(2));
         users.note(one, &session(1), alice, false);
         users.note(one, &session(2), bob, false);
-        users.set_locked(one, &session(1).0, true);
+        users.set_locked(one, session(1).expose(), true);
         assert_eq!(users.browsing(one), [bob]);
         assert_eq!(sorted(users.of(&alice)), [one], "still acts as her");
-        users.set_locked(one, &session(1).0, false);
+        users.set_locked(one, session(1).expose(), false);
         assert_eq!(users.browsing(one).len(), 2);
         users.remove(one);
         assert!(users.0.lock().locked.is_empty(), "let go with it");
@@ -295,9 +295,9 @@ mod tests {
         let alice = principal(1);
         users.note(one, &session(1), alice, false);
         users.note(one, &session(2), alice, false);
-        users.forget(&session(1).0);
+        users.forget(session(1).expose());
         assert_eq!(users.of(&alice), [one]);
-        users.forget(&session(2).0);
+        users.forget(session(2).expose());
         assert!(users.of(&alice).is_empty());
     }
 }

@@ -81,7 +81,7 @@ impl PlayClient {
             connection,
             instance: parking_lot::Mutex::new((
                 ServerInstance {
-                    id: String::new(),
+                    id: spoolframe_protocol::InstanceId::from(String::new()),
                     time_ms: 0,
                 },
                 Instant::now(),
@@ -220,9 +220,11 @@ fn operation(
             u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
         });
     Ok(Operation {
-        id: uuid::Builder::from_unix_timestamp_millis(millis, &bytes)
-            .into_uuid()
-            .to_string(),
+        id: spoolframe_protocol::OperationId::from(
+            uuid::Builder::from_unix_timestamp_millis(millis, &bytes)
+                .into_uuid()
+                .to_string(),
+        ),
         instance: instance.id,
         expires_at_ms: expires_at_ms(instance.time_ms, answered, now),
     })
@@ -280,7 +282,7 @@ mod tests {
             time_ms: 1_000_000,
         };
         let now = Instant::now();
-        let ids: std::collections::HashSet<String> = (0..1000)
+        let ids: std::collections::HashSet<spoolframe_protocol::OperationId> = (0..1000)
             .map(|_| {
                 operation(instance.clone(), now, now, getrandom::fill)
                     .unwrap()

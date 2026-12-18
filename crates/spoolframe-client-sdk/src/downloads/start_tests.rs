@@ -33,7 +33,7 @@ fn alice(client: &Client) -> Session {
     Session {
         client: client.clone(),
         server: iroh::SecretKey::generate().public(),
-        token: SessionId("stub-session".into()),
+        token: SessionId::from("stub-session"),
         user: UserSummary {
             user_id: ALICE.into(),
             display_name: "alice".into(),
@@ -54,7 +54,7 @@ fn film(session: &Session) -> Manifest {
     let id: MediaId = "plex:movie:1".parse().unwrap();
     let server = session.server();
     let key = store::key_of(
-        &server,
+        &server.to_string(),
         EntryKind::Film,
         &id,
         &DownloadSource::Original,
@@ -63,7 +63,7 @@ fn film(session: &Session) -> Manifest {
     let mut m = Store::manifest(
         EntryKind::Film,
         key,
-        server,
+        crate::client::parse_server_key(&server.to_string()).unwrap(),
         ALICE.into(),
         "alice".into(),
         movie("plex:movie:1", "Arrival"),
@@ -87,9 +87,13 @@ async fn a_locked_profile_starting_its_own_download_again_gets_no_file() {
     let m = film(&session);
     let shared = client.inner.downloads.clone();
     shared.store().unwrap().write(&m).unwrap();
-    shared.locks.seen(&session.server(), ALICE, true);
+    shared.locks.seen(
+        &session.server(),
+        &spoolframe_protocol::UserId::from(ALICE),
+        true,
+    );
     let downloads = client.downloads();
-    downloads.set_profile(&session.server(), ALICE);
+    downloads.set_profile(&session.server(), &spoolframe_protocol::UserId::from(ALICE));
     assert!(downloads.profile_locked());
     let started = tokio::time::timeout(
         Duration::from_secs(30),
@@ -117,9 +121,13 @@ async fn an_unlocked_profile_starting_its_own_download_again_gets_it() {
     let m = film(&session);
     let shared = client.inner.downloads.clone();
     shared.store().unwrap().write(&m).unwrap();
-    shared.locks.seen(&session.server(), ALICE, true);
+    shared.locks.seen(
+        &session.server(),
+        &spoolframe_protocol::UserId::from(ALICE),
+        true,
+    );
     let downloads = client.downloads();
-    downloads.set_profile(&session.server(), ALICE);
+    downloads.set_profile(&session.server(), &spoolframe_protocol::UserId::from(ALICE));
     downloads.unlock_offline_by_owner().unwrap();
     let started = downloads
         .start(
@@ -200,7 +208,12 @@ async fn starting_ones_own_download_again_asks_the_server_not_the_cache() {
         .await
         .unwrap();
     let now = shared.store().unwrap().find(&m.key).unwrap();
-    assert!(!now.watches.contains_key(ALICE), "{:?}", now.watches);
+    assert!(
+        !now.watches
+            .contains_key(&spoolframe_protocol::UserId::from(ALICE)),
+        "{:?}",
+        now.watches
+    );
     client.close().await;
 }
 
@@ -215,9 +228,13 @@ async fn a_profile_locked_while_a_start_waits_gets_no_file() {
     let m = film(&session);
     let shared = client.inner.downloads.clone();
     shared.store().unwrap().write(&m).unwrap();
-    shared.locks.seen(&session.server(), ALICE, true);
+    shared.locks.seen(
+        &session.server(),
+        &spoolframe_protocol::UserId::from(ALICE),
+        true,
+    );
     let downloads = client.downloads();
-    downloads.set_profile(&session.server(), ALICE);
+    downloads.set_profile(&session.server(), &spoolframe_protocol::UserId::from(ALICE));
     downloads.unlock_offline_by_owner().unwrap();
     // Held: the start waits, past its check on entry, before it writes.
     let writing = shared.manifests.lock().await;
@@ -231,8 +248,11 @@ async fn a_profile_locked_while_a_start_waits_gets_no_file() {
     });
     // The start, run up to its first wait: past its check on entry.
     tokio::time::sleep(Duration::from_millis(200)).await;
-    downloads.set_profile(&session.server(), "local:bob");
-    downloads.set_profile(&session.server(), ALICE);
+    downloads.set_profile(
+        &session.server(),
+        &spoolframe_protocol::UserId::from("local:bob"),
+    );
+    downloads.set_profile(&session.server(), &spoolframe_protocol::UserId::from(ALICE));
     assert!(downloads.profile_locked());
     drop(writing);
     let started = tokio::time::timeout(Duration::from_secs(30), starting)
@@ -253,9 +273,13 @@ async fn a_locked_profile_starting_music_gets_no_files() {
     let client = client("locked-music").await;
     let session = alice(&client);
     let shared = client.inner.downloads.clone();
-    shared.locks.seen(&session.server(), ALICE, true);
+    shared.locks.seen(
+        &session.server(),
+        &spoolframe_protocol::UserId::from(ALICE),
+        true,
+    );
     let downloads = client.downloads();
-    downloads.set_profile(&session.server(), ALICE);
+    downloads.set_profile(&session.server(), &spoolframe_protocol::UserId::from(ALICE));
     let started = tokio::time::timeout(
         Duration::from_secs(30),
         downloads.start_music(
@@ -298,7 +322,9 @@ async fn a_download_let_go_of_while_its_start_waits_is_not_taken_back_unasked() 
     });
     tokio::time::sleep(Duration::from_millis(200)).await;
     let mut now = store.find(&m.key).unwrap();
-    now.holds = vec![Hold::download("local:bob")];
+    now.holds = vec![Hold::download(&spoolframe_protocol::UserId::from(
+        "local:bob",
+    ))];
     store.write(&now).unwrap();
     drop(writing);
     let started = tokio::time::timeout(Duration::from_secs(60), starting)
@@ -307,7 +333,7 @@ async fn a_download_let_go_of_while_its_start_waits_is_not_taken_back_unasked() 
         .unwrap();
     let left = store.find(&m.key).unwrap();
     assert!(
-        started.is_err() && !left.held_by(ALICE),
+        started.is_err() && !left.held_by(&spoolframe_protocol::UserId::from(ALICE)),
         "{started:?}, holds {:?}",
         left.holds
     );
@@ -374,17 +400,27 @@ async fn two_profiles_starting_one_download_at_once_both_hold_it() {
     let mut bob = film(&session);
     bob.phase = DownloadPhase::Paused;
     bob.user_id = "local:bob".into();
-    bob.holds = vec![Hold::download("local:bob")];
+    bob.holds = vec![Hold::download(&spoolframe_protocol::UserId::from(
+        "local:bob",
+    ))];
     bob.watches = std::collections::BTreeMap::from([("local:bob".into(), LocalWatch::default())]);
     store.write(&bob).unwrap();
     let mut alice = film(&session);
     alice.phase = DownloadPhase::Paused;
     shared.commit_new(alice, &session).await.unwrap();
     let left = store.find(&bob.key).unwrap();
-    let mut watching: Vec<&str> = left.watches.keys().map(String::as_str).collect();
+    let mut watching: Vec<&str> = left
+        .watches
+        .keys()
+        .map(spoolframe_protocol::UserId::as_str)
+        .collect();
     watching.sort();
     assert_eq!(
-        (left.held_by("local:bob"), left.held_by(ALICE), watching),
+        (
+            left.held_by(&spoolframe_protocol::UserId::from("local:bob")),
+            left.held_by(&spoolframe_protocol::UserId::from(ALICE)),
+            watching
+        ),
         (true, true, vec![ALICE, "local:bob"])
     );
     client.close().await;
@@ -401,9 +437,12 @@ async fn an_event_made_for_the_profile_before_a_switch_is_not_shown() {
     shared.store().unwrap().write(&m).unwrap();
     let downloads = client.downloads();
     let mut shown = client.shown_download_events();
-    downloads.set_profile(&session.server(), ALICE);
+    downloads.set_profile(&session.server(), &spoolframe_protocol::UserId::from(ALICE));
     shared.emit(&m).await;
-    downloads.set_profile(&session.server(), "local:bob");
+    downloads.set_profile(
+        &session.server(),
+        &spoolframe_protocol::UserId::from("local:bob"),
+    );
     shared.send_now(DownloadEvent::Removed { key: "bob".into() });
     let next = tokio::time::timeout(Duration::from_secs(5), shown.recv()).await;
     assert_eq!(
@@ -437,9 +476,10 @@ async fn another_profile_s_synced_watch_is_not_told() {
     let session = alice(&client);
     let shared = client.inner.downloads.clone();
     let mut events = client.download_events();
-    client
-        .downloads()
-        .set_profile(&session.server(), "local:bob");
+    client.downloads().set_profile(
+        &session.server(),
+        &spoolframe_protocol::UserId::from("local:bob"),
+    );
     shared.watch_synced(&session, vec!["plex:movie:1".parse().unwrap()]);
     shared.send_now(DownloadEvent::Removed { key: "bob".into() });
     assert_eq!(

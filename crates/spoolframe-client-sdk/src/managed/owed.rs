@@ -112,7 +112,7 @@ pub(super) fn send_later(
                 Next::Later(wait) => {
                     // Counted as it is planned: TRIES sends in all.
                     if tries_left == 0 {
-                        tracing::debug!(handle = %owed.handle.0, "the playback's stop was refused again; given up");
+                        tracing::debug!(handle = %owed.handle.as_str(), "the playback's stop was refused again; given up");
                         return;
                     }
                     tries_left -= 1;
@@ -121,7 +121,7 @@ pub(super) fn send_later(
             };
             let until = Instant::now() + wait;
             if until >= give_up {
-                tracing::debug!(handle = %owed.handle.0, "the playback's stop was not sent again");
+                tracing::debug!(handle = %owed.handle.as_str(), "the playback's stop was not sent again");
                 return;
             }
             tokio::time::sleep_until(until).await;
@@ -142,7 +142,7 @@ pub(super) fn send_later(
             }
             match backend.stop(&owed.handle).await {
                 Ok(()) => {
-                    tracing::debug!(handle = %owed.handle.0, "the playback's stop was sent again");
+                    tracing::debug!(handle = %owed.handle.as_str(), "the playback's stop was sent again");
                     return;
                 }
                 Err(error) => match self::next(&error) {

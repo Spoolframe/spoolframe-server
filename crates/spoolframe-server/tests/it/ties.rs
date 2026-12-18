@@ -74,7 +74,7 @@ async fn begin(phone: &TestClient, session: &SessionId) -> [u8; 32] {
             server,
             expires_in_secs,
         }) => {
-            assert_eq!(&server, phone.conn.remote_id().as_bytes());
+            assert_eq!(server.as_bytes(), phone.conn.remote_id().as_bytes());
             assert_eq!(expires_in_secs, 300);
             nonce
         }
@@ -85,7 +85,7 @@ async fn begin(phone: &TestClient, session: &SessionId) -> [u8; 32] {
 /// What tying `username`'s account to `user` signs, on `phone`'s server.
 fn message(phone: &TestClient, nonce: &[u8; 32], user: u8, username: &str) -> Vec<u8> {
     tie_message(
-        phone.conn.remote_id().as_bytes(),
+        &spoolframe_protocol::EndpointKey::from_bytes(*phone.conn.remote_id().as_bytes()),
         nonce,
         &identity(user),
         username,
@@ -195,7 +195,15 @@ async fn a_proof_made_for_anything_else_is_refused() {
     let nonce = begin(&phone, &session).await;
     let for_another_server = TieProof::Root {
         signature: root(7)
-            .sign(&tie_message(&other_server, &nonce, &identity(7), "alice").unwrap())
+            .sign(
+                &tie_message(
+                    &spoolframe_protocol::EndpointKey::from_bytes(other_server),
+                    &nonce,
+                    &identity(7),
+                    "alice",
+                )
+                .unwrap(),
+            )
             .into(),
         root: None,
         genesis: None,

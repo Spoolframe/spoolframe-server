@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use spoolframe_policy::playlists::{self as policy, Since, Step};
 use spoolframe_protocol::playlists::{Builtin, EntryId, Kinds, PlaySettings, Repeat};
+use spoolframe_types::{ExternalId, MediaId};
 use sqlx::{QueryBuilder, Sqlite};
 
 use super::{Store, StoreError, decode_error};
@@ -35,7 +36,7 @@ impl From<policy::Conflict> for PlaylistError {
 /// One playlist, with its shares.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaylistRow {
-    pub id: String,
+    pub id: spoolframe_protocol_types::PlaylistId,
     /// A `Principal`, as text.
     pub owner: String,
     pub name: String,
@@ -53,10 +54,10 @@ pub struct PlaylistRow {
 
 impl PlaylistRow {
     /// `principal`'s share of it, if it has one: `Some(true)` to edit.
-    pub fn share_of(&self, principal: &str) -> Option<bool> {
+    pub fn share_of(&self, principal: &crate::principal::Principal) -> Option<bool> {
         self.shares
             .iter()
-            .find(|s| s.principal == principal)
+            .find(|s| s.principal == *principal)
             .map(|s| s.can_edit)
     }
 }
@@ -64,7 +65,7 @@ impl PlaylistRow {
 /// Who a playlist is shared with.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct ShareRow {
-    pub principal: String,
+    pub principal: crate::principal::Principal,
     pub can_edit: bool,
 }
 
@@ -72,23 +73,23 @@ pub struct ShareRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryRow {
     pub entry_id: EntryId,
-    pub media_id: String,
+    pub media_id: MediaId,
     /// `movie`, `episode` or `track`.
     pub kind: String,
-    pub show_id: Option<String>,
-    pub album_id: Option<String>,
-    pub artist_id: Option<String>,
+    pub show_id: Option<MediaId>,
+    pub album_id: Option<MediaId>,
+    pub artist_id: Option<MediaId>,
 }
 
 /// An entry to add: an item, with what it is found by.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewEntry {
-    pub media_id: String,
+    pub media_id: MediaId,
     pub kind: String,
-    pub show_id: Option<String>,
-    pub album_id: Option<String>,
-    pub artist_id: Option<String>,
-    pub external_ids: Vec<String>,
+    pub show_id: Option<MediaId>,
+    pub album_id: Option<MediaId>,
+    pub artist_id: Option<MediaId>,
+    pub external_ids: Vec<ExternalId>,
 }
 
 /// A playlist to make.
@@ -203,7 +204,7 @@ impl PinNoteReason {
 /// A pinned playlist that left Pinned, until dismissed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinNoteRow {
-    pub playlist_id: String,
+    pub playlist_id: spoolframe_protocol_types::PlaylistId,
     pub name: String,
     pub reason: PinNoteReason,
     pub noted_at: i64,
@@ -222,7 +223,7 @@ fn kinds_of(bits: i64) -> Kinds {
 }
 
 type PlaylistTuple = (
-    String,
+    spoolframe_protocol_types::PlaylistId,
     String,
     String,
     i64,
@@ -263,7 +264,8 @@ fn builtin_name(builtin: Builtin) -> &'static str {
 
 type PlaceTuple = (Option<i64>, bool, String, bool, Option<String>);
 
-type EntryTuple = (
+/// An entry's row as stored: its ids as text, read one entry at a time.
+type StoredEntry = (
     i64,
     String,
     String,
@@ -315,10 +317,15 @@ impl Store {
         .bind(now)
         .execute(&mut *tx)
         .await?;
-        write_shares(&mut tx, &id, &new.shares).await?;
+        write_shares(
+            &mut tx,
+            &spoolframe_protocol::PlaylistId::from(id.clone()),
+            &new.shares,
+        )
+        .await?;
         tx.commit().await?;
         Ok(PlaylistRow {
-            id,
+            id: spoolframe_protocol::PlaylistId::from(id),
             owner: new.owner.clone(),
             name: new.name.clone(),
             kinds: new.kinds,
@@ -370,8 +377,8 @@ impl Store {
 
     /// The items in `owner`'s Liked (PX-43), by `MediaId`; none before
     /// they first like something.
-    pub async fn liked_media(&self, owner: &str) -> Result<HashSet<String>, StoreError> {
-        let ids: Vec<String> = sqlx::query_scalar(
+    pub async fn liked_media(&self, owner: &str) -> Result<HashSet<MediaId>, StoreError> {
+        let ids: Vec<MediaId> = sqlx::query_scalar(
             "SELECT e.media_id FROM playlist_entries e JOIN playlists p ON p.id = e.playlist_id \
              WHERE p.owner = ?1 AND p.builtin = 'liked'",
         )
@@ -387,7 +394,7 @@ impl Store {
     pub async fn liked_changed_at(
         &self,
         owner: &str,
-        media_id: &str,
+        media_id: &MediaId,
     ) -> Result<Option<i64>, StoreError> {
         let noted: Option<i64> = sqlx::query_scalar(
             "SELECT at FROM liked_changes WHERE principal = ?1 AND media_id = ?2",
@@ -415,7 +422,7 @@ impl Store {
     pub async fn note_liked(
         &self,
         owner: &str,
-        media_ids: &[String],
+        media_ids: &[MediaId],
         liked: bool,
         at: i64,
     ) -> Result<(), StoreError> {
@@ -441,7 +448,10 @@ impl Store {
     }
 
     /// One playlist, whoever may see it.
-    pub async fn playlist(&self, id: &str) -> Result<Option<PlaylistRow>, StoreError> {
+    pub async fn playlist(
+        &self,
+        id: &spoolframe_protocol_types::PlaylistId,
+    ) -> Result<Option<PlaylistRow>, StoreError> {
         // Its columns are this module's constant, never input.
         let row: Option<PlaylistTuple> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {PLAYLIST_COLUMNS} FROM playlists p WHERE p.id = ?1"
@@ -461,7 +471,10 @@ impl Store {
 
     /// The playlists `principal` sees: their own, those shared with them,
     /// and the server-wide ones. Oldest first.
-    pub async fn playlists_seen_by(&self, principal: &str) -> Result<Vec<PlaylistRow>, StoreError> {
+    pub async fn playlists_seen_by(
+        &self,
+        principal: &crate::principal::Principal,
+    ) -> Result<Vec<PlaylistRow>, StoreError> {
         let rows: Vec<PlaylistTuple> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {PLAYLIST_COLUMNS} FROM playlists p \
              WHERE p.owner = ?1 OR p.server_wide = 1 \
@@ -472,7 +485,8 @@ impl Store {
         .bind(principal)
         .fetch_all(&self.pool)
         .await?;
-        let ids: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
+        let ids: Vec<spoolframe_protocol_types::PlaylistId> =
+            rows.iter().map(|r| r.0.clone()).collect();
         let mut shares = self.shares_of(&ids).await?;
         Ok(rows
             .into_iter()
@@ -487,7 +501,7 @@ impl Store {
     /// of `values`: an item's screen's "in these playlists". Oldest first.
     pub async fn playlists_holding(
         &self,
-        principal: &str,
+        principal: &crate::principal::Principal,
         by: HeldBy,
         values: &[String],
     ) -> Result<Vec<PlaylistRow>, StoreError> {
@@ -515,7 +529,8 @@ impl Store {
         }
         query.push(")) ORDER BY p.created_at, p.id");
         let rows: Vec<PlaylistTuple> = query.build_query_as().fetch_all(&self.pool).await?;
-        let ids: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
+        let ids: Vec<spoolframe_protocol_types::PlaylistId> =
+            rows.iter().map(|r| r.0.clone()).collect();
         let mut shares = self.shares_of(&ids).await?;
         Ok(rows
             .into_iter()
@@ -529,9 +544,10 @@ impl Store {
     /// The shares of `ids`, by playlist.
     async fn shares_of(
         &self,
-        ids: &[String],
-    ) -> Result<HashMap<String, Vec<ShareRow>>, StoreError> {
-        let mut shares: HashMap<String, Vec<ShareRow>> = HashMap::new();
+        ids: &[spoolframe_protocol_types::PlaylistId],
+    ) -> Result<HashMap<spoolframe_protocol_types::PlaylistId, Vec<ShareRow>>, StoreError> {
+        let mut shares: HashMap<spoolframe_protocol_types::PlaylistId, Vec<ShareRow>> =
+            HashMap::new();
         if ids.is_empty() {
             return Ok(shares);
         }
@@ -543,8 +559,11 @@ impl Store {
             list.push_bind(id);
         }
         query.push(") ORDER BY principal");
-        let rows: Vec<(String, String, bool)> =
-            query.build_query_as().fetch_all(&self.pool).await?;
+        let rows: Vec<(
+            spoolframe_protocol_types::PlaylistId,
+            crate::principal::Principal,
+            bool,
+        )> = query.build_query_as().fetch_all(&self.pool).await?;
         for (playlist, principal, can_edit) in rows {
             shares.entry(playlist).or_default().push(ShareRow {
                 principal,
@@ -558,7 +577,7 @@ impl Store {
     /// can no longer see it loses its pin, with a note.
     pub async fn update_playlist(
         &self,
-        id: &str,
+        id: &spoolframe_protocol_types::PlaylistId,
         change: &PlaylistChange,
     ) -> Result<u64, PlaylistError> {
         let now = self.now();
@@ -612,7 +631,11 @@ impl Store {
 
     /// Delete a playlist, and with it its entries, shares, pins and
     /// places. Whoever pinned it, but `by`, gets a note.
-    pub async fn delete_playlist(&self, id: &str, by: &str) -> Result<(), PlaylistError> {
+    pub async fn delete_playlist(
+        &self,
+        id: &spoolframe_protocol_types::PlaylistId,
+        by: &str,
+    ) -> Result<(), PlaylistError> {
         let now = self.now();
         let mut tx = self.begin_write().await?;
         note_pins(
@@ -640,7 +663,7 @@ impl Store {
     /// `None` (PX-53): its new revision, and the cover it had.
     pub async fn set_playlist_art(
         &self,
-        id: &str,
+        id: &spoolframe_protocol_types::PlaylistId,
         art: Option<&str>,
     ) -> Result<(u64, Option<String>), PlaylistError> {
         let now = self.now();
@@ -675,7 +698,7 @@ impl Store {
     /// shared with them, or server-wide.
     pub async fn playlist_art_seen_by(
         &self,
-        principal: &str,
+        principal: &crate::principal::Principal,
         art: &str,
     ) -> Result<bool, StoreError> {
         Ok(sqlx::query_scalar(
@@ -700,26 +723,33 @@ impl Store {
     }
 
     /// A playlist's entries, in order.
-    pub async fn playlist_entries(&self, id: &str) -> Result<Vec<EntryRow>, StoreError> {
-        let rows: Vec<EntryTuple> = sqlx::query_as(
+    pub async fn playlist_entries(
+        &self,
+        id: &spoolframe_protocol_types::PlaylistId,
+    ) -> Result<Vec<EntryRow>, StoreError> {
+        let rows: Vec<StoredEntry> = sqlx::query_as(
             "SELECT entry_id, media_id, kind, show_id, album_id, artist_id \
                  FROM playlist_entries WHERE playlist_id = ?1 ORDER BY position, entry_id",
         )
         .bind(id)
         .fetch_all(&self.pool)
         .await?;
+        // Read one entry at a time: an entry an older build kept whose item
+        // is not a media id is left out, as the catalog left it out then,
+        // and a parent that is not one is none. Neither fails the rest.
+        let media = |text: Option<String>| text.and_then(|t| t.parse().ok());
         Ok(rows
             .into_iter()
-            .map(
-                |(entry_id, media_id, kind, show_id, album_id, artist_id)| EntryRow {
+            .filter_map(|(entry_id, media_id, kind, show_id, album_id, artist_id)| {
+                Some(EntryRow {
                     entry_id: entry_id.max(0) as EntryId,
-                    media_id,
+                    media_id: media_id.parse().ok()?,
                     kind,
-                    show_id,
-                    album_id,
-                    artist_id,
-                },
-            )
+                    show_id: media(show_id),
+                    album_id: media(album_id),
+                    artist_id: media(artist_id),
+                })
+            })
             .collect())
     }
 
@@ -729,7 +759,7 @@ impl Store {
     /// nothing changed.
     pub async fn edit_playlist(
         &self,
-        id: &str,
+        id: &spoolframe_protocol_types::PlaylistId,
         base: u64,
         edits: Vec<EntryEdit>,
     ) -> Result<u64, PlaylistError> {
@@ -740,7 +770,7 @@ impl Store {
     /// edits' order.
     pub async fn edit_playlist_adding(
         &self,
-        id: &str,
+        id: &spoolframe_protocol_types::PlaylistId,
         base: u64,
         edits: Vec<EntryEdit>,
     ) -> Result<(u64, Vec<EntryId>), PlaylistError> {
@@ -815,7 +845,7 @@ impl Store {
     /// of them was there.
     pub async fn drop_playlist_entries(
         &self,
-        id: &str,
+        id: &spoolframe_protocol_types::PlaylistId,
         entries: &[EntryId],
     ) -> Result<Option<u64>, PlaylistError> {
         let now = self.now();
@@ -849,9 +879,9 @@ impl Store {
     /// keeping its place and id. Playlist `id`'s new revision.
     pub async fn relink_playlist_entry(
         &self,
-        id: &str,
+        id: &spoolframe_protocol_types::PlaylistId,
         entry: EntryId,
-        media_id: &str,
+        media_id: &MediaId,
     ) -> Result<u64, PlaylistError> {
         let now = self.now();
         let mut tx = self.begin_write().await?;
@@ -870,16 +900,16 @@ impl Store {
         let revision = bump(&mut tx, id, now).await?;
         tx.commit().await?;
         tracing::info!(
-            playlist = id,
+            playlist = %id,
             entry,
-            to = media_id,
+            to = %media_id,
             "playlist entry re-linked"
         );
         Ok(revision)
     }
 
     /// The stable ids an entry's item had when it was added.
-    pub async fn playlist_entry_ids(&self, entry: EntryId) -> Result<Vec<String>, StoreError> {
+    pub async fn playlist_entry_ids(&self, entry: EntryId) -> Result<Vec<ExternalId>, StoreError> {
         Ok(sqlx::query_scalar(
             "SELECT external_id FROM playlist_entry_ids WHERE entry_id = ?1 ORDER BY external_id",
         )
@@ -892,9 +922,9 @@ impl Store {
     /// by entry: those that had any.
     pub async fn playlist_entries_ids(
         &self,
-        id: &str,
-    ) -> Result<HashMap<EntryId, Vec<String>>, StoreError> {
-        let rows: Vec<(i64, String)> = sqlx::query_as(
+        id: &spoolframe_protocol_types::PlaylistId,
+    ) -> Result<HashMap<EntryId, Vec<ExternalId>>, StoreError> {
+        let rows: Vec<(i64, ExternalId)> = sqlx::query_as(
             "SELECT i.entry_id, i.external_id FROM playlist_entry_ids i \
              JOIN playlist_entries e ON e.entry_id = i.entry_id \
              WHERE e.playlist_id = ?1",
@@ -902,7 +932,7 @@ impl Store {
         .bind(id)
         .fetch_all(&self.pool)
         .await?;
-        let mut ids: HashMap<EntryId, Vec<String>> = HashMap::new();
+        let mut ids: HashMap<EntryId, Vec<ExternalId>> = HashMap::new();
         for (entry, external_id) in rows {
             ids.entry(entry.max(0) as EntryId)
                 .or_default()
@@ -912,7 +942,10 @@ impl Store {
     }
 
     /// `principal`'s pinned playlists, in their order.
-    pub async fn pins(&self, principal: &str) -> Result<Vec<String>, StoreError> {
+    pub async fn pins(
+        &self,
+        principal: &crate::principal::Principal,
+    ) -> Result<Vec<String>, StoreError> {
         Ok(sqlx::query_scalar(
             "SELECT playlist_id FROM playlist_pins WHERE principal = ?1 ORDER BY position",
         )
@@ -925,8 +958,8 @@ impl Store {
     /// first; past the end, last). A playlist pinned already moves there.
     pub async fn pin_playlist(
         &self,
-        principal: &str,
-        id: &str,
+        principal: &crate::principal::Principal,
+        id: &spoolframe_protocol_types::PlaylistId,
         position: usize,
     ) -> Result<(), StoreError> {
         let mut tx = self.begin_write().await?;
@@ -937,14 +970,18 @@ impl Store {
         .fetch_all(&mut *tx)
         .await?;
         pins.retain(|p| p != id);
-        pins.insert(position.min(pins.len()), id.to_owned());
+        pins.insert(position.min(pins.len()), id.to_owned().into_string());
         write_pins(&mut tx, principal, &pins).await?;
         tx.commit().await?;
         Ok(())
     }
 
     /// Take playlist `id` out of `principal`'s Pinned: whether it was there.
-    pub async fn unpin_playlist(&self, principal: &str, id: &str) -> Result<bool, StoreError> {
+    pub async fn unpin_playlist(
+        &self,
+        principal: &crate::principal::Principal,
+        id: &spoolframe_protocol_types::PlaylistId,
+    ) -> Result<bool, StoreError> {
         let mut tx = self.begin_write().await?;
         let mut pins: Vec<String> = sqlx::query_scalar(
             "SELECT playlist_id FROM playlist_pins WHERE principal = ?1 ORDER BY position",
@@ -963,7 +1000,10 @@ impl Store {
     }
 
     /// The pinned playlists that left `principal`'s Pinned, oldest first.
-    pub async fn pin_notes(&self, principal: &str) -> Result<Vec<PinNoteRow>, StoreError> {
+    pub async fn pin_notes(
+        &self,
+        principal: &crate::principal::Principal,
+    ) -> Result<Vec<PinNoteRow>, StoreError> {
         let rows: Vec<(String, String, String, i64)> = sqlx::query_as(
             "SELECT playlist_id, name, reason, noted_at FROM playlist_pin_notes \
              WHERE principal = ?1 ORDER BY noted_at, playlist_id",
@@ -974,7 +1014,7 @@ impl Store {
         Ok(rows
             .into_iter()
             .map(|(playlist_id, name, reason, noted_at)| PinNoteRow {
-                playlist_id,
+                playlist_id: spoolframe_protocol::PlaylistId::from(playlist_id),
                 name,
                 reason: if reason == "deleted" {
                     PinNoteReason::Deleted
@@ -988,7 +1028,10 @@ impl Store {
 
     /// Forget `principal`'s pin notes: a client of theirs showed them.
     /// Whether there were any.
-    pub async fn dismiss_pin_notes(&self, principal: &str) -> Result<bool, StoreError> {
+    pub async fn dismiss_pin_notes(
+        &self,
+        principal: &crate::principal::Principal,
+    ) -> Result<bool, StoreError> {
         Ok(
             sqlx::query("DELETE FROM playlist_pin_notes WHERE principal = ?1")
                 .bind(principal)
@@ -1003,8 +1046,8 @@ impl Store {
     /// it.
     pub async fn playlist_place(
         &self,
-        principal: &str,
-        id: &str,
+        principal: &crate::principal::Principal,
+        id: &spoolframe_protocol_types::PlaylistId,
     ) -> Result<Option<PlaceRow>, StoreError> {
         let row: Option<PlaceTuple> = sqlx::query_as(
             "SELECT entry_id, shuffle, repeat, skip_watched, round FROM playlist_places \
@@ -1034,8 +1077,8 @@ impl Store {
     /// Keep `place` as `principal`'s in playlist `id`.
     pub async fn set_playlist_place(
         &self,
-        principal: &str,
-        id: &str,
+        principal: &crate::principal::Principal,
+        id: &spoolframe_protocol_types::PlaylistId,
         place: &PlaceRow,
     ) -> Result<(), StoreError> {
         let round = place
@@ -1066,7 +1109,10 @@ impl Store {
     }
 
     /// Who has pinned playlist `id`.
-    pub async fn pinned_by(&self, id: &str) -> Result<HashSet<String>, StoreError> {
+    pub async fn pinned_by(
+        &self,
+        id: &spoolframe_protocol_types::PlaylistId,
+    ) -> Result<HashSet<String>, StoreError> {
         let who: Vec<String> =
             sqlx::query_scalar("SELECT principal FROM playlist_pins WHERE playlist_id = ?1")
                 .bind(id)
@@ -1077,7 +1123,11 @@ impl Store {
 }
 
 /// Raise playlist `id`'s revision: the new one. Not found, if it is gone.
-async fn bump(tx: &mut sqlx::SqliteConnection, id: &str, now: i64) -> Result<u64, PlaylistError> {
+async fn bump(
+    tx: &mut sqlx::SqliteConnection,
+    id: &spoolframe_protocol_types::PlaylistId,
+    now: i64,
+) -> Result<u64, PlaylistError> {
     let revision: Option<i64> = sqlx::query_scalar(
         "UPDATE playlists SET revision = revision + 1, updated_at = ?2 WHERE id = ?1 \
          RETURNING revision",
@@ -1107,7 +1157,7 @@ async fn bump(tx: &mut sqlx::SqliteConnection, id: &str, now: i64) -> Result<u64
 /// Record that `revision` removed or moved `entries`.
 async fn record(
     tx: &mut sqlx::SqliteConnection,
-    id: &str,
+    id: &spoolframe_protocol_types::PlaylistId,
     revision: u64,
     entries: &[EntryId],
 ) -> Result<(), sqlx::Error> {
@@ -1127,7 +1177,7 @@ async fn record(
 
 async fn entry_order(
     tx: &mut sqlx::SqliteConnection,
-    id: &str,
+    id: &spoolframe_protocol_types::PlaylistId,
 ) -> Result<Vec<EntryId>, sqlx::Error> {
     let order: Vec<i64> = sqlx::query_scalar(
         "SELECT entry_id FROM playlist_entries WHERE playlist_id = ?1 \
@@ -1159,7 +1209,7 @@ async fn write_order(
 /// A new entry, with no place yet: its id.
 async fn insert_entry(
     tx: &mut sqlx::SqliteConnection,
-    id: &str,
+    id: &spoolframe_protocol_types::PlaylistId,
     entry: &NewEntry,
     now: i64,
 ) -> Result<EntryId, sqlx::Error> {
@@ -1191,7 +1241,7 @@ async fn insert_entry(
 
 async fn write_shares(
     tx: &mut sqlx::SqliteConnection,
-    id: &str,
+    id: &spoolframe_protocol_types::PlaylistId,
     shares: &[ShareRow],
 ) -> Result<(), sqlx::Error> {
     for share in shares {
@@ -1200,7 +1250,7 @@ async fn write_shares(
              ON CONFLICT (playlist_id, principal) DO UPDATE SET can_edit = excluded.can_edit",
         )
         .bind(id)
-        .bind(&share.principal)
+        .bind(share.principal)
         .bind(share.can_edit)
         .execute(&mut *tx)
         .await?;
@@ -1210,7 +1260,7 @@ async fn write_shares(
 
 async fn write_pins(
     tx: &mut sqlx::SqliteConnection,
-    principal: &str,
+    principal: &crate::principal::Principal,
     pins: &[String],
 ) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM playlist_pins WHERE principal = ?1")
@@ -1252,28 +1302,34 @@ pub(super) async fn owned_by(
     .fetch_all(&mut *tx)
     .await?;
     // Their shares and pins, each in one query, grouped here.
-    let shares: Vec<(String, String, bool)> = sqlx::query_as(
+    let shares: Vec<(
+        spoolframe_protocol_types::PlaylistId,
+        crate::principal::Principal,
+        bool,
+    )> = sqlx::query_as(
         "SELECT s.playlist_id, s.principal, s.can_edit FROM playlist_shares s \
          JOIN playlists p ON p.id = s.playlist_id WHERE p.owner = ?1 ORDER BY s.principal",
     )
     .bind(owner)
     .fetch_all(&mut *tx)
     .await?;
-    let pins: Vec<(String, String)> = sqlx::query_as(
+    let pins: Vec<(spoolframe_protocol_types::PlaylistId, String)> = sqlx::query_as(
         "SELECT n.playlist_id, n.principal FROM playlist_pins n \
          JOIN playlists p ON p.id = n.playlist_id WHERE p.owner = ?1",
     )
     .bind(owner)
     .fetch_all(&mut *tx)
     .await?;
-    let mut shares_of: HashMap<String, Vec<ShareRow>> = HashMap::new();
+    let mut shares_of: HashMap<spoolframe_protocol_types::PlaylistId, Vec<ShareRow>> =
+        HashMap::new();
     for (playlist, principal, can_edit) in shares {
         shares_of.entry(playlist).or_default().push(ShareRow {
             principal,
             can_edit,
         });
     }
-    let mut pinned_by: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut pinned_by: HashMap<spoolframe_protocol_types::PlaylistId, HashSet<String>> =
+        HashMap::new();
     for (playlist, principal) in pins {
         pinned_by.entry(playlist).or_default().insert(principal);
     }
@@ -1297,7 +1353,7 @@ pub(super) async fn owned_by(
 /// playlist replaces an older one.
 pub(super) async fn note_pins(
     tx: &mut sqlx::SqliteConnection,
-    id: &str,
+    id: &spoolframe_protocol_types::PlaylistId,
     which: &str,
     by: Option<&str>,
     reason: PinNoteReason,

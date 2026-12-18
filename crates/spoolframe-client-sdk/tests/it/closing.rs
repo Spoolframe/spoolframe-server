@@ -58,7 +58,7 @@ async fn saved_addrs(client: &Client, id: &str) -> Vec<SocketAddr> {
         .await
         .unwrap()
         .into_iter()
-        .find(|s| s.endpoint_id == id)
+        .find(|s| s.endpoint_id == spoolframe_client_sdk::parse_server_key(id).unwrap())
         .map(|s| s.addrs)
         .unwrap_or_default()
 }
@@ -90,11 +90,30 @@ async fn forgetting_a_server_lets_a_save_under_way_finish() {
         )
         .await
         .unwrap();
-        client.add_address(&stub.id(), stub.addrs()).unwrap();
-        client.connect(&stub.id()).await.unwrap();
-        client.pin(&stub.id(), true).await.unwrap();
         client
-            .sign_in(&stub.id(), "alice", "correct horse", false)
+            .add_address(
+                &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+                stub.addrs(),
+            )
+            .unwrap();
+        client
+            .connect(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+            .await
+            .unwrap();
+        client
+            .pin(
+                &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+                true,
+            )
+            .await
+            .unwrap();
+        client
+            .sign_in(
+                &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+                "alice",
+                "correct horse",
+                false,
+            )
             .await
             .unwrap();
         while !saved_addrs(&client, &stub.id()).await.contains(&first) {
@@ -109,7 +128,11 @@ async fn forgetting_a_server_lets_a_save_under_way_finish() {
         // The supervisor is inside its save: forget closes the link now.
         let forget = tokio::spawn({
             let (client, id) = (client.clone(), stub.id());
-            async move { client.forget(&id).await }
+            async move {
+                client
+                    .forget(&spoolframe_client_sdk::parse_server_key(&id).unwrap())
+                    .await
+            }
         });
         tokio::time::sleep(Duration::from_millis(200)).await;
         storage.release.notify_one();

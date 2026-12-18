@@ -139,7 +139,7 @@ struct FederationArgs {
     play_from: Option<String>,
     /// The paired server's server id, for --play-from.
     #[arg(long, requires = "play_from")]
-    from: Option<String>,
+    from: Option<spoolframe_client_sdk::ServerId>,
     /// Download the paired server's film of this title, every track as it
     /// is, into --downloads-dir.
     #[arg(long, requires = "downloads_dir")]
@@ -177,7 +177,7 @@ impl FederationArgs {
             (None, None) => None,
         };
         Ok(FederationRun {
-            server: self.endpoint.to_string(),
+            server: spoolframe_protocol::EndpointKey::from_bytes(*self.endpoint.as_bytes()),
             addrs: self.addr.clone(),
             username: self.username.clone(),
             password,
@@ -413,14 +413,18 @@ mod tests {
         assert!(federation_args(&["--download-title", "A"]).is_err());
         assert!(federation_args(&["--download-title", "A", "--downloads-dir", "/d"]).is_ok());
         assert!(federation_args(&["--play-from", "plex:movie:1"]).is_err());
-        let args = federation_args(&["--play-from", "plex:movie:1", "--from", "srv"]).unwrap();
+        let args = federation_args(&["--play-from", "plex:movie:1", "--from", "mzxw6ytbojtg633c"])
+            .unwrap();
         let Some(Command::Federation(fed)) = args.command else {
             panic!("not the federation run");
         };
         let run = fed.run_with_password(String::new()).unwrap();
         assert_eq!(
             run.play_from,
-            Some(("plex:movie:1".parse().unwrap(), "srv".to_owned()))
+            Some((
+                "plex:movie:1".parse().unwrap(),
+                "mzxw6ytbojtg633c".parse().unwrap()
+            ))
         );
     }
 

@@ -33,7 +33,7 @@ fn subtitle(language: &str) -> SubtitleTrack {
 fn download(phase: DownloadPhase) -> LocalDownload {
     LocalDownload {
         key: "k1".into(),
-        server: "s".into(),
+        server: crate::test_fixtures::key_of("s"),
         user_id: "u".into(),
         username: "alice".into(),
         item: serde_json::from_value(serde_json::json!({

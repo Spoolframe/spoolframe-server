@@ -35,7 +35,7 @@ async fn client(features: Features) -> Client {
 /// An invite to the stub, with a code.
 fn link(stub: &Stub) -> String {
     Invite {
-        server: stub.id(),
+        server: stub.id().parse().unwrap(),
         name: Some("Stub".into()),
         addrs: stub.addrs(),
         relays: Vec::new(),

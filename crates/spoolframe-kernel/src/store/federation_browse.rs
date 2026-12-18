@@ -13,7 +13,7 @@ use tracing::Instrument as _;
 
 use spoolframe_protocol::federation::RemoteItem;
 use spoolframe_types::{
-    Counted, DynamicRange, ItemFilter, ItemFilterValues, ItemSort, Resolution, SortKey,
+    Counted, DynamicRange, ItemFilter, ItemFilterValues, ItemSort, Resolution, ServerId, SortKey,
     WatchedState,
 };
 
@@ -24,8 +24,8 @@ use super::{Store, StoreError};
 /// one kind (`movie`, `show`, `artist`), available.
 #[derive(Debug, Clone, Copy)]
 pub struct CachedLibraryOf<'a> {
-    pub origin: &'a str,
-    pub library: &'a str,
+    pub origin: &'a ServerId,
+    pub library: &'a spoolframe_types::LibraryId,
     pub kind: &'a str,
 }
 
@@ -419,7 +419,7 @@ impl Store {
     /// available: what a show's watched state is judged by.
     pub async fn cached_episode_counts(
         &self,
-        origin: &str,
+        origin: &ServerId,
         shows: &[&str],
     ) -> Result<std::collections::HashMap<String, u32>, StoreError> {
         if shows.is_empty() {
@@ -461,11 +461,13 @@ mod tests {
     use super::super::test_helpers::state_dir;
     use super::*;
 
-    const MOVIES: CachedLibraryOf<'static> = CachedLibraryOf {
-        origin: ORIGIN,
-        library: "plex:1",
-        kind: "movie",
-    };
+    fn in_movies() -> CachedLibraryOf<'static> {
+        CachedLibraryOf {
+            origin: &ORIGIN,
+            library: crate::store::test_helpers::parsed("plex:1"),
+            kind: "movie",
+        }
+    }
 
     fn keys(items: &[RemoteItem]) -> Vec<&str> {
         items.iter().map(|i| i.id.as_str()).collect()
@@ -511,9 +513,10 @@ mod tests {
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "INSERT INTO federation_peers \
                (id, server_id, endpoint_id, display_name, paired_by, paired_at) \
-               VALUES ('p', '{ORIGIN}', 'k', 'Alice''s server', 'bob', 1); \
+               VALUES ('p', '{origin}', 'k', 'Alice''s server', 'bob', 1); \
              INSERT INTO federation_cache_libraries (origin, library, peer, title, kind) \
-               VALUES ('{ORIGIN}', 'plex:1', 'p', 'Movies', 'movies');"
+               VALUES ('{origin}', 'plex:1', 'p', 'Movies', 'movies');",
+            origin = ORIGIN.as_str()
         )))
         .execute(&pool)
         .await
@@ -524,7 +527,7 @@ mod tests {
                  (origin, item, library, peer, kind, title, body, hash) \
                  VALUES (?1, ?2, 'plex:1', 'p', ?3, ?4, ?5, ?6)",
             )
-            .bind(ORIGIN)
+            .bind(&*ORIGIN)
             .bind(&item.id)
             .bind(kind)
             .bind(&item.title)
@@ -609,7 +612,7 @@ mod tests {
             ..ItemFilter::default()
         };
         let (got, total) = store
-            .cached_sorted(MOVIES, ItemSort::DEFAULT, &horror, &[], 0, 10)
+            .cached_sorted(in_movies(), ItemSort::DEFAULT, &horror, &[], 0, 10)
             .await
             .unwrap();
         assert_eq!((keys(&got), total), (vec!["plex:movie:1"], 1));
@@ -621,7 +624,7 @@ mod tests {
         .hashed();
         synced(&store, &peer, "c2", &[second], &[], true).await;
         let (got, total) = store
-            .cached_sorted(MOVIES, ItemSort::DEFAULT, &horror, &[], 0, 10)
+            .cached_sorted(in_movies(), ItemSort::DEFAULT, &horror, &[], 0, 10)
             .await
             .unwrap();
         assert_eq!((got.len(), total), (0, 0));
@@ -649,7 +652,10 @@ mod tests {
             spoolframe_types::Resolution::Hd,
         ];
         let started = Instant::now();
-        store.begin_cache_sync(ORIGIN, "plex:1").await.unwrap();
+        store
+            .begin_cache_sync(&ORIGIN, crate::store::test_helpers::parsed("plex:1"))
+            .await
+            .unwrap();
         let mut page = Vec::with_capacity(1000);
         for n in 0..N {
             let i = usize::try_from(n).unwrap();
@@ -671,7 +677,12 @@ mod tests {
             );
             if page.len() == 1000 {
                 store
-                    .stage_cache_page(ORIGIN, "plex:1", &page, &[])
+                    .stage_cache_page(
+                        &ORIGIN,
+                        crate::store::test_helpers::parsed("plex:1"),
+                        &page,
+                        &[],
+                    )
                     .await
                     .unwrap();
                 page.clear();
@@ -682,12 +693,13 @@ mod tests {
             .await
             .unwrap()
             .unwrap()
-            .endpoint_id;
+            .endpoint_id
+            .to_string();
         store
             .finish_cache_sync(
-                ORIGIN,
+                &ORIGIN,
                 (&peer, &key),
-                "plex:1",
+                crate::store::test_helpers::parsed("plex:1"),
                 "c1",
                 true,
                 OriginLimits::NONE,
@@ -718,7 +730,7 @@ mod tests {
                         descending: true,
                     };
                     let (got, total) = store
-                        .cached_sorted(MOVIES, sort, &filter, &[], offset, 50)
+                        .cached_sorted(in_movies(), sort, &filter, &[], offset, 50)
                         .await
                         .unwrap();
                     println!(
@@ -730,7 +742,7 @@ mod tests {
             }
         }
         let started = Instant::now();
-        let values = store.cached_values(MOVIES).await.unwrap();
+        let values = store.cached_values(in_movies()).await.unwrap();
         println!(
             "values: {} genres, {} years in {:?}",
             values.genres.len(),

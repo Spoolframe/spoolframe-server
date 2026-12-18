@@ -14,6 +14,7 @@
 //! [`SearchResults`] has no group for, are searched on their own
 //! (`Client::search_offline_playlists`).
 
+use spoolframe_protocol::UserId;
 use std::collections::HashMap;
 
 use spoolframe_protocol::search_rank::{self, MEDIA, Matched, Parsed, Ranker, WITHOUT_YEAR};
@@ -49,8 +50,8 @@ impl Client {
     /// found.
     pub fn search_offline(
         &self,
-        server: &str,
-        user_id: &str,
+        server: &spoolframe_protocol::EndpointKey,
+        user_id: &UserId,
         request: SearchRequest,
     ) -> Result<SearchResults, SdkError> {
         search(&self.inner.downloads, server, user_id, request)
@@ -70,8 +71,8 @@ impl Client {
     /// [`SdkError::ProfileLocked`].
     pub fn search_offline_playlists(
         &self,
-        server: &str,
-        user_id: &str,
+        server: &spoolframe_protocol::EndpointKey,
+        user_id: &UserId,
         query: &str,
     ) -> Result<Vec<OfflinePlaylist>, SdkError> {
         search_playlists(&self.inner.downloads, server, user_id, query)
@@ -81,8 +82,8 @@ impl Client {
 /// [`Client::search_offline_playlists`] over `shared`'s store.
 pub(super) fn search_playlists(
     shared: &Shared,
-    server: &str,
-    user_id: &str,
+    server: &spoolframe_protocol::EndpointKey,
+    user_id: &UserId,
     query: &str,
 ) -> Result<Vec<OfflinePlaylist>, SdkError> {
     if shared.locks.is_locked(server, user_id) {
@@ -101,7 +102,7 @@ pub(super) fn search_playlists(
         .and_then(|dbs| {
             let (s, u) = (server.to_owned(), user_id.to_owned());
             dbs.call(move |local: &mut Local| {
-                let conn = local.db(&s, &u)?;
+                let conn = local.db(&s.to_string(), &u)?;
                 local_db::find_playlists(conn, &matched)
                     .map_err(|e| tracing::warn!(error = %e, "offline database: no playlists found"))
                     .ok()
@@ -113,7 +114,7 @@ pub(super) fn search_playlists(
         .offline_playlists_of(server, user_id, kept.clone())
         .into_iter()
         .filter(|p| match &p.summary {
-            Some(summary) => kept.contains(&summary.id),
+            Some(summary) => kept.iter().any(|k| k == summary.id.as_str()),
             // Downloaded, not kept: found by its name here.
             None => finds(&words, std::slice::from_ref(&p.name)),
         })
@@ -127,8 +128,8 @@ pub(super) fn search_playlists(
 /// [`Client::search_offline`] over `shared`'s store.
 pub(super) fn search(
     shared: &Shared,
-    server: &str,
-    user_id: &str,
+    server: &spoolframe_protocol::EndpointKey,
+    user_id: &UserId,
     request: SearchRequest,
 ) -> Result<SearchResults, SdkError> {
     if shared.locks.is_locked(server, user_id) {
@@ -159,7 +160,7 @@ pub(super) fn search(
     let only_kind = request.kind.is_some();
     let answer = dbs
         .call(move |local: &mut Local| {
-            let conn = local.db(&s, &u)?;
+            let conn = local.db(&s.to_string(), &u)?;
             // Each kind's count in one query, then a page of each kind
             // asked.
             let find = |kinds: &mut dyn Iterator<Item = SearchKind>, year, limit| {

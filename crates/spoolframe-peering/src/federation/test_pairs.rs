@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use iroh::EndpointId;
 use spoolframe_protocol::ServerId;
-use spoolframe_protocol::federation::{AssertUser, TokenScope};
+use spoolframe_protocol::federation::{AssertUser, FederationToken, TokenScope};
 
 use super::Federation;
 use crate::announce::ServerName;
@@ -43,8 +43,8 @@ pub async fn sharing_from(
     let peer = store
         .add_peer(
             NewPeer {
-                server_id: bob_s.as_str(),
-                endpoint_id: &bob_s_key().to_string(),
+                server_id: &bob_s,
+                endpoint_id: &crate::identity::endpoint_key(&bob_s_key()),
                 display_name: "Bob's server",
                 addrs: &[],
                 relays: &[],
@@ -67,7 +67,11 @@ pub fn bob_s_key() -> EndpointId {
 }
 
 /// A token for Bob's play of the movie on `client_endpoint`.
-pub async fn minted(federation: &Federation, bob_s: &ServerId, client_endpoint: String) -> String {
+pub async fn minted(
+    federation: &Federation,
+    bob_s: &ServerId,
+    client_endpoint: String,
+) -> FederationToken {
     federation
         .mint(
             bob_s,
@@ -83,7 +87,7 @@ pub async fn minted(federation: &Federation, bob_s: &ServerId, client_endpoint: 
 /// for `scope`.
 pub fn bob_wants(client_endpoint: String, scope: TokenScope, user: u128) -> AssertUser {
     AssertUser {
-        user: uuid::Uuid::from_u128(user).to_string(),
+        user: uuid::Uuid::from_u128(user).to_string().into(),
         display_name: "Bob".into(),
         client_endpoint,
         item: movie().id().to_string(),

@@ -139,7 +139,7 @@ async fn made_for(server: &TestServer, target: CopyTarget, video: CopyVideo) -> 
 /// The film's copy for `target`, as `video` says, asked for.
 async fn asked(server: &TestServer, target: CopyTarget, video: CopyVideo) -> NewCopy {
     NewCopy {
-        media_id: movie().id().to_string(),
+        media_id: movie().id().clone(),
         media_path: server.media.display().to_string(),
         source_stamp: spoolframe_server::files::stamp_text(&server.media)
             .await
@@ -352,7 +352,7 @@ async fn ready_off(test: &str, audio: &str) -> (TestServer, TestClient, SessionI
 }
 
 /// Until `id`, an on-demand request, has every item's copy made.
-async fn request_done(server: &TestServer, id: &str) {
+async fn request_done(server: &TestServer, id: &spoolframe_kernel::store::ids::OptimizedRequestId) {
     let until = std::time::Instant::now() + Duration::from_secs(60);
     loop {
         let progress = server.pool().request_progress(id).await.unwrap().unwrap();
@@ -562,7 +562,7 @@ async fn made_ahead(server: &TestServer, episode: &spoolframe_types::MediaId) ->
         let copies = server.store.optimized_copies().await.unwrap();
         let ahead = copies
             .into_iter()
-            .find(|c| c.target == CopyTarget::Ahead && c.media_id == episode.to_string());
+            .find(|c| c.target == CopyTarget::Ahead && c.media_id == episode.clone());
         match ahead {
             Some(copy) if copy.state == CopyState::Ready => return copy,
             Some(copy) if copy.state == CopyState::Failed => panic!("the copy failed: {copy:?}"),

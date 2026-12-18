@@ -188,7 +188,10 @@ impl Catalog for Big {
         })
     }
 
-    async fn external_ids(&self, _: &MediaId) -> Result<Vec<String>, CatalogError> {
+    async fn external_ids(
+        &self,
+        _: &MediaId,
+    ) -> Result<Vec<spoolframe_types::ExternalId>, CatalogError> {
         Ok(Vec::new())
     }
 
@@ -290,7 +293,7 @@ async fn harness(test: &str, music: Big, kept: impl FnOnce(Playlists) -> Playlis
         playlists,
         music,
         alice,
-        all,
+        all: all.into(),
         _dir: dir,
     }
 }
@@ -344,7 +347,7 @@ impl Harness {
             )
             .await
             .unwrap();
-        row.id
+        row.id.into_string()
     }
 
     /// Entries of a stored playlist of library 1's first tracks.
@@ -613,7 +616,12 @@ async fn an_entry_left_out_of_the_answer_is_resolved_alone() {
         assert_eq!(keys, ["1000001", "1000002", "1000002"]);
         assert_eq!(page.total, 3);
         assert_eq!(
-            h.playlists.store.playlist_entries(&id).await.unwrap().len(),
+            h.playlists
+                .store
+                .playlist_entries(&spoolframe_protocol::PlaylistId::from(id))
+                .await
+                .unwrap()
+                .len(),
             3
         );
         assert_eq!(h.music.files_alone.load(Ordering::SeqCst), 0);

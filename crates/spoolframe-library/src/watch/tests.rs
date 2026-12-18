@@ -571,7 +571,7 @@ async fn rows(h: &Harness, who: Principal) -> Vec<String> {
         .await
         .unwrap()
         .into_iter()
-        .map(|row| row.media_id)
+        .map(|row| row.media_id.to_string())
         .collect();
     rows.sort();
     rows
@@ -673,7 +673,7 @@ async fn an_episode_s_copies_land_on_one_row() {
     crate::catalog::scope::as_person(async move {
         let h = harness("episode-one-row").await;
         let own = episode("12", "11", 1, 1).id().clone();
-        let theirs = MediaId::federated(FED_ORIGIN, &own).unwrap();
+        let theirs = MediaId::federated(&FED_ORIGIN.parse().unwrap(), &own);
         h.progress(h.alice, &own, 300).await;
         h.clock.advance(Duration::from_secs(60));
         h.progress(h.alice, &theirs, 600).await;
@@ -729,7 +729,7 @@ async fn a_second_copy_of_a_film_does_not_take_the_first_copy_s_hide() {
         h.hide(h.alice, &first).await;
         h.state_of(h.alice, second_copy().id()).await;
         let hidden = h.store.hidden(h.alice).await.unwrap();
-        assert_eq!(hidden, [first.to_string()].into());
+        assert_eq!(hidden, [first.clone()].into());
     })
     .await
 }
@@ -741,12 +741,15 @@ fn old_key() -> MediaId {
 
 /// Alice is 10 minutes into the film, under its old key.
 async fn started_under_the_old_key(h: &Harness) {
-    let external_ids = [format!("test://{}", movie().id().key())];
+    let external_ids = [spoolframe_types::ExternalId::from(format!(
+        "test://{}",
+        movie().id().key()
+    ))];
     h.store
         .save_watch(
             h.alice,
             WatchUpdate {
-                media_id: &old_key().to_string(),
+                media_id: &old_key(),
                 show_id: None,
                 external_ids: &external_ids,
                 show_ids: &[],
@@ -826,7 +829,7 @@ async fn state_stays_while_the_catalog_cannot_answer_for_the_old_key() {
         assert_eq!(h.state_of(h.alice, &id).await, PlaybackState::default());
         let rows = h.store.all_watch(h.alice).await.unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].media_id, old_key().to_string());
+        assert_eq!(rows[0].media_id, old_key().clone());
 
         h.catalog.forget_old_key(&old_key());
         assert_eq!(
@@ -1026,7 +1029,7 @@ async fn a_show_in_progress_past_the_row_is_kept_out_of_next_up() {
         // updated_at has one-second resolution.
         h.clock.advance(Duration::from_secs(1));
         for n in 0..ROW {
-            let media_id = format!("plex:movie:{}", 100 + n);
+            let media_id: MediaId = format!("plex:movie:{}", 100 + n).parse().unwrap();
             h.store
                 .save_watch(
                     h.alice,
@@ -1062,7 +1065,7 @@ async fn removing_a_next_up_episode_removes_only_that_episode() {
         assert!(h.home(h.alice).await.next_up.is_empty());
         assert_eq!(
             h.store.hidden(h.alice).await.unwrap(),
-            [next.to_string()].into()
+            [next.clone()].into()
         );
 
         h.mark(h.alice, &next, true).await;
@@ -1135,8 +1138,11 @@ async fn unhide_restores_at_once() {
 
 /// PX-52: one counted play of `media_id`, by `who`, with the film's
 /// external id.
-async fn played_under(h: &Harness, who: Principal, media_id: &str) {
-    let external_ids = [format!("test://{}", movie().id().key())];
+async fn played_under(h: &Harness, who: Principal, media_id: &MediaId) {
+    let external_ids = [spoolframe_types::ExternalId::from(format!(
+        "test://{}",
+        movie().id().key()
+    ))];
     let row = h
         .store
         .open_play(
@@ -1188,7 +1194,7 @@ async fn play_count(h: &Harness, who: Principal, item: Item) -> u32 {
 async fn plays_under_an_old_key_move_to_the_new_key() {
     crate::catalog::scope::as_person(async move {
         let h = harness("plays-relink").await;
-        played_under(&h, h.alice, &old_key().to_string()).await;
+        played_under(&h, h.alice, &old_key()).await;
         h.catalog.set_old_key(
             &old_key(),
             OldKey::AnotherItem(vec!["test://another-film".into()]),
@@ -1196,7 +1202,7 @@ async fn plays_under_an_old_key_move_to_the_new_key() {
         assert_eq!(play_count(&h, h.alice, movie()).await, 1);
         assert_eq!(play_count(&h, h.bob, movie()).await, 0);
         let rows = h.store.all_plays(h.alice).await.unwrap();
-        assert_eq!(rows[0].media_id, movie().id().to_string());
+        assert_eq!(rows[0].media_id, movie().id().clone());
     })
     .await
 }
@@ -1207,7 +1213,7 @@ async fn plays_under_an_old_key_move_to_the_new_key() {
 async fn a_copy_s_plays_stay_with_it() {
     crate::catalog::scope::as_person(async move {
         let h = harness("plays-copy").await;
-        played_under(&h, h.alice, &movie().id().to_string()).await;
+        played_under(&h, h.alice, movie().id()).await;
         assert_eq!(play_count(&h, h.alice, second_copy()).await, 0);
         assert_eq!(play_count(&h, h.alice, movie()).await, 1);
     })
@@ -1223,12 +1229,12 @@ fn the_show() -> MediaId {
 /// The show as the paired server [`FED_ORIGIN`] shares it: the same
 /// external ids as this server's copy.
 fn the_show_s_fed_copy() -> MediaId {
-    MediaId::federated(FED_ORIGIN, &the_show()).unwrap()
+    MediaId::federated(&FED_ORIGIN.parse().unwrap(), &the_show())
 }
 
 /// Episode `media_id` of show `show_id`, watched, as a sync or another
 /// device writes it: no ids, no position.
-fn watched_episode<'a>(media_id: &'a str, show_id: &'a str) -> WatchUpdate<'a> {
+fn watched_episode<'a>(media_id: &'a MediaId, show_id: &'a MediaId) -> WatchUpdate<'a> {
     WatchUpdate {
         media_id,
         show_id: Some(show_id),
@@ -1283,8 +1289,8 @@ async fn a_watch_dated_before_the_remove_does_not_end_the_run() {
         h.watch.hide_show(h.alice, &the_show(), None).await.unwrap();
         h.clock.advance(Duration::from_secs(2));
 
-        let thirteen = episode("13", "11", 1, 2).id().to_string();
-        let show = the_show().to_string();
+        let thirteen = episode("13", "11", 1, 2).id().clone();
+        let show = the_show();
         let synced = WatchUpdate {
             unhide: false,
             ..watched_episode(&thirteen, &show)
@@ -1359,13 +1365,13 @@ async fn a_block_follows_the_show_to_its_new_key() {
         let h = harness("next-up-relink").await;
         let ids_now = h.catalog.external_ids(&the_show()).await.unwrap();
         h.store
-            .block_next_up(h.alice, "plex:show:9", &ids_now)
+            .block_next_up(h.alice, &"plex:show:9".parse().unwrap(), &ids_now)
             .await
             .unwrap();
 
         h.mark(h.alice, episode("12", "11", 1, 1).id(), true).await;
 
-        let blocked: Vec<String> = h
+        let blocked: Vec<MediaId> = h
             .store
             .next_up_blocks(h.alice)
             .await
@@ -1373,7 +1379,7 @@ async fn a_block_follows_the_show_to_its_new_key() {
             .into_iter()
             .map(|(show, _)| show)
             .collect();
-        assert_eq!(blocked, [the_show().to_string()]);
+        assert_eq!(blocked, [the_show()]);
     })
     .await
 }
@@ -1387,8 +1393,8 @@ async fn blocked_shows_leave_room_in_next_up() {
         let h = alice_watched_12("next-up-room").await;
         h.clock.advance(Duration::from_secs(2));
         for n in 0..NEXT_UP_SHOWS {
-            let show = format!("plex:show:{}", 200 + n);
-            let episode = format!("plex:episode:{}", 400 + n);
+            let show: MediaId = format!("plex:show:{}", 200 + n).parse().unwrap();
+            let episode: MediaId = format!("plex:episode:{}", 400 + n).parse().unwrap();
             h.store
                 .save_watch(h.alice, watched_episode(&episode, &show))
                 .await
@@ -1466,11 +1472,7 @@ async fn a_block_does_not_hold_another_show_under_its_old_key() {
     crate::catalog::scope::as_person(async move {
         let h = alice_watched_12("next-up-key-reused").await;
         h.store
-            .block_next_up(
-                h.alice,
-                &the_show().to_string(),
-                &["tvdb://elsewhere".to_owned()],
-            )
+            .block_next_up(h.alice, &the_show(), &["tvdb://elsewhere".into()])
             .await
             .unwrap();
         assert_eq!(ids(&h.home(h.alice).await.next_up), ["plex:episode:13"]);
@@ -1485,10 +1487,18 @@ async fn home_asks_the_catalog_nothing_to_keep_shows_out() {
     crate::catalog::scope::as_person(async move {
         let h = alice_watched_12("next-up-no-lookups").await;
         h.store
-            .block_next_up(h.alice, "plex:show:77", &["tvdb://77".to_owned()])
+            .block_next_up(
+                h.alice,
+                &"plex:show:77".parse().unwrap(),
+                &["tvdb://77".into()],
+            )
             .await
             .unwrap();
-        let unknown = watched_episode("plex:episode:300", "plex:show:300");
+        let (episode, show) = (
+            "plex:episode:300".parse().unwrap(),
+            "plex:show:300".parse().unwrap(),
+        );
+        let unknown = watched_episode(&episode, &show);
         h.store.save_watch(h.alice, unknown).await.unwrap();
         h.catalog.take_every_call();
         h.home(h.alice).await;
@@ -1523,30 +1533,31 @@ async fn next_up_walks_past_every_show_kept_out() {
     crate::catalog::scope::as_person(async move {
         let h = alice_watched_12("next-up-refill").await;
         h.clock.advance(Duration::from_secs(2));
-        let blocked_ids = ["tvdb://blocked".to_owned()];
+        let blocked_ids = [spoolframe_types::ExternalId::from("tvdb://blocked")];
         h.store
-            .block_next_up(h.alice, "plex:show:500", &blocked_ids)
+            .block_next_up(h.alice, &"plex:show:500".parse().unwrap(), &blocked_ids)
             .await
             .unwrap();
         // Newest first: two copies of the blocked show, then shows enough to
         // fill the row but one.
-        let mut keys: Vec<(String, String, Vec<String>)> = (0..NEXT_UP_SHOWS - 1)
+        let mut keys: Vec<(MediaId, MediaId, Vec<spoolframe_types::ExternalId>)> = (0
+            ..NEXT_UP_SHOWS - 1)
             .map(|n| {
                 (
-                    format!("plex:show:{}", 200 + n),
-                    format!("plex:episode:{}", 400 + n),
+                    format!("plex:show:{}", 200 + n).parse().unwrap(),
+                    format!("plex:episode:{}", 400 + n).parse().unwrap(),
                     Vec::new(),
                 )
             })
             .collect();
         keys.push((
-            "plex:show:501".into(),
-            "plex:episode:601".into(),
+            "plex:show:501".parse().unwrap(),
+            "plex:episode:601".parse().unwrap(),
             blocked_ids.to_vec(),
         ));
         keys.push((
-            "plex:show:500".into(),
-            "plex:episode:600".into(),
+            "plex:show:500".parse().unwrap(),
+            "plex:episode:600".parse().unwrap(),
             blocked_ids.to_vec(),
         ));
         for (show, episode, show_ids) in &keys {
@@ -1580,7 +1591,7 @@ async fn a_walk_from_before_a_change_is_not_kept() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         h.store
-            .block_next_up(h.alice, &the_show().to_string(), &[])
+            .block_next_up(h.alice, &the_show(), &[])
             .await
             .unwrap();
         h.watch.next_up_changed(h.alice, &the_show(), None);
@@ -1602,8 +1613,8 @@ async fn a_finish_pulled_from_plex_ends_the_run_at_once() {
         let mut told = h.watch.changes();
         h.clock.advance(Duration::from_secs(2));
         let thirteen = episode("13", "11", 1, 2).id().clone();
-        let key = thirteen.to_string();
-        let show = the_show().to_string();
+        let key = thirteen.clone();
+        let show = the_show();
         let pulled = WatchUpdate {
             unhide: false,
             ..watched_episode(&key, &show)

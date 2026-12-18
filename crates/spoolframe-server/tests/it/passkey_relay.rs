@@ -142,9 +142,9 @@ async fn stream(
     let response = match wire.envelope.request {
         Request::Hello(_) => Response::Ok(Reply::ServerInfo(ServerInfo {
             name: "Home Media".into(),
-            endpoint_id: id.to_string(),
+            endpoint_id: spoolframe_kernel::identity::endpoint_key(&id),
             // S's, not one of its own.
-            server_id,
+            server_id: server_id.parse().unwrap(),
             protocol_version: PROTOCOL_VERSION,
             server_version: "0".into(),
             auth_methods: vec![AuthMethod::Password],
@@ -166,7 +166,7 @@ async fn stream(
     };
     let response = RpcResponse {
         server: ServerInstance {
-            id: id.to_string(),
+            id: spoolframe_protocol::InstanceId::from(id.to_string()),
             time_ms: 1_000_000,
         },
         reply: response.into(),
@@ -192,9 +192,17 @@ async fn pinned(id: &str, addrs: Vec<std::net::SocketAddr>) -> Client {
     let client = crate::support::sdk_client(Arc::new(MemoryStorage::default()), device())
         .await
         .unwrap();
-    client.add_address(id, addrs).unwrap();
-    client.connect(id).await.unwrap();
-    client.pin(id, true).await.unwrap();
+    client
+        .add_address(&spoolframe_client_sdk::parse_server_key(id).unwrap(), addrs)
+        .unwrap();
+    client
+        .connect(&spoolframe_client_sdk::parse_server_key(id).unwrap())
+        .await
+        .unwrap();
+    client
+        .pin(&spoolframe_client_sdk::parse_server_key(id).unwrap(), true)
+        .await
+        .unwrap();
     client
 }
 
@@ -206,11 +214,15 @@ async fn a_passkey_sign_in_relayed_from_another_server_signs_no_one_in() {
     target
         .add_user("alice", "correct horse", Some("Alice"))
         .await;
-    let s = target.server.id().to_string();
+    let s = crate::support::key(target.server.id());
     let addrs = |endpoint: &Endpoint| endpoint.addr().ip_addrs().copied().collect();
 
     // Her passkey on S, made through the SDK as the app makes one.
-    let phone = pinned(&s, target.server.addr().ip_addrs().copied().collect()).await;
+    let phone = pinned(
+        &s.to_string(),
+        target.server.addr().ip_addrs().copied().collect(),
+    )
+    .await;
     let alice = phone
         .sign_in(&s, "alice", "correct horse", false)
         .await
@@ -226,7 +238,10 @@ async fn a_passkey_sign_in_relayed_from_another_server_signs_no_one_in() {
     let relay = Relay::start(&target).await;
     let victim = pinned(&relay.id(), addrs(&relay.endpoint)).await;
     let request = victim
-        .begin_passkey_sign_in(&relay.id(), Some("alice"))
+        .begin_passkey_sign_in(
+            &spoolframe_client_sdk::parse_server_key(&relay.id()).unwrap(),
+            Some("alice"),
+        )
         .await
         .unwrap();
     // S's relying party, from the id M claimed: the app finds S's passkey.
@@ -234,7 +249,11 @@ async fn a_passkey_sign_in_relayed_from_another_server_signs_no_one_in() {
     let signed = app.get(&request);
     assert_eq!(
         victim
-            .finish_passkey_sign_in(&relay.id(), signed, false)
+            .finish_passkey_sign_in(
+                &spoolframe_client_sdk::parse_server_key(&relay.id()).unwrap(),
+                signed,
+                false
+            )
             .await
             .unwrap_err(),
         SdkError::InvalidCredentials

@@ -184,7 +184,7 @@ async fn an_old_session_cannot_offer() {
     let server = server("psi-recent", ServerOptions::default()).await;
     let (phone, session) = phone(&server).await;
     let tv = tv(&server).await;
-    let hash = spoolframe_server::auth::SessionToken(session.0.clone()).hash();
+    let hash = spoolframe_server::auth::SessionToken::from(session.expose().to_owned()).hash();
     crate::app_passkeys::sql(
         &server,
         "UPDATE sessions SET authenticated_at = authenticated_at - 3600 WHERE token_hash = ?1",
@@ -210,7 +210,7 @@ async fn a_portable_credential_session_can_offer() {
     let server = server("psi-portable", ServerOptions::default()).await;
     let (phone, session) = phone(&server).await;
     let tv = tv(&server).await;
-    let hash = spoolframe_server::auth::SessionToken(session.0.clone()).hash();
+    let hash = spoolframe_server::auth::SessionToken::from(session.expose().to_owned()).hash();
     crate::app_passkeys::sql(
         &server,
         "UPDATE sessions SET signed_in_with = 'portable_credential' WHERE token_hash = ?1",
@@ -222,7 +222,8 @@ async fn a_portable_credential_session_can_offer() {
         Response::Ok(Reply::LoggedIn { session, .. }) => session,
         other => panic!("not signed in: {other:?}"),
     };
-    let tv_hash = spoolframe_server::auth::SessionToken(tv_session.0.clone()).hash();
+    let tv_hash =
+        spoolframe_server::auth::SessionToken::from(tv_session.expose().to_owned()).hash();
     let pool = sqlx::SqlitePool::connect_with(
         sqlx::sqlite::SqliteConnectOptions::new().filename(server.dir.join("spoolframe.db")),
     )

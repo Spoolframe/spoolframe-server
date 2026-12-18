@@ -34,7 +34,7 @@ async fn four_users(test: &str) -> (TestServer, TestClient) {
 
 async fn user_id(client: &TestClient, session: &SessionId) -> String {
     match client.call(Some(session), Request::WhoAmI).await {
-        Response::Ok(Reply::WhoAmI(who)) => who.user.user_id,
+        Response::Ok(Reply::WhoAmI(who)) => String::from(who.user.user_id),
         other => panic!("{other:?}"),
     }
 }
@@ -110,25 +110,25 @@ async fn a_manager_lists_whom_to_share_with_by_name_and_not_themselves() {
     let alice = tv.login("alice", "correct horse").await;
     let mine = shared(&tv, &alice, Vec::new()).await;
 
-    let everyone = page(candidates(&tv, &alice, &mine.id, "", 0, 50).await);
+    let everyone = page(candidates(&tv, &alice, mine.id.as_str(), "", 0, 50).await);
     // By name, in any case; not alice, not dave (disabled).
     assert_eq!(names(&everyone), ["Bob", "carol"]);
     assert_eq!(everyone.total, 2);
     let bob = &everyone.candidates[0];
-    assert!(bob.user_id.starts_with("local:"), "{bob:?}");
+    assert!(bob.user_id.as_str().starts_with("local:"), "{bob:?}");
     assert_eq!(bob.username.as_deref(), Some("bob"));
     assert_eq!(bob.kind, UserKind::Local);
 
     // A query is a substring of the name or the username, in any case.
-    let by_name = page(candidates(&tv, &alice, &mine.id, "BO", 0, 50).await);
+    let by_name = page(candidates(&tv, &alice, mine.id.as_str(), "BO", 0, 50).await);
     assert_eq!(names(&by_name), ["Bob"]);
-    let by_username = page(candidates(&tv, &alice, &mine.id, "aro", 0, 50).await);
+    let by_username = page(candidates(&tv, &alice, mine.id.as_str(), "aro", 0, 50).await);
     assert_eq!(names(&by_username), ["carol"]);
-    let herself = page(candidates(&tv, &alice, &mine.id, "alice", 0, 50).await);
+    let herself = page(candidates(&tv, &alice, mine.id.as_str(), "alice", 0, 50).await);
     assert!(herself.candidates.is_empty() && herself.total == 0);
 
     // A page at a time, the total counting them all.
-    let second = page(candidates(&tv, &alice, &mine.id, "", 1, 1).await);
+    let second = page(candidates(&tv, &alice, mine.id.as_str(), "", 1, 1).await);
     assert_eq!(names(&second), ["carol"]);
     assert_eq!((second.offset, second.total), (1, 2));
 }
@@ -143,12 +143,12 @@ async fn whoever_does_not_manage_the_playlist_is_refused() {
 
     // Bob sees it, and may not share it: as for a rename.
     assert_eq!(
-        candidates(&tv, &bob, &hers.id, "", 0, 50).await,
+        candidates(&tv, &bob, hers.id.as_str(), "", 0, 50).await,
         Response::Err(Error::PlaylistReadOnly)
     );
     // Carol does not see it at all.
     assert!(matches!(
-        candidates(&tv, &carol, &hers.id, "", 0, 50).await,
+        candidates(&tv, &carol, hers.id.as_str(), "", 0, 50).await,
         Response::Err(Error::NotFound { .. })
     ));
 }
@@ -170,8 +170,8 @@ async fn shares_and_the_owner_carry_names() {
         .map(|s| (s.user_id.clone(), s.display_name.clone(), s.kind))
         .collect();
     // A disabled user is still named on a share they have.
-    assert!(named.contains(&(bob_id, Some("Bob".into()), Some(UserKind::Local))));
-    assert!(named.contains(&(dave_id, Some("dave".into()), Some(UserKind::Local))));
+    assert!(named.contains(&(bob_id.into(), Some("Bob".into()), Some(UserKind::Local))));
+    assert!(named.contains(&(dave_id.into(), Some("dave".into()), Some(UserKind::Local))));
 
     // Bob's list says whose it is.
     let listed = match tv.call(Some(&bob), Request::ListPlaylists).await {

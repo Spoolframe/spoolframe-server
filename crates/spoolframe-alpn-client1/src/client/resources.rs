@@ -213,8 +213,16 @@ impl ClientProtocol {
                 offset,
                 length,
             } => {
-                self.read_download(connection, state, hello, session, &id, offset, length)
-                    .await
+                self.read_download(
+                    connection,
+                    state,
+                    hello,
+                    session,
+                    id.as_str(),
+                    offset,
+                    length,
+                )
+                .await
             }
             ResourceRequest::SetPlaylistArt {
                 session,
@@ -222,7 +230,7 @@ impl ClientProtocol {
                 length,
             } => {
                 let artwork = self
-                    .set_playlist_art(connection, state, hello, session, &id, length, recv)
+                    .set_playlist_art(connection, state, hello, session, id.as_str(), length, recv)
                     .await?;
                 Ok((
                     ResourceMetadata::PlaylistArt { artwork },
@@ -414,7 +422,7 @@ impl ClientProtocol {
                 let status = self
                     .services
                     .downloads
-                    .status(&who.principal(), id)
+                    .status(&who.principal(), &spoolframe_protocol::DownloadId::from(id))
                     .await
                     .map_err(downloads_error)?;
                 if !status.is_some_and(|status| {

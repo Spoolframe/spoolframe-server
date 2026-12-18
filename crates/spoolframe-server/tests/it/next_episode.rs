@@ -161,7 +161,7 @@ async fn show_next_is_in_progress_else_first_unwatched() {
     assert_eq!(show_next(&tv, &alice).await, id(212));
 
     let user = server.store.list_users().await.unwrap()[0].id;
-    let key = episode(222).to_string();
+    let key = episode(222);
     let progress = WatchUpdate {
         media_id: &key,
         show_id: None,
@@ -245,7 +245,7 @@ async fn the_sdk_asks_through_the_feature() {
     let client = crate::sdk::client_on(&server, &storage).await;
     let alice = client
         .sign_in(
-            &server.server.id().to_string(),
+            &spoolframe_client_sdk::parse_server_key(&server.server.id().to_string()).unwrap(),
             "alice",
             "correct horse",
             false,
@@ -273,7 +273,7 @@ async fn the_ffi_asks_through_the_feature() {
     let client = crate::sdk::client_on(&server, &storage).await;
     let alice = client
         .sign_in(
-            &server.server.id().to_string(),
+            &spoolframe_client_sdk::parse_server_key(&server.server.id().to_string()).unwrap(),
             "alice",
             "correct horse",
             false,
@@ -299,7 +299,7 @@ async fn the_ffi_asks_through_the_feature() {
 #[tokio::test]
 async fn the_ffi_has_no_october_2026_with_the_feature_off() {
     let (server, _pms) = server("next-ffi-off").await;
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     let client = spoolframe_client_sdk::Client::open_with_options(
         Arc::new(MemoryStorage::default()),
         spoolframe_client_sdk::Device {

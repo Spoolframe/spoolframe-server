@@ -26,6 +26,7 @@ use spoolframe_server::playback::{
     Shown, Source, StartTimes, Viewer,
 };
 use spoolframe_server::principal::{Principal, Who};
+use spoolframe_server::store::federation::PeerId;
 use spoolframe_server::store::sessions::SessionUser;
 use spoolframe_server::test_support::movie;
 use spoolframe_services::context::{Caller, ClientInfo, Link, LinkReading, Negotiated, Seat};
@@ -66,8 +67,10 @@ impl Origin {
 
 #[async_trait::async_trait]
 impl RemoteOrigin for Origin {
-    fn peer(&self) -> &str {
-        "sa"
+    fn peer(&self) -> &PeerId {
+        static PEER: std::sync::LazyLock<PeerId> =
+            std::sync::LazyLock::new(|| PeerId::from("sa".to_owned()));
+        &PEER
     }
 
     fn revision(&self) -> u64 {
@@ -149,7 +152,7 @@ async fn alice(server: &TestServer) -> Caller {
             signed_in_with: None,
             password_change_only: false,
         }),
-        session: SessionId("session".into()),
+        session: SessionId::from("session"),
         device: iroh::SecretKey::from_bytes(&[7; 32]).public(),
         origin: spoolframe_server::connection_id::ConnectionId::next(),
         unlocked: true,
@@ -189,7 +192,7 @@ async fn playing(server: &TestServer, origin: Arc<Origin>) -> (Caller, PlaybackH
             },
             planned: PlaybackPlan::Unknown,
             session: caller.session.clone(),
-            endpoint: endpoint.clone(),
+            endpoint: endpoint.parse().unwrap(),
             item: movie().id().clone(),
             selection: Selection::default(),
             path: PathBuf::new(),
@@ -406,7 +409,7 @@ async fn an_end_during_a_start_s_bookkeeping_is_told_and_nothing_stays_kept() {
         source: None,
     };
     let published = |handle: &PlaybackHandle| {
-        kept.lock().insert(handle.0.clone());
+        kept.lock().insert(handle.as_str().to_owned());
     };
     let (started, _span) = server
         .services
@@ -420,7 +423,7 @@ async fn an_end_during_a_start_s_bookkeeping_is_told_and_nothing_stays_kept() {
     );
     assert_eq!(
         *told.lock(),
-        std::slice::from_ref(&handle.0),
+        std::slice::from_ref(&handle.as_str()),
         "its end was not told"
     );
     assert!(kept.lock().is_empty(), "an ended playback stayed kept");

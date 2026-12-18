@@ -27,7 +27,7 @@ const TITLES: Duration = Duration::from_secs(2);
 
 /// Items as the catalog named them, by media id: a title and an
 /// episode's own subtitle.
-pub(crate) type Titles = HashMap<String, (String, Option<String>)>;
+pub(crate) type Titles = HashMap<MediaId, (String, Option<String>)>;
 
 impl AdminApi {
     /// The copy pool, or why there is none.
@@ -64,7 +64,7 @@ impl AdminApi {
             );
         }
         // How many copies each track is made into.
-        let mut uses: HashMap<String, usize> = HashMap::new();
+        let mut uses: HashMap<crate::store::ids::OptimizedTrackId, usize> = HashMap::new();
         for track in tracks.iter().flatten() {
             *uses.entry(track.id.clone()).or_default() += 1;
         }
@@ -127,13 +127,10 @@ impl AdminApi {
             size_bytes,
         } = progress;
         let title = match self.titles_catalog() {
-            Some(catalog) => tokio::time::timeout(
-                TITLES,
-                scope_title(&*catalog, row.scope_kind, &row.scope_id),
-            )
-            .await
-            .ok()
-            .flatten(),
+            Some(catalog) => tokio::time::timeout(TITLES, scope_title(&*catalog, &row.scope))
+                .await
+                .ok()
+                .flatten(),
             None => None,
         };
         let created_by = match row.created_by.parse() {
@@ -148,15 +145,15 @@ impl AdminApi {
             Err(_) => None,
         };
         OptimizedRequest {
-            id: row.id,
+            id: row.id.into_string(),
             scope: OptimizedScope {
-                kind: match row.scope_kind {
+                kind: match row.scope.kind() {
                     ScopeKind::Item => OptimizedScopeKind::Item,
                     ScopeKind::Season => OptimizedScopeKind::Season,
                     ScopeKind::Show => OptimizedScopeKind::Show,
                     ScopeKind::Library => OptimizedScopeKind::Library,
                 },
-                id: row.scope_id,
+                id: row.scope.id(),
             },
             title,
             profile: row.profile,
@@ -182,7 +179,8 @@ impl AdminApi {
             OptimizedScopeKind::Show => ScopeKind::Show,
             OptimizedScopeKind::Library => ScopeKind::Library,
         };
-        let scope = Scope::parse(kind, &request.scope.id).map_err(request_error)?;
+        let scope = Scope::parse(kind, &request.scope.id)
+            .map_err(|e| request_error(RequestError::from(e)))?;
         let progress = pool
             .put_request(Asked {
                 scope,
@@ -192,7 +190,7 @@ impl AdminApi {
             })
             .await
             .map_err(request_error)?;
-        tracing::info!(request = progress.row.id, by = %admin.user, "an on-demand optimize request by an admin");
+        tracing::info!(request = %progress.row.id, by = %admin.user, "an on-demand optimize request by an admin");
         Ok(self.request_view(progress).await)
     }
 
@@ -201,7 +199,11 @@ impl AdminApi {
         admin: &ApiSessionUser,
         id: &str,
     ) -> RpcResult<bool> {
-        let gone = self.pool()?.delete_request(id).await.map_err(internal)?;
+        let gone = self
+            .pool()?
+            .delete_request(&id.into())
+            .await
+            .map_err(internal)?;
         tracing::info!(request = id, gone, by = %admin.user, "an on-demand optimize request deleted by an admin");
         Ok(gone)
     }
@@ -214,7 +216,7 @@ impl AdminApi {
     ) -> RpcResult<OptimizedRequest> {
         let progress = self
             .pool()?
-            .pin_request(id, pinned)
+            .pin_request(&id.into(), pinned)
             .await
             .map_err(request_error)?;
         tracing::info!(request = id, pinned, by = %admin.user, "an on-demand optimize request pinned by an admin");
@@ -229,10 +231,10 @@ impl AdminApi {
         let Some(catalog) = self.titles_catalog() else {
             return HashMap::new();
         };
-        let present: HashSet<&str> = rows.iter().map(|r| r.media_id.as_str()).collect();
-        let missing: Vec<&str> = {
+        let present: HashSet<&MediaId> = rows.iter().map(|r| &r.media_id).collect();
+        let missing: Vec<&MediaId> = {
             let mut kept = self.optimized_titles.lock();
-            kept.retain(|id, _| present.contains(id.as_str()));
+            kept.retain(|id, _| present.contains(id));
             present
                 .iter()
                 .copied()
@@ -242,13 +244,12 @@ impl AdminApi {
         let lookups = missing.into_iter().map(|id| {
             let catalog = catalog.clone();
             async move {
-                let parsed: MediaId = id.parse().ok()?;
-                let found = tokio::time::timeout(TITLES, catalog.item(&parsed))
+                let found = tokio::time::timeout(TITLES, catalog.item(id))
                     .await
                     .ok()?
                     .ok()?;
                 let shown = crate::playback::Shown::of(&found.item, None);
-                Some((id.to_owned(), (shown.title, shown.subtitle)))
+                Some((id.clone(), (shown.title, shown.subtitle)))
             }
         });
         let found = futures_util::future::join_all(lookups).await;
@@ -364,7 +365,7 @@ impl AdminApi {
         admin: &ApiSessionUser,
         id: &str,
     ) -> RpcResult<OptimizedCopyDeleted> {
-        let deleted = self.pool()?.delete(id).await.map_err(internal)?;
+        let deleted = self.pool()?.delete(&id.into()).await.map_err(internal)?;
         tracing::info!(copy = id, ?deleted, by = %admin.user, "an optimized copy deleted by an admin");
         Ok(match deleted {
             Deleted::Now => OptimizedCopyDeleted::Now,
@@ -409,7 +410,7 @@ fn track_view(track: TrackRow, shared: bool) -> OptimizedTrack {
         ),
     };
     OptimizedTrack {
-        id: track.id,
+        id: track.id.into_string(),
         kind: kind.to_owned(),
         label,
         state: state_view(track.state),
@@ -427,8 +428,8 @@ fn copy_view(
 ) -> OptimizedCopy {
     OptimizedCopy {
         reading: pool.is_read(&row.id),
-        id: row.id,
-        media_id: row.media_id,
+        id: row.id.into_string(),
+        media_id: row.media_id.to_string(),
         title,
         subtitle,
         path: row.media_path,
@@ -463,18 +464,20 @@ fn request_error(why: RequestError) -> jsonrpsee::types::ErrorObjectOwned {
 
 /// Scope `id` of `kind` as the pages name it: a film or episode as the
 /// Playback page does, a season with its show, a show, a library.
-async fn scope_title(catalog: &dyn Catalog, kind: ScopeKind, id: &str) -> Option<String> {
-    if kind == ScopeKind::Library {
-        return catalog
-            .libraries()
-            .await
-            .ok()?
-            .into_iter()
-            .find(|l| l.id.to_string() == id)
-            .map(|l| l.title);
-    }
-    let id: MediaId = id.parse().ok()?;
-    match catalog.item(&id).await.ok()?.item {
+async fn scope_title(catalog: &dyn Catalog, scope: &Scope) -> Option<String> {
+    let id = match scope {
+        Scope::Library(id) => {
+            return catalog
+                .libraries()
+                .await
+                .ok()?
+                .into_iter()
+                .find(|l| l.id == *id)
+                .map(|l| l.title);
+        }
+        Scope::Item(id) | Scope::Season(id) | Scope::Show(id) => id,
+    };
+    match catalog.item(id).await.ok()?.item {
         Item::Season(season) => Some(match season.show_title {
             Some(show) => format!("{show} · {}", season.title),
             None => season.title,

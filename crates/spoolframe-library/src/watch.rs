@@ -13,7 +13,7 @@ use tracing::Instrument as _;
 use spoolframe_catalog::{Catalog, CatalogError, Reach};
 use spoolframe_media::Prober;
 use spoolframe_protocol::HomeScreen;
-use spoolframe_types::{Item, MediaId, MediaKind, Namespace, PlaybackState};
+use spoolframe_types::{ExternalId, Item, MediaId, MediaKind, Namespace, PlaybackState};
 
 use crate::principal::Principal;
 use crate::store::plays::PlayedKind;
@@ -116,11 +116,11 @@ pub struct Watch {
     next_up: Mutex<NextUpWalks>,
     /// (Another key, an item): when the catalog last said that the key
     /// holds a copy of the item, so its state is not the item's to take.
-    copies: Mutex<HashMap<(String, String), Instant>>,
+    copies: Mutex<HashMap<(MediaId, MediaId), Instant>>,
     /// Each show's external ids, as the catalog last gave them: what its
     /// episodes' title keys are made of, asked once a while rather than at
     /// each progress report.
-    show_ids: Mutex<HashMap<MediaId, (Instant, Vec<String>)>>,
+    show_ids: Mutex<HashMap<MediaId, (Instant, Vec<spoolframe_types::ExternalId>)>>,
     /// Whose state was saved, for whoever mirrors it elsewhere (PX-04):
     /// each one, since every linked user's state syncs (P3-12).
     changed: tokio::sync::broadcast::Sender<WatchChange>,
@@ -195,7 +195,7 @@ pub struct WatchChange {
 #[derive(Debug, Clone)]
 struct Saved {
     /// The row written: the item's own, or its title's copy here (P8-03).
-    row: String,
+    row: MediaId,
     /// Whether the state as clients see it ([`WatchRules::playback_state`])
     /// turned: into progress, watched, or out of either. A new position
     /// within progress does not.
@@ -211,7 +211,7 @@ struct Written {
     /// The row the state was written to: the item's own, or, for a paired
     /// server's copy of a title the user has here, this server's copy's
     /// (P8-03). What the throttle judges and un-hides.
-    row: String,
+    row: MediaId,
     /// The last report the throttle skipped since: written at the stop
     /// ([`Watch::stopped`]), so a play shorter than the throttle, or the
     /// tail of a longer one, is not lost. Kept past the throttle until then.
@@ -596,9 +596,7 @@ impl Watch {
         }
         let found = self.catalog.item(id).await?;
         let title = self.title_key(&found).await;
-        self.store
-            .hide_continue(principal, &id.to_string(), &title)
-            .await?;
+        self.store.hide_continue(principal, id, &title).await?;
         self.shown(principal, id, from);
         Ok(())
     }
@@ -613,9 +611,7 @@ impl Watch {
         if !tracked(id) {
             return Err(WatchError::NotTracked(id.clone()));
         }
-        self.store
-            .unhide_continue(principal, &id.to_string())
-            .await?;
+        self.store.unhide_continue(principal, id).await?;
         self.shown(principal, id, from);
         Ok(())
     }
@@ -881,7 +877,7 @@ impl Watch {
         watched: bool,
         at: AsOf,
     ) -> Result<Option<Saved>, WatchError> {
-        let media_id = id.to_string();
+        let media_id = id.clone();
         let title = self.title_key(found).await;
         // Bring over any state this item had under an earlier key first,
         // and for an episode its show's place off Next up.
@@ -898,7 +894,7 @@ impl Watch {
             _ => Vec::new(),
         };
         let show_id = match &found.item {
-            Item::Episode(e) => Some(e.show_id.to_string()),
+            Item::Episode(e) => Some(e.show_id.clone()),
             _ => None,
         };
         // The row is chosen from the title's rows, read here, and written
@@ -915,7 +911,7 @@ impl Watch {
                 Some(own) if id.namespace() == Namespace::Federated => own.clone(),
                 _ => media_id.clone(),
             };
-            let folded: Vec<String> = rows
+            let folded: Vec<MediaId> = rows
                 .iter()
                 .cloned()
                 .chain(std::iter::once(media_id.clone()))
@@ -927,7 +923,7 @@ impl Watch {
                 // Another copy's row keeps its own show, length and ids:
                 // what a paired server says of its copy changes nothing of
                 // it.
-                show_id: show_id.as_deref().filter(|_| own),
+                show_id: show_id.as_ref().filter(|_| own),
                 external_ids: if own { &title } else { &[] },
                 show_ids: &show_ids,
                 position_ms: position.map(ms),
@@ -998,9 +994,9 @@ impl Watch {
         &self,
         principal: Principal,
         id: &MediaId,
-        external_ids: &[String],
+        external_ids: &[spoolframe_types::ExternalId],
     ) -> Result<(), WatchError> {
-        let media_id = id.to_string();
+        let media_id = id;
         // The three lookups are reads of separate tables: asked side by
         // side. The moves after them stay in order.
         let (watch, plays, hidden) = tokio::try_join!(
@@ -1009,7 +1005,7 @@ impl Watch {
                     return Ok(None);
                 }
                 self.store
-                    .watch_under_another_key(principal, &media_id, external_ids)
+                    .watch_under_another_key(principal, media_id, external_ids)
                     .await
             },
             // Its plays follow it (PX-52), all but those of a copy.
@@ -1018,27 +1014,27 @@ impl Watch {
                     return Ok(None);
                 }
                 self.store
-                    .plays_under_another_key(principal, &media_id, external_ids)
+                    .plays_under_another_key(principal, media_id, external_ids)
                     .await
             },
             // A hide follows it too (P1-22).
             self.store
-                .hidden_under_another_key(principal, &media_id, external_ids),
+                .hidden_under_another_key(principal, media_id, external_ids),
         )?;
         if let Some(old) = watch
-            && self.left(&old, &media_id, external_ids).await
+            && self.left(&old, media_id, external_ids).await
         {
-            self.store.move_watch(principal, &old, &media_id).await?;
+            self.store.move_watch(principal, &old, media_id).await?;
         }
         if let Some(old) = plays
-            && self.left(&old, &media_id, external_ids).await
+            && self.left(&old, media_id, external_ids).await
         {
-            self.store.move_plays(principal, &old, &media_id).await?;
+            self.store.move_plays(principal, &old, media_id).await?;
         }
         if let Some(old) = hidden
-            && self.left(&old, &media_id, external_ids).await
+            && self.left(&old, media_id, external_ids).await
         {
-            self.store.move_hidden(principal, &old, &media_id).await?;
+            self.store.move_hidden(principal, &old, media_id).await?;
         }
         Ok(())
     }
@@ -1051,7 +1047,10 @@ impl Watch {
     /// their show's ids in common more often than their own. Every write
     /// of a state, a play or a hide keys by this, whichever path made it.
     /// A show the catalog cannot place now adds none.
-    pub async fn title_key(&self, found: &spoolframe_catalog::ItemWithChildren) -> Vec<String> {
+    pub async fn title_key(
+        &self,
+        found: &spoolframe_catalog::ItemWithChildren,
+    ) -> Vec<spoolframe_types::ExternalId> {
         let mut ids = found.external_ids.clone();
         if let Item::Episode(episode) = &found.item {
             match self.show_ids(&episode.show_id).await {
@@ -1071,7 +1070,10 @@ impl Watch {
     }
 
     /// Show `id`'s external ids, from the catalog at most once a while.
-    async fn show_ids(&self, id: &MediaId) -> Result<Vec<String>, CatalogError> {
+    async fn show_ids(
+        &self,
+        id: &MediaId,
+    ) -> Result<Vec<spoolframe_types::ExternalId>, CatalogError> {
         let fresh = |at: &Instant| self.since(*at) < SHOW_IDS_CACHE;
         if let Some((_, ids)) = self.show_ids.lock().get(id).filter(|(at, _)| fresh(at)) {
             return Ok(ids.clone());
@@ -1092,7 +1094,7 @@ impl Watch {
         &self,
         principal: Principal,
         item: &mut Item,
-        title: &[String],
+        title: &[spoolframe_types::ExternalId],
     ) -> Result<(), WatchError> {
         self.fill_titles(principal, &mut [(item, title)]).await
     }
@@ -1102,9 +1104,9 @@ impl Watch {
     pub async fn fill_titles(
         &self,
         principal: Principal,
-        items: &mut [(&mut Item, &[String])],
+        items: &mut [(&mut Item, &[ExternalId])],
     ) -> Result<(), WatchError> {
-        let mut ids: Vec<String> = items
+        let mut ids: Vec<ExternalId> = items
             .iter()
             .filter(|(item, _)| tracked(item.id()))
             .flat_map(|(_, title)| title.iter().cloned())
@@ -1113,24 +1115,24 @@ impl Watch {
         ids.dedup();
         let rows = self.store.title_rows_by_id(principal, &ids).await?;
         // Each item's keys: its title's copies', and its own.
-        let keys: Vec<Vec<String>> = items
+        let keys: Vec<Vec<MediaId>> = items
             .iter()
             .map(|(item, title)| {
                 if !tracked(item.id()) {
                     return Vec::new();
                 }
-                let mut keys: Vec<String> = rows
+                let mut keys: Vec<MediaId> = rows
                     .iter()
                     .filter(|(id, _)| title.contains(id))
                     .map(|(_, key)| key.clone())
                     .collect();
-                keys.push(item.id().to_string());
+                keys.push(item.id().clone());
                 keys.sort();
                 keys.dedup();
                 keys
             })
             .collect();
-        let mut every: Vec<String> = keys.iter().flatten().cloned().collect();
+        let mut every: Vec<MediaId> = keys.iter().flatten().cloned().collect();
         every.sort();
         every.dedup();
         let states = self.store.watch_states(principal, &every).await?;
@@ -1162,29 +1164,28 @@ impl Watch {
     /// paired server says of its items takes a state from this server's
     /// copy. A title's copies share their state by its key instead
     /// ([`Watch::fill_title`]).
-    async fn left(&self, key: &str, media_id: &str, external_ids: &[String]) -> bool {
-        let Ok(id) = key.parse::<MediaId>() else {
-            return false;
-        };
-        if media_id
-            .parse::<MediaId>()
-            .is_ok_and(|to| to.origin() != id.origin())
-        {
+    async fn left(
+        &self,
+        id: &MediaId,
+        media_id: &MediaId,
+        external_ids: &[spoolframe_types::ExternalId],
+    ) -> bool {
+        if media_id.origin() != id.origin() {
             return false;
         }
-        let pair = (key.to_owned(), media_id.to_owned());
+        let pair = (id.clone(), media_id.clone());
         let fresh = |at: &Instant| self.since(*at) < SAME_ITEM_CACHE;
         if self.copies.lock().get(&pair).is_some_and(fresh) {
             return false;
         }
-        let there = match self.catalog.external_ids(&id).await {
+        let there = match self.catalog.external_ids(id).await {
             // Matched by its show's ids, season and number only: an
             // episode looked at whole.
             Ok(there)
                 if id.kind() == MediaKind::Episode
                     && !there.iter().any(|id| external_ids.contains(id)) =>
             {
-                match self.catalog.item(&id).await {
+                match self.catalog.item(id).await {
                     Ok(found) => Ok(self.title_key(&found).await),
                     Err(e) => Err(e),
                 }
@@ -1204,8 +1205,8 @@ impl Watch {
             Err(CatalogError::NotServed(_)) => false,
             Err(e) => {
                 tracing::warn!(
-                    from = key,
-                    to = media_id,
+                    from = %id,
+                    to = %media_id,
                     error = %e,
                     "cannot tell whether watch state is to be re-linked; left where it is"
                 );
@@ -1221,14 +1222,14 @@ impl Watch {
         principal: Principal,
         items: &mut [&mut Item],
     ) -> Result<(), WatchError> {
-        let ids: Vec<String> = items
+        let ids: Vec<MediaId> = items
             .iter()
             .filter(|i| tracked(i.id()))
-            .map(|i| i.id().to_string())
+            .map(|i| i.id().clone())
             .collect();
         let states = self.store.watch_states(principal, &ids).await?;
         for item in items.iter_mut() {
-            let Some(row) = states.get(&item.id().to_string()) else {
+            let Some(row) = states.get(item.id()) else {
                 continue;
             };
             // Only a movie or an episode has a row: `ids` holds no other.
@@ -1249,17 +1250,17 @@ impl Watch {
         principal: Principal,
         items: &mut [&mut Item],
     ) -> Result<(), WatchError> {
-        let ids: Vec<String> = items
+        let ids: Vec<MediaId> = items
             .iter()
             .filter(|i| tracked(i.id()))
-            .map(|i| i.id().to_string())
+            .map(|i| i.id().clone())
             .collect();
         let states = self.store.watch_states(principal, &ids).await?;
         for item in items.iter_mut() {
             if !tracked(item.id()) {
                 continue;
             }
-            let at = states.get(&item.id().to_string()).map(|row| row.updated_at);
+            let at = states.get(item.id()).map(|row| row.updated_at);
             if let Some(playback) = playback_mut(item) {
                 playback.last_viewed_at =
                     at.map(spoolframe_types::serde_time::unix_seconds::from_wire);
@@ -1320,7 +1321,7 @@ impl Watch {
     /// server that is down is left out (logged as left out of `list`).
     async fn look_up(
         &self,
-        ids: impl IntoIterator<Item = String>,
+        ids: impl IntoIterator<Item = MediaId>,
         list: &'static str,
     ) -> Result<Vec<Item>, WatchError> {
         Ok(self.look_up_kept(ids, list, false).await?.0)
@@ -1331,14 +1332,11 @@ impl Watch {
     /// last had it, and named in the second list (P8-03).
     async fn look_up_kept(
         &self,
-        ids: impl IntoIterator<Item = String>,
+        ids: impl IntoIterator<Item = MediaId>,
         list: &'static str,
         federated: bool,
     ) -> Result<(Vec<Item>, Vec<MediaId>), WatchError> {
-        let ids: Vec<MediaId> = ids
-            .into_iter()
-            .filter_map(|id| id.parse::<MediaId>().ok())
-            .collect();
+        let ids: Vec<MediaId> = ids.into_iter().collect();
         // At one go: a Plex server's films and episodes in one request.
         let found = self.catalog.items_kept(&ids).await;
         let mut items = Vec::new();
@@ -1390,7 +1388,7 @@ impl Watch {
         let continuing = async {
             // As many more as are hidden, so the row stays full.
             let wanted = (ROW + hidden.len()) as u32;
-            let ids: Vec<String> = self
+            let ids: Vec<MediaId> = self
                 .store
                 .in_progress(principal, min, wanted, federated)
                 .await?
@@ -1420,14 +1418,14 @@ impl Watch {
         // for, but not one removed: its card is not there to hold the
         // show. Judged here, after the cache, so an episode just started,
         // or a card just removed, shows at once.
-        let shows: Vec<String> = next_up
+        let shows: Vec<MediaId> = next_up
             .iter()
             .filter_map(|item| match item {
-                Item::Episode(e) => Some(e.show_id.to_string()),
+                Item::Episode(e) => Some(e.show_id.clone()),
                 _ => None,
             })
             .collect();
-        let started: HashSet<String> = self
+        let started: HashSet<MediaId> = self
             .store
             .in_progress_in_shows(principal, min, &shows)
             .await?
@@ -1438,9 +1436,7 @@ impl Watch {
         // A removed Next up episode stays out until it is watched, which
         // moves Next up past it.
         next_up.retain(|item| match item {
-            Item::Episode(e) => {
-                !hidden.contains(&e.id.to_string()) && !started.contains(&e.show_id.to_string())
-            }
+            Item::Episode(e) => !hidden.contains(&e.id) && !started.contains(&e.show_id),
             _ => true,
         });
         let mut home = HomeScreen {
@@ -1544,9 +1540,7 @@ impl Watch {
             return Ok(after.into_iter().next());
         }
         let watched = self.watched_of(principal, &after).await?;
-        Ok(after
-            .into_iter()
-            .find(|e| !watched.contains(&e.id().to_string())))
+        Ok(after.into_iter().find(|e| !watched.contains(e.id())))
     }
 
     /// Where show `show`'s Continue goes for `principal`, as `ShowNext`
@@ -1558,15 +1552,15 @@ impl Watch {
         show: &MediaId,
     ) -> Result<Option<Item>, WatchError> {
         let run = show_run(self.catalog.episodes(show).await?, false);
-        let ids: Vec<String> = run.iter().map(|e| e.id().to_string()).collect();
+        let ids: Vec<MediaId> = run.iter().map(|e| e.id().clone()).collect();
         let states = self.store.watch_states(principal, &ids).await?;
         let rules = self.rules();
-        let started = |id: &String| {
+        let started = |id: &MediaId| {
             states
                 .get(id)
                 .is_some_and(|row| row.state(&rules).position.is_some())
         };
-        let watched = |id: &String| states.get(id).is_some_and(|row| row.watched);
+        let watched = |id: &MediaId| states.get(id).is_some_and(|row| row.watched);
         let at = ids
             .iter()
             .position(started)
@@ -1579,8 +1573,8 @@ impl Watch {
         &self,
         principal: Principal,
         items: &[Item],
-    ) -> Result<HashSet<String>, WatchError> {
-        let ids: Vec<String> = items.iter().map(|e| e.id().to_string()).collect();
+    ) -> Result<HashSet<MediaId>, WatchError> {
+        let ids: Vec<MediaId> = items.iter().map(|e| e.id().clone()).collect();
         let states = self.store.watch_states(principal, &ids).await?;
         Ok(states
             .into_iter()
@@ -1594,10 +1588,7 @@ impl Watch {
         principal: Principal,
         show: &MediaId,
     ) -> Result<Option<Item>, WatchError> {
-        let watched = self
-            .store
-            .watched_in_show(principal, &show.to_string())
-            .await?;
+        let watched = self.store.watched_in_show(principal, show).await?;
         if watched.is_empty() {
             // Only in progress: that episode is in Continue watching.
             return Ok(None);
@@ -1615,7 +1606,7 @@ impl Watch {
         let Some((_, latest)) = episodes
             .iter()
             .enumerate()
-            .filter_map(|(i, e)| watched.get(&e.id().to_string()).map(|at| (*at, i)))
+            .filter_map(|(i, e)| watched.get(e.id()).map(|at| (*at, i)))
             .max()
         else {
             return Ok(None);
@@ -1624,7 +1615,7 @@ impl Watch {
             return Ok(None);
         };
         // Started already: it is in Continue watching, never in both rows.
-        let id = next.id().to_string();
+        let id = next.id().clone();
         let started = self
             .store
             .watch_states(principal, std::slice::from_ref(&id))
@@ -1636,8 +1627,8 @@ impl Watch {
 }
 
 /// Whether `key` is a paired server's item's.
-fn remote(key: &str) -> bool {
-    key.starts_with("fed:")
+fn remote(key: &MediaId) -> bool {
+    key.namespace() == Namespace::Federated
 }
 
 /// The paired server `id` is from, if it is one's (P8-02): `None` for this

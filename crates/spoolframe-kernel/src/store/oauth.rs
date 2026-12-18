@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use spoolframe_types::Role;
 
+use super::ids::{OauthClientId, OauthGrantId};
 use super::users::{LocalUserId, role};
 use super::{Store, StoreError};
 
@@ -18,7 +19,7 @@ const DAY: i64 = 86_400;
 /// A client as it registered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientRecord {
-    pub id: String,
+    pub id: OauthClientId,
     pub name: String,
     pub redirect_uris: Vec<String>,
     pub created_at: i64,
@@ -27,7 +28,7 @@ pub struct ClientRecord {
 /// A consent to keep: the grant, and the code that goes back to the client.
 #[derive(Debug, Clone, Copy)]
 pub struct NewGrant<'a> {
-    pub client_id: &'a str,
+    pub client_id: &'a OauthClientId,
     pub user: LocalUserId,
     /// The hash of the web UI session's token the user consents in: the
     /// grant is kept only while it is live.
@@ -54,8 +55,8 @@ pub struct NewTokens<'a> {
 pub enum Redeemed {
     /// Unused and in time: spent now.
     Fresh {
-        grant_id: String,
-        client_id: String,
+        grant_id: OauthGrantId,
+        client_id: OauthClientId,
         redirect_uri: String,
         code_challenge: String,
         scopes: String,
@@ -80,7 +81,7 @@ pub enum Refreshed {
 /// Whose an access token is, read at each use.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OauthAccess {
-    pub grant_id: String,
+    pub grant_id: OauthGrantId,
     pub client_name: String,
     pub user: LocalUserId,
     /// The user's role now, not at consent.
@@ -92,7 +93,7 @@ pub struct OauthAccess {
 /// A grant as My profile › Connected apps lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrantRecord {
-    pub id: String,
+    pub id: OauthGrantId,
     pub user: LocalUserId,
     pub username: String,
     pub client_name: String,
@@ -118,7 +119,7 @@ macro_rules! grant_columns {
 }
 
 type GrantRow = (
-    String,
+    OauthGrantId,
     LocalUserId,
     String,
     String,
@@ -163,7 +164,7 @@ impl Store {
     }
 
     /// The grant `id`, if there is one.
-    pub async fn oauth_grant(&self, id: &str) -> Result<Option<GrantRecord>, StoreError> {
+    pub async fn oauth_grant(&self, id: &OauthGrantId) -> Result<Option<GrantRecord>, StoreError> {
         let row: Option<GrantRow> = sqlx::query_as(concat!(grant_columns!(), "WHERE g.id = ?2"))
             .bind(self.now().div_euclid(DAY))
             .bind(id)
@@ -175,7 +176,7 @@ impl Store {
     /// Keep a client that registered itself.
     pub async fn add_oauth_client(
         &self,
-        id: &str,
+        id: &OauthClientId,
         name: &str,
         redirect_uris: &[String],
     ) -> Result<(), StoreError> {
@@ -194,8 +195,11 @@ impl Store {
     }
 
     /// The client `id`, if it is registered.
-    pub async fn oauth_client(&self, id: &str) -> Result<Option<ClientRecord>, StoreError> {
-        let row: Option<(String, String, String, i64)> = sqlx::query_as(
+    pub async fn oauth_client(
+        &self,
+        id: &OauthClientId,
+    ) -> Result<Option<ClientRecord>, StoreError> {
+        let row: Option<(OauthClientId, String, String, i64)> = sqlx::query_as(
             "SELECT id, name, redirect_uris, created_at FROM oauth_clients WHERE id = ?1",
         )
         .bind(id)
@@ -218,8 +222,11 @@ impl Store {
     /// `None`, and nothing kept, when the session consenting is no longer
     /// live (revoked, expired, or one that may only change its password)
     /// or its user is disabled, checked in the same write.
-    pub async fn grant_oauth(&self, grant: NewGrant<'_>) -> Result<Option<String>, StoreError> {
-        let id = uuid::Uuid::now_v7().to_string();
+    pub async fn grant_oauth(
+        &self,
+        grant: NewGrant<'_>,
+    ) -> Result<Option<OauthGrantId>, StoreError> {
+        let id = OauthGrantId::from(uuid::Uuid::now_v7().to_string());
         let now = self.now();
         let mut tx = self.begin_write().await?;
         let live: Option<i64> = sqlx::query_scalar(
@@ -274,7 +281,15 @@ impl Store {
     pub async fn redeem_oauth_code(&self, code_hash: &str) -> Result<Redeemed, StoreError> {
         let now = self.now();
         let mut tx = self.begin_write().await?;
-        type Row = (String, Option<i64>, i64, String, String, String, String);
+        type Row = (
+            OauthGrantId,
+            Option<i64>,
+            i64,
+            OauthClientId,
+            String,
+            String,
+            String,
+        );
         let row: Option<Row> = sqlx::query_as(
             "SELECT c.grant_id, c.used_at, c.expires_at, g.client_id, c.redirect_uri, \
                     c.code_challenge, g.scopes \
@@ -318,7 +333,7 @@ impl Store {
     /// Keep a new pair of tokens for `grant_id`.
     pub async fn add_oauth_tokens(
         &self,
-        grant_id: &str,
+        grant_id: &OauthGrantId,
         tokens: NewTokens<'_>,
     ) -> Result<(), StoreError> {
         let mut tx = self.begin_write().await?;
@@ -333,12 +348,19 @@ impl Store {
     pub async fn refresh_oauth(
         &self,
         refresh_hash: &str,
-        client_id: &str,
+        client_id: &OauthClientId,
         tokens: NewTokens<'_>,
     ) -> Result<Refreshed, StoreError> {
         let now = self.now();
         let mut tx = self.begin_write().await?;
-        type Row = (String, Option<i64>, i64, String, String, Option<i64>);
+        type Row = (
+            OauthGrantId,
+            Option<i64>,
+            i64,
+            OauthClientId,
+            String,
+            Option<i64>,
+        );
         let row: Option<Row> = sqlx::query_as(
             "SELECT t.grant_id, t.used_at, t.expires_at, g.client_id, g.scopes, u.disabled_at \
              FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id \
@@ -351,7 +373,7 @@ impl Store {
         let Some((grant_id, used_at, expires_at, owner, scopes, disabled_at)) = row else {
             return Ok(Refreshed::Unknown);
         };
-        if owner != client_id {
+        if owner != *client_id {
             return Ok(Refreshed::Unknown);
         }
         if used_at.is_some() {
@@ -379,7 +401,7 @@ impl Store {
     /// in time, its grant kept, its user not disabled. Read on every call,
     /// so a revoke or a disable stops the next one.
     pub async fn oauth_access(&self, token_hash: &str) -> Result<Option<OauthAccess>, StoreError> {
-        let row: Option<(String, String, LocalUserId, String, String)> = sqlx::query_as(
+        let row: Option<(OauthGrantId, String, LocalUserId, String, String)> = sqlx::query_as(
             "SELECT g.id, c.name, g.user_id, u.role, g.scopes \
              FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id \
              JOIN oauth_clients c ON c.id = g.client_id JOIN users u ON u.id = g.user_id \
@@ -403,7 +425,7 @@ impl Store {
 
     /// Count a call made with `grant_id`'s tokens: its last call is now,
     /// and today's count, which starts over each UTC day, goes up by one.
-    pub async fn note_oauth_call(&self, grant_id: &str) -> Result<(), StoreError> {
+    pub async fn note_oauth_call(&self, grant_id: &OauthGrantId) -> Result<(), StoreError> {
         let now = self.now();
         sqlx::query(
             "UPDATE oauth_grants SET last_call_at = ?2, \
@@ -423,7 +445,7 @@ impl Store {
     /// last was; `None` for no such grant.
     pub async fn oauth_calls(
         &self,
-        grant_id: &str,
+        grant_id: &OauthGrantId,
     ) -> Result<Option<(u32, Option<i64>)>, StoreError> {
         let row: Option<(i64, Option<i64>)> = sqlx::query_as(
             "SELECT CASE WHEN calls_day = ?2 THEN calls_today ELSE 0 END, last_call_at \
@@ -438,7 +460,7 @@ impl Store {
 
     /// End the grant `grant_id`: its codes and tokens go with it. Whether
     /// there was one.
-    pub async fn revoke_oauth_grant(&self, grant_id: &str) -> Result<bool, StoreError> {
+    pub async fn revoke_oauth_grant(&self, grant_id: &OauthGrantId) -> Result<bool, StoreError> {
         Ok(sqlx::query("DELETE FROM oauth_grants WHERE id = ?1")
             .bind(grant_id)
             .execute(&self.pool)
@@ -477,7 +499,7 @@ impl Store {
 
 async fn insert_tokens(
     tx: &mut sqlx::SqliteConnection,
-    grant_id: &str,
+    grant_id: &OauthGrantId,
     tokens: NewTokens<'_>,
 ) -> Result<(), sqlx::Error> {
     for (hash, kind, expires_at) in [
@@ -561,7 +583,7 @@ mod tests {
         pool.close().await;
 
         let store = Store::open(dir.as_ref()).await.unwrap();
-        let kept: Vec<String> = store
+        let kept: Vec<OauthGrantId> = store
             .oauth_grants(None)
             .await
             .unwrap()

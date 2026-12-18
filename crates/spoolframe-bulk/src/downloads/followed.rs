@@ -115,7 +115,9 @@ pub async fn changes(
 fn to_wire(followed: &Followed) -> wire::Followed {
     match followed {
         Followed::Artist(id) => wire::Followed::Artist { id: id.clone() },
-        Followed::Playlist(id) => wire::Followed::Playlist { id: id.clone() },
+        Followed::Playlist(id) => wire::Followed::Playlist {
+            id: id.clone().into(),
+        },
         Followed::Liked => wire::Followed::Liked,
     }
 }

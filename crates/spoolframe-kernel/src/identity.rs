@@ -14,11 +14,22 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use iroh::SecretKey;
+use iroh::{EndpointId, KeyParsingError, SecretKey};
 use spoolframe_protocol::server_id::SERVER_ID_BYTES;
-use spoolframe_protocol::{InvalidServerId, ServerId};
+use spoolframe_protocol::{EndpointKey, InvalidServerId, ServerId};
 
 use crate::sealing::{Keyring, MasterKey};
+
+/// `id`'s key, as the wire and the store carry it.
+pub fn endpoint_key(id: &EndpointId) -> EndpointKey {
+    EndpointKey::from_bytes(*id.as_bytes())
+}
+
+/// The iroh id of `key`, to dial or to verify with: `Err` if its bytes
+/// are not a point on the curve, which an [`EndpointKey`] does not check.
+pub fn endpoint_id(key: &EndpointKey) -> Result<EndpointId, KeyParsingError> {
+    EndpointId::from_bytes(key.as_bytes())
+}
 
 /// The key file's name inside the state directory.
 pub const KEY_FILE: &str = "endpoint.key";
@@ -570,6 +581,20 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
+
+    /// A key goes to the wire's form and back; bytes that are not a
+    /// point on the curve do not make an iroh id.
+    #[test]
+    fn an_endpoint_key_is_the_iroh_id_s_bytes() {
+        let id = SecretKey::generate().public();
+        let key = endpoint_key(&id);
+        assert_eq!(key.to_string(), id.to_string());
+        assert_eq!(endpoint_id(&key).unwrap(), id);
+        // y = 2 has no x on the curve: 64 hex digits, and no key.
+        let mut off = [0u8; 32];
+        off[0] = 2;
+        assert!(endpoint_id(&EndpointKey::from_bytes(off)).is_err());
+    }
 
     /// A directory of the test's own, removed when dropped, and a state
     /// directory in it, not made yet.

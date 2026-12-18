@@ -123,7 +123,7 @@ pub enum Reply {
     Page(ItemPage),
     Item(Box<ItemWithChildren>),
     List(Vec<Item>),
-    Ids(Vec<String>),
+    Ids(Vec<spoolframe_types::ExternalId>),
 }
 
 impl Reply {
@@ -545,7 +545,7 @@ fn weigh(key: &Key, kept: &Kept) -> usize {
                 items(std::slice::from_ref(&item.item)) + items(&item.children) + 256
             }
             Reply::List(list) => items(list),
-            Reply::Ids(ids) => ids.iter().map(String::len).sum(),
+            Reply::Ids(ids) => ids.iter().map(|id| id.as_str().len()).sum(),
         },
     };
     let call = match call {
@@ -565,7 +565,7 @@ mod tests {
     use futures_util::FutureExt as _;
     use std::sync::atomic::AtomicUsize;
 
-    fn ids(reply: &Reply) -> Option<&Vec<String>> {
+    fn ids(reply: &Reply) -> Option<&Vec<spoolframe_types::ExternalId>> {
         match reply {
             Reply::Ids(ids) => Some(ids),
             _ => None,
@@ -595,17 +595,20 @@ mod tests {
         replies: &Replies,
         asked: &Arc<AtomicUsize>,
         answer: Result<&'static str, CatalogError>,
-    ) -> Result<Vec<String>, CatalogError> {
+    ) -> Result<Vec<spoolframe_types::ExternalId>, CatalogError> {
         let asked = asked.clone();
         replies
             .read(None, call(), &[], ids, Reply::Ids, move || async move {
                 asked.fetch_add(1, Ordering::SeqCst);
-                answer.map(|a| vec![a.to_owned()])
+                answer.map(|a| vec![a.into()])
             })
             .await
     }
 
-    async fn ask(replies: &Replies, asked: &Arc<AtomicUsize>) -> Result<Vec<String>, CatalogError> {
+    async fn ask(
+        replies: &Replies,
+        asked: &Arc<AtomicUsize>,
+    ) -> Result<Vec<spoolframe_types::ExternalId>, CatalogError> {
         ask_for(replies, asked, Ok("imdb://tt0078748")).await
     }
 
@@ -723,7 +726,7 @@ mod tests {
             replies.read(None, call(), &[], ids, Reply::Ids, move || async move {
                 asked.fetch_add(1, Ordering::SeqCst);
                 let _ = wait.await;
-                Ok(vec!["one".to_owned()])
+                Ok(vec!["one".into()])
             })
         };
         let mut first = Box::pin(read(wait.clone()));
@@ -735,7 +738,7 @@ mod tests {
         let (a, b) = tokio::join!(first, second);
         assert_eq!(
             (a.unwrap(), b.unwrap()),
-            (vec!["one".to_owned()], vec!["one".to_owned()])
+            (vec!["one".into()], vec!["one".into()])
         );
         assert_eq!(asked.load(Ordering::SeqCst), 1);
         // One read of the catalog, so one miss; the other joined it.
@@ -762,7 +765,7 @@ mod tests {
                     Reply::Ids,
                     move || async move {
                         asked.fetch_add(1, Ordering::SeqCst);
-                        Ok(vec![answer.to_owned()])
+                        Ok(vec![answer.into()])
                     },
                 )
                 .await
@@ -804,7 +807,7 @@ mod tests {
             Box::pin(
                 replies.read(None, call(), &[], ids, Reply::Ids, move || async move {
                     let _ = wait.await;
-                    Ok(vec!["old".to_owned()])
+                    Ok(vec!["old".into()])
                 }),
             );
         assert!((&mut old).now_or_never().is_none());
@@ -831,7 +834,7 @@ mod tests {
         let read = |served: Arc<Mutex<&'static str>>| {
             replies.read(None, call(), &[], ids, Reply::Ids, move || {
                 let catalog = *served.lock();
-                async move { Ok(vec![catalog.to_owned()]) }
+                async move { Ok(vec![catalog.into()]) }
             })
         };
         let ready = read(served.clone());
@@ -858,7 +861,7 @@ mod tests {
         let stale = replies
             .read(None, call(), &[], ids, Reply::Ids, move || async move {
                 let _ = wait.await;
-                Ok(vec!["never".to_owned()])
+                Ok(vec!["never".into()])
             })
             .await
             .unwrap();
@@ -902,12 +905,12 @@ mod tests {
         tags: &[Tag],
         asked: &Arc<AtomicUsize>,
         answer: &'static str,
-    ) -> Vec<String> {
+    ) -> Vec<spoolframe_types::ExternalId> {
         let asked = asked.clone();
         replies
             .read(None, call, tags, ids, Reply::Ids, move || async move {
                 asked.fetch_add(1, Ordering::SeqCst);
-                Ok(vec![answer.to_owned()])
+                Ok(vec![answer.into()])
             })
             .await
             .unwrap()
@@ -973,7 +976,7 @@ mod tests {
             Box::pin(
                 replies.read(None, call(), &tags, ids, Reply::Ids, move || async move {
                     let _ = wait.await;
-                    Ok(vec!["read before the edit".to_owned()])
+                    Ok(vec!["read before the edit".into()])
                 }),
             );
         assert!((&mut under_way).now_or_never().is_none());
@@ -1000,7 +1003,7 @@ mod tests {
             Box::pin(
                 replies.read(None, call(), &tags, ids, Reply::Ids, move || async move {
                     let _ = wait.await;
-                    Ok(vec!["read before the edit".to_owned()])
+                    Ok(vec!["read before the edit".into()])
                 }),
             );
         assert!((&mut under_way).now_or_never().is_none());

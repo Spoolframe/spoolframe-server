@@ -93,7 +93,7 @@ async fn listed(by: &TestClient, session: &SessionId, client: &TestClient) -> bo
     devices(by, session)
         .await
         .iter()
-        .any(|d| d.endpoint_id == id)
+        .any(|d| d.endpoint_id.to_string() == id)
 }
 
 /// Who `client`'s device opens without a password.
@@ -215,7 +215,10 @@ async fn a_deleted_device_leaves_the_list_and_is_signed_out() {
     };
     let id = tv.endpoint.id().to_string();
     let listed = devices(&tv, &again).await;
-    let it = listed.iter().find(|d| d.endpoint_id == id).unwrap();
+    let it = listed
+        .iter()
+        .find(|d| d.endpoint_id.to_string() == id)
+        .unwrap();
     assert!(!it.pin_required && !it.trusted, "{it:?}");
     server.stop().await;
 }
@@ -325,7 +328,10 @@ async fn another_user_s_rows_on_the_device_are_kept() {
     assert_eq!(trusted_names(&tv).await, ["bob"]);
     let id = tv.endpoint.id().to_string();
     let his = devices(&tv, &bob_on_tv).await;
-    let it = his.iter().find(|d| d.endpoint_id == id).unwrap();
+    let it = his
+        .iter()
+        .find(|d| d.endpoint_id.to_string() == id)
+        .unwrap();
     assert!(it.trusted && it.pin_required, "{it:?}");
     server.stop().await;
 }
@@ -461,4 +467,87 @@ mod web {
         ));
         server.stop().await;
     }
+}
+
+fn trust(device: &str, trusted: bool, auto_login: bool) -> Request {
+    Request::SetDeviceTrust {
+        device: Some(device.into()),
+        trusted,
+        auto_login,
+    }
+}
+
+/// Device text that names none of the user's devices as the store holds
+/// them (not a key, or a key in uppercase) gets the reply each request
+/// gave before the key was typed: the checks run in their old order, and
+/// only where the store looked the device up is it not found.
+#[tokio::test]
+async fn device_text_the_store_does_not_hold_gets_the_replies_it_got_before() {
+    let server = server("forget-unheld-text").await;
+    let (tv, _, laptop, on_laptop) = alice_on_a_tv_and_a_laptop(&server).await;
+    let upper = tv.endpoint.id().to_string().to_ascii_uppercase();
+    for text in ["bad", upper.as_str()] {
+        // Trusting another device is refused before anything else.
+        assert!(
+            matches!(
+                err(&laptop, &on_laptop, trust(text, true, false)).await,
+                Error::InvalidInput { .. }
+            ),
+            "{text}"
+        );
+        // The store refused auto-login without trust before it looked.
+        assert!(
+            matches!(
+                err(&laptop, &on_laptop, trust(text, false, true)).await,
+                Error::InvalidInput { .. }
+            ),
+            "{text}"
+        );
+        for request in [
+            trust(text, false, false),
+            Request::ForgetDevice {
+                device: text.into(),
+            },
+            Request::SetPinRequired {
+                device: Some(text.into()),
+                required: true,
+            },
+        ] {
+            assert!(
+                matches!(
+                    err(&laptop, &on_laptop, request.clone()).await,
+                    Error::NotFound { .. }
+                ),
+                "{text}: {request:?}"
+            );
+        }
+    }
+    assert!(listed(&laptop, &on_laptop, &tv).await);
+    assert_eq!(trusted_names(&tv).await, ["alice"]);
+
+    // Left signed in: the recent sign-in is asked for before the device
+    // is looked up, and trusting another device is still refused first.
+    age_sign_ins(&server).await;
+    for text in ["bad", upper.as_str()] {
+        for request in [
+            trust(text, false, false),
+            Request::ForgetDevice {
+                device: text.into(),
+            },
+        ] {
+            assert_eq!(
+                err(&laptop, &on_laptop, request.clone()).await,
+                Error::RecentSignInRequired,
+                "{text}: {request:?}"
+            );
+        }
+        assert!(
+            matches!(
+                err(&laptop, &on_laptop, trust(text, true, false)).await,
+                Error::InvalidInput { .. }
+            ),
+            "{text}"
+        );
+    }
+    server.stop().await;
 }

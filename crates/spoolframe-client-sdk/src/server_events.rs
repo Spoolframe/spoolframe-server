@@ -4,6 +4,7 @@
 //! [`Client::signed_out`] itself, and read an update from
 //! [`StateWatch::stopped`].
 
+use spoolframe_protocol::EndpointKey;
 use tokio::sync::watch;
 
 use crate::describe::UpdateNeeded;
@@ -98,7 +99,7 @@ fn event_of(state: ConnectionState, stopped: Option<SdkError>) -> ServerEvent {
 impl Client {
     /// Server `endpoint_id`'s connection state, sign-outs and a needed
     /// update, as one stream.
-    pub fn server_events(&self, endpoint_id: &str) -> Result<ServerEvents, SdkError> {
+    pub fn server_events(&self, endpoint_id: &EndpointKey) -> Result<ServerEvents, SdkError> {
         Ok(ServerEvents::new(self.state(endpoint_id)?.into_status()))
     }
 }
@@ -108,7 +109,11 @@ impl crate::Session {
     /// whether it is saved and heard on the LAN. `None` once forgotten
     /// and out of earshot.
     pub async fn server_entry(&self) -> Result<Option<crate::ServerEntry>, SdkError> {
-        self.client.server(&self.server()).await
+        self.client
+            .server(&crate::client::parse_server_key(
+                &self.server().to_string(),
+            )?)
+            .await
     }
 }
 

@@ -427,7 +427,7 @@ async fn devices_are_listed_and_set_from_elsewhere() {
     assert!(
         devices
             .iter()
-            .any(|d| d.endpoint_id == tv_id && !d.pin_required)
+            .any(|d| d.endpoint_id.to_string() == tv_id && !d.pin_required)
     );
     // From the desktop, for the TV, with its awkward keyboard.
     ok(
@@ -739,7 +739,7 @@ async fn a_user_without_a_password_proves_it_with_the_pin() {
             "alice",
             NewPasskey {
                 handle: "handle",
-                credential_id: "credential",
+                credential_id: &spoolframe_protocol::CredentialId::from("credential"),
                 name: "Key",
                 credential: "{}",
                 rp_id: "localhost",
@@ -750,14 +750,16 @@ async fn a_user_without_a_password_proves_it_with_the_pin() {
     let tv = server.client().await;
     tv.hello_with(None, Some(mkv_capabilities())).await;
     // As a passkey sign-in or a device approval would open it.
-    let token = SessionToken("alice-on-the-tv".into());
+    let token = SessionToken::from("alice-on-the-tv");
     server
         .store
         .create_session(
             &token.hash(),
             alice,
             &SessionBinding::Endpoint {
-                endpoint_id: tv.endpoint.id().to_string(),
+                endpoint_id: spoolframe_protocol::EndpointKey::from_bytes(
+                    *tv.endpoint.id().as_bytes(),
+                ),
                 device_name: None,
                 platform: Platform::Linux,
             },
@@ -766,7 +768,7 @@ async fn a_user_without_a_password_proves_it_with_the_pin() {
         )
         .await
         .unwrap();
-    let session = SessionId(token.0);
+    let session = SessionId::from(token.expose());
     ok(&tv, &session, set_pin(PIN, None)).await;
     for _ in 0..6 {
         assert_eq!(
@@ -821,7 +823,7 @@ async fn replaying_an_unlock_does_not_unlock_a_new_connection() {
 async fn an_old_unlocked_session_cannot_disable_pin_protection() {
     let (server, tv, session) = locked("pin-recent", ServerOptions::default()).await;
     ok(&tv, &session, Request::UnlockProfile { pin: PIN.into() }).await;
-    let hash = SessionToken(session.0.clone()).hash();
+    let hash = SessionToken::from(session.expose().to_owned()).hash();
     crate::app_passkeys::sql(
         &server,
         "UPDATE sessions SET authenticated_at = authenticated_at - 3600 WHERE token_hash = ?1",
@@ -865,7 +867,7 @@ async fn an_old_unlocked_session_cannot_disable_pin_protection() {
 #[tokio::test]
 async fn an_old_session_cannot_set_a_first_pin() {
     let (server, tv, session) = pin_server("pin-first-recent", ServerOptions::default()).await;
-    let hash = SessionToken(session.0.clone()).hash();
+    let hash = SessionToken::from(session.expose().to_owned()).hash();
     crate::app_passkeys::sql(
         &server,
         "UPDATE sessions SET authenticated_at = authenticated_at - 3600 WHERE token_hash = ?1",

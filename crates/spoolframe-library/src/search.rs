@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use spoolframe_catalog::{Catalog, CatalogError, Found, FoundGroup, SearchQuery};
 use spoolframe_protocol::search_rank::{Matched, Ranker};
 use spoolframe_protocol::{SearchRequest, SearchResults, TopResult};
-use spoolframe_types::{Item, MediaId, SearchKind};
+use spoolframe_types::{ExternalId, Item, MediaId, Provider, SearchKind};
 
 // The ranking rules, shared with the SDK's offline search.
 #[cfg(test)]
@@ -33,14 +33,13 @@ use spoolframe_types::SearchScope;
 /// (P8-05): TMDB, IMDb, TVDB, MusicBrainz and Plex's own guid. Any other
 /// (`local://`, an old agent's, a test's) names nothing outside its
 /// server, and a title with none of these is never merged.
-const MATCHED: [&str; 5] = ["tmdb://", "imdb://", "tvdb://", "mbid://", "plex://"];
-
 /// The ids of `title` ([`Found::titles`], the watch state's title key)
-/// that match its copies on other servers.
-pub fn matched(title: &[String]) -> Vec<String> {
+/// that match its copies on other servers: those of a provider this build
+/// names.
+pub fn matched(title: &[ExternalId]) -> Vec<ExternalId> {
     title
         .iter()
-        .filter(|id| MATCHED.iter().any(|scheme| id.starts_with(scheme)))
+        .filter(|id| id.provider() != Provider::Other)
         .cloned()
         .collect()
 }
@@ -52,7 +51,11 @@ pub trait Preferred: Send + Sync {
     /// Of `copies` of the title `title`, none of them this server's, the
     /// one the user plays the title from or played last; `None` when it
     /// is neither of them.
-    async fn preferred(&self, title: &[String], copies: &[MediaId]) -> Option<MediaId>;
+    async fn preferred(
+        &self,
+        title: &[spoolframe_types::ExternalId],
+        copies: &[MediaId],
+    ) -> Option<MediaId>;
 
     /// Whether `id`'s server is online: its copy plays now.
     fn online(&self, id: &MediaId) -> bool;
@@ -73,7 +76,7 @@ pub struct Searched {
     /// several servers, by its id, best first.
     pub copies: HashMap<MediaId, Vec<MediaId>>,
     /// The title of each item found ([`Found::titles`]), by its id.
-    pub titles: HashMap<MediaId, Vec<String>>,
+    pub titles: HashMap<MediaId, Vec<spoolframe_types::ExternalId>>,
 }
 
 /// Answer `request` from `catalog`. Counting the other scopes and finding
@@ -304,28 +307,26 @@ async fn found_in(
 /// copies, best first, by the shown one's id.
 async fn merged(
     items: Vec<Item>,
-    titles: &HashMap<MediaId, Vec<String>>,
+    titles: &HashMap<MediaId, Vec<spoolframe_types::ExternalId>>,
     preferred: &dyn Preferred,
 ) -> (Vec<Item>, HashMap<MediaId, Vec<MediaId>>) {
     struct Title {
-        ids: HashSet<String>,
+        ids: HashSet<ExternalId>,
         year: Option<u16>,
         copies: Vec<Item>,
     }
     let mut found: Vec<Title> = Vec::new();
     for item in items {
-        let ids: HashSet<String> = titles
+        let ids: HashSet<ExternalId> = titles
             .get(item.id())
             .map(|title| matched(title).into_iter().collect())
             .unwrap_or_default();
-        let server = item.id().origin().map(str::to_owned);
+        let server = item.id().origin();
         let year = year_of(&item);
         let fits = |t: &Title| {
             !ids.is_disjoint(&t.ids)
                 && same_year(t.year, year)
-                && t.copies
-                    .iter()
-                    .all(|c| c.id().origin() != server.as_deref())
+                && t.copies.iter().all(|c| c.id().origin() != server)
         };
         let same: Vec<usize> = (0..found.len()).filter(|&n| fits(&found[n])).collect();
         let Some((&first, rest)) = same.split_first() else {
@@ -373,7 +374,7 @@ async fn merged(
             let at = match all.iter().position(|c| c.id().origin().is_none()) {
                 Some(at) => at,
                 None => {
-                    let title: Vec<String> = ids.into_iter().collect();
+                    let title: Vec<spoolframe_types::ExternalId> = ids.into_iter().collect();
                     let ids: Vec<MediaId> = all.iter().map(|c| c.id().clone()).collect();
                     let chosen = preferred.preferred(&title, &ids).await;
                     chosen
@@ -1084,13 +1085,13 @@ mod tests {
 
     #[async_trait]
     impl Preferred for Prefers {
-        async fn preferred(&self, _: &[String], copies: &[MediaId]) -> Option<MediaId> {
+        async fn preferred(&self, _: &[ExternalId], copies: &[MediaId]) -> Option<MediaId> {
             self.copy.clone().filter(|c| copies.contains(c))
         }
 
         fn online(&self, id: &MediaId) -> bool {
             id.origin()
-                .is_none_or(|origin| !self.offline.contains(&origin))
+                .is_none_or(|origin| !self.offline.contains(&origin.as_str()))
         }
     }
 
@@ -1099,7 +1100,7 @@ mod tests {
 
     /// `item` as paired server `origin` shares it.
     fn on(origin: &str, item: Item) -> Item {
-        let id = MediaId::federated(origin, item.id()).unwrap();
+        let id = MediaId::federated(&origin.parse().unwrap(), item.id());
         match item {
             Item::Movie(m) => Item::Movie(Movie { id, ..m }),
             Item::Show(s) => Item::Show(Show { id, ..s }),
@@ -1108,11 +1109,11 @@ mod tests {
         }
     }
 
-    fn titled(items: &[(&Item, &[&str])]) -> HashMap<MediaId, Vec<String>> {
+    fn titled(items: &[(&Item, &[&str])]) -> HashMap<MediaId, Vec<spoolframe_types::ExternalId>> {
         items
             .iter()
             .map(|(item, ids)| {
-                let ids = ids.iter().map(|s| (*s).to_owned()).collect();
+                let ids = ids.iter().map(|s| ExternalId::from(*s)).collect();
                 (item.id().clone(), ids)
             })
             .collect()
@@ -1120,7 +1121,7 @@ mod tests {
 
     async fn merge(
         items: &[&Item],
-        titles: &HashMap<MediaId, Vec<String>>,
+        titles: &HashMap<MediaId, Vec<spoolframe_types::ExternalId>>,
         prefers: &Prefers,
     ) -> (Vec<String>, HashMap<MediaId, Vec<MediaId>>) {
         let items = items.iter().map(|i| (*i).clone()).collect();
@@ -1219,7 +1220,10 @@ mod tests {
         ) -> Result<spoolframe_catalog::ItemWithChildren, CatalogError> {
             unreachable!()
         }
-        async fn external_ids(&self, _: &MediaId) -> Result<Vec<String>, CatalogError> {
+        async fn external_ids(
+            &self,
+            _: &MediaId,
+        ) -> Result<Vec<spoolframe_types::ExternalId>, CatalogError> {
             unreachable!()
         }
         async fn search(&self, query: &SearchQuery) -> Result<Found, CatalogError> {
@@ -1410,7 +1414,7 @@ mod tests {
     /// TVDB, MusicBrainz and Plex's own.
     #[test]
     fn only_shared_agents_ids_are_matched() {
-        let title: Vec<String> = [
+        let title: Vec<spoolframe_types::ExternalId> = [
             "tmdb://1",
             "imdb://tt2",
             "tvdb://3",
@@ -1420,7 +1424,7 @@ mod tests {
             "test://7",
             "com.plexapp.agents.none://8",
         ]
-        .map(str::to_owned)
+        .map(ExternalId::from)
         .to_vec();
         assert_eq!(matched(&title), title[..5]);
     }

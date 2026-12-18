@@ -66,6 +66,68 @@
   `SpoolError` case.
 - Added, protocol: `RequestKind` and `Request::kind()`, behind the
   `unstable-request-kind` feature, which is outside semver.
+- **BREAKING, protocol-types, protocol and SDK (Rust source only):**
+  ids are types of their own, not `String`, `&str` or `[u8; 32]`.
+  `EndpointKey` is a server's or device's key; `ServerId`, `UserId`,
+  `PlaylistId`, `DownloadId`, `SubtitleDownloadId`, `InviteId`,
+  `CredentialId`, `DiagnosticsId`, `ExternalId` and `FederationToken`
+  name what they say. `SessionId` and `PlaybackHandle` keep their text
+  private (`expose()`, `as_str()`). The SDK re-exports `EndpointKey`,
+  `DownloadId`, `InviteId`, `PlaylistId`, `SessionId`,
+  `SubtitleDownloadId` and `UserId`. `parse_server_key` reads a server's
+  key as before; `Session::server()` returns an `EndpointKey`.
+  `share_libraries`, `set_server_row` and `set_play_from` take a
+  `ServerRef`, and `forget_device` and `set_pin_required` a `DeviceRef`:
+  an id, or text an app passed, sent as it is. `ServerId` lives in
+  `spoolframe-types`, re-exported at its old path; `MediaId::federated`
+  takes one, and `remote()`, `origin()` and FFI `mediaOrigin` return one.
+  `ExternalId::all` takes text only. `SdkError::ServerIdChanged.saved`
+  stays the text saved.
+- Kotlin and Swift see each id as a type alias of `String`
+  (`EndpointKey`, `ServerId`, `ExternalId`, ...), the same type. The wire
+  and the stores' columns and files are unchanged: each id is the text or
+  bytes it was. A key's text reads as iroh read it (lowercase hex, or
+  base32 in either case); a link's, a DNS record's and a phone's paired
+  server's read as hex in either case, as before.
+- **BREAKING, FFI:** `setDownloadProfile` throws `UnknownServer` for text
+  that is not a server key. `signInPaired` fails whole, `UnknownServer`,
+  on a server that is not a key, where that server alone failed;
+  `rememberLast` refuses one, where it kept the text. A record an app
+  builds itself (`ServerEntry`, `LocalDownload`) must carry a real key:
+  placeholder text fails before the call runs (in Swift, a crash at the
+  call), as a `MediaId` that is not one does. Records the SDK returns are
+  unaffected.
+- Changed, server and SDK, for text an older release took: replies, close
+  reasons and the order of checks are as they were. `SetDeviceTrust`,
+  `ForgetDevice`, `SetPinRequired` and the admin API's device calls
+  check the device last, where the store looked it up, and only a key's
+  lowercase hex names one; `SetPlayFrom` refuses a title with no ids
+  before its server; a paired server's hello is refused, and counted as
+  its connection's hello, after it decodes; the SDK checks a server's
+  hello revision, key and server id, as text, in that order. A device's
+  PIN or removal event names its key as the store has it.
+- Changed, SDK: a saved server whose key is not a key is left out of the
+  list; any other unreadable row fails the load, as before. A saved pinned
+  server id that is not one is kept, and the server under that key is
+  still refused (`ServerIdChanged`). A key pinned in base32 loads, and is
+  saved as hex. Values an app kept under a key's other spelling stay
+  under it (`profile_hash_as_spelled`). A server named twice to a paired
+  sign-in is signed in to once.
+- Changed, server: the stores and the catalog take `MediaId`,
+  `LibraryId`, `ServerId`, `ExternalId` and ids of their own (OAuth
+  clients and grants, optimized copies, tracks and requests, plays'
+  traces, Plex servers, subtitle files) in place of text; a play keeps its
+  `PlaySource`, an optimized request its scope, the subtitle log a user's
+  principal or a pair, a downloaded subtitle its origin. No row or column
+  changes. A row an older build wrote with text this one does not read is
+  left out of what it is read for, never failing the rest: a paired
+  server's cached library (a refresh drops it and says it was withdrawn),
+  a playlist entry, a download, an item to make previews or find a
+  season for; a kept token with such a column is refused as invalid. An
+  optimized request's scope of the wrong kind is refused before it is
+  written. A library id longer than an item's text is left out of a
+  pair's listing, not cut. A `fed:` id whose origin is not a server id
+  names no paired server.
 
 - Added, protocol (client-visible types): feature
   `spoolframe:save-position` (`Feature::SavePosition`, also a new case

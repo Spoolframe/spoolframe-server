@@ -14,10 +14,11 @@ use uuid::Uuid;
 
 use super::invites::{InviteKind, InviteState, take_use};
 use super::{Store, StoreError};
+use spoolframe_protocol::{EndpointKey, ServerId};
 
 /// Which pair row, of every pair this server ever made: a pair made again
 /// after an unpairing is a new row, and a new id.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PeerId(String);
 
 impl PeerId {
@@ -32,6 +33,43 @@ impl From<String> for PeerId {
     }
 }
 
+impl From<PeerId> for String {
+    fn from(id: PeerId) -> Self {
+        id.0
+    }
+}
+
+impl AsRef<str> for PeerId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl sqlx::Type<sqlx::Sqlite> for PeerId {
+    fn type_info() -> sqlx::sqlite::SqliteTypeInfo {
+        <String as sqlx::Type<sqlx::Sqlite>>::type_info()
+    }
+
+    fn compatible(ty: &sqlx::sqlite::SqliteTypeInfo) -> bool {
+        <String as sqlx::Type<sqlx::Sqlite>>::compatible(ty)
+    }
+}
+
+impl sqlx::Encode<'_, sqlx::Sqlite> for PeerId {
+    fn encode_by_ref(
+        &self,
+        buf: &mut sqlx::sqlite::SqliteArgumentsBuffer,
+    ) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
+        <&str as sqlx::Encode<sqlx::Sqlite>>::encode(self.0.as_str(), buf)
+    }
+}
+
+impl<'r> sqlx::Decode<'r, sqlx::Sqlite> for PeerId {
+    fn decode(value: sqlx::sqlite::SqliteValueRef<'r>) -> Result<Self, sqlx::error::BoxDynError> {
+        Ok(Self(<String as sqlx::Decode<sqlx::Sqlite>>::decode(value)?))
+    }
+}
+
 impl std::fmt::Display for PeerId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -41,11 +79,10 @@ impl std::fmt::Display for PeerId {
 /// A paired server, as this one keeps it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerRecord {
-    pub id: String,
-    /// Its `ServerId`, as written.
-    pub server_id: String,
-    /// Its `EndpointId`, hex: the key its connections prove.
-    pub endpoint_id: String,
+    pub id: PeerId,
+    pub server_id: ServerId,
+    /// The key its connections prove.
+    pub endpoint_id: EndpointKey,
     /// What it called itself when the pair was made.
     pub display_name: String,
     /// What this server's admin calls it instead; `None` for none.
@@ -61,18 +98,13 @@ pub struct PeerRecord {
     pub paired_by: String,
     /// The invite of this server's that made the pair; `None` where this
     /// server redeemed the other's.
-    pub invite_id: Option<String>,
+    pub invite_id: Option<spoolframe_protocol_types::InviteId>,
     /// Unix seconds.
     pub paired_at: i64,
     pub revoked_at: Option<i64>,
 }
 
 impl PeerRecord {
-    /// Its row's id, typed.
-    pub fn peer_id(&self) -> PeerId {
-        PeerId(self.id.clone())
-    }
-
     /// Not unpaired.
     pub fn live(&self) -> bool {
         self.revoked_at.is_none()
@@ -87,15 +119,14 @@ impl PeerRecord {
     /// Whether `key` is the key this pair is pinned to (C8-01): what a
     /// connection to or from it is kept on.
     pub fn pinned_to(&self, key: &iroh::EndpointId) -> bool {
-        self.endpoint_id == key.to_string()
+        self.endpoint_id == crate::identity::endpoint_key(key)
     }
 }
 
 /// A new key that said it is a paired server (P8-01's key rotation).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldKey {
-    /// Its `EndpointId`, hex.
-    pub endpoint_id: String,
+    pub endpoint_id: EndpointKey,
     /// When it first and last said so, Unix seconds. The last is written
     /// at most once per [`SEEN_EVERY`].
     pub first_seen: i64,
@@ -156,8 +187,8 @@ pub struct ExpectedKey {
 /// A pair to keep: everything but its id, who made it and when.
 #[derive(Debug, Clone, Copy)]
 pub struct NewPeer<'a> {
-    pub server_id: &'a str,
-    pub endpoint_id: &'a str,
+    pub server_id: &'a ServerId,
+    pub endpoint_id: &'a EndpointKey,
     pub display_name: &'a str,
     pub addrs: &'a [String],
     pub relays: &'a [String],
@@ -169,7 +200,7 @@ pub enum PeerError {
     #[error("that server is paired already")]
     AlreadyPaired,
     #[error("no paired server {0:?}")]
-    NoSuchPeer(String),
+    NoSuchPeer(PeerId),
     /// Confirming or rejecting a key that is not held for the pair: the
     /// held keys changed since the admin looked.
     #[error("that key is not held for that server: the held keys changed, look again")]
@@ -241,7 +272,7 @@ async fn insert_peer(
     conn: &mut sqlx::SqliteConnection,
     peer: NewPeer<'_>,
     paired_by: &str,
-    invite_id: Option<&str>,
+    invite_id: Option<&spoolframe_protocol_types::InviteId>,
     now: i64,
 ) -> Result<Option<PeerRecord>, sqlx::Error> {
     let taken: bool = sqlx::query_scalar(
@@ -277,7 +308,7 @@ async fn insert_peer(
 }
 
 /// Pair `id` expects no new key, on `conn`.
-async fn clear_expected(conn: &mut sqlx::SqliteConnection, id: &str) -> Result<(), sqlx::Error> {
+async fn clear_expected(conn: &mut sqlx::SqliteConnection, id: &PeerId) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE federation_peers \
          SET expected_fingerprint = NULL, expected_at = NULL, expected_by = NULL \
@@ -290,7 +321,7 @@ async fn clear_expected(conn: &mut sqlx::SqliteConnection, id: &str) -> Result<(
 }
 
 /// Whether pair `id` is live, on `conn`.
-async fn peer_is_live(conn: &mut sqlx::SqliteConnection, id: &str) -> Result<bool, sqlx::Error> {
+async fn peer_is_live(conn: &mut sqlx::SqliteConnection, id: &PeerId) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM federation_peers WHERE id = ?1 AND revoked_at IS NULL)",
     )
@@ -302,7 +333,7 @@ async fn peer_is_live(conn: &mut sqlx::SqliteConnection, id: &str) -> Result<boo
 /// Pair `id`, live or not, on `conn`.
 async fn fetch_peer(
     conn: &mut sqlx::SqliteConnection,
-    id: &str,
+    id: &PeerId,
 ) -> Result<Option<PeerRecord>, sqlx::Error> {
     let row = sqlx::query(concat!(
         "SELECT ",
@@ -319,8 +350,8 @@ async fn fetch_peer(
 /// to expect, in its time at `now`, on `conn` (M8-06).
 async fn is_expected(
     conn: &mut sqlx::SqliteConnection,
-    id: &str,
-    endpoint_id: &str,
+    id: &PeerId,
+    endpoint_id: &EndpointKey,
     now: i64,
 ) -> Result<bool, sqlx::Error> {
     let expected: Option<String> = sqlx::query_scalar(
@@ -332,9 +363,7 @@ async fn is_expected(
     .fetch_optional(conn)
     .await?
     .flatten();
-    Ok(expected.is_some_and(|expected| {
-        spoolframe_protocol::fingerprint::of_hex(endpoint_id).as_ref() == Some(&expected)
-    }))
+    Ok(expected.is_some_and(|expected| endpoint_id.fingerprint() == expected))
 }
 
 /// What saying hello again does for `endpoint_id`, a new key of pair
@@ -343,8 +372,8 @@ async fn is_expected(
 /// to move, or keys out of their time to forget.
 async fn hold_without_writing(
     conn: &mut sqlx::SqliteConnection,
-    id: &str,
-    endpoint_id: &str,
+    id: &PeerId,
+    endpoint_id: &EndpointKey,
     now: i64,
 ) -> Result<Option<KeyHold>, sqlx::Error> {
     if !peer_is_live(&mut *conn, id).await? {
@@ -407,15 +436,15 @@ impl Store {
     }
 
     /// Pair `id`, live or not.
-    pub async fn federation_peer(&self, id: &str) -> Result<Option<PeerRecord>, StoreError> {
+    pub async fn federation_peer(&self, id: &PeerId) -> Result<Option<PeerRecord>, StoreError> {
         let mut conn = self.pool.acquire().await?;
         Ok(fetch_peer(&mut conn, id).await?)
     }
 
-    /// The live pair whose key is `endpoint_id` (hex).
+    /// The live pair whose key is `endpoint_id`.
     pub async fn live_peer_by_endpoint(
         &self,
-        endpoint_id: &str,
+        endpoint_id: &EndpointKey,
     ) -> Result<Option<PeerRecord>, StoreError> {
         self.one_peer(
             concat!(
@@ -423,7 +452,7 @@ impl Store {
                 columns!(),
                 " FROM federation_peers WHERE endpoint_id = ?1 AND revoked_at IS NULL"
             ),
-            endpoint_id,
+            &endpoint_id.to_string(),
         )
         .await
     }
@@ -431,7 +460,7 @@ impl Store {
     /// The live pair whose server id is `server_id`.
     pub async fn live_peer_by_server_id(
         &self,
-        server_id: &str,
+        server_id: &ServerId,
     ) -> Result<Option<PeerRecord>, StoreError> {
         self.one_peer(
             concat!(
@@ -439,7 +468,7 @@ impl Store {
                 columns!(),
                 " FROM federation_peers WHERE server_id = ?1 AND revoked_at IS NULL"
             ),
-            server_id,
+            server_id.as_str(),
         )
         .await
     }
@@ -452,8 +481,8 @@ impl Store {
     pub async fn live_peer_by_invite(
         &self,
         capability_hash: &str,
-        endpoint_id: &str,
-        server_id: &str,
+        endpoint_id: &EndpointKey,
+        server_id: &ServerId,
     ) -> Result<Option<PeerRecord>, StoreError> {
         let row = sqlx::query(concat!(
             "SELECT ",
@@ -506,7 +535,15 @@ impl Store {
                 return Ok(PairRedeemed::Refused(refused));
             }
         };
-        match insert_peer(&mut tx, peer, &taken.created_by, Some(&taken.id), now).await? {
+        match insert_peer(
+            &mut tx,
+            peer,
+            &taken.created_by,
+            Some(&spoolframe_protocol::InviteId::from(taken.id)),
+            now,
+        )
+        .await?
+        {
             Some(record) => {
                 tx.commit().await?;
                 Ok(PairRedeemed::Paired(Box::new(record)))
@@ -537,14 +574,15 @@ impl Store {
 
     /// Unpair `id`: its row is revoked and kept. The row as it was, if it
     /// was live; `None` for one that was not, or no row.
-    pub async fn revoke_peer(&self, id: &str) -> Result<Option<PeerRecord>, StoreError> {
+    pub async fn revoke_peer(&self, id: &PeerId) -> Result<Option<PeerRecord>, StoreError> {
         self.revoke_peer_by(
             concat!(
                 "UPDATE federation_peers SET revoked_at = ?2 \
                  WHERE id = ?1 AND revoked_at IS NULL RETURNING ",
                 columns!()
             ),
-            &[id],
+            id,
+            None,
         )
         .await
     }
@@ -556,7 +594,7 @@ impl Store {
     pub async fn revoke_peer_if(
         &self,
         pair: &PeerId,
-        endpoint_id: &str,
+        endpoint_id: &EndpointKey,
     ) -> Result<Option<PeerRecord>, StoreError> {
         self.revoke_peer_by(
             concat!(
@@ -564,7 +602,8 @@ impl Store {
                  WHERE id = ?1 AND endpoint_id = ?2 AND revoked_at IS NULL RETURNING ",
                 columns!()
             ),
-            &[pair.as_str(), endpoint_id],
+            pair,
+            Some(endpoint_id),
         )
         .await
     }
@@ -576,16 +615,17 @@ impl Store {
     async fn revoke_peer_by(
         &self,
         query: &'static str,
-        values: &[&str],
+        pair: &PeerId,
+        endpoint_id: Option<&EndpointKey>,
     ) -> Result<Option<PeerRecord>, StoreError> {
         let now = self.now();
         let mut tx = self.begin_write().await?;
-        let row = values
-            .iter()
-            .fold(sqlx::query(query), |query, value| query.bind(*value))
-            .bind(now)
-            .fetch_optional(&mut *tx)
-            .await?;
+        let query = sqlx::query(query).bind(pair);
+        let query = match endpoint_id {
+            Some(endpoint_id) => query.bind(endpoint_id),
+            None => query,
+        };
+        let row = query.bind(now).fetch_optional(&mut *tx).await?;
         let peer = row.as_ref().map(record).transpose()?;
         if let Some(peer) = &peer {
             sqlx::query("DELETE FROM federation_peer_held_keys WHERE peer = ?1")
@@ -618,7 +658,11 @@ impl Store {
     /// forgotten first. Nothing is written unless something changes, and
     /// the write lock is taken only then: a key that keeps saying hello
     /// is answered from a read.
-    pub async fn hold_peer_key(&self, id: &str, endpoint_id: &str) -> Result<KeyHold, StoreError> {
+    pub async fn hold_peer_key(
+        &self,
+        id: &PeerId,
+        endpoint_id: &EndpointKey,
+    ) -> Result<KeyHold, StoreError> {
         let now = self.now();
         {
             let mut conn = self.pool.acquire().await?;
@@ -699,9 +743,9 @@ impl Store {
 
     /// The new keys kept for pair `id`, held and rejected, in their time:
     /// the first seen first.
-    pub async fn held_peer_keys(&self, id: &str) -> Result<Vec<HeldKey>, StoreError> {
+    pub async fn held_peer_keys(&self, id: &PeerId) -> Result<Vec<HeldKey>, StoreError> {
         let now = self.now();
-        let rows: Vec<(String, i64, i64, Option<i64>)> = sqlx::query_as(
+        let rows: Vec<(EndpointKey, i64, i64, Option<i64>)> = sqlx::query_as(
             "SELECT endpoint_id, first_seen, last_seen, rejected_at \
              FROM federation_peer_held_keys \
              WHERE peer = ?1 AND (rejected_at > ?2 OR (rejected_at IS NULL AND last_seen > ?3)) \
@@ -731,11 +775,11 @@ impl Store {
     async fn check_held(
         &self,
         conn: &mut sqlx::SqliteConnection,
-        id: &str,
-        endpoint_id: &str,
+        id: &PeerId,
+        endpoint_id: &EndpointKey,
     ) -> Result<(), PeerError> {
         if !peer_is_live(&mut *conn, id).await? {
-            return Err(PeerError::NoSuchPeer(id.to_owned()));
+            return Err(PeerError::NoSuchPeer(id.clone()));
         }
         let held: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM federation_peer_held_keys \
@@ -763,8 +807,8 @@ impl Store {
     /// [`PeerError::AlreadyPaired`] for one that is another live pair's.
     pub async fn confirm_peer_key(
         &self,
-        id: &str,
-        endpoint_id: &str,
+        id: &PeerId,
+        endpoint_id: &EndpointKey,
     ) -> Result<PeerRecord, PeerError> {
         let mut tx = self.begin_write().await?;
         self.check_held(&mut tx, id, endpoint_id).await?;
@@ -812,8 +856,8 @@ impl Store {
     /// [`Self::confirm_peer_key`].
     pub async fn reject_peer_key(
         &self,
-        id: &str,
-        endpoint_id: &str,
+        id: &PeerId,
+        endpoint_id: &EndpointKey,
     ) -> Result<PeerRecord, PeerError> {
         let mut tx = self.begin_write().await?;
         self.check_held(&mut tx, id, endpoint_id).await?;
@@ -833,7 +877,7 @@ impl Store {
         }
         let peer = fetch_peer(&mut tx, id)
             .await?
-            .ok_or_else(|| PeerError::NoSuchPeer(id.to_owned()))?;
+            .ok_or_else(|| PeerError::NoSuchPeer(id.clone()))?;
         tx.commit().await?;
         Ok(peer)
     }
@@ -847,7 +891,7 @@ impl Store {
     /// now.
     pub async fn expect_peer_key(
         &self,
-        id: &str,
+        id: &PeerId,
         fingerprint: Option<&str>,
         by: &str,
     ) -> Result<PeerRecord, PeerError> {
@@ -855,12 +899,10 @@ impl Store {
         let peer = fetch_peer(&mut tx, id)
             .await?
             .filter(PeerRecord::live)
-            .ok_or_else(|| PeerError::NoSuchPeer(id.to_owned()))?;
+            .ok_or_else(|| PeerError::NoSuchPeer(id.clone()))?;
         match fingerprint {
             Some(fingerprint) => {
-                if spoolframe_protocol::fingerprint::of_hex(&peer.endpoint_id).as_deref()
-                    == Some(fingerprint)
-                {
+                if peer.endpoint_id.fingerprint() == fingerprint {
                     return Err(PeerError::KeyIsPinned);
                 }
                 sqlx::query(
@@ -886,12 +928,12 @@ impl Store {
     /// is not live.
     pub async fn set_peer_alias(
         &self,
-        id: &str,
+        id: &PeerId,
         alias: Option<&str>,
     ) -> Result<PeerRecord, PeerError> {
         let mut tx = self.begin_write().await?;
         if !peer_is_live(&mut tx, id).await? {
-            return Err(PeerError::NoSuchPeer(id.to_owned()));
+            return Err(PeerError::NoSuchPeer(id.clone()));
         }
         sqlx::query("UPDATE federation_peers SET alias = ?2 WHERE id = ?1")
             .bind(id)
@@ -900,13 +942,13 @@ impl Store {
             .await?;
         let peer = fetch_peer(&mut tx, id).await?;
         tx.commit().await?;
-        peer.ok_or_else(|| PeerError::NoSuchPeer(id.to_owned()))
+        peer.ok_or_else(|| PeerError::NoSuchPeer(id.clone()))
     }
 
     /// Live pair `id` now calls itself `name`. Whether that changed what it
     /// was called here: a pair that kept its name, or is not live, is left
     /// as it was. An alias still wins over it in [`PeerRecord::name`].
-    pub async fn set_peer_display_name(&self, id: &str, name: &str) -> Result<bool, StoreError> {
+    pub async fn set_peer_display_name(&self, id: &PeerId, name: &str) -> Result<bool, StoreError> {
         let done = sqlx::query(
             "UPDATE federation_peers SET display_name = ?2 \
              WHERE id = ?1 AND revoked_at IS NULL AND display_name <> ?2",
@@ -921,10 +963,14 @@ impl Store {
     /// Show live pair `id`'s own Home row to this server's users, or not.
     /// The pair's row. [`PeerError::NoSuchPeer`] for a pair that is not
     /// live.
-    pub async fn set_peer_home_row(&self, id: &str, shown: bool) -> Result<PeerRecord, PeerError> {
+    pub async fn set_peer_home_row(
+        &self,
+        id: &PeerId,
+        shown: bool,
+    ) -> Result<PeerRecord, PeerError> {
         let mut tx = self.begin_write().await?;
         if !peer_is_live(&mut tx, id).await? {
-            return Err(PeerError::NoSuchPeer(id.to_owned()));
+            return Err(PeerError::NoSuchPeer(id.clone()));
         }
         sqlx::query("UPDATE federation_peers SET home_row = ?2 WHERE id = ?1")
             .bind(id)
@@ -933,11 +979,11 @@ impl Store {
             .await?;
         let peer = fetch_peer(&mut tx, id).await?;
         tx.commit().await?;
-        peer.ok_or_else(|| PeerError::NoSuchPeer(id.to_owned()))
+        peer.ok_or_else(|| PeerError::NoSuchPeer(id.clone()))
     }
 
     /// The new key live pair `id`'s admin said to expect, in its time.
-    pub async fn expected_peer_key(&self, id: &str) -> Result<Option<ExpectedKey>, StoreError> {
+    pub async fn expected_peer_key(&self, id: &PeerId) -> Result<Option<ExpectedKey>, StoreError> {
         let row: Option<(Option<String>, Option<i64>, Option<String>)> = sqlx::query_as(
             "SELECT expected_fingerprint, expected_at, expected_by FROM federation_peers \
              WHERE id = ?1 AND revoked_at IS NULL AND expected_at > ?2",
@@ -958,7 +1004,7 @@ impl Store {
 
     /// Pair `id` is connected now: its last seen moves to now, written
     /// at most once a minute.
-    pub async fn peer_seen(&self, id: &str) -> Result<(), StoreError> {
+    pub async fn peer_seen(&self, id: &PeerId) -> Result<(), StoreError> {
         sqlx::query(
             "UPDATE federation_peers SET last_seen = ?2 \
              WHERE id = ?1 AND (last_seen IS NULL OR last_seen <= ?2 - 60)",
@@ -973,7 +1019,7 @@ impl Store {
     /// Pair `id` is reached at `addrs` from now: for a test whose pair's
     /// new key answers elsewhere.
     #[cfg(any(test, feature = "test-support"))]
-    pub async fn set_peer_addrs(&self, id: &str, addrs: &[String]) -> Result<(), StoreError> {
+    pub async fn set_peer_addrs(&self, id: &PeerId, addrs: &[String]) -> Result<(), StoreError> {
         sqlx::query("UPDATE federation_peers SET addrs = ?2 WHERE id = ?1")
             .bind(id)
             .bind(serde_json::to_string(addrs).expect("strings serialize"))
@@ -984,7 +1030,7 @@ impl Store {
 
     /// The live pair whose key is `endpoint_id` said hello under another
     /// server id now, and was refused.
-    pub async fn peer_identity_refused(&self, endpoint_id: &str) -> Result<(), StoreError> {
+    pub async fn peer_identity_refused(&self, endpoint_id: &EndpointKey) -> Result<(), StoreError> {
         sqlx::query(
             "UPDATE federation_peers SET identity_refused_at = ?2 \
              WHERE endpoint_id = ?1 AND revoked_at IS NULL",
@@ -998,7 +1044,10 @@ impl Store {
 
     /// Pair `id`'s last seen connected and its last hello under another
     /// server id, Unix seconds: `None` for one never so.
-    pub async fn peer_presence(&self, id: &str) -> Result<(Option<i64>, Option<i64>), StoreError> {
+    pub async fn peer_presence(
+        &self,
+        id: &PeerId,
+    ) -> Result<(Option<i64>, Option<i64>), StoreError> {
         let row: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
             "SELECT last_seen, identity_refused_at FROM federation_peers WHERE id = ?1",
         )
@@ -1016,9 +1065,14 @@ mod tests {
     use super::*;
     use spoolframe_types::Role;
 
-    const SB_KEY: &str = "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b";
-    const SB_NEW_KEY: &str = "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c";
+    const SB_KEY: EndpointKey = EndpointKey::from_bytes([0x0b; 32]);
+    const SB_NEW_KEY: EndpointKey = EndpointKey::from_bytes([0x0c; 32]);
     const SB_ID: &str = "mzxw6ytbojtg633c";
+    static SB: std::sync::LazyLock<ServerId> = std::sync::LazyLock::new(|| sid(SB_ID));
+
+    fn sid(id: &str) -> ServerId {
+        id.parse().unwrap()
+    }
 
     fn addrs() -> Vec<String> {
         vec!["203.0.113.7:7420".to_owned()]
@@ -1026,8 +1080,8 @@ mod tests {
 
     fn sb<'a>(addrs: &'a [String]) -> NewPeer<'a> {
         NewPeer {
-            server_id: SB_ID,
-            endpoint_id: SB_KEY,
+            server_id: &SB,
+            endpoint_id: &SB_KEY,
             display_name: "Bob's server",
             addrs,
             relays: &[],
@@ -1063,7 +1117,7 @@ mod tests {
         assert_eq!(
             (
                 peer.server_id.as_str(),
-                peer.endpoint_id.as_str(),
+                peer.endpoint_id,
                 peer.paired_by.as_str()
             ),
             (SB_ID, SB_KEY, "alice")
@@ -1071,16 +1125,39 @@ mod tests {
         assert_eq!(peer.addrs, addrs);
         assert!(peer.live());
         let invite = &store.live_invites().await.unwrap()[0];
-        assert_eq!(peer.invite_id.as_deref(), Some(invite.id.as_str()));
+        assert_eq!(
+            peer.invite_id
+                .as_ref()
+                .map(spoolframe_protocol_types::InviteId::as_str),
+            Some(invite.id.as_str())
+        );
         assert_eq!(invite.uses_left, 1);
         assert_eq!(
-            store.live_peer_by_endpoint(SB_KEY).await.unwrap(),
+            store.live_peer_by_endpoint(&SB_KEY).await.unwrap(),
             Some((*peer).clone())
         );
         assert_eq!(
-            store.live_peer_by_server_id(SB_ID).await.unwrap(),
+            store.live_peer_by_server_id(&SB).await.unwrap(),
             Some(*peer)
         );
+    }
+
+    /// A pair's id is stored as the text it always was (a v7 UUID), and is
+    /// read back as a `PeerId` of that text, by the list and by the id.
+    #[tokio::test]
+    async fn a_pair_s_id_is_stored_as_its_text_and_read_back_typed() {
+        let store = with_invite("fed-peer-id", InviteKind::Federation, 1).await;
+        let PairRedeemed::Paired(peer) = store.pair_by_invite("h1", sb(&[])).await.unwrap() else {
+            panic!("not paired");
+        };
+        let stored: String = sqlx::query_scalar("SELECT id FROM federation_peers")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(peer.id.as_str(), stored);
+        assert!(uuid::Uuid::try_parse(&stored).is_ok());
+        let again = PeerId::from(stored);
+        assert_eq!(store.federation_peer(&again).await.unwrap(), Some(*peer));
     }
 
     /// A server paired already makes nothing, by key or by server id, and
@@ -1090,11 +1167,11 @@ mod tests {
         let store = with_invite("fed-pair-again", InviteKind::Federation, 3).await;
         store.pair_by_invite("h1", sb(&[])).await.unwrap();
         let same_key = NewPeer {
-            server_id: "aaaaaaaaaaaaaaaa",
+            server_id: &sid("aaaaaaaaaaaaaaaa"),
             ..sb(&[])
         };
         let same_id = NewPeer {
-            endpoint_id: SB_NEW_KEY,
+            endpoint_id: &SB_NEW_KEY,
             ..sb(&[])
         };
         for peer in [same_key, same_id] {
@@ -1144,9 +1221,9 @@ mod tests {
             store.peer_presence(&peer.id).await.unwrap().0,
             Some(first + 60)
         );
-        store.peer_identity_refused(SB_NEW_KEY).await.unwrap();
+        store.peer_identity_refused(&SB_NEW_KEY).await.unwrap();
         assert_eq!(store.peer_presence(&peer.id).await.unwrap().1, None);
-        store.peer_identity_refused(SB_KEY).await.unwrap();
+        store.peer_identity_refused(&SB_KEY).await.unwrap();
         assert_eq!(
             store.peer_presence(&peer.id).await.unwrap().1,
             Some(first + 60)
@@ -1163,7 +1240,7 @@ mod tests {
         let revoked = store.revoke_peer(&first.id).await.unwrap().unwrap();
         assert_eq!(revoked.revoked_at, Some(store.now()));
         assert_eq!(store.revoke_peer(&first.id).await.unwrap(), None);
-        assert_eq!(store.live_peer_by_endpoint(SB_KEY).await.unwrap(), None);
+        assert_eq!(store.live_peer_by_endpoint(&SB_KEY).await.unwrap(), None);
         let PairRedeemed::Paired(second) = store.pair_by_invite("h1", sb(&[])).await.unwrap()
         else {
             panic!("not paired again");
@@ -1192,13 +1269,19 @@ mod tests {
         ));
         assert_eq!(
             store
-                .revoke_peer_if(&peer.peer_id(), SB_KEY)
+                .revoke_peer_if(&peer.id, &SB_KEY)
                 .await
                 .unwrap()
                 .map(|p| p.id),
             Some(peer.id)
         );
-        assert!(store.live_peer_by_endpoint(SB_KEY).await.unwrap().is_none());
+        assert!(
+            store
+                .live_peer_by_endpoint(&SB_KEY)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// The invite that made a pair finds it again for the same endpoint and
@@ -1210,11 +1293,11 @@ mod tests {
         let PairRedeemed::Paired(first) = store.pair_by_invite("h1", sb(&[])).await.unwrap() else {
             panic!("not paired");
         };
-        let found = |hash: &'static str, key: &'static str, id: &'static str| {
+        let found = |hash: &'static str, key: EndpointKey, id: &'static str| {
             let store = &store;
             async move {
                 store
-                    .live_peer_by_invite(hash, key, id)
+                    .live_peer_by_invite(hash, &key, &sid(id))
                     .await
                     .unwrap()
                     .map(|p| p.id)
@@ -1241,22 +1324,16 @@ mod tests {
         store.revoke_peer(&first.id).await.unwrap().unwrap();
         let second = store.add_peer(sb(&[]), "bob").await.unwrap();
         assert_eq!(
-            store
-                .revoke_peer_if(&first.peer_id(), SB_KEY)
-                .await
-                .unwrap(),
+            store.revoke_peer_if(&first.id, &SB_KEY).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            store.revoke_peer_if(&second.id, &SB_NEW_KEY).await.unwrap(),
             None
         );
         assert_eq!(
             store
-                .revoke_peer_if(&second.peer_id(), SB_NEW_KEY)
-                .await
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            store
-                .live_peer_by_endpoint(SB_KEY)
+                .live_peer_by_endpoint(&SB_KEY)
                 .await
                 .unwrap()
                 .map(|p| p.id),
@@ -1264,13 +1341,13 @@ mod tests {
         );
     }
 
-    /// A key of its own for each `n`, hex.
-    fn key(n: u8) -> String {
-        format!("{n:02x}").repeat(32)
+    /// A key of its own for each `n`.
+    fn key(n: u8) -> EndpointKey {
+        EndpointKey::from_bytes([n; 32])
     }
 
-    fn held(keys: &[HeldKey]) -> Vec<&str> {
-        keys.iter().map(|k| k.endpoint_id.as_str()).collect()
+    fn held(keys: &[HeldKey]) -> Vec<EndpointKey> {
+        keys.iter().map(|k| k.endpoint_id).collect()
     }
 
     /// P8-01's key rotation: the admin confirms the key they saw, which
@@ -1290,17 +1367,14 @@ mod tests {
             store.hold_peer_key(&peer.id, &b).await.unwrap(),
             KeyHold::New
         );
-        assert_eq!(
-            held(&store.held_peer_keys(&peer.id).await.unwrap()),
-            [a.as_str(), b.as_str()]
-        );
+        assert_eq!(held(&store.held_peer_keys(&peer.id).await.unwrap()), [a, b]);
         let confirmed = store.confirm_peer_key(&peer.id, &a).await.unwrap();
         assert_eq!(
-            (confirmed.id.as_str(), confirmed.endpoint_id.as_str()),
-            (peer.id.as_str(), a.as_str())
+            (confirmed.id.as_str(), confirmed.endpoint_id),
+            (peer.id.as_str(), a)
         );
         assert!(store.held_peer_keys(&peer.id).await.unwrap().is_empty());
-        assert_eq!(store.live_peer_by_endpoint(SB_KEY).await.unwrap(), None);
+        assert_eq!(store.live_peer_by_endpoint(&SB_KEY).await.unwrap(), None);
         assert_eq!(store.live_peer_by_endpoint(&b).await.unwrap(), None);
         assert_eq!(
             store.live_peer_by_endpoint(&a).await.unwrap().map(|p| p.id),
@@ -1368,7 +1442,7 @@ mod tests {
     async fn with_the_held_keys_full_a_new_key_is_not_held() {
         let store = test_store("fed-key-full").await;
         let peer = store.add_peer(sb(&[]), "bob").await.unwrap();
-        let keys: Vec<String> = (1..=MAX_HELD_KEYS as u8).map(key).collect();
+        let keys: Vec<EndpointKey> = (1..=MAX_HELD_KEYS as u8).map(key).collect();
         for k in &keys {
             assert_eq!(
                 store.hold_peer_key(&peer.id, k).await.unwrap(),
@@ -1380,10 +1454,7 @@ mod tests {
             store.hold_peer_key(&peer.id, &late).await.unwrap(),
             KeyHold::Full
         );
-        assert_eq!(
-            held(&store.held_peer_keys(&peer.id).await.unwrap()),
-            keys.iter().map(String::as_str).collect::<Vec<_>>()
-        );
+        assert_eq!(held(&store.held_peer_keys(&peer.id).await.unwrap()), keys);
         // A key held already is still seen.
         assert_eq!(
             store.hold_peer_key(&peer.id, &keys[1]).await.unwrap(),
@@ -1397,7 +1468,7 @@ mod tests {
     async fn a_rejected_key_frees_its_place_at_once() {
         let store = test_store("fed-key-reject-frees").await;
         let peer = store.add_peer(sb(&[]), "bob").await.unwrap();
-        let strangers: Vec<String> = (1..=MAX_HELD_KEYS as u8).map(key).collect();
+        let strangers: Vec<EndpointKey> = (1..=MAX_HELD_KEYS as u8).map(key).collect();
         for k in &strangers {
             store.hold_peer_key(&peer.id, k).await.unwrap();
         }
@@ -1418,7 +1489,7 @@ mod tests {
 
     /// The fingerprint of the key `n` makes, as an admin would type it.
     fn print(n: u8) -> String {
-        spoolframe_protocol::fingerprint::of_hex(&key(n)).unwrap()
+        key(n).fingerprint()
     }
 
     /// M8-06: four keys a stranger had held for a pair keep out the one
@@ -1539,7 +1610,7 @@ mod tests {
     async fn the_pinned_key_and_an_unpaired_server_expect_nothing() {
         let store = test_store("fed-key-expected-refused").await;
         let peer = store.add_peer(sb(&[]), "bob").await.unwrap();
-        let pinned = spoolframe_protocol::fingerprint::of_hex(SB_KEY).unwrap();
+        let pinned = SB_KEY.fingerprint();
         assert!(matches!(
             store.expect_peer_key(&peer.id, Some(&pinned), "bob").await,
             Err(PeerError::KeyIsPinned)
@@ -1621,8 +1692,8 @@ mod tests {
         let other = store
             .add_peer(
                 NewPeer {
-                    server_id: "nfxgq4lpmvzhizlo",
-                    endpoint_id: SB_NEW_KEY,
+                    server_id: &sid("nfxgq4lpmvzhizlo"),
+                    endpoint_id: &SB_NEW_KEY,
                     display_name: "Carol's server",
                     addrs: &[],
                     relays: &[],
@@ -1710,19 +1781,19 @@ mod tests {
     async fn an_unpaired_server_s_key_is_neither_held_nor_confirmed() {
         let store = test_store("fed-key-unpaired").await;
         let peer = store.add_peer(sb(&[]), "bob").await.unwrap();
-        store.hold_peer_key(&peer.id, SB_NEW_KEY).await.unwrap();
+        store.hold_peer_key(&peer.id, &SB_NEW_KEY).await.unwrap();
         store.revoke_peer(&peer.id).await.unwrap();
         assert!(store.held_peer_keys(&peer.id).await.unwrap().is_empty());
         assert!(matches!(
-            store.confirm_peer_key(&peer.id, SB_NEW_KEY).await,
+            store.confirm_peer_key(&peer.id, &SB_NEW_KEY).await,
             Err(PeerError::NoSuchPeer(_))
         ));
         assert!(matches!(
-            store.reject_peer_key(&peer.id, SB_NEW_KEY).await,
+            store.reject_peer_key(&peer.id, &SB_NEW_KEY).await,
             Err(PeerError::NoSuchPeer(_))
         ));
         assert_eq!(
-            store.hold_peer_key(&peer.id, SB_NEW_KEY).await.unwrap(),
+            store.hold_peer_key(&peer.id, &SB_NEW_KEY).await.unwrap(),
             KeyHold::NoPeer
         );
         assert!(store.held_peer_keys(&peer.id).await.unwrap().is_empty());
@@ -1737,17 +1808,17 @@ mod tests {
         store
             .add_peer(
                 NewPeer {
-                    server_id: "aaaaaaaaaaaaaaaa",
-                    endpoint_id: SB_NEW_KEY,
+                    server_id: &sid("aaaaaaaaaaaaaaaa"),
+                    endpoint_id: &SB_NEW_KEY,
                     ..sb(&[])
                 },
                 "bob",
             )
             .await
             .unwrap();
-        store.hold_peer_key(&peer.id, SB_NEW_KEY).await.unwrap();
+        store.hold_peer_key(&peer.id, &SB_NEW_KEY).await.unwrap();
         assert!(matches!(
-            store.confirm_peer_key(&peer.id, SB_NEW_KEY).await,
+            store.confirm_peer_key(&peer.id, &SB_NEW_KEY).await,
             Err(PeerError::AlreadyPaired)
         ));
     }
@@ -1759,12 +1830,12 @@ mod tests {
         let store = with_invite("fed-race-two", InviteKind::Federation, 1).await;
         let (k1, k2) = (key(1), key(2));
         let first = NewPeer {
-            server_id: "aaaaaaaaaaaaaaaa",
+            server_id: &sid("aaaaaaaaaaaaaaaa"),
             endpoint_id: &k1,
             ..sb(&[])
         };
         let second = NewPeer {
-            server_id: "bbbbbbbbbbbbbbbb",
+            server_id: &sid("bbbbbbbbbbbbbbbb"),
             endpoint_id: &k2,
             ..sb(&[])
         };

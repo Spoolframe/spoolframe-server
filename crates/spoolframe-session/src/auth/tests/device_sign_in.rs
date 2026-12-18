@@ -48,7 +48,7 @@ impl Approvals {
             .sign_ins()
             .begin(Waiting {
                 address: None,
-                endpoint: "tv".into(),
+                endpoint: crate::test_keys::test_key("tv"),
                 device_name: Some("Living room TV".into()),
                 client_name: "test".into(),
                 platform: Platform::Tvos,
@@ -63,7 +63,11 @@ impl Approvals {
     /// does once her session is checked: claim it, then sign the device
     /// in. `None` if the code could not be claimed.
     async fn approve(&self, code: &str) -> Option<Approval> {
-        let claim = self.auth.sign_ins().claim(code, Some("phone")).ok()?;
+        let claim = self
+            .auth
+            .sign_ins()
+            .claim(code, Some(&crate::test_keys::test_key("phone")))
+            .ok()?;
         Some(
             self.auth
                 .approve_device(self.alice, &claim, false, None)
@@ -74,13 +78,20 @@ impl Approvals {
 
     /// What the device at `endpoint` waiting on `request` is told.
     async fn wait(&self, request: &str, endpoint: &str) -> Outcome {
-        self.auth.sign_ins().wait(request, endpoint, AWAIT).await
+        self.auth
+            .sign_ins()
+            .wait(request, &crate::test_keys::test_key(endpoint), AWAIT)
+            .await
     }
 
     /// The TV waiting on `request`, in the background.
     fn tv_awaits(&self, request: &str) -> tokio::task::JoinHandle<Outcome> {
         let (auth, request) = (self.auth.clone(), request.to_owned());
-        tokio::spawn(async move { auth.sign_ins().wait(&request, "tv", AWAIT).await })
+        tokio::spawn(async move {
+            auth.sign_ins()
+                .wait(&request, &crate::test_keys::test_key("tv"), AWAIT)
+                .await
+        })
     }
 
     /// Alice's sessions on the TV.
@@ -102,14 +113,19 @@ async fn a_code_is_used_once() {
     let started = a.tv_begins();
     assert_eq!(a.approve(&started.code).await, Some(Approval::SignedIn));
     assert_eq!(
-        a.auth.sign_ins().claim(&started.code, Some("phone")),
+        a.auth
+            .sign_ins()
+            .claim(&started.code, Some(&crate::test_keys::test_key("phone"))),
         Err(ClaimError::Unknown)
     );
     // The session is handed over once, and is the TV's.
     let Outcome::Approved(handover) = a.wait(&started.request, "tv").await else {
         panic!("not approved");
     };
-    let on_tv = a.auth.endpoint_session(&handover.token.0, "tv").await;
+    let on_tv = a
+        .auth
+        .endpoint_session(handover.token.expose(), &crate::test_keys::test_key("tv"))
+        .await;
     assert_eq!(on_tv.unwrap().unwrap().user, a.alice);
     assert_eq!(a.wait(&started.request, "tv").await, Outcome::Expired);
 }
@@ -238,7 +254,7 @@ async fn an_approval_dropped_part_way_still_hands_the_session_over() {
     let claim = a
         .auth
         .sign_ins()
-        .claim(&started.code, Some("phone"))
+        .claim(&started.code, Some(&crate::test_keys::test_key("phone")))
         .unwrap();
     // Polled once, then dropped, as a request whose connection closes. One
     // poll exactly: a zero timeout also polls the timer, which may still be

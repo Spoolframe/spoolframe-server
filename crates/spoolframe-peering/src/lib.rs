@@ -10,7 +10,9 @@
 // The modules below keep their `crate::` paths here, as they had in
 // spoolframe-server, so the modules moved unchanged.
 use spoolframe_bulk::{artwork, downloads};
-use spoolframe_kernel::{announce, connections, keyed_locks, meter, principal, store, wan};
+use spoolframe_kernel::{
+    announce, connections, identity, keyed_locks, meter, principal, store, wan,
+};
 #[cfg(any(test, feature = "test-support"))]
 use spoolframe_library::test_support;
 use spoolframe_library::{catalog, search, subtitle_downloads, watch};

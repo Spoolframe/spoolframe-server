@@ -30,11 +30,28 @@ async fn client() -> Client {
 async fn a_saved_connected_server_shows_its_dial_and_live_path() {
     let stub = Stub::start().await;
     let client = client().await;
-    client.add_address(&stub.id(), stub.addrs()).unwrap();
-    client.connect(&stub.id()).await.unwrap();
-    client.pin(&stub.id(), true).await.unwrap();
+    client
+        .add_address(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            stub.addrs(),
+        )
+        .unwrap();
+    client
+        .connect(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+        .await
+        .unwrap();
+    client
+        .pin(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
 
-    let reach = client.reachability(&stub.id()).await.unwrap();
+    let reach = client
+        .reachability(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+        .await
+        .unwrap();
     assert!(reach.saved);
     assert!(!reach.addrs.is_empty(), "{reach:?}");
     assert!(reach.relays_effective, "relays are on by default");
@@ -56,31 +73,63 @@ async fn the_device_s_relays_move_every_server_without_a_choice_at_once() {
     let (follows, chose) = (Stub::start().await, Stub::start().await);
     let client = client().await;
     for stub in [&follows, &chose] {
-        client.add_address(&stub.id(), stub.addrs()).unwrap();
-        client.connect(&stub.id()).await.unwrap();
-        client.pin(&stub.id(), true).await.unwrap();
+        client
+            .add_address(
+                &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+                stub.addrs(),
+            )
+            .unwrap();
+        client
+            .connect(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+            .await
+            .unwrap();
+        client
+            .pin(
+                &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+                true,
+            )
+            .await
+            .unwrap();
     }
     client
-        .set_server_relays(&chose.id(), Some(true))
+        .set_server_relays(
+            &spoolframe_client_sdk::parse_server_key(&chose.id()).unwrap(),
+            Some(true),
+        )
         .await
         .unwrap();
-    client.connect(&chose.id()).await.unwrap();
+    client
+        .connect(&spoolframe_client_sdk::parse_server_key(&chose.id()).unwrap())
+        .await
+        .unwrap();
     assert!(client.relays());
 
     client.set_relays(false).await.unwrap();
     assert!(!client.relays());
-    let reach = client.reachability(&follows.id()).await.unwrap();
+    let reach = client
+        .reachability(&spoolframe_client_sdk::parse_server_key(&follows.id()).unwrap())
+        .await
+        .unwrap();
     assert!(!reach.relays_effective);
     assert_eq!(reach.use_relays, None);
     assert!(reach.live.is_empty(), "closed: {:?}", reach.live);
-    let reach = client.reachability(&chose.id()).await.unwrap();
+    let reach = client
+        .reachability(&spoolframe_client_sdk::parse_server_key(&chose.id()).unwrap())
+        .await
+        .unwrap();
     assert!(reach.relays_effective);
     assert!(!reach.live.is_empty(), "kept open");
 
     client.set_relays(true).await.unwrap();
-    let reach = client.reachability(&follows.id()).await.unwrap();
+    let reach = client
+        .reachability(&spoolframe_client_sdk::parse_server_key(&follows.id()).unwrap())
+        .await
+        .unwrap();
     assert!(reach.relays_effective);
-    client.connect(&follows.id()).await.unwrap();
+    client
+        .connect(&spoolframe_client_sdk::parse_server_key(&follows.id()).unwrap())
+        .await
+        .unwrap();
     follows.stop().await;
     chose.stop().await;
 }
@@ -92,10 +141,21 @@ async fn a_refused_hello_is_a_refused_dial() {
     let stub = Stub::start().await;
     stub.refuse_hellos();
     let client = client().await;
-    client.add_address(&stub.id(), stub.addrs()).unwrap();
-    let error = client.connect(&stub.id()).await.unwrap_err();
+    client
+        .add_address(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            stub.addrs(),
+        )
+        .unwrap();
+    let error = client
+        .connect(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+        .await
+        .unwrap_err();
 
-    let reach = client.reachability(&stub.id()).await.unwrap();
+    let reach = client
+        .reachability(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+        .await
+        .unwrap();
     assert!(!reach.saved);
     assert_eq!(reach.hinted_addrs.len(), stub.addrs().len());
     let dial = reach.last_dial.expect("dialled");
@@ -114,10 +174,25 @@ async fn an_address_nothing_answers_at_is_a_timeout() {
     let (id, addrs) = (stub.id(), stub.addrs());
     stub.stop().await;
     let client = client().await;
-    client.add_address(&id, addrs.clone()).unwrap();
-    assert!(client.connect(&id).await.is_err());
+    client
+        .add_address(
+            &spoolframe_client_sdk::parse_server_key(&id).unwrap(),
+            addrs.clone(),
+        )
+        .unwrap();
+    assert!(
+        client
+            .connect(&spoolframe_client_sdk::parse_server_key(&id).unwrap())
+            .await
+            .is_err()
+    );
 
-    let dial = client.reachability(&id).await.unwrap().last_dial.unwrap();
+    let dial = client
+        .reachability(&spoolframe_client_sdk::parse_server_key(&id).unwrap())
+        .await
+        .unwrap()
+        .last_dial
+        .unwrap();
     assert_eq!(dial.stage, Some(DialStage::Timeout), "{dial:?}");
     for addr in &addrs {
         assert!(dial.dialled.contains(&addr.to_string()), "{dial:?}");
@@ -129,7 +204,9 @@ async fn a_server_nothing_is_known_of_is_unknown() {
     let client = client().await;
     let id = iroh::SecretKey::from_bytes(&[9; 32]).public().to_string();
     assert!(matches!(
-        client.reachability(&id).await,
+        client
+            .reachability(&spoolframe_client_sdk::parse_server_key(&id).unwrap())
+            .await,
         Err(SdkError::UnknownServer(_))
     ));
 }

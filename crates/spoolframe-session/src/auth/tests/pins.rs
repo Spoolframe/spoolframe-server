@@ -24,7 +24,7 @@ struct Pins {
 
 fn on(endpoint: &str) -> SessionBinding {
     SessionBinding::Endpoint {
-        endpoint_id: endpoint.into(),
+        endpoint_id: crate::test_keys::test_key(endpoint),
         device_name: None,
         platform: Platform::Linux,
     }
@@ -70,7 +70,7 @@ async fn pins(test: &str) -> Pins {
 impl Pins {
     async fn live_on(&self, token: &SessionToken, endpoint: &str) -> bool {
         self.auth
-            .endpoint_session(&token.0, endpoint)
+            .endpoint_session(token.expose(), &crate::test_keys::test_key(endpoint))
             .await
             .unwrap()
             .is_some()
@@ -85,7 +85,11 @@ async fn ten_wrong_current_pins_revoke_that_device_s_session() {
     let p = pins("proof-revoke").await;
     let mut wrong = 0;
     let last = loop {
-        match p.auth.check_pin(p.alice, "tv", "0000").await {
+        match p
+            .auth
+            .check_pin(p.alice, &crate::test_keys::test_key("tv"), "0000")
+            .await
+        {
             Err(UnlockError::RateLimited { .. }) => p.clock.advance(FAILURE_WINDOW),
             Err(UnlockError::Wrong) => wrong += 1,
             Err(e) => break e,
@@ -110,7 +114,10 @@ async fn a_pin_that_cannot_be_checked_never_counts_as_wrong() {
         .await
         .unwrap();
     for _ in 0..=MAX_WRONG_PINS {
-        let refused = p.auth.check_pin(p.alice, "tv", PIN).await;
+        let refused = p
+            .auth
+            .check_pin(p.alice, &crate::test_keys::test_key("tv"), PIN)
+            .await;
         assert!(
             matches!(refused, Err(UnlockError::Internal(_))),
             "{refused:?}"
@@ -138,7 +145,10 @@ async fn a_pin_hash_cut_short_never_counts_as_wrong() {
             .await
             .unwrap();
         for _ in 0..=MAX_WRONG_PINS {
-            let refused = p.auth.check_pin(p.alice, "tv", PIN).await;
+            let refused = p
+                .auth
+                .check_pin(p.alice, &crate::test_keys::test_key("tv"), PIN)
+                .await;
             assert!(
                 matches!(refused, Err(UnlockError::Internal(_))),
                 "{stored}: {refused:?}"

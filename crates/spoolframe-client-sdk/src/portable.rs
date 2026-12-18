@@ -22,6 +22,7 @@
 //! the same id; changing either step changes every id, and needs a new
 //! context string.
 
+use spoolframe_protocol::EndpointKey;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
@@ -247,7 +248,7 @@ pub struct GuestPairing {
 pub struct GuestServer {
     /// Its key, 64 hex digits: a saved server's
     /// [`crate::ServerEntry::endpoint_id`].
-    pub endpoint_id: String,
+    pub endpoint_id: EndpointKey,
     /// Its name, as saved or as it said in its Hello at the time.
     pub name: String,
 }
@@ -938,7 +939,7 @@ impl Portable {
     pub async fn prove(
         &self,
         id: PortableUserId,
-        server: &[u8; 32],
+        server: &spoolframe_protocol::EndpointKey,
         nonce: &[u8; 32],
     ) -> Result<(UserDeviceCredential, Signature), SdkError> {
         self.prove_at(id, server, nonce, unix_now()).await
@@ -947,7 +948,7 @@ impl Portable {
     async fn prove_at(
         &self,
         id: PortableUserId,
-        server: &[u8; 32],
+        server: &spoolframe_protocol::EndpointKey,
         nonce: &[u8; 32],
         now: i64,
     ) -> Result<(UserDeviceCredential, Signature), SdkError> {
@@ -977,7 +978,7 @@ impl Portable {
     pub async fn tie_proof(
         &self,
         id: PortableUserId,
-        server: &[u8; 32],
+        server: &spoolframe_protocol::EndpointKey,
         nonce: &[u8; 32],
         username: &str,
     ) -> Result<TieProof, SdkError> {
@@ -988,7 +989,7 @@ impl Portable {
     async fn tie_proof_at(
         &self,
         id: PortableUserId,
-        server: &[u8; 32],
+        server: &spoolframe_protocol::EndpointKey,
         nonce: &[u8; 32],
         username: &str,
         now: i64,
@@ -1701,7 +1702,17 @@ mod tests {
         let (id, _) = phone.create("Steve").await.unwrap();
         let now = unix_now();
         phone.own_credential_at(id, now).await.unwrap();
-        assert!(phone.prove_at(id, &[1; 32], &[2; 32], now).await.is_ok());
+        assert!(
+            phone
+                .prove_at(
+                    id,
+                    &spoolframe_protocol::EndpointKey::from_bytes([1; 32]),
+                    &[2; 32],
+                    now
+                )
+                .await
+                .is_ok()
+        );
         let issued = phone.issued(id).await.unwrap();
         let serial = keys::portable_serial(&id.to_string());
         let serial_before = storage.data(&serial).await.unwrap();
@@ -1709,7 +1720,12 @@ mod tests {
         phone.forget(id).await.unwrap();
         assert_eq!(
             phone
-                .prove_at(id, &[1; 32], &[2; 32], now)
+                .prove_at(
+                    id,
+                    &spoolframe_protocol::EndpointKey::from_bytes([1; 32]),
+                    &[2; 32],
+                    now
+                )
                 .await
                 .unwrap_err(),
             SdkError::UnknownIdentity(id.to_string())
@@ -1831,11 +1847,24 @@ mod tests {
             credential.expires_at - credential.issued_at,
             MAX_CREDENTIAL_VALIDITY
         );
-        let (sent, signature) = tv.prove_at(id, &SERVER, &NONCE, T).await.unwrap();
+        let (sent, signature) = tv
+            .prove_at(
+                id,
+                &spoolframe_protocol::EndpointKey::from_bytes(SERVER),
+                &NONCE,
+                T,
+            )
+            .await
+            .unwrap();
         assert_eq!(sent, credential);
         assert_eq!(sent.verify(T), Ok(()));
         assert_eq!(
-            spoolframe_protocol::portable::verify_device_proof(&sent, &SERVER, &NONCE, &signature),
+            spoolframe_protocol::portable::verify_device_proof(
+                &sent,
+                &spoolframe_protocol::EndpointKey::from_bytes(SERVER),
+                &NONCE,
+                &signature
+            ),
             Ok(())
         );
     }
@@ -1974,9 +2003,14 @@ mod tests {
         let (phone, id) = phone().await;
         let tv = device_of(&phone, id).await;
         assert_eq!(
-            tv.prove_at(id, &SERVER, &NONCE, T + MAX_CREDENTIAL_VALIDITY)
-                .await
-                .unwrap_err(),
+            tv.prove_at(
+                id,
+                &spoolframe_protocol::EndpointKey::from_bytes(SERVER),
+                &NONCE,
+                T + MAX_CREDENTIAL_VALIDITY
+            )
+            .await
+            .unwrap_err(),
             SdkError::Credential(CredentialError::Expired)
         );
     }
@@ -2038,7 +2072,14 @@ mod tests {
         assert_eq!(tv.identity_state(id).await.unwrap(), Some(second));
         // The newest state revokes this device's own key: it stops.
         assert_eq!(
-            tv.prove_at(id, &SERVER, &NONCE, T).await.unwrap_err(),
+            tv.prove_at(
+                id,
+                &spoolframe_protocol::EndpointKey::from_bytes(SERVER),
+                &NONCE,
+                T
+            )
+            .await
+            .unwrap_err(),
             SdkError::DeviceKeyRevoked
         );
     }
@@ -2211,12 +2252,26 @@ mod tests {
         // The old credential no longer proves; a new one for the new key
         // installs and does.
         assert_eq!(
-            tv.prove_at(id, &SERVER, &NONCE, T).await.unwrap_err(),
+            tv.prove_at(
+                id,
+                &spoolframe_protocol::EndpointKey::from_bytes(SERVER),
+                &NONCE,
+                T
+            )
+            .await
+            .unwrap_err(),
             SdkError::DeviceKeyRevoked
         );
         let renewed = phone.issue_credential_at(id, new, None, T).await.unwrap();
         tv.install_credential_at(renewed, T).await.unwrap();
-        tv.prove_at(id, &SERVER, &NONCE, T).await.unwrap();
+        tv.prove_at(
+            id,
+            &spoolframe_protocol::EndpointKey::from_bytes(SERVER),
+            &NONCE,
+            T,
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -2357,15 +2412,33 @@ mod tests {
     #[tokio::test]
     async fn the_phone_ties_with_its_root() {
         let (phone, id) = phone().await;
-        let message = tie_message(&SERVER, &NONCE, &id, "alice").unwrap();
+        let message = tie_message(
+            &spoolframe_protocol::EndpointKey::from_bytes(SERVER),
+            &NONCE,
+            &id,
+            "alice",
+        )
+        .unwrap();
         let proof = phone
-            .tie_proof_at(id, &SERVER, &NONCE, "alice", T)
+            .tie_proof_at(
+                id,
+                &spoolframe_protocol::EndpointKey::from_bytes(SERVER),
+                &NONCE,
+                "alice",
+                T,
+            )
             .await
             .unwrap();
         assert!(matches!(proof, TieProof::Root { .. }));
         assert_eq!(proof.verify(&id, &message, T), Ok(()));
         // Made for alice, it is no proof for bob.
-        let for_bob = tie_message(&SERVER, &NONCE, &id, "bob").unwrap();
+        let for_bob = tie_message(
+            &spoolframe_protocol::EndpointKey::from_bytes(SERVER),
+            &NONCE,
+            &id,
+            "bob",
+        )
+        .unwrap();
         assert!(proof.verify(&id, &for_bob, T).is_err());
     }
 
@@ -2373,9 +2446,21 @@ mod tests {
     async fn a_device_without_the_root_ties_with_its_credential() {
         let (phone, id) = phone().await;
         let tv = device_of(&phone, id).await;
-        let message = tie_message(&SERVER, &NONCE, &id, "alice").unwrap();
+        let message = tie_message(
+            &spoolframe_protocol::EndpointKey::from_bytes(SERVER),
+            &NONCE,
+            &id,
+            "alice",
+        )
+        .unwrap();
         let proof = tv
-            .tie_proof_at(id, &SERVER, &NONCE, "alice", T)
+            .tie_proof_at(
+                id,
+                &spoolframe_protocol::EndpointKey::from_bytes(SERVER),
+                &NONCE,
+                "alice",
+                T,
+            )
             .await
             .unwrap();
         match &proof {
@@ -2392,18 +2477,30 @@ mod tests {
         let (phone, id) = phone().await;
         let tv = device_of(&phone, id).await;
         assert_eq!(
-            tv.tie_proof_at(id, &SERVER, &NONCE, "alice", T + MAX_CREDENTIAL_VALIDITY)
-                .await
-                .unwrap_err(),
+            tv.tie_proof_at(
+                id,
+                &spoolframe_protocol::EndpointKey::from_bytes(SERVER),
+                &NONCE,
+                "alice",
+                T + MAX_CREDENTIAL_VALIDITY
+            )
+            .await
+            .unwrap_err(),
             SdkError::Credential(CredentialError::Expired)
         );
         let key = tv.device_key(id).await.unwrap();
         let state = phone.revoke_at(id, key, T).await.unwrap();
         tv.accept_state(state).await.unwrap();
         assert_eq!(
-            tv.tie_proof_at(id, &SERVER, &NONCE, "alice", T)
-                .await
-                .unwrap_err(),
+            tv.tie_proof_at(
+                id,
+                &spoolframe_protocol::EndpointKey::from_bytes(SERVER),
+                &NONCE,
+                "alice",
+                T
+            )
+            .await
+            .unwrap_err(),
             SdkError::DeviceKeyRevoked
         );
     }
@@ -2414,7 +2511,13 @@ mod tests {
         let (_, stranger) = portable();
         assert_eq!(
             stranger
-                .tie_proof_at(id, &SERVER, &NONCE, "alice", T)
+                .tie_proof_at(
+                    id,
+                    &spoolframe_protocol::EndpointKey::from_bytes(SERVER),
+                    &NONCE,
+                    "alice",
+                    T
+                )
                 .await
                 .unwrap_err(),
             SdkError::UnknownIdentity(id.to_string())

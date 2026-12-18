@@ -48,6 +48,7 @@ pub use downloads::{DownloadHold, RemoteDownloadRead, RemoteStatuses};
 pub use exposure::{PeerPage, PlayDay, Received, ServerRowError};
 pub use grants::ShareError;
 pub use limits::Limits;
+pub use media::RemoteItem;
 pub use proxy::{
     ORIGIN_STALL, ProxyError, ProxyStart, ProxyStarted, Relay, RelayedRead, RemotePlay, Stalling,
     error_kind,
@@ -75,8 +76,8 @@ use spoolframe_protocol::federation::{
 use spoolframe_protocol::invite::{InviteLinkKind, is_relay_url, parse_link};
 use spoolframe_protocol::invite_admin::InviteKind as LinkedKind;
 use spoolframe_protocol::{
-    Error as ProtocolError, Hello, InviteLookupOutcome, LookupInvite, Reply, Request, Response,
-    ServerId, close, fingerprint,
+    EndpointKey, Error as ProtocolError, Hello, InviteLookupOutcome, LookupInvite, Reply, Request,
+    Response, ServerId, close,
 };
 use spoolframe_types::Platform;
 
@@ -529,17 +530,17 @@ impl Federation {
             attached,
             code,
             server,
-            hex,
+            key,
             addr,
             addrs,
             relays,
         } = self.aim(link).await?;
-        let _pairing = self.pairing.pairing(&hex);
+        let _pairing = self.pairing.pairing(&key.to_string());
         let (dialed, info) = Dialed::connect(&attached.endpoint, addr, self.hello()).await?;
         let paired = async {
             let theirs = self.pairable(&info).await?;
             let mine = crate::invites::server_link(
-                attached.endpoint.id().to_string(),
+                crate::identity::endpoint_key(&attached.endpoint.id()),
                 self.name.get(),
                 Some(attached.told.clone()),
             )
@@ -564,8 +565,8 @@ impl Federation {
                 self.store()
                     .add_peer(
                         NewPeer {
-                            server_id: theirs.as_str(),
-                            endpoint_id: &hex,
+                            server_id: &theirs,
+                            endpoint_id: &key,
                             display_name: &server_name(info.name.clone()),
                             addrs: &addrs,
                             relays: &relays,
@@ -616,8 +617,8 @@ struct Aim<'a> {
     attached: &'a Attached,
     code: String,
     server: EndpointId,
-    /// `server`, hex, as a pair keeps it.
-    hex: String,
+    /// `server`, as a pair keeps it.
+    key: EndpointKey,
     addr: EndpointAddr,
     /// The addresses and relays kept of the link's.
     addrs: Vec<String>,
@@ -630,7 +631,7 @@ struct Aim<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairLookup {
     pub name: String,
-    pub server_id: String,
+    pub server_id: ServerId,
     pub fingerprint: String,
     /// The admin who made it, when they have a display name.
     pub inviter: Option<String>,
@@ -651,7 +652,8 @@ impl Federation {
             return Err(PairError::WrongKind);
         }
         let attached = self.attached.get().ok_or(PairError::Starting)?;
-        let server: EndpointId = invite.server.parse().map_err(|_| PairError::NotALink)?;
+        let server =
+            crate::identity::endpoint_id(&invite.server).map_err(|_| PairError::NotALink)?;
         if server == attached.endpoint.id() {
             return Err(PairError::Itself);
         }
@@ -669,7 +671,7 @@ impl Federation {
             attached,
             code,
             server,
-            hex: invite.server,
+            key: invite.server,
             addr: endpoint_addr(self.relay_hosts, server, dial_at.iter().copied(), &relays),
             addrs: dial_at.iter().map(ToString::to_string).collect(),
             relays,
@@ -695,7 +697,7 @@ impl Federation {
         }
         if self
             .store()
-            .live_peer_by_server_id(theirs.as_str())
+            .live_peer_by_server_id(&theirs)
             .await?
             .is_some()
         {
@@ -717,7 +719,7 @@ impl Federation {
         let Aim {
             attached,
             code,
-            hex,
+            key,
             addr,
             ..
         } = self.aim(link).await?;
@@ -737,10 +739,10 @@ impl Federation {
         let refused = |reason| PairError::Dial(DialError::Refused(reason));
         let found = |inviter, expires_at| PairLookup {
             name: server_name(info.name.clone()),
-            server_id: theirs.to_string(),
+            server_id: theirs.clone(),
             // The key this server dials, not what the other says of
             // itself: the admins compare it.
-            fingerprint: fingerprint::of_hex(&hex).unwrap_or_default(),
+            fingerprint: key.fingerprint(),
             inviter,
             expires_at,
         };
@@ -798,30 +800,39 @@ impl Federation {
     }
 
     /// Pair `id`, live or not.
-    pub async fn peer(&self, id: &str) -> Result<Option<PeerRecord>, StoreError> {
+    pub async fn peer(&self, id: &PeerId) -> Result<Option<PeerRecord>, StoreError> {
         self.store().federation_peer(id).await
     }
 
     /// The new keys kept for pair `id`, held and rejected.
-    pub async fn held_keys(&self, id: &str) -> Result<Vec<HeldKey>, StoreError> {
+    pub async fn held_keys(&self, id: &PeerId) -> Result<Vec<HeldKey>, StoreError> {
         self.store().held_peer_keys(id).await
     }
 
     /// The new key live pair `id`'s admin said to expect, in its time.
-    pub async fn expected_key(&self, id: &str) -> Result<Option<ExpectedKey>, StoreError> {
+    pub async fn expected_key(&self, id: &PeerId) -> Result<Option<ExpectedKey>, StoreError> {
         self.store().expected_peer_key(id).await
     }
 
     /// The live pair whose server id is `server_id`.
     pub async fn live_peer_by_server_id(
         &self,
-        server_id: &str,
+        server_id: &ServerId,
     ) -> Result<Option<PeerRecord>, StoreError> {
         self.store().live_peer_by_server_id(server_id).await
     }
 
-    /// Whether `endpoint_id` (hex) is a live pair's key.
-    pub async fn is_paired(&self, endpoint_id: &str) -> Result<bool, StoreError> {
+    /// The live pair whose server id is `text`, if it is one: `None` for
+    /// text that is not a server id, as no pair has it.
+    pub async fn live_peer_named(&self, text: &str) -> Result<Option<PeerRecord>, StoreError> {
+        match text.parse::<ServerId>() {
+            Ok(id) => self.live_peer_by_server_id(&id).await,
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Whether `endpoint_id` is a live pair's key.
+    pub async fn is_paired(&self, endpoint_id: &EndpointKey) -> Result<bool, StoreError> {
         Ok(self
             .store()
             .live_peer_by_endpoint(endpoint_id)
@@ -829,11 +840,9 @@ impl Federation {
             .is_some())
     }
 
-    /// Whether `endpoint_id` (hex) has a federation connection open now.
-    pub fn connected(&self, endpoint_id: &str) -> bool {
-        endpoint_id
-            .parse::<EndpointId>()
-            .is_ok_and(|endpoint| self.live.has(&endpoint))
+    /// Whether `endpoint_id` has a federation connection open now.
+    pub fn connected(&self, endpoint_id: &EndpointKey) -> bool {
+        crate::identity::endpoint_id(endpoint_id).is_ok_and(|endpoint| self.live.has(&endpoint))
     }
 
     /// Pair `peer` as it is now: the same row, while it is live.
@@ -846,14 +855,18 @@ impl Federation {
     }
 
     /// The live pair whose server id is `server_id`, if it is pinned to
-    /// `key` (hex) now (C8-01): what a connection to or from that key is
+    /// `key` now (C8-01): what a connection to or from that key is
     /// answered as, and kept on.
-    async fn pair_at(&self, server_id: &str, key: &str) -> Result<Option<PeerRecord>, StoreError> {
+    async fn pair_at(
+        &self,
+        server_id: &ServerId,
+        key: &EndpointKey,
+    ) -> Result<Option<PeerRecord>, StoreError> {
         Ok(self
             .store()
             .live_peer_by_server_id(server_id)
             .await?
-            .filter(|now| now.endpoint_id == key))
+            .filter(|now| now.endpoint_id == *key))
     }
 
     /// Whether pair `peer` is still live and pinned to the key it was read
@@ -879,10 +892,10 @@ impl Federation {
         self.note_identity_refused(&peer.endpoint_id).await;
     }
 
-    /// Keep that the pair pinned to `endpoint_hex` said it is another
+    /// Keep that the pair pinned to `endpoint_id` said it is another
     /// server (C8-06), for the Federation page, which says so with Unpair.
-    async fn note_identity_refused(&self, endpoint_hex: &str) {
-        if let Err(e) = self.store().peer_identity_refused(endpoint_hex).await {
+    async fn note_identity_refused(&self, endpoint_id: &EndpointKey) {
+        if let Err(e) = self.store().peer_identity_refused(endpoint_id).await {
             tracing::warn!(error = %e, "cannot keep that a paired server's id changed");
         }
     }
@@ -894,18 +907,18 @@ impl Federation {
         self.revoked.subscribe()
     }
 
-    /// `endpoint_id` (hex) is no pair's now: the relays are told.
-    fn revoke(&self, endpoint_id: &str) {
-        if let Ok(endpoint) = endpoint_id.parse::<EndpointId>() {
+    /// `endpoint_id` is no pair's now: the relays are told.
+    fn revoke(&self, endpoint_id: &EndpointKey) {
+        if let Ok(endpoint) = crate::identity::endpoint_id(endpoint_id) {
             // No relay connected is fine.
             let _ = self.revoked.send(endpoint);
         }
     }
 
-    /// Close every federation connection `endpoint_id` (hex) has, as
-    /// unpaired, for `reason`.
-    fn close_key(&self, endpoint_id: &str, reason: &'static str) {
-        if let Ok(endpoint) = endpoint_id.parse::<EndpointId>() {
+    /// Close every federation connection `endpoint_id` has, as unpaired,
+    /// for `reason`.
+    fn close_key(&self, endpoint_id: &EndpointKey, reason: &'static str) {
+        if let Ok(endpoint) = crate::identity::endpoint_id(endpoint_id) {
             self.live.close(&endpoint, close::UNPAIRED, reason);
         }
     }
@@ -933,8 +946,8 @@ impl Federation {
     /// (P8-03), clean up after it ([`Federation::pair_ended`]), close the
     /// other's connections, and tell it, best effort, so it revokes its
     /// own. The row as it was; `None` for no live pair.
-    #[tracing::instrument(name = "federation unpair", skip_all, fields(peer.id = id))]
-    pub async fn unpair(&self, id: &str, by: &str) -> Result<Option<PeerRecord>, StoreError> {
+    #[tracing::instrument(name = "federation unpair", skip_all, fields(peer.id = %id))]
+    pub async fn unpair(&self, id: &PeerId, by: &str) -> Result<Option<PeerRecord>, StoreError> {
         let Some(peer) = self.store().revoke_peer(id).await? else {
             return Ok(None);
         };
@@ -961,18 +974,18 @@ impl Federation {
     /// the replica's and its users' plays' (C8-01), the replica dialling
     /// the new key at once; and its friend tier on the relays. A device's
     /// own tokens and sessions are not the key's, and stay.
-    #[tracing::instrument(name = "federation key confirm", skip_all, fields(peer.id = id))]
+    #[tracing::instrument(name = "federation key confirm", skip_all, fields(peer.id = %id))]
     pub async fn confirm_key(
         &self,
-        id: &str,
-        endpoint_id: &str,
+        id: &PeerId,
+        endpoint_id: &EndpointKey,
         by: &str,
     ) -> Result<PeerRecord, PeerError> {
         let old = self
             .store()
             .federation_peer(id)
             .await?
-            .ok_or_else(|| PeerError::NoSuchPeer(id.to_owned()))?;
+            .ok_or_else(|| PeerError::NoSuchPeer(id.clone()))?;
         let others = self.store().held_peer_keys(id).await?;
         let peer = self.store().confirm_peer_key(id, endpoint_id).await?;
         tracing::info!(
@@ -983,10 +996,10 @@ impl Federation {
             by,
             "a paired server's new key confirmed"
         );
-        let gone = std::iter::once(old.endpoint_id.as_str()).chain(
+        let gone = std::iter::once(&old.endpoint_id).chain(
             others
                 .iter()
-                .map(|k| k.endpoint_id.as_str())
+                .map(|k| &k.endpoint_id)
                 .filter(|k| *k != endpoint_id),
         );
         for key in gone {
@@ -1011,11 +1024,11 @@ impl Federation {
 
     /// Reject `endpoint_id`, a key held for pair `id`: its connections
     /// are closed, and it is refused, not held again, for a day.
-    #[tracing::instrument(name = "federation key reject", skip_all, fields(peer.id = id))]
+    #[tracing::instrument(name = "federation key reject", skip_all, fields(peer.id = %id))]
     pub async fn reject_key(
         &self,
-        id: &str,
-        endpoint_id: &str,
+        id: &PeerId,
+        endpoint_id: &EndpointKey,
         by: &str,
     ) -> Result<PeerRecord, PeerError> {
         let peer = self.store().reject_peer_key(id, endpoint_id).await?;
@@ -1035,7 +1048,7 @@ impl Federation {
     /// [`crate::store::Store::expect_peer_key`].
     pub async fn expect_key(
         &self,
-        id: &str,
+        id: &PeerId,
         fingerprint: Option<&str>,
         by: &str,
     ) -> Result<PeerRecord, PeerError> {
@@ -1063,7 +1076,7 @@ impl Federation {
     /// clients from now.
     pub async fn rename(
         &self,
-        id: &str,
+        id: &PeerId,
         alias: Option<&str>,
         by: &str,
     ) -> Result<PeerRecord, PeerError> {
@@ -1083,7 +1096,7 @@ impl Federation {
     /// by admin `by`.
     pub async fn show_home_row(
         &self,
-        id: &str,
+        id: &PeerId,
         shown: bool,
         by: &str,
     ) -> Result<PeerRecord, PeerError> {
@@ -1119,6 +1132,7 @@ impl Telling {
     async fn unpaired(self, addr: EndpointAddr) {
         let peer = addr.id;
         let hex = peer.to_string();
+        let key = crate::identity::endpoint_key(&peer);
         let Some(telling) = self.pairing.telling(&hex) else {
             tracing::info!(
                 peer = %peer.fmt_short(),
@@ -1126,7 +1140,7 @@ impl Telling {
             );
             return;
         };
-        match self.store.live_peer_by_endpoint(&hex).await {
+        match self.store.live_peer_by_endpoint(&key).await {
             Ok(None) => {}
             Ok(Some(_)) => {
                 tracing::info!(
@@ -1198,7 +1212,7 @@ fn endpoint_addr(
 /// `relays` hints, as [`endpoint_addr`] takes them; `None` for a key that
 /// does not read.
 fn peer_addr(hosts: RelayHosts, peer: &PeerRecord) -> Option<EndpointAddr> {
-    let id = peer.endpoint_id.parse::<EndpointId>().ok()?;
+    let id = crate::identity::endpoint_id(&peer.endpoint_id).ok()?;
     Some(endpoint_addr(hosts, id, parsed(&peer.addrs), &peer.relays))
 }
 
@@ -1219,9 +1233,9 @@ fn dialable(addr: SocketAddr) -> bool {
 
 /// Forget `key`'s connection in `open` if it is still `closing` (by
 /// pointer): a newer one kept since stays. The caller closes `closing`.
-fn forget_kept<V, C>(
-    open: &mut std::collections::HashMap<String, V>,
-    key: &str,
+fn forget_kept<K: std::hash::Hash + Eq, V, C>(
+    open: &mut std::collections::HashMap<K, V>,
+    key: &K,
     closing: &Arc<C>,
     kept: impl FnOnce(&V) -> &Arc<C>,
 ) {
@@ -1341,9 +1355,9 @@ impl Peers for Federation {
     async fn known(&self, endpoint: EndpointId) -> Result<Option<ServerId>, StoreError> {
         let known = self
             .store()
-            .live_peer_by_endpoint(&endpoint.to_string())
+            .live_peer_by_endpoint(&crate::identity::endpoint_key(&endpoint))
             .await?
-            .and_then(|p| ServerId::parse(&p.server_id).ok());
+            .map(|p| p.server_id);
         #[cfg(test)]
         self.holds.knowing.here().await;
         Ok(known)
@@ -1366,7 +1380,7 @@ impl Peers for Federation {
         let greeted = match self.standing(endpoint, known, server_id).await {
             Ok(Greeted::Paired(peer)) => {
                 self.hello_named(&peer, name).await;
-                Ok(Greeted::Paired(peer.peer_id()))
+                Ok(Greeted::Paired(peer.id.clone()))
             }
             Ok(Greeted::KeyHeld) => Ok(Greeted::KeyHeld),
             Ok(Greeted::Stranger) => Ok(Greeted::Stranger),
@@ -1410,7 +1424,7 @@ impl Peers for Federation {
     ) -> Result<UnpairedHere, StoreError> {
         let Some(peer) = self
             .store()
-            .revoke_peer_if(pair, &endpoint.to_string())
+            .revoke_peer_if(pair, &crate::identity::endpoint_key(&endpoint))
             .await?
         else {
             return Ok(UnpairedHere::NoLivePair);
@@ -1445,20 +1459,20 @@ impl Federation {
         server_id: &ServerId,
     ) -> Result<Greeted<PeerRecord>, HelloFailed<StoreError>> {
         let store = self.store();
-        let hex = endpoint.to_string();
+        let key = crate::identity::endpoint_key(&endpoint);
         if let Some(pinned) = known {
             if pinned != server_id {
-                self.note_identity_refused(&hex).await;
+                self.note_identity_refused(&key).await;
                 return Err(PairingRefused::ServerIdChanged.into());
             }
             // The row greeted, read now: the pair this connection's
             // unpairing revokes, and no pair made again after it.
             return match store
-                .live_peer_by_endpoint(&hex)
+                .live_peer_by_endpoint(&key)
                 .await
                 .map_err(HelloFailed::Lookup)?
             {
-                Some(peer) if peer.server_id == server_id.as_str() => Ok(Greeted::Paired(peer)),
+                Some(peer) if peer.server_id == *server_id => Ok(Greeted::Paired(peer)),
                 // Paired again since it connected, under another id.
                 Some(_) => Err(PairingRefused::ServerIdChanged.into()),
                 // Unpaired since it connected.
@@ -1466,7 +1480,7 @@ impl Federation {
             };
         }
         let Some(paired) = store
-            .live_peer_by_server_id(server_id.as_str())
+            .live_peer_by_server_id(server_id)
             .await
             .map_err(HelloFailed::Lookup)?
         else {
@@ -1476,7 +1490,7 @@ impl Federation {
         // made by the thousand share.
         self.auth.stranger_attempt().map_err(rate_limited)?;
         let held = store
-            .hold_peer_key(&paired.id, &hex)
+            .hold_peer_key(&paired.id, &key)
             .await
             .map_err(HelloFailed::Lookup)?;
         match held {
@@ -1506,12 +1520,12 @@ impl Federation {
         }
     }
 
-    /// What redeeming `redeem` from `hex` is when `hex` is a live pair's
-    /// key: the pair, for the invite that made it, else `AlreadyPaired`.
+    /// What redeeming `redeem` from `key` is when `key` is a live pair's:
+    /// the pair, for the invite that made it, else `AlreadyPaired`.
     /// `None` for a key with no live pair.
     async fn paired_by(
         &self,
-        hex: &str,
+        key: &EndpointKey,
         server_id: &ServerId,
         redeem: &RedeemPairing,
     ) -> Result<Option<PeerId>, PairingRefused> {
@@ -1519,7 +1533,7 @@ impl Federation {
         let failed = |e| refusal(RedeemError::Store(e));
         if let Some(code) = crate::invites::InviteCode::parse(&redeem.code)
             && let Some(peer) = store
-                .live_peer_by_invite(&code.hash(), hex, server_id.as_str())
+                .live_peer_by_invite(&code.hash(), key, server_id)
                 .await
                 .map_err(failed)?
         {
@@ -1528,9 +1542,9 @@ impl Federation {
                 name = %peer.display_name,
                 "a server redeemed the pairing invite that paired it again: its pair stands"
             );
-            return Ok(Some(peer.peer_id()));
+            return Ok(Some(peer.id.clone()));
         }
-        match store.live_peer_by_endpoint(hex).await.map_err(failed)? {
+        match store.live_peer_by_endpoint(key).await.map_err(failed)? {
             Some(_) => Err(PairingRefused::AlreadyPaired),
             None => Ok(None),
         }
@@ -1545,13 +1559,14 @@ impl Federation {
         redeem: &RedeemPairing,
     ) -> Result<PeerId, PairingRefused> {
         let hex = endpoint.to_string();
+        let key = crate::identity::endpoint_key(&endpoint);
         // A live pair's key: the same invite again, from the server it
         // paired, its `Paired` reply lost, is answered again, and no use
         // taken though the invite is used up since. Any other is
         // `AlreadyPaired`, as it always was: no guess is counted and the
         // strangers' budget is not spent, so a pair can neither drain it
         // nor tell a good code from a bad one.
-        if let Some(pair) = self.paired_by(&hex, server_id, redeem).await? {
+        if let Some(pair) = self.paired_by(&key, server_id, redeem).await? {
             return Ok(pair);
         }
         // On the strangers' budget first, as an account invite is (PX-10).
@@ -1567,8 +1582,8 @@ impl Federation {
             .pair_by_invite(
                 &hash,
                 NewPeer {
-                    server_id: server_id.as_str(),
-                    endpoint_id: &hex,
+                    server_id,
+                    endpoint_id: &key,
                     display_name: &hello.name,
                     addrs: &addrs,
                     relays: &relays,
@@ -1585,7 +1600,7 @@ impl Federation {
                     invite = ?peer.invite_id,
                     "a server redeemed a pairing invite"
                 );
-                Ok(peer.peer_id())
+                Ok(peer.id.clone())
             }
             PairRedeemed::AlreadyPaired => Err(PairingRefused::AlreadyPaired),
             // Revoked, expired or used up since it was looked at.

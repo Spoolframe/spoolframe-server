@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use spoolframe_catalog::{Catalog, ItemWithChildren};
 use spoolframe_protocol::{Copies, SearchHit, SearchResults, TitleCopy};
-use spoolframe_types::{Item, LibraryServer, MediaId};
+use spoolframe_types::{ExternalId, Item, LibraryServer, MediaId, ServerId};
 
 use super::{Federation, items};
 use crate::principal::Principal;
@@ -29,7 +29,7 @@ pub enum PlayFromError {
     #[error("{0} has no external ids: it has one copy")]
     NoTitle(MediaId),
     /// No live pair has that server id.
-    #[error("no paired server {0:?}")]
+    #[error("no paired server {0}")]
     NoSuchServer(String),
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -40,7 +40,7 @@ pub enum PlayFromError {
 pub struct Viewer<'a> {
     federation: &'a Federation,
     principal: Principal,
-    servers: HashMap<String, LibraryServer>,
+    servers: HashMap<ServerId, LibraryServer>,
     /// The user's Play from choices, read once for a search or an item.
     choices: Vec<Chosen>,
 }
@@ -52,10 +52,7 @@ impl Federation {
             federation: self,
             principal,
             servers: self.servers().await?,
-            choices: self
-                .store()
-                .play_from_choices(&principal.to_string())
-                .await?,
+            choices: self.store().play_from_choices(&principal).await?,
         })
     }
 
@@ -65,8 +62,8 @@ impl Federation {
         &self,
         principal: Principal,
         id: &MediaId,
-        title: &[String],
-        from: Option<&str>,
+        title: &[ExternalId],
+        from: Option<&ServerId>,
     ) -> Result<(), PlayFromError> {
         let ids = matched(title);
         if ids.is_empty() {
@@ -75,12 +72,23 @@ impl Federation {
         if let Some(server) = from
             && self.live_peer_by_server_id(server).await?.is_none()
         {
-            return Err(PlayFromError::NoSuchServer(server.to_owned()));
+            return Err(PlayFromError::NoSuchServer(server.to_string()));
         }
         self.store()
-            .set_play_from(&principal.to_string(), id.kind(), &ids, from)
+            .set_play_from(&principal, id.kind(), &ids, from)
             .await?;
         Ok(())
+    }
+
+    /// The refusal of [`Self::set_play_from`] from server `text`, which is
+    /// not a server id and so names no pair: in its order, a title with no
+    /// ids to match first, and only then the server.
+    pub fn play_from_refused(id: &MediaId, title: &[ExternalId], text: String) -> PlayFromError {
+        if matched(title).is_empty() {
+            PlayFromError::NoTitle(id.clone())
+        } else {
+            PlayFromError::NoSuchServer(text)
+        }
     }
 }
 
@@ -92,11 +100,11 @@ impl Viewer<'_> {
         let origin = id.origin()?;
         Some(
             self.servers
-                .get(origin)
+                .get(&origin)
                 .cloned()
                 .unwrap_or_else(|| LibraryServer {
-                    server_id: origin.to_owned(),
-                    name: origin.to_owned(),
+                    name: origin.to_string(),
+                    server_id: origin,
                     online: false,
                 }),
         )
@@ -105,7 +113,7 @@ impl Viewer<'_> {
     /// `id` with where it is from, `others` (its title's other copies) in
     /// Play from order, and the copy that plays: on the server `choices`
     /// the user chose for `title` while it has one, else `id`.
-    fn copies(&self, id: &MediaId, others: &[MediaId], title: &[String]) -> Copies {
+    fn copies(&self, id: &MediaId, others: &[MediaId], title: &[ExternalId]) -> Copies {
         let mut also_on: Vec<TitleCopy> = others
             .iter()
             .map(|other| TitleCopy {
@@ -124,7 +132,7 @@ impl Viewer<'_> {
             .and_then(|choice| {
                 std::iter::once(id)
                     .chain(others)
-                    .find(|copy| copy.origin() == choice.server.as_deref())
+                    .find(|copy| copy.origin() == choice.server)
             })
             .unwrap_or(id)
             .clone();
@@ -167,7 +175,7 @@ impl Viewer<'_> {
         } = searched;
         // Each item's title as its hit has it: every copy's ids together,
         // so progress kept under one copy's id shows on the merged hit.
-        let merged: HashMap<MediaId, Vec<String>> = crate::search::items_mut(results)
+        let merged: HashMap<MediaId, Vec<ExternalId>> = crate::search::items_mut(results)
             .map(|item| {
                 let others = copies.get(item.id()).map_or(&[][..], Vec::as_slice);
                 let mut title = merged_title(titles, item.id(), others);
@@ -181,7 +189,7 @@ impl Viewer<'_> {
                 (item.id().clone(), title)
             })
             .collect();
-        let mut items: Vec<(&mut Item, &[String])> = crate::search::items_mut(results)
+        let mut items: Vec<(&mut Item, &[ExternalId])> = crate::search::items_mut(results)
             .filter_map(|item| {
                 let title = merged.get(item.id()).filter(|t| !t.is_empty())?;
                 Some((item, title.as_slice()))
@@ -198,7 +206,7 @@ impl Viewer<'_> {
         &self,
         catalog: &dyn Catalog,
         found: &ItemWithChildren,
-        title: &[String],
+        title: &[ExternalId],
     ) -> Result<Copies, StoreError> {
         let id = found.item.id();
         let kind = id.kind();
@@ -226,10 +234,10 @@ impl Viewer<'_> {
         let mut cached = store.cached_copies(kind.as_str(), &ids, year).await?;
         if let Item::Episode(episode) = &found.item {
             let numbered = format!("#s{}e{}", episode.season, episode.episode);
-            let shows: Vec<String> = ids
+            let shows: Vec<ExternalId> = ids
                 .iter()
-                .filter_map(|id| id.strip_suffix(&numbered))
-                .map(str::to_owned)
+                .filter_map(|id| id.as_str().strip_suffix(&numbered))
+                .map(ExternalId::from)
                 .collect();
             cached.extend(
                 store
@@ -257,11 +265,11 @@ impl Viewer<'_> {
 /// [`matched`] by, together, so a choice of Play from saved from one
 /// copy's page holds for the others merged with it.
 fn merged_title(
-    titles: &HashMap<MediaId, Vec<String>>,
+    titles: &HashMap<MediaId, Vec<ExternalId>>,
     id: &MediaId,
     others: &[MediaId],
-) -> Vec<String> {
-    let mut ids: Vec<String> = Vec::new();
+) -> Vec<ExternalId> {
+    let mut ids: Vec<ExternalId> = Vec::new();
     for copy in std::iter::once(id).chain(others) {
         for found in titles.get(copy).map(|t| matched(t)).unwrap_or_default() {
             if !ids.contains(&found) {
@@ -276,26 +284,27 @@ fn merged_title(
 impl Preferred for Viewer<'_> {
     /// The copy on the server the user chose for the title, else the one
     /// the user's newest watch state is of: the server last played from.
-    async fn preferred(&self, title: &[String], copies: &[MediaId]) -> Option<MediaId> {
+    async fn preferred(
+        &self,
+        title: &[spoolframe_types::ExternalId],
+        copies: &[MediaId],
+    ) -> Option<MediaId> {
         let kind = copies.first()?.kind();
         if let Some(choice) = chosen(&self.choices, kind, title)
-            && let Some(copy) = copies
-                .iter()
-                .find(|c| c.origin() == choice.server.as_deref())
+            && let Some(copy) = copies.iter().find(|c| c.origin() == choice.server)
         {
             return Some(copy.clone());
         }
-        let keys: Vec<String> = copies.iter().map(MediaId::to_string).collect();
         match self
             .federation
             .store()
-            .watch_states(self.principal, &keys)
+            .watch_states(self.principal, copies)
             .await
         {
             Ok(states) => states
                 .values()
                 .max_by_key(|row| row.updated_at)
-                .and_then(|row| row.media_id.parse().ok()),
+                .map(|row| row.media_id.clone()),
             Err(e) => {
                 tracing::warn!(error = %e, "search: where a title was last played is not known now");
                 None
@@ -305,6 +314,6 @@ impl Preferred for Viewer<'_> {
 
     fn online(&self, id: &MediaId) -> bool {
         id.origin()
-            .is_none_or(|origin| self.federation.links.online(origin))
+            .is_none_or(|origin| self.federation.links.online(&origin))
     }
 }

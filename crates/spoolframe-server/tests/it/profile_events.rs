@@ -116,7 +116,7 @@ async fn ok(client: &TestClient, session: &SessionId, request: Request) -> Reply
 
 async fn user_id(device: &Device) -> String {
     match ok(&device.client, &device.session, Request::WhoAmI).await {
-        Reply::WhoAmI(who) => who.user.user_id,
+        Reply::WhoAmI(who) => String::from(who.user.user_id),
         other => panic!("{other:?}"),
     }
 }
@@ -166,7 +166,7 @@ async fn disabling_a_user_tells_their_devices_alone() {
         .await
         .unwrap();
 
-    let removed = Event::ProfileRemoved { user: alice };
+    let removed = Event::ProfileRemoved { user: alice.into() };
     assert_eq!(told(&mut tv).await, removed);
     assert_eq!(told(&mut phone).await, removed);
     told_nothing(&mut bobs).await;
@@ -193,7 +193,7 @@ async fn a_pin_changed_is_told_to_the_user_s_other_devices() {
     assert_eq!(
         told(&mut phone).await,
         Event::PinChanged {
-            user: alice.clone(),
+            user: alice.clone().into(),
             required: true
         }
     );
@@ -205,7 +205,7 @@ async fn a_pin_changed_is_told_to_the_user_s_other_devices() {
         .await
         .unwrap();
     let cleared = Event::PinChanged {
-        user: alice,
+        user: alice.into(),
         required: false,
     };
     assert_eq!(told(&mut tv).await, cleared);
@@ -235,7 +235,7 @@ async fn pin_required_is_told_to_that_device_alone(test: &str, asker: Asker) {
     let mut phone = device(&server, "alice").await;
     let alice = user_id(&tv).await;
     let pin_changed = |required| Event::PinChanged {
-        user: alice.clone(),
+        user: alice.clone().into(),
         required,
     };
     let set = Request::SetPin {
@@ -316,7 +316,7 @@ async fn a_device_forgotten_is_told_alone() {
 
     assert_eq!(
         told(&mut phone).await,
-        Event::ProfileRemoved { user: alice }
+        Event::ProfileRemoved { user: alice.into() }
     );
     told_nothing(&mut tv).await;
     server.stop().await;
@@ -376,7 +376,10 @@ async fn deleting_a_user_tells_their_devices_and_their_playlists_viewers() {
         .await
         .unwrap();
 
-    assert_eq!(told(&mut tv).await, Event::ProfileRemoved { user: alice });
+    assert_eq!(
+        told(&mut tv).await,
+        Event::ProfileRemoved { user: alice.into() }
+    );
     loop {
         let event = tokio::time::timeout(
             Duration::from_secs(5),
@@ -412,7 +415,9 @@ async fn deleting_a_user_tells_their_devices_and_their_playlists_viewers() {
     assert!(
         server
             .store
-            .playlist(&everyones.id)
+            .playlist(&spoolframe_protocol::PlaylistId::from(
+                everyones.id.as_str()
+            ))
             .await
             .unwrap()
             .is_none()

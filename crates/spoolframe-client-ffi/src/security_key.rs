@@ -305,7 +305,9 @@ impl SpoolClient {
         let client = self.client.clone();
         let id = run(async move {
             let key = Adapter(key);
-            client.recover_with_key(&endpoint_id, &key, &name).await
+            client
+                .recover_with_key(&sdk::parse_server_key(&endpoint_id)?, &key, &name)
+                .await
         })
         .await?;
         Ok(id.to_string())

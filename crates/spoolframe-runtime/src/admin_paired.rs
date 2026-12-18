@@ -71,11 +71,14 @@ impl AdminApi {
             let Some(server) = &library.server else {
                 continue;
             };
-            let entry = match servers.iter_mut().find(|s| s.server_id == server.server_id) {
+            let entry = match servers
+                .iter_mut()
+                .find(|s| s.server_id == server.server_id.as_str())
+            {
                 Some(entry) => entry,
                 None => {
                     servers.push(PairedServer {
-                        server_id: server.server_id.clone(),
+                        server_id: server.server_id.to_string(),
                         name: server.name.clone(),
                         online: server.online,
                         libraries: Vec::new(),
@@ -137,7 +140,7 @@ impl AdminApi {
         }
         Ok(PairedPage {
             library: paired_library(&library),
-            server_id: server.server_id,
+            server_id: server.server_id.into(),
             server_name: server.name,
             online: server.online,
             items,
@@ -192,14 +195,14 @@ impl AdminApi {
             });
         Ok(PairedItem {
             library,
-            server_id: origin.clone(),
+            server_id: origin.to_string(),
             server_name: server
                 .as_ref()
-                .map_or_else(|| origin.clone(), |s| s.name.clone()),
+                .map_or_else(|| origin.to_string(), |s| s.name.clone()),
             online: server.is_some_and(|s| s.online),
             item: found.item,
             children: found.children,
-            external_ids: found.external_ids,
+            external_ids: found.external_ids.into_iter().map(String::from).collect(),
         })
     }
 }

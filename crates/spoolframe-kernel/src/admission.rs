@@ -15,6 +15,8 @@ use iroh::EndpointId;
 use iroh::endpoint::{Connection, QuicTransportConfig, VarInt};
 use tokio::sync::watch;
 
+use crate::store::federation::PeerId;
+
 /// One connection's events stream, and the turn to write on it.
 pub type EventStream = Arc<tokio::sync::Mutex<iroh::endpoint::SendStream>>;
 
@@ -196,7 +198,7 @@ pub struct Peer {
     /// rows, sorted; empty for any other: counted under
     /// [`Admission::max_remote_connections`] and each of its pairs' shares
     /// until its device signs in here.
-    remote: parking_lot::Mutex<Vec<String>>,
+    remote: parking_lot::Mutex<Vec<PeerId>>,
 }
 
 /// Whose connection a [`Peer`] is.
@@ -239,7 +241,7 @@ impl Peer {
 
     /// A device's connection let in by pairs `pairs`' sessions alone
     /// (C8-04): one in a remote play, or that server's own.
-    pub(crate) fn remote(connection: &Connection, pairs: Vec<String>) -> Self {
+    pub(crate) fn remote(connection: &Connection, pairs: Vec<PeerId>) -> Self {
         let peer = Self::new(connection);
         *peer.remote.lock() = pairs;
         peer
@@ -247,13 +249,13 @@ impl Peer {
 
     /// The pairs whose sessions it is held under, by the remote sessions'
     /// caps; empty for any other.
-    pub fn remote_pairs(&self) -> Vec<String> {
+    pub fn remote_pairs(&self) -> Vec<PeerId> {
         self.remote.lock().clone()
     }
 
     /// Held by pairs `pairs`' sessions from now on: those its endpoint
     /// holds now (Z8-01).
-    pub(crate) fn set_remote_pairs(&self, pairs: Vec<String>) {
+    pub(crate) fn set_remote_pairs(&self, pairs: Vec<PeerId>) {
         *self.remote.lock() = pairs;
     }
 

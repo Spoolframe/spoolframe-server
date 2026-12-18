@@ -66,7 +66,7 @@ async fn made(server: &TestServer, path: &str, profile: &str, size: u64) -> Copy
         .store
         .request_optimized_copy(
             &NewCopy {
-                media_id: movie().id().to_string(),
+                media_id: movie().id().clone(),
                 media_path: path.to_owned(),
                 source_stamp: "1000:1".into(),
                 target: CopyTarget::Profile(profile.to_owned()),
@@ -220,7 +220,7 @@ async fn with_binge_ahead_off_the_overview_lists_a_download_s_copy() {
         .store
         .request_optimized_copy(
             &NewCopy {
-                media_id: movie().id().to_string(),
+                media_id: movie().id().clone(),
                 media_path: "/media/alien.mkv".into(),
                 source_stamp: "1000:1".into(),
                 target: CopyTarget::Original {
@@ -323,7 +323,7 @@ async fn editing_a_profile_s_video_outdates_its_copies() {
         .filter(|c| c.outdated)
         .map(|c| c.id.clone())
         .collect();
-    assert_eq!(outdated, [copy.id]);
+    assert_eq!(outdated, [copy.id.into_string()]);
     server.stop().await;
 }
 
@@ -360,7 +360,7 @@ async fn delete_them_now_removes_only_that_profile_s_outdated_copies() {
                 now: 2,
                 deferred: 0
             },
-            vec![tv.id]
+            vec![tv.id.into_string()]
         )
     );
     server.stop().await;
@@ -373,10 +373,12 @@ async fn a_copy_being_read_is_deleted_once_its_reader_is_done() {
     let lease = server.pool().lease(&copy.id).await.unwrap().unwrap();
     assert!(root.optimized_overview().await.unwrap().copies[0].reading);
     assert_eq!(
-        root.optimized_copy_delete(copy.id.clone()).await.unwrap(),
+        root.optimized_copy_delete(copy.id.to_string())
+            .await
+            .unwrap(),
         OptimizedCopyDeleted::Deferred
     );
-    assert_eq!(ids(&root).await, std::slice::from_ref(&copy.id));
+    assert_eq!(ids(&root).await, [copy.id.to_string()]);
     drop(lease);
     tokio::time::timeout(Duration::from_secs(10), async {
         while !ids(&root).await.is_empty() {
@@ -393,13 +395,17 @@ async fn deleting_a_copy_not_read_removes_it_at_once() {
     let (server, root, _) = beside("opt-admin-delete").await;
     let copy = made(&server, "/media/alien.mkv", "Mobile", 1000).await;
     assert_eq!(
-        root.optimized_copy_delete(copy.id.clone()).await.unwrap(),
+        root.optimized_copy_delete(copy.id.to_string())
+            .await
+            .unwrap(),
         OptimizedCopyDeleted::Now
     );
     assert_eq!(
         (
             ids(&root).await,
-            root.optimized_copy_delete(copy.id).await.unwrap()
+            root.optimized_copy_delete(copy.id.into_string())
+                .await
+                .unwrap()
         ),
         (Vec::<String>::new(), OptimizedCopyDeleted::NotFound)
     );
@@ -422,7 +428,7 @@ async fn delete_them_now_leaves_a_copy_being_read_to_its_reader() {
                 now: 0,
                 deferred: 1
             },
-            vec![copy.id]
+            vec![copy.id.into_string()]
         )
     );
     server.stop().await;

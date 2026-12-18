@@ -76,8 +76,8 @@ impl Answering {
     }
 
     /// Its key, hex, as a pair keeps it.
-    fn key(&self) -> String {
-        self.endpoint.id().to_string()
+    fn key(&self) -> spoolframe_protocol::EndpointKey {
+        crate::identity::endpoint_key(&self.endpoint.id())
     }
 
     fn heard(&self) -> Vec<&'static str> {
@@ -117,8 +117,8 @@ async fn answer(connection: Connection, server_id: &'static str, lists: bool, he
                     heard.lock().push("client hello");
                     Response::Ok(Reply::ServerInfo(ServerInfo {
                         name: "Alice's server".into(),
-                        endpoint_id: key.to_string(),
-                        server_id: server_id.into(),
+                        endpoint_id: crate::identity::endpoint_key(&key),
+                        server_id: server_id.parse().unwrap(),
                         protocol_version: spoolframe_protocol::PROTOCOL_VERSION,
                         server_version: "0".into(),
                         auth_methods: Vec::new(),
@@ -166,7 +166,7 @@ async fn answer(connection: Connection, server_id: &'static str, lists: bool, he
                 PeerRequest::AssertUser(assertion) => (
                     "assertion",
                     PeerReply::Token(TokenGranted {
-                        token: "a token".into(),
+                        token: String::from("a token").into(),
                         scope: assertion.scope,
                         expires_at: 300,
                     }),
@@ -227,7 +227,7 @@ async fn bob_s(test: &str, at: &Answering) -> (TestStore, Federation, PeerRecord
     let peer = store
         .add_peer(
             NewPeer {
-                server_id: SA,
+                server_id: &SA.parse().unwrap(),
                 endpoint_id: &at.key(),
                 display_name: "Alice's server",
                 addrs: &at.addrs(),
@@ -271,7 +271,7 @@ fn who(bob: LocalUserId) -> Who {
 
 /// Alice's film, as Bob's server names it.
 fn alien() -> MediaId {
-    MediaId::federated(SA, movie().id()).unwrap()
+    MediaId::federated(&SA.parse().unwrap(), movie().id())
 }
 
 /// A device of Bob's.
@@ -302,7 +302,10 @@ async fn a_confirmed_key_closes_the_old_one_s_link_and_the_new_one_is_dialled() 
         .confirm_key(&peer.id, &new.key(), "bob")
         .await
         .unwrap();
-    assert!(!federation.online(SA), "the old key's link is closed");
+    assert!(
+        !federation.online(&SA.parse().unwrap()),
+        "the old key's link is closed"
+    );
     let asserted = federation.assert_play(bob, &alien(), device()).await;
     assert!(
         matches!(asserted, Err(AssertError::Offline)),
@@ -310,7 +313,7 @@ async fn a_confirmed_key_closes_the_old_one_s_link_and_the_new_one_is_dialled() 
     );
     assert_eq!(
         federation
-            .remove_subtitle_download_of(&who(bob), &alien(), "d")
+            .remove_subtitle_download_of(&who(bob), &alien(), &"d".into())
             .await,
         Err(Error::OriginOffline)
     );
@@ -344,7 +347,7 @@ async fn a_link_to_a_key_the_pair_moved_from_carries_nothing() {
     );
     assert_eq!(
         federation
-            .remove_subtitle_download_of(&who(bob), &alien(), "d")
+            .remove_subtitle_download_of(&who(bob), &alien(), &"d".into())
             .await,
         Err(Error::OriginOffline)
     );
@@ -375,7 +378,7 @@ async fn a_dial_of_the_old_key_as_a_new_one_is_confirmed_keeps_no_link() {
         matches!(refreshed, Err(ReplicaError::Moved)),
         "{refreshed:?}"
     );
-    assert!(!federation.online(SA));
+    assert!(!federation.online(&SA.parse().unwrap()));
     assert_eq!(old.heard(), ["hello"], "asked nothing past its hello");
 }
 
@@ -400,7 +403,7 @@ async fn a_dial_answered_as_the_pair_is_unpaired_keeps_no_link() {
     };
     let (dialled, ()) = tokio::join!(federation.refresh(&peer.id), unpair);
     assert!(matches!(dialled, Err(ReplicaError::Moved)), "{dialled:?}");
-    assert!(!federation.online(SA));
+    assert!(!federation.online(&SA.parse().unwrap()));
     assert_eq!(sa.heard(), ["hello"]);
 }
 
@@ -418,7 +421,7 @@ async fn a_dial_answered_as_an_admin_unpairs_keeps_no_link() {
     };
     let (dialled, ()) = tokio::join!(federation.refresh(&peer.id), unpair);
     assert!(matches!(dialled, Err(ReplicaError::Moved)), "{dialled:?}");
-    assert!(!federation.online(SA));
+    assert!(!federation.online(&SA.parse().unwrap()));
     assert!(!sa.heard().contains(&"libraries"), "{:?}", sa.heard());
 }
 
@@ -456,7 +459,7 @@ async fn a_dial_waiting_on_another_across_a_confirm_dials_the_new_key() {
     second.unwrap();
     assert_eq!(old.heard(), ["hello"], "dialled once");
     assert_eq!(new.heard(), ["hello"]);
-    assert!(federation.online(SA));
+    assert!(federation.online(&SA.parse().unwrap()));
 }
 
 /// A pair whose old key failed its dials, its wait far from out, has the
@@ -472,7 +475,7 @@ async fn a_confirmed_key_is_dialled_at_once_whatever_the_old_key_s_wait() {
     let (store, federation, peer, _) = bob_s("fed-pin-backoff", &old).await;
     let now = store.clock().now();
     let mut state = Tended {
-        endpoint: peer.endpoint_id.clone(),
+        endpoint: Some(peer.endpoint_id),
         retry_at: now + std::time::Duration::from_secs(3600),
         failures: 3,
         ..Tended::at(now)
@@ -578,7 +581,10 @@ async fn a_play_connection_to_the_old_key_as_a_new_one_is_confirmed_is_not_kept(
     // Whatever record the caller holds, the dial goes to the pin.
     new.reached_for(&store, &peer).await;
     let held = federation.play_client(&sb, &peer).await.unwrap();
-    assert_eq!(held.client.remote_id().to_string(), new.key());
+    assert_eq!(
+        crate::identity::endpoint_key(&held.client.remote_id()),
+        new.key()
+    );
     assert_eq!(old.heard(), ["client hello"]);
 }
 
@@ -595,7 +601,7 @@ async fn a_pair_s_key_answering_as_another_server_is_refused() {
         matches!(&refreshed, Err(ReplicaError::OtherServer(id)) if id == "cccccccccccccccc"),
         "{refreshed:?}"
     );
-    assert!(!federation.online(SA));
+    assert!(!federation.online(&SA.parse().unwrap()));
     let dialled = federation
         .play_client(&endpoint_of(&federation), &peer)
         .await;
@@ -716,7 +722,7 @@ async fn an_unpairing_whose_connection_closes_is_cleaned_up_after_to_the_end() {
     assert!(unpaired.is_err(), "the connection closed first");
     assert!(
         store
-            .live_peer_by_server_id(bob_s.as_str())
+            .live_peer_by_server_id(&bob_s)
             .await
             .unwrap()
             .is_none()
@@ -782,8 +788,8 @@ async fn an_old_pair_s_cleanup_spares_the_new_pair_s_connection() {
         store
             .add_peer(
                 NewPeer {
-                    server_id: bob_s.as_str(),
-                    endpoint_id: &bob.id().to_string(),
+                    server_id: &bob_s,
+                    endpoint_id: &crate::identity::endpoint_key(&bob.id()),
                     display_name: "Bob's server",
                     addrs: &[],
                     relays: &[],
@@ -819,23 +825,19 @@ async fn an_old_key_connecting_as_the_new_one_is_confirmed_gets_no_standing() {
     let federation = Arc::new(federation);
     let router = answering(&federation).await;
     let addr = router.endpoint().addr();
-    let peer = store
-        .live_peer_by_server_id(bob_s.as_str())
-        .await
-        .unwrap()
-        .unwrap();
+    let peer = store.live_peer_by_server_id(&bob_s).await.unwrap().unwrap();
     // The pair's key, as `sharing` pinned it, and its new one.
     let (old, new) = (keyed(11).await, keyed(12).await);
     assert_eq!(old.id(), bob_s_key());
     store
-        .hold_peer_key(&peer.id, &new.id().to_string())
+        .hold_peer_key(&peer.id, &crate::identity::endpoint_key(&new.id()))
         .await
         .unwrap();
     let (held, go) = federation.holds.knowing.next();
     let confirm = async {
         held.await.unwrap();
         federation
-            .confirm_key(&peer.id, &new.id().to_string(), "alice")
+            .confirm_key(&peer.id, &crate::identity::endpoint_key(&new.id()), "alice")
             .await
             .unwrap();
         go.send(()).unwrap();
@@ -845,7 +847,7 @@ async fn an_old_key_connecting_as_the_new_one_is_confirmed_gets_no_standing() {
         confirm
     );
     assert!(dialled.is_err(), "{:?}", dialled.map(|(_, info)| info));
-    assert!(!federation.connected(&old.id().to_string()));
+    assert!(!federation.connected(&crate::identity::endpoint_key(&old.id())));
     let (dialled, info) = Dialed::connect(&new, addr, bob_s_hello(&bob_s))
         .await
         .unwrap();
@@ -864,11 +866,7 @@ async fn a_request_from_a_key_the_pair_moved_from_is_refused_at_the_service() {
     use spoolframe_federation::{Shares, Unshared};
     use spoolframe_protocol::federation::{SubtitleSearchAsk, SyncLibrary};
     let (store, federation, bob_s) = sharing("fed-pin-service").await;
-    let peer = store
-        .live_peer_by_server_id(bob_s.as_str())
-        .await
-        .unwrap()
-        .unwrap();
+    let peer = store.live_peer_by_server_id(&bob_s).await.unwrap().unwrap();
     let old = bob_s_key();
     let new = SecretKey::from_bytes(&[12; 32]).public();
     let sync = SyncLibrary {
@@ -883,14 +881,14 @@ async fn a_request_from_a_key_the_pair_moved_from_is_refused_at_the_service() {
         1
     );
     store
-        .hold_peer_key(&peer.id, &new.to_string())
+        .hold_peer_key(&peer.id, &crate::identity::endpoint_key(&new))
         .await
         .unwrap();
     let (held, go) = federation.holds.answering.next();
     let confirm = async {
         held.await.unwrap();
         federation
-            .confirm_key(&peer.id, &new.to_string(), "alice")
+            .confirm_key(&peer.id, &crate::identity::endpoint_key(&new), "alice")
             .await
             .unwrap();
         go.send(()).unwrap();
@@ -916,7 +914,7 @@ async fn a_request_from_a_key_the_pair_moved_from_is_refused_at_the_service() {
         Err(Unshared::NotShared)
     );
     let ask = SubtitleSearchAsk {
-        user: uuid::Uuid::from_u128(7).to_string(),
+        user: uuid::Uuid::from_u128(7).to_string().into(),
         subtitles: Default::default(),
         item: movie().id().to_string(),
         language: None,
@@ -942,14 +940,10 @@ async fn a_request_from_a_key_the_pair_moved_from_is_refused_at_the_service() {
 #[tokio::test]
 async fn an_assertion_of_the_old_key_as_a_new_one_is_confirmed_mints_nothing() {
     let (store, federation, bob_s) = sharing("fed-pin-mint").await;
-    let peer = store
-        .live_peer_by_server_id(bob_s.as_str())
-        .await
-        .unwrap()
-        .unwrap();
+    let peer = store.live_peer_by_server_id(&bob_s).await.unwrap().unwrap();
     let new = SecretKey::from_bytes(&[12; 32]).public();
     store
-        .hold_peer_key(&peer.id, &new.to_string())
+        .hold_peer_key(&peer.id, &crate::identity::endpoint_key(&new))
         .await
         .unwrap();
     let wants = || bob_wants(device().to_string(), TokenScope::Play, 7);
@@ -957,7 +951,7 @@ async fn an_assertion_of_the_old_key_as_a_new_one_is_confirmed_mints_nothing() {
     let confirm = async {
         held.await.unwrap();
         federation
-            .confirm_key(&peer.id, &new.to_string(), "alice")
+            .confirm_key(&peer.id, &crate::identity::endpoint_key(&new), "alice")
             .await
             .unwrap();
         go.send(()).unwrap();
@@ -1038,7 +1032,7 @@ async fn a_download_asked_of_the_pair_counts_here_though_its_request_is_dropped(
         } => {}
     }
     drop(download);
-    let principal = crate::principal::Principal::LocalUser(bob).to_string();
+    let principal = crate::principal::Principal::LocalUser(bob).into();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while store
             .subtitle_downloads_today(&principal)
@@ -1115,8 +1109,8 @@ async fn a_pair_whose_store_cannot_say_keeps_the_other_s_cache() {
     let peer = store
         .add_peer(
             NewPeer {
-                server_id: SA,
-                endpoint_id: &sa.id().to_string(),
+                server_id: &SA.parse().unwrap(),
+                endpoint_id: &crate::identity::endpoint_key(&sa.id()),
                 display_name: "Alice's server",
                 addrs: &sa
                     .addr()
@@ -1184,8 +1178,8 @@ async fn a_pair_s_redemption_of_another_invite_is_already_paired_and_spends_no_s
     store
         .add_peer(
             NewPeer {
-                server_id: bob_s.as_str(),
-                endpoint_id: &bob_s_key().to_string(),
+                server_id: &bob_s,
+                endpoint_id: &crate::identity::endpoint_key(&bob_s_key()),
                 display_name: "Bob's server",
                 addrs: &[],
                 relays: &[],

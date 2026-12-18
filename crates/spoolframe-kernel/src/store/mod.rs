@@ -32,6 +32,7 @@ pub mod federation_sync;
 pub mod federation_tokens;
 pub mod grants;
 pub mod identities;
+pub mod ids;
 pub mod invites;
 pub mod key_saved;
 pub mod next_up;
@@ -45,6 +46,7 @@ pub mod plays;
 pub mod plex_baselines;
 pub mod plex_directions;
 pub mod portable;
+mod principal_column;
 pub mod sessions;
 pub mod shows;
 pub mod sources;
@@ -211,7 +213,7 @@ pub(super) fn parse_id(
 async fn user_has_device(
     conn: &mut sqlx::SqliteConnection,
     user: users::LocalUserId,
-    endpoint_id: &str,
+    endpoint_id: &spoolframe_protocol_types::EndpointKey,
 ) -> Result<bool, sqlx::Error> {
     let theirs: Option<i64> = sqlx::query_scalar(
         "SELECT 1 FROM sessions WHERE user_id = ?1 AND endpoint_id = ?2 LIMIT 1",
@@ -229,7 +231,7 @@ async fn user_has_device(
 async fn end_device(
     conn: &mut sqlx::SqliteConnection,
     user: users::LocalUserId,
-    endpoint_id: &str,
+    endpoint_id: &spoolframe_protocol_types::EndpointKey,
     now: i64,
 ) -> Result<u64, sqlx::Error> {
     sqlx::query("DELETE FROM trusted_endpoints WHERE user_id = ?1 AND endpoint_id = ?2")

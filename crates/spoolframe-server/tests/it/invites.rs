@@ -54,7 +54,9 @@ impl Invites {
             server.server_id.clone(),
             support::transcoding(),
         );
-        status.set_endpoint_id(server.server.id().to_string());
+        status.set_endpoint_id(spoolframe_kernel::identity::endpoint_key(
+            &server.server.id(),
+        ));
         status.set_told(server.server.told());
         let origins = Origins::Exactly(PUBLIC_URL.to_owned());
         let (addr, handle) = spoolframe_server::admin::serve(
@@ -230,7 +232,10 @@ async fn the_link_carries_the_key_the_hints_and_the_code_and_the_list_never_the_
         .await;
     let link = parse_link(&created.link).expect("an invite link");
     assert_eq!(parse_link(&created.share_link).as_ref(), Some(&link));
-    assert_eq!(link.server, invites.server.server.id().to_string());
+    assert_eq!(
+        link.server,
+        spoolframe_kernel::identity::endpoint_key(&invites.server.server.id())
+    );
     assert_eq!(link.name.as_deref(), Some("Home Media"));
     let told = invites.server.server.told();
     let addrs = tokio::task::spawn_blocking(move || told.addrs())
@@ -280,7 +285,10 @@ async fn the_server_link_finds_the_server_and_has_no_code() {
         "{both:?}"
     );
     assert_eq!(parse_link(&both.share_link).as_ref(), Some(&link));
-    assert_eq!(link.server, invites.server.server.id().to_string());
+    assert_eq!(
+        link.server,
+        spoolframe_kernel::identity::endpoint_key(&invites.server.server.id())
+    );
     assert_eq!(link.name.as_deref(), Some("Home Media"));
     assert_eq!((link.code, link.expires_at, link.role), (None, None, None));
     invites.server.stop().await;
@@ -639,7 +647,7 @@ mod portable {
                 |m| key(7).sign(m),
             ),
             proof: key(9).sign(&device_proof_message(
-                device.conn.remote_id().as_bytes(),
+                &spoolframe_protocol::EndpointKey::from_bytes(*device.conn.remote_id().as_bytes()),
                 &nonce,
             )),
             states: vec![],
@@ -1344,17 +1352,14 @@ mod sdk {
         let invites = invites("sdk-invite-plays").await;
         let file = invites.server.write_media(1 << 20);
         let created = invites.create(create_user()).await;
-        let id = invites.server.server.id().to_string();
+        let id = crate::support::key(invites.server.server.id());
         let client = new_device().await;
         // As a message carries it: the https form (PX-45).
         let link = &created.share_link;
 
         let info = client.read_invite(link).await.unwrap();
         assert_eq!(info.endpoint_id, id);
-        assert_eq!(
-            info.fingerprint,
-            spoolframe_protocol::fingerprint::of_hex(&id).unwrap()
-        );
+        assert_eq!(info.fingerprint, id.fingerprint());
         assert_eq!(info.name.as_deref(), Some("Home Media"));
         assert!(info.has_code && !info.saved, "{info:?}");
         assert_eq!(info.role, Some(Role::Consumer));
@@ -1366,7 +1371,7 @@ mod sdk {
         let entry = client.connect_invite(link).await.unwrap();
         assert_eq!(entry.name, "Home Media");
         assert_eq!(
-            entry.server_id.as_deref(),
+            entry.server_id.as_ref().map(|id| id.as_str()),
             Some(invites.server.server_id.to_string().as_str())
         );
         assert!(!entry.pinned, "{entry:?}");
@@ -1384,7 +1389,7 @@ mod sdk {
         let entry = saved.iter().find(|s| s.endpoint_id == id).unwrap();
         assert!(entry.pinned && entry.verified, "{entry:?}");
         assert_eq!(
-            entry.server_id.as_deref(),
+            entry.server_id.as_ref().map(|id| id.as_str()),
             Some(invites.server.server_id.to_string().as_str())
         );
 
@@ -1463,7 +1468,7 @@ mod sdk {
         .expect("redeeming a portable invite hung")
         .unwrap();
         assert!(!redeemed.already_granted);
-        let id = home.server.server.id().to_string();
+        let id = crate::support::key(home.server.server.id());
         assert_eq!(redeemed.session.server(), id);
         // Kept: the server saved and the identity's profile on it.
         assert!(phone.server(&id).await.unwrap().is_some_and(|s| s.pinned));
@@ -1514,7 +1519,9 @@ mod sdk {
         });
         authorized.unwrap();
         assert_eq!(paired.unwrap().servers.len(), 3);
-        let signed = tv.sign_in_paired(identity, &servers).await;
+        let signed = tv
+            .sign_in_paired(identity, &crate::support::keys(&servers))
+            .await;
         assert_eq!(signed.sessions.len(), 3, "{:?}", signed.failed);
 
         let used = |tv: Client| async move {
@@ -1539,12 +1546,15 @@ mod sdk {
 
         let session = &signed.sessions[1];
         let opened = tv
-            .open_profile(&servers[1], &session.user().username)
+            .open_profile(
+                &spoolframe_client_sdk::parse_server_key(&servers[1]).unwrap(),
+                &session.user().username,
+            )
             .await
             .unwrap();
         let after = used(tv.clone()).await;
         for (id, last_used, _) in &after {
-            if *id == servers[1] {
+            if *id == spoolframe_client_sdk::parse_server_key(&servers[1]).unwrap() {
                 assert!(last_used.is_some(), "{id}");
             } else {
                 assert_eq!(*last_used, None, "{id}");
@@ -1552,18 +1562,21 @@ mod sdk {
         }
         let opened_at = after
             .iter()
-            .find(|(id, ..)| *id == servers[1])
+            .find(|(id, ..)| *id == spoolframe_client_sdk::parse_server_key(&servers[1]).unwrap())
             .and_then(|(_, at, _)| *at);
 
         // A reconnect: the open connection closed, the next call dials.
-        tv.set_server_relays(&servers[1], Some(false))
-            .await
-            .unwrap();
+        tv.set_server_relays(
+            &spoolframe_client_sdk::parse_server_key(&servers[1]).unwrap(),
+            Some(false),
+        )
+        .await
+        .unwrap();
         opened.libraries().await.unwrap();
         let reconnected = used(tv.clone()).await;
         let now_at = reconnected
             .iter()
-            .find(|(id, ..)| *id == servers[1])
+            .find(|(id, ..)| *id == spoolframe_client_sdk::parse_server_key(&servers[1]).unwrap())
             .and_then(|(_, at, _)| *at);
         assert_eq!(now_at, opened_at);
 
@@ -1616,13 +1629,25 @@ mod sdk {
         });
         authorized.unwrap();
         assert_eq!(paired.unwrap().servers.len(), 2);
-        let signed = tv.sign_in_paired(identity, &servers).await;
+        let signed = tv
+            .sign_in_paired(identity, &crate::support::keys(&servers))
+            .await;
         assert_eq!(signed.sessions.len(), 2, "{:?}", signed.failed);
-        tv.remember_last(&servers[0], &signed.sessions[0].user().username)
-            .await
-            .unwrap();
+        tv.remember_last(
+            &spoolframe_client_sdk::parse_server_key(&servers[0]).unwrap(),
+            &signed.sessions[0].user().username,
+        )
+        .await
+        .unwrap();
         for server in &servers {
-            assert_eq!(tv.whos_watching(server).await.unwrap().profiles.len(), 1);
+            assert_eq!(
+                tv.whos_watching(&spoolframe_client_sdk::parse_server_key(server).unwrap())
+                    .await
+                    .unwrap()
+                    .profiles
+                    .len(),
+                1
+            );
         }
 
         tv.forget_guest(identity).await.unwrap();
@@ -1630,9 +1655,27 @@ mod sdk {
             let servers = servers.clone();
             async move {
                 for server in &servers {
-                    assert!(tv.whos_watching(server).await.unwrap().profiles.is_empty());
-                    assert!(tv.saved_profiles(server).await.unwrap().is_empty());
-                    assert!(tv.profiles(server).await.unwrap().is_empty());
+                    assert!(
+                        tv.whos_watching(&spoolframe_client_sdk::parse_server_key(server).unwrap())
+                            .await
+                            .unwrap()
+                            .profiles
+                            .is_empty()
+                    );
+                    assert!(
+                        tv.saved_profiles(
+                            &spoolframe_client_sdk::parse_server_key(server).unwrap()
+                        )
+                        .await
+                        .unwrap()
+                        .is_empty()
+                    );
+                    assert!(
+                        tv.profiles(&spoolframe_client_sdk::parse_server_key(server).unwrap())
+                            .await
+                            .unwrap()
+                            .is_empty()
+                    );
                 }
                 assert_eq!(tv.last_profile().await.unwrap(), None);
                 // The servers stay.
@@ -1716,7 +1759,7 @@ mod sdk {
             })
             .await;
         let users = invites.root.user_list().await.unwrap();
-        let server = invites.server.server.id().to_string();
+        let server = crate::support::key(invites.server.server.id());
 
         let phone = new_device().await;
         let (identity, _phrase) = phone.portable().create("Sam").await.unwrap();
@@ -1744,7 +1787,7 @@ mod sdk {
         let paired = paired.unwrap();
         assert_eq!(paired.identity, identity);
         let handed: Vec<_> = paired.servers.iter().map(|s| &s.endpoint_id).collect();
-        assert_eq!(handed, [&server]);
+        assert_eq!(handed, [&server.to_string()]);
 
         // Pinned on the TV, not verified: the guest's phone vouched.
         let pinned = tv.servers().await.unwrap();
@@ -1752,11 +1795,8 @@ mod sdk {
         assert!(entry.pinned && !entry.verified, "{entry:?}");
         // Each server's result as it comes: the one the phone handed, and
         // one the TV never heard of.
-        let unknown = iroh::SecretKey::from_bytes(&[0x42; 32])
-            .public()
-            .to_string();
-        let mut signing =
-            tv.sign_in_paired_progress(identity, vec![server.clone(), unknown.clone()]);
+        let unknown = crate::support::key(iroh::SecretKey::from_bytes(&[0x42; 32]).public());
+        let mut signing = tv.sign_in_paired_progress(identity, vec![server, unknown]);
         assert_eq!(signing.total(), Some(2));
         let mut on_tv = None;
         let mut failed = Vec::new();
@@ -1767,11 +1807,11 @@ mod sdk {
             }
         }
         let (signed_to, on_tv) = on_tv.expect("signed in to the handed server");
-        assert_eq!(signed_to, server);
+        assert_eq!(signed_to, Some(server));
         assert!(
             matches!(
                 failed.as_slice(),
-                [(s, spoolframe_client_sdk::SdkError::NotPinned(_))] if *s == unknown
+                [(s, spoolframe_client_sdk::SdkError::NotPinned(_))] if *s == Some(unknown)
             ),
             "{failed:?}"
         );
@@ -1823,7 +1863,7 @@ mod sdk {
                 role: None,
             })
             .await;
-        let server = invites.server.server.id().to_string();
+        let server = crate::support::key(invites.server.server.id());
         let (in_hand, drawer) = (SoftSecurityKey::new(), SoftSecurityKey::new());
 
         let desktop = new_device().await;
@@ -1873,7 +1913,7 @@ mod sdk {
         let paired = tv.accept_relay_pairing(answer).await.unwrap();
         assert_eq!(paired.identity, identity);
         let handed: Vec<_> = paired.servers.iter().map(|s| &s.endpoint_id).collect();
-        assert_eq!(handed, [&server]);
+        assert_eq!(handed, [&server.to_string()]);
         let on_tv = tv.sign_in_portable(&server, identity).await.unwrap();
         assert_eq!(on_tv.user().user_id, format!("portable:{identity}"));
         let playback = on_tv
@@ -1971,7 +2011,7 @@ mod sdk {
         use spoolframe_client_sdk::{RootSignature, RootSigner, SoftSecurityKey};
 
         let invites = invites("sdk-p7-08-webauthn").await;
-        let server = invites.server.server.id().to_string();
+        let server = crate::support::key(invites.server.server.id());
         let find = invites.root.invite_link().await.unwrap().link;
         let new_invite = || {
             invites.create(NewInvite {
@@ -2068,7 +2108,7 @@ mod sdk {
                 role: None,
             })
             .await;
-        let server = invites.server.server.id().to_string();
+        let server = crate::support::key(invites.server.server.id());
         let phone = new_device().await;
         let (identity, _phrase) = phone.portable().create("Sam").await.unwrap();
         phone
@@ -2150,7 +2190,7 @@ mod sdk {
     async fn a_device_joins_with_a_passkey_and_no_password() {
         let invites = invites("sdk-invite-passkey").await;
         let created = invites.create(create_user()).await;
-        let id = invites.server.server.id().to_string();
+        let id = crate::support::key(invites.server.server.id());
         let client = new_device().await;
         let link = &created.share_link;
         let mut app = crate::app_passkeys::App::new();
@@ -2384,15 +2424,12 @@ mod sdk {
     async fn a_link_is_looked_up_with_the_server_that_answered() {
         let invites = invites("sdk-lookup-link").await;
         let created = invites.create(create_user()).await;
-        let id = invites.server.server.id().to_string();
+        let id = crate::support::key(invites.server.server.id());
         let client = new_device().await;
         let found = client.look_up_invite(&created.share_link).await.unwrap();
         assert_eq!(found.server.endpoint_id, id);
         assert_eq!(found.server.name, "Home Media");
-        assert_eq!(
-            found.server.fingerprint,
-            spoolframe_protocol::fingerprint::of_hex(&id).unwrap()
-        );
+        assert_eq!(found.server.fingerprint, id.fingerprint());
         assert!(!found.server.pinned, "{:?}", found.server);
         assert_eq!(
             found.outcome,
@@ -2433,17 +2470,25 @@ mod sdk {
         // As typed, in lowercase with spaces.
         let typed = live.code.replace('-', " ").to_lowercase();
         let found = client
-            .look_up_invite_code(&link.server, link.addrs.clone(), &typed)
+            .look_up_invite_code(
+                &spoolframe_client_sdk::parse_server_key(&link.server.to_string()).unwrap(),
+                link.addrs.clone(),
+                &typed,
+            )
             .await
             .unwrap();
         assert_eq!(found.server.name, "Home Media");
         assert!(matches!(found.outcome, InviteOutcome::Valid { .. }));
         let outcome = |code: String| {
             let client = client.clone();
-            let server = link.server.clone();
+            let server = link.server.to_string();
             async move {
                 client
-                    .look_up_invite_code(&server, Vec::new(), &code)
+                    .look_up_invite_code(
+                        &spoolframe_client_sdk::parse_server_key(&server).unwrap(),
+                        Vec::new(),
+                        &code,
+                    )
                     .await
                     .unwrap()
                     .outcome
@@ -2484,17 +2529,21 @@ mod sdk {
         let link = spoolframe_protocol::invite::parse_link(&created.link).unwrap();
         let client = new_device().await;
         let found = client
-            .look_up_invite_code(&link.server, link.addrs.clone(), &created.code)
+            .look_up_invite_code(
+                &spoolframe_client_sdk::parse_server_key(&link.server.to_string()).unwrap(),
+                link.addrs.clone(),
+                &created.code,
+            )
             .await
             .unwrap();
         let made = spoolframe_protocol::invite::parse_link(&found.link).unwrap();
         assert_eq!(
             (made.server, made.name.as_deref(), made.code.is_some()),
-            (link.server.clone(), Some("Home Media"), true)
+            (link.server, Some("Home Media"), true)
         );
         let session = client
             .redeem_invite_code(
-                &link.server,
+                &spoolframe_client_sdk::parse_server_key(&link.server.to_string()).unwrap(),
                 link.addrs.clone(),
                 &created.code,
                 "mum",
@@ -2507,7 +2556,7 @@ mod sdk {
         assert_eq!(
             client
                 .redeem_invite_code(
-                    &link.server,
+                    &spoolframe_client_sdk::parse_server_key(&link.server.to_string()).unwrap(),
                     Vec::new(),
                     &created.code,
                     "dad",
@@ -2537,7 +2586,7 @@ mod sdk {
                 role: None,
             })
             .await;
-        let server = invites.server.server.id().to_string();
+        let server = crate::support::key(invites.server.server.id());
         let phone = new_device().await;
         let (identity, _phrase) = phone.portable().create("Sam").await.unwrap();
         let session = phone
@@ -2574,7 +2623,7 @@ mod sdk {
                 role: None,
             })
             .await;
-        let server = invites.server.server.id().to_string();
+        let server = crate::support::key(invites.server.server.id());
         let phone = new_device().await;
         let (identity, _phrase) = phone.portable().create("Sam").await.unwrap();
         phone
@@ -2590,12 +2639,14 @@ mod sdk {
         });
         authorized.unwrap();
         let paired = paired.unwrap();
-        let mut servers: Vec<String> = paired
+        let mut servers: Vec<spoolframe_protocol::EndpointKey> = paired
             .servers
             .iter()
-            .map(|s| s.endpoint_id.clone())
+            .map(|s| s.endpoint_id.parse().unwrap())
             .collect();
-        servers.push("ab".repeat(32));
+        // Not a point on the curve: no server answers to it.
+        let nowhere = spoolframe_protocol::EndpointKey::from_bytes([0xab; 32]);
+        servers.push(nowhere);
         let guests = tv.portable().guest_list().await.unwrap();
         assert_eq!(
             guests
@@ -2605,11 +2656,15 @@ mod sdk {
             [(identity, Some("Home Media"))]
         );
         let signed = tv.sign_in_paired(identity, &servers).await;
-        let signed_in: Vec<String> = signed.sessions.iter().map(|s| s.server()).collect();
-        let failed: Vec<&str> = signed.failed.iter().map(|(s, _)| s.as_str()).collect();
+        let signed_in: Vec<String> = signed
+            .sessions
+            .iter()
+            .map(|s| s.server().to_string())
+            .collect();
+        let failed: Vec<_> = signed.failed.iter().map(|(s, _)| *s).collect();
         assert_eq!(
             (signed_in, failed),
-            (vec![server], vec!["ab".repeat(32).as_str()])
+            (vec![server.to_string()], vec![Some(nowhere)])
         );
         phone.close().await;
         tv.close().await;
@@ -2626,7 +2681,11 @@ mod sdk {
         for _ in 0..5 {
             assert_eq!(
                 client
-                    .look_up_invite_code(&link.server, link.addrs.clone(), super::WRONG)
+                    .look_up_invite_code(
+                        &spoolframe_client_sdk::parse_server_key(&link.server.to_string()).unwrap(),
+                        link.addrs.clone(),
+                        super::WRONG
+                    )
                     .await
                     .unwrap()
                     .outcome,
@@ -2648,7 +2707,7 @@ mod sdk {
         let invites = invites("sdk-lookup-refused").await;
         let created = invites.create(create_user()).await;
         let no_code = invites.root.invite_link().await.unwrap().link;
-        let id = invites.server.server.id().to_string();
+        let id = crate::support::key(invites.server.server.id());
         let client = new_device().await;
         assert_eq!(
             client
@@ -2730,7 +2789,7 @@ mod sdk {
 
         let invites = invites("sdk-invite-log-sink").await;
         let created = invites.create(create_user()).await;
-        let id = invites.server.server.id().to_string();
+        let id = crate::support::key(invites.server.server.id());
         let storage = Arc::new(MemoryStorage::default());
         let client = support::sdk_client(storage.clone(), device())
             .await
@@ -2743,7 +2802,7 @@ mod sdk {
             .redeem_invite(&link, "mum", None, PASSWORD)
             .await
             .unwrap();
-        tokens_given.extend(tokens(&storage, &id).await);
+        tokens_given.extend(tokens(&storage, &id.to_string()).await);
         let pin = "482915";
         joined.set_pin(pin, None).await.unwrap();
         joined.set_pin_required(None, true).await.unwrap();
@@ -2764,10 +2823,10 @@ mod sdk {
         assert!(mum.user().locked);
         mum.unlock(pin).await.unwrap();
         mum.libraries().await.unwrap();
-        tokens_given.extend(tokens(&storage, &id).await);
+        tokens_given.extend(tokens(&storage, &id.to_string()).await);
         // Signed in again with the password: still behind the PIN here.
         client.sign_in(&id, "mum", PASSWORD, false).await.unwrap();
-        tokens_given.extend(tokens(&storage, &id).await);
+        tokens_given.extend(tokens(&storage, &id.to_string()).await);
 
         let portable = spoolframe_client_sdk::portable::Portable::new(storage.clone());
         let (_, phrase) = portable.create("Mum").await.unwrap();
@@ -2862,7 +2921,7 @@ mod with_passkey {
     async fn creation(device: &TestClient, begun: Response) -> PasskeyCreation {
         match begun {
             Response::Ok(Reply::PasskeyRegistrationBegun(begun)) => begun.for_server(
-                device.conn.remote_id().as_bytes(),
+                &spoolframe_protocol::EndpointKey::from_bytes(*device.conn.remote_id().as_bytes()),
                 &device.server_id().await,
             ),
             other => panic!("not begun: {other:?}"),
@@ -2942,9 +3001,10 @@ mod with_passkey {
             .call(None, Request::BeginPasskeySignIn { username: None })
             .await
         {
-            Response::Ok(Reply::PasskeySignInBegun(begun)) => {
-                begun.for_server(tv.conn.remote_id().as_bytes(), &tv.server_id().await)
-            }
+            Response::Ok(Reply::PasskeySignInBegun(begun)) => begun.for_server(
+                &spoolframe_protocol::EndpointKey::from_bytes(*tv.conn.remote_id().as_bytes()),
+                &tv.server_id().await,
+            ),
             other => panic!("{other:?}"),
         };
         let signed = Request::FinishPasskeySignIn {

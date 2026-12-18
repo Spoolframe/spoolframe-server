@@ -8,7 +8,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use spoolframe_client_sdk::{MemoryStorage, SdkError};
-use spoolframe_protocol::fingerprint;
 use spoolframe_server::admin::{Admin, LookupDocument, Origins, StatusSource, TrustedProxies};
 
 use crate::relays::{device_on, reaches, relay, server_on};
@@ -29,7 +28,9 @@ async fn web(
         support::transcoding(),
     )
     .with_lookup_document(document);
-    status.set_endpoint_id(server.server.id().to_string());
+    status.set_endpoint_id(spoolframe_kernel::identity::endpoint_key(
+        &server.server.id(),
+    ));
     status.set_told(server.server.told());
     spoolframe_server::admin::serve(
         listen,
@@ -197,7 +198,7 @@ async fn a_server_found_by_its_address_is_connected_pinned_and_reached_through_i
     let (relay, url) = relay().await;
     let server = server_on("lookup-flow", &url).await;
     let (addr, _web) = published(&server).await;
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     let storage = Arc::new(MemoryStorage::default());
     let client = device_on(false, storage.clone()).await;
     client.allow_http_lookups();
@@ -207,10 +208,10 @@ async fn a_server_found_by_its_address_is_connected_pinned_and_reached_through_i
         .await
         .unwrap();
     assert_eq!(
-        (found.endpoint_id.as_str(), found.name.as_str()),
-        (id.as_str(), "Home Media")
+        (&found.endpoint_id, found.name.as_str()),
+        (&id, "Home Media")
     );
-    assert_eq!(found.fingerprint, fingerprint::of_hex(&id).unwrap());
+    assert_eq!(found.fingerprint, id.fingerprint());
     assert_eq!(found.relays, [url.to_string()]);
     assert!(found.addrs.iter().all(public), "{:?}", found.addrs);
     // Nothing saved by the lookup.
@@ -240,8 +241,8 @@ async fn another_key_at_the_address_is_an_identity_change_the_user_approves() {
     let (relay, url) = relay().await;
     let old = server_on("lookup-old-key", &url).await;
     let new = server_on("lookup-new-key", &url).await;
-    let old_id = old.server.id().to_string();
-    let new_id = new.server.id().to_string();
+    let old_id = crate::support::key(old.server.id());
+    let new_id = crate::support::key(new.server.id());
     let (addr, web_old) = published(&old).await;
     let storage = Arc::new(MemoryStorage::default());
     let client = device_on(false, storage.clone()).await;
@@ -269,22 +270,19 @@ async fn another_key_at_the_address_is_an_identity_change_the_user_approves() {
     assert_eq!(
         changed,
         SdkError::IdentityChanged {
-            saved: old_id.clone(),
-            now: new_id.clone(),
-            server_id: Some(old.server_id.to_string())
+            saved: old_id,
+            now: new_id,
+            server_id: Some(old.server_id.clone())
         }
     );
-    let prints = (
-        fingerprint::of_hex(&old_id).unwrap(),
-        fingerprint::of_hex(&new_id).unwrap(),
-    );
+    let prints = (old_id.fingerprint(), new_id.fingerprint());
     assert_eq!(changed.fingerprints(), Some(prints.clone()));
     // As the apps see it: both keys and both fingerprints.
     assert_eq!(
         spoolframe_client_ffi::SpoolError::from(changed),
         spoolframe_client_ffi::SpoolError::IdentityChanged {
-            saved: old_id.clone(),
-            now: new_id.clone(),
+            saved: old_id.to_string(),
+            now: new_id.to_string(),
             server_id: Some(old.server_id.to_string()),
             saved_fingerprint: prints.0,
             now_fingerprint: prints.1,
@@ -314,13 +312,13 @@ async fn another_key_at_the_address_is_an_identity_change_the_user_approves() {
 #[tokio::test]
 async fn a_saved_server_s_own_addresses_are_kept_and_dialled() {
     let server = TestServer::start("lookup-own-addrs").await;
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     let addrs: Vec<SocketAddr> = server.server.addr().ip_addrs().copied().collect();
     let storage = Arc::new(MemoryStorage::default());
     let client = device_on(false, storage.clone()).await;
     assert_eq!(
         client.set_server_addresses(&id, addrs.clone()).await,
-        Err(SdkError::NotPinned(id.clone()))
+        Err(SdkError::NotPinned(id.clone().to_string()))
     );
     client.add_address(&id, addrs.clone()).unwrap();
     client.connect(&id).await.unwrap();

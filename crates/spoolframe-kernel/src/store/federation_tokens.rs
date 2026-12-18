@@ -4,7 +4,13 @@
 //! redeems a token once ([`Store::redeem_federation_token`]) and counts
 //! the play served then, by who redeemed it.
 
+use spoolframe_protocol_types::EndpointKey;
+use spoolframe_protocol_types::federation::TokenScope;
+use spoolframe_types::{LibraryId, MediaId};
+
+use super::federation::PeerId;
 use super::{Store, StoreError};
+use crate::principal::Principal;
 
 /// A day in seconds: plays are also counted a UTC day at a time, for the
 /// Federation page's week.
@@ -15,58 +21,105 @@ pub const DAY: i64 = 86_400;
 pub struct NewToken<'a> {
     /// blake3 of the token, hex.
     pub token_hash: &'a str,
-    pub peer: &'a str,
-    /// `remote:<serverid>:<uuid>`.
-    pub principal: &'a str,
-    pub item: &'a str,
-    pub library: &'a str,
-    /// The device's endpoint id, hex.
-    pub device: &'a str,
-    /// `play` or `download` (P8-07).
-    pub scope: &'a str,
+    pub peer: &'a PeerId,
+    /// A [`Principal::RemoteUser`].
+    pub principal: &'a Principal,
+    pub item: &'a MediaId,
+    pub library: &'a LibraryId,
+    /// The device's endpoint key.
+    pub device: &'a EndpointKey,
+    /// [`TokenScope::Play`] or [`TokenScope::Download`] (P8-07):
+    /// [`TokenScope::Unknown`] is not stored.
+    pub scope: TokenScope,
     pub expires_at: i64,
     /// The user's track preferences on their own server, as JSON (P8-04).
     pub preferences: Option<&'a str>,
     /// A device's download token's one download, by this server's id
     /// (P8-07).
-    pub download: Option<&'a str>,
-    /// The key the assertion came from, hex: kept only while it is still
-    /// the pair's.
-    pub asserted_by: &'a str,
+    pub download: Option<&'a spoolframe_protocol_types::DownloadId>,
+    /// The key the assertion came from: kept only while it is still the
+    /// pair's.
+    pub asserted_by: &'a EndpointKey,
 }
 
-/// A token kept, as P8-04 reads it to redeem it.
+/// A token kept, as P8-04 reads it to redeem it. A row whose columns do
+/// not read is no token ([`Store::federation_token`]).
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct TokenRecord {
-    pub peer: String,
-    pub principal: String,
-    pub item: String,
-    pub library: String,
-    pub device: String,
-    pub scope: String,
+    pub peer: PeerId,
+    pub principal: Principal,
+    pub item: MediaId,
+    pub library: LibraryId,
+    pub device: EndpointKey,
+    pub scope: TokenScope,
     pub created_at: i64,
     pub expires_at: i64,
     pub used_at: Option<i64>,
 }
 
+/// A token's row as stored, its columns as text.
+#[derive(sqlx::FromRow)]
+struct StoredToken {
+    peer: PeerId,
+    principal: String,
+    item: String,
+    library: String,
+    device: String,
+    scope: String,
+    created_at: i64,
+    expires_at: i64,
+    used_at: Option<i64>,
+}
+
+impl StoredToken {
+    /// The token, or `None` with a warning when a column does not read:
+    /// such a token is refused as one not kept is, as it was when its
+    /// redemption read each column itself, never a store failure.
+    fn read(self) -> Option<TokenRecord> {
+        let scope = match self.scope.as_str() {
+            "play" => TokenScope::Play,
+            "download" => TokenScope::Download,
+            _ => None?,
+        };
+        let read = || {
+            Some(TokenRecord {
+                peer: self.peer.clone(),
+                principal: self.principal.parse().ok()?,
+                item: self.item.parse().ok()?,
+                library: self.library.parse().ok()?,
+                device: self.device.parse().ok()?,
+                scope,
+                created_at: self.created_at,
+                expires_at: self.expires_at,
+                used_at: self.used_at,
+            })
+        };
+        let record = read();
+        if record.is_none() {
+            tracing::warn!(peer = %self.peer, "a kept token whose columns do not read is refused");
+        }
+        record
+    }
+}
+
 /// A token redeemed (P8-04): what it opens.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct RedeemedToken {
-    pub peer: String,
-    pub principal: String,
-    pub item: String,
-    pub library: String,
-    pub scope: String,
+    pub peer: PeerId,
+    pub principal: Principal,
+    pub item: MediaId,
+    pub library: LibraryId,
+    pub scope: TokenScope,
     /// The user's track preferences on their own server, as JSON (P8-04).
     pub preferences: Option<String>,
-    /// The pair's endpoint, hex: a token it redeemed itself is a proxied
+    /// The pair's endpoint: a token it redeemed itself is a proxied
     /// play's.
-    pub peer_endpoint: String,
+    pub peer_endpoint: EndpointKey,
     /// What the pair is called here: its alias, else what it calls
     /// itself.
     pub peer_name: String,
     /// A device's download token's one download (P8-07).
-    pub download: Option<String>,
+    pub download: Option<spoolframe_protocol_types::DownloadId>,
 }
 
 /// The most tokens that work at once (H3): per pair and user, and per
@@ -157,7 +210,7 @@ impl Store {
         // kept, minted while the key was still the pair's.
         let shared = Self::granted_endpoint_on(&mut *tx, token.peer, token.library)
             .await?
-            .is_some_and(|pinned| pinned == token.asserted_by);
+            .is_some_and(|pinned| pinned == *token.asserted_by);
         if !shared {
             return Ok(TokenKept::NotShared);
         }
@@ -203,7 +256,7 @@ impl Store {
         Ok(TokenKept::Kept)
     }
 
-    /// Redeem the token whose hash is `token_hash` from `device` (hex), now
+    /// Redeem the token whose hash is `token_hash` from `device`, now
     /// (P8-04): what it opens, if it was minted for that endpoint, is
     /// unused and unexpired, and its pair and its library's grant are
     /// live. Used up by this, in one statement, so two redemptions at once
@@ -211,7 +264,7 @@ impl Store {
     pub async fn redeem_federation_token(
         &self,
         token_hash: &str,
-        device: &str,
+        device: &EndpointKey,
     ) -> Result<Option<RedeemedToken>, StoreError> {
         Ok(sqlx::query_as(
             "UPDATE federation_tokens SET used_at = ?3 \
@@ -234,13 +287,13 @@ impl Store {
         .await?)
     }
 
-    /// The hashes of the tokens minted for `device` (hex) and kept, each
+    /// The hashes of the tokens minted for `device` and kept, each
     /// with whether it works now: unused and unexpired (P8-04). What its
     /// relay token is checked against: one that matches a token used up
     /// or expired is the device's own, stale, not a guess.
     pub async fn federation_tokens_of(
         &self,
-        device: &str,
+        device: &EndpointKey,
     ) -> Result<Vec<(String, bool)>, StoreError> {
         Ok(sqlx::query_as(
             "SELECT token_hash, used_at IS NULL AND expires_at > ?2 FROM federation_tokens \
@@ -256,7 +309,7 @@ impl Store {
     /// or played by the device itself (P8-04): at its token's redemption.
     pub async fn count_federation_served(
         &self,
-        peer: &str,
+        peer: &PeerId,
         proxied: bool,
     ) -> Result<(), StoreError> {
         sqlx::query(
@@ -275,7 +328,7 @@ impl Store {
 
     /// Count a play of pair `peer`'s item that this server plays on to
     /// its own user's device (P8-04): one of the plays it asserted.
-    pub async fn count_federation_proxied(&self, peer: &str) -> Result<(), StoreError> {
+    pub async fn count_federation_proxied(&self, peer: &PeerId) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO federation_plays (peer, side, proxied) VALUES (?1, 'asserted', 1) \
              ON CONFLICT (peer, side) DO UPDATE SET proxied = proxied + 1",
@@ -290,7 +343,7 @@ impl Store {
     /// Add `plays` and `proxied` to pair `peer`'s count on `side` today.
     async fn count_federation_day(
         &self,
-        peer: &str,
+        peer: &PeerId,
         side: PlaySide,
         plays: i64,
         proxied: i64,
@@ -315,7 +368,7 @@ impl Store {
     /// day) on, as (day, plays, proxied): days with none are left out.
     pub async fn federation_play_days(
         &self,
-        peer: &str,
+        peer: &PeerId,
         side: PlaySide,
         since: i64,
     ) -> Result<Vec<(i64, u64, u64)>, StoreError> {
@@ -351,22 +404,23 @@ impl Store {
         &self,
         token_hash: &str,
     ) -> Result<Option<TokenRecord>, StoreError> {
-        Ok(sqlx::query_as(
+        let stored: Option<StoredToken> = sqlx::query_as(
             "SELECT peer, principal, item, library, device, scope, created_at, expires_at, \
                     used_at \
              FROM federation_tokens WHERE token_hash = ?1",
         )
         .bind(token_hash)
         .fetch_optional(&self.pool)
-        .await?)
+        .await?;
+        Ok(stored.and_then(StoredToken::read))
     }
 
     /// Delete pair `peer`'s tokens for items of `library`, or all of its
     /// tokens with `None`: how many went.
     pub async fn delete_federation_tokens(
         &self,
-        peer: &str,
-        library: Option<&str>,
+        peer: &PeerId,
+        library: Option<&spoolframe_types::LibraryId>,
     ) -> Result<u64, StoreError> {
         Ok(sqlx::query(
             "DELETE FROM federation_tokens WHERE peer = ?1 AND (?2 IS NULL OR library = ?2)",
@@ -392,7 +446,7 @@ impl Store {
     /// Count a play across pair `peer`, on `side`, now.
     pub async fn count_federation_play(
         &self,
-        peer: &str,
+        peer: &PeerId,
         side: PlaySide,
     ) -> Result<(), StoreError> {
         sqlx::query(
@@ -409,7 +463,7 @@ impl Store {
     /// Count an assertion refused across pair `peer`, on `side`.
     pub async fn count_federation_refusal(
         &self,
-        peer: &str,
+        peer: &PeerId,
         side: PlaySide,
     ) -> Result<(), StoreError> {
         sqlx::query(
@@ -426,7 +480,7 @@ impl Store {
     /// The counts of pair `peer` on `side`; all zero before the first.
     pub async fn federation_plays(
         &self,
-        peer: &str,
+        peer: &PeerId,
         side: PlaySide,
     ) -> Result<PlayCount, StoreError> {
         let row: Option<(i64, i64, i64)> = sqlx::query_as(
@@ -451,16 +505,16 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::super::federation::NewPeer;
-    use super::super::test_helpers::{TestStore, test_store};
+    use super::super::test_helpers::{TestStore, parsed, test_store};
     use super::*;
 
-    async fn paired(test: &str) -> (TestStore, String) {
+    async fn paired(test: &str) -> (TestStore, PeerId) {
         let store = test_store(test).await;
         let peer = store
             .add_peer(
                 NewPeer {
-                    server_id: "mzxw6ytbojtg633c",
-                    endpoint_id: BOB_S_KEY,
+                    server_id: &"mzxw6ytbojtg633c".parse().unwrap(),
+                    endpoint_id: &BOB_S_KEY,
                     display_name: "Bob's server",
                     addrs: &[],
                     relays: &[],
@@ -471,7 +525,11 @@ mod tests {
             .unwrap();
         for library in ["plex:1", "plex:2"] {
             store
-                .grant_library(&peer.id, library, "alice")
+                .grant_library(
+                    &peer.id,
+                    crate::store::test_helpers::parsed(library),
+                    "alice",
+                )
                 .await
                 .unwrap();
         }
@@ -494,21 +552,25 @@ mod tests {
     }
 
     const BOB: &str = "remote:mzxw6ytbojtg633c:00000000-0000-0000-0000-000000000007";
-    const BOB_S_KEY: &str = "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b";
+    const BOB_S_KEY: EndpointKey = EndpointKey::from_bytes([0x0b; 32]);
 
-    fn token<'a>(hash: &'a str, peer: &'a str, library: &'a str, expires_at: i64) -> NewToken<'a> {
+    /// The device the tests' tokens are minted for, and another.
+    const AB: EndpointKey = EndpointKey::from_bytes([0xab; 32]);
+    const CD: EndpointKey = EndpointKey::from_bytes([0xcd; 32]);
+
+    fn token<'a>(hash: &'a str, peer: &'a PeerId, library: &str, expires_at: i64) -> NewToken<'a> {
         NewToken {
             token_hash: hash,
             peer,
-            principal: BOB,
-            item: "plex:movie:1",
-            library,
-            device: "ab",
-            scope: "play",
+            principal: parsed(BOB),
+            item: parsed("plex:movie:1"),
+            library: parsed(library),
+            device: &AB,
+            scope: TokenScope::Play,
             expires_at,
             preferences: None,
             download: None,
-            asserted_by: BOB_S_KEY,
+            asserted_by: &BOB_S_KEY,
         }
     }
 
@@ -521,25 +583,62 @@ mod tests {
         keep(&store, token("h1", &peer, "plex:1", now + 300)).await;
         keep(&store, token("h2", &peer, "plex:2", now + 600)).await;
         let kept = store.federation_token("h1").await.unwrap().unwrap();
-        assert_eq!((kept.item.as_str(), kept.used_at), ("plex:movie:1", None));
+        assert_eq!(
+            (kept.item.to_string().as_str(), kept.used_at),
+            ("plex:movie:1", None)
+        );
         assert_eq!(store.prune_federation_tokens().await.unwrap(), 0);
         store.clock().advance(std::time::Duration::from_secs(300));
         assert_eq!(store.prune_federation_tokens().await.unwrap(), 1);
         assert_eq!(store.federation_token("h1").await.unwrap(), None);
         assert_eq!(
             store
-                .delete_federation_tokens(&peer, Some("plex:1"))
+                .delete_federation_tokens(&peer, Some(crate::store::test_helpers::parsed("plex:1")))
                 .await
                 .unwrap(),
             0
         );
         assert_eq!(
             store
-                .delete_federation_tokens(&peer, Some("plex:2"))
+                .delete_federation_tokens(&peer, Some(crate::store::test_helpers::parsed("plex:2")))
                 .await
                 .unwrap(),
             1
         );
+    }
+
+    /// A kept token whose principal, item, library, device or scope does
+    /// not read is no token, as when the redemption read each itself: it
+    /// is refused as invalid, never a store failure.
+    #[tokio::test]
+    async fn a_token_whose_columns_do_not_read_is_none() {
+        let (store, peer) = paired("fed-tokens-unreadable").await;
+        let later = store.now() + 300;
+        for (column, update) in [
+            (
+                "principal",
+                "UPDATE federation_tokens SET principal = 'nobody'",
+            ),
+            ("item", "UPDATE federation_tokens SET item = 'future:1'"),
+            ("library", "UPDATE federation_tokens SET library = ''"),
+            (
+                "device",
+                "UPDATE federation_tokens SET device = 'not a key'",
+            ),
+            ("scope", "UPDATE federation_tokens SET scope = 'future'"),
+        ] {
+            keep(&store, token("h1", &peer, "plex:1", later)).await;
+            sqlx::query(update).execute(&store.pool).await.unwrap();
+            assert_eq!(
+                store.federation_token("h1").await.unwrap(),
+                None,
+                "{column}"
+            );
+            sqlx::query("DELETE FROM federation_tokens")
+                .execute(&store.pool)
+                .await
+                .unwrap();
+        }
     }
 
     /// Unpairing deletes every token of the pair.
@@ -589,12 +688,12 @@ mod tests {
             "h1 has expired"
         );
         let carol = NewToken {
-            principal: "remote:mzxw6ytbojtg633c:00000000-0000-0000-0000-000000000008",
+            principal: parsed("remote:mzxw6ytbojtg633c:00000000-0000-0000-0000-000000000008"),
             ..token("h5", &peer, "plex:1", now + 300)
         };
         assert_eq!(kept(carol).await.unwrap(), TokenKept::Kept);
         let dave = NewToken {
-            principal: "remote:mzxw6ytbojtg633c:00000000-0000-0000-0000-000000000009",
+            principal: parsed("remote:mzxw6ytbojtg633c:00000000-0000-0000-0000-000000000009"),
             ..token("h6", &peer, "plex:1", now + 300)
         };
         assert_eq!(
@@ -602,9 +701,12 @@ mod tests {
             TokenKept::TooMany,
             "the pair holds three"
         );
-        store.revoke_library_grant(&peer, "plex:2").await.unwrap();
+        store
+            .revoke_library_grant(&peer, crate::store::test_helpers::parsed("plex:2"))
+            .await
+            .unwrap();
         let revoked = NewToken {
-            principal: "remote:mzxw6ytbojtg633c:00000000-0000-0000-0000-00000000000a",
+            principal: parsed("remote:mzxw6ytbojtg633c:00000000-0000-0000-0000-00000000000a"),
             ..token("h7", &peer, "plex:2", now + 300)
         };
         let fresh = store
@@ -659,7 +761,7 @@ mod tests {
             per_peer: 100,
         };
         let download = |hash| NewToken {
-            scope: "download",
+            scope: TokenScope::Download,
             ..token(hash, &peer, "plex:1", now + 300)
         };
         for hash in ["p1", "p2"] {
@@ -798,28 +900,31 @@ mod tests {
         let now = store.now();
         keep(&store, token("h1", &peer, "plex:1", now + 300)).await;
         assert_eq!(
-            store.redeem_federation_token("h1", "cd").await.unwrap(),
+            store.redeem_federation_token("h1", &CD).await.unwrap(),
             None,
             "another device"
         );
         let redeemed = store
-            .redeem_federation_token("h1", "ab")
+            .redeem_federation_token("h1", &AB)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(
-            (redeemed.item.as_str(), redeemed.library.as_str()),
+            (
+                redeemed.item.to_string().as_str(),
+                redeemed.library.to_string().as_str()
+            ),
             ("plex:movie:1", "plex:1")
         );
         assert_eq!(
-            store.redeem_federation_token("h1", "ab").await.unwrap(),
+            store.redeem_federation_token("h1", &AB).await.unwrap(),
             None,
             "used"
         );
         keep(&store, token("h2", &peer, "plex:1", now + 300)).await;
         store.clock().advance(std::time::Duration::from_secs(300));
         assert_eq!(
-            store.redeem_federation_token("h2", "ab").await.unwrap(),
+            store.redeem_federation_token("h2", &AB).await.unwrap(),
             None,
             "expired"
         );
@@ -833,14 +938,17 @@ mod tests {
         let later = store.now() + 300;
         keep(&store, token("h1", &peer, "plex:1", later)).await;
         keep(&store, token("h2", &peer, "plex:2", later)).await;
-        store.revoke_library_grant(&peer, "plex:1").await.unwrap();
+        store
+            .revoke_library_grant(&peer, crate::store::test_helpers::parsed("plex:1"))
+            .await
+            .unwrap();
         assert_eq!(
-            store.redeem_federation_token("h1", "ab").await.unwrap(),
+            store.redeem_federation_token("h1", &AB).await.unwrap(),
             None
         );
         assert!(
             store
-                .redeem_federation_token("h2", "ab")
+                .redeem_federation_token("h2", &AB)
                 .await
                 .unwrap()
                 .is_some()

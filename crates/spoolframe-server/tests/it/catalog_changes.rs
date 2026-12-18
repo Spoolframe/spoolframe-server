@@ -788,14 +788,14 @@ async fn app(
     let client = Client::open_with_options(Arc::new(MemoryStorage::default()), device, options)
         .await
         .unwrap();
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     client
         .add_address(&id, server.server.addr().ip_addrs().copied().collect())
         .unwrap();
     client.connect(&id).await.unwrap();
     client.pin(&id, true).await.unwrap();
     let alice = client.sign_in(&id, "alice", PASSWORD, false).await.unwrap();
-    (client, alice, id)
+    (client, alice, id.to_string())
 }
 
 fn title(detail: spoolframe_client_sdk::ItemDetail) -> String {
@@ -860,7 +860,9 @@ async fn a_client_dropped_after_a_cached_read_is_let_go() {
     let (client, alice, id) = app(&server).await;
     alice.item(&film("21")).await.unwrap();
     let _screen = alice.catalog_changes();
-    let mut link = client.state(&id).unwrap();
+    let mut link = client
+        .state(&spoolframe_client_sdk::parse_server_key(&id).unwrap())
+        .unwrap();
     let weak = client.downgrade();
     drop(alice);
     drop(client);
@@ -889,7 +891,9 @@ async fn an_edit_made_while_the_app_was_away_shows_once_it_is_back() {
     let (client, alice, id) = app(&server).await;
     let mut screen = alice.catalog_changes();
     assert_eq!(title(alice.item(&film("1001")).await.unwrap()), "Before");
-    let mut link = client.state(&id).unwrap();
+    let mut link = client
+        .state(&spoolframe_client_sdk::parse_server_key(&id).unwrap())
+        .unwrap();
     let (dir, server_clock) = (server.dir.clone(), server.clock.clone());
     server.stop().await;
     while link.current() == ConnectionState::Connected {
@@ -904,7 +908,10 @@ async fn an_edit_made_while_the_app_was_away_shows_once_it_is_back() {
     };
     let server = TestServer::start_with(dir, options).await;
     client
-        .add_address(&id, server.server.addr().ip_addrs().copied().collect())
+        .add_address(
+            &spoolframe_client_sdk::parse_server_key(&id).unwrap(),
+            server.server.addr().ip_addrs().copied().collect(),
+        )
         .unwrap();
     let changed = tokio::time::timeout(std::time::Duration::from_secs(30), screen.recv())
         .await
@@ -928,7 +935,9 @@ async fn an_edit_made_before_the_app_s_link_was_replaced_shows_once_it_connects(
     let (client, alice, id) = app(&server).await;
     let mut screen = alice.catalog_changes();
     assert_eq!(title(alice.item(&film("1001")).await.unwrap()), "Before");
-    let mut link = client.state(&id).unwrap();
+    let mut link = client
+        .state(&spoolframe_client_sdk::parse_server_key(&id).unwrap())
+        .unwrap();
     let (dir, server_clock) = (server.dir.clone(), server.clock.clone());
     server.stop().await;
     while link.current() == ConnectionState::Connected {
@@ -943,10 +952,16 @@ async fn an_edit_made_before_the_app_s_link_was_replaced_shows_once_it_connects(
     };
     let server = TestServer::start_with(dir, options).await;
     client
-        .set_server_addresses(&id, server.server.addr().ip_addrs().copied().collect())
+        .set_server_addresses(
+            &spoolframe_client_sdk::parse_server_key(&id).unwrap(),
+            server.server.addr().ip_addrs().copied().collect(),
+        )
         .await
         .unwrap();
-    client.connect(&id).await.unwrap();
+    client
+        .connect(&spoolframe_client_sdk::parse_server_key(&id).unwrap())
+        .await
+        .unwrap();
     let changed = tokio::time::timeout(WAIT, screen.recv())
         .await
         .expect("no CatalogChanged within 5 s of the new link");

@@ -51,7 +51,7 @@ impl PlaybackBackend for Backend {
     }
     fn subtitle_timings(
         &self,
-    ) -> Option<(String, tokio::sync::broadcast::Receiver<spoolframe_client_sdk::SubtitleTimingEvent>)> {
+    ) -> Option<(spoolframe_client_sdk::EndpointKey, tokio::sync::broadcast::Receiver<spoolframe_client_sdk::SubtitleTimingEvent>)> {
         None
     }
     fn route(&self) -> Option<spoolframe_client_sdk::RemoteMode> {
@@ -61,7 +61,7 @@ impl PlaybackBackend for Backend {
 
 fn snapshot() -> Playback {
     Playback {
-        handle: PlaybackHandle("test-playback".into()),
+        handle: PlaybackHandle::from("test-playback"),
         plan: sdk::PlaybackPlan::Direct { container: types::Container::Mp4, video: None, audio: None, subtitle: None, source_codec: None },
         size: 2, chosen: None, epoch: 0, markers: vec![], duration: None,
         wan: None,

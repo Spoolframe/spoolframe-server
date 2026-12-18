@@ -60,11 +60,11 @@ impl ClientProtocol {
                 .await
                 .map(|statuses| Reply::Downloads {
                     downloads: statuses.downloads,
-                    gone: statuses.gone,
+                    gone: statuses.gone.into_iter().collect(),
                 })
                 .map_err(download_service_error),
             Request::CancelDownload { id } => download
-                .cancel(&caller, &id)
+                .cancel(&caller, id.as_str())
                 .await
                 .map(|()| Reply::Done)
                 .map_err(download_service_error),

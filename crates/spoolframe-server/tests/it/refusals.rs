@@ -385,7 +385,10 @@ async fn a_session_used_from_another_device_is_logged_with_its_owner() {
             ("reason", "session bound to another device"),
         ],
     );
-    assert!(!capture.text().contains(&session.0), "the token was logged");
+    assert!(
+        !capture.text().contains(session.expose()),
+        "the token was logged"
+    );
     thief.close().await;
     tv.close().await;
     server.stop().await;
@@ -484,7 +487,7 @@ async fn an_old_session_s_sensitive_request_is_logged() {
     crate::app_passkeys::sql(
         &server,
         "UPDATE sessions SET authenticated_at = authenticated_at - 3600 WHERE token_hash = ?1",
-        &SessionToken(session.0.clone()).hash(),
+        &SessionToken::from(session.expose().to_owned()).hash(),
     )
     .await;
     let (capture, _guard) = LogCapture::start();

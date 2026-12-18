@@ -15,25 +15,78 @@ use spoolframe_types::MediaId;
 use super::{AssertError, Federation};
 use crate::store::federation::PeerRecord;
 
+/// A paired server's item, routed: the live pair it is from, with the item
+/// as this server names it (`fed:`) and as that server does. Made only by
+/// [`Federation::remote_peer`], from the item alone, so an assertion can
+/// never name one pair and another pair's item.
+///
+/// It is read, but nothing outside this module builds one:
+///
+/// ```
+/// fn read(routed: &spoolframe_peering::federation::RemoteItem) -> &spoolframe_types::MediaId {
+///     let _: &spoolframe_kernel::store::federation::PeerRecord = routed.peer();
+///     routed.remote()
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn forge(
+///     peer: spoolframe_kernel::store::federation::PeerRecord,
+///     item: spoolframe_types::MediaId,
+/// ) -> spoolframe_peering::federation::RemoteItem {
+///     spoolframe_peering::federation::RemoteItem {
+///         peer,
+///         item: item.clone(),
+///         remote: item,
+///     }
+/// }
+/// ```
+#[derive(Debug, Clone)]
+pub struct RemoteItem {
+    peer: PeerRecord,
+    item: MediaId,
+    remote: MediaId,
+}
+
+impl RemoteItem {
+    /// The live pair the item is from.
+    pub fn peer(&self) -> &PeerRecord {
+        &self.peer
+    }
+
+    /// The item by this server's `fed:` id.
+    pub fn item(&self) -> &MediaId {
+        &self.item
+    }
+
+    /// The item by its own server's id.
+    pub fn remote(&self) -> &MediaId {
+        &self.remote
+    }
+}
+
 impl Federation {
-    /// The live pair `item` (a `fed:` id) is from, and the item by that
-    /// server's own id.
-    pub async fn remote_peer(&self, item: &MediaId) -> Result<(PeerRecord, MediaId), AssertError> {
+    /// `item` (a `fed:` id) routed to the live pair it is from.
+    pub async fn remote_peer(&self, item: &MediaId) -> Result<RemoteItem, AssertError> {
         let (origin, remote) = item
             .remote()
             .ok_or_else(|| AssertError::NotFederated(item.clone()))?;
         let peer = self
-            .live_peer_by_server_id(origin)
+            .live_peer_by_server_id(&origin)
             .await?
-            .ok_or_else(|| AssertError::NotPaired(origin.to_owned()))?;
-        Ok((peer, remote))
+            .ok_or_else(|| AssertError::NotPaired(origin.clone()))?;
+        Ok(RemoteItem {
+            peer,
+            item: item.clone(),
+            remote,
+        })
     }
 
     /// Where `peer`, a live pair, may be dialled.
     pub fn remote_hints(&self, peer: &PeerRecord) -> RemoteHints {
         RemoteHints {
             server_id: peer.server_id.clone(),
-            endpoint_id: peer.endpoint_id.clone(),
+            endpoint_id: peer.endpoint_id,
             addrs: peer.addrs.clone(),
             // A device dials these: none on a host that is not public
             // (M8-07), a pair's kept before that check among them.

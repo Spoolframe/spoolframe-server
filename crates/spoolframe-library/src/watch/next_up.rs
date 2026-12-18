@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use futures_util::{StreamExt, stream};
 use spoolframe_protocol::next_up::BlockedShow;
-use spoolframe_types::{Item, MediaId};
+use spoolframe_types::{Item, MediaId, Namespace};
 
 use super::{CATALOG_FETCHES, NEXT_UP_SHOWS, Watch, WatchError};
 use crate::principal::Principal;
@@ -32,10 +32,8 @@ impl Watch {
         from: Option<ConnectionId>,
     ) -> Result<(), WatchError> {
         let ids = self.served_show_ids(show).await?;
-        self.store.keep_show_ids(&show.to_string(), &ids).await?;
-        self.store
-            .hide_next_up(principal, &show.to_string(), &ids)
-            .await?;
+        self.store.keep_show_ids(show, &ids).await?;
+        self.store.hide_next_up(principal, show, &ids).await?;
         self.next_up_changed(principal, show, from);
         Ok(())
     }
@@ -47,9 +45,7 @@ impl Watch {
         show: &MediaId,
         from: Option<ConnectionId>,
     ) -> Result<(), WatchError> {
-        self.store
-            .unhide_next_up(principal, &show.to_string())
-            .await?;
+        self.store.unhide_next_up(principal, show).await?;
         self.next_up_changed(principal, show, from);
         Ok(())
     }
@@ -63,10 +59,8 @@ impl Watch {
         from: Option<ConnectionId>,
     ) -> Result<(), WatchError> {
         let ids = self.served_show_ids(show).await?;
-        self.store.keep_show_ids(&show.to_string(), &ids).await?;
-        self.store
-            .block_next_up(principal, &show.to_string(), &ids)
-            .await?;
+        self.store.keep_show_ids(show, &ids).await?;
+        self.store.block_next_up(principal, show, &ids).await?;
         self.next_up_changed(principal, show, from);
         Ok(())
     }
@@ -78,9 +72,7 @@ impl Watch {
         show: &MediaId,
         from: Option<ConnectionId>,
     ) -> Result<(), WatchError> {
-        self.store
-            .unblock_next_up(principal, &show.to_string())
-            .await?;
+        self.store.unblock_next_up(principal, show).await?;
         self.next_up_changed(principal, show, from);
         Ok(())
     }
@@ -97,19 +89,17 @@ impl Watch {
     ) -> Result<Vec<BlockedShow>, WatchError> {
         // A paired server's show only to a connection that named
         // federation (P8-02), as every reply keeps `fed:` ids from others.
-        let blocks: Vec<(String, i64)> = self
+        let blocks: Vec<(MediaId, i64)> = self
             .store
             .next_up_blocks(principal)
             .await?
             .into_iter()
-            .filter(|(id, _)| federated || !id.starts_with("fed:"))
+            .filter(|(id, _)| federated || id.namespace() != Namespace::Federated)
             .collect();
         let until = tokio::time::Instant::now() + LIST_WAIT;
         // A few at a time, in the order kept.
         let shows: Vec<Option<BlockedShow>> = stream::iter(blocks)
             .map(|(id, at)| async move {
-                // A key this build cannot read is no show to list.
-                let id = id.parse::<MediaId>().ok()?;
                 let found = tokio::time::timeout_at(until, self.catalog.item(&id)).await;
                 let show = match found {
                     Ok(Ok(found)) => match found.item {
@@ -146,17 +136,16 @@ impl Watch {
         &self,
         principal: Principal,
         show: &MediaId,
-        ids: &[String],
+        ids: &[spoolframe_types::ExternalId],
     ) -> Result<(), WatchError> {
-        let key = show.to_string();
         if let Some(old) = self
             .store
-            .next_up_hidden_under_another_key(principal, &key, ids)
+            .next_up_hidden_under_another_key(principal, show, ids)
             .await?
-            && self.left(&old, &key, ids).await
+            && self.left(&old, show, ids).await
         {
             self.store
-                .move_next_up_hidden(principal, &old, &key)
+                .move_next_up_hidden(principal, &old, show)
                 .await?;
         }
         Ok(())
@@ -175,7 +164,10 @@ impl Watch {
     /// a show in a library hidden from them (P9-12) is not found, as any
     /// request of theirs finds it. The ids are that lookup's, not a cache's
     /// that may hold another show's under a reused key.
-    async fn served_show_ids(&self, show: &MediaId) -> Result<Vec<String>, WatchError> {
+    async fn served_show_ids(
+        &self,
+        show: &MediaId,
+    ) -> Result<Vec<spoolframe_types::ExternalId>, WatchError> {
         Ok(self.catalog.item(show).await?.external_ids)
     }
 
@@ -203,17 +195,13 @@ impl Watch {
                 Default::default()
             } else {
                 let mut ids = self.store.show_ids_of(&page).await?;
-                let candidates: Vec<(String, Vec<String>)> = page
+                let candidates: Vec<(MediaId, Vec<spoolframe_types::ExternalId>)> = page
                     .iter()
                     .map(|key| (key.clone(), ids.remove(key).unwrap_or_default()))
                     .collect();
                 crate::store::next_up::kept_out(&hidden, &candidates)
             };
-            shows.extend(
-                page.into_iter()
-                    .filter(|show| !kept_out.contains(show))
-                    .filter_map(|show| show.parse::<MediaId>().ok()),
-            );
+            shows.extend(page.into_iter().filter(|show| !kept_out.contains(show)));
             if shows.len() >= NEXT_UP_SHOWS as usize || read < NEXT_UP_SHOWS as usize {
                 break;
             }

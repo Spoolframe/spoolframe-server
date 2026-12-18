@@ -6,7 +6,7 @@ use spoolframe_protocol::TrustedProfile;
 
 fn trusted(username: &str, auto_login: bool) -> TrustedProfile {
     TrustedProfile {
-        user_id: format!("id-{username}"),
+        user_id: format!("id-{username}").into(),
         username: username.into(),
         display_name: username.to_uppercase(),
         pin_required: false,
@@ -217,4 +217,21 @@ fn a_profile_with_a_pin_says_so() {
     );
     let required: Vec<bool> = watching.profiles.iter().map(|p| p.pin_required).collect();
     assert_eq!(required, [true, false, false]);
+}
+
+/// A profile browsed last that an app kept under a base32 spelling of its
+/// server's key (iroh read it, and the SDK kept the text as given) still
+/// reads, as that key: it stays the one browsed last.
+#[test]
+fn a_last_profile_kept_under_a_base32_key_still_reads() {
+    let key = EndpointKey::from_bytes([0xab; 32]);
+    let kept = br#"{"server": "VOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOVQ", "username": "alice"}"#;
+    let last: LastProfile = serde_json::from_slice(kept).unwrap();
+    assert_eq!(
+        last,
+        LastProfile {
+            server: key,
+            username: "alice".into(),
+        }
+    );
 }

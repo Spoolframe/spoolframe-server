@@ -1,5 +1,6 @@
 //! Items the SDK's tests build, the same in each.
 
+use sha2::Digest;
 use spoolframe_protocol::SearchHit;
 use spoolframe_types::{Item, LibraryServer};
 
@@ -31,11 +32,18 @@ pub fn hit(item: Item, origin: Option<&str>) -> SearchHit {
     SearchHit {
         play_from: item.id().clone(),
         origin: origin.map(|o| LibraryServer {
-            server_id: o.into(),
+            server_id: o.parse().expect("a server id"),
             name: o.to_uppercase(),
             online: true,
         }),
         also_on: Vec::new(),
         item,
     }
+}
+
+/// A server's key named `name` in a test: the same for the same name,
+/// another for another.
+pub fn key_of(name: &str) -> spoolframe_protocol::EndpointKey {
+    let digest = sha2::Sha256::digest(name.as_bytes());
+    crate::client::endpoint_key(&iroh::SecretKey::from_bytes(&digest.into()).public())
 }

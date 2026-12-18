@@ -34,7 +34,7 @@ async fn signed_in(server: &TestServer, username: &str, name: &str) -> (TestClie
 
 /// Make `session`'s sign-in an hour older: well past `RECENT_SIGN_IN`.
 async fn age(server: &TestServer, session: &SessionId) {
-    let hash = spoolframe_server::auth::SessionToken(session.0.clone()).hash();
+    let hash = spoolframe_server::auth::SessionToken::from(session.expose().to_owned()).hash();
     sql(
         server,
         "UPDATE sessions SET authenticated_at = authenticated_at - 3600 WHERE token_hash = ?1",
@@ -77,7 +77,7 @@ async fn register(device: &TestClient, session: &SessionId, app: &mut App, name:
         .await
     {
         Response::Ok(Reply::PasskeyRegistrationBegun(begun)) => begun.for_server(
-            device.conn.remote_id().as_bytes(),
+            &spoolframe_protocol::EndpointKey::from_bytes(*device.conn.remote_id().as_bytes()),
             &device.server_id().await,
         ),
         other => panic!("not begun: {other:?}"),
@@ -99,7 +99,7 @@ async fn begin_confirm(device: &TestClient, session: &SessionId) -> PasskeyReque
         .await
     {
         Response::Ok(Reply::PasskeySignInBegun(begun)) => begun.for_server(
-            device.conn.remote_id().as_bytes(),
+            &spoolframe_protocol::EndpointKey::from_bytes(*device.conn.remote_id().as_bytes()),
             &device.server_id().await,
         ),
         other => panic!("not begun: {other:?}"),
@@ -344,7 +344,10 @@ async fn a_confirmation_signed_for_another_server_confirms_nothing() {
         Response::Ok(Reply::PasskeySignInBegun(begun)) => begun,
         other => panic!("not begun: {other:?}"),
     };
-    let signed = app.get(&begun.for_server(&[0x55; 32], &server.server_id));
+    let signed = app.get(&begun.for_server(
+        &spoolframe_protocol::EndpointKey::from_bytes([0x55; 32]),
+        &server.server_id,
+    ));
     assert_eq!(finish_confirm(&phone, &session, signed).await, REFUSED);
     assert_eq!(phone.call(Some(&session), approve(&code)).await, NOT_RECENT);
     tv.close().await;
@@ -364,9 +367,10 @@ async fn a_confirmation_takes_only_its_own_session_s_challenge() {
         .call(None, Request::BeginPasskeySignIn { username: None })
         .await
     {
-        Response::Ok(Reply::PasskeySignInBegun(begun)) => {
-            begun.for_server(phone.conn.remote_id().as_bytes(), &phone.server_id().await)
-        }
+        Response::Ok(Reply::PasskeySignInBegun(begun)) => begun.for_server(
+            &spoolframe_protocol::EndpointKey::from_bytes(*phone.conn.remote_id().as_bytes()),
+            &phone.server_id().await,
+        ),
         other => panic!("not begun: {other:?}"),
     };
     assert_eq!(
@@ -394,9 +398,10 @@ async fn confirming_needs_a_session() {
         .call(None, Request::BeginPasskeySignIn { username: None })
         .await
     {
-        Response::Ok(Reply::PasskeySignInBegun(begun)) => {
-            begun.for_server(phone.conn.remote_id().as_bytes(), &phone.server_id().await)
-        }
+        Response::Ok(Reply::PasskeySignInBegun(begun)) => begun.for_server(
+            &spoolframe_protocol::EndpointKey::from_bytes(*phone.conn.remote_id().as_bytes()),
+            &phone.server_id().await,
+        ),
         other => panic!("not begun: {other:?}"),
     };
     for request in [

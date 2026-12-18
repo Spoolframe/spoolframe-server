@@ -7,12 +7,13 @@ use std::collections::HashMap;
 
 use spoolframe_catalog::{Catalog, CatalogError};
 use spoolframe_protocol::ServerRow;
-use spoolframe_types::{Library, LibraryServer};
+use spoolframe_types::{Library, LibraryId, LibraryServer, ServerId};
 
 use super::Federation;
 use super::cache::store_failure;
+use crate::principal::Principal;
 use crate::store::StoreError;
-use crate::store::federation::PeerRecord;
+use crate::store::federation::{PeerId, PeerRecord};
 use crate::store::federation_tokens::{DAY, PlayCount, PlaySide};
 
 /// How many items a paired server's Home row holds.
@@ -44,7 +45,7 @@ pub struct PeerPage {
 /// A library a paired server shares with this one, as cached here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Received {
-    pub library: String,
+    pub library: LibraryId,
     pub title: String,
     pub kind: String,
     /// Its films, shows or artists.
@@ -86,7 +87,7 @@ impl Federation {
     }
 
     /// The live pairs, by server id, as each is shown to a client.
-    pub(super) async fn servers(&self) -> Result<HashMap<String, LibraryServer>, StoreError> {
+    pub(super) async fn servers(&self) -> Result<HashMap<ServerId, LibraryServer>, StoreError> {
         Ok(self
             .live_peers()
             .await?
@@ -123,7 +124,7 @@ impl Federation {
             .into_iter()
             .filter_map(|mut library| {
                 let (origin, _) = library.id.remote()?;
-                library.server = Some(servers.get(origin)?.clone());
+                library.server = Some(servers.get(&origin)?.clone());
                 Some(library)
             })
             .collect())
@@ -134,8 +135,8 @@ impl Federation {
     /// what it shared most recently, or with nothing when the user turned
     /// its row off. A server whose row this server's admin turned off has
     /// none, for every user.
-    pub async fn home_rows(&self, principal: &str) -> Result<Vec<ServerRow>, StoreError> {
-        let servers: HashMap<String, LibraryServer> = self
+    pub async fn home_rows(&self, principal: &Principal) -> Result<Vec<ServerRow>, StoreError> {
+        let servers: HashMap<ServerId, LibraryServer> = self
             .live_peers()
             .await?
             .iter()
@@ -174,7 +175,7 @@ impl Federation {
     /// When this server last synced what `origin` shares with it, whole
     /// (P8-02): the latest of its libraries' syncs; `None` before the
     /// first, or while it shares nothing.
-    pub async fn last_sync(&self, origin: &str) -> Result<Option<i64>, StoreError> {
+    pub async fn last_sync(&self, origin: &ServerId) -> Result<Option<i64>, StoreError> {
         Ok(self
             .store()
             .cached_libraries(Some(origin))
@@ -208,7 +209,7 @@ impl Federation {
             store.cached_bytes(&peer.server_id),
             store.withdrawn(&peer.id, now - WEEK_DAYS * DAY),
         )?;
-        let counts: HashMap<String, i64> = counts.into_iter().collect();
+        let counts: HashMap<LibraryId, i64> = counts.into_iter().collect();
         let received = libraries
             .into_iter()
             .map(|l| Received {
@@ -259,7 +260,7 @@ impl Federation {
     /// Pair `peer`'s plays and refusals (P8-03), one count per server and
     /// never per user: of this server's items by its users, and of its
     /// items by this server's users.
-    pub async fn play_counts(&self, peer: &str) -> Result<(PlayCount, PlayCount), StoreError> {
+    pub async fn play_counts(&self, peer: &PeerId) -> Result<(PlayCount, PlayCount), StoreError> {
         tokio::try_join!(
             self.store().federation_plays(peer, PlaySide::Served),
             self.store().federation_plays(peer, PlaySide::Asserted),
@@ -270,12 +271,12 @@ impl Federation {
     /// its text), or not.
     pub async fn set_server_row(
         &self,
-        principal: &str,
-        server_id: &str,
+        principal: &Principal,
+        server_id: &ServerId,
         shown: bool,
     ) -> Result<(), ServerRowError> {
         if self.live_peer_by_server_id(server_id).await?.is_none() {
-            return Err(ServerRowError::NoSuchServer(server_id.to_owned()));
+            return Err(ServerRowError::NoSuchServer(server_id.to_string()));
         }
         self.store()
             .set_server_row(principal, server_id, shown)

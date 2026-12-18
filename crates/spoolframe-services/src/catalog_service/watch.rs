@@ -7,7 +7,7 @@ use spoolframe_protocol::HomeScreen;
 use spoolframe_protocol::next_up::BlockedShow;
 use spoolframe_protocol::playlists::Kinds;
 use spoolframe_protocol::recently_played::RecentlyPlayedPreferences;
-use spoolframe_types::{Item, MediaId};
+use spoolframe_types::{Item, MediaId, ServerId};
 
 use super::{CatalogService, CatalogServiceError, ItemsPage, MAX_PAGE, not_a_show, scoped};
 use crate::context::Caller;
@@ -29,8 +29,20 @@ impl CatalogService<'_> {
             };
             let found = self.services.catalog.item(&title).await?;
             let key = self.services.watch.title_key(&found).await;
+            // Text that is no server id names no pair: refused as one not
+            // paired is, after the title's own check, as before.
+            let from = match from.map(|text| text.parse::<ServerId>().map_err(|_| text)) {
+                Some(Err(text)) => {
+                    return Err(crate::federation::Federation::play_from_refused(
+                        &title, &key, text,
+                    )
+                    .into());
+                }
+                Some(Ok(server)) => Some(server),
+                None => None,
+            };
             federation
-                .set_play_from(caller.principal(), &title, &key, from.as_deref())
+                .set_play_from(caller.principal(), &title, &key, from.as_ref())
                 .await?;
             Ok(())
         })
@@ -218,8 +230,13 @@ impl CatalogService<'_> {
             let Some(federation) = self.federation(caller) else {
                 return Err(CatalogServiceError::Unsupported("server rows".into()));
             };
+            // Text that is no server id names no pair: refused as one not
+            // paired is.
+            let Ok(server) = server_id.parse::<ServerId>() else {
+                return Err(crate::federation::ServerRowError::NoSuchServer(server_id).into());
+            };
             federation
-                .set_server_row(&caller.principal().to_string(), &server_id, shown)
+                .set_server_row(&caller.principal(), &server, shown)
                 .await?;
             Ok(())
         })
@@ -315,7 +332,7 @@ impl CatalogService<'_> {
                 .await?;
             // Experimental (P8-02): each paired server's own row.
             if let Some(federation) = federation {
-                home.servers = federation.home_rows(&principal.to_string()).await?;
+                home.servers = federation.home_rows(&principal).await?;
                 let rows = home.servers.iter_mut().flat_map(|row| row.items.iter_mut());
                 self.fill(principal, rows).await?;
             }

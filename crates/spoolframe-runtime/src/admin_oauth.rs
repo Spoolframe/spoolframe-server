@@ -639,7 +639,7 @@ async fn token(State(api): State<AdminApi>, body: axum::body::Bytes) -> Response
     };
     let issued = async {
         let grant_type = take("grant_type")?;
-        let client_id = take("client_id")?;
+        let client_id = spoolframe_kernel::store::ids::OauthClientId::from(take("client_id")?);
         match grant_type.as_str() {
             "authorization_code" => {
                 let code = take("code")?;

@@ -46,7 +46,7 @@ async fn signed_in(test: &str) -> Signed {
 impl Signed {
     async fn live(&self) -> bool {
         self.auth
-            .api_session(&self.token.0)
+            .api_session(self.token.expose())
             .await
             .unwrap()
             .is_some()
@@ -87,7 +87,13 @@ async fn a_web_session_in_use_still_ends_12_hours_after_its_sign_in() {
 #[tokio::test]
 async fn an_unused_web_session_is_not_listed_or_counted() {
     let s = signed_in("idle-listed").await;
-    let alice = s.auth.api_session(&s.token.0).await.unwrap().unwrap().user;
+    let alice = s
+        .auth
+        .api_session(s.token.expose())
+        .await
+        .unwrap()
+        .unwrap()
+        .user;
     s.clock.advance(61 * MINUTE);
     assert_eq!(s.auth.store().list_sessions(alice).await.unwrap(), []);
     assert_eq!(s.auth.store().live_session_counts().await.unwrap(), []);

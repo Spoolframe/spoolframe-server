@@ -6,6 +6,10 @@
 //! Expanding a scope and asking the pool is the pool's
 //! (`spoolframe_vod::optimized::requests`); this module only keeps the records.
 
+use spoolframe_types::{LibraryId, MediaId, MediaKind};
+
+use super::super::ids::{OptimizedCopyId, OptimizedRequestId};
+
 use super::super::{Store, StoreError};
 use super::decode_error;
 
@@ -43,14 +47,74 @@ impl ScopeKind {
     }
 }
 
+/// What a request covers, with its id.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Scope {
+    /// A film or an episode.
+    Item(MediaId),
+    Season(MediaId),
+    Show(MediaId),
+    Library(LibraryId),
+}
+
+/// Why text is no scope of its kind: the text, then why.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{text} {why}")]
+pub struct InvalidScope {
+    pub text: String,
+    pub why: &'static str,
+}
+
+impl Scope {
+    /// The scope `text` names as `kind`: refused, saying why, for text
+    /// that is no id, or one of another kind.
+    pub fn parse(kind: ScopeKind, text: &str) -> Result<Self, InvalidScope> {
+        let bad = |why| InvalidScope {
+            text: text.to_owned(),
+            why,
+        };
+        if kind == ScopeKind::Library {
+            return text
+                .parse()
+                .map(Self::Library)
+                .map_err(|_| bad("is not a library id"));
+        }
+        let media: MediaId = text.parse().map_err(|_| bad("is not a media id"))?;
+        match (kind, media.kind()) {
+            (ScopeKind::Item, MediaKind::Movie | MediaKind::Episode) => Ok(Self::Item(media)),
+            (ScopeKind::Season, MediaKind::Season) => Ok(Self::Season(media)),
+            (ScopeKind::Show, MediaKind::Show) => Ok(Self::Show(media)),
+            (ScopeKind::Item, _) => Err(bad("is not a film or an episode")),
+            (ScopeKind::Season, _) => Err(bad("is not a season")),
+            (ScopeKind::Show, _) => Err(bad("is not a show")),
+            (ScopeKind::Library, _) => unreachable!("read as a library id above"),
+        }
+    }
+
+    pub fn kind(&self) -> ScopeKind {
+        match self {
+            Self::Item(_) => ScopeKind::Item,
+            Self::Season(_) => ScopeKind::Season,
+            Self::Show(_) => ScopeKind::Show,
+            Self::Library(_) => ScopeKind::Library,
+        }
+    }
+
+    /// Its id, as the `scope_id` column keeps it.
+    pub fn id(&self) -> String {
+        match self {
+            Self::Item(id) | Self::Season(id) | Self::Show(id) => id.to_string(),
+            Self::Library(id) => id.to_string(),
+        }
+    }
+}
+
 /// A request's row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestRow {
     /// The server's own.
-    pub id: String,
-    pub scope_kind: ScopeKind,
-    /// A media id, or a library id for a library.
-    pub scope_id: String,
+    pub id: OptimizedRequestId,
+    pub scope: Scope,
     /// A profile's name.
     pub profile: String,
     pub pinned: bool,
@@ -80,8 +144,8 @@ pub struct RequestProgress {
 /// with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnaskedItem {
-    pub request_id: String,
-    pub media_id: String,
+    pub request_id: OptimizedRequestId,
+    pub media_id: MediaId,
     pub profile: String,
     /// Its round when listed: an ask is counted only in the same round.
     pub round: i64,
@@ -90,8 +154,7 @@ pub struct UnaskedItem {
 /// A new request, or one for the same scope and profile again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewRequest<'a> {
-    pub scope_kind: ScopeKind,
-    pub scope_id: &'a str,
+    pub scope: &'a Scope,
     pub profile: &'a str,
     pub pinned: bool,
     pub estimated_bytes: u64,
@@ -109,8 +172,11 @@ fn request_row(r: &sqlx::sqlite::SqliteRow) -> Result<RequestRow, sqlx::Error> {
     use sqlx::Row;
     Ok(RequestRow {
         id: r.try_get("id")?,
-        scope_kind: ScopeKind::parse(&r.try_get::<String, _>("scope_kind")?)?,
-        scope_id: r.try_get("scope_id")?,
+        scope: {
+            let kind = ScopeKind::parse(&r.try_get::<String, _>("scope_kind")?)?;
+            let id: String = r.try_get("scope_id")?;
+            Scope::parse(kind, &id).map_err(|e| decode_error("scope_id", &e.to_string()))?
+        },
         profile: r.try_get("profile")?,
         pinned: r.try_get("pinned")?,
         estimated_bytes: super::unsigned("estimated_bytes", r.try_get("estimated_bytes")?)?,
@@ -127,15 +193,21 @@ impl Store {
     pub async fn put_optimized_request(
         &self,
         new: &NewRequest<'_>,
-        media_ids: &[String],
+        media_ids: &[MediaId],
     ) -> Result<(RequestRow, bool), StoreError> {
+        // A scope whose id is of another kind than it says (a season scope
+        // around a film) would be written and then never read back: it is
+        // refused here, before anything is.
+        let scope_id = new.scope.id();
+        Scope::parse(new.scope.kind(), &scope_id)
+            .map_err(|e| StoreError::Db(sqlx::Error::Encode(Box::new(e))))?;
         let mut tx = self.begin_write().await?;
-        let id: Option<String> = sqlx::query_scalar(
+        let id: Option<OptimizedRequestId> = sqlx::query_scalar(
             "SELECT id FROM optimized_requests \
              WHERE scope_kind = ?1 AND scope_id = ?2 AND profile = ?3",
         )
-        .bind(new.scope_kind.as_str())
-        .bind(new.scope_id)
+        .bind(new.scope.kind().as_str())
+        .bind(&scope_id)
         .bind(new.profile)
         .fetch_optional(&mut *tx)
         .await?;
@@ -154,15 +226,15 @@ impl Store {
                 id
             }
             None => {
-                let id = uuid::Uuid::new_v4().simple().to_string();
+                let id = OptimizedRequestId::from(uuid::Uuid::new_v4().simple().to_string());
                 sqlx::query(
                     "INSERT INTO optimized_requests (id, scope_kind, scope_id, profile, pinned, \
                      estimated_bytes, created_by, created_at) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 )
                 .bind(&id)
-                .bind(new.scope_kind.as_str())
-                .bind(new.scope_id)
+                .bind(new.scope.kind().as_str())
+                .bind(&scope_id)
                 .bind(new.profile)
                 .bind(new.pinned)
                 .bind(super::signed(new.estimated_bytes))
@@ -183,7 +255,10 @@ impl Store {
     }
 
     /// Request `id`, if there is one.
-    pub async fn optimized_request(&self, id: &str) -> Result<Option<RequestRow>, StoreError> {
+    pub async fn optimized_request(
+        &self,
+        id: &OptimizedRequestId,
+    ) -> Result<Option<RequestRow>, StoreError> {
         let found = sqlx::query(concat!(
             "SELECT ",
             request_columns!(),
@@ -195,11 +270,10 @@ impl Store {
         Ok(found.as_ref().map(request_row).transpose()?)
     }
 
-    /// The request for `scope_id` of `kind` in `profile`, if there is one.
+    /// The request for `scope` in `profile`, if there is one.
     pub async fn optimized_request_for(
         &self,
-        kind: ScopeKind,
-        scope_id: &str,
+        scope: &Scope,
         profile: &str,
     ) -> Result<Option<RequestRow>, StoreError> {
         let found = sqlx::query(concat!(
@@ -208,8 +282,8 @@ impl Store {
             " FROM optimized_requests \
              WHERE scope_kind = ?1 AND scope_id = ?2 AND profile = ?3"
         ))
-        .bind(kind.as_str())
-        .bind(scope_id)
+        .bind(scope.kind().as_str())
+        .bind(scope.id())
         .bind(profile)
         .fetch_optional(&self.pool)
         .await?;
@@ -252,7 +326,7 @@ impl Store {
         .await?;
         let mut of = std::collections::HashMap::new();
         for r in &counts {
-            let id: String = r.try_get("request_id")?;
+            let id: OptimizedRequestId = r.try_get("request_id")?;
             let count = |column: &str| -> Result<u64, sqlx::Error> {
                 super::unsigned(column, r.try_get::<i64, _>(column)?)
             };
@@ -301,7 +375,10 @@ impl Store {
     }
 
     /// What the pinned requests but `except` are expected to take.
-    pub async fn pinned_optimized_bytes(&self, except: Option<&str>) -> Result<u64, StoreError> {
+    pub async fn pinned_optimized_bytes(
+        &self,
+        except: Option<&OptimizedRequestId>,
+    ) -> Result<u64, StoreError> {
         let sum: i64 = sqlx::query_scalar(
             "SELECT COALESCE(SUM(estimated_bytes), 0) FROM optimized_requests \
              WHERE pinned = 1 AND id IS NOT ?1",
@@ -315,7 +392,7 @@ impl Store {
     /// Pin or unpin request `id`: whether it was there.
     pub async fn set_optimized_request_pinned(
         &self,
-        id: &str,
+        id: &OptimizedRequestId,
         pinned: bool,
     ) -> Result<bool, StoreError> {
         let done = sqlx::query("UPDATE optimized_requests SET pinned = ?2 WHERE id = ?1")
@@ -328,7 +405,10 @@ impl Store {
 
     /// Forget request `id` and its items: its copies stay, no longer
     /// pinned by it. Whether it was there.
-    pub async fn delete_optimized_request(&self, id: &str) -> Result<bool, StoreError> {
+    pub async fn delete_optimized_request(
+        &self,
+        id: &OptimizedRequestId,
+    ) -> Result<bool, StoreError> {
         let mut tx = self.begin_write().await?;
         sqlx::query("DELETE FROM optimized_request_items WHERE request_id = ?1")
             .bind(id)
@@ -346,8 +426,8 @@ impl Store {
     /// they are: how many are new.
     pub async fn add_optimized_request_items(
         &self,
-        id: &str,
-        media_ids: &[String],
+        id: &OptimizedRequestId,
+        media_ids: &[MediaId],
     ) -> Result<u64, StoreError> {
         let mut tx = self.begin_write().await?;
         let added = add_items(&mut tx, id, media_ids).await?;
@@ -360,9 +440,9 @@ impl Store {
     #[cfg(any(test, feature = "test-support"))]
     pub async fn optimized_request_item(
         &self,
-        id: &str,
-        media_id: &str,
-    ) -> Result<Option<(bool, Option<String>)>, StoreError> {
+        id: &OptimizedRequestId,
+        media_id: &MediaId,
+    ) -> Result<Option<(bool, Option<OptimizedCopyId>)>, StoreError> {
         Ok(sqlx::query_as(
             "SELECT asked, copy_id FROM optimized_request_items \
              WHERE request_id = ?1 AND media_id = ?2",
@@ -374,7 +454,10 @@ impl Store {
     }
 
     /// Request `id`'s items, by media id.
-    pub async fn optimized_request_items(&self, id: &str) -> Result<Vec<String>, StoreError> {
+    pub async fn optimized_request_items(
+        &self,
+        id: &OptimizedRequestId,
+    ) -> Result<Vec<MediaId>, StoreError> {
         Ok(sqlx::query_scalar(
             "SELECT media_id FROM optimized_request_items WHERE request_id = ?1 ORDER BY media_id",
         )
@@ -385,7 +468,7 @@ impl Store {
 
     /// The items the pool has not been asked for, oldest request first.
     pub async fn unasked_optimized_request_items(&self) -> Result<Vec<UnaskedItem>, StoreError> {
-        let rows: Vec<(String, String, String, i64)> = sqlx::query_as(
+        let rows: Vec<(OptimizedRequestId, MediaId, String, i64)> = sqlx::query_as(
             "SELECT i.request_id, i.media_id, r.profile, i.round FROM optimized_request_items i \
              JOIN optimized_requests r ON r.id = i.request_id \
              WHERE i.asked = 0 ORDER BY r.created_at, r.id, i.media_id",
@@ -408,7 +491,7 @@ impl Store {
     pub async fn optimized_request_item_asked(
         &self,
         item: &UnaskedItem,
-        copy: Option<&str>,
+        copy: Option<&OptimizedCopyId>,
         failure: Option<&str>,
     ) -> Result<(), StoreError> {
         sqlx::query(
@@ -427,7 +510,10 @@ impl Store {
 
     /// Every item of request `id` to be asked for again: its profile
     /// changed. How many.
-    pub async fn requeue_optimized_request_items(&self, id: &str) -> Result<u64, StoreError> {
+    pub async fn requeue_optimized_request_items(
+        &self,
+        id: &OptimizedRequestId,
+    ) -> Result<u64, StoreError> {
         let done = sqlx::query(
             "UPDATE optimized_request_items SET asked = 0, failure = NULL, round = round + 1 \
              WHERE request_id = ?1",
@@ -442,8 +528,8 @@ impl Store {
 /// Add `media_ids` to request `id`'s items: how many are new.
 async fn add_items(
     tx: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
-    id: &str,
-    media_ids: &[String],
+    id: &OptimizedRequestId,
+    media_ids: &[MediaId],
 ) -> Result<u64, sqlx::Error> {
     let mut added = 0;
     for media_id in media_ids {
@@ -462,7 +548,7 @@ async fn add_items(
 /// Copy `id` is going: the items made into it have none now.
 pub(super) async fn forget_copy(
     tx: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
-    id: &str,
+    id: &OptimizedCopyId,
 ) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE optimized_request_items SET copy_id = NULL WHERE copy_id = ?1")
         .bind(id)
@@ -495,10 +581,13 @@ mod tests {
     use super::super::super::test_helpers::test_store;
     use super::*;
 
+    fn scope(season: &str) -> &'static Scope {
+        Box::leak(Box::new(Scope::Season(season.parse().unwrap())))
+    }
+
     fn season(pinned: bool) -> NewRequest<'static> {
         NewRequest {
-            scope_kind: ScopeKind::Season,
-            scope_id: "plex:season:11",
+            scope: scope("plex:season:11"),
             profile: "Mobile",
             pinned,
             estimated_bytes: 100,
@@ -506,8 +595,26 @@ mod tests {
         }
     }
 
-    fn ids(ids: &[&str]) -> Vec<String> {
-        ids.iter().map(|s| (*s).to_owned()).collect()
+    fn ids(ids: &[&str]) -> Vec<MediaId> {
+        ids.iter().map(|s| s.parse().unwrap()).collect()
+    }
+
+    /// A scope built around an id of another kind than it says is refused
+    /// before anything is written, so every request kept reads back.
+    #[tokio::test]
+    async fn a_scope_of_the_wrong_kind_is_never_written() {
+        let store = test_store("optimized-request-wrong-kind").await;
+        let wrong = NewRequest {
+            scope: scope("plex:movie:1"),
+            ..season(false)
+        };
+        assert!(
+            store
+                .put_optimized_request(&wrong, &ids(&["plex:movie:1"]))
+                .await
+                .is_err()
+        );
+        assert_eq!(store.optimized_requests().await.unwrap(), []);
     }
 
     #[tokio::test]
@@ -528,7 +635,7 @@ mod tests {
         );
         assert_eq!(
             store.optimized_request_items(&first.id).await.unwrap(),
-            ["plex:episode:12", "plex:episode:13"]
+            ids(&["plex:episode:12", "plex:episode:13"])
         );
     }
 
@@ -562,7 +669,7 @@ mod tests {
             store.unasked_optimized_request_items().await.unwrap(),
             [UnaskedItem {
                 request_id: row.id,
-                media_id: "plex:episode:12".into(),
+                media_id: "plex:episode:12".parse().unwrap(),
                 profile: "Mobile".into(),
                 round: 1,
             }]
@@ -584,7 +691,7 @@ mod tests {
             .await
             .unwrap();
         store
-            .optimized_request_item_asked(&listed[0], Some("old-copy"), None)
+            .optimized_request_item_asked(&listed[0], Some(&"old-copy".into()), None)
             .await
             .unwrap();
         assert_eq!(
@@ -603,7 +710,7 @@ mod tests {
         store
             .put_optimized_request(
                 &NewRequest {
-                    scope_id: "plex:season:14",
+                    scope: scope("plex:season:14"),
                     ..season(false)
                 },
                 &[],

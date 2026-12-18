@@ -57,7 +57,7 @@ async fn every_catalog_call_enters_the_caller_s_scope_itself() {
             signed_in_with: None,
             password_change_only: false,
         }),
-        session: SessionId("session".into()),
+        session: SessionId::from("session"),
         device: iroh::SecretKey::from_bytes(&[7; 32]).public(),
         origin: spoolframe_server::connection_id::ConnectionId::next(),
         unlocked: true,
@@ -288,7 +288,10 @@ impl Catalog for Strict {
     ) -> Result<(ItemPage, Vec<Facts>), CatalogError> {
         self.inner().items_with_facts(library, page).await
     }
-    async fn details(&self, id: &MediaId) -> Result<(Vec<String>, Facts), CatalogError> {
+    async fn details(
+        &self,
+        id: &MediaId,
+    ) -> Result<(Vec<spoolframe_types::ExternalId>, Facts), CatalogError> {
         self.inner().details(id).await
     }
     async fn browsing(&self, library: &Library) -> Result<Browsing, CatalogError> {
@@ -330,13 +333,16 @@ impl Catalog for Strict {
     async fn tracks(&self, library: &LibraryId) -> Result<Vec<Item>, CatalogError> {
         self.inner().tracks(library).await
     }
-    async fn external_ids(&self, id: &MediaId) -> Result<Vec<String>, CatalogError> {
+    async fn external_ids(
+        &self,
+        id: &MediaId,
+    ) -> Result<Vec<spoolframe_types::ExternalId>, CatalogError> {
         self.inner().external_ids(id).await
     }
     async fn find_external(
         &self,
         kind: MediaKind,
-        external_ids: &[String],
+        external_ids: &[spoolframe_types::ExternalId],
     ) -> Result<Option<MediaId>, CatalogError> {
         self.inner().find_external(kind, external_ids).await
     }

@@ -1898,7 +1898,7 @@ async fn run(
         },
     )
     .await?;
-    status.set_endpoint_id(server.id().to_string());
+    status.set_endpoint_id(crate::identity::endpoint_key(&server.id()));
     let addrs: Vec<_> = server.addr().ip_addrs().map(ToString::to_string).collect();
     status.set_addresses(addrs.clone());
     let told = server.told();

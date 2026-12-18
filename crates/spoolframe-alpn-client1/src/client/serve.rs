@@ -86,7 +86,7 @@ impl ClientProtocol {
             Some(false) => {
                 self.services
                     .auth
-                    .end_remote_session(&session.0, "its item left its library");
+                    .end_remote_session(session.expose(), "its item left its library");
                 Err(Error::Unauthenticated)
             }
             None => Err(Error::Unavailable {

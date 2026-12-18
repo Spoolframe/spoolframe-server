@@ -118,7 +118,7 @@ pub struct ItemWithChildren {
     /// (`plex://movie/…`, `imdb://tt…`, `tmdb://…`). Server side only:
     /// watch state is re-linked through them when an item's `MediaId`
     /// changes (a Plex rebuild, or the move to a native catalog).
-    pub external_ids: Vec<String>,
+    pub external_ids: Vec<spoolframe_types::ExternalId>,
     /// The item's intro and credits (P2-10), in order of their start.
     /// Empty when the catalog knows of none; never `MarkerKind::Unknown`.
     pub markers: Vec<Marker>,
@@ -293,7 +293,10 @@ pub trait Catalog: Send + Sync {
     /// own record says of it to sort and filter by: every genre, and its
     /// dynamic range, which a listing does not say. By default, no more
     /// than the external ids.
-    async fn details(&self, id: &MediaId) -> Result<(Vec<String>, Facts), CatalogError> {
+    async fn details(
+        &self,
+        id: &MediaId,
+    ) -> Result<(Vec<spoolframe_types::ExternalId>, Facts), CatalogError> {
         Ok((self.external_ids(id).await?, Facts::default()))
     }
 
@@ -455,7 +458,10 @@ pub trait Catalog: Send + Sync {
     /// markers: the cheapest way to ask what a key holds. `NotFound` when
     /// the catalog has no item of that kind under that key, also when the
     /// key now names an item of another kind.
-    async fn external_ids(&self, id: &MediaId) -> Result<Vec<String>, CatalogError>;
+    async fn external_ids(
+        &self,
+        id: &MediaId,
+    ) -> Result<Vec<spoolframe_types::ExternalId>, CatalogError>;
 
     /// The item of `kind` that has one of `external_ids` now, in the
     /// libraries served: how something kept by an item's stable ids (a
@@ -466,7 +472,7 @@ pub trait Catalog: Send + Sync {
     async fn find_external(
         &self,
         _kind: MediaKind,
-        _external_ids: &[String],
+        _external_ids: &[spoolframe_types::ExternalId],
     ) -> Result<Option<MediaId>, CatalogError> {
         Ok(None)
     }

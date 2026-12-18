@@ -965,7 +965,7 @@ impl Oidc {
             request
         };
         let (url, state, nonce) = request.url();
-        let browser = crate::auth::SessionToken::generate()?.0;
+        let browser = crate::auth::new_session_token()?.expose().to_owned();
         let mut flows = self.flows.lock();
         let now = Instant::now();
         flows.retain(|_, f| now.duration_since(f.began) < self.lifetime);

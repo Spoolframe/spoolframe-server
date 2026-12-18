@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use spoolframe_protocol::{Error as ServerError, Feature};
+use spoolframe_protocol::{EndpointKey, Error as ServerError, Feature, ServerId};
 
 use crate::pairing::PairingError;
 use crate::portable::{CredentialError, PhraseError, StateError};
@@ -62,9 +62,9 @@ pub enum SdkError {
     /// at and its document now names another key.
     #[error("server {saved} answered with another key, {now}")]
     IdentityChanged {
-        saved: String,
-        now: String,
-        server_id: Option<String>,
+        saved: EndpointKey,
+        now: EndpointKey,
+        server_id: Option<ServerId>,
     },
     /// Saved server `endpoint_id` answered under its pinned key with
     /// another server id, `now`, than the one pinned, `saved`. A
@@ -75,9 +75,12 @@ pub enum SdkError {
     /// it and add it again if they say it is theirs.
     #[error("server {endpoint_id} answered with server id {now}, not its own, {saved}")]
     ServerIdChanged {
-        endpoint_id: String,
+        endpoint_id: EndpointKey,
+        /// As this device saved it: text, because an SDK before the id was
+        /// typed could save text that is not a server id, and a pin of it
+        /// is still refused.
         saved: String,
-        now: String,
+        now: ServerId,
     },
     /// The server and this SDK speak different revisions of the protocol,
     /// so they cannot talk: it refused this SDK's `Hello`, or answered it
@@ -588,8 +591,7 @@ impl SdkError {
         let SdkError::IdentityChanged { saved, now, .. } = self else {
             return None;
         };
-        let print = |id: &str| spoolframe_protocol::fingerprint::of_hex(id).unwrap_or_default();
-        Some((print(saved), print(now)))
+        Some((saved.fingerprint(), now.fingerprint()))
     }
 
     /// The connection failed under a request: it was not answered in

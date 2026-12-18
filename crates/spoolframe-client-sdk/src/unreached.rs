@@ -334,9 +334,9 @@ mod tests {
         let s = server(1);
         unreached_one(&u, s);
         let refused: Result<(), SdkError> = Err(SdkError::ServerIdChanged {
-            endpoint_id: s.to_string(),
-            saved: "a".into(),
-            now: "b".into(),
+            endpoint_id: crate::client::endpoint_key(&s),
+            saved: spoolframe_protocol::ServerId::from_bytes([1; 10]).to_string(),
+            now: spoolframe_protocol::ServerId::from_bytes([2; 10]),
         });
         redial(u.start(s, here(), false)).finish(&refused);
         // The next start dials, and so hears the refusal itself.

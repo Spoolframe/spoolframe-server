@@ -2,7 +2,7 @@
 //! played" row's preferences. The choosing is in `crate::tracks` and
 //! `crate::playlists`; this is storage.
 
-use spoolframe_types::{BitmapPreference, RecentlyPlayedPreferences, TrackPreferences};
+use spoolframe_types::{BitmapPreference, MediaId, RecentlyPlayedPreferences, TrackPreferences};
 
 use super::{Store, StoreError};
 use crate::principal::Principal;
@@ -174,7 +174,7 @@ impl Store {
     pub async fn track_override(
         &self,
         principal: Principal,
-        scope: &str,
+        scope: &MediaId,
     ) -> Result<Option<TrackOverride>, StoreError> {
         let json: Option<String> = sqlx::query_scalar(
             "SELECT override FROM track_overrides WHERE principal = ?1 AND scope = ?2",
@@ -189,7 +189,7 @@ impl Store {
     pub async fn set_track_override(
         &self,
         principal: Principal,
-        scope: &str,
+        scope: &MediaId,
         override_: &TrackOverride,
     ) -> Result<(), StoreError> {
         let json = serde_json::to_string(override_).expect("overrides always serialize");
@@ -217,7 +217,7 @@ impl Store {
     pub async fn change_track_override(
         &self,
         principal: Principal,
-        scope: &str,
+        scope: &MediaId,
         change: impl FnOnce(&TrackOverride) -> TrackOverride,
     ) -> Result<bool, StoreError> {
         let mut tx = self.begin_write().await?;
@@ -257,8 +257,8 @@ impl Store {
     pub async fn track_overrides(
         &self,
         principal: Principal,
-    ) -> Result<Vec<(String, TrackOverride)>, StoreError> {
-        let rows: Vec<(String, String)> = sqlx::query_as(
+    ) -> Result<Vec<(MediaId, TrackOverride)>, StoreError> {
+        let rows: Vec<(MediaId, String)> = sqlx::query_as(
             "SELECT scope, override FROM track_overrides WHERE principal = ?1 \
              ORDER BY updated_at DESC, scope",
         )
@@ -274,7 +274,7 @@ impl Store {
     pub async fn clear_track_override(
         &self,
         principal: Principal,
-        scope: &str,
+        scope: &MediaId,
     ) -> Result<(), StoreError> {
         sqlx::query("DELETE FROM track_overrides WHERE principal = ?1 AND scope = ?2")
             .bind(principal.to_string())
@@ -311,7 +311,7 @@ mod tests {
             let store = store.clone();
             tokio::spawn(async move {
                 store
-                    .change_track_override(ALICE, "plex:show:1", move |kept| {
+                    .change_track_override(ALICE, &"plex:show:1".parse().unwrap(), move |kept| {
                         inside_tx.send(()).unwrap();
                         go_rx.recv().unwrap();
                         TrackOverride {
@@ -330,12 +330,14 @@ mod tests {
             let store = store.clone();
             tokio::spawn(async move {
                 store
-                    .change_track_override(ALICE, "plex:show:1", |kept| TrackOverride {
-                        audio: Some(spoolframe_policy::tracks::AudioKey {
-                            language: Some("fr".into()),
-                            role: spoolframe_types::AudioRole::Commentary,
-                        }),
-                        ..kept.clone()
+                    .change_track_override(ALICE, &"plex:show:1".parse().unwrap(), |kept| {
+                        TrackOverride {
+                            audio: Some(spoolframe_policy::tracks::AudioKey {
+                                language: Some("fr".into()),
+                                role: spoolframe_types::AudioRole::Commentary,
+                            }),
+                            ..kept.clone()
+                        }
                     })
                     .await
                     .unwrap()
@@ -345,7 +347,7 @@ mod tests {
         go_tx.send(()).unwrap();
         assert!(first.await.unwrap() && second.await.unwrap());
         let kept = store
-            .track_override(ALICE, "plex:show:1")
+            .track_override(ALICE, &"plex:show:1".parse().unwrap())
             .await
             .unwrap()
             .unwrap();
@@ -487,7 +489,7 @@ mod tests {
                 role: SubtitleRole::Sdh,
             }),
         };
-        let show = "plex:show:10";
+        let show: &MediaId = &"plex:show:10".parse().unwrap();
         store.set_track_override(ALICE, show, &sdh).await.unwrap();
         assert_eq!(
             store.track_override(ALICE, show).await.unwrap(),
@@ -495,12 +497,15 @@ mod tests {
         );
         assert_eq!(store.track_override(BOB, show).await.unwrap(), None);
         assert_eq!(
-            store.track_override(ALICE, "plex:movie:1").await.unwrap(),
+            store
+                .track_override(ALICE, &"plex:movie:1".parse().unwrap())
+                .await
+                .unwrap(),
             None
         );
         assert_eq!(
             store.track_overrides(ALICE).await.unwrap(),
-            [(show.to_owned(), sdh)]
+            [(show.clone(), sdh)]
         );
         assert_eq!(store.track_overrides(BOB).await.unwrap(), []);
         store.clear_track_override(ALICE, show).await.unwrap();

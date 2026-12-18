@@ -105,7 +105,9 @@ impl ManagedPlayback {
             state.pending.get_or_insert(place);
         }
         match self.flush_locked().await {
-            Ok(()) => tracing::debug!(handle = %old.0, "the server still holds the playback"),
+            Ok(()) => {
+                tracing::debug!(handle = %old.as_str(), "the server still holds the playback")
+            }
             Err(SdkError::PlaybackExpired) => {
                 // Asked again: the player may have paused, or the app
                 // closed it, while the report was on the link.
@@ -117,19 +119,19 @@ impl ManagedPlayback {
                     .await
                 {
                     Ok(()) => {
-                        tracing::info!(old = %old.0, new = %self.snapshot().handle.0, "resumed on the new connection");
+                        tracing::info!(old = %old.as_str(), new = %self.snapshot().handle.as_str(), "resumed on the new connection");
                         if let Err(error) = self.flush_locked().await {
                             tracing::debug!(%error, "the resumed playback's first report failed");
                         }
                     }
                     // Not the app's call: its next use says what it says.
                     Err(error) => {
-                        tracing::info!(handle = %old.0, %error, "not resumed on the new connection");
+                        tracing::info!(handle = %old.as_str(), %error, "not resumed on the new connection");
                     }
                 }
             }
             Err(error) => {
-                tracing::debug!(handle = %old.0, %error, "asked after the playback on the new connection");
+                tracing::debug!(handle = %old.as_str(), %error, "asked after the playback on the new connection");
             }
         }
     }

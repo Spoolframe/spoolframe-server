@@ -12,7 +12,7 @@
 use std::time::{Duration, SystemTime};
 
 use spoolframe_protocol::invite_admin::{self as wire, CreateInvite};
-use spoolframe_protocol::{Reply, Request};
+use spoolframe_protocol::{EndpointKey, Reply, Request};
 use spoolframe_types::serde_time::unix_seconds;
 use spoolframe_types::{Platform, Role};
 
@@ -65,7 +65,7 @@ pub struct InviteSpec {
 #[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct MintedInvite {
-    pub id: String,
+    pub id: spoolframe_protocol::InviteId,
     pub kind: InviteKind,
     /// As people read and type it: `QW7K-2MFP-XR4T`.
     pub code: String,
@@ -134,7 +134,7 @@ pub enum InviteOrigin {
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct InviteSummary {
     /// What [`Session::revoke_invite`] takes.
-    pub id: String,
+    pub id: spoolframe_protocol::InviteId,
     pub kind: InviteKind,
     pub note: Option<String>,
     /// The role its accounts get; the consumer's for a portable-account
@@ -187,7 +187,7 @@ impl Session {
     pub async fn invites(&self) -> Result<Vec<InviteSummary>, SdkError> {
         match self.call(Request::ListInvites).await? {
             Reply::Invites { invites } => {
-                let this_device = self.client.id();
+                let this_device = crate::client::endpoint_key(&self.client.endpoint_id());
                 Ok(invites
                     .into_iter()
                     .map(|invite| summary(invite, &this_device))
@@ -200,8 +200,8 @@ impl Session {
     /// Revoke invite `id`: its code stops working, and what it already
     /// made stays. An admin's only, after a recent confirmation.
     /// [`SdkError::NotFound`] for one no longer on the list.
-    pub async fn revoke_invite(&self, id: &str) -> Result<(), SdkError> {
-        self.done(Request::RevokeInvite { id: id.to_owned() }).await
+    pub async fn revoke_invite(&self, id: &spoolframe_protocol::InviteId) -> Result<(), SdkError> {
+        self.done(Request::RevokeInvite { id: id.clone() }).await
     }
 }
 
@@ -230,7 +230,7 @@ impl TryFrom<InviteKind> for wire::InviteKind {
     }
 }
 
-fn summary(invite: wire::InviteSummary, this_device: &str) -> InviteSummary {
+fn summary(invite: wire::InviteSummary, this_device: &EndpointKey) -> InviteSummary {
     let created_from = match invite.created_from {
         wire::InviteOrigin::WebAdmin => InviteOrigin::WebAdmin,
         wire::InviteOrigin::Cli => InviteOrigin::Cli,
@@ -241,7 +241,7 @@ fn summary(invite: wire::InviteSummary, this_device: &str) -> InviteSummary {
         } => InviteOrigin::Device {
             name,
             platform,
-            this_device: endpoint_id.eq_ignore_ascii_case(this_device),
+            this_device: endpoint_id == *this_device,
         },
         _ => InviteOrigin::Unknown,
     };
@@ -308,11 +308,11 @@ mod tests {
         let mine = "ab".repeat(32);
         let made_here = summary(
             listed(wire::InviteOrigin::Device {
-                endpoint_id: mine.to_uppercase(),
+                endpoint_id: mine.parse().unwrap(),
                 name: Some("desk".into()),
                 platform: Platform::Linux,
             }),
-            &mine,
+            &mine.parse().unwrap(),
         );
         assert_eq!(
             made_here.created_from,
@@ -324,11 +324,11 @@ mod tests {
         );
         let made_elsewhere = summary(
             listed(wire::InviteOrigin::Device {
-                endpoint_id: "cd".repeat(32),
+                endpoint_id: "cd".repeat(32).parse().unwrap(),
                 name: None,
                 platform: Platform::Ios,
             }),
-            &mine,
+            &mine.parse().unwrap(),
         );
         assert!(matches!(
             made_elsewhere.created_from,
@@ -341,7 +341,10 @@ mod tests {
 
     #[test]
     fn used_counts_the_uses_taken() {
-        let invite = summary(listed(wire::InviteOrigin::WebAdmin), "");
+        let invite = summary(
+            listed(wire::InviteOrigin::WebAdmin),
+            &EndpointKey::from_bytes([0; 32]),
+        );
         assert_eq!((invite.uses, invite.used), (4, 1));
         assert_eq!(invite.created_by.display_name, "Andrey");
         assert_eq!(invite.expires_at, unix_seconds::from_wire(1_800_000_000));

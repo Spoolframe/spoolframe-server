@@ -291,7 +291,7 @@ async fn another_users_playback_or_none_is_no_such_playback() {
         url(&bob, &bob_session, &handle).await,
         Err(HttpPlaybackRefusal::NoSuchPlayback)
     );
-    let none = PlaybackHandle("00".repeat(16));
+    let none = PlaybackHandle::from("00".repeat(16));
     assert_eq!(
         url(&alice, &alice_session, &none).await,
         Err(HttpPlaybackRefusal::NoSuchPlayback)
@@ -496,7 +496,7 @@ mod sdk {
             .find(|addr| addr.is_ipv4())
             .expect("an IPv4 address")
             .port();
-        let id = server.server.id().to_string();
+        let id = crate::support::key(server.server.id());
         client
             .add_address(&id, vec![([127, 0, 0, 1], port).into()])
             .unwrap();

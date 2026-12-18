@@ -16,7 +16,7 @@ use spoolframe_protocol::fingerprint;
 
 use super::{AdminApi, error, internal};
 use crate::federation::{Federation, PairError, ReplicaError, ShareError};
-use crate::store::federation::{MAX_HELD_KEYS, PeerError, PeerRecord};
+use crate::store::federation::{MAX_HELD_KEYS, PeerError, PeerId, PeerRecord};
 use crate::store::federation_grants::GrantRecord;
 
 impl AdminApi {
@@ -56,7 +56,6 @@ impl AdminApi {
     }
 
     async fn peer_entry(&self, federation: &Federation, peer: PeerRecord) -> RpcResult<PeerEntry> {
-        let print = |endpoint: &str| fingerprint::of_hex(endpoint).unwrap_or_default();
         let live = peer.live();
         let (held, expected) = if live {
             (
@@ -69,7 +68,7 @@ impl AdminApi {
         let waiting = held.iter().filter(|k| k.rejected_at.is_none()).count();
         let (here, there) = federation.play_counts(&peer.id).await.map_err(internal)?;
         Ok(PeerEntry {
-            fingerprint: print(&peer.endpoint_id),
+            fingerprint: peer.endpoint_id.fingerprint(),
             connected: live && federation.connected(&peer.endpoint_id),
             last_sync: federation
                 .last_sync(&peer.server_id)
@@ -85,8 +84,8 @@ impl AdminApi {
             held_keys: held
                 .into_iter()
                 .map(|key| PeerKey {
-                    fingerprint: print(&key.endpoint_id),
-                    endpoint_id: key.endpoint_id,
+                    fingerprint: key.endpoint_id.fingerprint(),
+                    endpoint_id: key.endpoint_id.to_string(),
                     first_seen: key.first_seen,
                     last_seen: key.last_seen,
                     rejected_at: key.rejected_at,
@@ -99,14 +98,16 @@ impl AdminApi {
                 expected_by: e.expected_by,
             }),
             name: peer.name().to_owned(),
-            id: peer.id,
+            id: peer.id.into(),
             remote_name: peer.display_name,
             alias: peer.alias,
             home_row: peer.home_row,
-            server_id: peer.server_id,
-            endpoint_id: peer.endpoint_id,
+            server_id: peer.server_id.into(),
+            endpoint_id: peer.endpoint_id.into(),
             paired_by: peer.paired_by,
-            invite_id: peer.invite_id,
+            invite_id: peer
+                .invite_id
+                .map(spoolframe_protocol::InviteId::into_string),
             paired_at: peer.paired_at,
             revoked_at: peer.revoked_at,
         })
@@ -163,8 +164,8 @@ fn alias(typed: Option<String>) -> RpcResult<Option<String>> {
 
 fn grant_entry(grant: GrantRecord) -> GrantEntry {
     GrantEntry {
-        peer: grant.peer,
-        library: grant.library,
+        peer: grant.peer.into(),
+        library: grant.library.to_string(),
         granted_by: grant.granted_by,
         granted_at: grant.granted_at,
     }
@@ -180,7 +181,7 @@ pub(super) fn share_error(e: ShareError) -> ErrorObjectOwned {
 }
 
 /// The live pair `id`, or `NO_SUCH_PEER`.
-async fn live_peer(federation: &Federation, id: &str) -> RpcResult<PeerRecord> {
+async fn live_peer(federation: &Federation, id: &PeerId) -> RpcResult<PeerRecord> {
     federation
         .peer(id)
         .await
@@ -200,6 +201,15 @@ fn replica_error(e: ReplicaError) -> ErrorObjectOwned {
         | ReplicaError::TooSlow(_) => error(error_code::UNAVAILABLE, e.to_string()),
         ReplicaError::Store(e) => internal(e),
     }
+}
+
+/// The held key an admin named, as the JSON carries it: text that is not
+/// a key is no held key's, refused as one that is not held, as the store
+/// refused it before the key was typed.
+fn held_key(endpoint_id: &str) -> RpcResult<spoolframe_protocol::EndpointKey> {
+    endpoint_id
+        .parse()
+        .map_err(|_| peer_error(PeerError::KeyNotHeld))
 }
 
 fn peer_error(e: PeerError) -> ErrorObjectOwned {
@@ -248,7 +258,7 @@ impl FederationApiServer for AdminApi {
             .map_err(pair_error)?;
         Ok(PairLookup {
             name: found.name,
-            server_id: found.server_id,
+            server_id: found.server_id.into(),
             fingerprint: found.fingerprint,
             inviter: found.inviter,
             expires_at: found.expires_at,
@@ -259,7 +269,7 @@ impl FederationApiServer for AdminApi {
         self.admin(ext).await?;
         let federation = self.federation()?;
         let peer = federation
-            .peer(&id)
+            .peer(&PeerId::from(id))
             .await
             .map_err(internal)?
             .ok_or_else(|| error(error_code::NO_SUCH_PEER, "no server paired by that id"))?;
@@ -272,7 +282,7 @@ impl FederationApiServer for AdminApi {
                 .received
                 .into_iter()
                 .map(|l| ReceivedLibrary {
-                    id: l.library,
+                    id: l.library.to_string(),
                     title: l.title,
                     kind: l.kind,
                     items: l.items,
@@ -306,7 +316,11 @@ impl FederationApiServer for AdminApi {
 
     async fn peer_revoke(&self, ext: &Extensions, id: String) -> RpcResult<()> {
         let (federation, by) = self.pair_change(ext).await?;
-        match federation.unpair(&id, &by).await.map_err(internal)? {
+        match federation
+            .unpair(&PeerId::from(id), &by)
+            .await
+            .map_err(internal)?
+        {
             Some(_) => Ok(()),
             None => Err(error(
                 error_code::NO_SUCH_PEER,
@@ -323,7 +337,7 @@ impl FederationApiServer for AdminApi {
     ) -> RpcResult<PeerEntry> {
         let (federation, by) = self.pair_change(ext).await?;
         let peer = federation
-            .confirm_key(&id, &endpoint_id, &by)
+            .confirm_key(&PeerId::from(id), &held_key(&endpoint_id)?, &by)
             .await
             .map_err(peer_error)?;
         self.peer_entry(federation, peer).await
@@ -337,7 +351,7 @@ impl FederationApiServer for AdminApi {
     ) -> RpcResult<PeerEntry> {
         let (federation, by) = self.pair_change(ext).await?;
         let peer = federation
-            .reject_key(&id, &endpoint_id, &by)
+            .reject_key(&PeerId::from(id), &held_key(&endpoint_id)?, &by)
             .await
             .map_err(peer_error)?;
         self.peer_entry(federation, peer).await
@@ -362,7 +376,7 @@ impl FederationApiServer for AdminApi {
             })
             .transpose()?;
         let peer = federation
-            .expect_key(&id, fingerprint.as_deref(), &by)
+            .expect_key(&PeerId::from(id), fingerprint.as_deref(), &by)
             .await
             .map_err(peer_error)?;
         self.peer_entry(federation, peer).await
@@ -377,7 +391,7 @@ impl FederationApiServer for AdminApi {
         let (federation, by) = self.pair_setting(ext).await?;
         let alias = self::alias(alias)?;
         let peer = federation
-            .rename(&id, alias.as_deref(), &by)
+            .rename(&PeerId::from(id), alias.as_deref(), &by)
             .await
             .map_err(peer_error)?;
         self.peer_entry(federation, peer).await
@@ -391,7 +405,7 @@ impl FederationApiServer for AdminApi {
     ) -> RpcResult<PeerEntry> {
         let (federation, by) = self.pair_setting(ext).await?;
         let peer = federation
-            .show_home_row(&id, shown, &by)
+            .show_home_row(&PeerId::from(id), shown, &by)
             .await
             .map_err(peer_error)?;
         self.peer_entry(federation, peer).await
@@ -400,7 +414,7 @@ impl FederationApiServer for AdminApi {
     async fn peer_grant_list(&self, ext: &Extensions, peer: String) -> RpcResult<Vec<GrantEntry>> {
         self.admin(ext).await?;
         let federation = self.federation()?;
-        let peer = live_peer(federation, &peer).await?;
+        let peer = live_peer(federation, &PeerId::from(peer)).await?;
         let grants = federation.grants(&peer.id).await.map_err(internal)?;
         Ok(grants.into_iter().map(grant_entry).collect())
     }
@@ -416,7 +430,7 @@ impl FederationApiServer for AdminApi {
             .parse()
             .map_err(|_| error(error_code::INVALID_INPUT, format!("no library {library}")))?;
         let mut grants = federation
-            .share(&peer, &[library], &by)
+            .share(&PeerId::from(peer), &[library], &by)
             .await
             .map_err(share_error)?;
         Ok(grant_entry(grants.remove(0)))
@@ -429,11 +443,15 @@ impl FederationApiServer for AdminApi {
         library: String,
     ) -> RpcResult<()> {
         let (federation, by) = self.pair_change(ext).await?;
-        match federation
-            .unshare(&peer, &library, &by)
-            .await
-            .map_err(internal)?
-        {
+        // Text that is no library id was never shared: the same answer.
+        let revoked = match library.parse::<spoolframe_types::LibraryId>() {
+            Ok(library) => federation
+                .unshare(&PeerId::from(peer), &library, &by)
+                .await
+                .map_err(internal)?,
+            Err(_) => None,
+        };
+        match revoked {
             Some(_) => Ok(()),
             None => Err(error(
                 error_code::NO_SUCH_GRANT,
@@ -448,7 +466,10 @@ impl FederationApiServer for AdminApi {
         // reaches no stranger and spends no stranger's budget, and its
         // sync runs one at a time per pair, under the replica's lock.
         self.admin(ext).await?;
-        self.federation()?.refresh(&id).await.map_err(replica_error)
+        self.federation()?
+            .refresh(&PeerId::from(id))
+            .await
+            .map_err(replica_error)
     }
 }
 

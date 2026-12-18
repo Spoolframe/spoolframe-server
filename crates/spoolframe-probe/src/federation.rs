@@ -37,8 +37,8 @@ use spoolframe_protocol::{MAX_READ, PlaybackPlan};
 /// What a federation run does.
 #[derive(Debug, Clone)]
 pub struct FederationRun {
-    /// The user's own server (SB): its key, hex, and where to dial it.
-    pub server: String,
+    /// The user's own server (SB): its key, and where to dial it.
+    pub server: spoolframe_protocol::EndpointKey,
     pub addrs: Vec<SocketAddr>,
     pub username: String,
     pub password: String,
@@ -49,7 +49,7 @@ pub struct FederationRun {
     pub search: Option<String>,
     /// Play the title of this id from this paired server (`SetPlayFrom`,
     /// P8-05), then say which copy the item plays from.
-    pub play_from: Option<(MediaId, String)>,
+    pub play_from: Option<(MediaId, spoolframe_client_sdk::ServerId)>,
     /// Download a paired server's film (P8-07), as an app does.
     pub download: Option<Download>,
     /// Ask SB for these downloads, by SB's ids (`DownloadStatus`): what
@@ -402,7 +402,7 @@ async fn signed_in(
     emit: &mut impl FnMut(Event),
 ) -> Result<(), Failed> {
     emit(Event::SignedIn {
-        server: session.server(),
+        server: session.server().to_string(),
         user: session.user().username.clone(),
         federation: session.experimental().federation,
     });
@@ -450,7 +450,7 @@ async fn signed_in(
     }
     if let Some((title, from)) = &run.play_from {
         session
-            .set_play_from(title, Some(from))
+            .set_play_from(title, Some(from.into()))
             .await
             .map_err(|e| Failed::sdk("play_from", e))?;
         let detail = session
@@ -554,9 +554,7 @@ async fn downloaded(
 /// manager asks it for its own downloads only.
 async fn download_status(run: &FederationRun, emit: &mut impl FnMut(Event)) -> Result<(), Failed> {
     use spoolframe_protocol::{LoginPassword, Reply, Request, Response};
-    let id: iroh::EndpointId = run
-        .server
-        .parse()
+    let id = iroh::EndpointId::from_bytes(run.server.as_bytes())
         .map_err(|e| Failed::other("download_status", format!("{e}")))?;
     let target = run
         .addrs
@@ -590,9 +588,11 @@ async fn download_status(run: &FederationRun, emit: &mut impl FnMut(Event)) -> R
             }
         };
         let status = async |ids: Vec<String>| {
-            let asked = Request::DownloadStatus { ids };
+            let asked = Request::DownloadStatus {
+                ids: ids.into_iter().map(Into::into).collect(),
+            };
             match probe
-                .request(&conn, Some(&session.0), asked)
+                .request(&conn, Some(session.expose()), asked)
                 .await
                 .map_err(failed)?
             {
@@ -612,7 +612,7 @@ async fn download_status(run: &FederationRun, emit: &mut impl FnMut(Event)) -> R
                 device: None,
             };
             let id = match probe
-                .request(&conn, Some(&session.0), prepare)
+                .request(&conn, Some(session.expose()), prepare)
                 .await
                 .map_err(failed)?
             {
@@ -627,7 +627,7 @@ async fn download_status(run: &FederationRun, emit: &mut impl FnMut(Event)) -> R
             // Until the file is made: then it waits for this device, which
             // reads none of it.
             for _ in 0..60 {
-                let (downloads, _) = status(vec![id.clone()]).await?;
+                let (downloads, _) = status(vec![id.to_string()]).await?;
                 if downloads.iter().any(|d| {
                     !matches!(
                         d.state,
@@ -640,7 +640,7 @@ async fn download_status(run: &FederationRun, emit: &mut impl FnMut(Event)) -> R
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
-            ids.push(id);
+            ids.push(id.to_string());
         }
         let (downloads, gone) = status(ids).await?;
         emit(Event::DownloadStatus {
@@ -648,10 +648,10 @@ async fn download_status(run: &FederationRun, emit: &mut impl FnMut(Event)) -> R
                 .iter()
                 .map(|d| serde_json::to_value(d).unwrap_or_default())
                 .collect(),
-            gone,
+            gone: gone.into_iter().map(String::from).collect(),
         });
         let _ = probe
-            .request(&conn, Some(&session.0), Request::Logout)
+            .request(&conn, Some(session.expose()), Request::Logout)
             .await;
         Ok(())
     }
@@ -706,7 +706,7 @@ async fn played(
         .into(),
         route: route.into(),
         path: path.into(),
-        session_server: remote.session.server(),
+        session_server: remote.session.server().to_string(),
         plan: plan_name(&remote.playback.plan).into(),
         size: remote.playback.size,
     });

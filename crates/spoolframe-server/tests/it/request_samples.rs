@@ -21,7 +21,7 @@ pub(crate) fn own() -> MediaId {
 }
 
 fn handle() -> PlaybackHandle {
-    PlaybackHandle("h".into())
+    PlaybackHandle::from("h")
 }
 
 fn signature() -> RootSignature {

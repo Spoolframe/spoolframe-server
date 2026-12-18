@@ -11,6 +11,7 @@ use super::*;
 use crate::encode::JobLimits;
 use crate::encode::job::{Load, Units, tests::ffmpeg};
 use crate::store::device_class::DeviceClass;
+use crate::store::ids::OptimizedRequestId;
 use crate::store::optimized::{CopyTarget, CopyVideo};
 use crate::store::test_helpers::{TestStore, test_store};
 
@@ -189,7 +190,7 @@ fn video_of(profile: &str) -> CopyVideo {
 /// A copy of `media` in profile `profile`.
 async fn asked(media: &Path, profile: &str) -> NewCopy {
     NewCopy {
-        media_id: "plex:movie:1".into(),
+        media_id: "plex:movie:1".parse().unwrap(),
         media_path: media.display().to_string(),
         source_stamp: crate::files::stamp_text(media).await.unwrap(),
         target: CopyTarget::Profile(profile.into()),
@@ -238,7 +239,7 @@ where
 }
 
 impl Setup {
-    async fn state(&self, id: &str) -> Option<CopyState> {
+    async fn state(&self, id: &OptimizedCopyId) -> Option<CopyState> {
         self.store
             .optimized_copy(id)
             .await
@@ -246,17 +247,17 @@ impl Setup {
             .map(|c| c.state)
     }
 
-    fn part(&self, track: &str) -> PathBuf {
+    fn part(&self, track: &OptimizedTrackId) -> PathBuf {
         self.dir.join(MAKING_DIR).join(format!("{track}.mkv.part"))
     }
 
     /// Copy `id`'s tracks.
-    async fn tracks(&self, id: &str) -> Vec<TrackRow> {
+    async fn tracks(&self, id: &OptimizedCopyId) -> Vec<TrackRow> {
         self.store.optimized_copy_tracks(id).await.unwrap()
     }
 
     /// Copy `id`'s first track's id: its video, for a profile's copy.
-    async fn first_track(&self, id: &str) -> String {
+    async fn first_track(&self, id: &OptimizedCopyId) -> OptimizedTrackId {
         self.tracks(id).await[0].id.clone()
     }
 
@@ -289,7 +290,7 @@ impl Setup {
     }
 
     /// Whether copy `id`'s first track's file is there.
-    fn kept(&self, track: &str) -> bool {
+    fn kept(&self, track: &OptimizedTrackId) -> bool {
         track_file(&self.dir, track).exists()
     }
 }
@@ -532,7 +533,7 @@ async fn a_copy_deleted_unread_goes_at_once() {
 
 /// `Mobile`'s copy and a download's Apple copy of the same film, made,
 /// sharing the film's E-AC-3 (stream 2, its MP2).
-async fn sharing(s: &Setup) -> (CopyRow, CopyRow, String) {
+async fn sharing(s: &Setup) -> (CopyRow, CopyRow, OptimizedTrackId) {
     let mobile = s
         .made_of(
             asked(&s.media, "Mobile").await,
@@ -680,7 +681,7 @@ async fn started_in(
 }
 
 /// A track a stopped server was making: its row `making` and a part.
-async fn left_making(s: &Setup) -> String {
+async fn left_making(s: &Setup) -> OptimizedTrackId {
     s.pool.stop();
     let (row, _) = s
         .store
@@ -954,7 +955,7 @@ async fn a_profile_copy_asked_for_after_an_ahead_copy_waits_before_it() {
         s.first_track(&profile.id).await,
     );
     let queued = s.pool.queued();
-    let at = |id: &str| queued.iter().position(|q| q == id).unwrap();
+    let at = |id: &OptimizedTrackId| queued.iter().position(|q| q == id).unwrap();
     assert!(at(&profile_video) < at(&ahead_video), "{queued:?}");
 }
 
@@ -1025,7 +1026,7 @@ async fn an_ahead_copy_preempted_waits_behind_the_profile_copies() {
     .await;
     let queued = s.pool.queued();
     let profile_video = s.first_track(&profile.id).await;
-    let at = |id: &str| queued.iter().position(|q| q == id).unwrap();
+    let at = |id: &OptimizedTrackId| queued.iter().position(|q| q == id).unwrap();
     assert!(at(&profile_video) < at(&video), "{queued:?}");
     drop(live);
 }
@@ -1183,19 +1184,19 @@ mod on_demand {
         /// has asked for it and queued its tracks; one other than `not`.
         async fn on_demand_copy(
             &self,
-            request: &str,
+            request: &OptimizedRequestId,
             media_id: &MediaId,
-            not: Option<&str>,
+            not: Option<&OptimizedCopyId>,
         ) -> CopyRow {
             let until = Instant::now() + Duration::from_secs(60);
             loop {
                 let item = self
                     .store
-                    .optimized_request_item(request, &media_id.to_string())
+                    .optimized_request_item(request, media_id)
                     .await
                     .unwrap();
                 if let Some((true, Some(copy))) = item
-                    && Some(copy.as_str()) != not
+                    && Some(&copy) != not
                 {
                     return self.store.optimized_copy(&copy).await.unwrap().unwrap();
                 }
@@ -1432,7 +1433,7 @@ mod on_demand {
                 .unwrap();
             let first = s.first_track(&download.id).await;
             let queued = s.pool.queued();
-            let at = |id: &str| queued.iter().position(|q| q == id);
+            let at = |id: &OptimizedTrackId| queued.iter().position(|q| q == id);
             assert!(at(&first) < at(&last), "{queued:?}");
         })
         .await
@@ -1557,8 +1558,8 @@ mod binge {
             let mut w = watcher(&s, "13", "11", 1, 2).await.unwrap();
             let row = w.look(&s.pool, from_copy(&played)).await.unwrap();
             assert_eq!(
-                (row.media_id.as_str(), row.target, row.video),
-                ("plex:episode:15", CopyTarget::Ahead, ON_COPY)
+                (row.media_id.to_string(), row.target, row.video),
+                ("plex:episode:15".to_owned(), CopyTarget::Ahead, ON_COPY)
             );
         })
         .await
@@ -1571,7 +1572,7 @@ mod binge {
             let played = s.made("Mobile", 100).await;
             let mut w = watcher(&s, "12", "11", 1, 1).await.unwrap();
             w.look(&s.pool, from_copy(&played)).await;
-            assert_eq!(s.pool.queued(), Vec::<String>::new());
+            assert_eq!(s.pool.queued(), Vec::<OptimizedTrackId>::new());
         })
         .await
     }
@@ -1595,9 +1596,9 @@ mod binge {
             w.look(&s.pool, seen(encoding(ENCODE), false)).await;
             let row = w.look(&s.pool, seen(encoding(ENCODE), true)).await.unwrap();
             assert_eq!(
-                (row.media_id.as_str(), row.target, row.video),
+                (row.media_id.to_string(), row.target, row.video),
                 (
-                    "plex:episode:13",
+                    "plex:episode:13".to_owned(),
                     CopyTarget::Ahead,
                     CopyVideo {
                         codec: VideoCodec::H264,
@@ -1618,7 +1619,7 @@ mod binge {
             let s = setup("binge-season", "exit 1", 0, 1 << 30).await;
             let mut w = watcher(&s, "13", "11", 1, 2).await.unwrap();
             let row = w.look(&s.pool, seen(encoding(ENCODE), true)).await.unwrap();
-            assert_eq!(row.media_id, "plex:episode:15");
+            assert_eq!(row.media_id.to_string(), "plex:episode:15");
         })
         .await
     }

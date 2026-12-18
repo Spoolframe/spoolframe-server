@@ -209,7 +209,9 @@ impl RelyingParty {
     ) -> Result<(UserRecord, Option<SessionToken>), SignInError> {
         let store = auth.store();
         let id = URL_SAFE_NO_PAD.encode(signed.get_credential_id());
-        let record = store.passkey(&id).await?;
+        let record = store
+            .passkey(&spoolframe_protocol::CredentialId::from(id.as_str()))
+            .await?;
         // Counted as a failure before it is checked, as a password is. A
         // passkey nobody has is counted too, all under one name: there is
         // no one for those to lock out.
@@ -495,7 +497,13 @@ impl Passkeys {
             .ok_or(CeremonyError::NoCeremony)?;
         let (id, json) = party.made(made, &state)?;
         let record = store
-            .add_passkey(user.id, &id, name, &json, &party.rp_id)
+            .add_passkey(
+                user.id,
+                &spoolframe_protocol::CredentialId::from(id),
+                name,
+                &json,
+                &party.rp_id,
+            )
             .await?;
         tracing::info!(username = %user.username, passkey = %record.name, rp_id = %party.rp_id, "passkey added");
         Ok(record)
@@ -521,16 +529,17 @@ impl Passkeys {
         // Not counted as sign-ins are: only who has the setup code begins
         // one.
         setups.retain(|_, (_, expires_at)| *expires_at > now);
-        let ceremony = SessionToken::generate()
+        let ceremony = crate::auth::new_session_token()
             .map_err(|e| CeremonyError::Internal(e.to_string()))?
-            .0;
+            .expose()
+            .to_owned();
         let setup = Setup {
             state,
             username: username.to_owned(),
             handle,
         };
         setups.insert(ceremony.clone(), (setup, now + CEREMONY_LIFETIME));
-        Ok((ceremony, options))
+        Ok((ceremony.to_string(), options))
     }
 
     /// Finish the first admin's registration `ceremony` with what the
@@ -594,14 +603,15 @@ impl Passkeys {
                 retry_after: CEREMONY_LIFETIME,
             });
         }
-        let ceremony = SessionToken::generate()
+        let ceremony = crate::auth::new_session_token()
             .map_err(|e| SignInError::Internal(e.to_string()))?
-            .0;
+            .expose()
+            .to_owned();
         sign_ins.insert(
             ceremony.clone(),
             (state, now + CEREMONY_LIFETIME, source.map(str::to_owned)),
         );
-        Ok((ceremony, options))
+        Ok((ceremony.to_string(), options))
     }
 
     /// Finish the sign-in `ceremony` with what the browser's passkey
@@ -832,7 +842,7 @@ mod tests {
         store
             .add_passkey(
                 alice,
-                id,
+                &spoolframe_protocol::CredentialId::from(id),
                 "Key",
                 fixture["passkey"]["credential"].as_str().unwrap(),
                 fixture["rp_id"].as_str().unwrap(),
@@ -869,7 +879,10 @@ mod tests {
         let (signed_in, sessions) = signed_in_after(
             "passkey-removed",
             |store, alice, id| async move {
-                store.remove_passkey(alice, &id).await.unwrap();
+                store
+                    .remove_passkey(alice, &spoolframe_protocol::CredentialId::from(id))
+                    .await
+                    .unwrap();
             },
             None,
         )
@@ -907,7 +920,12 @@ mod tests {
         let (signed_in, sessions) = signed_in_after(
             "passkey-rewritten",
             |store, alice, id| async move {
-                let stored = store.passkey(&id).await.unwrap().unwrap().credential;
+                let stored = store
+                    .passkey(&spoolframe_protocol::CredentialId::from(id.as_str()))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .credential;
                 let rewritten = serde_json::to_string_pretty(
                     &serde_json::from_str::<serde_json::Value>(&stored).unwrap(),
                 )
@@ -929,7 +947,12 @@ mod tests {
         let (signed_in, sessions) = signed_in_after(
             "passkey-moved-on",
             |store, alice, id| async move {
-                let stored = store.passkey(&id).await.unwrap().unwrap().credential;
+                let stored = store
+                    .passkey(&spoolframe_protocol::CredentialId::from(id.as_str()))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .credential;
                 let mut moved: serde_json::Value = serde_json::from_str(&stored).unwrap();
                 moved["cred"]["counter"] = 7.into();
                 write_back(&store, alice, &id, &moved.to_string()).await;
@@ -946,7 +969,7 @@ mod tests {
 
     async fn write_back(store: &Store, user: LocalUserId, id: &str, credential: &str) {
         let used = UsedPasskey {
-            credential_id: id,
+            credential_id: &spoolframe_protocol::CredentialId::from(id),
             user,
             unchanged: |_: &str| true,
             now_is: credential,

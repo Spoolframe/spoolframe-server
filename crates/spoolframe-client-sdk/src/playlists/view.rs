@@ -72,24 +72,28 @@ fn pinned(list: &[PlaylistSummary]) -> Vec<&PlaylistSummary> {
 pub fn pin_drop(pinned: &[PlaylistSummary], from: usize, to: usize) -> Option<(String, u32)> {
     let playlist = pinned.get(from)?;
     let to = to.min(pinned.len() - 1);
-    (to != from).then(|| (playlist.id.clone(), to as u32))
+    (to != from).then(|| (playlist.id.to_string(), to as u32))
 }
 
 /// `list` with playlist `id` pinned at `position`, as the server will
 /// have it: shown at once, before its answer. Positions are made 0, 1, …
 /// in the new order.
-pub fn with_pin_at(list: &mut [PlaylistSummary], id: &str, position: u32) {
+pub fn with_pin_at(
+    list: &mut [PlaylistSummary],
+    id: &spoolframe_protocol::PlaylistId,
+    position: u32,
+) {
     let mut order: Vec<String> = pinned(list)
         .into_iter()
-        .filter(|p| p.id != id)
-        .map(|p| p.id.clone())
+        .filter(|p| p.id.as_str() != id)
+        .map(|p| p.id.to_string())
         .collect();
     let at = (position as usize).min(order.len());
-    order.insert(at, id.to_owned());
+    order.insert(at, id.to_owned().into_string());
     for playlist in list.iter_mut() {
         playlist.pinned = order
             .iter()
-            .position(|pinned| *pinned == playlist.id)
+            .position(|pinned| pinned == playlist.id.as_str())
             .map(|at| at as u32);
     }
 }
@@ -363,16 +367,16 @@ pub enum ShareChange {
     ServerWide,
     /// Whether this user may edit the entries.
     CanEdit {
-        user: String,
+        user: spoolframe_protocol::UserId,
         can_edit: bool,
     },
     StopSharing {
-        user: String,
+        user: spoolframe_protocol::UserId,
     },
     /// Someone picked to share with; someone it is shared with already
     /// keeps their place, with this access.
     Add {
-        user: String,
+        user: spoolframe_protocol::UserId,
         can_edit: bool,
     },
 }
@@ -427,7 +431,7 @@ impl PinNotesShown {
     pub fn fresh(&mut self, notes: &[PinNote]) -> Vec<PinNote> {
         notes
             .iter()
-            .filter(|note| self.0.insert(note.playlist_id.clone()))
+            .filter(|note| self.0.insert(note.playlist_id.to_string()))
             .cloned()
             .collect()
     }
@@ -526,7 +530,7 @@ mod tests {
         let pinned = list(all.clone()).pinned();
         let (id, at) = pin_drop(&pinned, 2, 0).unwrap();
         assert_eq!((id.as_str(), at), ("d", 0));
-        with_pin_at(&mut all, &id, at);
+        with_pin_at(&mut all, &spoolframe_protocol::PlaylistId::from(id), at);
         assert_eq!(ids(&list(all).pinned()), ["d", "c", "a"]);
     }
 

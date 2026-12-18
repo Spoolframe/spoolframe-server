@@ -397,7 +397,7 @@ impl Keeper {
         }
         let shared = session.client.inner.downloads.clone();
         shared.store.as_ref()?;
-        if shared.played(&session.server(), id).await {
+        if shared.played(&session.server().to_string(), id).await {
             return None;
         }
         Some(Arc::new(Self {
@@ -465,7 +465,7 @@ impl Keeper {
 
     /// Its part, in `parts`: the store's own listening parts directory.
     fn part(&self, parts: &std::path::Path) -> std::io::Result<PathBuf> {
-        let key = kept_key(&self.session.server(), &self.id);
+        let key = kept_key(&self.session.server().to_string(), &self.id);
         // One playback's part: two playbacks of the same track do not
         // write over each other.
         let mut nonce = [0u8; 8];
@@ -710,7 +710,7 @@ impl Keeper {
         let server = session.server();
         let user = session.user().clone();
         // Downloaded or kept meanwhile: that stands for it.
-        if shared.played(&server, &self.id).await {
+        if shared.played(&server.to_string(), &self.id).await {
             return Ok(None);
         }
         let size = {
@@ -728,7 +728,7 @@ impl Keeper {
             session.item(&track.artist_id)
         );
         let (album, artist) = (album.ok().map(|d| d.item), artist.ok().map(|d| d.item));
-        let key = kept_key(&server, &self.id);
+        let key = kept_key(&server.to_string(), &self.id);
         let mut m = Store::manifest(
             EntryKind::Track,
             key.clone(),

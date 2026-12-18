@@ -813,8 +813,9 @@ async fn with_one_plex_server_stopped_only_its_libraries_are_unavailable() {
         .unwrap()
         .unwrap();
     for id in ["plex:movie:cabin:11", "plex:movie:11"] {
+        let id = id.parse().unwrap();
         let update = WatchUpdate {
-            media_id: id,
+            media_id: &id,
             show_id: None,
             external_ids: &[],
             show_ids: &[],
@@ -1810,9 +1811,9 @@ async fn the_first_plex_server_is_removed_only_when_alone_and_its_watch_state_is
         .unwrap();
     assert_eq!(
         kept.iter()
-            .map(|r| (r.media_id.as_str(), r.watched))
+            .map(|r| (r.media_id.to_string(), r.watched))
             .collect::<Vec<_>>(),
-        [("plex:movie:11", true)]
+        [("plex:movie:11".to_owned(), true)]
     );
 
     // Added back, it is where it was.
@@ -2389,7 +2390,7 @@ async fn mcp_tools_do_not_serve_a_source_narrowed_away_from_the_user() {
         .save_watch(
             Principal::LocalUser(bob.id),
             WatchUpdate {
-                media_id: "plex:movie:21",
+                media_id: &"plex:movie:21".parse().unwrap(),
                 show_id: None,
                 external_ids: &[],
                 show_ids: &[],
@@ -2432,6 +2433,7 @@ async fn mcp_watch_history_pages_and_counts_only_what_the_user_sees() {
         .unwrap();
     // Alien (Films) watched first, Bambi (Kids, alice's alone) after.
     for (media_id, at) in [("plex:movie:11", 1_000), ("plex:movie:21", 2_000)] {
+        let media_id = &media_id.parse().unwrap();
         served
             .server
             .store
@@ -3363,7 +3365,7 @@ async fn a_download_s_source_is_recorded_and_an_unplaced_one_fails_closed() {
     let Response::Ok(Reply::Download(info)) = prepared else {
         panic!("not prepared: {prepared:?}");
     };
-    crate::downloads_wire::ready(&bob, &bob_session, &info.id).await;
+    crate::downloads_wire::ready(&bob, &bob_session, info.id.as_str()).await;
     let asked = || async {
         tower
             .received_requests()
@@ -3375,7 +3377,8 @@ async fn a_download_s_source_is_recorded_and_an_unplaced_one_fails_closed() {
     };
     let before = asked().await;
     for _ in 0..2 {
-        let (read, _) = crate::downloads_wire::read(&bob, &bob_session, &info.id, 0, 16).await;
+        let (read, _) =
+            crate::downloads_wire::read(&bob, &bob_session, info.id.as_str(), 0, 16).await;
         assert!(
             matches!(
                 read,
@@ -3403,7 +3406,7 @@ async fn a_download_s_source_is_recorded_and_an_unplaced_one_fails_closed() {
         .with_priority(1)
         .mount(&tower)
         .await;
-    let (read, _) = crate::downloads_wire::read(&bob, &bob_session, &info.id, 0, 16).await;
+    let (read, _) = crate::downloads_wire::read(&bob, &bob_session, info.id.as_str(), 0, 16).await;
     assert!(
         !matches!(
             read,
@@ -3455,9 +3458,9 @@ async fn a_download_s_status_follows_its_recorded_source_while_plex_cannot_say()
     let Response::Ok(Reply::Download(info)) = prepared else {
         panic!("not prepared: {prepared:?}");
     };
-    crate::downloads_wire::ready(&bob, &bob_session, &info.id).await;
+    crate::downloads_wire::ready(&bob, &bob_session, info.id.as_str()).await;
     let unavailable =
-        async || match crate::downloads_wire::status(&bob, &bob_session, &info.id).await {
+        async || match crate::downloads_wire::status(&bob, &bob_session, info.id.as_str()).await {
             Response::Ok(Reply::Downloads { downloads, .. }) => downloads[0].no_longer_available,
             other => panic!("no status: {other:?}"),
         };
@@ -3503,8 +3506,9 @@ async fn home_follows_a_source_s_sharing_as_it_changes() {
         .unwrap()
         .id;
     for id in ["plex:movie:11", "plex:movie:21"] {
+        let id = id.parse().unwrap();
         let update = WatchUpdate {
-            media_id: id,
+            media_id: &id,
             show_id: None,
             external_ids: &[],
             show_ids: &[],

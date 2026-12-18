@@ -120,7 +120,7 @@ impl Music {
 
     fn found(item: Item, children: Vec<Item>) -> ItemWithChildren {
         ItemWithChildren {
-            external_ids: vec![format!("test://{}", item.id())],
+            external_ids: vec![format!("test://{}", item.id()).into()],
             item,
             children,
             markers: Vec::new(),
@@ -173,7 +173,10 @@ impl Catalog for Music {
         }
     }
 
-    async fn external_ids(&self, id: &MediaId) -> Result<Vec<String>, CatalogError> {
+    async fn external_ids(
+        &self,
+        id: &MediaId,
+    ) -> Result<Vec<spoolframe_types::ExternalId>, CatalogError> {
         Ok(self.item(id).await?.external_ids)
     }
 
@@ -282,7 +285,7 @@ impl Harness {
     async fn keys(&self, who: &Actor, builtin: Builtin) -> Vec<String> {
         let id = self.builtin(who, builtin).await.id;
         self.playlists
-            .get(who, &id, 0, MAX_PAGE)
+            .get(who, id.as_str(), 0, MAX_PAGE)
             .await
             .unwrap()
             .entries
@@ -385,13 +388,17 @@ async fn liked_is_reordered_by_its_owner() {
         .await
         .unwrap();
     let liked = h.builtin(&h.alice, Builtin::Liked).await;
-    let page = h.playlists.get(&h.alice, &liked.id, 0, 10).await.unwrap();
+    let page = h
+        .playlists
+        .get(&h.alice, liked.id.as_str(), 0, 10)
+        .await
+        .unwrap();
     assert!(page.entries.iter().all(|e| e.liked));
     let (first, second) = (page.entries[0].entry, page.entries[1].entry);
     h.playlists
         .edit(
             &h.alice,
-            &liked.id,
+            liked.id.as_str(),
             liked.revision,
             vec![PlaylistEdit::Move {
                 entry: second,
@@ -415,7 +422,7 @@ async fn liked_and_all_cannot_be_renamed_deleted_or_all_edited() {
             .playlists
             .update(
                 &h.alice,
-                &playlist.id,
+                playlist.id.as_str(),
                 PlaylistUpdate {
                     name: Some("Mine".into()),
                     ..PlaylistUpdate::default()
@@ -426,7 +433,7 @@ async fn liked_and_all_cannot_be_renamed_deleted_or_all_edited() {
             matches!(renamed, Err(PlaylistsError::ReadOnly)),
             "{builtin:?}"
         );
-        let deleted = h.playlists.delete(&h.alice, &playlist.id).await;
+        let deleted = h.playlists.delete(&h.alice, playlist.id.as_str()).await;
         assert!(
             matches!(deleted, Err(PlaylistsError::ReadOnly)),
             "{builtin:?}"
@@ -438,7 +445,7 @@ async fn liked_and_all_cannot_be_renamed_deleted_or_all_edited() {
         .playlists
         .edit(
             &h.alice,
-            &all.id,
+            all.id.as_str(),
             all.revision,
             vec![PlaylistEdit::Remove {
                 entry: policy::all_entry("plex:track:101"),
@@ -452,7 +459,7 @@ async fn liked_and_all_cannot_be_renamed_deleted_or_all_edited() {
         .playlists
         .edit(
             &h.alice,
-            &liked.id,
+            liked.id.as_str(),
             liked.revision,
             vec![PlaylistEdit::Add {
                 id: track(101),
@@ -493,7 +500,7 @@ async fn one_user_s_likes_are_not_another_s() {
     assert!(h.keys(&h.bob, Builtin::Liked).await.is_empty());
     let alices = h.builtin(&h.alice, Builtin::Liked).await;
     assert!(matches!(
-        h.playlists.get(&h.bob, &alices.id, 0, 10).await,
+        h.playlists.get(&h.bob, alices.id.as_str(), 0, 10).await,
         Err(PlaylistsError::NotFound)
     ));
 }
@@ -519,7 +526,7 @@ async fn all_is_every_track_one_may_see_and_follows_a_scan() {
         let all = h.builtin(&h.alice, Builtin::All).await;
         let reads = async {
             loop {
-                let got = h.playlists.get(&h.alice, &all.id, 0, MAX_PAGE);
+                let got = h.playlists.get(&h.alice, all.id.as_str(), 0, MAX_PAGE);
                 let page = got.await.unwrap();
                 if page.total != 12 {
                     return page;
@@ -586,14 +593,14 @@ async fn all_plays_in_order_and_goes_on_after_a_scan() {
         let all = h.builtin(&h.alice, Builtin::All).await;
         let first = h
             .playlists
-            .play(&h.alice, &all.id, None, PlaySettings::default())
+            .play(&h.alice, all.id.as_str(), None, PlaySettings::default())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(first.item.id(), &track(101));
         let second = h
             .playlists
-            .next(&h.alice, &all.id, first.entry)
+            .next(&h.alice, all.id.as_str(), first.entry)
             .await
             .unwrap()
             .unwrap();
@@ -601,12 +608,16 @@ async fn all_plays_in_order_and_goes_on_after_a_scan() {
         h.music.add_album(2);
         let third = h
             .playlists
-            .next(&h.alice, &all.id, second.entry)
+            .next(&h.alice, all.id.as_str(), second.entry)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(third.item.id(), &track(103));
-        let page = h.playlists.get(&h.alice, &all.id, 0, 1).await.unwrap();
+        let page = h
+            .playlists
+            .get(&h.alice, all.id.as_str(), 0, 1)
+            .await
+            .unwrap();
         assert_eq!(page.place, Some(third.entry));
     })
     .await
@@ -624,7 +635,7 @@ async fn shuffle_on_all_plays_the_whole_library_once_a_round() {
         };
         let mut next = h
             .playlists
-            .play(&h.alice, &all.id, None, shuffled)
+            .play(&h.alice, all.id.as_str(), None, shuffled)
             .await
             .unwrap();
         let mut played = Vec::new();
@@ -633,7 +644,7 @@ async fn shuffle_on_all_plays_the_whole_library_once_a_round() {
             played.push(now.item.id().key().to_owned());
             next = h
                 .playlists
-                .next(&h.alice, &all.id, now.entry)
+                .next(&h.alice, all.id.as_str(), now.entry)
                 .await
                 .unwrap();
         }
@@ -651,7 +662,7 @@ async fn the_track_playing_from_liked_has_its_heart() {
     let liked = h.builtin(&h.alice, Builtin::Liked).await;
     let playing = h
         .playlists
-        .play(&h.alice, &liked.id, None, PlaySettings::default())
+        .play(&h.alice, liked.id.as_str(), None, PlaySettings::default())
         .await
         .unwrap()
         .unwrap();
@@ -685,7 +696,10 @@ async fn an_import_likes_the_rated_tracks_here() {
         .import_liked(&h.alice, &rated, false)
         .await
         .unwrap();
-    assert_eq!(made, Some(h.builtin(&h.alice, Builtin::Liked).await.id));
+    assert_eq!(
+        made,
+        Some(h.builtin(&h.alice, Builtin::Liked).await.id.into_string())
+    );
     assert_eq!(count, 2);
     assert_eq!(
         h.keys(&h.alice, Builtin::Liked).await,

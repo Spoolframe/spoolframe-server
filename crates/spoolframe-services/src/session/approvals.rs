@@ -75,7 +75,7 @@ impl SessionService<'_> {
             let auth = &self.services.auth;
             recently_signed_in(user, auth.store().now())?;
             let (code, guess) = self.sign_in_code(caller, user, code)?;
-            let approver = caller.device.to_string();
+            let approver = spoolframe_protocol::EndpointKey::from_bytes(*caller.device.as_bytes());
             let claim = auth.sign_ins().claim(&code, Some(&approver));
             if !matches!(claim, Err(ClaimError::Unknown)) {
                 auth.guessed_right(guess);
@@ -128,9 +128,8 @@ impl SessionService<'_> {
             recently_signed_in(user, auth.store().now())?;
             let device = device
                 .parse::<EndpointId>()
-                .map_err(|_| SessionError::Invalid("device is not an endpoint id".into()))?
-                .to_string();
-            if device == caller.device.to_string() {
+                .map_err(|_| SessionError::Invalid("device is not an endpoint id".into()))?;
+            if device == caller.device {
                 return Err(SessionError::Invalid(
                     "sign this device in on another device".into(),
                 ));
@@ -138,7 +137,7 @@ impl SessionService<'_> {
             spoolframe_protocol::cut(&mut device_name);
             let offered = auth.sign_ins().offer(
                 Waiting {
-                    endpoint: device.clone(),
+                    endpoint: spoolframe_protocol::EndpointKey::from_bytes(*device.as_bytes()),
                     device_name: Some(device_name).filter(|n| !n.is_empty()),
                     client_name: String::new(),
                     platform,
@@ -265,7 +264,7 @@ impl SessionService<'_> {
                 store,
                 proof,
                 portable,
-                self.server(),
+                &spoolframe_protocol::EndpointKey::from_bytes(*self.server()),
                 &nonce,
                 &user.username,
                 now,

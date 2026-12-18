@@ -2561,8 +2561,8 @@ pub(crate) mod tests {
         )
         .await;
         let read = |handle: &str| MediaRead {
-            session: SessionId("s".into()),
-            handle: PlaybackHandle(handle.into()),
+            session: SessionId::from("s"),
+            handle: PlaybackHandle::from(handle),
             offset: 0,
             length: 4,
             epoch: 0,

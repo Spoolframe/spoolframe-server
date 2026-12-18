@@ -330,7 +330,7 @@ impl AdminApi {
                 .into_iter()
                 .map(|m| PlexPlaylistMade {
                     name: m.name,
-                    playlist_id: m.playlist_id,
+                    playlist_id: m.playlist_id.map(String::from),
                     entries: m.entries,
                 })
                 .collect(),
@@ -402,7 +402,7 @@ pub(super) fn item_id(id: &str) -> RpcResult<MediaId> {
 /// A playlist as the admin API gives it.
 fn info(p: &PlaylistSummary) -> PlaylistInfo {
     PlaylistInfo {
-        id: p.id.clone(),
+        id: p.id.to_string(),
         name: p.name.clone(),
         kinds: PlaylistKinds {
             movies: p.kinds.movies,
@@ -420,7 +420,7 @@ fn info(p: &PlaylistSummary) -> PlaylistInfo {
                 with: with
                     .iter()
                     .map(|s| PlaylistShare {
-                        user_id: s.user_id.clone(),
+                        user_id: s.user_id.to_string(),
                         can_edit: s.can_edit,
                     })
                     .collect(),

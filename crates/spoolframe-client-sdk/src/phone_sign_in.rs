@@ -36,7 +36,7 @@ use spoolframe_protocol::phone_sign_in::{
 use spoolframe_types::Platform;
 use tokio::sync::{oneshot, watch};
 
-use crate::client::{Client, parse_id};
+use crate::client::Client;
 use crate::error::SdkError;
 use crate::gate;
 use crate::held::{Held, HeldOffer, HeldPhoneSignIn, Hold};
@@ -270,7 +270,7 @@ impl Client {
                 let (server, who) = Profiles::key_of(offer);
                 (format!("{server}/{who}"), async move {
                     ServerSignIn {
-                        server: offer.server.endpoint_id.to_ascii_lowercase(),
+                        server: offer.server.endpoint_id.parse().ok(),
                         result: self.redeem_offer(offer, saved).await,
                     }
                 })
@@ -298,7 +298,7 @@ impl Client {
             }
             Err(e) => return Err(e.clone()),
         }
-        let server = parse_id(&card.endpoint_id)?;
+        let server = crate::client::dial_text(&card.endpoint_id)?;
         // The same operation is asked again on each new connection until
         // the deadline: one the server answered on a connection that was
         // cut replays its `LoggedIn`, so the session made is collected.
@@ -615,7 +615,7 @@ impl Profiles {
         for (server, result) in self.results.iter().flatten() {
             match result {
                 Ok(session) => signed.sessions.push(session.clone()),
-                Err(e) => signed.failed.push((server.clone(), e.clone())),
+                Err(e) => signed.failed.push((server.parse().ok(), e.clone())),
             }
         }
         signed
@@ -684,8 +684,9 @@ impl SignInChoice {
 /// How one server's sign-in went, for the phone to show.
 #[derive(Debug, Clone)]
 pub struct SignInOfferResult {
-    /// The server's key, hex.
-    pub endpoint_id: String,
+    /// The server's key; `None` for a server picked whose key is not
+    /// one (no saved server has such a key).
+    pub endpoint_id: Option<spoolframe_protocol::EndpointKey>,
     pub server_name: String,
     /// Who the TV signs in as there: the profile's display name.
     pub user_name: String,
@@ -837,14 +838,14 @@ fn server_choices(
 ) -> Vec<SignInChoice> {
     let kept: std::collections::HashSet<(&str, &str)> = stored
         .iter()
-        .filter_map(|s| Some((s.username.as_str(), s.token.as_deref()?)))
+        .filter_map(|s| Some((s.username.as_str(), s.token.as_ref()?.expose())))
         .collect();
     let mut choices = Vec::new();
     if phone_sign_in == PhoneSignInSupport::On {
         choices.extend(
             live.into_iter()
                 .filter(|s| !s.user().is_guest())
-                .filter(|s| kept.contains(&(s.user().username.as_str(), s.token.0.as_str())))
+                .filter(|s| kept.contains(&(s.user().username.as_str(), s.token.expose())))
                 .map(|session| SignInChoice {
                     server: card.clone(),
                     profile: ChoiceProfile::Session(session),
@@ -1023,7 +1024,7 @@ impl SignInOffer {
         let asked = join_all(cards.iter().map(|(id, _)| {
             let client = &self.client;
             async move {
-                client.profiles(&id.to_string()).await.unwrap_or_else(|e| {
+                client.profiles(&crate::client::endpoint_key(id)).await.unwrap_or_else(|e| {
                     tracing::debug!(server = %id, error = %e, "no sessions listed for a phone sign-in");
                     Vec::new()
                 })
@@ -1269,7 +1270,7 @@ impl SignInOffer {
                     )),
                 };
                 let result = SignInOfferResult {
-                    endpoint_id: offer.server.endpoint_id,
+                    endpoint_id: offer.server.endpoint_id.parse().ok(),
                     server_name: offer.server.name,
                     user_name: offer.user_name,
                     outcome,
@@ -1361,7 +1362,7 @@ impl SignInOffer {
                     },
                 };
                 SignInOfferResult {
-                    endpoint_id: choice.server.endpoint_id.clone(),
+                    endpoint_id: choice.server.endpoint_id.parse().ok(),
                     server_name: choice.server.name.clone(),
                     user_name: choice.display_name().to_owned(),
                     outcome,

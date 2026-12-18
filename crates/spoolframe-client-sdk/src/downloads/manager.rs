@@ -2,6 +2,7 @@
 //! time, oldest first, and sending offline watch entries.
 
 use crate::session::unexpected;
+use spoolframe_protocol::UserId;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
@@ -21,7 +22,7 @@ use super::{
     DownloadEvent, DownloadPhase, LocalWatch, Shared, SyncedWatch, disk, find_blocking, music, now,
     on_disk,
 };
-use crate::client::{Client, Inner, parse_id};
+use crate::client::{Client, Inner, dial_id, dial_text, parse_server_key};
 use crate::{SdkError, Session};
 
 /// How much one read asks for.
@@ -68,7 +69,7 @@ pub(super) async fn run(client: Weak<Inner>, shared: Arc<Shared>) {
             }
         };
         for (server, user) in users {
-            if let Ok(server) = parse_id(&server) {
+            if let Ok(server) = dial_text(&server.to_string()) {
                 shared.sync_wanted.lock().insert((server, user));
             }
         }
@@ -211,15 +212,18 @@ async fn drive(client: &Client, shared: &Arc<Shared>, key: &str) {
         // Whether an error fails its audio add-ons as well: one with no
         // session at all (its server forgotten), or met moving them. One
         // the film's own step met fails the film alone.
-        let (step, addons_too) = match session_for(client, shared, &m.server, &m.user_id).await {
-            Ok(session) => match m.phase {
-                DownloadPhase::Preparing { .. } => (preparing(shared, &session, m).await, false),
-                DownloadPhase::Transferring => (transferring(shared, &session, m).await, false),
-                // The film is not moving: its add-ons are.
-                _ => (super::addons::step(shared, &session, m).await, true),
-            },
-            Err(e) => (Err(e), true),
-        };
+        let (step, addons_too) =
+            match session_for(client, shared, &m.server.to_string(), &m.user_id).await {
+                Ok(session) => match m.phase {
+                    DownloadPhase::Preparing { .. } => {
+                        (preparing(shared, &session, m).await, false)
+                    }
+                    DownloadPhase::Transferring => (transferring(shared, &session, m).await, false),
+                    // The film is not moving: its add-ons are.
+                    _ => (super::addons::step(shared, &session, m).await, true),
+                },
+                Err(e) => (Err(e), true),
+            };
         shared.received.lock().retain(|(k, _), _| k != key);
         match step {
             Ok(Step::Continue) => {
@@ -241,9 +245,10 @@ pub(super) async fn session_for(
     client: &Client,
     shared: &Shared,
     server: &str,
-    user_id: &str,
+    user_id: &UserId,
 ) -> Result<Session, SdkError> {
-    let id = parse_id(server)?;
+    let key = parse_server_key(server)?;
+    let id = dial_id(&key)?;
     let known = shared
         .sessions
         .lock()
@@ -253,10 +258,10 @@ pub(super) async fn session_for(
         return Ok(parts.attach(client.clone()));
     }
     client
-        .profiles(server)
+        .profiles(&key)
         .await?
         .into_iter()
-        .find(|s| s.user().user_id == user_id)
+        .find(|s| s.user().user_id == *user_id)
         .ok_or(SdkError::SignInRequired)
 }
 
@@ -271,7 +276,7 @@ async fn failed(shared: &Shared, key: &str, error: SdkError, addons_too: bool) {
                 None => None,
             };
             if let Some(m) = found
-                && let Ok(server) = parse_id(&m.server)
+                && let Ok(server) = dial_text(&m.server.to_string())
             {
                 shared.sessions.lock().remove(&(server, m.user_id.clone()));
             }
@@ -402,7 +407,7 @@ pub(super) async fn prepare(
 
 pub(super) async fn status(session: &Session, id: &str) -> Result<DownloadInfo, SdkError> {
     let request = Request::DownloadStatus {
-        ids: vec![id.to_owned()],
+        ids: vec![id.to_owned().into()],
     };
     status_of(session.call(request).await?, id)
 }
@@ -412,7 +417,7 @@ pub(super) async fn status(session: &Session, id: &str) -> Result<DownloadInfo, 
 fn status_of(reply: Reply, id: &str) -> Result<DownloadInfo, SdkError> {
     match reply {
         Reply::Downloads { mut downloads, .. } if downloads.len() == 1 => Ok(downloads.remove(0)),
-        Reply::Downloads { gone, .. } if gone.iter().any(|g| g == id) => {
+        Reply::Downloads { gone, .. } if gone.iter().any(|g| g.as_str() == id) => {
             Err(SdkError::NotFound(format!("download {id}")))
         }
         other => Err(unexpected(other)),
@@ -423,7 +428,7 @@ fn status_of(reply: Reply, id: &str) -> Result<DownloadInfo, SdkError> {
 /// than the one being transferred (another size or SHA-256) starts the
 /// transfer over.
 pub(super) fn take(m: &mut Manifest, info: DownloadInfo) {
-    m.id = Some(info.id);
+    m.id = Some(spoolframe_protocol::DownloadId::from(String::from(info.id)));
     if info.file.is_some() {
         m.file = info.file;
     }
@@ -574,7 +579,7 @@ async fn preparing(shared: &Shared, session: &Session, m: Manifest) -> Result<St
     // Before asking: an event sent while the answer comes is not missed.
     let mut events = shared.server_events.subscribe();
     let info = match &m.id {
-        Some(id) => match status(session, id).await {
+        Some(id) => match status(session, id.as_str()).await {
             // The server no longer has it (cancelled, or its rows
             // dropped): prepared again, the same file comes back.
             Err(SdkError::NotFound(_)) => {
@@ -613,7 +618,7 @@ async fn preparing(shared: &Shared, session: &Session, m: Manifest) -> Result<St
         shared,
         &mut events,
         session.server,
-        &id,
+        id.as_str(),
         &m.key,
     ))
 }
@@ -678,14 +683,14 @@ async fn transferring(
     if let Some(media) = kept_already
         && sha256_file(&media).await.map_err(disk)? == sha256
     {
-        return finish(shared, session, &m, &id, size).await;
+        return finish(shared, session, &m, id.as_str(), size).await;
     }
     // A track kept from listening that is this very file: moved here,
     // with nothing fetched.
     let kept = match m.kind {
         EntryKind::Track => {
-            let (store, server, id) = (store.clone(), m.server.clone(), m.item.id().clone());
-            on_disk(move || music::kept(&store, &server, &id)).await?
+            let (store, server, id) = (store.clone(), m.server, m.item.id().clone());
+            on_disk(move || music::kept(&store, &server.to_string(), &id)).await?
         }
         _ => None,
     };
@@ -728,7 +733,7 @@ async fn transferring(
                         Ok(())
                     })
                     .await?;
-                return finish(shared, session, &m, &id, size).await;
+                return finish(shared, session, &m, id.as_str(), size).await;
             }
             Err(e) => tracing::info!(error = %e, "a kept track not moved to its download; fetched"),
         }
@@ -752,7 +757,7 @@ async fn transferring(
     };
     // A paired server's item is read straight from that server
     // when this device reaches it, else through the user's own server.
-    let mut direct = remote_source(session, &m, &id).await;
+    let mut direct = remote_source(session, &m, id.as_str()).await;
     while !writer.is_complete() {
         let offset = writer.contiguous();
         if shared.should_stop(&m.key) {
@@ -761,8 +766,8 @@ async fn transferring(
             return Ok(Step::Stop);
         }
         let read = match &direct {
-            Some(remote) => read(&remote.session, &remote.id, offset).await,
-            None => read(session, &id, offset).await,
+            Some(remote) => read(&remote.session, remote.id.as_str(), offset).await,
+            None => read(session, id.as_str(), offset).await,
         };
         let read = match read {
             Ok(read) => read,
@@ -824,7 +829,7 @@ async fn transferring(
         .media(&m)
         .ok_or_else(|| SdkError::Protocol("a ready download with no container".into()))?;
     match writer.finish(&media, Some(&sha256)).await {
-        Ok(()) => finish(shared, session, &m, &id, size).await,
+        Ok(()) => finish(shared, session, &m, id.as_str(), size).await,
         Err(Unfinished::Damaged) => {
             shared
                 .update(&m.key, |m| {
@@ -856,7 +861,10 @@ async fn remote_source(session: &Session, m: &Manifest, id: &str) -> Option<crat
     {
         return None;
     }
-    match session.remote_download(m.item.id(), id).await {
+    match session
+        .remote_download(m.item.id(), &spoolframe_protocol::DownloadId::from(id))
+        .await
+    {
         Ok(remote) => Some(remote),
         Err(e) => {
             tracing::info!(key = m.key, error = %e, "a paired server's download is read through this session's server");
@@ -874,7 +882,7 @@ pub(super) async fn read(
 ) -> Result<(u64, Vec<u8>), SdkError> {
     let request = ResourceRequest::Download {
         session: session.token.clone(),
-        id: id.to_owned(),
+        id: id.to_owned().into(),
         offset,
         length: READ,
     };
@@ -986,10 +994,11 @@ async fn finish(
     if m.kind == EntryKind::Track
         && let Some(store) = &shared.store
     {
-        let (store, server, id) = (store.clone(), m.server.clone(), m.item.id().clone());
+        let (store, server, id) = (store.clone(), m.server, m.item.id().clone());
         let removed = shared
             .writing(move || {
-                let kept = music::kept(&store, &server, &id).filter(Manifest::cached_only)?;
+                let kept =
+                    music::kept(&store, &server.to_string(), &id).filter(Manifest::cached_only)?;
                 Some(store.remove(&kept).map(|()| kept.key))
             })
             .await;
@@ -1003,7 +1012,9 @@ async fn finish(
 /// `CancelDownload`: one the server no longer has is gone already.
 pub(super) async fn cancel(session: &Session, id: &str) -> Result<(), SdkError> {
     match session
-        .call(Request::CancelDownload { id: id.to_owned() })
+        .call(Request::CancelDownload {
+            id: id.to_owned().into(),
+        })
         .await
     {
         Ok(Reply::Done) | Err(SdkError::NotFound(_)) => Ok(()),
@@ -1015,7 +1026,7 @@ pub(super) async fn cancel(session: &Session, id: &str) -> Result<(), SdkError> 
 /// Cancel `m`'s download `id` on the server, with a session there now; a
 /// server that cannot be reached is not waited for.
 pub(super) async fn cancel_if_reachable(client: &Client, shared: &Shared, m: &Manifest, id: &str) {
-    let Ok(server) = parse_id(&m.server) else {
+    let Ok(server) = dial_text(&m.server.to_string()) else {
         return;
     };
     let known = shared
@@ -1048,7 +1059,7 @@ fn is_sent(watch: &LocalWatch, item: &Item, sent: &OfflineWatch) -> bool {
 /// entry of their downloads there, and of ones deleted since.
 pub(super) async fn sync(shared: &Shared, session: &Session) -> Result<Vec<SyncedWatch>, SdkError> {
     let store = shared.store()?;
-    let server = session.server();
+    let server = session.server().to_string();
     let user_id = session.user().user_id.clone();
     let sending = {
         let (store, server, user_id) = (store.clone(), server.clone(), user_id.clone());
@@ -1059,7 +1070,7 @@ pub(super) async fn sync(shared: &Shared, session: &Session) -> Result<Vec<Synce
             .writing(move || {
                 let mut sending = Vec::new();
                 for m in store.scan() {
-                    if m.server == server
+                    if m.server.to_string() == server
                         && let Some(watch) = m.watches.get(&user_id)
                         && watch.pending
                         && let Some(entry) = watch.entry(&m.item)
@@ -1069,7 +1080,7 @@ pub(super) async fn sync(shared: &Shared, session: &Session) -> Result<Vec<Synce
                 }
                 sending.extend(
                     store
-                        .carried(&server, &user_id)?
+                        .carried(&server.to_string(), &user_id)?
                         .into_iter()
                         .map(|entry| (None, entry)),
                 );
@@ -1125,12 +1136,12 @@ pub(super) async fn sync(shared: &Shared, session: &Session) -> Result<Vec<Synce
                     let sent = entry.clone();
                     shared
                         .writing(move || {
-                            let mut carried = store.carried(&server, &user_id)?;
+                            let mut carried = store.carried(&server.to_string(), &user_id)?;
                             // Replaced meanwhile by a newer one of the
                             // same item (another copy removed): that one
                             // stays, to be sent next time.
                             carried.retain(|c| *c != sent);
-                            store.set_carried(&server, &user_id, &carried)
+                            store.set_carried(&server.to_string(), &user_id, &carried)
                         })
                         .await?
                         .map_err(disk)?;
@@ -1231,7 +1242,7 @@ mod tests {
             let m = Store::manifest(
                 EntryKind::Film,
                 key.into(),
-                "s".into(),
+                crate::test_fixtures::key_of("s"),
                 "u".into(),
                 "u".into(),
                 film.clone(),
@@ -1411,7 +1422,7 @@ mod tests {
     fn the_expected_size_said_when_prepared_is_kept() {
         let mut m = film_manifest();
         let info = |expected_size| DownloadInfo {
-            id: "ab".repeat(16),
+            id: "ab".repeat(16).into(),
             state: DownloadState::Waiting,
             file: None,
             expected_size,
@@ -1431,7 +1442,7 @@ mod tests {
         let id = "ab".repeat(16);
         let reply = |expected_size| Reply::Downloads {
             downloads: vec![DownloadInfo {
-                id: id.clone(),
+                id: id.clone().into(),
                 state: DownloadState::Converting {
                     done_percent: Some(10),
                     eta_secs: None,
@@ -1453,7 +1464,7 @@ mod tests {
         Store::manifest(
             EntryKind::Film,
             "aa".into(),
-            "s".into(),
+            crate::test_fixtures::key_of("s"),
             "u".into(),
             "u".into(),
             Item::Movie(spoolframe_types::Movie {
@@ -1489,7 +1500,7 @@ mod tests {
         take(
             &mut m,
             DownloadInfo {
-                id: "ab".repeat(16),
+                id: "ab".repeat(16).into(),
                 state: DownloadState::Failed {
                     reason: "the media file changed".into(),
                     cause: DownloadFailure::SourceMissing,
@@ -1514,7 +1525,7 @@ mod tests {
     fn a_gone_download_is_not_found() {
         let reply = Reply::Downloads {
             downloads: Vec::new(),
-            gone: vec!["ab".repeat(16)],
+            gone: vec!["ab".repeat(16).into()],
         };
         assert!(matches!(
             status_of(reply, &"ab".repeat(16)),

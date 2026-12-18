@@ -295,10 +295,15 @@ impl SearchResults {
     /// Only the results from paired server `origin` (its server id), or
     /// the user's own with `None`, for a server's chip, with the counts
     /// made again from what is left. People are the user's own server's.
+    /// Text that is not a server id names no server: nothing is from it.
     pub fn only_from(self, origin: Option<String>) -> SearchResults {
-        sdk::SearchResults::from(self)
-            .only_from(origin.as_deref())
-            .into()
+        let results = sdk::SearchResults::from(self);
+        match origin.as_deref().map(sdk::ServerId::parse) {
+            None => results.only_from(None),
+            Some(Ok(origin)) => results.only_from(Some(&origin)),
+            Some(Err(_)) => results.only_from_none(),
+        }
+        .into()
     }
 
     /// The number "See all" names for `kind`'s group: its own total,
@@ -432,15 +437,20 @@ mod tests {
             without_year: Vec::new(),
         }));
         let own = results.clone().only_from(None);
-        let paired = results.only_from(Some("sa".into()));
+        let paired = results.clone().only_from(Some("saaaaaaaaaaaaaaa".into()));
+        // Text that is not a server id is no server's: nothing, and no
+        // refusal, as before the id was typed.
+        let unknown = results.only_from(Some("not a server".into()));
         assert_eq!(
             (
                 own.groups[0].results.len(),
                 own.counts.movies,
                 paired.groups[0].results.len(),
                 paired.counts.movies,
+                unknown.groups[0].results.len(),
+                unknown.counts.movies,
             ),
-            (1, Some(1), 0, Some(0))
+            (1, Some(1), 0, Some(0), 0, Some(0))
         );
     }
 }

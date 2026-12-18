@@ -33,7 +33,7 @@ pub struct Found {
     /// show's with its season and number ([`episode_ids`]). What a title
     /// found on several servers is merged by. Server side only, never on
     /// `Item`; an item missing here is matched to nothing.
-    pub titles: HashMap<MediaId, Vec<String>>,
+    pub titles: HashMap<MediaId, Vec<spoolframe_types::ExternalId>>,
 }
 
 impl Found {
@@ -49,10 +49,14 @@ impl Found {
 /// An episode's ids by its show's `show_ids`, its `season` and its number
 /// (`tmdb://1396#s1e2`): two servers' copies of an episode share their
 /// show's ids more often than their own (P8-03, P8-05).
-pub fn episode_ids(show_ids: &[String], season: u32, episode: u32) -> Vec<String> {
+pub fn episode_ids(
+    show_ids: &[spoolframe_types::ExternalId],
+    season: u32,
+    episode: u32,
+) -> Vec<spoolframe_types::ExternalId> {
     show_ids
         .iter()
-        .map(|id| format!("{id}#s{season}e{episode}"))
+        .map(|id| format!("{id}#s{season}e{episode}").into())
         .collect()
 }
 

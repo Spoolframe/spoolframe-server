@@ -23,6 +23,7 @@
 //! which folds what the tokenizer does not ("ß" as "ss", "æ" as "ae"),
 //! beside a table of what each row is: its kind, id, item and year.
 
+use spoolframe_protocol::UserId;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
@@ -111,13 +112,13 @@ impl Dbs {
 /// The connections, on their thread.
 pub(super) struct Local {
     pub store: Store,
-    open: HashMap<(String, String), Connection>,
+    open: HashMap<(String, UserId), Connection>,
     /// The databases whose username is written ([`Local::named`]): not
     /// written again by each task.
-    named: HashSet<(String, String)>,
+    named: HashSet<(String, UserId)>,
     /// Each server's users with a database here, once looked for on the
     /// disk; kept up as one is made or forgotten.
-    with_db: HashMap<String, Vec<String>>,
+    with_db: HashMap<String, Vec<UserId>>,
 }
 
 /// What is wrong with an offline database, logged where it happens.
@@ -128,19 +129,19 @@ fn logged<T>(what: &str, result: rusqlite::Result<T>) -> Option<T> {
 }
 
 impl Local {
-    fn path(&self, server: &str, user_id: &str) -> PathBuf {
+    fn path(&self, server: &str, user_id: &UserId) -> PathBuf {
         self.store.user_dir(server, user_id).join(FILE)
     }
 
     /// `server`'s `user_id`'s database, opened (and made) if it is not.
-    pub fn db(&mut self, server: &str, user_id: &str) -> Option<&mut Connection> {
+    pub fn db(&mut self, server: &str, user_id: &UserId) -> Option<&mut Connection> {
         let key = (server.to_owned(), user_id.to_owned());
         if !self.open.contains_key(&key) {
             let conn = self.open_db(server, user_id)?;
             if let Some(users) = self.with_db.get_mut(server)
                 && !users.iter().any(|u| u == user_id)
             {
-                users.push(user_id.to_owned());
+                users.push(user_id.clone());
             }
             self.open.insert(key.clone(), conn);
         }
@@ -151,7 +152,7 @@ impl Local {
         clippy::disallowed_methods,
         reason = "Local's methods run on the offline-db thread (Dbs::start)"
     )]
-    fn open_db(&self, server: &str, user_id: &str) -> Option<Connection> {
+    fn open_db(&self, server: &str, user_id: &UserId) -> Option<Connection> {
         let dir = self.store.user_dir(server, user_id);
         if let Err(e) = std::fs::create_dir_all(&dir) {
             tracing::warn!(error = %e, "offline database: no directory");
@@ -186,7 +187,7 @@ impl Local {
 
     /// The users of `server` with a database here: looked for on the
     /// disk the first time, then kept ([`Local::with_db`]).
-    pub(super) fn users_with_db(&mut self, server: &str) -> Vec<String> {
+    pub(super) fn users_with_db(&mut self, server: &str) -> Vec<UserId> {
         let store = &self.store;
         self.with_db
             .entry(server.to_owned())
@@ -194,7 +195,7 @@ impl Local {
                 store
                     .users_with(FILE)
                     .into_iter()
-                    .filter(|(s, _)| s == server)
+                    .filter(|(s, _)| s.to_string() == server)
                     .map(|(_, u)| u)
                     .collect()
             })
@@ -211,7 +212,7 @@ impl Local {
                 .store
                 .of_item(id)
                 .into_iter()
-                .filter(|m| m.server == server && m.item.id() == id)
+                .filter(|m| m.server.to_string() == server && m.item.id() == id)
                 .collect(),
             EntryKind::Unknown => return,
         };
@@ -244,7 +245,7 @@ impl Local {
         clippy::disallowed_methods,
         reason = "Local's methods run on the offline-db thread (Dbs::start)"
     )]
-    pub fn forget(&mut self, server: &str, username: Option<&str>) -> Vec<String> {
+    pub fn forget(&mut self, server: &str, username: Option<&str>) -> Vec<UserId> {
         let mut gone = Vec::new();
         for user in self.users_with_db(server) {
             if let Some(username) = username {
@@ -280,7 +281,7 @@ impl Local {
 
     /// Note whose `server`'s `user_id`'s database is: what forgetting a
     /// profile by name finds it by, whatever wrote to it first.
-    pub fn named(&mut self, server: &str, user_id: &str, username: &str) {
+    pub fn named(&mut self, server: &str, user_id: &UserId, username: &str) {
         let key = (server.to_owned(), user_id.to_owned());
         if self.named.contains(&key) {
             return;
@@ -391,7 +392,7 @@ pub(super) const PLAYLIST_KIND: &str = "playlists";
     clippy::disallowed_methods,
     reason = "called by best_of from the offline-db thread only"
 )]
-fn shown_to(store: &Store, user_id: &str, m: &Manifest) -> bool {
+fn shown_to(store: &Store, user_id: &UserId, m: &Manifest) -> bool {
     m.is_for(user_id)
         && m.phase == DownloadPhase::Done
         && match m.kind {
@@ -405,7 +406,7 @@ fn shown_to(store: &Store, user_id: &str, m: &Manifest) -> bool {
 /// download before a track kept from listening.
 fn best_of<'a>(
     store: &Store,
-    user_id: &str,
+    user_id: &UserId,
     manifests: impl Iterator<Item = &'a Manifest>,
 ) -> Option<&'a Manifest> {
     manifests
@@ -679,7 +680,7 @@ fn rebuild_index(
     conn: &mut Connection,
     store: &Store,
     server: &str,
-    user_id: &str,
+    user_id: &UserId,
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     tx.execute(
@@ -690,7 +691,7 @@ fn rebuild_index(
     tx.execute("DELETE FROM search_items WHERE kind != ?1", [PLAYLIST_KIND])?;
     let mut by_item: HashMap<MediaId, Vec<Manifest>> = HashMap::new();
     for m in store.scan() {
-        if m.server == server {
+        if m.server.to_string() == server {
             by_item.entry(m.item.id().clone()).or_default().push(m);
         }
     }
@@ -1065,7 +1066,7 @@ pub(super) fn put_summary_if_newer(
         "UPDATE playlists SET summary = ?2, revision = ?3
          WHERE id = ?1 AND (summary != ?2 OR revision != ?3)",
         params![
-            summary.id,
+            summary.id.as_str(),
             serde_json::to_string(summary).expect("a summary serializes"),
             revision,
         ],
@@ -1105,31 +1106,31 @@ pub(super) fn commit_snapshot(
     entries: Entries<'_>,
     cover: CoverUpdate,
 ) -> rusqlite::Result<bool> {
-    let kept = revisions(tx, &summary.id)?;
+    let kept = revisions(tx, summary.id.as_str())?;
     if let Some((kept_revision, read_at)) = kept {
         let revision = revision_of(summary.revision);
         if read_at.is_none_or(|read| read < revision) {
             tx.execute(
                 "DELETE FROM playlist_entries WHERE playlist = ?1",
-                [&summary.id],
+                [summary.id.as_str()],
             )?;
             let total = match &entries {
                 Entries::Staged { total } => {
                     tx.execute(
                         "INSERT INTO playlist_entries SELECT * FROM playlist_staging
                          WHERE playlist = ?1",
-                        [&summary.id],
+                        [summary.id.as_str()],
                     )?;
                     *total
                 }
                 Entries::Given(given) => {
-                    put_entries(tx, "playlist_entries", &summary.id, 0, given.iter())?;
+                    put_entries(tx, "playlist_entries", summary.id.as_str(), 0, given.iter())?;
                     u32::try_from(given.len()).unwrap_or(u32::MAX)
                 }
             };
             tx.execute(
                 "UPDATE playlists SET read_at = ?2, total = ?3 WHERE id = ?1",
-                params![summary.id, revision, total],
+                params![summary.id.as_str(), revision, total],
             )?;
         }
         if let CoverUpdate::Set(cover) = cover
@@ -1138,19 +1139,19 @@ pub(super) fn commit_snapshot(
             let (art, file) = cover.unzip();
             tx.execute(
                 "UPDATE playlists SET cover_artwork = ?2, cover_file = ?3 WHERE id = ?1",
-                params![summary.id, art, file],
+                params![summary.id.as_str(), art, file],
             )?;
         }
         put_summary_if_newer(tx, summary, kept_revision)?;
         if summary.builtin == Some(Builtin::Liked) {
             // Of the entries kept, which may be a later read's.
-            liked_whole(tx, &summary.id)?;
+            liked_whole(tx, summary.id.as_str())?;
         }
     }
     if let Entries::Staged { .. } = entries {
         tx.execute(
             "DELETE FROM playlist_staging WHERE playlist = ?1",
-            [&summary.id],
+            [summary.id.as_str()],
         )?;
     }
     Ok(kept.is_some())
@@ -1193,7 +1194,7 @@ pub(super) fn put_whole(
 /// as the list's). Nothing for one not kept, or one kept at a later
 /// revision. Whether it is kept.
 pub(super) fn put_summary(tx: &Transaction, summary: &PlaylistSummary) -> rusqlite::Result<bool> {
-    let kept = revisions(tx, &summary.id)?;
+    let kept = revisions(tx, summary.id.as_str())?;
     if let Some((kept_revision, _)) = kept {
         put_summary_if_newer(tx, summary, kept_revision)?;
     }
@@ -1203,11 +1204,11 @@ pub(super) fn put_summary(tx: &Transaction, summary: &PlaylistSummary) -> rusqli
 /// The search row of kept playlist `summary`, by its name now.
 pub(super) fn put_summary_row(tx: &Transaction, summary: &PlaylistSummary) -> rusqlite::Result<()> {
     let name = super::offline_search::folded(&summary.name);
-    put_playlist_row(tx, &summary.id, &name)
+    put_playlist_row(tx, summary.id.as_str(), &name)
 }
 
 /// The covers' directory of the database at `db`.
-pub(super) fn art_dir(store: &Store, server: &str, user_id: &str) -> PathBuf {
+pub(super) fn art_dir(store: &Store, server: &str, user_id: &UserId) -> PathBuf {
     store.user_dir(server, user_id).join(ART)
 }
 

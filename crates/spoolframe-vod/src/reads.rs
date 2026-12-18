@@ -46,7 +46,7 @@ pub async fn use_playback_checked<T>(
     services: PlaybackChecks<'_>,
     handle: &PlaybackHandle,
     session: &SessionId,
-    endpoint: &str,
+    endpoint: &spoolframe_protocol::EndpointKey,
     how: Using,
     read: impl FnOnce(&Playback) -> T,
 ) -> Result<T, PlaybackError> {
@@ -55,7 +55,7 @@ pub async fn use_playback_checked<T>(
     if using.recheck {
         let live = services
             .auth
-            .endpoint_who(&session.0, endpoint)
+            .endpoint_who(session.expose(), endpoint)
             .await
             .map_err(|e| {
                 tracing::error!(target: CLIENT_TARGET, error = %e, "request failed");

@@ -258,7 +258,10 @@ impl Catalog for Shelf {
         })
     }
 
-    async fn external_ids(&self, _: &MediaId) -> Result<Vec<String>, CatalogError> {
+    async fn external_ids(
+        &self,
+        _: &MediaId,
+    ) -> Result<Vec<spoolframe_types::ExternalId>, CatalogError> {
         Ok(Vec::new())
     }
 
@@ -353,7 +356,7 @@ impl Harness {
         state: State,
         at: i64,
     ) {
-        let show = show.map(MediaId::to_string);
+        let show = show.cloned();
         let (position_ms, watched) = match state {
             State::Watched => (None, true),
             State::Started => (Some(600_000), false),
@@ -363,8 +366,8 @@ impl Harness {
             .save_watch_at(
                 who,
                 WatchUpdate {
-                    media_id: &id.to_string(),
-                    show_id: show.as_deref(),
+                    media_id: id,
+                    show_id: show.as_ref(),
                     external_ids: &[],
                     show_ids: &[],
                     position_ms,

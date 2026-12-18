@@ -310,7 +310,12 @@ async fn the_sdk_passes_a_change_on() {
     let storage = std::sync::Arc::new(spoolframe_client_sdk::MemoryStorage::default());
     let client = crate::sdk::client_on(&server, &storage).await;
     let alice = client
-        .sign_in(&server.server.id().to_string(), "alice", PASSWORD, false)
+        .sign_in(
+            &spoolframe_client_sdk::parse_server_key(&server.server.id().to_string()).unwrap(),
+            "alice",
+            PASSWORD,
+            false,
+        )
         .await
         .unwrap();
     assert!(alice.has_feature(Feature::October2026));
@@ -327,7 +332,7 @@ async fn the_sdk_passes_a_change_on() {
         .expect("no watch event within 5 s")
         .unwrap();
     assert_eq!(event.items, [film]);
-    assert_eq!(event.server, server.server.id().to_string());
+    assert_eq!(event.server, crate::support::key(server.server.id()));
     client.close().await;
     server.stop().await;
 }

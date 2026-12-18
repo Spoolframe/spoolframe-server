@@ -5,7 +5,7 @@
 //! Playing one is `play`, as any item.
 
 use spoolframe_client_sdk::types::{LibraryId, MediaId, SearchKind, SearchScope};
-use spoolframe_client_sdk::{self as sdk, PeerServer};
+use spoolframe_client_sdk::{self as sdk, PeerServer, ServerId, ServerRef};
 
 use crate::error::SpoolError;
 use crate::session::SpoolSession;
@@ -29,14 +29,27 @@ impl SpoolSession {
         server_id: String,
         libraries: Vec<LibraryId>,
     ) -> Result<Vec<LibraryId>, SpoolError> {
-        self.call(|s| async move { s.share_libraries(&server_id, &libraries).await })
-            .await
+        self.call(|s| async move {
+            match ServerId::parse(&server_id) {
+                Ok(id) => s.share_libraries(&id, &libraries).await,
+                Err(_) => {
+                    s.share_libraries(ServerRef::Text(&server_id), &libraries)
+                        .await
+                }
+            }
+        })
+        .await
     }
 
     /// Show or hide the paired `server_id`'s row on Home.
     pub async fn set_server_row(&self, server_id: String, shown: bool) -> Result<(), SpoolError> {
-        self.call(|s| async move { s.set_server_row(&server_id, shown).await })
-            .await
+        self.call(|s| async move {
+            match ServerId::parse(&server_id) {
+                Ok(id) => s.set_server_row(&id, shown).await,
+                Err(_) => s.set_server_row(ServerRef::Text(&server_id), shown).await,
+            }
+        })
+        .await
     }
 
     /// `search` over this server and what its paired servers share, each
@@ -64,13 +77,22 @@ impl SpoolSession {
     }
 
     /// Play the title `title` (any copy's id) from the paired server
-    /// `from`, or from this server with `None`, from now on.
+    /// `from`, or from this server with `None`, from now on. `NotFound`
+    /// for text that is no server id, as for one not paired.
     pub async fn set_play_from(
         &self,
         title: MediaId,
         from: Option<String>,
     ) -> Result<(), SpoolError> {
-        self.call(|s| async move { s.set_play_from(&title, from.as_deref()).await })
-            .await
+        self.call(|s| async move {
+            let id = from.as_deref().map(ServerId::parse);
+            let from = match (&from, &id) {
+                (_, Some(Ok(id))) => Some(ServerRef::Id(id)),
+                (Some(text), _) => Some(ServerRef::Text(text)),
+                (None, _) => None,
+            };
+            s.set_play_from(&title, from).await
+        })
+        .await
     }
 }

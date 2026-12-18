@@ -112,6 +112,10 @@ impl Device {
         server().to_string()
     }
 
+    fn key(&self) -> spoolframe_protocol::EndpointKey {
+        crate::client::endpoint_key(&server())
+    }
+
     /// Track `key` here whole for "user", held by `holds`.
     fn track_here(&self, key: &str, holds: Vec<Hold>) {
         let mut m = Store::manifest(
@@ -122,7 +126,7 @@ impl Device {
                 track(key).id(),
                 &DownloadSource::Original,
             ),
-            self.server(),
+            self.key(),
             "user".into(),
             "alice".into(),
             track(key),
@@ -149,7 +153,11 @@ impl Device {
 
     fn listed(&self, summaries: Vec<PlaylistSummary>) {
         self.shared.playlists_listed(
-            &self.shared.writer(server(), "user", "alice"),
+            &self.shared.writer(
+                server(),
+                &spoolframe_protocol::UserId::from("user"),
+                "alice",
+            ),
             &list(summaries),
         );
     }
@@ -175,7 +183,9 @@ impl Device {
             .dbs
             .as_ref()
             .unwrap()
-            .call(move |local: &mut Local| query(local.db(&s, &u).unwrap()))
+            .call(move |local: &mut Local| {
+                query(local.db(&s, &spoolframe_protocol::UserId::from(u)).unwrap())
+            })
             .unwrap()
     }
 
@@ -203,7 +213,11 @@ fn a_playlist_read_at_its_revision_is_not_read_again_and_a_changed_one_is() {
     device.listed(vec![summary("p1", "Road Trip", 1)]);
     device.clear();
     device.shared.playlist_read(
-        &device.shared.writer(server(), "user", "alice"),
+        &device.shared.writer(
+            server(),
+            &spoolframe_protocol::UserId::from("user"),
+            "alice",
+        ),
         &page(summary("p1", "Road Trip", 1), &["1"], &[]),
     );
     device.listed(vec![summary("p1", "Road Trip", 1)]);
@@ -221,7 +235,11 @@ fn a_changed_cover_is_kept_again() {
     let mut p = summary("p1", "Road Trip", 1);
     device.listed(vec![p.clone()]);
     device.shared.playlist_read(
-        &device.shared.writer(server(), "user", "alice"),
+        &device.shared.writer(
+            server(),
+            &spoolframe_protocol::UserId::from("user"),
+            "alice",
+        ),
         &page(p.clone(), &["1"], &[]),
     );
     device.clear();
@@ -235,7 +253,11 @@ fn an_event_of_a_changed_playlist_queues_it_and_of_an_unknown_one_the_list() {
     let device = device("events");
     device.listed(vec![summary("p1", "Road Trip", 1)]);
     device.shared.playlist_read(
-        &device.shared.writer(server(), "user", "alice"),
+        &device.shared.writer(
+            server(),
+            &spoolframe_protocol::UserId::from("user"),
+            "alice",
+        ),
         &page(summary("p1", "Road Trip", 1), &["1"], &[]),
     );
     device.clear();
@@ -259,20 +281,30 @@ fn offline_every_playlist_is_listed_with_how_many_of_its_tracks_are_here() {
             MusicTarget::Album {
                 id: MediaId::new(Namespace::Plex, MediaKind::Album, "31").unwrap(),
             }
-            .hold("user"),
+            .hold(&spoolframe_protocol::UserId::from("user")),
         ],
     );
     device.track_here("2", vec![Hold::listening()]);
     device.listed(vec![summary("p1", "Road Trip", 1), summary("p2", "Gym", 1)]);
     device.shared.playlist_read(
-        &device.shared.writer(server(), "user", "alice"),
+        &device.shared.writer(
+            server(),
+            &spoolframe_protocol::UserId::from("user"),
+            "alice",
+        ),
         &page(summary("p1", "Road Trip", 1), &["1", "2", "3"], &[]),
     );
     device.shared.playlist_read(
-        &device.shared.writer(server(), "user", "alice"),
+        &device.shared.writer(
+            server(),
+            &spoolframe_protocol::UserId::from("user"),
+            "alice",
+        ),
         &page(summary("p2", "Gym", 1), &["4", "5"], &[]),
     );
-    let music = device.shared.offline_music(&device.server(), "user");
+    let music = device
+        .shared
+        .offline_music(&device.key(), &spoolframe_protocol::UserId::from("user"));
     let shown: Vec<(String, u32, Option<u32>, Vec<TrackOnDevice>)> = music
         .playlists
         .iter()
@@ -311,21 +343,37 @@ fn offline_every_playlist_is_listed_with_how_many_of_its_tracks_are_here() {
 #[test]
 fn offline_a_track_s_heart_is_known_from_what_was_read() {
     let device = device("hearts");
-    device.track_here("1", vec![Hold::download("user")]);
-    device.track_here("2", vec![Hold::download("user")]);
+    device.track_here(
+        "1",
+        vec![Hold::download(&spoolframe_protocol::UserId::from("user"))],
+    );
+    device.track_here(
+        "2",
+        vec![Hold::download(&spoolframe_protocol::UserId::from("user"))],
+    );
     let mut liked = summary("liked", "Liked", 3);
     liked.builtin = Some(Builtin::Liked);
     device.listed(vec![summary("p1", "Road Trip", 1), liked.clone()]);
     device.shared.playlist_read(
-        &device.shared.writer(server(), "user", "alice"),
+        &device.shared.writer(
+            server(),
+            &spoolframe_protocol::UserId::from("user"),
+            "alice",
+        ),
         &page(summary("p1", "Road Trip", 1), &["1", "2"], &["1", "2"]),
     );
     // Liked read whole later holds only 1: 2 was unliked.
     device.shared.playlist_read(
-        &device.shared.writer(server(), "user", "alice"),
+        &device.shared.writer(
+            server(),
+            &spoolframe_protocol::UserId::from("user"),
+            "alice",
+        ),
         &page(liked, &["1"], &["1"]),
     );
-    let music = device.shared.offline_music(&device.server(), "user");
+    let music = device
+        .shared
+        .offline_music(&device.key(), &spoolframe_protocol::UserId::from("user"));
     let mut hearts: Vec<(String, Option<bool>)> = music.artists[0].albums[0]
         .tracks
         .iter()
@@ -350,7 +398,9 @@ fn a_playlist_no_longer_listed_is_dropped() {
     let device = device("dropped");
     device.listed(vec![summary("p1", "Road Trip", 1), summary("p2", "Gym", 1)]);
     device.listed(vec![summary("p2", "Gym", 1)]);
-    let music = device.shared.offline_music(&device.server(), "user");
+    let music = device
+        .shared
+        .offline_music(&device.key(), &spoolframe_protocol::UserId::from("user"));
     let names: Vec<&str> = music.playlists.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(names, ["Gym"]);
 }
@@ -359,10 +409,14 @@ fn a_playlist_no_longer_listed_is_dropped() {
 fn a_profile_sees_only_its_own_playlists() {
     let device = device("profiles");
     device.shared.playlists_listed(
-        &device.shared.writer(server(), "bob", "bob"),
+        &device
+            .shared
+            .writer(server(), &spoolframe_protocol::UserId::from("bob"), "bob"),
         &list(vec![summary("p1", "Bob's", 1)]),
     );
-    let music = device.shared.offline_music(&device.server(), "user");
+    let music = device
+        .shared
+        .offline_music(&device.key(), &spoolframe_protocol::UserId::from("user"));
     assert!(music.playlists.is_empty());
 }
 
@@ -371,23 +425,35 @@ async fn forgetting_a_profile_removes_its_playlists_and_hearts() {
     let device = device("forget");
     device.listed(vec![summary("p1", "Road Trip", 1)]);
     device.shared.playlist_read(
-        &device.shared.writer(server(), "user", "alice"),
+        &device.shared.writer(
+            server(),
+            &spoolframe_protocol::UserId::from("user"),
+            "alice",
+        ),
         &page(summary("p1", "Road Trip", 1), &["1"], &["1"]),
     );
     device.shared.playlists_listed(
-        &device.shared.writer(server(), "bob", "bob"),
+        &device
+            .shared
+            .writer(server(), &spoolframe_protocol::UserId::from("bob"), "bob"),
         &list(vec![summary("p2", "Bob's", 1)]),
     );
     device
         .shared
         .forget_playlists(&device.server(), Some("alice"))
         .await;
-    let alice = device.shared.offline_music(&device.server(), "user");
-    let bob = device.shared.offline_music(&device.server(), "bob");
+    let alice = device
+        .shared
+        .offline_music(&device.key(), &spoolframe_protocol::UserId::from("user"));
+    let bob = device
+        .shared
+        .offline_music(&device.key(), &spoolframe_protocol::UserId::from("bob"));
     assert_eq!((alice.playlists.len(), bob.playlists.len()), (0, 1));
     assert_eq!(device.hearts_rows("user"), 0);
     device.shared.forget_playlists(&device.server(), None).await;
-    let bob = device.shared.offline_music(&device.server(), "bob");
+    let bob = device
+        .shared
+        .offline_music(&device.key(), &spoolframe_protocol::UserId::from("bob"));
     assert!(bob.playlists.is_empty());
 }
 
@@ -399,13 +465,17 @@ fn offline_search_finds_a_playlist_with_nothing_here() {
         summary("p2", "Café Gym", 1),
     ]);
     device.shared.playlist_read(
-        &device.shared.writer(server(), "user", "alice"),
+        &device.shared.writer(
+            server(),
+            &spoolframe_protocol::UserId::from("user"),
+            "alice",
+        ),
         &page(summary("p2", "Café Gym", 1), &["4"], &[]),
     );
     let found = super::super::offline_search::search_playlists(
         &device.shared,
-        &device.server(),
-        "user",
+        &device.key(),
+        &spoolframe_protocol::UserId::from("user"),
         "cafe",
     )
     .unwrap();
@@ -426,13 +496,17 @@ fn a_playlist_never_read_here_has_no_total_and_one_read_empty_has_zero() {
         summary("p2", "Black Empty", 1),
     ]);
     device.shared.playlist_read(
-        &device.shared.writer(server(), "user", "alice"),
+        &device.shared.writer(
+            server(),
+            &spoolframe_protocol::UserId::from("user"),
+            "alice",
+        ),
         &page(summary("p2", "Black Empty", 1), &[], &[]),
     );
     let found = super::super::offline_search::search_playlists(
         &device.shared,
-        &device.server(),
-        "user",
+        &device.key(),
+        &spoolframe_protocol::UserId::from("user"),
         "black",
     )
     .unwrap();
@@ -451,7 +525,9 @@ fn a_playlist_of_200k_entries_is_kept_and_paged() {
     let dbs = device.shared.dbs.clone().unwrap();
     let server = device.server();
     dbs.call(move |local: &mut Local| {
-        let conn = local.db(&server, "user").unwrap();
+        let conn = local
+            .db(&server, &spoolframe_protocol::UserId::from("user"))
+            .unwrap();
         for start in (0..N).step_by(20_000) {
             let entries: Vec<PlaylistEntry> = (start..start + 20_000)
                 .map(|n| PlaylistEntry {
@@ -468,11 +544,17 @@ fn a_playlist_of_200k_entries_is_kept_and_paged() {
         super::super::local_db::commit_staged(conn, &shown, N, None).unwrap();
     })
     .unwrap();
-    let music = device.shared.offline_music(&device.server(), "user");
-    let all = &music.playlists[0];
-    let last = device
+    let music = device
         .shared
-        .playlist_entries(&device.server(), "user", "all", N - 10, 20);
+        .offline_music(&device.key(), &spoolframe_protocol::UserId::from("user"));
+    let all = &music.playlists[0];
+    let last = device.shared.playlist_entries(
+        &device.key(),
+        &spoolframe_protocol::UserId::from("user"),
+        "all",
+        N - 10,
+        20,
+    );
     let keys: Vec<String> = last.iter().map(|e| e.item.id().key().to_owned()).collect();
     assert_eq!(
         (
@@ -492,13 +574,21 @@ fn a_heart_toggled_writes_one_row() {
     let device = device("heart-row");
     let id = |key: &str| track(key).id().clone();
     device.shared.learn_hearts(
-        &device.shared.writer(server(), "user", "alice"),
+        &device.shared.writer(
+            server(),
+            &spoolframe_protocol::UserId::from("user"),
+            "alice",
+        ),
         [(id("1"), true), (id("2"), true), (id("3"), false)],
     );
     device.shared.flush_db();
     let before = device.on_db("user", |conn| conn.total_changes());
     device.shared.learn_hearts(
-        &device.shared.writer(server(), "user", "alice"),
+        &device.shared.writer(
+            server(),
+            &spoolframe_protocol::UserId::from("user"),
+            "alice",
+        ),
         [(id("1"), false), (id("2"), true), (id("3"), false)],
     );
     device.shared.flush_db();
@@ -530,7 +620,9 @@ fn a_heart_toggled_writes_one_row() {
 #[test]
 fn the_json_files_of_the_build_before_are_removed_on_first_open() {
     let device = device("old-json");
-    let dir = device.store.user_dir(&device.server(), "user");
+    let dir = device
+        .store
+        .user_dir(&device.server(), &spoolframe_protocol::UserId::from("user"));
     std::fs::create_dir_all(dir.join("playlist-art")).unwrap();
     for file in ["playlists.json", "hearts.json", "playlist-art/old.jpg"] {
         std::fs::write(dir.join(file), b"{}").unwrap();
@@ -554,15 +646,19 @@ fn a_renamed_playlist_is_found_by_its_new_name() {
     let device = device("renamed");
     device.listed(vec![summary("p1", "Road Trip", 1)]);
     device.shared.playlist_read(
-        &device.shared.writer(server(), "user", "alice"),
+        &device.shared.writer(
+            server(),
+            &spoolframe_protocol::UserId::from("user"),
+            "alice",
+        ),
         &page(summary("p1", "Gym Mix", 2), &["1"], &[]),
     );
     device.shared.flush_db();
     let found = |query: &str| {
         super::super::offline_search::search_playlists(
             &device.shared,
-            &device.server(),
-            "user",
+            &device.key(),
+            &spoolframe_protocol::UserId::from("user"),
             query,
         )
         .unwrap()
@@ -576,24 +672,39 @@ fn a_renamed_playlist_is_found_by_its_new_name() {
 #[test]
 fn a_heart_changed_offline_shows_the_same_inline_and_paged() {
     let device = device("pending-heart");
-    device.track_here("1", vec![Hold::download("user")]);
+    device.track_here(
+        "1",
+        vec![Hold::download(&spoolframe_protocol::UserId::from("user"))],
+    );
     device.listed(vec![summary("p1", "Road Trip", 1)]);
     device.shared.playlist_read(
-        &device.shared.writer(server(), "user", "alice"),
+        &device.shared.writer(
+            server(),
+            &spoolframe_protocol::UserId::from("user"),
+            "alice",
+        ),
         &page(summary("p1", "Road Trip", 1), &["1"], &["1"]),
     );
     device.shared.flush_db();
-    let plays = device.store.offline_plays_path(&device.server(), "user");
+    let plays = device
+        .store
+        .offline_plays_path(&device.server(), &spoolframe_protocol::UserId::from("user"));
     std::fs::write(
         &plays,
         r#"{"plays":[],"liked":[{"track":"plex:track:1","liked":false,"at":5}]}"#,
     )
     .unwrap();
-    let music = device.shared.offline_music(&device.server(), "user");
-    let inline = &music.playlists[0].entries[0];
-    let paged = device
+    let music = device
         .shared
-        .playlist_entries(&device.server(), "user", "p1", 0, 10);
+        .offline_music(&device.key(), &spoolframe_protocol::UserId::from("user"));
+    let inline = &music.playlists[0].entries[0];
+    let paged = device.shared.playlist_entries(
+        &device.key(),
+        &spoolframe_protocol::UserId::from("user"),
+        "p1",
+        0,
+        10,
+    );
     assert_eq!(
         (
             inline.liked,
@@ -630,7 +741,11 @@ async fn a_playlist_edited_while_read_is_not_kept_mixed() {
     liked.builtin = Some(Builtin::Liked);
     device.listed(vec![liked.clone()]);
     device.shared.playlist_read(
-        &device.shared.writer(server(), "user", "alice"),
+        &device.shared.writer(
+            server(),
+            &spoolframe_protocol::UserId::from("user"),
+            "alice",
+        ),
         &page(liked.clone(), &["1", "9"], &["1", "9"]),
     );
     device.shared.flush_db();
@@ -653,7 +768,11 @@ async fn a_playlist_edited_while_read_is_not_kept_mixed() {
     read_with(
         &device.shared,
         &source,
-        &device.shared.writer(server(), "user", "alice"),
+        &device.shared.writer(
+            server(),
+            &spoolframe_protocol::UserId::from("user"),
+            "alice",
+        ),
         "liked",
     )
     .await
@@ -738,7 +857,11 @@ impl Pages for ForgottenMidCover {
 #[tokio::test]
 async fn a_cover_fetched_as_its_profile_is_forgotten_is_not_kept() {
     let device = device("forgotten-mid-cover");
-    let writer = device.shared.writer(server(), "user", "alice");
+    let writer = device.shared.writer(
+        server(),
+        &spoolframe_protocol::UserId::from("user"),
+        "alice",
+    );
     device.listed(vec![summary("p1", "Road Trip", 1)]);
     device.shared.flush_db();
     let source = ForgottenMidCover {
@@ -746,7 +869,9 @@ async fn a_cover_fetched_as_its_profile_is_forgotten_is_not_kept() {
     };
     let read = read_with(&device.shared, &source, &writer, "p1").await;
     device.shared.flush_db();
-    let dir = device.store.user_dir(&device.server(), "user");
+    let dir = device
+        .store
+        .user_dir(&device.server(), &spoolframe_protocol::UserId::from("user"));
     assert_eq!(
         (
             read.is_err(),
@@ -763,7 +888,11 @@ async fn a_cover_fetched_as_its_profile_is_forgotten_is_not_kept() {
 #[tokio::test]
 async fn a_profile_forgotten_mid_read_is_not_written_again() {
     let device = device("forgotten-mid-read");
-    let writer = device.shared.writer(server(), "user", "alice");
+    let writer = device.shared.writer(
+        server(),
+        &spoolframe_protocol::UserId::from("user"),
+        "alice",
+    );
     device.listed(vec![summary("p1", "Road Trip", 1)]);
     device.shared.flush_db();
     let source = ForgottenMidRead {
@@ -778,7 +907,7 @@ async fn a_profile_forgotten_mid_read_is_not_written_again() {
     device.shared.flush_db();
     let file = device
         .store
-        .user_dir(&device.server(), "user")
+        .user_dir(&device.server(), &spoolframe_protocol::UserId::from("user"))
         .join("offline.sqlite3");
     assert_eq!(
         (read.is_err(), file.exists(), device.queued()),
@@ -838,7 +967,11 @@ async fn read_held(
     answer_held: bool,
 ) -> (u32, u32, (Option<i64>, i64, i64), Vec<Job>) {
     let device = device(test);
-    let writer = device.shared.writer(server(), "user", "alice");
+    let writer = device.shared.writer(
+        server(),
+        &spoolframe_protocol::UserId::from("user"),
+        "alice",
+    );
     device.listed(vec![summary("p1", "Road Trip", 1)]);
     device.clear();
     let source = HeldMidRead {
@@ -947,7 +1080,11 @@ fn an_older_staged_read_never_replaces_a_newer_whole_one() {
 #[test]
 fn an_older_list_or_page_never_moves_a_playlist_back() {
     let device = device("older-list");
-    let writer = device.shared.writer(server(), "user", "alice");
+    let writer = device.shared.writer(
+        server(),
+        &spoolframe_protocol::UserId::from("user"),
+        "alice",
+    );
     device.listed(vec![summary("p1", "Road Trip", 1)]);
     device.shared.playlist_read(
         &writer,

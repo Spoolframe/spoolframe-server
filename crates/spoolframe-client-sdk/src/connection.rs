@@ -189,16 +189,30 @@ impl ServerConnection {
         });
         // A server that takes the connection and then says nothing is as
         // unreachable as one that never answered the dial.
-        let answer = match rpc(&conn, None, hello, timeouts.request).await {
-            Ok(answer) => answer,
-            Err(e) => {
-                conn.close(0u32.into(), b"no hello");
-                return Err(match e {
-                    SdkError::TimedOut(why) => (unreachable(why), DialStage::Hello),
-                    e @ SdkError::Unreachable(_) => (e, DialStage::Hello),
-                    other => refusal(other),
-                });
+        let no_hello = |conn: &Connection, e: SdkError| {
+            conn.close(0u32.into(), b"no hello");
+            match e {
+                SdkError::TimedOut(why) => (unreachable(why), DialStage::Hello),
+                e @ SdkError::Unreachable(_) => (e, DialStage::Hello),
+                other => refusal(other),
             }
+        };
+        // Read as a CBOR value first: `ServerInfo` checks its ids as it
+        // decodes, so an answer is checked as text first, in the order it
+        // was before the ids were typed.
+        let answer: ciborium::Value = match rpc_as(&conn, None, hello, timeouts.request).await {
+            Ok(answer) => answer,
+            Err(e) => return Err(no_hello(&conn, e)),
+        };
+        if let Ok(said) = answer.deserialized::<SaidHello>()
+            && let Err((why, e)) = said.check(expected)
+        {
+            conn.close(0u32.into(), why);
+            return Err(refusal(e));
+        }
+        let answer: RpcResponse = match answer.deserialized() {
+            Ok(answer) => answer,
+            Err(e) => return Err(no_hello(&conn, SdkError::Protocol(e.to_string()))),
         };
         let instance = answer.server;
         let mut info = match answer.reply.response {
@@ -221,28 +235,10 @@ impl ServerConnection {
             }
             spoolframe_protocol::Response::Err(e) => return Err(refusal(SdkError::from_server(e))),
         };
+        // Its revision, its key and its server id were checked as text
+        // above (`SaidHello::check`): a `ServerInfo` that decodes here
+        // decoded there too.
         info.web_url = crate::client::web_page(info.web_url.take());
-        if info.protocol_version != PROTOCOL_VERSION {
-            conn.close(0u32.into(), b"wrong protocol revision");
-            return Err(refusal(SdkError::UpdateRequired {
-                server_protocol: Some(info.protocol_version),
-            }));
-        }
-        // Iroh has proven the key; the server must also say it is that key,
-        // or its name and the pin would disagree.
-        if info.endpoint_id != expected.to_string() {
-            conn.close(0u32.into(), b"wrong server");
-            return Err(refusal(SdkError::WrongServer {
-                expected: expected.to_string(),
-                actual: info.endpoint_id,
-            }));
-        }
-        // It names the relying party of the server's app passkeys:
-        // one that is not an id is never pinned or used.
-        if let Err(e) = spoolframe_protocol::ServerId::parse(&info.server_id) {
-            conn.close(0u32.into(), b"not a server id");
-            return Err(refusal(SdkError::Protocol(e.to_string())));
-        }
         Ok(Self {
             conn,
             info,
@@ -698,6 +694,71 @@ fn timed_out(conn: &Connection, what: impl std::fmt::Display, limit: Duration) -
         })
 }
 
+/// A `Hello` answer that is a `ServerInfo`, its ids as text: what the SDK
+/// checked before the ids were typed, in that order.
+#[derive(serde::Deserialize)]
+struct SaidHello {
+    reply: SaidReply,
+}
+
+#[derive(serde::Deserialize)]
+struct SaidReply {
+    response: SaidResponse,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SaidResponse {
+    Ok(SaidServerInfo),
+}
+
+#[derive(serde::Deserialize)]
+struct SaidServerInfo {
+    #[serde(rename = "type")]
+    kind: String,
+    protocol_version: u32,
+    endpoint_id: String,
+    server_id: String,
+}
+
+impl SaidHello {
+    /// The refusal of a server that said this, and why its connection
+    /// closes: another revision, then another key than `expected` (as
+    /// text, which iroh prints in lowercase hex), then a server id that
+    /// is not one.
+    fn check(self, expected: EndpointId) -> Result<(), (&'static [u8], SdkError)> {
+        let SaidResponse::Ok(info) = self.reply.response;
+        if info.kind != "server_info" {
+            return Ok(());
+        }
+        if info.protocol_version != PROTOCOL_VERSION {
+            return Err((
+                b"wrong protocol revision",
+                SdkError::UpdateRequired {
+                    server_protocol: Some(info.protocol_version),
+                },
+            ));
+        }
+        // Iroh has proven the key; the server must also say it is that
+        // key, or its name and the pin would disagree.
+        if info.endpoint_id != expected.to_string() {
+            return Err((
+                b"wrong server",
+                SdkError::WrongServer {
+                    expected: expected.to_string(),
+                    actual: info.endpoint_id,
+                },
+            ));
+        }
+        // It names the relying party of the server's app passkeys: one
+        // that is not an id is never pinned or used.
+        if let Err(e) = spoolframe_protocol::ServerId::parse(&info.server_id) {
+            return Err((b"not a server id", SdkError::Protocol(e.to_string())));
+        }
+        Ok(())
+    }
+}
+
 /// One RPC stream: the request frame out, the response frame back within
 /// `limit`.
 async fn rpc(
@@ -706,6 +767,16 @@ async fn rpc(
     request: Request,
     limit: Duration,
 ) -> Result<RpcResponse, SdkError> {
+    rpc_as(conn, session, request, limit).await
+}
+
+/// [`rpc`], its answer read as `Resp`.
+async fn rpc_as<Resp: DeserializeOwned>(
+    conn: &Connection,
+    session: Option<&SessionId>,
+    request: Request,
+    limit: Duration,
+) -> Result<Resp, SdkError> {
     let envelope = RequestEnvelope {
         session: session.cloned(),
         request,

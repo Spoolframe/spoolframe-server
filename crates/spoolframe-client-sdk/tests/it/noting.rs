@@ -65,11 +65,30 @@ async fn a_note_that_cannot_be_written_does_not_fail_the_answer() {
     )
     .await
     .unwrap();
-    client.add_address(&stub.id(), stub.addrs()).unwrap();
-    client.connect(&stub.id()).await.unwrap();
-    client.pin(&stub.id(), true).await.unwrap();
+    client
+        .add_address(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            stub.addrs(),
+        )
+        .unwrap();
+    client
+        .connect(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+        .await
+        .unwrap();
+    client
+        .pin(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
     let session = client
-        .sign_in(&stub.id(), "alice", "correct horse", false)
+        .sign_in(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            "alice",
+            "correct horse",
+            false,
+        )
         .await
         .unwrap();
     // What is kept says another name: the server's answer is news.
@@ -86,7 +105,10 @@ async fn a_note_that_cannot_be_written_does_not_fail_the_answer() {
         .unwrap();
     storage.armed.store(true, Ordering::SeqCst);
 
-    let profiles = client.profiles(&stub.id()).await.unwrap();
+    let profiles = client
+        .profiles(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+        .await
+        .unwrap();
     assert_eq!(profiles.len(), 1);
     assert_eq!(profiles[0].user().display_name, "alice");
     assert_eq!(session.whoami().await.unwrap().username, "alice");

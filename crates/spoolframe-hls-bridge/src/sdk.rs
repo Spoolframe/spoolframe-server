@@ -203,7 +203,7 @@ mod tests {
 
     fn playback(plan: sdk::PlaybackPlan, epoch: u32) -> sdk::Playback {
         sdk::Playback {
-            handle: sdk::PlaybackHandle("p".into()),
+            handle: sdk::PlaybackHandle::from("p"),
             plan,
             size: 2048,
             chosen: None,

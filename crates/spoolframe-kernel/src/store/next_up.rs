@@ -17,6 +17,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use spoolframe_types::{ExternalId, MediaId};
+
 use super::{Store, StoreError};
 use crate::principal::Principal;
 
@@ -36,8 +38,8 @@ impl Store {
     pub async fn hide_next_up(
         &self,
         principal: Principal,
-        show_id: &str,
-        external_ids: &[String],
+        show_id: &MediaId,
+        external_ids: &[ExternalId],
     ) -> Result<(), StoreError> {
         // The run reaches to now, the server's time: an episode finished
         // before, though written after (an offline device, a sync), is
@@ -58,7 +60,7 @@ impl Store {
     pub async fn unhide_next_up(
         &self,
         principal: Principal,
-        show_id: &str,
+        show_id: &MediaId,
     ) -> Result<(), StoreError> {
         self.clear_next_up(principal, show_id, "hidden_through", "blocked_at")
             .await
@@ -70,8 +72,8 @@ impl Store {
     pub async fn block_next_up(
         &self,
         principal: Principal,
-        show_id: &str,
-        external_ids: &[String],
+        show_id: &MediaId,
+        external_ids: &[ExternalId],
     ) -> Result<(), StoreError> {
         self.put_next_up(
             principal,
@@ -88,7 +90,7 @@ impl Store {
     pub async fn unblock_next_up(
         &self,
         principal: Principal,
-        show_id: &str,
+        show_id: &MediaId,
     ) -> Result<(), StoreError> {
         self.clear_next_up(principal, show_id, "blocked_at", "hidden_through")
             .await
@@ -100,8 +102,8 @@ impl Store {
     async fn put_next_up(
         &self,
         principal: Principal,
-        show_id: &str,
-        external_ids: &[String],
+        show_id: &MediaId,
+        external_ids: &[ExternalId],
         upsert: &'static str,
     ) -> Result<(), StoreError> {
         let principal = principal.to_string();
@@ -140,7 +142,7 @@ impl Store {
     async fn clear_next_up(
         &self,
         principal: Principal,
-        show_id: &str,
+        show_id: &MediaId,
         column: &'static str,
         other: &'static str,
     ) -> Result<(), StoreError> {
@@ -162,8 +164,8 @@ impl Store {
     /// Keep `external_ids` as show `show_id`'s ([`keep_show_ids`]).
     pub async fn keep_show_ids(
         &self,
-        show_id: &str,
-        external_ids: &[String],
+        show_id: &MediaId,
+        external_ids: &[ExternalId],
     ) -> Result<(), StoreError> {
         let mut tx = self.begin_write().await?;
         keep_show_ids(&mut tx, show_id, external_ids).await?;
@@ -174,19 +176,19 @@ impl Store {
     /// The ids kept for each of `show_ids` that has some.
     pub async fn show_ids_of(
         &self,
-        show_ids: &[String],
-    ) -> Result<HashMap<String, Vec<String>>, StoreError> {
+        show_ids: &[MediaId],
+    ) -> Result<HashMap<MediaId, Vec<ExternalId>>, StoreError> {
         if show_ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let rows: Vec<(String, String)> = sqlx::query_as(
+        let rows: Vec<(MediaId, ExternalId)> = sqlx::query_as(
             "SELECT show_id, external_id FROM show_external_ids \
              WHERE show_id IN (SELECT value FROM json_each(?1))",
         )
-        .bind(serde_json::to_string(show_ids).expect("strings serialize"))
+        .bind(serde_json::to_string(show_ids).expect("ids serialize"))
         .fetch_all(&self.pool)
         .await?;
-        let mut ids: HashMap<String, Vec<String>> = HashMap::new();
+        let mut ids: HashMap<MediaId, Vec<ExternalId>> = HashMap::new();
         for (show, id) in rows {
             ids.entry(show).or_default().push(id);
         }
@@ -198,7 +200,7 @@ impl Store {
     pub async fn next_up_blocks(
         &self,
         principal: Principal,
-    ) -> Result<Vec<(String, i64)>, StoreError> {
+    ) -> Result<Vec<(MediaId, i64)>, StoreError> {
         Ok(sqlx::query_as(
             "SELECT media_id, blocked_at FROM next_up_hidden \
              WHERE principal = ?1 AND blocked_at IS NOT NULL \
@@ -217,10 +219,11 @@ impl Store {
     pub async fn next_up_hidden_under_another_key(
         &self,
         principal: Principal,
-        show_id: &str,
-        external_ids: &[String],
-    ) -> Result<Option<String>, StoreError> {
-        if external_ids.is_empty() || show_id.starts_with("fed:") {
+        show_id: &MediaId,
+        external_ids: &[ExternalId],
+    ) -> Result<Option<MediaId>, StoreError> {
+        if external_ids.is_empty() || show_id.namespace() == spoolframe_types::Namespace::Federated
+        {
             return Ok(None);
         }
         Ok(sqlx::query_scalar(
@@ -243,8 +246,8 @@ impl Store {
     pub async fn move_next_up_hidden(
         &self,
         principal: Principal,
-        from: &str,
-        to: &str,
+        from: &MediaId,
+        to: &MediaId,
     ) -> Result<(), StoreError> {
         // The ids follow through ON UPDATE CASCADE.
         sqlx::query(
@@ -264,28 +267,31 @@ impl Store {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NextUpHidden {
     /// The key it was taken off under.
-    pub show_id: String,
+    pub show_id: MediaId,
     /// Blocked, rather than only removed for its run.
     pub blocked: bool,
     /// When its current run was removed (Unix seconds); None when it is
     /// not removed, or its run has ended.
     pub hidden_through: Option<i64>,
     /// The show's external ids, which find its other copies.
-    pub external_ids: Vec<String>,
+    pub external_ids: Vec<ExternalId>,
 }
 
 /// Whether row `row` holds the show at `key`, whose kept ids are `ids`:
 /// they share an id, or it is the row's key and the two sets of ids do
 /// not say they are two shows (a key Plex gave to another show after a
 /// rebuild: both known, and disjoint).
-fn holds(row_key: &str, row_ids: &[String], key: &str, ids: &[String]) -> bool {
+fn holds(row_key: &MediaId, row_ids: &[ExternalId], key: &MediaId, ids: &[ExternalId]) -> bool {
     ids.iter().any(|id| row_ids.contains(id))
         || (row_key == key && (ids.is_empty() || row_ids.is_empty()))
 }
 
 /// Which of `candidates` (a show's key, with its kept ids) stay off Next
 /// up by `hidden`.
-pub fn kept_out(hidden: &[NextUpHidden], candidates: &[(String, Vec<String>)]) -> HashSet<String> {
+pub fn kept_out(
+    hidden: &[NextUpHidden],
+    candidates: &[(MediaId, Vec<ExternalId>)],
+) -> HashSet<MediaId> {
     candidates
         .iter()
         .filter(|(key, ids)| {
@@ -302,7 +308,7 @@ async fn hidden_rows<'e>(
     db: impl sqlx::SqliteExecutor<'e>,
     principal: &str,
 ) -> Result<Vec<NextUpHidden>, StoreError> {
-    let rows: Vec<(String, bool, Option<i64>, String)> = sqlx::query_as(HIDDEN_ROWS)
+    let rows: Vec<(MediaId, bool, Option<i64>, String)> = sqlx::query_as(HIDDEN_ROWS)
         .bind(principal)
         .fetch_all(db)
         .await?;
@@ -322,7 +328,7 @@ async fn hidden_rows<'e>(
 async fn clear(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     principal: &str,
-    show_id: &str,
+    show_id: &MediaId,
     column: &'static str,
     other: &'static str,
 ) -> Result<(), StoreError> {
@@ -356,15 +362,15 @@ async fn clear(
 pub(super) async fn end_runs(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     principal: &str,
-    show_id: &str,
-    show_ids: &[String],
+    show_id: &MediaId,
+    show_ids: &[ExternalId],
     at: i64,
 ) -> Result<(), StoreError> {
     let rows = hidden_rows(&mut **tx, principal).await?;
     if !rows.iter().any(|row| row.hidden_through.is_some()) {
         return Ok(());
     }
-    let kept: Vec<String>;
+    let kept: Vec<ExternalId>;
     let show_ids = if show_ids.is_empty() {
         kept = sqlx::query_scalar("SELECT external_id FROM show_external_ids WHERE show_id = ?1")
             .bind(show_id)
@@ -390,8 +396,8 @@ pub(super) async fn end_runs(
 /// save costs no write here unless the show's ids changed.
 pub(super) async fn keep_show_ids(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    show_id: &str,
-    external_ids: &[String],
+    show_id: &MediaId,
+    external_ids: &[ExternalId],
 ) -> Result<(), StoreError> {
     if external_ids.is_empty() {
         return Ok(());
@@ -421,8 +427,8 @@ pub(super) async fn keep_show_ids(
 async fn add_ids(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     principal: &str,
-    show_id: &str,
-    external_ids: &[String],
+    show_id: &MediaId,
+    external_ids: &[ExternalId],
 ) -> Result<(), StoreError> {
     for id in external_ids {
         sqlx::query(
@@ -456,8 +462,8 @@ mod tests {
     /// Episode `media_id` of the show: watched, or part way.
     fn episode(media_id: &str, watched: bool) -> WatchUpdate<'_> {
         WatchUpdate {
-            media_id,
-            show_id: Some(SHOW),
+            media_id: crate::store::test_helpers::parsed(media_id),
+            show_id: Some(crate::store::test_helpers::parsed(SHOW)),
             external_ids: &[],
             show_ids: &[],
             position_ms: (!watched).then_some(600_000),
@@ -471,7 +477,8 @@ mod tests {
     /// it of the show alone.
     async fn kept_out(store: &Store, principal: Principal) -> bool {
         let hidden = store.next_up_hidden(principal).await.unwrap();
-        super::kept_out(&hidden, &[(SHOW.to_owned(), Vec::new())]).contains(SHOW)
+        super::kept_out(&hidden, &[(SHOW.parse().unwrap(), Vec::new())])
+            .contains(&SHOW.parse().unwrap())
     }
 
     /// A removed run stays out while episodes are only started, or written
@@ -485,7 +492,10 @@ mod tests {
             .save_watch_at(ALICE, episode("plex:episode:71", true), now - 100)
             .await
             .unwrap();
-        store.hide_next_up(ALICE, SHOW, &[]).await.unwrap();
+        store
+            .hide_next_up(ALICE, &SHOW.parse().unwrap(), &[])
+            .await
+            .unwrap();
         assert!(kept_out(&store, ALICE).await);
 
         store
@@ -510,13 +520,19 @@ mod tests {
     async fn a_second_remove_takes_the_new_run() {
         let store = store("next-up-second-run").await;
         let now = store.now();
-        store.hide_next_up(ALICE, SHOW, &[]).await.unwrap();
+        store
+            .hide_next_up(ALICE, &SHOW.parse().unwrap(), &[])
+            .await
+            .unwrap();
         store
             .save_watch_at(ALICE, episode("plex:episode:72", true), now + 5)
             .await
             .unwrap();
         store.clock().advance(std::time::Duration::from_secs(10));
-        store.hide_next_up(ALICE, SHOW, &[]).await.unwrap();
+        store
+            .hide_next_up(ALICE, &SHOW.parse().unwrap(), &[])
+            .await
+            .unwrap();
         assert!(kept_out(&store, ALICE).await);
     }
 
@@ -531,7 +547,10 @@ mod tests {
             .save_watch_at(ALICE, episode("plex:episode:71", true), now - 10)
             .await
             .unwrap();
-        store.hide_next_up(ALICE, SHOW, &[]).await.unwrap();
+        store
+            .hide_next_up(ALICE, &SHOW.parse().unwrap(), &[])
+            .await
+            .unwrap();
         store
             .save_watch_at(ALICE, episode("plex:episode:71", true), now + 5)
             .await
@@ -555,9 +574,12 @@ mod tests {
     #[tokio::test]
     async fn a_finish_on_another_copy_ends_the_run() {
         let store = store("next-up-copy-finish").await;
-        let ids = ["tvdb://7".to_owned()];
-        store.hide_next_up(ALICE, SHOW, &ids).await.unwrap();
-        let other = ["tvdb://8".to_owned()];
+        let ids = [ExternalId::from("tvdb://7")];
+        store
+            .hide_next_up(ALICE, &SHOW.parse().unwrap(), &ids)
+            .await
+            .unwrap();
+        let other = [ExternalId::from("tvdb://8")];
         let elsewhere = WatchUpdate {
             show_ids: &other,
             ..episode("plex:episode:71", true)
@@ -565,7 +587,7 @@ mod tests {
         store.save_watch(ALICE, elsewhere).await.unwrap();
         assert!(kept_out(&store, ALICE).await, "another show at the key");
         let copy = WatchUpdate {
-            show_id: Some("fed:show:aaaaaaaaaaaaaaaa:plex:show:7"),
+            show_id: Some(&"fed:show:aaaaaaaaaaaaaaaa:plex:show:7".parse().unwrap()),
             show_ids: &ids,
             ..episode("fed:episode:aaaaaaaaaaaaaaaa:plex:episode:72", true)
         };
@@ -578,12 +600,18 @@ mod tests {
     #[tokio::test]
     async fn a_finish_with_no_ids_on_another_copy_ends_the_run_by_its_kept_ids() {
         let store = store("next-up-copy-kept-ids").await;
-        let ids = ["tvdb://7".to_owned()];
-        store.hide_next_up(ALICE, SHOW, &ids).await.unwrap();
+        let ids = [ExternalId::from("tvdb://7")];
+        store
+            .hide_next_up(ALICE, &SHOW.parse().unwrap(), &ids)
+            .await
+            .unwrap();
         let other = "plex:show:8";
-        store.keep_show_ids(other, &ids).await.unwrap();
+        store
+            .keep_show_ids(crate::store::test_helpers::parsed(other), &ids)
+            .await
+            .unwrap();
         let pulled = WatchUpdate {
-            show_id: Some(other),
+            show_id: Some(crate::store::test_helpers::parsed(other)),
             ..episode("plex:episode:81", true)
         };
         store
@@ -602,17 +630,20 @@ mod tests {
         let now = store.now();
         let remote = "fed:episode:aaaaaaaaaaaaaaaa:plex:episode:72";
         let copy = WatchUpdate {
-            show_id: Some("fed:show:aaaaaaaaaaaaaaaa:plex:show:7"),
+            show_id: Some(&"fed:show:aaaaaaaaaaaaaaaa:plex:show:7".parse().unwrap()),
             ..episode(remote, true)
         };
         store.save_watch_at(ALICE, copy, now - 10).await.unwrap();
-        store.hide_next_up(ALICE, SHOW, &[]).await.unwrap();
+        store
+            .hide_next_up(ALICE, &SHOW.parse().unwrap(), &[])
+            .await
+            .unwrap();
 
         store
             .save_title_watch(
                 ALICE,
                 episode("plex:episode:72", true),
-                &[remote.to_owned()],
+                &[remote.parse().unwrap()],
                 None,
                 Some(now + 5),
             )
@@ -630,7 +661,7 @@ mod tests {
         let now = store.now();
         let remote = "fed:episode:aaaaaaaaaaaaaaaa:plex:episode:72";
         let copy = WatchUpdate {
-            show_id: Some("fed:show:aaaaaaaaaaaaaaaa:plex:show:7"),
+            show_id: Some(&"fed:show:aaaaaaaaaaaaaaaa:plex:show:7".parse().unwrap()),
             ..episode(remote, true)
         };
         store.save_watch_at(ALICE, copy, now - 20).await.unwrap();
@@ -638,13 +669,16 @@ mod tests {
             .save_watch_at(ALICE, episode("plex:episode:72", false), now - 10)
             .await
             .unwrap();
-        store.hide_next_up(ALICE, SHOW, &[]).await.unwrap();
+        store
+            .hide_next_up(ALICE, &SHOW.parse().unwrap(), &[])
+            .await
+            .unwrap();
 
         store
             .save_title_watch(
                 ALICE,
                 episode("plex:episode:72", true),
-                &[remote.to_owned()],
+                &[remote.parse().unwrap()],
                 None,
                 Some(now + 5),
             )
@@ -661,15 +695,25 @@ mod tests {
     async fn another_show_at_a_row_s_key_does_not_take_its_block() {
         let store = store("next-up-reused-key").await;
         store
-            .block_next_up(ALICE, SHOW, &["tvdb://1".to_owned()])
+            .block_next_up(
+                ALICE,
+                &SHOW.parse().unwrap(),
+                &[ExternalId::from("tvdb://1")],
+            )
             .await
             .unwrap();
-        let other = ["tvdb://2".to_owned()];
-        store.hide_next_up(ALICE, SHOW, &other).await.unwrap();
-        store.unhide_next_up(ALICE, SHOW).await.unwrap();
+        let other = [ExternalId::from("tvdb://2")];
+        store
+            .hide_next_up(ALICE, &SHOW.parse().unwrap(), &other)
+            .await
+            .unwrap();
+        store
+            .unhide_next_up(ALICE, &SHOW.parse().unwrap())
+            .await
+            .unwrap();
 
         let hidden = store.next_up_hidden(ALICE).await.unwrap();
-        let out = super::kept_out(&hidden, &[(SHOW.to_owned(), other.to_vec())]);
+        let out = super::kept_out(&hidden, &[(SHOW.parse().unwrap(), other.to_vec())]);
         assert!(out.is_empty(), "{hidden:?}");
     }
 
@@ -697,27 +741,31 @@ mod tests {
     /// key unless the ids kept for the key say it is another show.
     #[test]
     fn a_row_keeps_out_the_show_s_copies_not_another_show_at_its_key() {
-        let copy = "fed:show:aaaaaaaaaaaaaaaa:plex:show:7".to_owned();
+        let copy: MediaId = "fed:show:aaaaaaaaaaaaaaaa:plex:show:7".parse().unwrap();
         let row = NextUpHidden {
-            show_id: SHOW.to_owned(),
+            show_id: SHOW.parse().unwrap(),
             blocked: true,
             hidden_through: None,
-            external_ids: vec!["tvdb://1".to_owned()],
+            external_ids: vec![ExternalId::from("tvdb://1")],
         };
         let candidates = [
-            (copy.clone(), vec!["tvdb://1".to_owned()]),
-            ("plex:show:8".to_owned(), vec!["tvdb://2".to_owned()]),
+            (copy.clone(), vec![ExternalId::from("tvdb://1")]),
+            (
+                "plex:show:8".parse().unwrap(),
+                vec![ExternalId::from("tvdb://2")],
+            ),
         ];
         assert_eq!(
             super::kept_out(std::slice::from_ref(&row), &candidates),
             HashSet::from([copy])
         );
-        let at_key = |ids: Vec<String>| {
-            super::kept_out(std::slice::from_ref(&row), &[(SHOW.to_owned(), ids)]).contains(SHOW)
+        let at_key = |ids: Vec<ExternalId>| {
+            super::kept_out(std::slice::from_ref(&row), &[(SHOW.parse().unwrap(), ids)])
+                .contains(&SHOW.parse().unwrap())
         };
         assert!(at_key(Vec::new()), "ids not known");
-        assert!(at_key(vec!["tvdb://1".to_owned()]));
-        assert!(!at_key(vec!["tvdb://9".to_owned()]), "another show");
+        assert!(at_key(vec![ExternalId::from("tvdb://1")]));
+        assert!(!at_key(vec![ExternalId::from("tvdb://9")]), "another show");
     }
 
     /// A block holds through new watching; the remove and the block are
@@ -725,8 +773,14 @@ mod tests {
     #[tokio::test]
     async fn a_block_holds_and_each_undo_lifts_its_own() {
         let store = store("next-up-block").await;
-        store.block_next_up(ALICE, SHOW, &[]).await.unwrap();
-        store.hide_next_up(ALICE, SHOW, &[]).await.unwrap();
+        store
+            .block_next_up(ALICE, &SHOW.parse().unwrap(), &[])
+            .await
+            .unwrap();
+        store
+            .hide_next_up(ALICE, &SHOW.parse().unwrap(), &[])
+            .await
+            .unwrap();
         let after = store.now() + 5;
         store
             .save_watch_at(ALICE, episode("plex:episode:72", true), after)
@@ -735,14 +789,26 @@ mod tests {
         assert!(kept_out(&store, ALICE).await);
         assert!(!kept_out(&store, BOB).await);
 
-        store.unhide_next_up(ALICE, SHOW).await.unwrap();
+        store
+            .unhide_next_up(ALICE, &SHOW.parse().unwrap())
+            .await
+            .unwrap();
         assert!(kept_out(&store, ALICE).await, "still blocked");
         // Removed again after that episode: a new run.
         store.clock().advance(std::time::Duration::from_secs(10));
-        store.hide_next_up(ALICE, SHOW, &[]).await.unwrap();
-        store.unblock_next_up(ALICE, SHOW).await.unwrap();
+        store
+            .hide_next_up(ALICE, &SHOW.parse().unwrap(), &[])
+            .await
+            .unwrap();
+        store
+            .unblock_next_up(ALICE, &SHOW.parse().unwrap())
+            .await
+            .unwrap();
         assert!(kept_out(&store, ALICE).await, "still removed");
-        store.unhide_next_up(ALICE, SHOW).await.unwrap();
+        store
+            .unhide_next_up(ALICE, &SHOW.parse().unwrap())
+            .await
+            .unwrap();
         assert!(!kept_out(&store, ALICE).await);
         let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM next_up_hidden")
             .fetch_one(&store.pool)
@@ -756,22 +822,34 @@ mod tests {
     #[tokio::test]
     async fn blocks_are_listed_newest_first_and_one_s_own() {
         let store = store("next-up-blocks").await;
-        store.block_next_up(ALICE, SHOW, &[]).await.unwrap();
+        store
+            .block_next_up(ALICE, &SHOW.parse().unwrap(), &[])
+            .await
+            .unwrap();
         let first = store.now();
         store.clock().advance(std::time::Duration::from_secs(5));
         store
-            .block_next_up(ALICE, "plex:show:8", &[])
+            .block_next_up(ALICE, &"plex:show:8".parse().unwrap(), &[])
             .await
             .unwrap();
-        store.block_next_up(ALICE, SHOW, &[]).await.unwrap();
-        store.hide_next_up(ALICE, "plex:show:9", &[]).await.unwrap();
-        store.block_next_up(BOB, "plex:show:6", &[]).await.unwrap();
+        store
+            .block_next_up(ALICE, &SHOW.parse().unwrap(), &[])
+            .await
+            .unwrap();
+        store
+            .hide_next_up(ALICE, &"plex:show:9".parse().unwrap(), &[])
+            .await
+            .unwrap();
+        store
+            .block_next_up(BOB, &"plex:show:6".parse().unwrap(), &[])
+            .await
+            .unwrap();
 
         assert_eq!(
             store.next_up_blocks(ALICE).await.unwrap(),
             [
-                ("plex:show:8".to_owned(), first + 5),
-                (SHOW.to_owned(), first)
+                ("plex:show:8".parse().unwrap(), first + 5),
+                (SHOW.parse().unwrap(), first)
             ]
         );
     }
@@ -781,20 +859,31 @@ mod tests {
     #[tokio::test]
     async fn a_row_is_found_and_moved_through_its_external_ids() {
         let store = store("next-up-relink").await;
-        let ids = vec!["tvdb://81189".to_owned()];
-        store.block_next_up(ALICE, SHOW, &ids).await.unwrap();
+        let ids = vec![ExternalId::from("tvdb://81189")];
         store
-            .block_next_up(ALICE, "fed:show:aaaaaaaaaaaaaaaa:plex:show:7", &ids)
+            .block_next_up(ALICE, &SHOW.parse().unwrap(), &ids)
+            .await
+            .unwrap();
+        store
+            .block_next_up(
+                ALICE,
+                &"fed:show:aaaaaaaaaaaaaaaa:plex:show:7".parse().unwrap(),
+                &ids,
+            )
             .await
             .unwrap();
         let old = store
-            .next_up_hidden_under_another_key(ALICE, "plex:show:99", &ids)
+            .next_up_hidden_under_another_key(ALICE, &"plex:show:99".parse().unwrap(), &ids)
             .await
             .unwrap();
-        assert_eq!(old.as_deref(), Some(SHOW));
+        assert_eq!(old.as_ref().map(ToString::to_string).as_deref(), Some(SHOW));
 
         store
-            .move_next_up_hidden(ALICE, SHOW, "plex:show:99")
+            .move_next_up_hidden(
+                ALICE,
+                &SHOW.parse().unwrap(),
+                &"plex:show:99".parse().unwrap(),
+            )
             .await
             .unwrap();
 
@@ -803,7 +892,7 @@ mod tests {
             .await
             .unwrap()
             .into_iter()
-            .map(|(show, _)| show)
+            .map(|(show, _)| show.to_string())
             .collect();
         assert!(blocked.contains(&"plex:show:99".to_owned()), "{blocked:?}");
         assert!(!blocked.contains(&SHOW.to_owned()), "{blocked:?}");

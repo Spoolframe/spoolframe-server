@@ -61,7 +61,7 @@ async fn signed_in(server: &TestServer, name: &str) -> (Client, Session) {
     )
     .await
     .unwrap();
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     client
         .add_address(&id, server.server.addr().ip_addrs().copied().collect())
         .unwrap();
@@ -123,7 +123,7 @@ async fn create(client: &TestClient, session: &SessionId, visibility: Visibility
         )
         .await
     {
-        Response::Ok(Reply::PlaylistInfo(made)) => made.id,
+        Response::Ok(Reply::PlaylistInfo(made)) => String::from(made.id),
         other => panic!("{other:?}"),
     }
 }
@@ -149,16 +149,31 @@ async fn a_cover_round_trips_through_the_sdk() {
         .map(|id| PlaylistEdit::Add { id, before: None })
         .collect();
     alice
-        .edit_playlist(&made.id, made.revision, edits)
+        .edit_playlist(
+            &spoolframe_protocol::PlaylistId::from(made.id.as_str()),
+            made.revision,
+            edits,
+        )
         .await
         .unwrap();
-    let mosaic = alice.playlist(&made.id, 0, 0).await.unwrap().playlist;
+    let mosaic = alice
+        .playlist(
+            &spoolframe_protocol::PlaylistId::from(made.id.as_str()),
+            0,
+            0,
+        )
+        .await
+        .unwrap()
+        .playlist;
     assert!(!mosaic.custom_art);
     let mosaic = mosaic.artwork.unwrap();
     assert_eq!(mosaic.namespace(), Namespace::Image);
 
     let cover = alice
-        .set_playlist_art(&made.id, picture("photo.heic"))
+        .set_playlist_art(
+            &spoolframe_protocol::PlaylistId::from(made.id.as_str()),
+            picture("photo.heic"),
+        )
         .await
         .unwrap();
     let listed = alice.playlists().await.unwrap().playlists;
@@ -169,7 +184,10 @@ async fn a_cover_round_trips_through_the_sdk() {
     assert_eq!((kept.width(), kept.height()), (64, 64));
     assert!(!bytes.windows(4).any(|w| w == b"Exif"));
 
-    let after = alice.remove_playlist_art(&made.id).await.unwrap();
+    let after = alice
+        .remove_playlist_art(&spoolframe_protocol::PlaylistId::from(made.id.as_str()))
+        .await
+        .unwrap();
     assert!(!after.custom_art);
     assert_eq!(after.artwork.as_ref(), Some(&mosaic));
     // The mosaic: the four posters, each in its quarter.
@@ -234,7 +252,7 @@ async fn refusals_come_before_the_picture_is_read() {
     };
     for builtin in playlists.iter().filter(|p| p.builtin.is_some()) {
         assert_eq!(
-            refused(upload(&tv, &alice, &builtin.id, 1000, &[]).await),
+            refused(upload(&tv, &alice, builtin.id.as_str(), 1000, &[]).await),
             Error::NotAllowed
         );
         assert_eq!(
@@ -384,7 +402,7 @@ async fn every_app_gets_the_cover_and_only_who_sees_it_fetches_it() {
         with.call(
             Some(&alice),
             Request::EditPlaylist {
-                id: playlist.clone(),
+                id: playlist.clone().into(),
                 revision: new.revision,
                 edits: vec![PlaylistEdit::Add {
                     id: film.clone(),
@@ -409,7 +427,7 @@ async fn every_app_gets_the_cover_and_only_who_sees_it_fetches_it() {
             .call(Some(&alice_other), Request::Item { id: film })
             .await,
     );
-    assert_eq!(other_page.id, playlist);
+    assert_eq!(other_page.id.as_str(), playlist);
     assert_eq!(other_page.artwork.as_ref(), Some(&artwork));
 
     // Alice fetches her cover; carol, who does not see the playlist, may
@@ -444,7 +462,7 @@ async fn every_app_gets_the_cover_and_only_who_sees_it_fetches_it() {
         .call(
             Some(&alice_other),
             Request::RemovePlaylistArt {
-                id: playlist.clone(),
+                id: playlist.clone().into(),
             },
         )
         .await;
@@ -467,12 +485,20 @@ async fn the_sdk_says_each_refusal() {
     let mut big = picture("tall.png");
     big.resize(25 << 20, 0);
     assert!(matches!(
-        alice.set_playlist_art(&made.id, big).await,
+        alice
+            .set_playlist_art(
+                &spoolframe_protocol::PlaylistId::from(made.id.as_str()),
+                big
+            )
+            .await,
         Err(SdkError::ImageTooLarge { .. })
     ));
     assert_eq!(
         alice
-            .set_playlist_art(&made.id, b"not a picture".to_vec())
+            .set_playlist_art(
+                &spoolframe_protocol::PlaylistId::from(made.id.as_str()),
+                b"not a picture".to_vec()
+            )
             .await,
         Err(SdkError::ImageUnreadable)
     );

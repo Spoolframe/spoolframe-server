@@ -863,7 +863,7 @@ async fn reading_needs_a_valid_session() {
     server.write_media(1000);
     let (handle, _) = started(&client, &session).await;
     let (response, _) = client
-        .read(&SessionId("made-up".into()), &handle, 0, 10)
+        .read(&SessionId::from("made-up"), &handle, 0, 10)
         .await;
     assert_eq!(err(response), Error::Unauthenticated);
     client.close().await;

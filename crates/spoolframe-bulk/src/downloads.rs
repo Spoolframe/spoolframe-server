@@ -48,7 +48,7 @@ use spoolframe_media::{MediaDescriptor, SubtitleSource, codecs};
 use spoolframe_protocol::downloads::{
     DownloadEstimate, DownloadFailure, DownloadReadiness, DownloadSource,
 };
-use spoolframe_types::{BitmapPreference, ClientCapabilities, Container};
+use spoolframe_types::{BitmapPreference, ClientCapabilities, Container, MediaId};
 
 use crate::encode::job::{JobError, Jobs, Load, remove_file, stopped};
 use crate::optimized::mux::{DefaultSubtitle, MuxFormat, MuxPicks};
@@ -56,6 +56,7 @@ use crate::optimized::{CopyFiles, Pool};
 use crate::principal::Principal;
 pub use crate::store::downloads::FailureCause;
 use crate::store::downloads::{DownloadCap, DownloadRow, NewDownload, Of, StoredState};
+use crate::store::ids::OptimizedCopyId;
 use crate::store::optimized::{CopyState, NewCopy};
 use crate::store::{Store, StoreError};
 use crate::subtitle_sync::SubtitleTimings;
@@ -258,7 +259,7 @@ pub struct DownloadChange {
 #[derive(Debug, Clone)]
 pub struct PrepareRequest<'a> {
     pub principal: Principal,
-    pub media_id: &'a str,
+    pub media_id: &'a MediaId,
     pub media: &'a Path,
     /// The file as playback sees it, with the subtitles beside it.
     pub descriptor: &'a MediaDescriptor,
@@ -278,7 +279,7 @@ pub struct PrepareRequest<'a> {
 #[derive(Debug, Clone)]
 pub struct MusicRequest<'a> {
     pub principal: Principal,
-    pub media_id: &'a str,
+    pub media_id: &'a MediaId,
     pub media: &'a Path,
     pub descriptor: &'a MediaDescriptor,
     pub class: DeviceClass,
@@ -290,7 +291,7 @@ pub struct MusicRequest<'a> {
 #[derive(Debug, Clone)]
 pub struct AddonRequest<'a> {
     pub principal: Principal,
-    pub media_id: &'a str,
+    pub media_id: &'a MediaId,
     pub media: &'a Path,
     pub descriptor: &'a MediaDescriptor,
     pub class: DeviceClass,
@@ -301,7 +302,7 @@ pub struct AddonRequest<'a> {
 /// A download prepared.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Prepared {
-    pub id: String,
+    pub id: spoolframe_protocol::DownloadId,
     /// The file it is written as.
     pub content_key: String,
     pub container: Container,
@@ -344,7 +345,7 @@ pub struct Status {
     pub expected_size: Option<u64>,
     /// The item it is of: what a paired server's download token reaches
     /// (P8-07).
-    pub media_id: String,
+    pub media_id: MediaId,
 }
 
 /// A ready download's file, open to read. While it is held the file is
@@ -497,7 +498,7 @@ struct Job {
     descriptor: MediaDescriptor,
     decision: Decision,
     /// The pool's copy it reads, for a conversion.
-    copy: Option<String>,
+    copy: Option<OptimizedCopyId>,
     /// The copy was not ready when the download was asked for: it is
     /// converted for it, and says so however quickly that goes.
     converts: bool,
@@ -544,7 +545,7 @@ impl Writes {
 /// A download asked for, as [`Downloads::register`] keeps it.
 struct Asked<'a> {
     principal: Principal,
-    media_id: &'a str,
+    media_id: &'a MediaId,
     /// As the database keeps it ([`RequestKey`], [`MusicKey`]).
     request: String,
     container: Container,
@@ -557,7 +558,7 @@ struct Asked<'a> {
 struct OneAudio<'a> {
     tag: &'static str,
     principal: Principal,
-    media_id: &'a str,
+    media_id: &'a MediaId,
     media: &'a Path,
     descriptor: &'a MediaDescriptor,
     class: DeviceClass,
@@ -641,7 +642,7 @@ impl Downloads {
                 continue;
             };
             tracing::warn!(
-                download = row.id,
+                download = %row.id,
                 why,
                 "a ready download is no longer ready"
             );
@@ -1090,7 +1091,7 @@ impl Downloads {
             .store
             .put_download_held(
                 NewDownload {
-                    principal: &asked.principal.to_string(),
+                    principal: &asked.principal,
                     media_id: asked.media_id,
                     request: &asked.request,
                     content_key: &job.key,
@@ -1134,12 +1135,12 @@ impl Downloads {
     /// say) is another file.
     async fn copy_for(
         &self,
-        media_id: &str,
+        media_id: &MediaId,
         media: &Path,
         stamp: &str,
         decision: &Decision,
         parts: &mut Vec<String>,
-    ) -> Result<(Option<String>, bool), DownloadError> {
+    ) -> Result<(Option<OptimizedCopyId>, bool), DownloadError> {
         let Decision::Convert { target, video, .. } = decision else {
             return Ok((None, false));
         };
@@ -1147,7 +1148,7 @@ impl Downloads {
         let row = inner
             .pool
             .request(NewCopy {
-                media_id: media_id.to_owned(),
+                media_id: media_id.clone(),
                 media_path: media.display().to_string(),
                 source_stamp: stamp.to_owned(),
                 target: target.clone(),
@@ -1212,7 +1213,7 @@ impl Downloads {
     pub async fn state(
         &self,
         principal: &Principal,
-        id: &str,
+        id: &spoolframe_protocol::DownloadId,
     ) -> Result<Option<DownloadState>, DownloadError> {
         Ok(self.status(principal, id).await?.map(|status| status.state))
     }
@@ -1221,19 +1222,26 @@ impl Downloads {
     /// state, its class and the tracks it carries.
     /// The source download `id`'s item was in when it was prepared
     /// (P9-12); `None` for one from before that was kept.
-    pub async fn source(&self, id: &str) -> Result<Option<String>, DownloadError> {
+    pub async fn source(
+        &self,
+        id: &spoolframe_protocol::DownloadId,
+    ) -> Result<Option<String>, DownloadError> {
         Ok(self.inner.store.download_source(id).await?)
     }
 
     /// Record that download `id`'s item is in source `source` (P9-12).
-    pub async fn set_source(&self, id: &str, source: &str) -> Result<(), DownloadError> {
+    pub async fn set_source(
+        &self,
+        id: &spoolframe_protocol::DownloadId,
+        source: &str,
+    ) -> Result<(), DownloadError> {
         Ok(self.inner.store.set_download_source(id, source).await?)
     }
 
     pub async fn status(
         &self,
         principal: &Principal,
-        id: &str,
+        id: &spoolframe_protocol::DownloadId,
     ) -> Result<Option<Status>, DownloadError> {
         Ok(self
             .own(principal, id)
@@ -1246,16 +1254,15 @@ impl Downloads {
     pub async fn statuses(
         &self,
         principal: &Principal,
-        ids: &[String],
-    ) -> Result<HashMap<String, Status>, DownloadError> {
-        let principal = principal.to_string();
+        ids: &[spoolframe_protocol::DownloadId],
+    ) -> Result<HashMap<spoolframe_protocol::DownloadId, Status>, DownloadError> {
         Ok(self
             .inner
             .store
             .downloads_by_id(ids)
             .await?
             .into_iter()
-            .filter(|row| row.principal == principal)
+            .filter(|row| row.principal == *principal)
             .map(|row| {
                 let status = self.status_of(&row);
                 (row.id, status)
@@ -1286,7 +1293,7 @@ impl Downloads {
     pub async fn open_read(
         &self,
         principal: &Principal,
-        id: &str,
+        id: &spoolframe_protocol::DownloadId,
     ) -> Result<DownloadRead, DownloadError> {
         let row = self
             .own(principal, id)
@@ -1326,7 +1333,7 @@ impl Downloads {
         // since is not the file its size and SHA-256 are of. Checked once
         // open, so a file replaced before is caught too.
         if !path.starts_with(&self.inner.dir) && !unchanged(&path, &row.stamp).await {
-            tracing::warn!(download = id, file = %path.display(), "a download's media file changed");
+            tracing::warn!(download = %id, file = %path.display(), "a download's media file changed");
             self.inner
                 .fail(&row.content_key, FailureCause::SourceMissing, MEDIA_CHANGED)
                 .await?;
@@ -1347,7 +1354,11 @@ impl Downloads {
     /// Cancel download `id`, if it is `principal`'s (the device also does
     /// once it has the file): whether it was. Its file goes once no
     /// download of it is left and nobody reads it; one being made stops.
-    pub async fn cancel(&self, principal: &Principal, id: &str) -> Result<bool, DownloadError> {
+    pub async fn cancel(
+        &self,
+        principal: &Principal,
+        id: &spoolframe_protocol::DownloadId,
+    ) -> Result<bool, DownloadError> {
         if self.own(principal, id).await?.is_none() {
             return Ok(false);
         }
@@ -1405,10 +1416,7 @@ impl Downloads {
     pub async fn cancel_rows(&self, rows: Vec<DownloadRow>) -> Result<usize, DownloadError> {
         let mut cancelled = 0;
         for row in rows {
-            let Ok(principal) = row.principal.parse::<Principal>() else {
-                continue;
-            };
-            if self.cancel(&principal, &row.id).await? {
+            if self.cancel(&row.principal, &row.id).await? {
                 cancelled += 1;
             }
         }
@@ -1427,15 +1435,14 @@ impl Downloads {
     async fn own(
         &self,
         principal: &Principal,
-        id: &str,
+        id: &spoolframe_protocol::DownloadId,
     ) -> Result<Option<DownloadRow>, StoreError> {
-        let principal = principal.to_string();
         Ok(self
             .inner
             .store
             .download(id)
             .await?
-            .filter(|row| row.principal == principal))
+            .filter(|row| row.principal == *principal))
     }
 }
 
@@ -1710,7 +1717,7 @@ impl Inner {
     async fn copy_made(
         &self,
         key: &str,
-        copy: &str,
+        copy: &OptimizedCopyId,
         converts: bool,
         cancelled: &mut watch::Receiver<bool>,
     ) -> Result<u64, Ended> {
@@ -2183,8 +2190,8 @@ fn send(
     for row in rows {
         // Nobody listening is fine.
         let _ = changes.send(DownloadChange {
-            id: row.id,
-            principal: row.principal,
+            id: row.id.into_string(),
+            principal: row.principal.to_string(),
             state: state.clone(),
         });
     }
@@ -2402,8 +2409,10 @@ mod tests {
     /// writes one.
     async fn ready_in(store: &Store, dir: &Path, key: &str) {
         let asked = NewDownload {
-            principal: "local:a",
-            media_id: "plex:movie:1",
+            principal: &"local:00000000-0000-0000-0000-00000000000a"
+                .parse()
+                .unwrap(),
+            media_id: &"plex:movie:1".parse().unwrap(),
             request: "{}",
             content_key: key,
             carried: "{}",

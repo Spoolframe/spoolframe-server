@@ -23,16 +23,16 @@ use std::time::Duration;
 
 use iroh::EndpointId;
 use spoolframe_federation::DialError;
+use spoolframe_protocol::EndpointKey;
 use spoolframe_protocol::ServerId;
 use spoolframe_protocol::federation::{AssertUser, AssertionRefused, TokenGranted, TokenScope};
-use spoolframe_types::MediaId;
+use spoolframe_types::{LibraryId, MediaId};
 
-use super::Federation;
 use super::stats::Items;
-use crate::auth::SessionToken;
+use super::{Federation, RemoteItem};
 use crate::principal::{Principal, RemoteServerId, Who};
 use crate::store::StoreError;
-use crate::store::federation::PeerRecord;
+use crate::store::federation::{PeerId, PeerRecord};
 use crate::store::federation_tokens::{AlsoHeld, NewToken, PlaySide, TokenKept};
 use crate::store::users::LocalUserId;
 
@@ -52,8 +52,8 @@ pub enum AssertError {
     #[error("{0} is not a paired server's item")]
     NotFederated(MediaId),
     /// No live pair has the item's origin.
-    #[error("no paired server {0:?}")]
-    NotPaired(String),
+    #[error("no paired server {:?}", .0.as_str())]
+    NotPaired(ServerId),
     /// Paired, but not connected now.
     #[error("the paired server is offline")]
     Offline,
@@ -105,9 +105,10 @@ impl Federation {
         item: &MediaId,
         device: EndpointId,
     ) -> Result<TokenGranted, AssertError> {
-        let (peer, _) = self.remote_peer(item).await?;
+        let routed = self.remote_peer(item).await?;
         let wanted = Wanted::play(true);
-        self.assert_to(&peer, user, item, device, wanted).await
+        self.assert_to(routed.peer(), user, routed.item(), device, wanted)
+            .await
     }
 
     /// [`Federation::assert_play`] to `peer`, the live pair `item` is from,
@@ -170,7 +171,7 @@ impl Federation {
             .await?;
         let granted = dialed
             .assert_user(AssertUser {
-                user: user.to_string(),
+                user: user.to_string().into(),
                 // Never the user's name: SA hears who they are by their
                 // stable id alone (F8-08). Empty, as the wire still has
                 // the field, until the protocol's next revision drops it.
@@ -216,40 +217,40 @@ impl Federation {
         }
     }
 
-    /// [`Federation::assert_play`] for `who` to `peer`, the live pair
-    /// `item` is from: a local account only. A portable guest is not passed
+    /// [`Federation::assert_play`] for `who` of `routed`, to the live pair
+    /// it is from: a local account only. A portable guest is not passed
     /// on, and is counted as refused. Counted as a play unless `counted`
     /// is false.
     pub async fn assert_play_for(
         &self,
         who: &Who,
-        peer: &PeerRecord,
-        item: &MediaId,
+        routed: &RemoteItem,
         device: EndpointId,
         counted: bool,
     ) -> Result<TokenGranted, AssertError> {
-        self.assert_for(who, peer, item, device, Wanted::play(counted))
+        let wanted = Wanted::play(counted);
+        self.assert_for(who, routed.peer(), routed.item(), device, wanted)
             .await
     }
 
-    /// A download token (P8-07) for `who` to `peer`, the live pair `item` is
-    /// from, bound to `device`: of `download` alone, SA's id of it, for a
-    /// device's own reads, or with `None` for this server, which prepares
-    /// and keeps the download. Not a play, and not counted as one.
+    /// A download token (P8-07) for `who` of `routed`, to the live pair it
+    /// is from, bound to `device`: of `download` alone, SA's id of it, for
+    /// a device's own reads, or with `None` for this server, which
+    /// prepares and keeps the download. Not a play, and not counted as one.
     pub async fn assert_download_for(
         &self,
         who: &Who,
-        peer: &PeerRecord,
-        item: &MediaId,
+        routed: &RemoteItem,
         device: EndpointId,
-        download: Option<String>,
+        download: Option<spoolframe_protocol::DownloadId>,
     ) -> Result<TokenGranted, AssertError> {
         let wanted = Wanted {
             scope: TokenScope::Download,
             download,
             counted: false,
         };
-        self.assert_for(who, peer, item, device, wanted).await
+        self.assert_for(who, routed.peer(), routed.item(), device, wanted)
+            .await
     }
 
     /// [`Federation::assert_to`] for `who`: a local account only. A
@@ -332,7 +333,7 @@ impl Federation {
             AssertionRefused::Unavailable
         };
         let peer = store
-            .live_peer_by_server_id(server_id.as_str())
+            .live_peer_by_server_id(server_id)
             .await
             .map_err(|e| unavailable(&e))?
             .ok_or(AssertionRefused::NotShared)?;
@@ -390,7 +391,7 @@ impl Federation {
         #[cfg(test)]
         self.holds.minting.here().await;
         // A bearer as a session's is, kept by its hash alike.
-        let token = SessionToken::generate().map_err(|e| unavailable(&e))?;
+        let token = crate::auth::new_session_token().map_err(|e| unavailable(&e))?;
         let expires_at =
             store.now() + i64::try_from(PLAY_TOKEN_LIFETIME.as_secs()).unwrap_or(i64::MAX);
         let kept = store
@@ -398,21 +399,21 @@ impl Federation {
                 NewToken {
                     token_hash: &token.hash(),
                     peer: &peer.id,
-                    principal: &principal.to_string(),
-                    item: &item.to_string(),
+                    principal: &principal,
+                    item: &item,
                     library: &library,
                     // As the redeeming connection names its endpoint: one
                     // key, whichever encoding the assertion used.
-                    device: &device.to_string(),
-                    scope: scope.name(),
+                    device: &EndpointKey::from_bytes(*device.as_bytes()),
+                    scope,
                     expires_at,
                     // Kept for the session it opens (P8-04).
                     preferences: preferences.as_deref(),
-                    download: assertion.download.as_deref(),
+                    download: assertion.download.as_ref(),
                     // Kept only while it is the pair's key: an assertion
                     // on the old key's connection as a new one is
                     // confirmed mints nothing.
-                    asserted_by: &endpoint.to_string(),
+                    asserted_by: &EndpointKey::from_bytes(*endpoint.as_bytes()),
                 },
                 // The most that work at once (H3), as the settings say.
                 limits,
@@ -445,7 +446,7 @@ impl Federation {
             "a token is minted for a paired server's user"
         );
         Ok(TokenGranted {
-            token: token.0,
+            token: token.expose().into(),
             scope,
             expires_at,
         })
@@ -455,13 +456,13 @@ impl Federation {
     /// device, its item, the shared library the item is in, and its scope.
     async fn checked(
         &self,
-        peer: &str,
+        peer: &PeerId,
         assertion: &AssertUser,
-    ) -> Result<(uuid::Uuid, EndpointId, MediaId, String, TokenScope), AssertionRefused> {
+    ) -> Result<(uuid::Uuid, EndpointId, MediaId, LibraryId, TokenScope), AssertionRefused> {
         // A stable user id, as a local account's: a portable user's id, or
         // anything else, is not one.
-        let user =
-            uuid::Uuid::try_parse(&assertion.user).map_err(|_| AssertionRefused::InvalidUser)?;
+        let user = uuid::Uuid::try_parse(assertion.user.as_str())
+            .map_err(|_| AssertionRefused::InvalidUser)?;
         let device = assertion
             .client_endpoint
             .parse::<EndpointId>()
@@ -489,7 +490,7 @@ impl Federation {
                 return Err(AssertionRefused::Unavailable);
             }
         };
-        Ok((user, device, item, library.to_string(), assertion.scope))
+        Ok((user, device, item, library, assertion.scope))
     }
 }
 
@@ -497,7 +498,7 @@ impl Federation {
 struct Wanted {
     scope: TokenScope,
     /// A device's download token's one download, by SA's id.
-    download: Option<String>,
+    download: Option<spoolframe_protocol::DownloadId>,
     /// Counted as a play here (a play not counted already, P8-04).
     counted: bool,
 }
@@ -552,11 +553,11 @@ mod tests {
         let device = iroh::SecretKey::from_bytes(&[7; 32]).public();
         let token = minted(&federation, &bob_s, base32(device.as_bytes())).await;
         let kept = store
-            .federation_token(&SessionToken(token).hash())
+            .federation_token(&crate::auth::SessionToken::from(token.expose()).hash())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(kept.device, device.to_string());
+        assert_eq!(kept.device, EndpointKey::from_bytes(*device.as_bytes()));
     }
 
     /// A device that played comes back to the relay with its used token's
@@ -570,19 +571,31 @@ mod tests {
         let device = iroh::SecretKey::from_bytes(&[9; 32]).public();
         let token = minted(&federation, &bob_s, device.to_string()).await;
         federation
-            .redeem_play_token(&token, &device.to_string())
+            .redeem_play_token(
+                &token,
+                &spoolframe_protocol::EndpointKey::from_bytes(*device.as_bytes()),
+            )
             .await
             .unwrap();
         // Its play over, its session gone.
         federation.auth.remote_sessions().end_where(|_| true);
-        let stale = play_relay_token(&token, device.as_bytes());
+        let stale = play_relay_token(
+            &token,
+            &spoolframe_protocol::EndpointKey::from_bytes(*device.as_bytes()),
+        );
         for _ in 0..=crate::auth::MAX_FAILURES {
             assert!(!federation.holds_play_token(&device, &stale).await.unwrap());
         }
         let next = minted(&federation, &bob_s, device.to_string()).await;
         assert!(
             federation
-                .holds_play_token(&device, &play_relay_token(&next, device.as_bytes()))
+                .holds_play_token(
+                    &device,
+                    &play_relay_token(
+                        &next,
+                        &spoolframe_protocol::EndpointKey::from_bytes(*device.as_bytes())
+                    )
+                )
                 .await
                 .unwrap()
         );
@@ -645,8 +658,8 @@ mod tests {
         store
             .add_peer(
                 NewPeer {
-                    server_id: "aaaaaaaaaaaaaaaa",
-                    endpoint_id: &sa.id().to_string(),
+                    server_id: &"aaaaaaaaaaaaaaaa".parse().unwrap(),
+                    endpoint_id: &crate::identity::endpoint_key(&sa.id()),
                     display_name: "Alice's server",
                     addrs: &[],
                     relays: &[],
@@ -662,7 +675,9 @@ mod tests {
             name: "Bob's server".into(),
         };
         let (dialed, _) = Dialed::connect(&sb, sa.addr(), hello).await.unwrap();
-        federation.links.set("aaaaaaaaaaaaaaaa", Arc::new(dialed));
+        federation
+            .links
+            .set(&"aaaaaaaaaaaaaaaa".parse().unwrap(), Arc::new(dialed));
         let bob = store
             .add_user(
                 "bob",
@@ -672,12 +687,12 @@ mod tests {
             )
             .await
             .unwrap();
-        let alien = MediaId::federated("aaaaaaaaaaaaaaaa", movie().id()).unwrap();
+        let alien = MediaId::federated(&"aaaaaaaaaaaaaaaa".parse().unwrap(), movie().id());
         let device = iroh::SecretKey::from_bytes(&[5; 32]).public();
         let refused = federation.assert_play(bob, &alien, device).await;
         assert!(refused.is_err(), "SA refuses every assertion");
         let heard = assertions.recv().await.unwrap();
-        assert_eq!(heard.user, bob.to_string());
+        assert_eq!(heard.user.as_str(), bob.to_string());
         assert_eq!(heard.display_name, "");
     }
 }

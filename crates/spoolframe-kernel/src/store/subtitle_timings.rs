@@ -2,6 +2,8 @@
 //! and serving are in `crate::subtitle_sync`, which reads a row, changes
 //! it and writes it whole, one change at a time.
 
+use spoolframe_types::MediaId;
+
 use super::{Store, StoreError};
 
 /// A subtitle file's row (migration 0035).
@@ -9,7 +11,7 @@ use super::{Store, StoreError};
 pub struct TimingRow {
     /// The subtitle file's path.
     pub sidecar: String,
-    pub media_id: String,
+    pub media_id: MediaId,
     /// The file's size and modification time when the row was written.
     pub stamp: String,
     /// `original`, `syncing`, `synced`, `uncertain` or `failed`.
@@ -36,7 +38,7 @@ pub struct SyncFindings {
 
 impl TimingRow {
     /// A file no one has synced or offset yet.
-    pub fn new(sidecar: &str, media_id: &str, stamp: &str) -> Self {
+    pub fn new(sidecar: &str, media_id: &MediaId, stamp: &str) -> Self {
         Self {
             sidecar: sidecar.to_owned(),
             media_id: media_id.to_owned(),
@@ -177,7 +179,11 @@ mod tests {
             offset_by: Some("local:1".into()),
             offset_name: Some("Alice".into()),
             offset_at: Some(1_760_000_000),
-            ..TimingRow::new("/films/Film.en.srt", "plex:movie:1", "100 5")
+            ..TimingRow::new(
+                "/films/Film.en.srt",
+                &"plex:movie:1".parse().unwrap(),
+                "100 5",
+            )
         }
     }
 
@@ -193,7 +199,11 @@ mod tests {
             store.subtitle_timing("/films/Film.en.srt").await.unwrap(),
             Some(synced())
         );
-        let original = TimingRow::new("/films/Film.en.srt", "plex:movie:1", "100 5");
+        let original = TimingRow::new(
+            "/films/Film.en.srt",
+            &"plex:movie:1".parse().unwrap(),
+            "100 5",
+        );
         store.put_subtitle_timing(&original).await.unwrap();
         assert_eq!(
             store.subtitle_timing("/films/Film.en.srt").await.unwrap(),
@@ -212,7 +222,11 @@ mod tests {
         };
         store.put_subtitle_timing(&syncing).await.unwrap();
         store
-            .put_subtitle_timing(&TimingRow::new("/b.srt", "plex:movie:2", "1 1"))
+            .put_subtitle_timing(&TimingRow::new(
+                "/b.srt",
+                &"plex:movie:2".parse().unwrap(),
+                "1 1",
+            ))
             .await
             .unwrap();
         assert_eq!(store.end_interrupted_subtitle_syncs().await.unwrap(), 1);

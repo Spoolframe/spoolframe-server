@@ -23,7 +23,7 @@ impl AdminApi {
         let DiagnosticsWithLog { row, log } = self
             .auth
             .store()
-            .diagnostics(id)
+            .diagnostics(&spoolframe_protocol::DiagnosticsId::from(id))
             .await
             .map_err(internal)?
             .ok_or_else(|| no_such_report(id))?;
@@ -38,7 +38,7 @@ impl AdminApi {
         if self
             .auth
             .store()
-            .delete_diagnostics(id)
+            .delete_diagnostics(&spoolframe_protocol::DiagnosticsId::from(id))
             .await
             .map_err(internal)?
         {
@@ -52,11 +52,11 @@ impl AdminApi {
 fn summary(row: &DiagnosticsRow) -> DiagnosticsSummary {
     DiagnosticsSummary {
         has_note: row.note.is_some(),
-        id: row.id.clone(),
-        user_id: row.principal.clone(),
+        id: row.id.clone().into_string(),
+        user_id: row.principal.clone().to_string(),
         user_name: row.user_name.clone(),
         device_name: row.device_name.clone(),
-        endpoint_id: row.endpoint_id.clone(),
+        endpoint_id: row.endpoint_id.clone().to_string(),
         device_model: row.device_model.clone(),
         os_name: row.os_name.clone(),
         os_version: row.os_version.clone(),

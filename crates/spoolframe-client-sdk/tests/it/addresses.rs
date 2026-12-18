@@ -56,7 +56,7 @@ async fn saved_addrs(storage: &Arc<MemoryStorage>, id: &str) -> Vec<SocketAddr> 
         .await
         .unwrap()
         .into_iter()
-        .find(|s| s.endpoint_id == id)
+        .find(|s| s.endpoint_id == spoolframe_client_sdk::parse_server_key(id).unwrap())
         .expect("the server is saved");
     client.close().await;
     entry.addrs
@@ -122,9 +122,23 @@ async fn start_at(key: &SecretKey, addr: SocketAddr) -> Stub {
 /// server has told it its addresses.
 async fn pin_via(storage: &Arc<MemoryStorage>, stub: &Stub, addr: SocketAddr, also: SocketAddr) {
     let client = open(storage).await;
-    client.add_address(&stub.id(), vec![addr]).unwrap();
-    client.connect(&stub.id()).await.unwrap();
-    client.pin(&stub.id(), true).await.unwrap();
+    client
+        .add_address(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            vec![addr],
+        )
+        .unwrap();
+    client
+        .connect(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+        .await
+        .unwrap();
+    client
+        .pin(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let entry = client
@@ -132,7 +146,7 @@ async fn pin_via(storage: &Arc<MemoryStorage>, stub: &Stub, addr: SocketAddr, al
             .await
             .unwrap()
             .into_iter()
-            .find(|s| s.endpoint_id == stub.id())
+            .find(|s| s.endpoint_id == spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
             .unwrap();
         if entry.addrs.contains(&also) {
             break;
@@ -183,7 +197,10 @@ async fn a_connection_over_one_address_keeps_the_others_to_dial_later() {
         // reaches it over one address.
         let stub = start_at(&key, v4).await;
         let client = open(&storage).await;
-        client.connect(&id).await.unwrap();
+        client
+            .connect(&spoolframe_client_sdk::parse_server_key(&id).unwrap())
+            .await
+            .unwrap();
         client.close().await;
         stub.stop().await;
         let _held_v4 = hold(v4);
@@ -194,7 +211,7 @@ async fn a_connection_over_one_address_keeps_the_others_to_dial_later() {
         let stub = start_at(&key, v6).await;
         let client = open(&storage).await;
         let entry = client
-            .connect(&id)
+            .connect(&spoolframe_client_sdk::parse_server_key(&id).unwrap())
             .await
             .expect("the server is dialled at the address saved before");
         assert_eq!(entry.addrs.first(), Some(&v6), "the one in use comes first");
@@ -239,7 +256,7 @@ async fn until_addrs(
             .await
             .unwrap()
             .into_iter()
-            .find(|s| s.endpoint_id == id)
+            .find(|s| s.endpoint_id == spoolframe_client_sdk::parse_server_key(id).unwrap())
             .expect("the server is saved");
         if done(&entry.addrs) {
             return entry.addrs;
@@ -256,11 +273,30 @@ async fn until_addrs(
 /// Pin the server at `v4` alone and sign in there.
 async fn signed_in_via(storage: &Arc<MemoryStorage>, stub: &Stub, v4: SocketAddr) -> Client {
     let client = open(storage).await;
-    client.add_address(&stub.id(), vec![v4]).unwrap();
-    client.connect(&stub.id()).await.unwrap();
-    client.pin(&stub.id(), true).await.unwrap();
     client
-        .sign_in(&stub.id(), "alice", "correct horse", false)
+        .add_address(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            vec![v4],
+        )
+        .unwrap();
+    client
+        .connect(&spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap())
+        .await
+        .unwrap();
+    client
+        .pin(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+    client
+        .sign_in(
+            &spoolframe_client_sdk::parse_server_key(&stub.id()).unwrap(),
+            "alice",
+            "correct horse",
+            false,
+        )
         .await
         .unwrap();
     client
@@ -299,7 +335,7 @@ async fn a_later_connect_over_only_a_told_address_succeeds() {
 
         let client = open(&storage).await;
         let entry = client
-            .connect(&id)
+            .connect(&spoolframe_client_sdk::parse_server_key(&id).unwrap())
             .await
             .expect("the server is dialled at the address it told");
         assert_eq!(entry.addrs.first(), Some(&v6), "the one in use comes first");
@@ -325,7 +361,10 @@ async fn a_kept_session_is_pushed_them_on_the_next_connection() {
 
         at_v4.tell(&[v4, v6]);
         let client = open(&storage).await;
-        client.connect(&id).await.unwrap();
+        client
+            .connect(&spoolframe_client_sdk::parse_server_key(&id).unwrap())
+            .await
+            .unwrap();
         until_saved(&client, &id, v6).await;
         client.close().await;
         at_v4.stop().await;
@@ -353,7 +392,7 @@ async fn a_pushed_share_reaches_the_app_with_its_bitrate() {
         let mut shares = client.playback_shares();
         stub.push_share("h1", Some(4_500_000)).await;
         let share = shares.recv().await.unwrap();
-        assert_eq!(share.handle.0, "h1");
+        assert_eq!(share.handle.as_str(), "h1");
         assert_eq!(share.max_bitrate, Some(4_500_000));
         client.close().await;
         stub.stop().await;
@@ -449,7 +488,7 @@ async fn the_entry_shows_exactly_what_the_server_advertised_last() {
                 .await
                 .unwrap()
                 .into_iter()
-                .find(|s| s.endpoint_id == id)
+                .find(|s| s.endpoint_id == spoolframe_client_sdk::parse_server_key(&id).unwrap())
                 .expect("the server is saved");
             if !entry.advertised_addrs.is_empty() {
                 break entry;
@@ -480,7 +519,7 @@ async fn the_entry_shows_exactly_what_the_server_advertised_last() {
                 .await
                 .unwrap()
                 .into_iter()
-                .find(|s| s.endpoint_id == id)
+                .find(|s| s.endpoint_id == spoolframe_client_sdk::parse_server_key(&id).unwrap())
                 .unwrap();
             if entry.advertised_addrs.len() == 1 {
                 assert_eq!(entry.relays, Vec::<String>::new());
@@ -587,7 +626,7 @@ async fn another_key_at_an_address_reached_before_cannot_stop_the_dial() {
 
         let client = open(&storage).await;
         client
-            .connect(&id)
+            .connect(&spoolframe_client_sdk::parse_server_key(&id).unwrap())
             .await
             .expect("the server is reached at the address it tells");
         client.close().await;
@@ -619,7 +658,7 @@ async fn an_unadvertised_address_that_last_worked_is_dialled() {
 
         let client = open(&storage).await;
         client
-            .connect(&id)
+            .connect(&spoolframe_client_sdk::parse_server_key(&id).unwrap())
             .await
             .expect("the server is reached where it was last");
         client.close().await;
@@ -659,7 +698,7 @@ async fn a_last_path_where_another_key_answers_now_is_let_go() {
 
         let client = open(&storage).await;
         client
-            .connect(&id)
+            .connect(&spoolframe_client_sdk::parse_server_key(&id).unwrap())
             .await
             .expect_err("another key answers at the last path");
         client.close().await;
@@ -678,7 +717,7 @@ async fn a_last_path_where_another_key_answers_now_is_let_go() {
         let server = start_at(&key, away).await;
         let client = open(&storage).await;
         client
-            .connect(&id)
+            .connect(&spoolframe_client_sdk::parse_server_key(&id).unwrap())
             .await
             .expect("the server is reached at the address it tells");
         assert_eq!(

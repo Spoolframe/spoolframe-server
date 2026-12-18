@@ -4,20 +4,22 @@
 //! `spoolframe:october-2026` on); the others the SDK learns from a
 //! call's answer.
 
+use spoolframe_protocol::EndpointKey;
+use spoolframe_protocol::UserId;
 use tokio::sync::broadcast::{Receiver, error::RecvError};
 
 /// A change to a profile on server `server` (its key).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct ProfileEvent {
-    pub server: String,
+    pub server: EndpointKey,
     pub change: ProfileChange,
 }
 
 impl ProfileEvent {
     /// It is about user `user_id` on server `server`.
-    pub fn is_of(&self, server: &str, user_id: &str) -> bool {
-        self.server == server && self.change.user() == user_id
+    pub fn is_of(&self, server: &EndpointKey, user_id: &UserId) -> bool {
+        self.server == *server && self.change.user() == user_id
     }
 }
 
@@ -28,24 +30,24 @@ pub enum ProfileChange {
     /// The user was disabled or deleted, or this device was forgotten for
     /// them: their sessions here have ended, and the next call in one is
     /// [`crate::SdkError::SignInRequired`]. Leave the profile.
-    Removed { user: String },
+    Removed { user: UserId },
     /// The user's PIN was set, changed or removed on another device or by
     /// an admin; `required`, whether they have one now. The SDK has
     /// already locked the profile again here, where its PIN is asked for,
     /// and forgotten the old PIN kept for offline: show the PIN pad if
     /// [`crate::Downloads::profile_locked`] says so.
-    PinChanged { user: String, required: bool },
+    PinChanged { user: UserId, required: bool },
     /// A call in the user's session was
     /// [`crate::SdkError::SignInRequired`]: the session is forgotten
     /// here, and the user stays in [`crate::Client::saved_profiles`].
     SessionEnded {
-        user: String,
+        user: UserId,
         reason: SessionEndReason,
     },
     /// A call in the user's session was
     /// [`crate::SdkError::PasswordChangeRequired`]: show "Choose a new
     /// password".
-    PasswordChangeRequired { user: String },
+    PasswordChangeRequired { user: UserId },
 }
 
 impl ProfileChange {
@@ -55,7 +57,7 @@ impl ProfileChange {
             ProfileChange::Removed { user }
             | ProfileChange::PinChanged { user, .. }
             | ProfileChange::SessionEnded { user, .. }
-            | ProfileChange::PasswordChangeRequired { user } => user,
+            | ProfileChange::PasswordChangeRequired { user } => user.as_str(),
         }
     }
 }
@@ -65,8 +67,8 @@ impl ProfileChange {
 /// follows, with no other user's or server's.
 pub struct OwnProfileEvents {
     events: Receiver<ProfileEvent>,
-    server: String,
-    user_id: String,
+    server: EndpointKey,
+    user_id: UserId,
 }
 
 impl OwnProfileEvents {
@@ -90,8 +92,8 @@ impl crate::Session {
     pub fn own_profile_events(&self) -> OwnProfileEvents {
         OwnProfileEvents {
             events: self.client.profile_events(),
-            server: self.server(),
-            user_id: self.user().user_id.clone(),
+            server: crate::client::endpoint_key(&self.server),
+            user_id: spoolframe_protocol::UserId::from(self.user().user_id.to_string()),
         }
     }
 }
@@ -114,9 +116,13 @@ mod tests {
 
     use super::*;
 
-    fn event(server: &str, change: ProfileChange) -> ProfileEvent {
+    fn key(n: u8) -> EndpointKey {
+        EndpointKey::from_bytes([n; 32])
+    }
+
+    fn event(server: u8, change: ProfileChange) -> ProfileEvent {
         ProfileEvent {
-            server: server.into(),
+            server: key(server),
             change,
         }
     }
@@ -126,7 +132,7 @@ mod tests {
         let (tx, events) = broadcast::channel(8);
         let mut own = OwnProfileEvents {
             events,
-            server: "s1".into(),
+            server: key(1),
             user_id: "u1".into(),
         };
         let removed = |user: &str| ProfileChange::Removed { user: user.into() };
@@ -134,10 +140,10 @@ mod tests {
             user: "u1".into(),
             required: false,
         };
-        tx.send(event("s1", removed("u2"))).unwrap();
-        tx.send(event("s2", removed("u1"))).unwrap();
-        tx.send(event("s1", cleared.clone())).unwrap();
-        tx.send(event("s1", removed("u1"))).unwrap();
+        tx.send(event(1, removed("u2"))).unwrap();
+        tx.send(event(2, removed("u1"))).unwrap();
+        tx.send(event(1, cleared.clone())).unwrap();
+        tx.send(event(1, removed("u1"))).unwrap();
         drop(tx);
         assert_eq!(
             [own.next().await, own.next().await, own.next().await],
@@ -150,12 +156,12 @@ mod tests {
         let (tx, events) = broadcast::channel(1);
         let mut own = OwnProfileEvents {
             events,
-            server: "s1".into(),
+            server: key(1),
             user_id: "u1".into(),
         };
         let removed = ProfileChange::Removed { user: "u2".into() };
-        tx.send(event("s1", removed.clone())).unwrap();
-        tx.send(event("s1", removed)).unwrap();
+        tx.send(event(1, removed.clone())).unwrap();
+        tx.send(event(1, removed)).unwrap();
         assert_eq!(own.next().await, Err(RecvError::Lagged(1)));
     }
 }

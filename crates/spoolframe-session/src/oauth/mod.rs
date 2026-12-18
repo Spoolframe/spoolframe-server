@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use crate::store::ids::OauthClientId;
 use crate::store::oauth::{ClientRecord, NewGrant, NewTokens, OauthAccess, Redeemed, Refreshed};
 use crate::store::users::LocalUserId;
 use crate::store::{Store, StoreError};
@@ -325,7 +326,7 @@ pub enum AuthorizeError {
 /// A request waiting for its user's consent, in memory only.
 #[derive(Debug, Clone)]
 struct Pending {
-    client_id: String,
+    client_id: OauthClientId,
     client_name: String,
     redirect_uri: String,
     state: Option<String>,
@@ -544,7 +545,7 @@ impl OAuth {
                 message: NOT_ALLOWED.into(),
             });
         }
-        let id = secret().map_err(StoreError::from)?;
+        let id = OauthClientId::from(secret().map_err(StoreError::from)?);
         self.store
             .add_oauth_client(&id, &name, redirect_uris)
             .await?;
@@ -565,7 +566,11 @@ impl OAuth {
         let Some(client_id) = request.client_id.as_deref() else {
             return broken("The app did not say who it is (no client_id).");
         };
-        let Some(client) = self.store.oauth_client(client_id).await? else {
+        let Some(client) = self
+            .store
+            .oauth_client(&OauthClientId::from(client_id))
+            .await?
+        else {
             return broken("The app is not registered here, or its registration lapsed.");
         };
         let Some(redirect_uri) = request.redirect_uri.as_deref() else {
@@ -732,7 +737,7 @@ impl OAuth {
     /// verifier its challenge was made from.
     pub async fn exchange(
         &self,
-        client_id: &str,
+        client_id: &OauthClientId,
         code: &str,
         redirect_uri: &str,
         verifier: &str,
@@ -756,7 +761,7 @@ impl OAuth {
                 redirect_uri: named,
                 code_challenge,
                 scopes,
-            } if owner == client_id
+            } if owner == *client_id
                 && named == redirect_uri
                 && pkce_matches(verifier, &code_challenge) =>
             {
@@ -764,7 +769,7 @@ impl OAuth {
             }
             Redeemed::Reused => {
                 tracing::warn!(
-                    client_id,
+                    %client_id,
                     "an OAuth code was used twice: its grant is revoked"
                 );
                 return Err(TokenError::InvalidGrant);
@@ -779,7 +784,11 @@ impl OAuth {
 
     /// Trade a refresh token for a new pair (`grant_type=refresh_token`):
     /// the old one is spent, in the same transaction.
-    pub async fn refresh(&self, client_id: &str, refresh: &str) -> Result<Tokens, TokenError> {
+    pub async fn refresh(
+        &self,
+        client_id: &OauthClientId,
+        refresh: &str,
+    ) -> Result<Tokens, TokenError> {
         if self.store.oauth_client(client_id).await?.is_none() {
             return Err(TokenError::InvalidClient);
         }
@@ -792,7 +801,7 @@ impl OAuth {
             Refreshed::Rotated { scopes } => Ok(pair.tokens(scopes)),
             Refreshed::Reused => {
                 tracing::warn!(
-                    client_id,
+                    %client_id,
                     "an OAuth refresh token was used twice: its grant is revoked"
                 );
                 Err(TokenError::InvalidGrant)

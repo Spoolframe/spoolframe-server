@@ -51,6 +51,7 @@ use spoolframe_admin_api::{
 use spoolframe_admin_api::{PlexServerDirection, SourceSharing, SourceSharingChange};
 use spoolframe_plex::PlexCatalog;
 use spoolframe_plex::check::Scope;
+use spoolframe_protocol::EndpointKey;
 
 pub use crate::admin_http::{AddressRanges, CookiePolicy, Origins, TrustedProxies};
 use crate::auth::{
@@ -237,7 +238,7 @@ pub struct StatusSource {
     jobs: Option<Arc<crate::encode::job::Jobs>>,
     /// Whether the endpoint announces itself on the LAN.
     pub mdns: bool,
-    endpoint_id: OnceLock<String>,
+    endpoint_id: OnceLock<EndpointKey>,
     addresses: OnceLock<Vec<String>>,
     /// What a signed-in device is told (PX-12), once the endpoint is up.
     told: OnceLock<crate::announce::Told>,
@@ -374,7 +375,7 @@ impl StatusSource {
         self
     }
 
-    pub fn set_endpoint_id(&self, id: String) {
+    pub fn set_endpoint_id(&self, id: EndpointKey) {
         let _ = self.endpoint_id.set(id);
     }
 
@@ -393,15 +394,13 @@ impl StatusSource {
     /// `network.wan`) and its relays; `None` until the endpoint is up.
     /// It reads the interfaces, off the async threads.
     pub(crate) async fn invite(&self) -> Option<spoolframe_protocol::invite::Invite> {
-        let server = self.endpoint_id.get()?.clone();
+        let server = *self.endpoint_id.get()?;
         Some(crate::invites::server_link(server, self.name.get(), self.told.get().cloned()).await)
     }
 
     /// The endpoint key's fingerprint (P1-21), once the endpoint is up.
     fn fingerprint(&self) -> Option<String> {
-        self.endpoint_id
-            .get()
-            .and_then(|id| spoolframe_protocol::fingerprint::of_hex(id))
+        self.endpoint_id.get().map(EndpointKey::fingerprint)
     }
 
     /// The pkarr server the server publishes at, as devices are told it.
@@ -413,7 +412,7 @@ impl StatusSource {
     /// the pkarr server it publishes at. `None` while the endpoint is
     /// starting.
     fn descriptor(&self) -> Option<spoolframe_protocol::dns_record::ConnectionDescriptor> {
-        let endpoint = self.endpoint_id.get()?.clone();
+        let endpoint = *self.endpoint_id.get()?;
         Some(descriptor(endpoint, self.pkarr()))
     }
 
@@ -426,17 +425,16 @@ impl StatusSource {
         let limits = self.jobs.as_ref().map(|jobs| jobs.limits());
         // Read once, so the record shows the same key and pkarr server as
         // the fields beside it.
-        let endpoint_id = self.endpoint_id.get().cloned();
+        let endpoint_id = self.endpoint_id.get().copied();
         let pkarr = self.pkarr();
         // The `_spoolframe` TXT record's value for this server (RFC-003).
-        let dns_record = endpoint_id
-            .clone()
-            .map(|endpoint| descriptor(endpoint, pkarr.clone()).zone_value());
+        let dns_record =
+            endpoint_id.map(|endpoint| descriptor(endpoint, pkarr.clone()).zone_value());
         ServerStatus {
             name: self.name.get(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             revision: revision(BUILD_REVISION),
-            endpoint_id,
+            endpoint_id: endpoint_id.map(String::from),
             fingerprint: self.fingerprint(),
             pkarr,
             dns_record,
@@ -586,7 +584,7 @@ fn mapping_status(mapping: Option<&(u16, crate::wan::Mapping)>) -> MappingStatus
 /// The record for `endpoint` and `pkarr`: the one writer of it, for the
 /// status and `dnsRecord` alike.
 fn descriptor(
-    endpoint: String,
+    endpoint: EndpointKey,
     pkarr: Option<String>,
 ) -> spoolframe_protocol::dns_record::ConnectionDescriptor {
     spoolframe_protocol::dns_record::ConnectionDescriptor { endpoint, pkarr }
@@ -930,7 +928,7 @@ impl IntoRpc for InviteError {
 /// A kept invite as the admin API shows it.
 fn invite_entry(record: crate::store::invites::InviteRecord) -> InviteEntry {
     InviteEntry {
-        id: record.id,
+        id: record.id.into_string(),
         kind: record.kind.into(),
         note: record.note,
         role: record.role,
@@ -1040,7 +1038,7 @@ async fn audit_web_in(
 pub(crate) struct BackupDownloaded {
     store: crate::store::Store,
     /// The key the backup holds, read when it was taken.
-    endpoint_id: Result<Option<String>, crate::identity::IdentityError>,
+    endpoint_id: Result<Option<spoolframe_protocol::EndpointKey>, crate::identity::IdentityError>,
     user: crate::store::users::LocalUserId,
     file_name: String,
 }
@@ -1332,7 +1330,7 @@ impl AdminApi {
     /// browser's cookie (P3-18). Only a label for the session list, so a
     /// failure is logged and the sign-in goes on.
     pub(crate) async fn mark_web_session(&self, token: &str) {
-        let hash = crate::auth::SessionToken(token.to_owned()).hash();
+        let hash = crate::auth::SessionToken::from(token.to_owned()).hash();
         if let Err(e) = self.auth.store().mark_web_session(&hash).await {
             tracing::warn!(error = %e, "cannot mark a session as the web UI's");
         }
@@ -1507,7 +1505,7 @@ impl AdminApi {
 
     /// The identity key's public half, as the apps pin it; `None` before
     /// the server has one.
-    async fn endpoint_id(&self) -> RpcResult<Option<String>> {
+    async fn endpoint_id(&self) -> RpcResult<Option<spoolframe_protocol::EndpointKey>> {
         self.backups()?.endpoint_id().await.map_err(internal)
     }
 
@@ -1604,7 +1602,7 @@ impl AdminApi {
         let Some(Bearer(token)) = ext.get::<Bearer>() else {
             return Err(error(error_code::UNAUTHENTICATED, "log in first"));
         };
-        let session = SessionToken(token.clone()).hash();
+        let session = SessionToken::from(token.clone()).hash();
         match self
             .auth
             .api_session_by_hash(&session)
@@ -1723,7 +1721,7 @@ impl AdminApi {
             usable: p.rp_id == self.passkeys.app_rp_id()
                 || self.passkeys.rp_id() == Some(p.rp_id.as_str()),
             app: spoolframe_protocol::is_app_rp_id(&p.rp_id),
-            id: p.credential_id,
+            id: p.credential_id.into_string(),
             name: p.name,
             created_at: p.created_at,
             last_used_at: p.last_used_at,
@@ -1935,10 +1933,32 @@ fn sign_in_code_keys(
     ))
 }
 
+/// The device the admin API names by `text`, where the store looks it up.
+/// The store holds each device's key as lowercase hex and matched the
+/// text against that, so only that spelling names a device: other text,
+/// a key or not, is answered as `unknown`, the store's own answer for a
+/// device it does not have.
+fn device_key(text: &str, unknown: impl IntoRpc) -> RpcResult<EndpointKey> {
+    text.parse::<EndpointKey>()
+        .ok()
+        .filter(|key| key.to_string() == text)
+        .ok_or_else(|| unknown.into_rpc())
+}
+
+/// What the store answers a trust change for a device the user does not
+/// have: it refuses auto-login without trust before it looks.
+fn no_device_to_trust(trusted: bool, auto_login: bool) -> TrustError {
+    if auto_login && !trusted {
+        TrustError::AutoLoginUntrusted
+    } else {
+        TrustError::NoSuchDevice
+    }
+}
+
 fn device(d: DeviceRecord) -> DeviceEntry {
     DeviceEntry {
         platform: d.platform(),
-        endpoint_id: d.endpoint_id,
+        endpoint_id: d.endpoint_id.to_string(),
         name: d.name,
         last_seen_at: d.last_seen_at,
         pin_required: d.pin_required,
@@ -2273,7 +2293,7 @@ impl AdminApi {
                 tracing::info!(username = %record.username, provider, "signed in with a sign-in provider (API session)");
                 Ok(SsoOutcome::SignedIn {
                     done: LoggedIn {
-                        token: token.0,
+                        token: token.expose().to_owned(),
                         username: record.username,
                         role: record.role,
                         password_change_required: false,
@@ -2368,10 +2388,13 @@ impl AdminApi {
 
     /// The title of the series or movie `scope` names, if the catalog
     /// answers by `until`.
-    async fn title_of(&self, scope: &str, until: tokio::time::Instant) -> Option<String> {
+    async fn title_of(
+        &self,
+        id: &spoolframe_types::MediaId,
+        until: tokio::time::Instant,
+    ) -> Option<String> {
         use spoolframe_catalog::Catalog as _;
-        let id: spoolframe_types::MediaId = scope.parse().ok()?;
-        let found = tokio::time::timeout_at(until, self.plex.item(&id))
+        let found = tokio::time::timeout_at(until, self.plex.item(id))
             .await
             .ok()?
             .ok()?;
@@ -2469,7 +2492,7 @@ fn session_entry(s: SessionRecord, current: &str) -> SessionEntry {
         device_name: s.device_name,
         created_at: s.created_at,
         last_used_at: s.last_used_at,
-        endpoint_id: s.endpoint_id,
+        endpoint_id: s.endpoint_id.map(|key| key.to_string()),
     }
 }
 
@@ -2505,7 +2528,7 @@ impl MeApiServer for AdminApi {
             "signed in with a password (API session)"
         );
         Ok(LoggedIn {
-            token: login.token.0,
+            token: login.token.expose().to_owned(),
             username,
             role: login.role,
             password_change_required: login.password_change_required,
@@ -2550,7 +2573,7 @@ impl MeApiServer for AdminApi {
             "signed in with a passkey (API session)"
         );
         Ok(LoggedIn {
-            token: token.0,
+            token: token.expose().to_owned(),
             username: user.username,
             role: user.role,
             password_change_required: false,
@@ -2701,16 +2724,17 @@ impl MeApiServer for AdminApi {
             self.recently_signed_in(ext).await?
         };
         let told = self.auth.profile_ticket(user.user);
+        let device = device_key(&endpoint_id, PinError::NoSuchDevice)?;
         self.auth
             .store()
-            .set_pin_required(user.user, &endpoint_id, required)
+            .set_pin_required(user.user, &device, required)
             .await
             .map_err(IntoRpc::into_rpc)?;
         // That device alone, as for `admin.userSetPinRequired`.
         told.tell(ProfileNews::PinChanged {
             user: user.user,
             required,
-            device: Some(endpoint_id),
+            device: Some(device.to_string()),
             except: None,
         });
         Ok(())
@@ -2729,7 +2753,12 @@ impl MeApiServer for AdminApi {
         let revoked = self
             .auth
             .store()
-            .set_device_trust(user.user, &endpoint_id, trusted, auto_login)
+            .set_device_trust(
+                user.user,
+                &device_key(&endpoint_id, no_device_to_trust(trusted, auto_login))?,
+                trusted,
+                auto_login,
+            )
             .await
             .map_err(IntoRpc::into_rpc)?;
         tracing::info!(
@@ -2748,15 +2777,16 @@ impl MeApiServer for AdminApi {
         // it ends sessions there and takes away trust (P4-03).
         let (_, user) = self.recently_signed_in(ext).await?;
         let told = self.auth.profile_ticket(user.user);
+        let device = device_key(&endpoint_id, PinError::NoSuchDevice)?;
         let deleted = self
             .auth
             .store()
-            .delete_device(user.user, &endpoint_id)
+            .delete_device(user.user, &device)
             .await
             .map_err(IntoRpc::into_rpc)?;
         told.tell(ProfileNews::Removed {
             user: user.user,
-            device: Some(endpoint_id.clone()),
+            device: Some(device.to_string()),
             except: None,
         });
         tracing::info!(user = %user.user, endpoint_id, deleted, "device deleted by its user");
@@ -2953,7 +2983,11 @@ impl MeApiServer for AdminApi {
         Ok(self
             .auth
             .store()
-            .rename_passkey(user.user, &id, &name)
+            .rename_passkey(
+                user.user,
+                &spoolframe_protocol::CredentialId::from(id),
+                &name,
+            )
             .await
             .map_err(IntoRpc::into_rpc)?)
     }
@@ -2977,7 +3011,7 @@ impl MeApiServer for AdminApi {
         let (_, user) = self.recently_signed_in(ext).await?;
         self.auth
             .store()
-            .remove_passkey(user.user, &id)
+            .remove_passkey(user.user, &spoolframe_protocol::CredentialId::from(id))
             .await
             .map_err(IntoRpc::into_rpc)?;
         tracing::info!(user = %user.user, "passkey removed by its user");
@@ -3174,7 +3208,7 @@ impl MeApiServer for AdminApi {
             for (scope, picked) in overrides {
                 entries.push(TrackOverrideEntry {
                     title: self.title_of(&scope, until).await,
-                    id: scope,
+                    id: scope.to_string(),
                     audio: picked.audio.map(|a| AudioPick {
                         language: a.language,
                         role: a.role,
@@ -3194,6 +3228,10 @@ impl MeApiServer for AdminApi {
 
     async fn clear_track_override(&self, ext: &Extensions, id: String) -> RpcResult<()> {
         let (_, user) = self.caller(ext).await?;
+        // Text that is no media id has no override kept under it.
+        let Ok(id) = id.parse::<spoolframe_types::MediaId>() else {
+            return Ok(());
+        };
         self.auth
             .store()
             .clear_track_override(Principal::LocalUser(user.user), &id)
@@ -3222,7 +3260,7 @@ impl MeApiServer for AdminApi {
             for (id, blocked_at) in blocks {
                 entries.push(NextUpBlockEntry {
                     title: self.title_of(&id, until).await,
-                    id,
+                    id: id.to_string(),
                     blocked_at,
                 });
             }
@@ -3249,7 +3287,7 @@ impl MeApiServer for AdminApi {
             None => self
                 .auth
                 .store()
-                .unblock_next_up(principal, &id)
+                .unblock_next_up(principal, &show)
                 .await
                 .map_err(internal),
         }
@@ -3294,7 +3332,7 @@ impl MeApiServer for AdminApi {
         let grant = self
             .auth
             .store()
-            .oauth_grant(&id)
+            .oauth_grant(&id.as_str().into())
             .await
             .map_err(internal)?
             .filter(|g| g.user == user.user)
@@ -3403,7 +3441,7 @@ impl AdminApiServer for AdminApi {
             .map_err(internal)?;
         tracing::info!(username = %request.username, "first admin created");
         Ok(LoggedIn {
-            token: token.0,
+            token: token.expose().to_owned(),
             username: normalize_username(&request.username).map_err(IntoRpc::into_rpc)?,
             role: Role::Admin,
             password_change_required: false,
@@ -3458,7 +3496,7 @@ impl AdminApiServer for AdminApi {
                 &passkey.username,
                 NewPasskey {
                     handle: &passkey.handle,
-                    credential_id: &passkey.credential_id,
+                    credential_id: &spoolframe_protocol::CredentialId::from(passkey.credential_id),
                     name,
                     credential: &passkey.credential,
                     rp_id: &passkey.rp_id,
@@ -3478,7 +3516,7 @@ impl AdminApiServer for AdminApi {
             "first admin created, with a passkey and no password"
         );
         Ok(LoggedIn {
-            token: token.0,
+            token: token.expose().to_owned(),
             username: passkey.username,
             role: Role::Admin,
             password_change_required: false,
@@ -3717,9 +3755,10 @@ impl AdminApiServer for AdminApi {
         }
         let user = self.record(&username).await?;
         let told = self.auth.profile_ticket(user.id);
+        let device = device_key(&endpoint_id, PinError::NoSuchDevice)?;
         self.auth
             .store()
-            .set_pin_required(user.id, &endpoint_id, required)
+            .set_pin_required(user.id, &device, required)
             .await
             .map_err(IntoRpc::into_rpc)?;
         // That device relocks, or stops asking, now; their others are as
@@ -3727,7 +3766,7 @@ impl AdminApiServer for AdminApi {
         told.tell(ProfileNews::PinChanged {
             user: user.id,
             required,
-            device: Some(endpoint_id.clone()),
+            device: Some(device.to_string()),
             except: None,
         });
         tracing::info!(%username, endpoint_id, required, "PIN requirement changed by an admin");
@@ -3747,7 +3786,12 @@ impl AdminApiServer for AdminApi {
         let revoked = self
             .auth
             .store()
-            .set_device_trust(user.id, &endpoint_id, trusted, auto_login)
+            .set_device_trust(
+                user.id,
+                &device_key(&endpoint_id, no_device_to_trust(trusted, auto_login))?,
+                trusted,
+                auto_login,
+            )
             .await
             .map_err(IntoRpc::into_rpc)?;
         tracing::info!(
@@ -3770,15 +3814,16 @@ impl AdminApiServer for AdminApi {
         self.recent_admin(ext).await?;
         let user = self.record(&username).await?;
         let told = self.auth.profile_ticket(user.id);
+        let device = device_key(&endpoint_id, PinError::NoSuchDevice)?;
         let deleted = self
             .auth
             .store()
-            .delete_device(user.id, &endpoint_id)
+            .delete_device(user.id, &device)
             .await
             .map_err(IntoRpc::into_rpc)?;
         told.tell(ProfileNews::Removed {
             user: user.id,
-            device: Some(endpoint_id.clone()),
+            device: Some(device.to_string()),
             except: None,
         });
         tracing::info!(%username, endpoint_id, deleted, "device deleted by an admin");
@@ -3838,7 +3883,7 @@ impl AdminApiServer for AdminApi {
         let user = self.record(&username).await?;
         self.auth
             .store()
-            .remove_passkey(user.id, &id)
+            .remove_passkey(user.id, &spoolframe_protocol::CredentialId::from(id))
             .await
             .map_err(IntoRpc::into_rpc)?;
         tracing::info!(%username, "passkey removed by an admin");
@@ -4117,10 +4162,7 @@ impl AdminApiServer for AdminApi {
         // Put off or not, a saved key shows no banner.
         let show = match saved {
             Some(_) => false,
-            None => !store
-                .nudge_put_off(&user.user.to_string())
-                .await
-                .map_err(internal)?,
+            None => !store.nudge_put_off(user.user).await.map_err(internal)?,
         };
         Ok(BackupNudge {
             show,
@@ -4137,7 +4179,7 @@ impl AdminApiServer for AdminApi {
         let user = self.admin(ext).await?;
         self.auth
             .store()
-            .nudge_later(&user.user.to_string())
+            .nudge_later(user.user)
             .await
             .map_err(internal)
     }
@@ -4181,7 +4223,7 @@ impl AdminApiServer for AdminApi {
             .await
             .map_err(internal)?;
         tracing::info!(by = %user.user, "an admin confirmed the recovery phrase is saved");
-        self.audit_web(user.user, "recovery_phrase.saved", &id)
+        self.audit_web(user.user, "recovery_phrase.saved", &id.to_string())
             .await;
         Ok(())
     }
@@ -4579,7 +4621,7 @@ impl AdminApiServer for AdminApi {
         self.recent_admin(ext).await?;
         self.auth
             .store()
-            .revoke_invite(&id)
+            .revoke_invite(&spoolframe_protocol::InviteId::from(id.as_str()))
             .await
             .map_err(IntoRpc::into_rpc)?;
         tracing::info!(%id, "invite revoked");
@@ -4602,7 +4644,7 @@ impl AdminApiServer for AdminApi {
         let grant = self
             .auth
             .store()
-            .oauth_grant(&id)
+            .oauth_grant(&id.as_str().into())
             .await
             .map_err(internal)?
             .ok_or_else(no_such_app)?;
@@ -4644,7 +4686,7 @@ impl AdminApiServer for AdminApi {
                 fingerprint: g.portable.fingerprint(),
                 display_name: g.display_name,
                 granted_at: g.granted_at,
-                invite_id: g.invite_id,
+                invite_id: g.invite_id.map(spoolframe_protocol::InviteId::into_string),
                 live_sessions: g.live_sessions,
             })
             .collect())
@@ -5445,7 +5487,7 @@ impl AdminApiServer for AdminApi {
         let id = catalog::media_id(&id)?;
         self.playback_debug()?
             .subtitle_downloads
-            .remove(&id, &download, &admin_actor(&admin))
+            .remove(&id, &download.as_str().into(), &admin_actor(&admin))
             .await
             .map_err(download_error)
     }
@@ -5453,7 +5495,7 @@ impl AdminApiServer for AdminApi {
     async fn user_subtitle_downloads(&self, ext: &Extensions, username: String) -> RpcResult<bool> {
         self.admin(ext).await?;
         let user = self.record(&username).await?;
-        let principal = crate::principal::Principal::LocalUser(user.id).to_string();
+        let principal = crate::principal::Principal::LocalUser(user.id).into();
         self.auth
             .store()
             .may_download_subtitles(&principal)
@@ -5469,8 +5511,8 @@ impl AdminApiServer for AdminApi {
     ) -> RpcResult<()> {
         let admin = self.admin(ext).await?;
         let user = self.record(&username).await?;
-        let principal = crate::principal::Principal::LocalUser(user.id).to_string();
-        let by = crate::principal::Principal::LocalUser(admin.user).to_string();
+        let principal = crate::principal::Principal::LocalUser(user.id).into();
+        let by = crate::principal::Principal::LocalUser(admin.user);
         self.auth
             .store()
             .set_may_download_subtitles(&principal, allowed, &by)
@@ -5755,7 +5797,7 @@ fn connected_app(g: crate::store::oauth::GrantRecord) -> ConnectedApp {
     ConnectedApp {
         return_host: crate::oauth::return_host(&g.redirect_uri),
         scopes: g.scopes.split_whitespace().map(str::to_owned).collect(),
-        id: g.id,
+        id: g.id.into_string(),
         client_name: g.client_name,
         connected_at: g.created_at,
         last_call_at: g.last_call_at,
@@ -6302,7 +6344,7 @@ mod tests {
             .await
             .unwrap();
         let mut ext = Extensions::new();
-        ext.insert(Bearer(login.token.0.clone()));
+        ext.insert(Bearer(login.token.expose().to_owned()));
         ext.insert(Peer(Some("127.0.0.1".parse().unwrap())));
         (api(auth), ext, login.token.hash(), dir)
     }
@@ -6377,7 +6419,7 @@ mod tests {
             .await
             .unwrap();
         let mut ext = Extensions::new();
-        ext.insert(Bearer(token.0.clone()));
+        ext.insert(Bearer(token.expose().to_owned()));
         ext.insert(Peer(Some("127.0.0.1".parse().unwrap())));
         let (settings, settings_dir) = crate::runtime::tests::settings(Some("")).await;
         let settings = Arc::new(settings);
@@ -6481,7 +6523,7 @@ mod tests {
             .sign_ins()
             .begin(crate::device_sign_in::Waiting {
                 address: None,
-                endpoint: "new-device".into(),
+                endpoint: spoolframe_protocol::EndpointKey::from_bytes([7; 32]),
                 device_name: None,
                 client_name: "test".into(),
                 platform: spoolframe_types::Platform::Linux,
@@ -6516,7 +6558,7 @@ mod tests {
                 "root",
                 NewPasskey {
                     handle: "handle-1",
-                    credential_id: "cred-1",
+                    credential_id: &spoolframe_protocol::CredentialId::from("cred-1"),
                     name: "iPhone",
                     credential: "{}",
                     rp_id: "media.example.org",
@@ -6531,7 +6573,7 @@ mod tests {
             .unwrap();
         let api = api(auth);
         let mut ext = Extensions::new();
-        ext.insert(Bearer(token.0.clone()));
+        ext.insert(Bearer(token.expose().to_owned()));
         ext.insert(Peer(Some("127.0.0.1".parse().unwrap())));
         let first = || PasswordChange {
             current_password: String::new(),
@@ -6567,7 +6609,13 @@ mod tests {
             .with_clock(clock.clone());
         let root = store.add_first_admin("root", "phc").await.unwrap();
         store
-            .add_passkey(root, "cred-1", "iPhone", "{}", "media.example.org")
+            .add_passkey(
+                root,
+                &spoolframe_protocol::CredentialId::from("cred-1"),
+                "iPhone",
+                "{}",
+                "media.example.org",
+            )
             .await
             .unwrap();
         let auth = Auth::new(store.clone());
@@ -6577,7 +6625,7 @@ mod tests {
             .unwrap();
         let api = api(auth);
         let mut ext = Extensions::new();
-        ext.insert(Bearer(token.0.clone()));
+        ext.insert(Bearer(token.expose().to_owned()));
         ext.insert(Peer(Some("127.0.0.1".parse().unwrap())));
         clock.advance(RECENT_SIGN_IN + std::time::Duration::from_secs(1));
         let stale = api.password_remove(&ext).await.unwrap_err();
@@ -6595,7 +6643,13 @@ mod tests {
             .with_clock(crate::clock::Clock::frozen());
         let root = store.add_first_admin("root", "phc").await.unwrap();
         store
-            .add_passkey(root, "cred-1", "iPhone", "{}", "media.example.org")
+            .add_passkey(
+                root,
+                &spoolframe_protocol::CredentialId::from("cred-1"),
+                "iPhone",
+                "{}",
+                "media.example.org",
+            )
             .await
             .unwrap();
         let alice = store
@@ -6603,7 +6657,13 @@ mod tests {
             .await
             .unwrap();
         store
-            .add_passkey(alice, "cred-2", "Pixel", "{}", "media.example.org")
+            .add_passkey(
+                alice,
+                &spoolframe_protocol::CredentialId::from("cred-2"),
+                "Pixel",
+                "{}",
+                "media.example.org",
+            )
             .await
             .unwrap();
         let auth = Auth::new(store.clone());
@@ -6613,7 +6673,7 @@ mod tests {
             .unwrap();
         let api = api(auth);
         let mut ext = Extensions::new();
-        ext.insert(Bearer(token.0.clone()));
+        ext.insert(Bearer(token.expose().to_owned()));
         ext.insert(Peer(Some("127.0.0.1".parse().unwrap())));
         store
             .age_session(&token.hash(), RECENT_SIGN_IN.as_secs() as i64 + 1)
@@ -6650,7 +6710,13 @@ mod tests {
 
         let (_, alice) = api.caller(&ext).await.unwrap();
         store
-            .add_passkey(alice.user, "cred-1", "MacBook", "{}", "media.example.org")
+            .add_passkey(
+                alice.user,
+                &spoolframe_protocol::CredentialId::from("cred-1"),
+                "MacBook",
+                "{}",
+                "media.example.org",
+            )
             .await
             .unwrap();
         store.age_session(&session, half + 1).await;
@@ -6695,7 +6761,7 @@ mod tests {
                 "tv",
                 alice.user,
                 &SessionBinding::Endpoint {
-                    endpoint_id: tv.clone(),
+                    endpoint_id: tv.parse().unwrap(),
                     device_name: Some("TV".into()),
                     platform: spoolframe_types::Platform::Tvos,
                 },

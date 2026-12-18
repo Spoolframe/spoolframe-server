@@ -35,6 +35,7 @@ use std::collections::{HashMap, HashSet};
 use crate::files::NoRandomness;
 use std::time::{Duration, Instant};
 
+use spoolframe_kernel::store::federation::PeerId;
 use spoolframe_protocol::federation::TokenScope;
 use spoolframe_types::MediaId;
 
@@ -139,17 +140,17 @@ pub fn allows(user: &RemoteSessionUser, ask: &RemoteAsk<'_>) -> Option<Reach> {
 /// Whether the session reaches download `id`, of item `media_id`
 /// (P8-07): a download token's reaches its item's, and only its one
 /// download when it names one. A play token's reaches none.
-pub fn reaches_download(user: &RemoteSessionUser, id: &str, media_id: &str) -> bool {
+pub fn reaches_download(user: &RemoteSessionUser, id: &str, media_id: &MediaId) -> bool {
     user.scope == TokenScope::Download
-        && media_id == user.item.to_string()
-        && user.download.as_deref().is_none_or(|one| one == id)
+        && *media_id == user.item
+        && user.download.as_ref().is_none_or(|one| one.as_str() == id)
 }
 
 #[derive(Debug)]
 struct Open {
     user: RemoteSessionUser,
-    /// The endpoint it is bound to, hex.
-    endpoint: String,
+    /// The endpoint it is bound to.
+    endpoint: spoolframe_protocol::EndpointKey,
     until: Instant,
     /// How long each use keeps it.
     lifetime: Duration,
@@ -186,13 +187,13 @@ pub struct RemoteSessions {
 #[derive(Debug, Default)]
 struct Kept {
     by_token: HashMap<String, Open>,
-    by_endpoint: HashMap<String, Vec<String>>,
+    by_endpoint: HashMap<spoolframe_protocol::EndpointKey, Vec<String>>,
 }
 
 impl Kept {
     fn insert(&mut self, hash: String, open: Open) {
         self.by_endpoint
-            .entry(open.endpoint.clone())
+            .entry(open.endpoint)
             .or_default()
             .push(hash.clone());
         self.by_token.insert(hash, open);
@@ -245,14 +246,14 @@ impl RemoteSessions {
     pub fn register(
         &self,
         user: RemoteSessionUser,
-        endpoint: &str,
+        endpoint: &spoolframe_protocol::EndpointKey,
         room: PlayRoom,
     ) -> Result<Option<Pending<'_>>, NoRandomness> {
         let (lifetime, max_age) = match user.scope {
             TokenScope::Download => (DOWNLOAD_IDLE.max(self.lifetime), Some(DOWNLOAD_MAX_AGE)),
             _ => (self.lifetime, None),
         };
-        let token = SessionToken::generate()?;
+        let token = crate::auth::new_session_token()?;
         let now = self.clock.now();
         let mut open = self.open.lock();
         open.retain(|_, o| o.until > now);
@@ -272,7 +273,7 @@ impl RemoteSessions {
             token.hash(),
             Open {
                 user,
-                endpoint: endpoint.to_owned(),
+                endpoint: *endpoint,
                 until: now + lifetime,
                 lifetime,
                 ends: max_age.map(|age| now + age),
@@ -288,8 +289,12 @@ impl RemoteSessions {
 
     /// The user of session `token`, if it is live and bound to `endpoint`:
     /// kept a lifetime more.
-    pub fn who(&self, token: &str, endpoint: &str) -> Option<RemoteSessionUser> {
-        let hash = SessionToken(token.to_owned()).hash();
+    pub fn who(
+        &self,
+        token: &str,
+        endpoint: &spoolframe_protocol::EndpointKey,
+    ) -> Option<RemoteSessionUser> {
+        let hash = SessionToken::from(token.to_owned()).hash();
         let now = self.clock.now();
         let mut open = self.open.lock();
         let found = open.by_token.get_mut(&hash).filter(|o| !o.pending)?;
@@ -297,7 +302,7 @@ impl RemoteSessions {
             open.retain(|_, o| o.until > now);
             return None;
         }
-        if found.endpoint != endpoint {
+        if found.endpoint != *endpoint {
             return None;
         }
         found.touch(now);
@@ -306,19 +311,22 @@ impl RemoteSessions {
 
     /// Whose session `token` is, and the endpoint it is bound to, while it
     /// is live.
-    pub fn owner(&self, token: &str) -> Option<(RemoteSessionUser, String)> {
-        let hash = SessionToken(token.to_owned()).hash();
+    pub fn owner(
+        &self,
+        token: &str,
+    ) -> Option<(RemoteSessionUser, spoolframe_protocol::EndpointKey)> {
+        let hash = SessionToken::from(token.to_owned()).hash();
         let now = self.clock.now();
         self.open
             .lock()
             .by_token
             .get(&hash)
             .filter(|o| o.until > now && !o.pending)
-            .map(|o| (o.user.clone(), o.endpoint.clone()))
+            .map(|o| (o.user.clone(), o.endpoint))
     }
 
     /// Whether `endpoint` (hex) holds a live session.
-    pub fn endpoint_has(&self, endpoint: &str) -> bool {
+    pub fn endpoint_has(&self, endpoint: &spoolframe_protocol::EndpointKey) -> bool {
         let now = self.clock.now();
         let open = self.open.lock();
         open.by_endpoint.get(endpoint).is_some_and(|hashes| {
@@ -333,13 +341,13 @@ impl RemoteSessions {
     /// each once; empty for none: what its connections are counted under
     /// (C8-04), every one of them (D8-02), so a device in two pairs'
     /// sessions never spends one pair's share as the other's.
-    pub fn endpoint_pairs(&self, endpoint: &str) -> Vec<String> {
+    pub fn endpoint_pairs(&self, endpoint: &spoolframe_protocol::EndpointKey) -> Vec<PeerId> {
         let now = self.clock.now();
         let open = self.open.lock();
         let Some(held) = open.by_endpoint.get(endpoint) else {
             return Vec::new();
         };
-        let pairs: std::collections::BTreeSet<&String> = held
+        let pairs: std::collections::BTreeSet<&PeerId> = held
             .iter()
             .filter_map(|h| open.by_token.get(h))
             .filter(|o| o.until > now && !o.pending)
@@ -350,7 +358,7 @@ impl RemoteSessions {
 
     /// End session `token`: whether it was open.
     pub fn end(&self, token: &str) -> bool {
-        let hash = SessionToken(token.to_owned()).hash();
+        let hash = SessionToken::from(token.to_owned()).hash();
         self.open.lock().remove(&hash)
     }
 
@@ -383,7 +391,7 @@ impl RemoteSessions {
 
     /// The pair, item and library of every session, each once: what a
     /// catalog change checks again (F8-04).
-    pub fn places(&self) -> HashSet<(String, MediaId, String)> {
+    pub fn places(&self) -> HashSet<(PeerId, MediaId, spoolframe_types::LibraryId)> {
         self.open
             .lock()
             .by_token
@@ -429,10 +437,10 @@ impl RemoteSessions {
     /// says: how many ended.
     pub fn end_bound_to(
         &self,
-        endpoint: &str,
+        endpoint: &spoolframe_protocol::EndpointKey,
         ended: impl Fn(&RemoteSessionUser) -> bool,
     ) -> usize {
-        self.end_matching(|_, o| o.endpoint != endpoint || !ended(&o.user))
+        self.end_matching(|_, o| o.endpoint != *endpoint || !ended(&o.user))
     }
 }
 
@@ -489,7 +497,7 @@ mod tests {
     /// A session for `user` on `endpoint`, registered and opened.
     fn open(sessions: &RemoteSessions, user: RemoteSessionUser, endpoint: &str) -> SessionToken {
         sessions
-            .register(user.clone(), endpoint, ROOMY)
+            .register(user.clone(), &crate::test_keys::test_key(endpoint), ROOMY)
             .unwrap()
             .unwrap()
             .open(user)
@@ -503,8 +511,8 @@ mod tests {
             ),
             user: uuid::Uuid::from_u128(7),
             display_name: "Bob".into(),
-            peer: peer.into(),
-            library: library.into(),
+            peer: PeerId::from(peer.to_owned()),
+            library: library.parse().unwrap(),
             item: "plex:movie:1".parse().unwrap(),
             scope: TokenScope::Play,
             proxied: false,
@@ -520,15 +528,33 @@ mod tests {
         let clock = Clock::frozen();
         let sessions = RemoteSessions::new(clock.clone(), Duration::from_secs(60));
         let token = open(&sessions, user("p", "plex:1"), "ab");
-        assert!(sessions.who(&token.0, "cd").is_none(), "another device");
+        assert!(
+            sessions
+                .who(token.expose(), &crate::test_keys::test_key("cd"))
+                .is_none(),
+            "another device"
+        );
         clock.advance(Duration::from_secs(50));
-        assert!(sessions.who(&token.0, "ab").is_some());
+        assert!(
+            sessions
+                .who(token.expose(), &crate::test_keys::test_key("ab"))
+                .is_some()
+        );
         clock.advance(Duration::from_secs(50));
-        assert!(sessions.who(&token.0, "ab").is_some(), "kept by its use");
-        assert!(sessions.endpoint_has("ab"));
+        assert!(
+            sessions
+                .who(token.expose(), &crate::test_keys::test_key("ab"))
+                .is_some(),
+            "kept by its use"
+        );
+        assert!(sessions.endpoint_has(&crate::test_keys::test_key("ab")));
         clock.advance(Duration::from_secs(61));
-        assert!(sessions.who(&token.0, "ab").is_none());
-        assert!(!sessions.endpoint_has("ab"));
+        assert!(
+            sessions
+                .who(token.expose(), &crate::test_keys::test_key("ab"))
+                .is_none()
+        );
+        assert!(!sessions.endpoint_has(&crate::test_keys::test_key("ab")));
     }
 
     /// A revoked grant ends its library's sessions alone.
@@ -537,9 +563,9 @@ mod tests {
         let sessions = RemoteSessions::new(Clock::frozen(), Duration::from_secs(60));
         let one = open(&sessions, user("p", "plex:1"), "ab");
         let two = open(&sessions, user("p", "plex:2"), "ab");
-        assert_eq!(sessions.end_where(|u| u.library == "plex:1"), 1);
-        assert!(sessions.owner(&one.0).is_none());
-        assert!(sessions.owner(&two.0).is_some());
+        assert_eq!(sessions.end_where(|u| u.library.to_string() == "plex:1"), 1);
+        assert!(sessions.owner(one.expose()).is_none());
+        assert!(sessions.owner(two.expose()).is_some());
     }
 
     /// A download token's session lives a day past its last use, not a
@@ -559,12 +585,30 @@ mod tests {
         );
         assert_eq!(sessions.count(|u| u.scope == TokenScope::Download), 1);
         clock.advance(Duration::from_secs(61));
-        assert!(sessions.who(&play.0, "ab").is_none(), "a play's minutes");
-        assert!(sessions.who(&download.0, "ab").is_some());
+        assert!(
+            sessions
+                .who(play.expose(), &crate::test_keys::test_key("ab"))
+                .is_none(),
+            "a play's minutes"
+        );
+        assert!(
+            sessions
+                .who(download.expose(), &crate::test_keys::test_key("ab"))
+                .is_some()
+        );
         clock.advance(DOWNLOAD_IDLE - Duration::from_secs(1));
-        assert!(sessions.who(&download.0, "ab").is_some(), "kept by its use");
+        assert!(
+            sessions
+                .who(download.expose(), &crate::test_keys::test_key("ab"))
+                .is_some(),
+            "kept by its use"
+        );
         clock.advance(DOWNLOAD_IDLE);
-        assert!(sessions.who(&download.0, "ab").is_none());
+        assert!(
+            sessions
+                .who(download.expose(), &crate::test_keys::test_key("ab"))
+                .is_none()
+        );
         assert_eq!(sessions.count(|u| u.scope == TokenScope::Download), 0);
     }
 
@@ -587,10 +631,19 @@ mod tests {
         while used + step < DOWNLOAD_MAX_AGE {
             clock.advance(step);
             used += step;
-            assert!(sessions.who(&download.0, "ab").is_some(), "{used:?}");
+            assert!(
+                sessions
+                    .who(download.expose(), &crate::test_keys::test_key("ab"))
+                    .is_some(),
+                "{used:?}"
+            );
         }
         clock.advance(DOWNLOAD_MAX_AGE - used);
-        assert!(sessions.who(&download.0, "ab").is_none());
+        assert!(
+            sessions
+                .who(download.expose(), &crate::test_keys::test_key("ab"))
+                .is_none()
+        );
         assert_eq!(sessions.count(|u| u.scope == TokenScope::Download), 0);
     }
 
@@ -601,11 +654,11 @@ mod tests {
         let sessions = RemoteSessions::new(Clock::frozen(), Duration::from_secs(60));
         let one = open(&sessions, user("p", "plex:1"), "ab");
         let two = open(&sessions, user("p", "plex:1"), "ab");
-        assert!(sessions.end(&one.0));
-        assert!(!sessions.end(&one.0), "ended once");
-        assert!(sessions.owner(&one.0).is_none());
-        assert!(sessions.owner(&two.0).is_some());
-        assert!(sessions.endpoint_has("ab"));
+        assert!(sessions.end(one.expose()));
+        assert!(!sessions.end(one.expose()), "ended once");
+        assert!(sessions.owner(one.expose()).is_none());
+        assert!(sessions.owner(two.expose()).is_some());
+        assert!(sessions.endpoint_has(&crate::test_keys::test_key("ab")));
     }
 
     /// A registered session is counted, and ended as an open one is, but
@@ -615,17 +668,36 @@ mod tests {
     fn a_registered_session_is_counted_and_ended_but_used_by_no_one() {
         let sessions = RemoteSessions::new(Clock::frozen(), Duration::from_secs(60));
         let pending = sessions
-            .register(user("p", "plex:1"), "ab", ROOMY)
+            .register(
+                user("p", "plex:1"),
+                &crate::test_keys::test_key("ab"),
+                ROOMY,
+            )
             .unwrap()
             .unwrap();
         assert_eq!(sessions.count(|_| true), 1);
-        assert!(!sessions.endpoint_has("ab"), "no one's yet");
-        assert_eq!(sessions.end_where(|u| u.peer == "p"), 1);
+        assert!(
+            !sessions.endpoint_has(&crate::test_keys::test_key("ab")),
+            "no one's yet"
+        );
+        assert_eq!(sessions.end_where(|u| u.peer.as_str() == "p"), 1);
         assert!(pending.open(user("p", "plex:1")).is_none());
-        drop(sessions.register(user("p", "plex:1"), "ab", ROOMY).unwrap());
+        drop(
+            sessions
+                .register(
+                    user("p", "plex:1"),
+                    &crate::test_keys::test_key("ab"),
+                    ROOMY,
+                )
+                .unwrap(),
+        );
         assert_eq!(sessions.count(|_| true), 0);
         let token = open(&sessions, user("p", "plex:1"), "ab");
-        assert!(sessions.who(&token.0, "ab").is_some());
+        assert!(
+            sessions
+                .who(token.expose(), &crate::test_keys::test_key("ab"))
+                .is_some()
+        );
     }
 
     /// A key moved on ends the sessions bound to the old one alone.
@@ -635,10 +707,14 @@ mod tests {
         let old = open(&sessions, user("p", "plex:1"), "ab");
         let device = open(&sessions, user("p", "plex:1"), "cd");
         let other = open(&sessions, user("q", "plex:1"), "ab");
-        assert_eq!(sessions.end_bound_to("ab", |u| u.peer == "p"), 1);
-        assert!(sessions.owner(&old.0).is_none());
-        assert!(sessions.owner(&device.0).is_some());
-        assert!(sessions.owner(&other.0).is_some());
+        assert_eq!(
+            sessions.end_bound_to(&crate::test_keys::test_key("ab"), |u| u.peer.as_str()
+                == "p"),
+            1
+        );
+        assert!(sessions.owner(old.expose()).is_none());
+        assert!(sessions.owner(device.expose()).is_some());
+        assert!(sessions.owner(other.expose()).is_some());
     }
 
     /// A pair holds at most its room's play sessions, those registered
@@ -653,13 +729,17 @@ mod tests {
         };
         let register = |peer: &str| {
             sessions
-                .register(user(peer, "plex:1"), "ab", room)
+                .register(
+                    user(peer, "plex:1"),
+                    &crate::test_keys::test_key("ab"),
+                    room,
+                )
                 .unwrap()
                 .map(|pending| pending.open(user(peer, "plex:1")).unwrap())
         };
         let first = register("p").unwrap();
         let pending = sessions
-            .register(user("p", "plex:1"), "ab", room)
+            .register(user("p", "plex:1"), &crate::test_keys::test_key("ab"), room)
             .unwrap()
             .unwrap();
         assert!(register("p").is_none(), "the pair's two, one registered");
@@ -667,11 +747,16 @@ mod tests {
             scope: TokenScope::Download,
             ..user("p", "plex:1")
         };
-        assert!(sessions.register(download, "ab", room).unwrap().is_some());
+        assert!(
+            sessions
+                .register(download, &crate::test_keys::test_key("ab"), room)
+                .unwrap()
+                .is_some()
+        );
         assert!(register("q").is_some(), "another pair's");
         assert!(register("r").is_none(), "the server's three");
         drop(pending);
-        assert!(sessions.end(&first.0));
+        assert!(sessions.end(first.expose()));
         assert!(register("p").is_some());
     }
 
@@ -699,15 +784,28 @@ mod tests {
             clock.advance(step);
             used += step;
             for token in [&idle, &playing, &download] {
-                assert!(sessions.who(&token.0, "ab").is_some(), "{used:?}");
+                assert!(
+                    sessions
+                        .who(token.expose(), &crate::test_keys::test_key("ab"))
+                        .is_some(),
+                    "{used:?}"
+                );
             }
         }
         let young = open(&sessions, user("p", "plex:1"), "ab");
         let plays = playing.hash();
         assert_eq!(sessions.end_unplayed(|hash| hash == plays), 1);
-        assert!(sessions.who(&idle.0, "ab").is_none());
+        assert!(
+            sessions
+                .who(idle.expose(), &crate::test_keys::test_key("ab"))
+                .is_none()
+        );
         for token in [&playing, &download, &young] {
-            assert!(sessions.who(&token.0, "ab").is_some());
+            assert!(
+                sessions
+                    .who(token.expose(), &crate::test_keys::test_key("ab"))
+                    .is_some()
+            );
         }
     }
 }

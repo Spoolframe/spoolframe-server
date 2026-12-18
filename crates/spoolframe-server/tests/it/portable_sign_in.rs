@@ -80,7 +80,7 @@ async fn sign_in_as(
 ) -> Response {
     let nonce = begin(tv).await;
     let proof = key(prover).sign(&device_proof_message(
-        tv.conn.remote_id().as_bytes(),
+        &spoolframe_protocol::EndpointKey::from_bytes(*tv.conn.remote_id().as_bytes()),
         &nonce,
     ));
     tv.call(
@@ -371,7 +371,7 @@ async fn a_credential_that_does_not_hold_is_refused() {
     assert_eq!(sign_in_as(&tv, moved, 11, vec![]).await, REFUSED);
     // A proof over a nonce the server never gave.
     let proof = key(9).sign(&device_proof_message(
-        tv.conn.remote_id().as_bytes(),
+        &spoolframe_protocol::EndpointKey::from_bytes(*tv.conn.remote_id().as_bytes()),
         &[0; 32],
     ));
     begin(&tv).await;
@@ -405,7 +405,7 @@ async fn a_nonce_is_used_once() {
         Request::FinishPortableSignIn(PortableSignIn {
             credential: credential(7, 9),
             proof: key(9).sign(&device_proof_message(
-                tv.conn.remote_id().as_bytes(),
+                &spoolframe_protocol::EndpointKey::from_bytes(*tv.conn.remote_id().as_bytes()),
                 &nonce,
             )),
             states: vec![],

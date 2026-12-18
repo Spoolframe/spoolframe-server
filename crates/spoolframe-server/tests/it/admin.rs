@@ -29,7 +29,7 @@ fn status() -> std::sync::Arc<admin::StatusSource> {
     .with_experimental(spoolframe_server::protocol_info::experimental_on(
         true, false, false,
     ));
-    status.set_endpoint_id(VECTOR.0.to_owned());
+    status.set_endpoint_id(VECTOR.0.parse().unwrap());
     std::sync::Arc::new(status)
 }
 
@@ -790,7 +790,7 @@ async fn sign_in_on_tv(dir: &std::path::Path) -> String {
             "tv-token-hash",
             alice,
             &spoolframe_server::store::sessions::SessionBinding::Endpoint {
-                endpoint_id: tv.clone(),
+                endpoint_id: tv.parse().unwrap(),
                 device_name: Some("Living room TV".into()),
                 platform: spoolframe_admin_api::Platform::Tvos,
             },
@@ -935,7 +935,7 @@ async fn the_user_list_counts_each_user_s_devices_and_live_sessions() {
             "tv-token-hash-2",
             alice_id,
             &spoolframe_server::store::sessions::SessionBinding::Endpoint {
-                endpoint_id: tv,
+                endpoint_id: tv.parse().unwrap(),
                 device_name: Some("Living room TV".into()),
                 platform: spoolframe_admin_api::Platform::Tvos,
             },

@@ -326,7 +326,7 @@ impl Probe {
     ) -> Result<Vec<u8>, Problem> {
         let wire = RpcRequest {
             envelope: RequestEnvelope {
-                session: session.map(|s| SessionId(s.to_owned())),
+                session: session.map(|s| SessionId::from(s.to_owned())),
                 request,
             },
             operation: Some(self.operation()),
@@ -434,8 +434,10 @@ impl Probe {
         Operation {
             // Operation ids are kept per endpoint, and the endpoint is this
             // run's own.
-            id: format!("probe-{n}"),
-            instance: instance.as_ref().map(|i| i.id.clone()).unwrap_or_default(),
+            id: format!("probe-{n}").into(),
+            instance: instance
+                .as_ref()
+                .map_or_else(|| "".into(), |i| i.id.clone()),
             expires_at_ms: instance.map_or(0, |i| i.time_ms) + 60_000,
         }
     }

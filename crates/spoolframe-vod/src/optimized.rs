@@ -60,6 +60,7 @@ use crate::encode::job::{
     relink, remove_file, remove_file_blocking, signal, stopped,
 };
 use crate::encode::track_run::{self, Attempt, TrackInput, TrackRun};
+use crate::store::ids::{OptimizedCopyId, OptimizedTrackId};
 use crate::store::optimized::{CopyRow, CopyState, CopyTarget, NewCopy, Recipe, TrackRow};
 use crate::store::{Store, StoreError};
 use crate::transcode::Transcoding;
@@ -186,10 +187,12 @@ struct State {
     /// may outdate another), or a lease ended. Read and cleared by the
     /// worker.
     changed: bool,
-    /// The copies and tracks being read, and by how many leases.
-    leases: HashMap<String, usize>,
+    /// The copies being read, and by how many leases.
+    copy_leases: HashMap<OptimizedCopyId, usize>,
+    /// The tracks being read, and by how many leases.
+    track_leases: HashMap<OptimizedTrackId, usize>,
     /// Tracks being removed now: none is lent.
-    removing: HashSet<String>,
+    removing: HashSet<OptimizedTrackId>,
     running: Option<Running>,
     /// Each viewer's binge-ahead copy, by user id.
     binges: HashMap<String, Binge>,
@@ -226,16 +229,16 @@ impl Lane {
 /// The tracks waiting, each lane in the order they were asked for.
 #[derive(Debug, Default)]
 struct Queue {
-    lanes: [VecDeque<String>; 3],
+    lanes: [VecDeque<OptimizedTrackId>; 3],
 }
 
 impl Queue {
-    fn of(&mut self, lane: Lane) -> &mut VecDeque<String> {
+    fn of(&mut self, lane: Lane) -> &mut VecDeque<OptimizedTrackId> {
         &mut self.lanes[lane as usize]
     }
 
     /// The lane track `id` waits in, if it does.
-    fn lane_of(&self, id: &str) -> Option<Lane> {
+    fn lane_of(&self, id: &OptimizedTrackId) -> Option<Lane> {
         Lane::ALL
             .into_iter()
             .find(|&lane| self.lanes[lane as usize].iter().any(|q| q == id))
@@ -243,7 +246,7 @@ impl Queue {
 
     /// Track `id` last of `lane`. One waiting in a later lane moves to
     /// this one; one in this lane or an earlier one stays where it is.
-    fn push(&mut self, id: String, lane: Lane) {
+    fn push(&mut self, id: OptimizedTrackId, lane: Lane) {
         match self.lane_of(&id) {
             Some(now) if now <= lane => return,
             Some(now) => self.of(now).retain(|q| *q != id),
@@ -253,22 +256,20 @@ impl Queue {
     }
 
     /// Track `id` first of `lane`.
-    fn push_front(&mut self, id: String, lane: Lane) {
+    fn push_front(&mut self, id: OptimizedTrackId, lane: Lane) {
         self.of(lane).push_front(id);
     }
 
     #[cfg(test)]
-    fn iter(&self) -> impl Iterator<Item = &String> {
+    fn iter(&self) -> impl Iterator<Item = &OptimizedTrackId> {
         self.lanes.iter().flatten()
     }
 
     /// The next to be made, and its lane.
-    fn head(&self) -> Option<(&str, Lane)> {
-        Lane::ALL.into_iter().find_map(|lane| {
-            self.lanes[lane as usize]
-                .front()
-                .map(|id| (id.as_str(), lane))
-        })
+    fn head(&self) -> Option<(&OptimizedTrackId, Lane)> {
+        Lane::ALL
+            .into_iter()
+            .find_map(|lane| self.lanes[lane as usize].front().map(|id| (id, lane)))
     }
 
     fn pop_head(&mut self) {
@@ -277,7 +278,7 @@ impl Queue {
         }
     }
 
-    fn remove(&mut self, id: &str) {
+    fn remove(&mut self, id: &OptimizedTrackId) {
         for lane in &mut self.lanes {
             lane.retain(|q| q != id);
         }
@@ -289,7 +290,7 @@ impl Queue {
 #[derive(Debug, Clone)]
 struct Binge {
     show: String,
-    copy: String,
+    copy: OptimizedCopyId,
     /// Seconds since the Unix epoch, by the store's clock.
     played_at: i64,
 }
@@ -297,7 +298,7 @@ struct Binge {
 /// The track whose ffmpeg runs.
 #[derive(Debug)]
 struct Running {
-    id: String,
+    id: OptimizedTrackId,
     /// Its ffmpeg, which leads its process group; 0 between runs.
     pid: u32,
     duration_ms: Option<u64>,
@@ -338,15 +339,15 @@ pub struct CopyFiles {
 #[derive(Debug)]
 pub struct Lease {
     inner: Arc<Inner>,
-    id: String,
+    id: OptimizedCopyId,
     /// The tracks it holds.
-    tracks: Vec<String>,
+    tracks: Vec<OptimizedTrackId>,
     files: CopyFiles,
 }
 
 impl Lease {
     /// The copy's id.
-    pub fn id(&self) -> &str {
+    pub fn id(&self) -> &OptimizedCopyId {
         &self.id
     }
 
@@ -359,13 +360,9 @@ impl Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         let mut state = self.inner.state.lock();
-        for id in std::iter::once(&self.id).chain(&self.tracks) {
-            match state.leases.get_mut(id) {
-                Some(n) if *n > 1 => *n -= 1,
-                _ => {
-                    state.leases.remove(id);
-                }
-            }
+        release(&mut state.copy_leases, &self.id);
+        for id in &self.tracks {
+            release(&mut state.track_leases, id);
         }
         drop(state);
         // A copy or track no longer read may be one to remove.
@@ -373,16 +370,26 @@ impl Drop for Lease {
     }
 }
 
+/// One lease of `id` fewer in `leases`.
+fn release<K: std::hash::Hash + Eq>(leases: &mut HashMap<K, usize>, id: &K) {
+    match leases.get_mut(id) {
+        Some(n) if *n > 1 => *n -= 1,
+        _ => {
+            leases.remove(id);
+        }
+    }
+}
+
 /// Mark track `id` as being removed, out of the queue: false, and nothing
 /// marked, while it is lent, made or removed already.
-fn claim(state: &mut State, id: &str) -> bool {
-    if state.leases.contains_key(id)
+fn claim(state: &mut State, id: &OptimizedTrackId) -> bool {
+    if state.track_leases.contains_key(id)
         || state.removing.contains(id)
-        || state.running.as_ref().is_some_and(|r| r.id == id)
+        || state.running.as_ref().is_some_and(|r| r.id == *id)
     {
         return false;
     }
-    state.removing.insert(id.to_owned());
+    state.removing.insert(id.clone());
     state.queue.remove(id);
     true
 }
@@ -421,7 +428,7 @@ impl Pool {
         // in it, is adopted; rows alone are not, as `optimized.dir` may
         // have moved since), `making` emptied, each ready track's file
         // looked for, and the strays removed.
-        let ready: Vec<String> = tracks
+        let ready: Vec<OptimizedTrackId> = tracks
             .iter()
             .filter(|t| t.state == CopyState::Ready)
             .map(|t| t.id.clone())
@@ -442,7 +449,7 @@ impl Pool {
                     making_name,
                 )?;
                 #[expect(clippy::disallowed_methods, reason = "inside spawn_blocking")]
-                let (kept, gone): (Vec<String>, Vec<String>) = ready
+                let (kept, gone): (Vec<OptimizedTrackId>, Vec<OptimizedTrackId>) = ready
                     .into_iter()
                     .partition(|id| track_file(&dir, id).exists());
                 let named = kept.iter().map(|id| format!("{id}.mkv")).collect();
@@ -461,7 +468,7 @@ impl Pool {
         }
         for id in &gone {
             tracing::warn!(
-                track = id,
+                track = %id,
                 "a track's file is gone: it is forgotten, with its copies"
             );
             store.delete_optimized_track(id).await?;
@@ -540,7 +547,7 @@ impl Pool {
 
     /// Where track `id`'s file is once made: to describe it before it is
     /// lent, as a lease counts as a use.
-    pub fn track_file(&self, id: &str) -> PathBuf {
+    pub fn track_file(&self, id: &OptimizedTrackId) -> PathBuf {
         track_file(&self.inner.dir, id)
     }
 
@@ -551,7 +558,7 @@ impl Pool {
     }
 
     /// How far copy `id` is; `None` for no such copy.
-    pub async fn progress(&self, id: &str) -> Result<Option<CopyProgress>, StoreError> {
+    pub async fn progress(&self, id: &OptimizedCopyId) -> Result<Option<CopyProgress>, StoreError> {
         let Some(row) = self.inner.store.optimized_copy(id).await? else {
             return Ok(None);
         };
@@ -588,22 +595,23 @@ impl Pool {
     /// Copy `id` to read, if it is made and neither it nor a track of its
     /// is outdated: it and its tracks stay until the lease is dropped.
     /// Counts as a use of each, for eviction.
-    pub async fn lease(&self, id: &str) -> Result<Option<Lease>, StoreError> {
+    pub async fn lease(&self, id: &OptimizedCopyId) -> Result<Option<Lease>, StoreError> {
         let tracks = self.inner.store.optimized_copy_tracks(id).await?;
-        let ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
+        let ids: Vec<OptimizedTrackId> = tracks.iter().map(|t| t.id.clone()).collect();
         {
             let mut state = self.inner.state.lock();
             if ids.iter().any(|t| state.removing.contains(t)) {
                 return Ok(None);
             }
-            for held in std::iter::once(id).chain(ids.iter().map(String::as_str)) {
-                *state.leases.entry(held.to_owned()).or_default() += 1;
+            *state.copy_leases.entry(id.clone()).or_default() += 1;
+            for held in &ids {
+                *state.track_leases.entry(held.clone()).or_default() += 1;
             }
         }
         // Held from here: dropped on any way out, which lets it go.
         let lease = Lease {
             inner: self.inner.clone(),
-            id: id.to_owned(),
+            id: id.clone(),
             files: files_of(&self.inner.dir, &tracks),
             tracks: ids,
         };
@@ -616,7 +624,7 @@ impl Pool {
     /// Delete copy `id`, and its tracks no other copy uses. One being
     /// read goes when its last lease ends, and a track being made once
     /// its ffmpeg is stopped ([`Deleted::Deferred`]).
-    pub async fn delete(&self, id: &str) -> Result<Deleted, StoreError> {
+    pub async fn delete(&self, id: &OptimizedCopyId) -> Result<Deleted, StoreError> {
         self.inner.delete(id).await
     }
 
@@ -638,7 +646,7 @@ impl Pool {
 
     /// The tracks waiting, the next first: for tests.
     #[cfg(test)]
-    fn queued(&self) -> Vec<String> {
+    fn queued(&self) -> Vec<OptimizedTrackId> {
         self.inner.state.lock().queue.iter().cloned().collect()
     }
 
@@ -676,7 +684,7 @@ impl Pool {
                 .await?
                 .is_some_and(|c| c.state == CopyState::Waiting)
         {
-            tracing::info!(copy = old, "a binge-ahead copy is replaced by a newer one");
+            tracing::info!(copy = %old, "a binge-ahead copy is replaced by a newer one");
             self.delete(&old).await?;
         }
         Ok(row)
@@ -711,12 +719,12 @@ impl Drop for Pool {
 }
 
 /// Where track `id`'s file is, once made.
-fn track_file(dir: &Path, id: &str) -> PathBuf {
+fn track_file(dir: &Path, id: &OptimizedTrackId) -> PathBuf {
     dir.join(format!("{id}.mkv"))
 }
 
 /// Where track `id` is written while it is made.
-fn part_file(dir: &Path, id: &str) -> PathBuf {
+fn part_file(dir: &Path, id: &OptimizedTrackId) -> PathBuf {
     dir.join(MAKING_DIR).join(format!("{id}.mkv.part"))
 }
 
@@ -820,7 +828,7 @@ impl Inner {
             (row, new) = self.store.request_optimized_copy(&copy, tracks).await?;
         }
         if let (true, Err(why)) = (new, &recipes) {
-            tracing::warn!(copy = row.id, reason = why, "a copy cannot be made");
+            tracing::warn!(copy = %row.id, reason = why, "a copy cannot be made");
             self.store.optimized_copy_failed(&row.id, why).await?;
             row.state = CopyState::Failed;
             row.failure = Some(why.clone());
@@ -896,7 +904,7 @@ impl Inner {
                         Ok(Tried::Went) => went = true,
                         Ok(Tried::Busy) => self.wait_for_place(&mut stop).await,
                         Err(e) => {
-                            tracing::warn!(track = id, error = %e, "cannot make a track");
+                            tracing::warn!(track = %id, error = %e, "cannot make a track");
                             self.idle(&mut stop, Some(self.retry)).await;
                         }
                     }
@@ -928,7 +936,7 @@ impl Inner {
     /// [`Pool::cancel_unplayed`].
     async fn cancel_unplayed(&self) -> Result<usize, StoreError> {
         let since = self.store.now() - UNPLAYED.as_secs() as i64;
-        let wanted: HashSet<String> = {
+        let wanted: HashSet<OptimizedCopyId> = {
             let mut state = self.state.lock();
             state.binges.retain(|_, b| b.played_at >= since);
             state.binges.values().map(|b| b.copy.clone()).collect()
@@ -940,7 +948,7 @@ impl Inner {
                 continue;
             }
             tracing::info!(
-                copy = copy.id,
+                copy = %copy.id,
                 media = copy.media_path,
                 "a binge-ahead copy nobody is watching towards is dropped"
             );
@@ -967,11 +975,11 @@ impl Inner {
     /// [`Pool::delete`]: a copy read is outdated, to go once its leases
     /// end; else its row goes now. Either way its tracks no other copy
     /// uses are outdated, and those neither read nor made go now.
-    async fn delete(&self, id: &str) -> Result<Deleted, StoreError> {
+    async fn delete(&self, id: &OptimizedCopyId) -> Result<Deleted, StoreError> {
         if self.store.optimized_copy(id).await?.is_none() {
             return Ok(Deleted::NotFound);
         }
-        let leased = self.state.lock().leases.contains_key(id);
+        let leased = self.state.lock().copy_leases.contains_key(id);
         let unshared = self.store.outdate_unshared_optimized_tracks(id).await?;
         if leased {
             self.store.outdate_optimized_copy(id).await?;
@@ -1042,9 +1050,9 @@ impl Inner {
     /// has a place.
     async fn try_make(
         &self,
-        id: &str,
+        id: &OptimizedTrackId,
         lane: Lane,
-        described: &mut Option<(String, Arc<MediaDescriptor>)>,
+        described: &mut Option<(OptimizedTrackId, Arc<MediaDescriptor>)>,
         stop: &mut watch::Receiver<bool>,
     ) -> Result<Tried, StoreError> {
         let row = match self.store.optimized_track(id).await? {
@@ -1191,7 +1199,7 @@ impl Inner {
             .unwrap_or_else(|_| media.to_path_buf());
         let mut attempt = run.first;
         let mut software = run.software;
-        tracing::info!(track = id, recipe = row.recipe.key(), media = %media.display(), load = run.load.as_str(), "making a track");
+        tracing::info!(track = %id, recipe = row.recipe.key(), media = %media.display(), load = run.load.as_str(), "making a track");
         let ended = loop {
             let ended = self
                 .run_ffmpeg(&run.ffmpeg, &attempt, &input, &hold, deleted, stop)
@@ -1228,7 +1236,7 @@ impl Inner {
                         self.store.optimized_track_ready(id, meta.len()).await?;
                         // Made now: the last to be evicted of its kind.
                         self.store.optimized_track_used(id).await?;
-                        tracing::info!(track = id, bytes = meta.len(), "a track is made");
+                        tracing::info!(track = %id, bytes = meta.len(), "a track is made");
                     }
                     Err(e) => {
                         remove_file(part).await;
@@ -1245,12 +1253,12 @@ impl Inner {
                     (None, Ok(status)) => format!("ffmpeg ended: {status}"),
                     (None, Err(e)) => format!("ffmpeg could not be waited for: {e}"),
                 };
-                tracing::warn!(track = id, reason = why, stderr = ?last, "a track failed");
+                tracing::warn!(track = %id, reason = why, stderr = ?last, "a track failed");
                 self.store.optimized_track_failed(id, &why).await?;
             }
             Ended::Spawn(why) => {
                 remove_file(part).await;
-                tracing::warn!(track = id, error = why, "cannot run ffmpeg for a track");
+                tracing::warn!(track = %id, error = why, "cannot run ffmpeg for a track");
                 self.store
                     .optimized_track_failed(id, "ffmpeg could not be run")
                     .await?;
@@ -1262,7 +1270,7 @@ impl Inner {
                 remove_file(part).await;
                 self.store.optimized_track_requeued(id).await?;
                 tracing::info!(
-                    track = id,
+                    track = %id,
                     "live playback took a track's place: it starts over later"
                 );
             }
@@ -1344,15 +1352,15 @@ impl Inner {
 
     /// Track `id`, the head of the queue, cannot be made: off the queue,
     /// and failed for `why`.
-    async fn fail(&self, id: &str, why: &str) -> Result<Tried, StoreError> {
+    async fn fail(&self, id: &OptimizedTrackId, why: &str) -> Result<Tried, StoreError> {
         self.pop(id);
-        tracing::warn!(track = id, reason = why, "a track cannot be made");
+        tracing::warn!(track = %id, reason = why, "a track cannot be made");
         self.store.optimized_track_failed(id, why).await?;
         Ok(Tried::Went)
     }
 
     /// `id` off the head of the queue, if it is there.
-    fn pop(&self, id: &str) {
+    fn pop(&self, id: &OptimizedTrackId) {
         let mut state = self.state.lock();
         if state.queue.head().map(|(head, _)| head) == Some(id) {
             state.queue.pop_head();
@@ -1364,7 +1372,7 @@ impl Inner {
     /// eviction order: never one lent, being made, or pinned.
     async fn sweep(&self) -> Result<(), StoreError> {
         for copy in self.store.outdated_optimized_copies().await? {
-            if !self.state.lock().leases.contains_key(&copy) {
+            if !self.state.lock().copy_leases.contains_key(&copy) {
                 self.store.delete_optimized_copy(&copy).await?;
             }
         }
@@ -1383,7 +1391,7 @@ impl Inner {
                 total = total.saturating_sub(track.size_bytes.unwrap_or(0));
             }
             tracing::info!(
-                track = track.id,
+                track = %track.id,
                 recipe = track.recipe.key(),
                 outdated = track.outdated,
                 bytes = track.size_bytes,
@@ -1425,7 +1433,7 @@ impl Inner {
 
     /// Remove claimed track `id`'s file and row, and the copies made with
     /// it: their ids.
-    async fn discard(&self, id: &str) -> Result<Vec<String>, StoreError> {
+    async fn discard(&self, id: &OptimizedTrackId) -> Result<Vec<OptimizedCopyId>, StoreError> {
         remove_file(&track_file(&self.dir, id)).await;
         let gone = self.store.delete_optimized_track(id).await;
         self.state.lock().removing.remove(id);

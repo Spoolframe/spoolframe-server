@@ -5,17 +5,18 @@ use super::*;
 
 /// Which sessions on one connection need their user's PIN, and which are
 /// unlocked (P2-08). Kept per connection: a new connection starts locked,
-/// whatever an earlier one unlocked. Its keys are session tokens, so its
-/// `Debug` shows only how many of each it holds.
+/// whatever an earlier one unlocked. Its keys are the sessions themselves
+/// (a `SessionId`, never a copy of the token's text), and its `Debug`
+/// shows only how many of each it holds.
 #[derive(Default)]
 pub(super) struct Locks {
     /// Each session looked up on this connection: whether its device asks
     /// for its user's PIN.
-    pub(super) needs_pin: HashMap<String, bool>,
-    unlocked: std::collections::HashSet<String>,
+    pub(super) needs_pin: HashMap<SessionId, bool>,
+    unlocked: std::collections::HashSet<SessionId>,
     /// The explicitly selected foreground profile. Background requests
     /// never change it or invalidate its PIN unlock.
-    pub(super) active: Option<String>,
+    pub(super) active: Option<SessionId>,
     /// How many times the foreground profile was switched from one to
     /// another: an unlock or a PIN switch that began before a switch does
     /// not count after it.
@@ -35,15 +36,15 @@ impl std::fmt::Debug for Locks {
 
 impl Locks {
     pub(super) fn knows(&self, session: &SessionId) -> bool {
-        self.needs_pin.contains_key(&session.0)
+        self.needs_pin.contains_key(session)
     }
 
     pub(super) fn learn(&mut self, session: &SessionId, needs_pin: bool) {
-        self.needs_pin.insert(session.0.clone(), needs_pin);
+        self.needs_pin.insert(session.clone(), needs_pin);
     }
 
     pub(super) fn locked(&self, session: &SessionId) -> bool {
-        self.needs_pin.get(&session.0) == Some(&true) && !self.unlocked.contains(&session.0)
+        self.needs_pin.get(session) == Some(&true) && !self.unlocked.contains(session)
     }
 
     /// Background and foreground requests obey the same PIN check.
@@ -58,24 +59,24 @@ impl Locks {
     /// profile is a new generation: the first one opened on a connection
     /// takes no profile away, so an unlock it beside still counts.
     pub(super) fn activate(&mut self, session: &SessionId) {
-        if self.active.as_deref() != Some(session.0.as_str()) {
+        if self.active.as_ref() != Some(session) {
             if self.active.is_some() {
                 self.generation += 1;
             }
-            self.unlocked.retain(|unlocked| unlocked == &session.0);
-            self.active = Some(session.0.clone());
+            self.unlocked.retain(|unlocked| unlocked == session);
+            self.active = Some(session.clone());
         }
     }
 
     pub(super) fn unlock(&mut self, session: &SessionId) {
-        self.unlocked.insert(session.0.clone());
+        self.unlocked.insert(session.clone());
     }
 
     /// Keep nothing of `session`, which has ended.
     pub(super) fn forget(&mut self, session: &SessionId) {
-        self.needs_pin.remove(&session.0);
-        self.unlocked.remove(&session.0);
-        if self.active.as_deref() == Some(session.0.as_str()) {
+        self.needs_pin.remove(session);
+        self.unlocked.remove(session);
+        if self.active.as_ref() == Some(session) {
             self.active = None;
         }
     }
@@ -91,7 +92,7 @@ mod tests {
     #[test]
     fn a_forgotten_session_leaves_nothing_in_the_locks() {
         let mut locks = Locks::default();
-        let session = SessionId("s".into());
+        let session = SessionId::from("s");
         locks.learn(&session, true);
         locks.activate(&session);
         locks.unlock(&session);
@@ -107,7 +108,7 @@ mod tests {
     #[test]
     fn only_a_switch_from_another_profile_is_a_new_generation() {
         let mut locks = Locks::default();
-        let (alice, bob) = (SessionId("a".into()), SessionId("b".into()));
+        let (alice, bob) = (SessionId::from("a"), SessionId::from("b"));
         locks.activate(&alice);
         assert_eq!(locks.generation, 0);
         locks.activate(&bob);
@@ -119,7 +120,7 @@ mod tests {
     #[test]
     fn the_locks_debug_names_no_session() {
         let mut locks = Locks::default();
-        let session = SessionId("token-0123456789".into());
+        let session = SessionId::from("token-0123456789");
         locks.learn(&session, true);
         locks.activate(&session);
         locks.unlock(&session);

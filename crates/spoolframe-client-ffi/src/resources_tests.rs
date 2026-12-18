@@ -148,7 +148,7 @@ impl PlaybackBackend for Hls {
     fn subtitle_timings(
         &self,
     ) -> Option<(
-        String,
+        spoolframe_protocol::EndpointKey,
         tokio::sync::broadcast::Receiver<spoolframe_client_sdk::SubtitleTimingEvent>,
     )> {
         None
@@ -160,7 +160,7 @@ impl PlaybackBackend for Hls {
 
 fn snapshot() -> sdk::Playback {
     sdk::Playback {
-        handle: PlaybackHandle("test-hls".into()),
+        handle: PlaybackHandle::from("test-hls"),
         plan: PlaybackPlan::Converted {
             delivery: Delivery::Hls,
             container: Container::Mp4,

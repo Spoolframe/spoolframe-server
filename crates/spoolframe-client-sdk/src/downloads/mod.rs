@@ -74,6 +74,7 @@ pub use music::{
 pub use view::{Applied, DownloadAction, DownloadList, DownloadTrack, DownloadTrackSource};
 
 use parking_lot::Mutex;
+use spoolframe_protocol::UserId;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -276,11 +277,11 @@ pub struct LocalDownload {
     /// Its key here: what the other calls take.
     pub key: String,
     /// The server's key.
-    pub server: String,
+    pub server: spoolframe_protocol::EndpointKey,
     /// The user whose session fetches it. A file is shared by the
     /// profiles that downloaded it: [`Downloads::set_profile`] shows each
     /// only theirs.
-    pub user_id: String,
+    pub user_id: UserId,
     pub username: String,
     /// The film or episode, as the server had it when it was downloaded.
     pub item: Item,
@@ -342,8 +343,8 @@ pub enum DownloadEvent {
     /// What `user` watched, played or liked here with no server reached
     /// `server`: these items. Show their state from the server again.
     WatchSynced {
-        server: String,
-        user: String,
+        server: spoolframe_protocol::EndpointKey,
+        user: UserId,
         items: Vec<MediaId>,
     },
 }
@@ -529,7 +530,7 @@ impl Downloads {
         let tracks = tracks.normalized();
         let server = session.server();
         let user = session.user().clone();
-        let key = store::key_of(&server, kind, id, &source, &tracks);
+        let key = store::key_of(&server.to_string(), kind, id, &source, &tracks);
         shared.session_made(session);
         let found = find_blocking(store, &key).await?;
         if let Some(found) = found {
@@ -948,7 +949,7 @@ impl Downloads {
         let shared = self.shared();
         let user_id = shared.acting(&self.find_now(key).await?);
         let m = shared.record_watch(key, &user_id, change).await?;
-        shared.want_sync(&m.server, &user_id);
+        shared.want_sync(&m.server.to_string(), &user_id);
         Ok(shared.view(&m))
     }
 
@@ -974,7 +975,7 @@ impl Downloads {
     /// ([`crate::Session::unlock`]) or not ([`Downloads::unlock_offline`],
     /// [`Downloads::unlock_offline_by_owner`]). Choosing another profile
     /// locks it again; choosing the same one again does not.
-    pub fn set_profile(&self, server: &str, user_id: &str) {
+    pub fn set_profile(&self, server: &spoolframe_protocol::EndpointKey, user_id: &UserId) {
         self.shared().locks.set_active(server, user_id);
     }
 
@@ -1072,24 +1073,24 @@ async fn let_go_claimed(
     let fetcher_holds = m
         .holds
         .iter()
-        .any(|h| h != hold && h.user.as_deref() == Some(m.user_id.as_str()));
+        .any(|h| h != hold && h.user.as_ref() == Some(&m.user_id));
     if !fetcher_holds {
         if m.phase != DownloadPhase::Done
             && let Some(id) = &m.id
         {
-            manager::cancel_if_reachable(client, shared, &m, id).await;
+            manager::cancel_if_reachable(client, shared, &m, id.as_str()).await;
         }
         // Its audio add-ons not here yet too: another user's are
         // prepared anew once theirs is not found.
         for id in addons::unfinished_ids(&m) {
-            manager::cancel_if_reachable(client, shared, &m, &id).await;
+            manager::cancel_if_reachable(client, shared, &m, id.as_str()).await;
         }
     }
     // What is on disk now, not what was read before the server was
     // asked: another profile may have taken it on, or a watch been
     // written, meanwhile. One gone already was removed; one that cannot
     // be read is an error, as its file may still be there.
-    let names = shared.names_on(&m.server);
+    let names = shared.names_on(&m.server.to_string());
     let (on_disk, read, hold) = (store.clone(), m.clone(), hold.clone());
     let released = shared
         .writing(move || on_disk.release_now(&read, &hold, &names))
@@ -1100,7 +1101,7 @@ async fn let_go_claimed(
 
 /// The user acting on `m` with `active` the active profile
 /// ([`Shared::acting`]).
-fn acting_as(active: Option<(String, String)>, m: &Manifest) -> String {
+fn acting_as(active: Option<(spoolframe_protocol::EndpointKey, UserId)>, m: &Manifest) -> UserId {
     match active {
         Some((server, user_id)) if server == m.server => user_id,
         _ => m.user_id.clone(),
@@ -1130,7 +1131,7 @@ pub(crate) struct Shared {
     shown_events: broadcast::Sender<(u64, DownloadEvent)>,
     server_events: broadcast::Sender<ServerChange>,
     /// Each user's session on each server, as last made or found.
-    sessions: Mutex<HashMap<(EndpointId, String), SessionParts>>,
+    sessions: Mutex<HashMap<(EndpointId, UserId), SessionParts>>,
     /// Downloads the manager is to let go of (paused, being removed).
     stopping: Mutex<HashSet<String>>,
     /// Bumped to cut the manager's waits short.
@@ -1146,7 +1147,7 @@ pub(crate) struct Shared {
     /// manifest: by its key, and an audio add-on's by its place too.
     received: Mutex<HashMap<(String, Option<u32>), u64>>,
     /// Servers and users whose offline watch is to be sent.
-    sync_wanted: Mutex<HashSet<(EndpointId, String)>>,
+    sync_wanted: Mutex<HashSet<(EndpointId, UserId)>>,
     /// [`Downloads::set_free_space`].
     free_space: Mutex<Option<u64>>,
     /// [`Downloads::settings`], read as the directory opened.
@@ -1222,8 +1223,8 @@ impl Shared {
             let weak = Arc::downgrade(&dbs);
             store.observe(move |m: &Manifest| {
                 if let Some(dbs) = weak.upgrade() {
-                    let (server, id, kind) = (m.server.clone(), m.item.id().clone(), m.kind);
-                    dbs.post(move |local| local.reindex(&server, &id, kind));
+                    let (server, id, kind) = (m.server, m.item.id().clone(), m.kind);
+                    dbs.post(move |local| local.reindex(&server.to_string(), &id, kind));
                 }
             });
             dbs
@@ -1349,7 +1350,7 @@ impl Shared {
     async fn record_watch(
         &self,
         key: &str,
-        user_id: &str,
+        user_id: &UserId,
         change: WatchChange,
     ) -> Result<Manifest, SdkError> {
         self.update(key, |m| {
@@ -1362,8 +1363,8 @@ impl Shared {
 
     /// `user_id` on `server` has something to send: with a session of
     /// theirs here the manager sends it now, else when one is made.
-    pub(super) fn want_sync(&self, server: &str, user_id: &str) {
-        let Ok(server) = crate::client::parse_id(server) else {
+    pub(super) fn want_sync(&self, server: &str, user_id: &UserId) {
+        let Ok(server) = crate::client::dial_text(server) else {
             return;
         };
         let key = (server, user_id.to_owned());
@@ -1482,9 +1483,9 @@ impl Shared {
             shared.emit(&m).await;
             shared.wake.notify_one();
             if let Some(id) = unused
-                && let Err(e) = manager::cancel(&session, &id).await
+                && let Err(e) = manager::cancel(&session, id.as_str()).await
             {
-                tracing::info!(id, error = %e, "the server was not told a download prepared twice is not wanted");
+                tracing::info!(%id, error = %e, "the server was not told a download prepared twice is not wanted");
             }
             Ok(m)
         })
@@ -1548,14 +1549,14 @@ impl Shared {
     /// The usernames of the users with a session here on `server`, by
     /// id: who a download handed on is named for.
     fn names_on(&self, server: &str) -> HashMap<String, String> {
-        let Ok(server) = crate::client::parse_id(server) else {
+        let Ok(server) = crate::client::dial_text(server) else {
             return HashMap::new();
         };
         self.sessions
             .lock()
             .iter()
             .filter(|((on, _), _)| *on == server)
-            .map(|((_, user_id), parts)| (user_id.clone(), parts.user.username.clone()))
+            .map(|((_, user_id), parts)| (user_id.to_string(), parts.user.username.clone()))
             .collect()
     }
 
@@ -1574,7 +1575,7 @@ impl Shared {
 
     /// The user acting on `m`: the active profile, on its server; else
     /// the one whose session fetches it.
-    fn acting(&self, m: &Manifest) -> String {
+    fn acting(&self, m: &Manifest) -> UserId {
         acting_as(self.locks.active(), m)
     }
 
@@ -1597,7 +1598,7 @@ impl Shared {
     /// `server`'s `user_id` is locked on this device, as [`Shared::shown`]
     /// sees it: with a profile shown, the PIN asked for here and not
     /// given since it was chosen. Nothing is locked with none shown.
-    fn locked_here(&self, server: &str, user_id: &str) -> bool {
+    fn locked_here(&self, server: &spoolframe_protocol::EndpointKey, user_id: &UserId) -> bool {
         self.locks.active().is_some() && self.locks.is_locked(server, user_id)
     }
 
@@ -1614,7 +1615,7 @@ impl Shared {
         let art = store.art_dir(m);
         LocalDownload {
             key: m.key.clone(),
-            server: m.server.clone(),
+            server: m.server,
             user_id: m.user_id.clone(),
             username: m.username.clone(),
             item: m.item.clone(),
@@ -1738,7 +1739,11 @@ async fn on_disk<T: Send + 'static>(
 
 /// What is of `server`'s `user_id` may be shown with `active` shown
 /// ([`lock::Locks::shown`]): none, or theirs and not locked here.
-fn shown_to(active: &Option<(String, String, bool)>, server: &str, user_id: &str) -> bool {
+fn shown_to(
+    active: &Option<(spoolframe_protocol::EndpointKey, UserId, bool)>,
+    server: &spoolframe_protocol::EndpointKey,
+    user_id: &UserId,
+) -> bool {
     match active {
         None => true,
         Some((s, u, locked)) => s == server && u == user_id && !locked,

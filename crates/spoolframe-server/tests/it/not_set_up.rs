@@ -32,7 +32,7 @@ async fn clients_sign_in_and_are_told_the_server_is_not_set_up() {
     )
     .await
     .unwrap();
-    let id = server.server.id().to_string();
+    let id = crate::support::key(server.server.id());
     client
         .add_address(&id, server.server.addr().ip_addrs().copied().collect())
         .unwrap();

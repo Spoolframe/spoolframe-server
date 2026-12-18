@@ -213,8 +213,14 @@ async fn seen_here(store: &Store, username: &str, key: &str, at: i64) {
 }
 
 /// [`seen_here`], of the film with `external_ids` that had `key` then.
-async fn seen_here_as(store: &Store, username: &str, key: &str, at: i64, external_ids: &[String]) {
-    let media_id = format!("plex:movie:{key}");
+async fn seen_here_as(
+    store: &Store,
+    username: &str,
+    key: &str,
+    at: i64,
+    external_ids: &[spoolframe_types::ExternalId],
+) {
+    let media_id: spoolframe_types::MediaId = format!("plex:movie:{key}").parse().unwrap();
     store
         .save_watch_at(
             principal(store, username).await,
@@ -249,7 +255,7 @@ async fn state_here(store: &Store, username: &str, key: &str) -> Option<(bool, O
         .await
         .unwrap()
         .into_iter()
-        .find(|r| r.media_id == format!("plex:movie:{key}"))
+        .find(|r| r.media_id.to_string() == format!("plex:movie:{key}"))
         .map(|r| (r.watched, r.position_ms, r.updated_at))
 }
 
@@ -295,7 +301,7 @@ async fn a_state_is_not_sent_to_another_film_that_has_its_key_now() {
     // Started again: root is the owner.
     let (addr, store) = serve_syncing(dir.as_ref(), &file, reaching(&tv), false).await;
     let root = signed_in(addr, "root", "correct horse").await;
-    let before: [String; 1] = ["plex://movie/before-the-rebuild".into()];
+    let before: [spoolframe_types::ExternalId; 1] = ["plex://movie/before-the-rebuild".into()];
     seen_here_as(&store, "root", "11", 2_000, &before).await;
     seen_here_as(
         &store,
@@ -431,7 +437,7 @@ async fn a_person_s_direction_holds_on_every_library_but_one_left_out() {
     let id = store.user_by_name("alice").await.unwrap().unwrap().id;
     let set = async |way| {
         store
-            .set_plex_sync_direction(Principal::LocalUser(id), "plex", way)
+            .set_plex_sync_direction(Principal::LocalUser(id), &"plex".into(), way)
             .await
             .unwrap();
     };
@@ -512,7 +518,11 @@ async fn a_from_plex_library_never_writes_to_plex_after_the_upgrade() {
     // Once: a choice made since is kept.
     let id = store.user_by_name("alice").await.unwrap().unwrap().id;
     store
-        .set_plex_sync_direction(Principal::LocalUser(id), "plex", SyncDirection::Both)
+        .set_plex_sync_direction(
+            Principal::LocalUser(id),
+            &"plex".into(),
+            SyncDirection::Both,
+        )
         .await
         .unwrap();
     assert!(
@@ -522,7 +532,7 @@ async fn a_from_plex_library_never_writes_to_plex_after_the_upgrade() {
     );
     assert_eq!(
         store
-            .plex_sync_direction(Principal::LocalUser(id), "plex")
+            .plex_sync_direction(Principal::LocalUser(id), &"plex".into())
             .await
             .unwrap(),
         SyncDirection::Both
@@ -1053,7 +1063,11 @@ async fn a_key_found_to_be_another_film_s_stays_so_after_a_restart() {
     let root = signed_in(addr, "root", "correct horse").await;
     let id = store.user_by_name("alice").await.unwrap().unwrap().id;
     store
-        .set_plex_sync_direction(Principal::LocalUser(id), "plex", SyncDirection::ToPlex)
+        .set_plex_sync_direction(
+            Principal::LocalUser(id),
+            &"plex".into(),
+            SyncDirection::ToPlex,
+        )
         .await
         .unwrap();
     let run = root

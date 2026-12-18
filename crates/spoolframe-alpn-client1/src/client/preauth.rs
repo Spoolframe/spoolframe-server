@@ -47,13 +47,14 @@ impl ClientProtocol {
             }
             // A device signed in before platforms were kept gets
             // one now; a failure costs only the label.
-            let endpoint = connection.remote_id().to_string();
+            let endpoint =
+                spoolframe_protocol::EndpointKey::from_bytes(*connection.remote_id().as_bytes());
             let mut profile_events = false;
             if let Some(hello) = state.hello.get() {
                 self.services.connected.hello(
                     connection.stable_id(),
                     ConnectedDevice {
-                        endpoint: endpoint.clone(),
+                        endpoint: endpoint.clone().to_string(),
                         device_name: hello.device_name.clone(),
                         client_name: hello.client_name.clone(),
                         client_version: hello.client_version.clone(),
@@ -222,7 +223,10 @@ impl ClientProtocol {
             }
             Request::ResumeProfile { user_id } => {
                 let stranger = self.stranger(connection, state, hello);
-                let signed = self.session().resume_profile(&stranger, &user_id).await;
+                let signed = self
+                    .session()
+                    .resume_profile(&stranger, user_id.as_str())
+                    .await;
                 self.logged_in(connection, signed).await
             }
             // P7-06: a sign-in a stranger makes, on the same budget.
@@ -459,8 +463,14 @@ impl ClientProtocol {
         session: Option<SessionId>,
     ) -> Result<(SessionId, Who), Error> {
         let session = session.ok_or(Error::Unauthenticated)?;
-        let endpoint = connection.remote_id().to_string();
-        match self.services.auth.endpoint_who(&session.0, &endpoint).await {
+        let endpoint =
+            spoolframe_protocol::EndpointKey::from_bytes(*connection.remote_id().as_bytes());
+        match self
+            .services
+            .auth
+            .endpoint_who(session.expose(), &endpoint)
+            .await
+        {
             Ok(Some(who)) => {
                 if matches!(who, Who::Local(_)) {
                     state.peer.note_local();
@@ -516,10 +526,11 @@ impl ClientProtocol {
         }
         let asked = Asked::of(frame);
         let owner = match &asked.session {
-            Some(session) => auth.session_owner(&session.0).await.ok().flatten(),
+            Some(session) => auth.session_owner(session.expose()).await.ok().flatten(),
             None => None,
         };
-        let endpoint = connection.remote_id().to_string();
+        let endpoint =
+            spoolframe_protocol::EndpointKey::from_bytes(*connection.remote_id().as_bytes());
         let (kind, reason) = match kind {
             Kind::Unauthenticated => match (&asked.session, &owner) {
                 (None, _) if asked.resume => (kind, "device not trusted for that user"),
@@ -590,7 +601,9 @@ impl ClientProtocol {
         };
         let device = match self
             .store()
-            .device_name(&connection.remote_id().to_string())
+            .device_name(&spoolframe_protocol::EndpointKey::from_bytes(
+                *connection.remote_id().as_bytes(),
+            ))
             .await
         {
             Ok(device) => device.map(|name| refusals::bounded(&name)),
@@ -643,10 +656,10 @@ impl ClientProtocol {
         if signed.guest {
             self.guest_signed_in(connection);
         } else {
-            self.signed_in(connection, &signed.token.0).await;
+            self.signed_in(connection, signed.token.expose()).await;
         }
         Ok(Reply::LoggedIn {
-            session: SessionId(signed.token.0),
+            session: SessionId::from(signed.token.expose()),
             remembered: signed.remembered,
             password_change_required: signed.password_change_required,
             already_granted: signed.already_granted,
@@ -689,11 +702,9 @@ impl ClientProtocol {
     /// raised are told the server's addresses.
     pub(super) fn remote_signed_in(&self, connection: &Connection) {
         let endpoint = connection.remote_id();
-        let pairs = self
-            .services
-            .auth
-            .remote_sessions()
-            .endpoint_pairs(&endpoint.to_string());
+        let pairs = self.services.auth.remote_sessions().endpoint_pairs(
+            &spoolframe_protocol::EndpointKey::from_bytes(*endpoint.as_bytes()),
+        );
         for id in self.connections.remote_signed_in(&endpoint, &pairs) {
             self.addresses.tell_stable(id);
         }

@@ -29,6 +29,8 @@
 //! without its media. Tombstones are never listed, and one a crash left
 //! is deleted at start.
 
+use spoolframe_protocol::EndpointKey;
+use spoolframe_protocol::UserId;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -116,12 +118,12 @@ pub(crate) struct Hold {
     /// for the device's own, the cache of what was kept from listening,
     /// which every profile may play.
     #[serde(default)]
-    pub user: Option<String>,
+    pub user: Option<UserId>,
 }
 
 impl Hold {
     /// `user_id`'s download of the item itself.
-    pub fn download(user_id: &str) -> Self {
+    pub fn download(user_id: &UserId) -> Self {
         Self {
             by: "download".into(),
             id: None,
@@ -139,8 +141,8 @@ impl Hold {
     }
 
     /// Held for `user_id`, or for the device (every profile).
-    pub fn is_for(&self, user_id: &str) -> bool {
-        self.user.as_deref().is_none_or(|u| u == user_id)
+    pub fn is_for(&self, user_id: &UserId) -> bool {
+        self.user.as_ref().is_none_or(|u| u == user_id)
     }
 
     pub fn is_listening(&self) -> bool {
@@ -167,8 +169,8 @@ pub(crate) struct Manifest {
     /// What keeps it; it goes when none is left.
     pub holds: Vec<Hold>,
     /// The server's key.
-    pub server: String,
-    pub user_id: String,
+    pub server: EndpointKey,
+    pub user_id: UserId,
     pub username: String,
     pub item: Item,
     /// An episode's show and season, as the server had them.
@@ -185,7 +187,7 @@ pub(crate) struct Manifest {
     pub chosen: DownloadTracks,
     /// The server's id for the download; `None` until prepared, and once
     /// the server no longer knows it.
-    pub id: Option<String>,
+    pub id: Option<spoolframe_protocol::DownloadId>,
     pub file: Option<DownloadFile>,
     pub size: Option<u64>,
     /// About how large the file will be, as the server said when it was
@@ -198,7 +200,7 @@ pub(crate) struct Manifest {
     pub phase: DownloadPhase,
     /// Each user's watch state of it, by user id.
     #[serde(default)]
-    pub watches: BTreeMap<String, LocalWatch>,
+    pub watches: BTreeMap<UserId, LocalWatch>,
     /// The one watch state of the older per-user layout, of `user_id`:
     /// read into `watches`.
     #[serde(default, skip_serializing)]
@@ -235,7 +237,7 @@ pub(crate) struct Manifest {
 /// holds it and another user does: `None` while its fetcher holds it, or
 /// with no user's hold left. A finished one too: its audio add-ons are
 /// fetched as its fetcher, now or when added later.
-pub(super) fn next_fetcher(m: &Manifest) -> Option<String> {
+pub(super) fn next_fetcher(m: &Manifest) -> Option<UserId> {
     if m.holds.is_empty() || m.held_by(&m.user_id) {
         return None;
     }
@@ -248,7 +250,7 @@ pub(super) fn next_fetcher(m: &Manifest) -> Option<String> {
 /// anew as `next`; one paused or failed stays so until it is resumed or
 /// retried, and one finished stays finished. With no name known for
 /// `next` here, none is shown rather than the departed fetcher's.
-fn hand_on(m: &mut Manifest, next: String, name: Option<String>) {
+fn hand_on(m: &mut Manifest, next: UserId, name: Option<String>) {
     use super::{AddonKind, AddonState};
     use spoolframe_protocol::downloads::DownloadState;
     m.user_id = next;
@@ -310,27 +312,25 @@ impl Manifest {
     }
 
     /// Held by `user_id`, or for every profile (kept from listening).
-    pub fn is_for(&self, user_id: &str) -> bool {
+    pub fn is_for(&self, user_id: &UserId) -> bool {
         self.holds.iter().any(|h| h.is_for(user_id))
     }
 
     /// Held by `user_id` themselves: a download of theirs.
-    pub fn held_by(&self, user_id: &str) -> bool {
-        self.holds
-            .iter()
-            .any(|h| h.user.as_deref() == Some(user_id))
+    pub fn held_by(&self, user_id: &UserId) -> bool {
+        self.holds.iter().any(|h| h.user.as_ref() == Some(user_id))
     }
 
     /// `user_id`'s watch state of it: none yet for a user who has not
     /// watched it here, or downloaded it (`item` is as another user saw
     /// it).
-    pub fn watch_of(&self, user_id: &str) -> LocalWatch {
+    pub fn watch_of(&self, user_id: &UserId) -> LocalWatch {
         self.watches.get(user_id).cloned().unwrap_or_default()
     }
 
     /// `user_id`'s watch state, to change.
-    pub fn watch_mut(&mut self, user_id: &str) -> &mut LocalWatch {
-        self.watches.entry(user_id.to_owned()).or_default()
+    pub fn watch_mut(&mut self, user_id: &UserId) -> &mut LocalWatch {
+        self.watches.entry(user_id.clone()).or_default()
     }
 
     /// A manifest of the older per-user layout: its one watch state is its
@@ -642,11 +642,17 @@ impl Store {
         };
         let id = m.item.id().clone();
         // 0.14.0's key of a track kept from listening.
-        let kept = m.key == key_hash(&["listening:1", &m.server, &m.user_id, &id.to_string()]);
+        let kept = m.key
+            == key_hash(&[
+                "listening:1",
+                &m.server.to_string(),
+                m.user_id.as_str(),
+                &id.to_string(),
+            ]);
         m.key = if kept {
-            kept_key(&m.server, &id)
+            kept_key(&m.server.to_string(), &id)
         } else {
-            key_of(&m.server, m.kind, &id, &m.source, &m.chosen)
+            key_of(&m.server.to_string(), m.kind, &id, &m.source, &m.chosen)
         };
         let to = self.dir(&m);
         // Each step leaves a state the next start migrates on from: the
@@ -695,8 +701,10 @@ impl Store {
     }
 
     /// Where `server`'s downloads for `user_id` are.
-    pub fn user_dir(&self, server: &str, user_id: &str) -> PathBuf {
-        self.root.join(dir_name(server)).join(dir_name(user_id))
+    pub fn user_dir(&self, server: &str, user_id: &UserId) -> PathBuf {
+        self.root
+            .join(dir_name(server))
+            .join(dir_name(user_id.as_str()))
     }
 
     /// Where `server`'s files are.
@@ -706,7 +714,9 @@ impl Store {
 
     /// Where download `m` is.
     pub fn dir(&self, m: &Manifest) -> PathBuf {
-        self.files_dir(&m.server).join(m.kind.dir()).join(&m.key)
+        self.files_dir(&m.server.to_string())
+            .join(m.kind.dir())
+            .join(&m.key)
     }
 
     pub fn part(&self, m: &Manifest) -> PathBuf {
@@ -742,7 +752,10 @@ impl Store {
         clippy::disallowed_methods,
         reason = "called only inside spawn_blocking (Shared::commit_new, through writing)"
     )]
-    pub fn commit_new(&self, m: Manifest) -> std::io::Result<(Manifest, Option<String>)> {
+    pub fn commit_new(
+        &self,
+        m: Manifest,
+    ) -> std::io::Result<(Manifest, Option<spoolframe_protocol::DownloadId>)> {
         let path = self.dir(&m).join(MANIFEST);
         // Each try fails only on another writer's change meanwhile.
         for _ in 0..16 {
@@ -953,8 +966,8 @@ impl Store {
     pub fn manifest(
         kind: EntryKind,
         key: String,
-        server: String,
-        user_id: String,
+        server: EndpointKey,
+        user_id: UserId,
         username: String,
         item: Item,
         tracks: MediaTracks,
@@ -1095,7 +1108,7 @@ impl Store {
         // still: one of them fetches what is left, from the start of
         // their own preparation (the server's download is per user).
         if let Some(next) = next_fetcher(m) {
-            let name = names.get(&next).cloned();
+            let name = names.get(next.as_str()).cloned();
             hand_on(m, next, name);
         }
         if m.holds.is_empty() {
@@ -1120,9 +1133,9 @@ impl Store {
             {
                 // A queue that cannot be read stops the removal: written
                 // over, it would be lost.
-                let mut carried = self.carried(&m.server, user_id)?;
+                let mut carried = self.carried(&m.server.to_string(), user_id)?;
                 carry(&mut carried, entry);
-                self.set_carried(&m.server, user_id, &carried)?;
+                self.set_carried(&m.server.to_string(), user_id, &carried)?;
             }
         }
         // Out of sight in one step, then deleted: `remove_dir_all` alone
@@ -1149,7 +1162,7 @@ impl Store {
     /// with no file. One that cannot be decoded is set aside
     /// ([`read_json_to_change`]); one that cannot be read is an error, so
     /// that a change is not made on an empty queue and written over it.
-    pub fn carried(&self, server: &str, user_id: &str) -> std::io::Result<Vec<OfflineWatch>> {
+    pub fn carried(&self, server: &str, user_id: &UserId) -> std::io::Result<Vec<OfflineWatch>> {
         read_json_to_change(&self.user_dir(server, user_id).join(CARRIED))
     }
 
@@ -1160,7 +1173,7 @@ impl Store {
     pub fn set_carried(
         &self,
         server: &str,
-        user_id: &str,
+        user_id: &UserId,
         entries: &[OfflineWatch],
     ) -> std::io::Result<()> {
         let path = self.user_dir(server, user_id).join(CARRIED);
@@ -1179,12 +1192,12 @@ impl Store {
         clippy::disallowed_methods,
         reason = "inside spawn_blocking (manager::run, refresh_all), or a sync call of the app's (needs_refresh, refresh_hint)"
     )]
-    pub fn carried_users(&self) -> Vec<(String, String)> {
+    pub fn carried_users(&self) -> Vec<(EndpointKey, UserId)> {
         let mut users = Vec::new();
         for m in self.scan() {
             for (user_id, watch) in &m.watches {
                 if watch.pending {
-                    users.push((m.server.clone(), user_id.clone()));
+                    users.push((m.server, user_id.clone()));
                 }
             }
         }
@@ -1201,9 +1214,12 @@ impl Store {
                         server.file_name().and_then(|n| n.to_str()),
                         user.file_name().and_then(|n| n.to_str()),
                     )
-                    && let (Some(s), Some(u)) = (undo_dir_name(s), undo_dir_name(u))
+                    && let (Some(s), Some(u)) = (
+                        undo_dir_name(s).and_then(|s| s.parse::<EndpointKey>().ok()),
+                        undo_dir_name(u),
+                    )
                 {
-                    users.push((s, u));
+                    users.push((s, UserId::from(u)));
                 }
             }
         }
@@ -1213,12 +1229,12 @@ impl Store {
     }
 
     /// What `server`'s `user_id`'s music downloads follow.
-    pub fn music_path(&self, server: &str, user_id: &str) -> PathBuf {
+    pub fn music_path(&self, server: &str, user_id: &UserId) -> PathBuf {
         self.user_dir(server, user_id).join(MUSIC)
     }
 
     /// `server`'s `user_id`'s plays and likes not sent yet.
-    pub fn offline_plays_path(&self, server: &str, user_id: &str) -> PathBuf {
+    pub fn offline_plays_path(&self, server: &str, user_id: &UserId) -> PathBuf {
         self.user_dir(server, user_id).join(OFFLINE_PLAYS)
     }
 
@@ -1280,7 +1296,7 @@ impl Store {
         clippy::disallowed_methods,
         reason = "on a blocking thread: inside spawn_blocking (the downloads' on_disk and writing), on the offline-db thread, or a sync call of the app's (Downloads::list and the like)"
     )]
-    pub fn users_with(&self, name: &str) -> Vec<(String, String)> {
+    pub fn users_with(&self, name: &str) -> Vec<(EndpointKey, UserId)> {
         let mut users = Vec::new();
         for server in read_dir(&self.root) {
             for user in user_dirs(&server) {
@@ -1289,9 +1305,12 @@ impl Store {
                         server.file_name().and_then(|n| n.to_str()),
                         user.file_name().and_then(|n| n.to_str()),
                     )
-                    && let (Some(s), Some(u)) = (undo_dir_name(s), undo_dir_name(u))
+                    && let (Some(s), Some(u)) = (
+                        undo_dir_name(s).and_then(|s| s.parse::<EndpointKey>().ok()),
+                        undo_dir_name(u),
+                    )
                 {
-                    users.push((s, u));
+                    users.push((s, UserId::from(u)));
                 }
             }
         }
@@ -1625,7 +1644,9 @@ fn fits(m: &mut Manifest, path: &Path) -> bool {
     else {
         return false;
     };
-    if name(kind) != Some(m.kind.dir()) || name(server) != Some(dir_name(&m.server).as_str()) {
+    if name(kind) != Some(m.kind.dir())
+        || name(server) != Some(dir_name(&m.server.to_string()).as_str())
+    {
         return false;
     }
     if m.key != key {
@@ -1678,6 +1699,10 @@ fn sha256_of(path: &Path) -> std::io::Result<String> {
     reason = "test code: fixtures are made and checked with blocking calls"
 )]
 pub(crate) mod tests {
+    /// The server the downloads here are of, as its key's text.
+    pub(crate) fn sk() -> String {
+        crate::test_fixtures::key_of("server-key").to_string()
+    }
     use super::*;
     use spoolframe_types::{MediaKind, Movie, Namespace, PlaybackState};
 
@@ -1701,7 +1726,7 @@ pub(crate) mod tests {
         Store::manifest(
             EntryKind::Film,
             key.into(),
-            "server-key".into(),
+            crate::test_fixtures::key_of("server-key"),
             "local:0f3a".into(),
             "alice".into(),
             movie(),
@@ -1743,7 +1768,7 @@ pub(crate) mod tests {
 
     /// The entries of `store`'s film directory, by name.
     fn film_dir_names(store: &Store) -> Vec<String> {
-        let films = store.files_dir("server-key").join(EntryKind::Film.dir());
+        let films = store.files_dir(sk().as_str()).join(EntryKind::Film.dir());
         let mut names: Vec<String> = std::fs::read_dir(films)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -1772,7 +1797,7 @@ pub(crate) mod tests {
         let left = film_dir_names(&store);
         for name in &left {
             let path = store
-                .files_dir("server-key")
+                .files_dir(sk().as_str())
                 .join(EntryKind::Film.dir())
                 .join(name);
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1942,14 +1967,17 @@ pub(crate) mod tests {
             store.dir(&m),
             store
                 .root()
-                .join("server-key")
+                .join(sk().as_str())
                 .join("%files")
                 .join("film")
                 .join("ab12")
         );
         assert_eq!(
-            store.user_dir("server-key", "local:0f3a"),
-            store.root().join("server-key").join("local%3A0f3a")
+            store.user_dir(
+                sk().as_str(),
+                &spoolframe_protocol::UserId::from("local:0f3a")
+            ),
+            store.root().join(sk().as_str()).join("local%3A0f3a")
         );
         assert_ne!(dir_name("%files"), FILES);
         assert_eq!(undo_dir_name("local%3A0f3a").as_deref(), Some("local:0f3a"));
@@ -1974,7 +2002,7 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(store.scan(), vec![m.clone()]);
         // A directory with no manifest is a download that never started.
-        std::fs::create_dir_all(store.files_dir("server-key").join("film").join("cd34")).unwrap();
+        std::fs::create_dir_all(store.files_dir(sk().as_str()).join("film").join("cd34")).unwrap();
         assert_eq!(store.scan(), vec![m]);
     }
 
@@ -2053,11 +2081,20 @@ pub(crate) mod tests {
         let mut m = manifest("ab12", 1);
         m.add_hold(&album);
         m.add_hold(&album);
-        assert_eq!(m.holds, [Hold::download("local:0f3a"), album.clone()]);
+        assert_eq!(
+            m.holds,
+            [
+                Hold::download(&spoolframe_protocol::UserId::from("local:0f3a")),
+                album.clone()
+            ]
+        );
         store.write(&m).unwrap();
         assert!(
             !store
-                .release(&mut m, &Hold::download("local:0f3a"))
+                .release(
+                    &mut m,
+                    &Hold::download(&spoolframe_protocol::UserId::from("local:0f3a"))
+                )
                 .unwrap()
         );
         assert_eq!(
@@ -2077,10 +2114,10 @@ pub(crate) mod tests {
         let mut m = manifest("ab12", 1);
         m.kind = EntryKind::Track;
         store.write(&m).unwrap();
-        assert_eq!(store.find_track("server-key", "ab12"), store.find("ab12"));
+        assert_eq!(store.find_track(sk().as_str(), "ab12"), store.find("ab12"));
         assert!(store.find("ab12").is_some());
         assert_eq!(store.find_track("other", "ab12"), None);
-        assert_eq!(store.find_track("server-key", "../ab12"), None);
+        assert_eq!(store.find_track(sk().as_str(), "../ab12"), None);
     }
 
     /// The user fetching a file lets go of it while another still holds
@@ -2091,11 +2128,16 @@ pub(crate) mod tests {
         let mut m = manifest("ab12", 1);
         m.id = Some("alice's download".into());
         m.phase = DownloadPhase::Transferring;
-        m.add_hold(&Hold::download("local:bob"));
+        m.add_hold(&Hold::download(&spoolframe_protocol::UserId::from(
+            "local:bob",
+        )));
         store.write(&m).unwrap();
         assert!(
             !store
-                .release(&mut m, &Hold::download("local:0f3a"))
+                .release(
+                    &mut m,
+                    &Hold::download(&spoolframe_protocol::UserId::from("local:0f3a"))
+                )
                 .unwrap()
         );
         let m = store.find("ab12").unwrap();
@@ -2111,11 +2153,16 @@ pub(crate) mod tests {
         let store = store("handoff-done");
         let mut m = manifest("ab12", 1);
         m.phase = DownloadPhase::Done;
-        m.add_hold(&Hold::download("local:bob"));
+        m.add_hold(&Hold::download(&spoolframe_protocol::UserId::from(
+            "local:bob",
+        )));
         store.write(&m).unwrap();
         assert!(
             !store
-                .release(&mut m, &Hold::download("local:0f3a"))
+                .release(
+                    &mut m,
+                    &Hold::download(&spoolframe_protocol::UserId::from("local:0f3a"))
+                )
                 .unwrap()
         );
         let m = store.find("ab12").unwrap();
@@ -2130,11 +2177,11 @@ pub(crate) mod tests {
     #[test]
     fn a_file_is_each_holder_s_and_a_kept_one_everyone_s() {
         let mut m = manifest("ab12", 1);
-        assert!(m.is_for("local:0f3a"));
-        assert!(!m.is_for("local:bob"));
+        assert!(m.is_for(&spoolframe_protocol::UserId::from("local:0f3a")));
+        assert!(!m.is_for(&spoolframe_protocol::UserId::from("local:bob")));
         m.add_hold(&Hold::listening());
-        assert!(m.is_for("local:bob"));
-        assert!(!m.held_by("local:bob"));
+        assert!(m.is_for(&spoolframe_protocol::UserId::from("local:bob")));
+        assert!(!m.held_by(&spoolframe_protocol::UserId::from("local:bob")));
     }
 
     /// 0.14.0's layout: each user's files under their directory. Moved
@@ -2145,7 +2192,10 @@ pub(crate) mod tests {
     fn the_per_user_layout_of_0_14_0_is_moved_and_merged() {
         let store = store("migrate");
         let old = |user: &str, kind: &str, key: &str| {
-            store.user_dir("server-key", user).join(kind).join(key)
+            store
+                .user_dir(sk().as_str(), &spoolframe_protocol::UserId::from(user))
+                .join(kind)
+                .join(key)
         };
         let write_old = |user: &str, m: serde_json::Value, done: bool| {
             let dir = old(
@@ -2182,19 +2232,27 @@ pub(crate) mod tests {
         write_old("local:0f3a", v1("local:0f3a", "aaaa", 10, true), true);
         write_old("local:bob", v1("local:bob", "bbbb", 20, false), false);
         let track = MediaId::new(Namespace::Plex, MediaKind::Track, "32").unwrap();
-        let old_kept = key_hash(&["listening:1", "server-key", "local:bob", &track.to_string()]);
+        let old_kept = key_hash(&[
+            "listening:1",
+            sk().as_str(),
+            "local:bob",
+            &track.to_string(),
+        ]);
         let mut kept = v1("local:bob", &old_kept, 0, true);
         kept["kind"] = "track".into();
         kept["item"]["id"] = serde_json::to_value(&track).unwrap();
         kept["holds"] = serde_json::json!([{"by": "listening", "id": null}]);
         write_old("local:bob", kept, true);
-        let music = store.music_path("server-key", "local:bob");
+        let music = store.music_path(
+            sk().as_str(),
+            &spoolframe_protocol::UserId::from("local:bob"),
+        );
         std::fs::write(&music, "{}").unwrap();
 
         store.migrate();
 
         let key = key_of(
-            "server-key",
+            sk().as_str(),
             EntryKind::Film,
             &id(),
             &DownloadSource::Original,
@@ -2211,14 +2269,19 @@ pub(crate) mod tests {
         assert_eq!(film.version, VERSION);
         assert_eq!(
             film.holds,
-            [Hold::download("local:0f3a"), Hold::download("local:bob")]
+            [
+                Hold::download(&spoolframe_protocol::UserId::from("local:0f3a")),
+                Hold::download(&spoolframe_protocol::UserId::from("local:bob"))
+            ]
         );
         assert_eq!(
-            film.watch_of("local:0f3a").position,
+            film.watch_of(&spoolframe_protocol::UserId::from("local:0f3a"))
+                .position,
             Some(std::time::Duration::from_millis(10))
         );
         assert_eq!(
-            film.watch_of("local:bob").position,
+            film.watch_of(&spoolframe_protocol::UserId::from("local:bob"))
+                .position,
             Some(std::time::Duration::from_millis(20))
         );
         // The finished one stayed, with its file.
@@ -2228,20 +2291,26 @@ pub(crate) mod tests {
             "local:0f3a"
         );
         let moved = store
-            .find_track("server-key", &kept_key("server-key", &track))
+            .find_track(sk().as_str(), &kept_key(sk().as_str(), &track))
             .expect("the kept track moved");
         assert!(moved.cached_only());
-        assert!(moved.is_for("local:0f3a"));
+        assert!(moved.is_for(&spoolframe_protocol::UserId::from("local:0f3a")));
         assert!(!old("local:0f3a", "film", "aaaa").exists());
         assert!(
             !store
-                .user_dir("server-key", "local:bob")
+                .user_dir(
+                    sk().as_str(),
+                    &spoolframe_protocol::UserId::from("local:bob")
+                )
                 .join("film")
                 .exists()
         );
         assert!(
             !store
-                .user_dir("server-key", "local:bob")
+                .user_dir(
+                    sk().as_str(),
+                    &spoolframe_protocol::UserId::from("local:bob")
+                )
                 .join("track")
                 .exists()
         );
@@ -2328,7 +2397,7 @@ pub(crate) mod tests {
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         json["version"] = (VERSION + 1).into();
         std::fs::write(&path, json.to_string()).unwrap();
-        let photo = store.files_dir("server-key").join("photo").join("cd34");
+        let photo = store.files_dir(sk().as_str()).join("photo").join("cd34");
         std::fs::create_dir_all(&photo).unwrap();
         std::fs::write(
             photo.join(MANIFEST),
@@ -2359,7 +2428,7 @@ pub(crate) mod tests {
     fn a_deleted_download_s_unsent_watch_is_kept_for_the_next_sync() {
         let store = store("carried");
         let mut m = manifest("ab12", 1);
-        *m.watch_mut("local:0f3a") = LocalWatch {
+        *m.watch_mut(&spoolframe_protocol::UserId::from("local:0f3a")) = LocalWatch {
             position: Some(std::time::Duration::from_millis(90_000)),
             watched: None,
             at: spoolframe_types::serde_time::unix_seconds::from_wire(1_700_000_000),
@@ -2369,14 +2438,34 @@ pub(crate) mod tests {
         store.remove(&m).unwrap();
         assert!(store.scan().is_empty());
         // On one line, as builds before wrote it.
-        let written =
-            std::fs::read(store.user_dir("server-key", "local:0f3a").join(CARRIED)).unwrap();
+        let written = std::fs::read(
+            store
+                .user_dir(
+                    sk().as_str(),
+                    &spoolframe_protocol::UserId::from("local:0f3a"),
+                )
+                .join(CARRIED),
+        )
+        .unwrap();
         assert_eq!(
             written,
-            serde_json::to_vec(&store.carried("server-key", "local:0f3a").unwrap()).unwrap()
+            serde_json::to_vec(
+                &store
+                    .carried(
+                        sk().as_str(),
+                        &spoolframe_protocol::UserId::from("local:0f3a")
+                    )
+                    .unwrap()
+            )
+            .unwrap()
         );
         assert_eq!(
-            store.carried("server-key", "local:0f3a").unwrap(),
+            store
+                .carried(
+                    sk().as_str(),
+                    &spoolframe_protocol::UserId::from("local:0f3a")
+                )
+                .unwrap(),
             vec![OfflineWatch {
                 id: id(),
                 position_ms: Some(90_000),
@@ -2386,19 +2475,33 @@ pub(crate) mod tests {
         );
         assert_eq!(
             store.carried_users(),
-            vec![("server-key".to_owned(), "local:0f3a".to_owned())]
+            vec![(
+                crate::test_fixtures::key_of("server-key"),
+                "local:0f3a".into()
+            )]
         );
         // A sent one is not kept.
         let mut sent = manifest("cd34", 2);
-        sent.watch_mut("local:0f3a").pending = false;
-        sent.watch_mut("local:0f3a").position = Some(std::time::Duration::from_millis(5));
+        sent.watch_mut(&spoolframe_protocol::UserId::from("local:0f3a"))
+            .pending = false;
+        sent.watch_mut(&spoolframe_protocol::UserId::from("local:0f3a"))
+            .position = Some(std::time::Duration::from_millis(5));
         store.write(&sent).unwrap();
         store.remove(&sent).unwrap();
-        assert_eq!(store.carried("server-key", "local:0f3a").unwrap().len(), 1);
+        assert_eq!(
+            store
+                .carried(
+                    sk().as_str(),
+                    &spoolframe_protocol::UserId::from("local:0f3a")
+                )
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     fn pending_at(m: &mut Manifest, ms: u64, at: i64) {
-        *m.watch_mut("local:0f3a") = LocalWatch {
+        *m.watch_mut(&spoolframe_protocol::UserId::from("local:0f3a")) = LocalWatch {
             position: Some(std::time::Duration::from_millis(ms)),
             watched: None,
             at: spoolframe_types::serde_time::unix_seconds::from_wire(at),
@@ -2419,7 +2522,12 @@ pub(crate) mod tests {
             store.write(m).unwrap();
             store.remove(m).unwrap();
         }
-        let carried = store.carried("server-key", "local:0f3a").unwrap();
+        let carried = store
+            .carried(
+                sk().as_str(),
+                &spoolframe_protocol::UserId::from("local:0f3a"),
+            )
+            .unwrap();
         assert_eq!(
             carried.iter().map(|c| c.position_ms).collect::<Vec<_>>(),
             [Some(200_000)]
@@ -2437,7 +2545,10 @@ pub(crate) mod tests {
         let mut m = manifest("ab12", 1);
         pending_at(&mut m, 90_000, 1_700_000_000);
         store.write(&m).unwrap();
-        let user = store.user_dir("server-key", "local:0f3a");
+        let user = store.user_dir(
+            sk().as_str(),
+            &spoolframe_protocol::UserId::from("local:0f3a"),
+        );
         std::fs::create_dir_all(&user).unwrap();
         std::os::unix::fs::symlink(CARRIED, user.join(CARRIED)).unwrap();
         let removed = store.remove(&m);
@@ -2460,7 +2571,10 @@ pub(crate) mod tests {
         let mut m = manifest("ab12", 1);
         pending_at(&mut m, 90_000, 1_700_000_000);
         store.write(&m).unwrap();
-        let user = store.user_dir("server-key", "local:0f3a");
+        let user = store.user_dir(
+            sk().as_str(),
+            &spoolframe_protocol::UserId::from("local:0f3a"),
+        );
         std::fs::create_dir_all(&user).unwrap();
         std::fs::write(user.join(CARRIED), b"{not json").unwrap();
         store.remove(&m).unwrap();
@@ -2473,7 +2587,13 @@ pub(crate) mod tests {
         assert_eq!(
             (
                 aside,
-                store.carried("server-key", "local:0f3a").unwrap().len()
+                store
+                    .carried(
+                        sk().as_str(),
+                        &spoolframe_protocol::UserId::from("local:0f3a")
+                    )
+                    .unwrap()
+                    .len()
             ),
             (vec![b"{not json".to_vec()], 1)
         );
@@ -2484,7 +2604,12 @@ pub(crate) mod tests {
     #[test]
     fn two_set_asides_in_one_second_keep_both() {
         let store = store("set-aside-twice");
-        let path = store.user_dir("server-key", "local:0f3a").join(CARRIED);
+        let path = store
+            .user_dir(
+                sk().as_str(),
+                &spoolframe_protocol::UserId::from("local:0f3a"),
+            )
+            .join(CARRIED);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         for bad in [&b"{one"[..], b"{two"] {
             std::fs::write(&path, bad).unwrap();
@@ -2557,15 +2682,19 @@ pub(crate) mod tests {
         let store = store("commit-twice");
         let mut first = manifest("ab12", 1);
         first.id = Some("dl-1".into());
-        first.holds = vec![Hold::download("local:0f3a")];
+        first.holds = vec![Hold::download(&spoolframe_protocol::UserId::from(
+            "local:0f3a",
+        ))];
         store.commit_new(first).unwrap();
         let mut second = manifest("ab12", 2);
         second.id = Some("dl-2".into());
-        second.holds = vec![Hold::download("local:bob")];
+        second.holds = vec![Hold::download(&spoolframe_protocol::UserId::from(
+            "local:bob",
+        ))];
         let (kept, unused) = store.commit_new(second).unwrap();
         assert_eq!(
             (kept.id, kept.holds.len(), unused),
-            (Some("dl-1".to_owned()), 2, Some("dl-2".to_owned()))
+            (Some("dl-1".into()), 2, Some("dl-2".into()))
         );
     }
 
@@ -2593,14 +2722,14 @@ pub(crate) mod tests {
     /// The key 0.14.0's film `m` has now, and its directory then.
     fn migrated(store: &Store, m: &Manifest) -> (String, PathBuf) {
         let key = key_of(
-            "server-key",
+            sk().as_str(),
             EntryKind::Film,
             &id(),
             &DownloadSource::Original,
             &DownloadTracks::All,
         );
         let old = store
-            .user_dir("server-key", &m.user_id)
+            .user_dir(sk().as_str(), &m.user_id)
             .join("film")
             .join(&m.key);
         (key, old)
@@ -2614,9 +2743,11 @@ pub(crate) mod tests {
         let store = store("migrate-cut-renamed");
         let mut m = manifest("bbbb", 1);
         let (key, _) = migrated(&store, &m);
-        let to = store.files_dir("server-key").join("film").join(&key);
+        let to = store.files_dir(sk().as_str()).join("film").join(&key);
         std::fs::create_dir_all(&to).unwrap();
-        m.holds = vec![Hold::download("local:0f3a")];
+        m.holds = vec![Hold::download(&spoolframe_protocol::UserId::from(
+            "local:0f3a",
+        ))];
         std::fs::write(to.join(MANIFEST), serde_json::to_vec(&m).unwrap()).unwrap();
         store.migrate();
         assert_eq!(
@@ -2651,10 +2782,13 @@ pub(crate) mod tests {
         let mut m = manifest("bbbb", 1);
         let (key, old) = migrated(&store, &m);
         m.key.clone_from(&key);
-        m.holds = vec![Hold::download("local:0f3a"), Hold::download("local:bob")];
+        m.holds = vec![
+            Hold::download(&spoolframe_protocol::UserId::from("local:0f3a")),
+            Hold::download(&spoolframe_protocol::UserId::from("local:bob")),
+        ];
         std::fs::create_dir_all(&old).unwrap();
         std::fs::write(old.join(MANIFEST), serde_json::to_vec(&m).unwrap()).unwrap();
-        let aside = tombstone(&store.files_dir("server-key").join("film").join(&key));
+        let aside = tombstone(&store.files_dir(sk().as_str()).join("film").join(&key));
         std::fs::create_dir_all(&aside).unwrap();
         store.migrate();
         store.sweep();
@@ -2675,9 +2809,14 @@ pub(crate) mod tests {
         // Bob's 0.14.0 entry, not finished.
         let mut old = manifest("bbbb", 1);
         old.user_id = "local:bob".into();
-        old.holds = vec![Hold::download("local:bob")];
+        old.holds = vec![Hold::download(&spoolframe_protocol::UserId::from(
+            "local:bob",
+        ))];
         let old_dir = store
-            .user_dir("server-key", "local:bob")
+            .user_dir(
+                sk().as_str(),
+                &spoolframe_protocol::UserId::from("local:bob"),
+            )
             .join("film")
             .join("bbbb");
         std::fs::create_dir_all(&old_dir).unwrap();
@@ -2685,7 +2824,7 @@ pub(crate) mod tests {
         // Alice's, at the new layout already, finished: further along.
         let mut there = manifest(
             &key_of(
-                "server-key",
+                sk().as_str(),
                 EntryKind::Film,
                 &id(),
                 &DownloadSource::Original,
@@ -2709,7 +2848,9 @@ pub(crate) mod tests {
             read_manifest(&old_dir.join(MANIFEST))
                 .unwrap()
                 .map(|m| m.holds),
-            Some(vec![Hold::download("local:bob")])
+            Some(vec![Hold::download(&spoolframe_protocol::UserId::from(
+                "local:bob"
+            ))])
         );
     }
 

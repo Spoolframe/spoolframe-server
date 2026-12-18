@@ -932,7 +932,12 @@ impl AdminApi {
             reply,
             matched: seen.matched(),
             guid: seen.guid.clone(),
-            external_ids: seen.found.external_ids.clone(),
+            external_ids: seen
+                .found
+                .external_ids
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
             added_at: seen.added_at,
             updated_at: seen.updated_at,
             folders: seen

@@ -10,6 +10,8 @@
 //! directory. Like the PIN itself it guards a shared device, not a stolen
 //! one: a 4 to 8 digit PIN's hash can be tried through.
 
+use spoolframe_protocol::EndpointKey;
+use spoolframe_protocol::UserId;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -51,8 +53,8 @@ struct ProfileLock {
 /// chosen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Active {
-    server: String,
-    user_id: String,
+    server: EndpointKey,
+    user_id: UserId,
     unlocked: bool,
 }
 
@@ -105,12 +107,12 @@ pub(crate) struct Locks {
 
 /// [`Locks::held_pin`].
 struct HeldPin {
-    server: String,
-    user_id: String,
+    server: EndpointKey,
+    user_id: UserId,
     pin: String,
 }
 
-fn key(server: &str, user_id: &str) -> String {
+fn key(server: &EndpointKey, user_id: &UserId) -> String {
     format!("{server}/{user_id}")
 }
 
@@ -227,16 +229,16 @@ impl Locks {
 
     /// The app shows `server`'s `user_id` now: another profile than
     /// before starts locked, if its PIN is asked for here.
-    pub fn set_active(&self, server: &str, user_id: &str) {
+    pub fn set_active(&self, server: &EndpointKey, user_id: &UserId) {
         let mut active = self.active.lock();
         if active
             .as_ref()
-            .is_some_and(|a| a.server == server && a.user_id == user_id)
+            .is_some_and(|a| a.server == *server && a.user_id == *user_id)
         {
             return;
         }
         *active = Some(Active {
-            server: server.to_owned(),
+            server: *server,
             user_id: user_id.to_owned(),
             unlocked: false,
         });
@@ -246,18 +248,18 @@ impl Locks {
     }
 
     /// The PIN that unlocked `server`'s `user_id` offline is held.
-    pub fn holds_pin(&self, server: &str, user_id: &str) -> bool {
+    pub fn holds_pin(&self, server: &EndpointKey, user_id: &UserId) -> bool {
         self.held_pin
             .lock()
             .as_ref()
-            .is_some_and(|h| h.server == server && h.user_id == user_id)
+            .is_some_and(|h| h.server == *server && h.user_id == *user_id)
     }
 
     /// The PIN that unlocked `server`'s `user_id` offline, once.
-    pub fn take_pin(&self, server: &str, user_id: &str) -> Option<String> {
+    pub fn take_pin(&self, server: &EndpointKey, user_id: &UserId) -> Option<String> {
         let mut held = self.held_pin.lock();
         match held.as_ref() {
-            Some(h) if h.server == server && h.user_id == user_id => held.take().map(|h| h.pin),
+            Some(h) if h.server == *server && h.user_id == *user_id => held.take().map(|h| h.pin),
             _ => None,
         }
     }
@@ -276,14 +278,14 @@ impl Locks {
     /// and the active profile with whether it is locked here, read
     /// together: the profile is the one of that generation, and its lock
     /// state is its own, never another's after a switch.
-    pub fn shown(&self) -> (u64, Option<(String, String, bool)>) {
+    pub fn shown(&self) -> (u64, Option<(EndpointKey, UserId, bool)>) {
         let (generation, active) = {
             let active = self.active.lock();
             (
                 self.profile.load(Ordering::SeqCst),
                 active
                     .as_ref()
-                    .map(|a| (a.server.clone(), a.user_id.clone(), a.unlocked)),
+                    .map(|a| (a.server, a.user_id.clone(), a.unlocked)),
             )
         };
         let active = active.map(|(server, user_id, unlocked)| {
@@ -303,16 +305,16 @@ impl Locks {
     }
 
     /// The active profile, as `(server, user_id)`.
-    pub fn active(&self) -> Option<(String, String)> {
+    pub fn active(&self) -> Option<(EndpointKey, UserId)> {
         self.active
             .lock()
             .as_ref()
-            .map(|a| (a.server.clone(), a.user_id.clone()))
+            .map(|a| (a.server, a.user_id.clone()))
     }
 
     /// `server`'s `user_id` is locked here: its PIN is asked for, and it
     /// is not the active profile unlocked.
-    pub fn is_locked(&self, server: &str, user_id: &str) -> bool {
+    pub fn is_locked(&self, server: &EndpointKey, user_id: &UserId) -> bool {
         let required = self
             .profiles
             .lock()
@@ -323,7 +325,7 @@ impl Locks {
                 .active
                 .lock()
                 .as_ref()
-                .is_some_and(|a| a.server == server && a.user_id == user_id && a.unlocked)
+                .is_some_and(|a| a.server == *server && a.user_id == *user_id && a.unlocked)
     }
 
     /// Unlock the active profile with `pin`, checked against the hash the
@@ -367,7 +369,7 @@ impl Locks {
                     _ => return Err(SdkError::NoOfflinePin),
                 }
                 *self.held_pin.lock() = Some(HeldPin {
-                    server: server.clone(),
+                    server,
                     user_id: user_id.clone(),
                     pin: pin.to_owned(),
                 });
@@ -407,16 +409,16 @@ impl Locks {
     }
 
     /// The active profile, which must be there.
-    fn locked_active(&self) -> Result<(String, String), SdkError> {
+    fn locked_active(&self) -> Result<(EndpointKey, UserId), SdkError> {
         self.active().ok_or_else(|| {
             SdkError::InvalidInput("no profile is active: Downloads::set_profile first".into())
         })
     }
 
-    fn open(&self, server: &str, user_id: &str) -> Result<(), SdkError> {
+    fn open(&self, server: &EndpointKey, user_id: &UserId) -> Result<(), SdkError> {
         if let Some(active) = self.active.lock().as_mut()
-            && active.server == server
-            && active.user_id == user_id
+            && active.server == *server
+            && active.user_id == *user_id
         {
             active.unlocked = true;
         }
@@ -425,7 +427,7 @@ impl Locks {
 
     /// The server said whether `server`'s `user_id` asks for their PIN
     /// here, as this device just set it. Off drops the hash kept.
-    pub fn seen(self: &Arc<Self>, server: &str, user_id: &str, pin_required: bool) {
+    pub fn seen(self: &Arc<Self>, server: &EndpointKey, user_id: &UserId, pin_required: bool) {
         if self.note(server, user_id, pin_required, None) || self.unsaved() {
             self.save_later();
         }
@@ -444,8 +446,8 @@ impl Locks {
     pub fn seen_as_of(
         self: &Arc<Self>,
         asked: u64,
-        server: &str,
-        user_id: &str,
+        server: &EndpointKey,
+        user_id: &UserId,
         pin_required: bool,
     ) {
         if self.note(server, user_id, pin_required, Some(asked)) || self.unsaved() {
@@ -455,7 +457,13 @@ impl Locks {
 
     /// [`Locks::seen`] in memory: whether that changed anything, counted
     /// as said if it did.
-    fn note(&self, server: &str, user_id: &str, pin_required: bool, asked: Option<u64>) -> bool {
+    fn note(
+        &self,
+        server: &EndpointKey,
+        user_id: &UserId,
+        pin_required: bool,
+        asked: Option<u64>,
+    ) -> bool {
         let mut profiles = self.profiles.lock();
         let k = key(server, user_id);
         let required_since = |asked: u64| {
@@ -489,7 +497,11 @@ impl Locks {
     /// The save is a task of its own, awaited: a caller that stops
     /// waiting (an app dropping the call once the server took it) does
     /// not drop the only save of it.
-    pub async fn require(self: &Arc<Self>, server: &str, user_id: &str) -> Result<(), SdkError> {
+    pub async fn require(
+        self: &Arc<Self>,
+        server: &EndpointKey,
+        user_id: &UserId,
+    ) -> Result<(), SdkError> {
         {
             // Under the profiles' lock, as `note` reads it: a read of the
             // server's answered after this is either before it or after.
@@ -505,7 +517,7 @@ impl Locks {
     /// Whether `server`'s `user_id` is kept here as asking for their PIN:
     /// `None` with nothing kept for them. What [`Locks::undo_require`]
     /// puts back.
-    pub fn required_here(&self, server: &str, user_id: &str) -> Option<bool> {
+    pub fn required_here(&self, server: &EndpointKey, user_id: &UserId) -> Option<bool> {
         self.profiles
             .lock()
             .get(&key(server, user_id))
@@ -516,7 +528,7 @@ impl Locks {
     /// `server`'s `user_id` is kept as it was `before`
     /// ([`Locks::required_here`]), and saved. A PIN or wrong ones kept
     /// meanwhile stay.
-    pub async fn undo_require(&self, server: &str, user_id: &str, before: Option<bool>) {
+    pub async fn undo_require(&self, server: &EndpointKey, user_id: &UserId, before: Option<bool>) {
         {
             let mut profiles = self.profiles.lock();
             let k = key(server, user_id);
@@ -541,7 +553,7 @@ impl Locks {
     /// A session of `server`'s `user_id` started locked: its PIN is asked
     /// for here. One that did not says nothing (its connection may have
     /// been unlocked).
-    pub fn session_locked(self: &Arc<Self>, server: &str, user_id: &str, locked: bool) {
+    pub fn session_locked(self: &Arc<Self>, server: &EndpointKey, user_id: &UserId, locked: bool) {
         if locked {
             self.seen(server, user_id, true);
         }
@@ -550,7 +562,7 @@ impl Locks {
     /// `pin` unlocked `server`'s `user_id` online: kept to check offline,
     /// with the wrong ones counted here forgotten, and the profile open
     /// here if it is the active one.
-    pub async fn unlocked_online(&self, server: &str, user_id: &str, pin: &str) {
+    pub async fn unlocked_online(&self, server: &EndpointKey, user_id: &UserId, pin: &str) {
         let check = hash(pin).await;
         {
             let mut profiles = self.profiles.lock();
@@ -566,7 +578,7 @@ impl Locks {
     }
 
     /// `server`'s `user_id` set their PIN to `pin` here.
-    pub async fn pin_set(&self, server: &str, user_id: &str, pin: &str) {
+    pub async fn pin_set(&self, server: &EndpointKey, user_id: &UserId, pin: &str) {
         let Some(check) = hash(pin).await else {
             return;
         };
@@ -582,7 +594,7 @@ impl Locks {
     /// they have one now. Without one, as [`Locks::pin_cleared`]. With a
     /// new one, the PIN kept to check offline is the old one: it goes, and
     /// the profile, if active, locks again where its PIN is asked for.
-    pub async fn pin_changed(&self, server: &str, user_id: &str, required: bool) {
+    pub async fn pin_changed(&self, server: &EndpointKey, user_id: &UserId, required: bool) {
         if !required {
             return self.pin_cleared(server, user_id).await;
         }
@@ -595,8 +607,8 @@ impl Locks {
             lock.wrong = 0;
         }
         if let Some(active) = self.active.lock().as_mut()
-            && active.server == server
-            && active.user_id == user_id
+            && active.server == *server
+            && active.user_id == *user_id
         {
             active.unlocked = false;
         }
@@ -604,7 +616,7 @@ impl Locks {
     }
 
     /// `server`'s `user_id` has no PIN now: nothing is asked for here.
-    pub async fn pin_cleared(&self, server: &str, user_id: &str) {
+    pub async fn pin_cleared(&self, server: &EndpointKey, user_id: &UserId) {
         let removed = self.forget(&mut self.profiles.lock(), key(server, user_id));
         if removed {
             self.save().await;

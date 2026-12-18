@@ -368,9 +368,14 @@ fn staged_database(staging: &Path, manifest: &Manifest) -> Result<(), RestoreErr
                     "its migration is not the manifest's".to_owned(),
                 ));
             }
+            // Checked against the key it restores before this runs.
+            let key: spoolframe_protocol::EndpointKey = manifest
+                .endpoint_id
+                .parse()
+                .map_err(|_| (None, "its endpoint id is not a key".to_owned()))?;
             crate::store::key_saved::mark_key_saved_if_table(
                 &mut conn,
-                &manifest.endpoint_id,
+                &key,
                 crate::store::key_saved::SavedBy::Backup,
                 crate::store::now(),
             )

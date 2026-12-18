@@ -52,15 +52,10 @@ pub const RECENT_SIGN_IN: Duration = Duration::from_secs(10 * 60);
 /// The shortest password accepted when one is set.
 pub const MIN_PASSWORD_LEN: usize = spoolframe_types::password::MIN_CHARS;
 
-/// A session token as the client holds it. Only its hash is stored.
-#[derive(Clone, PartialEq, Eq)]
-pub struct SessionToken(pub String);
-
-impl fmt::Debug for SessionToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("SessionToken(<redacted>)")
-    }
-}
+/// A session token as the client holds it: the protocol's
+/// [`SessionId`](spoolframe_protocol::SessionId), one type for one thing.
+/// Only its hash is stored.
+pub use spoolframe_protocol::SessionId as SessionToken;
 
 /// How long a one-time password an admin reset to keeps working: after
 /// it, only another reset helps.
@@ -86,16 +81,9 @@ pub fn one_time_password() -> Result<String, NoRandomness> {
         .join("-"))
 }
 
-impl SessionToken {
-    /// A new token: 256 random bits, hex.
-    pub fn generate() -> Result<Self, NoRandomness> {
-        crate::files::random_hex(32).map(Self)
-    }
-
-    /// What the database keys the session by.
-    pub fn hash(&self) -> String {
-        blake3::hash(self.0.as_bytes()).to_hex().to_string()
-    }
+/// A new session token: 256 random bits, hex.
+pub fn new_session_token() -> Result<SessionToken, NoRandomness> {
+    crate::files::random_hex(32).map(SessionToken::from)
 }
 
 /// A successful login.
@@ -778,7 +766,7 @@ pub struct Auth {
     store: Store,
     limiter: Arc<RateLimiter>,
     /// Wrong PINs in a row, per user and device.
-    wrong_pins: Arc<Mutex<HashMap<(LocalUserId, String), u32>>>,
+    wrong_pins: Arc<Mutex<HashMap<(LocalUserId, spoolframe_protocol::EndpointKey), u32>>>,
     /// Devices waiting to be approved on another (P3-07).
     sign_ins: Arc<DeviceSignIns>,
     /// Sign-in attempts from devices that are not signed in (PX-10).
@@ -853,7 +841,10 @@ impl Auth {
 
     /// Whether `endpoint_id` holds a live session of any kind: a local
     /// user's, a portable user's, or a play token's (P8-04).
-    pub async fn endpoint_has_any_session(&self, endpoint_id: &str) -> Result<bool, StoreError> {
+    pub async fn endpoint_has_any_session(
+        &self,
+        endpoint_id: &spoolframe_protocol::EndpointKey,
+    ) -> Result<bool, StoreError> {
         if self.remote.endpoint_has(endpoint_id) {
             return Ok(true);
         }
@@ -880,7 +871,7 @@ impl Auth {
     /// removed.
     pub async fn trusted_profiles(
         &self,
-        endpoint: &str,
+        endpoint: &spoolframe_protocol::EndpointKey,
     ) -> Result<Vec<TrustedProfile>, StoreError> {
         self.store
             .trusted_profiles(endpoint, self.trust_idle_secs())
@@ -894,7 +885,7 @@ impl Auth {
         user: LocalUserId,
         binding: &SessionBinding,
     ) -> Result<Option<SessionToken>, StoreError> {
-        let token = SessionToken::generate()?;
+        let token = crate::auth::new_session_token()?;
         let resumed = self
             .store
             .resume_session(
@@ -1008,7 +999,7 @@ impl Auth {
         approver_signed_in_with: Option<SignedInWith>,
     ) -> Result<Approval, StoreError> {
         let binding = SessionBinding::Endpoint {
-            endpoint_id: claim.endpoint.clone(),
+            endpoint_id: claim.endpoint,
             device_name: claim.device_name.clone(),
             platform: claim.platform,
         };
@@ -1087,7 +1078,7 @@ impl Auth {
             SessionBinding::Endpoint { .. } => ENDPOINT_SESSION,
             SessionBinding::Api => API_SESSION_IDLE,
         };
-        let token = SessionToken::generate()?;
+        let token = crate::auth::new_session_token()?;
         Ok((token, self.store.now() + lifetime.as_secs() as i64))
     }
 
@@ -1113,7 +1104,7 @@ impl Auth {
     pub async fn check_pin(
         &self,
         user: LocalUserId,
-        endpoint: &str,
+        endpoint: &spoolframe_protocol::EndpointKey,
         pin: &str,
     ) -> Result<(), UnlockError> {
         let Some(phc) = self.store.pin_phc(user).await? else {
@@ -1121,12 +1112,12 @@ impl Auth {
         };
         // Counted as wrong before it is checked: PINs sent at once would
         // otherwise all be checked against a limit none had yet reached.
-        let (what, from) = pin_keys(user, endpoint);
+        let (what, from) = pin_keys(user, &endpoint.to_string());
         let began = self.clock.now();
         if let Err(retry_after) = self.limiter.begin(&what, Some(&from), began) {
             return Err(UnlockError::RateLimited { retry_after });
         }
-        let key = (user, endpoint.to_owned());
+        let key = (user, *endpoint);
         let right = if valid_pin(pin) {
             verify_password(pin, phc).await
         } else {
@@ -1145,13 +1136,13 @@ impl Auth {
             // limit nor towards revoking the device's sessions.
             Err(e) => {
                 self.limiter.take_back(&what, Some(&from), began);
-                tracing::error!(user = %user, endpoint, error = %e, "a PIN could not be checked");
+                tracing::error!(user = %user, %endpoint, error = %e, "a PIN could not be checked");
                 return Err(UnlockError::Internal("the PIN could not be checked".into()));
             }
         }
         let wrong = {
             let mut counts = self.wrong_pins.lock();
-            let count = counts.entry(key.clone()).or_default();
+            let count = counts.entry(key).or_default();
             *count += 1;
             *count
         };
@@ -1160,7 +1151,7 @@ impl Auth {
             let revoked = self.store.revoke_device_sessions(user, endpoint).await?;
             tracing::warn!(
                 user = %user,
-                endpoint,
+                %endpoint,
                 revoked,
                 "too many wrong PINs; sessions revoked"
             );
@@ -1203,13 +1194,13 @@ impl Auth {
         &self,
         token: &str,
         user: &crate::remote_sessions::RemoteSessionUser,
-        endpoint: &str,
+        endpoint: &spoolframe_protocol::EndpointKey,
     ) -> Result<bool, StoreError> {
         let pinned = self
             .store
             .granted_endpoint(&user.peer, &user.library)
             .await?;
-        let live = pinned.is_some_and(|pinned| !user.proxied || pinned == endpoint);
+        let live = pinned.is_some_and(|pinned| !user.proxied || pinned == *endpoint);
         if !live {
             self.end_remote_session(
                 token,
@@ -1253,7 +1244,7 @@ impl Auth {
             }));
         }
         self.store
-            .session_owner(&SessionToken(token.to_owned()).hash())
+            .session_owner(&SessionToken::from(token.to_owned()).hash())
             .await
     }
 
@@ -1482,7 +1473,7 @@ impl Auth {
     /// session for [`API_SESSION_IDLE`], within [`API_SESSION`] of its
     /// sign-in.
     pub async fn api_session(&self, token: &str) -> Result<Option<ApiSessionUser>, StoreError> {
-        self.api_session_by_hash(&SessionToken(token.to_owned()).hash())
+        self.api_session_by_hash(&SessionToken::from(token.to_owned()).hash())
             .await
     }
 
@@ -1505,11 +1496,11 @@ impl Auth {
     pub async fn endpoint_session(
         &self,
         token: &str,
-        endpoint_id: &str,
+        endpoint_id: &spoolframe_protocol::EndpointKey,
     ) -> Result<Option<SessionUser>, StoreError> {
         self.store
             .use_endpoint_session(
-                &SessionToken(token.to_owned()).hash(),
+                &SessionToken::from(token.to_owned()).hash(),
                 endpoint_id,
                 ENDPOINT_SESSION.as_secs() as i64,
             )
@@ -1522,7 +1513,7 @@ impl Auth {
     pub async fn endpoint_who(
         &self,
         token: &str,
-        endpoint_id: &str,
+        endpoint_id: &spoolframe_protocol::EndpointKey,
     ) -> Result<Option<crate::principal::Who>, StoreError> {
         use crate::principal::Who;
         // A play token's session (P8-04), in memory, checked against its
@@ -1537,7 +1528,7 @@ impl Auth {
         Ok(self
             .store
             .use_portable_session(
-                &SessionToken(token.to_owned()).hash(),
+                &SessionToken::from(token.to_owned()).hash(),
                 endpoint_id,
                 ENDPOINT_SESSION.as_secs() as i64,
             )
@@ -1551,11 +1542,11 @@ impl Auth {
     pub async fn open_portable_session(
         &self,
         credential: &crate::store::grants::CredentialBinding,
-        endpoint_id: &str,
+        endpoint_id: &spoolframe_protocol::EndpointKey,
         device_name: Option<&str>,
         platform: spoolframe_types::Platform,
     ) -> Result<SessionToken, StoreError> {
-        let token = SessionToken::generate()?;
+        let token = crate::auth::new_session_token()?;
         self.store
             .create_portable_session(
                 &token.hash(),
@@ -1579,7 +1570,7 @@ impl Auth {
         binding: &SessionBinding,
         credential: &crate::store::grants::CredentialBinding,
     ) -> Result<SessionToken, StoreError> {
-        let token = SessionToken::generate()?;
+        let token = crate::auth::new_session_token()?;
         self.store
             .create_credential_session(
                 &token.hash(),
@@ -1594,7 +1585,7 @@ impl Auth {
 
     pub async fn logout(&self, token: &str) -> Result<(), StoreError> {
         self.store
-            .revoke_session(&SessionToken(token.to_owned()).hash())
+            .revoke_session(&SessionToken::from(token.to_owned()).hash())
             .await
     }
 }
@@ -1729,7 +1720,12 @@ mod tests {
     async fn the_right_password_logs_in() {
         let auth = auth_with_alice("right").await;
         let login = login(&auth, "Alice", "correct horse").await.unwrap();
-        assert!(auth.api_session(&login.token.0).await.unwrap().is_some());
+        assert!(
+            auth.api_session(login.token.expose())
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test]
@@ -1811,10 +1807,11 @@ mod tests {
         let phc = hash_pin("4321").await.unwrap();
         auth.store().set_pin(alice.id, &phc, 4).await.unwrap();
         let guesses: Vec<String> = (0..MAX_FAILURES + 3).map(|i| format!("000{i}")).collect();
+        let tv = crate::test_keys::test_key("tv");
         let answers = futures_util::future::join_all(
             guesses
                 .iter()
-                .map(|guess| auth.check_pin(alice.id, "tv", guess)),
+                .map(|guess| auth.check_pin(alice.id, &tv, guess)),
         )
         .await;
         let checked = answers
@@ -1844,10 +1841,10 @@ mod tests {
     async fn the_token_is_not_stored() {
         let auth = auth_with_alice("hashed").await;
         let login = login(&auth, "alice", "correct horse").await.unwrap();
-        assert_ne!(login.token.hash(), login.token.0);
+        assert_ne!(login.token.hash(), login.token.expose());
         assert!(
             auth.store()
-                .api_session(&login.token.0)
+                .api_session(login.token.expose())
                 .await
                 .unwrap()
                 .is_none()
@@ -1865,8 +1862,13 @@ mod tests {
     async fn logout_ends_the_session() {
         let auth = auth_with_alice("logout").await;
         let login = login(&auth, "alice", "correct horse").await.unwrap();
-        auth.logout(&login.token.0).await.unwrap();
-        assert!(auth.api_session(&login.token.0).await.unwrap().is_none());
+        auth.logout(login.token.expose()).await.unwrap();
+        assert!(
+            auth.api_session(login.token.expose())
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

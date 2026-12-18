@@ -4,9 +4,9 @@
 
 use spoolframe_admin_api::PlexSyncRun;
 use spoolframe_protocol::{
-    ChangePassword, DeviceInfo, FinishPasskeyRegistration, FinishPasskeySignIn, PasskeyInfo,
-    PasskeyRegistrationBegun, PasskeySignInBegun, PinProof, PinState, PlexLink, PlexSyncSummary,
-    PortableTie, SessionInfo, UserSummary, WhoAmIReply, is_app_rp_id,
+    ChangePassword, DeviceInfo, EndpointKey, FinishPasskeyRegistration, FinishPasskeySignIn,
+    PasskeyInfo, PasskeyRegistrationBegun, PasskeySignInBegun, PinProof, PinState, PlexLink,
+    PlexSyncSummary, PortableTie, SessionInfo, UserSummary, WhoAmIReply, is_app_rp_id,
 };
 
 use super::{SessionError, SessionService, hashed, internal, local, recently_signed_in, traced};
@@ -38,7 +38,7 @@ impl SessionService<'_> {
                     // always leave.
                     return Ok(WhoAmIReply {
                         user: UserSummary {
-                            user_id: caller.principal().to_string(),
+                            user_id: caller.principal().to_string().into(),
                             username: caller.who.username(),
                             display_name: portable.display_name.clone(),
                             role: spoolframe_types::Role::Consumer,
@@ -60,7 +60,7 @@ impl SessionService<'_> {
             let can_leave = store.can_leave(user.user).await.map_err(internal)?;
             Ok(WhoAmIReply {
                 user: UserSummary {
-                    user_id: format!("local:{}", user.user),
+                    user_id: format!("local:{}", user.user).into(),
                     username: user.username.clone(),
                     display_name: user.display_name.clone(),
                     role: user.role,
@@ -209,7 +209,7 @@ impl SessionService<'_> {
     pub async fn rename_passkey(
         &self,
         caller: &Caller,
-        id: &str,
+        id: &spoolframe_protocol::CredentialId,
         name: &str,
     ) -> Result<(), SessionError> {
         traced("rename_passkey", async move {
@@ -217,13 +217,17 @@ impl SessionService<'_> {
             self.store()
                 .rename_passkey(user.user, id, name)
                 .await
-                .map_err(|error| passkey_error(error, id))
+                .map_err(|error| passkey_error(error, id.as_str()))
         })
         .await
     }
 
     /// Remove `caller`'s passkey `id`, keeping the last way to sign in.
-    pub async fn remove_passkey(&self, caller: &Caller, id: &str) -> Result<(), SessionError> {
+    pub async fn remove_passkey(
+        &self,
+        caller: &Caller,
+        id: &spoolframe_protocol::CredentialId,
+    ) -> Result<(), SessionError> {
         traced("remove_passkey", async move {
             let user = local(caller)?;
             // As the web UI asks: a device left signed in does not
@@ -232,7 +236,7 @@ impl SessionService<'_> {
             self.store()
                 .remove_passkey(user.user, id)
                 .await
-                .map_err(|error| passkey_error(error, id))?;
+                .map_err(|error| passkey_error(error, id.as_str()))?;
             tracing::info!(user = %user.user, "passkey removed by its user, in an app");
             Ok(())
         })
@@ -381,7 +385,7 @@ impl SessionService<'_> {
     pub async fn list_devices(&self, caller: &Caller) -> Result<Vec<DeviceInfo>, SessionError> {
         traced("list_devices", async move {
             let user = local(caller)?;
-            let this = caller.device.to_string();
+            let this = EndpointKey::from_bytes(*caller.device.as_bytes());
             Ok(self
                 .store()
                 .user_devices(user.user)
@@ -434,11 +438,11 @@ impl SessionService<'_> {
                 // Its connection carries the pair's other plays, and
                 // keeps nothing of the session, so a connection kept for
                 // many plays does not grow with them.
-                auth.remote_sessions().end(&caller.session.0);
+                auth.remote_sessions().end(caller.session.expose());
                 self.services.playbacks.end_session(&caller.session);
                 return Ok(());
             }
-            auth.logout(&caller.session.0).await.map_err(internal)
+            auth.logout(caller.session.expose()).await.map_err(internal)
         })
         .await
     }
@@ -454,9 +458,11 @@ impl SessionService<'_> {
     ) -> Result<(), SessionError> {
         traced("set_device_trust", async move {
             let user = local(caller)?;
-            let this = caller.device.to_string();
-            let device = device.unwrap_or_else(|| this.clone());
-            let own = device == this;
+            let this = EndpointKey::from_bytes(*caller.device.as_bytes());
+            // The text decides whether it is this device, before anything
+            // else, as it always did: read into a key only where the store
+            // looks it up.
+            let own = device.as_deref().is_none_or(|d| d == this.to_string());
             // A client trusts only itself: another device is trusted
             // from the web UI (P4-01).
             if trusted && !own {
@@ -471,6 +477,18 @@ impl SessionService<'_> {
             if trusted || !own {
                 recently_signed_in(user, self.store().now())?;
             }
+            let device = match device.as_deref().map(stored_device) {
+                None => this,
+                Some(Some(device)) => device,
+                // The store refused auto-login without trust before it
+                // looked for the device.
+                Some(None) if auto_login && !trusted => {
+                    return Err(SessionError::Invalid(
+                        "auto-login needs the device to be trusted".into(),
+                    ));
+                }
+                Some(None) => return Err(no_device(device.as_deref().unwrap_or_default())),
+            };
             let revoked = self
                 .store()
                 .set_device_trust(user.user, &device, trusted, auto_login)
@@ -509,10 +527,11 @@ impl SessionService<'_> {
             // It ends sessions elsewhere and takes away trust: a
             // session left signed in does not (P4-03).
             recently_signed_in(user, self.store().now())?;
+            let device = stored_device(device).ok_or_else(|| no_device(device))?;
             let told = self.services.auth.profile_ticket(user.user);
             let deleted = self
                 .store()
-                .delete_device(user.user, device)
+                .delete_device(user.user, &device)
                 .await
                 .map_err(|e| match e {
                     PinError::NoSuchDevice => SessionError::NotFound(format!("device {device}")),
@@ -520,7 +539,7 @@ impl SessionService<'_> {
                 })?;
             told.tell(ProfileNews::Removed {
                 user: user.user,
-                device: Some(device.to_owned()),
+                device: Some(device.to_string()),
                 except: None,
             });
             tracing::info!(
@@ -612,9 +631,13 @@ impl SessionService<'_> {
 /// it, from their device.
 pub(super) async fn check_pin(auth: &Auth, caller: &Caller, pin: &str) -> Result<(), SessionError> {
     let user = local(caller)?;
-    auth.check_pin(user.user, &caller.device.to_string(), pin)
-        .await
-        .map_err(SessionError::Pin)
+    auth.check_pin(
+        user.user,
+        &spoolframe_protocol::EndpointKey::from_bytes(*caller.device.as_bytes()),
+        pin,
+    )
+    .await
+    .map_err(SessionError::Pin)
 }
 
 /// Set `caller`'s PIN. Changing it needs `proof` (the current PIN or the
@@ -672,8 +695,11 @@ pub(super) async fn set_pin_required(
     if !required {
         recently_signed_in(user, store.now())?;
     }
-    let this = caller.device.to_string();
-    let device = device.unwrap_or_else(|| this.clone());
+    let this = EndpointKey::from_bytes(*caller.device.as_bytes());
+    let device = match device {
+        None => this,
+        Some(text) => stored_device(&text).ok_or_else(|| no_device(&text))?,
+    };
     let told = auth.profile_ticket(user.user);
     store
         .set_pin_required(user.user, &device, required)
@@ -688,11 +714,27 @@ pub(super) async fn set_pin_required(
     told.tell(ProfileNews::PinChanged {
         user: user.user,
         required,
-        device: Some(device.clone()),
+        device: Some(device.to_string()),
         except: Some(caller.origin),
     });
     tracing::info!(user = %user.username, %device, required, "PIN requirement changed");
     Ok(())
+}
+
+/// The device an app names by `text`, where the store looks it up. The
+/// store holds each device's key as lowercase hex and matched the app's
+/// text against that, so only that spelling names a device: other text,
+/// a key or not, names none, and gets [`no_device`], as the store
+/// answered it.
+fn stored_device(text: &str) -> Option<EndpointKey> {
+    text.parse::<EndpointKey>()
+        .ok()
+        .filter(|key| key.to_string() == text)
+}
+
+/// The store's answer for a device the user does not have.
+fn no_device(text: &str) -> SessionError {
+    SessionError::NotFound(format!("device {text}"))
 }
 
 /// `proof` that `user` may change or remove their PIN. The PIN is
@@ -706,7 +748,11 @@ async fn check_pin_proof(
 ) -> Result<(), SessionError> {
     match proof {
         PinProof::Pin { pin } => auth
-            .check_pin(user.user, &caller.device.to_string(), &pin)
+            .check_pin(
+                user.user,
+                &spoolframe_protocol::EndpointKey::from_bytes(*caller.device.as_bytes()),
+                &pin,
+            )
             .await
             .map_err(SessionError::Pin),
         PinProof::Password { password } => confirm_password(auth, caller, user, &password).await,

@@ -84,3 +84,18 @@ pub mod portable {
         PortableIdentityState::new(user(7), revision, entries, T, |m| root(7).sign(m)).unwrap()
     }
 }
+
+/// `text`, parsed and leaked, for a test's `New*` row, which borrows its
+/// typed ids: test code, which ends soon after.
+pub fn parsed<T: std::str::FromStr>(text: &str) -> &'static T
+where
+    T::Err: std::fmt::Debug,
+{
+    Box::leak(Box::new(text.parse().unwrap()))
+}
+
+/// A device's key named `name` in a test: the same for the same name,
+/// another for another.
+pub fn key(name: &str) -> spoolframe_protocol_types::EndpointKey {
+    spoolframe_protocol_types::EndpointKey::from_bytes(*blake3::hash(name.as_bytes()).as_bytes())
+}

@@ -7,7 +7,9 @@ use spoolframe_protocol::downloads::{
     DownloadDevice, DownloadInfo, DownloadSource, DownloadState, DownloadTracks, OfflineWatch,
     OfflineWatchOutcome,
 };
-use spoolframe_protocol::federation::{PlayTokenRedeemed, RedeemPlayToken, TokenScope};
+use spoolframe_protocol::federation::{
+    FederationToken, PlayTokenRedeemed, RedeemPlayToken, TokenScope,
+};
 use spoolframe_protocol::resource::ResourceResponse;
 use spoolframe_protocol::{Hello, PROTOCOL_VERSION, Request, Response, SessionId};
 use spoolframe_types::Platform;
@@ -76,7 +78,7 @@ async fn granted(
 ) -> spoolframe_protocol::federation::RemoteGranted {
     let request = Request::RemoteGrant {
         id: id.clone(),
-        download: Some(download.to_owned()),
+        download: Some(download.into()),
     };
     match app.call(Some(bob), request).await {
         Response::Ok(Reply::RemoteGranted(granted)) => granted,
@@ -85,9 +87,9 @@ async fn granted(
 }
 
 /// `token` redeemed on SA by `device`.
-async fn redeemed(device: &TestClient, token: &str) -> PlayTokenRedeemed {
+async fn redeemed(device: &TestClient, token: &FederationToken) -> PlayTokenRedeemed {
     let request = Request::RedeemPlayToken(RedeemPlayToken {
-        token: token.to_owned(),
+        token: token.clone(),
     });
     match device.call(None, request).await {
         Response::Ok(Reply::PlayTokenRedeemed(redeemed)) => redeemed,
@@ -99,7 +101,7 @@ async fn redeemed(device: &TestClient, token: &str) -> PlayTokenRedeemed {
 async fn session_ended(pair: &Pair, session: &SessionId) -> bool {
     pair.sa
         .auth
-        .session_owner(&session.0)
+        .session_owner(session.expose())
         .await
         .unwrap()
         .is_none()
@@ -205,29 +207,36 @@ async fn bob_downloads_sa_s_film_whole_through_sb_and_from_sa() {
     let info = prepared(&app, &bob, &alien).await;
     let on_sa = pair.sa.store.downloads().await.unwrap();
     assert_eq!(on_sa.len(), 1, "SA makes it");
-    assert_ne!(info.id, on_sa[0].id, "SB keeps it under its own id");
+    assert_ne!(
+        info.id.as_str(),
+        on_sa[0].id,
+        "SB keeps it under its own id"
+    );
     assert_eq!(
-        on_sa[0].principal,
+        on_sa[0].principal.to_string(),
         format!(
             "remote:{}:{}",
             pair.sb.server_id,
             pair.sb.store.user_by_name("bob").await.unwrap().unwrap().id
         )
     );
-    let settled = settled(&app, &bob, &info.id).await;
+    let settled = settled(&app, &bob, info.id.as_str()).await;
     let DownloadState::Ready { size, sha256: sum } = settled.state else {
         panic!("not ready: {settled:?}");
     };
     let file = std::fs::read(&pair.sa.media).unwrap();
     assert_eq!(size, file.len() as u64, "sent as it is");
     // Through SB, in reads smaller than the file.
-    let through_sb = read_from(&app, &bob, &info.id, 0, 64 << 10).await;
+    let through_sb = read_from(&app, &bob, info.id.as_str(), 0, 64 << 10).await;
     assert_eq!(sha256(&through_sb), sum);
     assert_eq!(through_sb, file);
     // Straight from SA.
-    let granted = granted(&app, &bob, &alien, &info.id).await;
-    assert_eq!(granted.endpoint_id, pair.sa.server.id().to_string());
-    let remote = granted.download.clone().expect("SA's id");
+    let granted = granted(&app, &bob, &alien, info.id.as_str()).await;
+    assert_eq!(
+        granted.endpoint_id,
+        spoolframe_kernel::identity::endpoint_key(&pair.sa.server.id())
+    );
+    let remote = granted.download.clone().expect("SA's id").into_string();
     let device = app_from(&pair.sa, &app).await;
     let opened = redeemed(&device, &granted.token).await;
     assert_eq!(opened.scope, TokenScope::Download);
@@ -294,9 +303,9 @@ async fn a_download_token_reads_its_download_alone_and_plays_nothing() {
     let (app, bob) = bob_s_app(&pair).await;
     let alien = pair.fed(movie().id());
     let info = prepared(&app, &bob, &alien).await;
-    settled(&app, &bob, &info.id).await;
-    let granted = granted(&app, &bob, &alien, &info.id).await;
-    let remote = granted.download.clone().unwrap();
+    settled(&app, &bob, info.id.as_str()).await;
+    let granted = granted(&app, &bob, &alien, info.id.as_str()).await;
+    let remote = granted.download.clone().unwrap().into_string();
     let device = app_from(&pair.sa, &app).await;
     let session = redeemed(&device, &granted.token).await.session;
     // Alice's download of the same film on SA, her own.
@@ -350,14 +359,14 @@ async fn a_download_token_reads_its_download_alone_and_plays_nothing() {
         .call(
             Some(&session),
             Request::DownloadStatus {
-                ids: vec![hers.id.clone(), remote.clone()],
+                ids: vec![hers.id.clone(), remote.clone().into()],
             },
         )
         .await
     {
         Response::Ok(Reply::Downloads { downloads, gone }) => {
             assert_eq!(downloads.len(), 1);
-            assert_eq!(downloads[0].id, remote);
+            assert_eq!(downloads[0].id.as_str(), remote);
             assert_eq!(gone, std::slice::from_ref(&hers.id));
         }
         other => panic!("{other:?}"),
@@ -394,15 +403,15 @@ async fn a_revoked_grant_ends_the_download_and_sb_marks_it_unavailable() {
     let (app, bob) = bob_s_app(&pair).await;
     let alien = pair.fed(movie().id());
     let info = prepared(&app, &bob, &alien).await;
-    settled(&app, &bob, &info.id).await;
-    let granted = granted(&app, &bob, &alien, &info.id).await;
-    let remote = granted.download.clone().unwrap();
+    settled(&app, &bob, info.id.as_str()).await;
+    let granted = granted(&app, &bob, &alien, info.id.as_str()).await;
+    let remote = granted.download.clone().unwrap().into_string();
     let device = app_from(&pair.sa, &app).await;
     let session = redeemed(&device, &granted.token).await.session;
     // As the admin does, whose methods are the server's own work.
     spoolframe_server::catalog::scope::as_server(federation(&pair.sa).unshare(
         &pair.sb_on_sa,
-        "plex:1",
+        &"plex:1".parse().unwrap(),
         "alice",
     ))
     .await
@@ -433,7 +442,7 @@ async fn a_revoked_grant_ends_the_download_and_sb_marks_it_unavailable() {
         }
         other => panic!("{other:?}"),
     }
-    let (proxied, _) = read(&app, &bob, &info.id, 0, 4096).await;
+    let (proxied, _) = read(&app, &bob, info.id.as_str(), 0, 4096).await;
     assert!(
         matches!(proxied, ResourceResponse::Error { .. }),
         "{proxied:?}"
@@ -443,7 +452,7 @@ async fn a_revoked_grant_ends_the_download_and_sb_marks_it_unavailable() {
     let again = prepared(&app, &bob, &alien).await;
     assert_ne!(again.id, info.id, "SA made a new one");
     assert!(matches!(
-        settled(&app, &bob, &again.id).await.state,
+        settled(&app, &bob, again.id.as_str()).await.state,
         DownloadState::Ready { .. }
     ));
     pair.stop().await;
@@ -458,9 +467,9 @@ async fn a_moved_film_s_download_reads_nothing_more() {
     let (app, bob) = bob_s_app(&pair).await;
     let alien = pair.fed(movie().id());
     let info = prepared(&app, &bob, &alien).await;
-    settled(&app, &bob, &info.id).await;
-    let granted = granted(&app, &bob, &alien, &info.id).await;
-    let remote = granted.download.clone().unwrap();
+    settled(&app, &bob, info.id.as_str()).await;
+    let granted = granted(&app, &bob, &alien, info.id.as_str()).await;
+    let remote = granted.download.clone().unwrap().into_string();
     let device = app_from(&pair.sa, &app).await;
     let session = redeemed(&device, &granted.token).await.session;
     let (before, _) = read(&device, &session, &remote, 0, 4096).await;
@@ -550,7 +559,7 @@ async fn a_followed_playlist_with_sa_s_track_downloads_it() {
             Some(&bob),
             Request::MusicDownloadChanges {
                 artists: Vec::new(),
-                playlists: vec![made.id.clone()],
+                playlists: vec![made.id.to_string()],
                 liked: false,
                 since: None,
             },
@@ -571,10 +580,12 @@ async fn a_followed_playlist_with_sa_s_track_downloads_it() {
     };
     assert_eq!(tracks, std::slice::from_ref(&song));
     let info = prepared(&app, &bob, &song).await;
-    let DownloadState::Ready { sha256: sum, .. } = settled(&app, &bob, &info.id).await.state else {
+    let DownloadState::Ready { sha256: sum, .. } =
+        settled(&app, &bob, info.id.as_str()).await.state
+    else {
         panic!("not ready");
     };
-    let bytes = read_from(&app, &bob, &info.id, 0, 1 << 20).await;
+    let bytes = read_from(&app, &bob, info.id.as_str(), 0, 1 << 20).await;
     assert_eq!(sha256(&bytes), sum);
     assert_eq!(
         bytes,
@@ -622,7 +633,7 @@ async fn finished_downloads_hold_no_place_under_the_token_cap() {
         let info = prepared(&app, &bob, &song).await;
         assert!(
             matches!(
-                settled(&app, &bob, &info.id).await.state,
+                settled(&app, &bob, info.id.as_str()).await.state,
                 DownloadState::Ready { .. }
             ),
             "track {key}"
@@ -666,7 +677,7 @@ async fn offline_watch_of_sa_s_film_reaches_sb_alone() {
         .store
         .watch_states(
             spoolframe_server::principal::Principal::LocalUser(bob_id),
-            &[alien.to_string()],
+            std::slice::from_ref(&alien),
         )
         .await
         .unwrap();
@@ -677,7 +688,7 @@ async fn offline_watch_of_sa_s_film_reaches_sb_alone() {
     assert!(
         pair.sa
             .store
-            .watch_states(remote, &[movie().id().to_string()])
+            .watch_states(remote, &[movie().id().clone()])
             .await
             .unwrap()
             .is_empty()
@@ -803,9 +814,9 @@ async fn reading_sa_s_file_off_its_lan_takes_no_play_s_wan_stream() {
     say_hello(&app).await;
     let bob = app.login("bob", "correct horse").await;
     let info = prepared(&app, &bob, &alien).await;
-    settled(&app, &bob, &info.id).await;
-    let granted = granted(&app, &bob, &alien, &info.id).await;
-    let remote = granted.download.clone().unwrap();
+    settled(&app, &bob, info.id.as_str()).await;
+    let granted = granted(&app, &bob, &alien, info.id.as_str()).await;
+    let remote = granted.download.clone().unwrap().into_string();
     say_hello(&on_sa).await;
     let session = redeemed(&on_sa, &granted.token).await.session;
     // Bob plays the film on another device, off the LAN too.
@@ -879,8 +890,8 @@ async fn after_unpairing_the_download_is_no_longer_available() {
     let (app, bob) = bob_s_app(&pair).await;
     let alien = pair.fed(movie().id());
     let info = prepared(&app, &bob, &alien).await;
-    settled(&app, &bob, &info.id).await;
-    granted(&app, &bob, &alien, &info.id).await;
+    settled(&app, &bob, info.id.as_str()).await;
+    granted(&app, &bob, &alien, info.id.as_str()).await;
     federation(&pair.sb)
         .unpair(&pair.sa_on_sb, "bob")
         .await
@@ -936,7 +947,7 @@ async fn sdk_app(
     )
     .await
     .unwrap();
-    let sb = pair.sb.server.id().to_string();
+    let sb = crate::support::key(pair.sb.server.id());
     client
         .add_address(&sb, pair.sb.server.addr().ip_addrs().copied().collect())
         .unwrap();
@@ -996,7 +1007,7 @@ async fn the_sdk_downloads_sa_s_film_from_sa_or_through_sb() {
         let tokens = pair
             .sa
             .store
-            .federation_tokens_of(&client.id())
+            .federation_tokens_of(&client.id().to_string().parse().unwrap())
             .await
             .unwrap();
         assert_eq!(!tokens.is_empty(), direct, "direct {direct}: {tokens:?}");

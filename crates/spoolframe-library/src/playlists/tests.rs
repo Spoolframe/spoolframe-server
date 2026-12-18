@@ -121,11 +121,13 @@ impl Harness {
     }
 
     async fn make(&self, owner: &Actor, kinds: Kinds, visibility: Visibility) -> String {
-        self.playlists
-            .create(owner, "Heists", kinds, visibility)
-            .await
-            .unwrap()
-            .id
+        String::from(
+            self.playlists
+                .create(owner, "Heists", kinds, visibility)
+                .await
+                .unwrap()
+                .id,
+        )
     }
 
     async fn edit(&self, who: &Actor, playlist: &str, edits: Vec<PlaylistEdit>) -> u64 {
@@ -443,7 +445,7 @@ async fn read_after_ids_change(test: &str, then: &[&str], now: &[&str]) -> Vec<V
                 Visibility::Personal,
             )
             .await;
-        let ids = |ids: &[&str]| ids.iter().map(|&id| id.to_owned()).collect();
+        let ids = |ids: &[&str]| ids.iter().map(|&id| id.into()).collect();
         h.catalog
             .set_old_key(movie().id(), OldKey::AnotherItem(ids(then)));
         h.edit(&h.alice, &list, vec![add(movie().id().clone())])
@@ -498,7 +500,7 @@ fn a_legacy_agents_id_names_the_same_item_as_the_new_agents() {
         };
         Item::Movie(spoolframe_types::Movie {
             merge: spoolframe_types::MergeFacts {
-                external_ids: ids.iter().map(|&id| id.to_owned()).collect(),
+                external_ids: ids.iter().map(|&id| id.into()).collect(),
                 ..m.merge
             },
             ..m
@@ -517,7 +519,7 @@ fn a_legacy_agents_id_names_the_same_item_as_the_new_agents() {
     ];
     let other: Vec<_> = pairs
         .iter()
-        .filter(|(then, now)| another_item(&[(*then).to_owned()], &with_ids(&[now])))
+        .filter(|(then, now)| another_item(&[(*then).into()], &with_ids(&[now])))
         .collect();
     assert!(other.is_empty(), "{other:?}");
 }
@@ -532,12 +534,12 @@ fn another_episode_of_the_show_is_another_item() {
     };
     let now = Item::Movie(spoolframe_types::Movie {
         merge: spoolframe_types::MergeFacts {
-            external_ids: vec!["com.plexapp.agents.thetvdb://121361?lang=en#s1e3".to_owned()],
+            external_ids: vec!["com.plexapp.agents.thetvdb://121361?lang=en#s1e3".into()],
             ..m.merge
         },
         ..m
     });
-    let added = ["com.plexapp.agents.thetvdb://121361?lang=en#s1e2".to_owned()];
+    let added = ["com.plexapp.agents.thetvdb://121361?lang=en#s1e2".into()];
     assert!(another_item(&added, &now));
 }
 
@@ -739,7 +741,9 @@ async fn an_item_s_screen_lists_the_playlists_its_viewer_sees_holding_it() {
         let artist = crate::test_support::artist();
         for screen in [&movie(), &album, &artist] {
             let names = |refs: Vec<spoolframe_protocol::playlists::PlaylistRef>| {
-                refs.into_iter().map(|r| r.id).collect::<Vec<_>>()
+                refs.into_iter()
+                    .map(|r| r.id.into_string())
+                    .collect::<Vec<_>>()
             };
             assert_eq!(
                 names(h.playlists.holding(&h.alice, screen, &[]).await.unwrap()),
@@ -1360,11 +1364,13 @@ async fn saving_settings_with_shuffle_kept_leaves_the_round_as_it_is() {
             .play(&h.alice, &list, None, SHUFFLED)
             .await
             .unwrap();
-        let principal = h.alice.principal.to_string();
         let round = async || {
             h.playlists
                 .store
-                .playlist_place(&principal, &list)
+                .playlist_place(
+                    &h.alice.principal,
+                    &spoolframe_protocol::PlaylistId::from(list.as_str()),
+                )
                 .await
                 .unwrap()
                 .expect("a place")

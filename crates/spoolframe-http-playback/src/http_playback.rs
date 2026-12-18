@@ -310,13 +310,13 @@ impl HttpPlayback {
         };
         let token = {
             let mut tokens = self.tokens.lock();
-            let live = tokens.get(&handle.0).filter(|(token, made)| {
+            let live = tokens.get(handle.as_str()).filter(|(token, made)| {
                 *made == shape && self.bridge.last_request(token).is_some()
             });
             match live {
                 Some((token, _)) => token.clone(),
                 None => {
-                    if let Some((old, _)) = tokens.remove(&handle.0) {
+                    if let Some((old, _)) = tokens.remove(handle.as_str()) {
                         self.end(&old);
                     }
                     // No token without OS randomness: the port does not
@@ -326,14 +326,14 @@ impl HttpPlayback {
                         tracing::error!(error = %e, "cannot make an HTTP playback token");
                         HttpPlaybackRefusal::Off
                     })?;
-                    tokens.insert(handle.0.clone(), (token.clone(), shape));
+                    tokens.insert(handle.as_str().to_owned(), (token.clone(), shape));
                     token
                 }
             }
         };
         // Ended while its token was made: its end did not see the token.
         if self.services.playbacks.item(handle).is_none() {
-            self.forget(&handle.0);
+            self.forget(handle.as_str());
             return Err(HttpPlaybackRefusal::NoSuchPlayback);
         }
         let name = match shape {
@@ -355,7 +355,7 @@ impl HttpPlayback {
             services: self.services.clone(),
             handle: handle.clone(),
             session: playback.session.clone(),
-            endpoint: playback.endpoint.clone(),
+            endpoint: playback.endpoint,
             revision: watch::channel((playback.revision, 0)).0,
             origin: parking_lot::Mutex::new(None),
             marked: Default::default(),
@@ -365,7 +365,7 @@ impl HttpPlayback {
             Shape::Hls => Kind::hls(),
         };
         loop {
-            let token = crate::auth::SessionToken::generate()?.0;
+            let token = crate::auth::new_session_token()?.expose().to_owned();
             let stream = Stream::new(
                 source.clone(),
                 kind(),
@@ -453,7 +453,7 @@ struct Inner {
     services: Services,
     handle: PlaybackHandle,
     session: SessionId,
-    endpoint: String,
+    endpoint: spoolframe_protocol::EndpointKey,
     /// The playback's configuration revision as last read (it moves on a
     /// seek or a re-plan), and how many times the paired server's
     /// playback moved to another revision under a relayed read (P8-04):

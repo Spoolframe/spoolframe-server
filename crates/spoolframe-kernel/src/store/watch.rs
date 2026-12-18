@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use sqlx::{QueryBuilder, Sqlite};
 
 use spoolframe_policy::watch::WatchRules;
-use spoolframe_types::PlaybackState;
+use spoolframe_types::{ExternalId, MediaId, PlaybackState};
 
 use super::{Store, StoreError};
 use crate::principal::Principal;
@@ -14,8 +14,8 @@ use crate::principal::Principal;
 /// One item's state for one principal.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct WatchRow {
-    pub media_id: String,
-    pub show_id: Option<String>,
+    pub media_id: MediaId,
+    pub show_id: Option<MediaId>,
     pub position_ms: Option<i64>,
     pub duration_ms: Option<i64>,
     pub watched: bool,
@@ -68,8 +68,8 @@ impl Seen {
     /// Each top-level item's of `rows`, a user's: by a movie's id, or by
     /// the show's on each of its episodes' rows. One played less than
     /// `started_after_ms` and not watched has a time, and is not started.
-    pub fn of_rows(rows: &[WatchRow], started_after_ms: i64) -> HashMap<String, Seen> {
-        let mut seen: HashMap<String, Seen> = HashMap::new();
+    pub fn of_rows(rows: &[WatchRow], started_after_ms: i64) -> HashMap<MediaId, Seen> {
+        let mut seen: HashMap<MediaId, Seen> = HashMap::new();
         for row in rows {
             let top = row.show_id.as_ref().unwrap_or(&row.media_id);
             let entry = seen.entry(top.clone()).or_default();
@@ -87,14 +87,14 @@ impl Seen {
 /// A state to save.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchUpdate<'a> {
-    pub media_id: &'a str,
-    pub show_id: Option<&'a str>,
-    pub external_ids: &'a [String],
+    pub media_id: &'a MediaId,
+    pub show_id: Option<&'a MediaId>,
+    pub external_ids: &'a [ExternalId],
     /// For an episode, its show's external ids, as the catalog gives them:
     /// kept as `show_id`'s (`store::next_up::keep_show_ids`), and what finds the
     /// rows of the show's other copies a finish ends the run of
     /// (`spoolframe:next-up-remove`). None for a movie, or not known.
-    pub show_ids: &'a [String],
+    pub show_ids: &'a [ExternalId],
     pub position_ms: Option<i64>,
     pub duration_ms: Option<i64>,
     pub watched: bool,
@@ -127,8 +127,8 @@ const TITLE_ROWS: &str = "SELECT DISTINCT media_id FROM watch_state_ids \
 /// the rows to fold from.
 #[derive(Debug, Clone, Copy)]
 pub struct TitleRows<'a> {
-    pub ids: &'a [String],
-    pub rows: &'a [String],
+    pub ids: &'a [ExternalId],
+    pub rows: &'a [MediaId],
 }
 
 /// What [`Store::save_title_watch`] did.
@@ -260,7 +260,7 @@ impl Store {
         &self,
         principal: Principal,
         update: WatchUpdate<'_>,
-        folded: &[String],
+        folded: &[MediaId],
         resolved: Option<TitleRows<'_>>,
         at: impl Into<AsOf>,
     ) -> Result<TitleSaved, StoreError> {
@@ -268,7 +268,7 @@ impl Store {
         let principal = principal.to_string();
         let mut tx = self.begin_write().await?;
         if let Some(resolved) = resolved {
-            let rows: Vec<String> = if resolved.ids.is_empty() {
+            let rows: Vec<MediaId> = if resolved.ids.is_empty() {
                 Vec::new()
             } else {
                 sqlx::query_scalar(TITLE_ROWS)
@@ -359,8 +359,8 @@ impl Store {
     pub async fn title_rows(
         &self,
         principal: Principal,
-        title_ids: &[String],
-    ) -> Result<Vec<String>, StoreError> {
+        title_ids: &[ExternalId],
+    ) -> Result<Vec<MediaId>, StoreError> {
         if title_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -377,8 +377,8 @@ impl Store {
     pub async fn title_rows_by_id(
         &self,
         principal: Principal,
-        title_ids: &[String],
-    ) -> Result<Vec<(String, String)>, StoreError> {
+        title_ids: &[ExternalId],
+    ) -> Result<Vec<(ExternalId, MediaId)>, StoreError> {
         if title_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -400,8 +400,8 @@ impl Store {
     pub async fn hide_continue(
         &self,
         principal: Principal,
-        media_id: &str,
-        external_ids: &[String],
+        media_id: &MediaId,
+        external_ids: &[ExternalId],
     ) -> Result<(), StoreError> {
         let principal = principal.to_string();
         let mut tx = self.begin_write().await?;
@@ -439,7 +439,7 @@ impl Store {
     pub async fn unhide_continue(
         &self,
         principal: Principal,
-        media_id: &str,
+        media_id: &MediaId,
     ) -> Result<(), StoreError> {
         // One statement: it takes the writer when it starts, so it needs
         // no transaction of its own.
@@ -451,7 +451,7 @@ impl Store {
     pub async fn clear_hidden(
         &self,
         principal: Principal,
-        media_id: &str,
+        media_id: &MediaId,
     ) -> Result<(), StoreError> {
         // Throttled progress reports usually have nothing to clear. A
         // DELETE, even of no rows, would still acquire SQLite's writer.
@@ -475,8 +475,8 @@ impl Store {
 
     /// What `principal` removed from Continue watching or Next up: the
     /// MediaIds of those cards.
-    pub async fn hidden(&self, principal: Principal) -> Result<HashSet<String>, StoreError> {
-        let ids: Vec<String> =
+    pub async fn hidden(&self, principal: Principal) -> Result<HashSet<MediaId>, StoreError> {
+        let ids: Vec<MediaId> =
             sqlx::query_scalar("SELECT media_id FROM continue_hidden WHERE principal = ?1")
                 .bind(principal.to_string())
                 .fetch_all(&self.pool)
@@ -491,9 +491,9 @@ impl Store {
     pub async fn hidden_under_another_key(
         &self,
         principal: Principal,
-        media_id: &str,
-        external_ids: &[String],
-    ) -> Result<Option<String>, StoreError> {
+        media_id: &MediaId,
+        external_ids: &[ExternalId],
+    ) -> Result<Option<MediaId>, StoreError> {
         self.under_another_key(
             "continue_hidden",
             "continue_hidden_ids",
@@ -509,8 +509,8 @@ impl Store {
     pub async fn move_hidden(
         &self,
         principal: Principal,
-        from: &str,
-        to: &str,
+        from: &MediaId,
+        to: &MediaId,
     ) -> Result<(), StoreError> {
         // The ids follow through ON UPDATE CASCADE.
         sqlx::query(
@@ -533,9 +533,9 @@ impl Store {
     pub async fn watch_under_another_key(
         &self,
         principal: Principal,
-        media_id: &str,
-        external_ids: &[String],
-    ) -> Result<Option<String>, StoreError> {
+        media_id: &MediaId,
+        external_ids: &[ExternalId],
+    ) -> Result<Option<MediaId>, StoreError> {
         self.under_another_key(
             "watch_state",
             "watch_state_ids",
@@ -554,9 +554,9 @@ impl Store {
         table: &'static str,
         ids_table: &'static str,
         principal: Principal,
-        media_id: &str,
-        external_ids: &[String],
-    ) -> Result<Option<String>, StoreError> {
+        media_id: &MediaId,
+        external_ids: &[ExternalId],
+    ) -> Result<Option<MediaId>, StoreError> {
         if external_ids.is_empty() {
             return Ok(None);
         }
@@ -588,8 +588,8 @@ impl Store {
     pub async fn move_watch(
         &self,
         principal: Principal,
-        from: &str,
-        to: &str,
+        from: &MediaId,
+        to: &MediaId,
     ) -> Result<(), StoreError> {
         let principal = principal.to_string();
         // The ids follow through ON UPDATE CASCADE.
@@ -625,14 +625,14 @@ impl Store {
     pub async fn all_watch_ids(
         &self,
         principal: Principal,
-    ) -> Result<HashMap<String, Vec<String>>, StoreError> {
-        let rows: Vec<(String, String)> = sqlx::query_as(
+    ) -> Result<HashMap<MediaId, Vec<ExternalId>>, StoreError> {
+        let rows: Vec<(MediaId, ExternalId)> = sqlx::query_as(
             "SELECT media_id, external_id FROM watch_state_ids WHERE principal = ?1",
         )
         .bind(principal.to_string())
         .fetch_all(&self.pool)
         .await?;
-        let mut ids: HashMap<String, Vec<String>> = HashMap::new();
+        let mut ids: HashMap<MediaId, Vec<ExternalId>> = HashMap::new();
         for (media_id, external_id) in rows {
             ids.entry(media_id).or_default().push(external_id);
         }
@@ -675,8 +675,8 @@ impl Store {
     pub async fn watch_states(
         &self,
         principal: Principal,
-        media_ids: &[String],
-    ) -> Result<HashMap<String, WatchRow>, StoreError> {
+        media_ids: &[MediaId],
+    ) -> Result<HashMap<MediaId, WatchRow>, StoreError> {
         if media_ids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -728,7 +728,7 @@ impl Store {
         &self,
         principal: Principal,
         min_position_ms: i64,
-        show_ids: &[String],
+        show_ids: &[MediaId],
     ) -> Result<Vec<WatchRow>, StoreError> {
         if show_ids.is_empty() {
             return Ok(Vec::new());
@@ -752,7 +752,7 @@ impl Store {
 
     /// Every user's started and unwatched items, the most recently played
     /// first, each once: what frame previews are made for first (P3-13).
-    pub async fn in_progress_anyone(&self, limit: u32) -> Result<Vec<String>, StoreError> {
+    pub async fn in_progress_anyone(&self, limit: u32) -> Result<Vec<MediaId>, StoreError> {
         let rows: Vec<(String,)> = sqlx::query_as(
             "SELECT media_id FROM watch_state \
              WHERE watched = 0 AND position_ms > 0 \
@@ -761,7 +761,12 @@ impl Store {
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows.into_iter().map(|(id,)| id).collect())
+        // One an older build kept that is not a media id has no previews
+        // to make: left out, as its lookup failed then, and never the rest.
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id,)| id.parse().ok())
+            .collect())
     }
 
     /// Shows with an episode watched or in progress since `since` (Unix
@@ -775,7 +780,7 @@ impl Store {
         limit: u32,
         offset: u32,
         federated: bool,
-    ) -> Result<Vec<String>, StoreError> {
+    ) -> Result<Vec<MediaId>, StoreError> {
         Ok(sqlx::query_scalar(concat!(
             "SELECT show_id FROM watch_state \
              WHERE principal = ?1 AND show_id IS NOT NULL AND updated_at >= ?2 AND ",
@@ -796,9 +801,9 @@ impl Store {
     pub async fn watched_in_show(
         &self,
         principal: Principal,
-        show_id: &str,
-    ) -> Result<HashMap<String, i64>, StoreError> {
-        let rows: Vec<(String, i64)> = sqlx::query_as(
+        show_id: &MediaId,
+    ) -> Result<HashMap<MediaId, i64>, StoreError> {
+        let rows: Vec<(MediaId, i64)> = sqlx::query_as(
             "SELECT media_id, updated_at FROM watch_state \
              WHERE principal = ?1 AND show_id = ?2 AND watched = 1",
         )
@@ -813,7 +818,7 @@ impl Store {
 async fn clear_hidden<'e>(
     db: impl sqlx::SqliteExecutor<'e>,
     principal: &str,
-    media_id: &str,
+    media_id: &MediaId,
 ) -> Result<(), StoreError> {
     sqlx::query("DELETE FROM continue_hidden WHERE principal = ?1 AND media_id = ?2")
         .bind(principal)
@@ -839,7 +844,7 @@ async fn write_watch(
     // What the row was, for a write of watched only: whether it turns
     // watched now, and its show when the write does not name one
     // (another copy's write, P8-03). A progress write reads nothing.
-    let before: Option<(bool, Option<String>)> = if update.watched {
+    let before: Option<(bool, Option<MediaId>)> = if update.watched {
         sqlx::query_as(
             "SELECT watched, show_id FROM watch_state WHERE principal = ?1 AND media_id = ?2",
         )
@@ -896,7 +901,7 @@ async fn write_watch(
     let (row_watched, kept_show) = before.unwrap_or_default();
     if update.watched
         && !was_watched.unwrap_or(row_watched)
-        && let Some(show) = update.show_id.map(str::to_owned).or(kept_show)
+        && let Some(show) = update.show_id.cloned().or(kept_show)
     {
         super::next_up::end_runs(tx, principal, &show, update.show_ids, updated_at).await?;
     }
@@ -922,7 +927,7 @@ mod tests {
             .unwrap();
         tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            store.clear_hidden(ALICE, "plex:episode:1"),
+            store.clear_hidden(ALICE, &"plex:episode:1".parse().unwrap()),
         )
         .await
         .expect("a no-op clear tried to acquire the writer")
@@ -930,16 +935,19 @@ mod tests {
         sqlx::query("ROLLBACK").execute(&mut *writer).await.unwrap();
         // A later hide must still be cleared on the next progress report.
         store
-            .hide_continue(ALICE, "plex:episode:1", &[])
+            .hide_continue(ALICE, &"plex:episode:1".parse().unwrap(), &[])
             .await
             .unwrap();
-        store.clear_hidden(ALICE, "plex:episode:1").await.unwrap();
+        store
+            .clear_hidden(ALICE, &"plex:episode:1".parse().unwrap())
+            .await
+            .unwrap();
         assert!(store.hidden(ALICE).await.unwrap().is_empty());
     }
 
-    fn at<'a>(media_id: &'a str, position_ms: i64, ids: &'a [String]) -> WatchUpdate<'a> {
+    fn at<'a>(media_id: &'a str, position_ms: i64, ids: &'a [ExternalId]) -> WatchUpdate<'a> {
         WatchUpdate {
-            media_id,
+            media_id: crate::store::test_helpers::parsed(media_id),
             show_id: None,
             external_ids: ids,
             show_ids: &[],
@@ -973,7 +981,10 @@ mod tests {
             .await
             .unwrap();
         let positions: Vec<_> = store
-            .watch_states(ALICE, &[id.to_owned(), "plex:movie:2".to_owned()])
+            .watch_states(
+                ALICE,
+                &[id.parse().unwrap(), "plex:movie:2".parse().unwrap()],
+            )
             .await
             .unwrap()
             .into_values()
@@ -1001,18 +1012,22 @@ mod tests {
             .save_title_watch(
                 ALICE,
                 at("plex:movie:1", 1_000, &[]),
-                &[remote.to_owned()],
+                &[remote.parse().unwrap()],
                 None,
                 Some(200),
             )
             .await
             .unwrap();
         let kept = store
-            .watch_states(ALICE, &[remote.to_owned()])
+            .watch_states(ALICE, &[remote.parse().unwrap()])
             .await
             .unwrap();
         assert_eq!(
-            (written, kept.get(remote).and_then(|row| row.position_ms)),
+            (
+                written,
+                kept.get(crate::store::test_helpers::parsed(remote))
+                    .and_then(|row| row.position_ms)
+            ),
             (TitleSaved::Older, Some(5_000))
         );
     }
@@ -1026,9 +1041,9 @@ mod tests {
         let store = store("title-moved").await;
         let remote = "fed:movie:aaaaaaaaaaaaaaaa:plex:movie:1";
         let own = "plex:movie:1";
-        let ids = ["tmdb://1".to_owned()];
+        let ids = [ExternalId::from("tmdb://1")];
         // As the caller read them: the paired server's row alone.
-        let read = [remote.to_owned()];
+        let read = [remote.parse().unwrap()];
         // Since: this server's own copy played, newer, and the title's ids
         // are its row's.
         store
@@ -1050,11 +1065,15 @@ mod tests {
             .await
             .unwrap();
         let rows = store
-            .watch_states(ALICE, &[remote.to_owned(), own.to_owned()])
+            .watch_states(ALICE, &[remote.parse().unwrap(), own.parse().unwrap()])
             .await
             .unwrap();
         assert_eq!(
-            (written, rows.len(), rows[own].position_ms),
+            (
+                written,
+                rows.len(),
+                rows[crate::store::test_helpers::parsed(own)].position_ms
+            ),
             (TitleSaved::Moved, 1, Some(600_000))
         );
     }
@@ -1084,12 +1103,20 @@ mod tests {
             .save_title_watch(ALICE, played(), &[], None, AsOf::NotOlder(200))
             .await
             .unwrap();
-        let kept = store.hidden(ALICE).await.unwrap().contains(id);
+        let kept = store
+            .hidden(ALICE)
+            .await
+            .unwrap()
+            .contains(crate::store::test_helpers::parsed(id));
         store
             .save_title_watch(ALICE, played(), &[], None, AsOf::NotOlder(300))
             .await
             .unwrap();
-        let cleared = !store.hidden(ALICE).await.unwrap().contains(id);
+        let cleared = !store
+            .hidden(ALICE)
+            .await
+            .unwrap()
+            .contains(crate::store::test_helpers::parsed(id));
         assert_eq!((kept, cleared), (true, true));
     }
 
@@ -1114,10 +1141,10 @@ mod tests {
             .unwrap();
         let (page, total) = store.watch_history(ALICE, 0, 2).await.unwrap();
         assert_eq!(total, 3);
-        let ids: Vec<&str> = page.iter().map(|r| r.media_id.as_str()).collect();
+        let ids: Vec<String> = page.iter().map(|r| r.media_id.to_string()).collect();
         assert_eq!(ids, ["plex:movie:2", "plex:movie:3"]);
         let (rest, _) = store.watch_history(ALICE, 2, 2).await.unwrap();
-        assert_eq!(rest[0].media_id, "plex:movie:1");
+        assert_eq!(rest[0].media_id.to_string(), "plex:movie:1");
         assert_eq!(rest.len(), 1);
     }
 
@@ -1125,7 +1152,10 @@ mod tests {
     async fn a_hide_is_per_principal_and_cleared_by_a_write_for_that_item_only() {
         let store = store("hidden").await;
         for id in ["plex:movie:1", "plex:episode:70", "plex:episode:71"] {
-            store.hide_continue(ALICE, id, &[]).await.unwrap();
+            store
+                .hide_continue(ALICE, crate::store::test_helpers::parsed(id), &[])
+                .await
+                .unwrap();
         }
         assert_eq!(store.hidden(ALICE).await.unwrap().len(), 3);
         assert!(store.hidden(BOB).await.unwrap().is_empty());
@@ -1136,13 +1166,13 @@ mod tests {
             .unwrap();
         // Another episode of the same show leaves 71 hidden.
         let episode = WatchUpdate {
-            show_id: Some("plex:show:7"),
+            show_id: Some(&"plex:show:7".parse().unwrap()),
             ..at("plex:episode:70", 120_000, &[])
         };
         store.save_watch(ALICE, episode).await.unwrap();
         assert_eq!(
             store.hidden(ALICE).await.unwrap(),
-            ["plex:episode:71".to_owned()].into()
+            ["plex:episode:71".parse().unwrap()].into()
         );
     }
 
@@ -1150,7 +1180,7 @@ mod tests {
     async fn a_write_from_elsewhere_leaves_a_hide_alone() {
         let store = store("hidden-sync").await;
         store
-            .hide_continue(ALICE, "plex:movie:1", &[])
+            .hide_continue(ALICE, &"plex:movie:1".parse().unwrap(), &[])
             .await
             .unwrap();
         let synced = WatchUpdate {
@@ -1158,30 +1188,49 @@ mod tests {
             ..at("plex:movie:1", 120_000, &[])
         };
         store.save_watch_at(ALICE, synced, 1).await.unwrap();
-        assert!(store.hidden(ALICE).await.unwrap().contains("plex:movie:1"));
-        store.unhide_continue(ALICE, "plex:movie:1").await.unwrap();
+        assert!(
+            store
+                .hidden(ALICE)
+                .await
+                .unwrap()
+                .contains(&"plex:movie:1".parse().unwrap())
+        );
+        store
+            .unhide_continue(ALICE, &"plex:movie:1".parse().unwrap())
+            .await
+            .unwrap();
         assert!(store.hidden(ALICE).await.unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn a_hide_is_found_and_moved_through_its_external_ids() {
         let store = store("hidden-relink").await;
-        let ids = vec!["imdb://tt0078748".to_owned()];
+        let ids = vec![ExternalId::from("imdb://tt0078748")];
         store
-            .hide_continue(ALICE, "plex:movie:1", &ids)
+            .hide_continue(ALICE, &"plex:movie:1".parse().unwrap(), &ids)
             .await
             .unwrap();
         let old = store
-            .hidden_under_another_key(ALICE, "plex:movie:99", &ids)
+            .hidden_under_another_key(ALICE, &"plex:movie:99".parse().unwrap(), &ids)
             .await
             .unwrap();
-        assert_eq!(old.as_deref(), Some("plex:movie:1"));
+        assert_eq!(
+            old.as_ref().map(ToString::to_string).as_deref(),
+            Some("plex:movie:1")
+        );
         store
-            .move_hidden(ALICE, "plex:movie:1", "plex:movie:99")
+            .move_hidden(
+                ALICE,
+                &"plex:movie:1".parse().unwrap(),
+                &"plex:movie:99".parse().unwrap(),
+            )
             .await
             .unwrap();
         let hidden = store.hidden(ALICE).await.unwrap();
-        assert!(hidden.contains("plex:movie:99") && !hidden.contains("plex:movie:1"));
+        assert!(
+            hidden.contains(&"plex:movie:99".parse().unwrap())
+                && !hidden.contains(&"plex:movie:1".parse().unwrap())
+        );
     }
 
     /// M8-04: a paired server's item hidden under a local title's id does
@@ -1189,20 +1238,27 @@ mod tests {
     #[tokio::test]
     async fn a_paired_server_s_item_takes_no_hide_s_id_from_a_local_one() {
         let store = store("hidden-fed").await;
-        let ids = vec!["imdb://tt0078748".to_owned()];
+        let ids = vec![ExternalId::from("imdb://tt0078748")];
         store
-            .hide_continue(ALICE, "plex:movie:1", &ids)
+            .hide_continue(ALICE, &"plex:movie:1".parse().unwrap(), &ids)
             .await
             .unwrap();
         store
-            .hide_continue(ALICE, "fed:movie:aaaaaaaaaaaaaaaa:plex:movie:1", &ids)
+            .hide_continue(
+                ALICE,
+                &"fed:movie:aaaaaaaaaaaaaaaa:plex:movie:1".parse().unwrap(),
+                &ids,
+            )
             .await
             .unwrap();
         let old = store
-            .hidden_under_another_key(ALICE, "plex:movie:99", &ids)
+            .hidden_under_another_key(ALICE, &"plex:movie:99".parse().unwrap(), &ids)
             .await
             .unwrap();
-        assert_eq!(old.as_deref(), Some("plex:movie:1"));
+        assert_eq!(
+            old.as_ref().map(ToString::to_string).as_deref(),
+            Some("plex:movie:1")
+        );
     }
 
     async fn store(test: &str) -> TestStore {
@@ -1291,11 +1347,26 @@ mod tests {
             .save_watch_at(BOB, at("plex:movie:4", 0, &[]), 500)
             .await
             .unwrap();
+        let anyone =
+            |ids: Vec<MediaId>| -> Vec<String> { ids.iter().map(ToString::to_string).collect() };
         assert_eq!(
-            store.in_progress_anyone(10).await.unwrap(),
+            anyone(store.in_progress_anyone(10).await.unwrap()),
             ["plex:movie:2", "plex:movie:1"]
         );
-        assert_eq!(store.in_progress_anyone(1).await.unwrap(), ["plex:movie:2"]);
+        assert_eq!(
+            anyone(store.in_progress_anyone(1).await.unwrap()),
+            ["plex:movie:2"]
+        );
+        // An older build's row whose item is not a media id: left out, the
+        // rest still listed.
+        sqlx::query("UPDATE watch_state SET media_id = 'future:1' WHERE media_id = 'plex:movie:1'")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            anyone(store.in_progress_anyone(10).await.unwrap()),
+            ["plex:movie:2"]
+        );
     }
 
     #[tokio::test]
@@ -1309,11 +1380,17 @@ mod tests {
             .save_watch(BOB, at("plex:movie:1", 900_000, &[]))
             .await
             .unwrap();
-        let ids = ["plex:movie:1".to_owned()];
+        let ids = ["plex:movie:1".parse().unwrap()];
         let alice = store.watch_states(ALICE, &ids).await.unwrap();
         let bob = store.watch_states(BOB, &ids).await.unwrap();
-        assert_eq!(alice["plex:movie:1"].position_ms, Some(120_000));
-        assert_eq!(bob["plex:movie:1"].position_ms, Some(900_000));
+        assert_eq!(
+            alice[&"plex:movie:1".parse().unwrap()].position_ms,
+            Some(120_000)
+        );
+        assert_eq!(
+            bob[&"plex:movie:1".parse().unwrap()].position_ms,
+            Some(900_000)
+        );
     }
 
     #[tokio::test]
@@ -1325,42 +1402,60 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let ids: Vec<String> = (0..8).map(|n| format!("plex:movie:{n}")).collect();
+        let ids: Vec<MediaId> = (0..8)
+            .map(|n| format!("plex:movie:{n}").parse().unwrap())
+            .collect();
         assert_eq!(store.watch_states(ALICE, &ids).await.unwrap().len(), 5);
     }
 
     #[tokio::test]
     async fn a_state_is_found_and_moved_through_its_external_ids() {
         let store = store("relink").await;
-        let ids = vec!["imdb://tt0078748".to_owned(), "tmdb://348".to_owned()];
+        let ids = vec![
+            ExternalId::from("imdb://tt0078748"),
+            ExternalId::from("tmdb://348"),
+        ];
         store
             .save_watch(ALICE, at("plex:movie:1", 120_000, &ids))
             .await
             .unwrap();
 
         // Plex rebuilt the library: the same movie is now plex:movie:99.
-        let new_ids = vec!["tmdb://348".to_owned()];
+        let new_ids = vec![ExternalId::from("tmdb://348")];
         let old = store
-            .watch_under_another_key(ALICE, "plex:movie:99", &new_ids)
+            .watch_under_another_key(ALICE, &"plex:movie:99".parse().unwrap(), &new_ids)
             .await
             .unwrap();
-        assert_eq!(old.as_deref(), Some("plex:movie:1"));
+        assert_eq!(
+            old.as_ref().map(ToString::to_string).as_deref(),
+            Some("plex:movie:1")
+        );
         store
-            .move_watch(ALICE, "plex:movie:1", "plex:movie:99")
+            .move_watch(
+                ALICE,
+                &"plex:movie:1".parse().unwrap(),
+                &"plex:movie:99".parse().unwrap(),
+            )
             .await
             .unwrap();
         let found = store
             .watch_states(
                 ALICE,
-                &["plex:movie:99".to_owned(), "plex:movie:1".to_owned()],
+                &[
+                    "plex:movie:99".parse().unwrap(),
+                    "plex:movie:1".parse().unwrap(),
+                ],
             )
             .await
             .unwrap();
         assert_eq!(found.len(), 1);
-        assert_eq!(found["plex:movie:99"].position_ms, Some(120_000));
+        assert_eq!(
+            found[&"plex:movie:99".parse().unwrap()].position_ms,
+            Some(120_000)
+        );
         // Nothing to move a second time.
         let again = store
-            .watch_under_another_key(ALICE, "plex:movie:99", &new_ids)
+            .watch_under_another_key(ALICE, &"plex:movie:99".parse().unwrap(), &new_ids)
             .await
             .unwrap();
         assert_eq!(again, None);
@@ -1371,7 +1466,7 @@ mod tests {
     #[tokio::test]
     async fn a_state_is_not_moved_onto_a_key_that_has_one() {
         let store = store("relink-taken").await;
-        let ids = vec!["imdb://tt0078748".to_owned()];
+        let ids = vec![ExternalId::from("imdb://tt0078748")];
         store
             .save_watch(ALICE, at("plex:movie:1", 120_000, &ids))
             .await
@@ -1381,33 +1476,50 @@ mod tests {
             .await
             .unwrap();
         store
-            .move_watch(ALICE, "plex:movie:1", "plex:movie:99")
+            .move_watch(
+                ALICE,
+                &"plex:movie:1".parse().unwrap(),
+                &"plex:movie:99".parse().unwrap(),
+            )
             .await
             .unwrap();
         let found = store
             .watch_states(
                 ALICE,
-                &["plex:movie:99".to_owned(), "plex:movie:1".to_owned()],
+                &[
+                    "plex:movie:99".parse().unwrap(),
+                    "plex:movie:1".parse().unwrap(),
+                ],
             )
             .await
             .unwrap();
-        assert_eq!(found["plex:movie:1"].position_ms, Some(120_000));
-        assert_eq!(found["plex:movie:99"].position_ms, Some(900_000));
+        assert_eq!(
+            found[&"plex:movie:1".parse().unwrap()].position_ms,
+            Some(120_000)
+        );
+        assert_eq!(
+            found[&"plex:movie:99".parse().unwrap()].position_ms,
+            Some(900_000)
+        );
     }
 
     #[tokio::test]
     async fn a_hide_is_not_moved_onto_a_key_that_has_one() {
         let store = store("hidden-relink-taken").await;
         store
-            .hide_continue(ALICE, "plex:movie:1", &[])
+            .hide_continue(ALICE, &"plex:movie:1".parse().unwrap(), &[])
             .await
             .unwrap();
         store
-            .hide_continue(ALICE, "plex:movie:99", &[])
+            .hide_continue(ALICE, &"plex:movie:99".parse().unwrap(), &[])
             .await
             .unwrap();
         store
-            .move_hidden(ALICE, "plex:movie:1", "plex:movie:99")
+            .move_hidden(
+                ALICE,
+                &"plex:movie:1".parse().unwrap(),
+                &"plex:movie:99".parse().unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(store.hidden(ALICE).await.unwrap().len(), 2);
@@ -1416,13 +1528,13 @@ mod tests {
     #[tokio::test]
     async fn another_principal_s_state_is_never_found() {
         let store = store("relink-other").await;
-        let ids = vec!["imdb://tt0078748".to_owned()];
+        let ids = vec![ExternalId::from("imdb://tt0078748")];
         store
             .save_watch(BOB, at("plex:movie:1", 120_000, &ids))
             .await
             .unwrap();
         let old = store
-            .watch_under_another_key(ALICE, "plex:movie:99", &ids)
+            .watch_under_another_key(ALICE, &"plex:movie:99".parse().unwrap(), &ids)
             .await
             .unwrap();
         assert_eq!(old, None);
@@ -1458,7 +1570,7 @@ mod tests {
             .await
             .unwrap()
             .into_iter()
-            .map(|r| r.media_id)
+            .map(|r| r.media_id.to_string())
             .collect();
         assert_eq!(got, ["plex:movie:4", "plex:movie:1"]);
     }

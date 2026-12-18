@@ -217,7 +217,7 @@ fn walk_tags(library: &Library) -> Vec<Tag> {
 /// last played: those played, by when, then the rest in title order.
 fn by_watch_state(
     walked: Vec<Listed>,
-    seen: &HashMap<String, Seen>,
+    seen: &HashMap<MediaId, Seen>,
     sort: ItemSort,
     filter: &ItemFilter,
 ) -> Vec<MediaId> {
@@ -225,7 +225,7 @@ fn by_watch_state(
     let mut kept: Vec<(Listed, Option<i64>)> = walked
         .into_iter()
         .filter_map(|listed| {
-            let seen = seen.get(&listed.id.to_string()).unwrap_or(&none);
+            let seen = seen.get(&listed.id).unwrap_or(&none);
             let show = listed.id.kind() == MediaKind::Show;
             let state = seen.state(listed.leaves, show);
             let keep = filter.watched.is_empty() || filter.watched.contains(&state);

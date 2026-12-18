@@ -2,6 +2,7 @@
 //! grouped into shows and films, what to continue watching, the copy of
 //! an item to play, and what each profile keeps here.
 
+use spoolframe_protocol::UserId;
 use std::collections::HashMap;
 
 use spoolframe_types::{Item, MediaId};
@@ -37,8 +38,8 @@ pub struct DownloadLibrary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct ProfileHere {
-    pub server: String,
-    pub user_id: String,
+    pub server: spoolframe_protocol::EndpointKey,
+    pub user_id: UserId,
     /// Empty when every file they hold here was fetched by another
     /// profile.
     pub username: String,
@@ -181,7 +182,7 @@ pub(super) fn of_item(
 ) -> Option<LocalDownload> {
     downloads
         .into_iter()
-        .filter(|d| d.server == server && d.item.id() == id)
+        .filter(|d| d.server.to_string() == server && d.item.id() == id)
         .max_by_key(|d| (finished(d), d.created_at))
 }
 
@@ -206,8 +207,12 @@ impl Downloads {
 
     /// The active profile's download of `id` on `server` to play in
     /// place of the server's: the finished copy wins.
-    pub fn of_item(&self, server: &str, id: &MediaId) -> Option<LocalDownload> {
-        of_item(self.list_of(id), server, id)
+    pub fn of_item(
+        &self,
+        server: &spoolframe_protocol::EndpointKey,
+        id: &MediaId,
+    ) -> Option<LocalDownload> {
+        of_item(self.list_of(id), &server.to_string(), id)
     }
 
     /// Every profile with downloads on this device and what they take,
@@ -223,7 +228,7 @@ pub(super) fn profiles_here(shared: &Shared) -> DownloadsHere {
     let Some(store) = &shared.store else {
         return DownloadsHere::default();
     };
-    let mut profiles: HashMap<(String, String), ProfileHere> = HashMap::new();
+    let mut profiles: HashMap<(String, UserId), ProfileHere> = HashMap::new();
     let mut total_bytes = 0;
     for m in store.scan() {
         if m.kind == EntryKind::Unknown {
@@ -231,7 +236,7 @@ pub(super) fn profiles_here(shared: &Shared) -> DownloadsHere {
         }
         let bytes = shared.received_of(&m);
         total_bytes += bytes;
-        let mut users: Vec<&str> = m.holds.iter().filter_map(|h| h.user.as_deref()).collect();
+        let mut users: Vec<&UserId> = m.holds.iter().filter_map(|h| h.user.as_ref()).collect();
         users.sort_unstable();
         users.dedup();
         // Freed only when nothing else holds it: not another profile,
@@ -239,9 +244,9 @@ pub(super) fn profiles_here(shared: &Shared) -> DownloadsHere {
         let alone = users.len() == 1 && m.holds.iter().all(|h| h.user.is_some());
         for user in users {
             let profile = profiles
-                .entry((m.server.clone(), user.to_owned()))
+                .entry((m.server.clone().to_string(), user.to_owned()))
                 .or_insert_with(|| ProfileHere {
-                    server: m.server.clone(),
+                    server: m.server,
                     user_id: user.to_owned(),
                     username: String::new(),
                     downloads: 0,
@@ -249,7 +254,7 @@ pub(super) fn profiles_here(shared: &Shared) -> DownloadsHere {
                     own_bytes: 0,
                 });
             // A manifest names only the user whose session fetched it.
-            if user == m.user_id {
+            if *user == m.user_id {
                 profile.username = m.username.clone();
             }
             profile.downloads += 1;

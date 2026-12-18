@@ -23,7 +23,7 @@ impl ClientProtocol {
             // that one download.
             Request::RemoteGrant { id, download } => self
                 .session()
-                .remote_grant(&caller, &id, download.as_deref())
+                .remote_grant(&caller, &id, download.as_ref())
                 .await
                 .map(Reply::RemoteGranted)
                 .map_err(session_error),
@@ -83,7 +83,7 @@ pub(in crate::client) async fn follow_remote(
     if remote.upgrade().is_none() {
         return;
     }
-    tracing::info!(handle = %handle.0, %error, "the paired server a playback plays from ended it; it ends");
+    tracing::info!(handle = %handle.as_str(), %error, "the paired server a playback plays from ended it; it ends");
     let why = crate::playback::EndReason::Failed(spoolframe_services::vod::ORIGIN_GONE.into());
     // Stopped there is stopped here: the device does not start it again.
     if stopped {
@@ -94,7 +94,7 @@ pub(in crate::client) async fn follow_remote(
     streams.send(
         device,
         Event::PlaybackEnded {
-            error: playback_refusal(playbacks.gone(&handle.0)),
+            error: playback_refusal(playbacks.gone(handle.as_str())),
             handle,
         },
     );

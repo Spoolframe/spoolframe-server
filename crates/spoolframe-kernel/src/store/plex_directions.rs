@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use spoolframe_admin_api::SyncDirection;
 
+use super::ids::PlexServerId;
 use super::{Store, StoreError};
 use crate::principal::Principal;
 
@@ -15,8 +16,8 @@ impl Store {
     pub async fn plex_sync_directions(
         &self,
         principal: Principal,
-    ) -> Result<HashMap<String, SyncDirection>, StoreError> {
-        let rows: Vec<(String, String)> = sqlx::query_as(
+    ) -> Result<HashMap<PlexServerId, SyncDirection>, StoreError> {
+        let rows: Vec<(PlexServerId, String)> = sqlx::query_as(
             "SELECT server, direction FROM plex_sync_directions WHERE principal = ?1",
         )
         .bind(principal.to_string())
@@ -32,7 +33,7 @@ impl Store {
     pub async fn plex_sync_direction(
         &self,
         principal: Principal,
-        server: &str,
+        server: &PlexServerId,
     ) -> Result<SyncDirection, StoreError> {
         Ok(self
             .plex_sync_directions(principal)
@@ -47,7 +48,7 @@ impl Store {
     /// written after the first seed. Whether this seeded.
     pub async fn seed_plex_sync_directions(
         &self,
-        rows: &[(Principal, String, SyncDirection)],
+        rows: &[(Principal, PlexServerId, SyncDirection)],
     ) -> Result<bool, StoreError> {
         let mut tx = self.begin_write().await?;
         let seeded: Option<i64> = sqlx::query_scalar("SELECT seeded_at FROM plex_sync_seeded")
@@ -81,7 +82,7 @@ impl Store {
     pub async fn set_plex_sync_direction(
         &self,
         principal: Principal,
-        server: &str,
+        server: &PlexServerId,
         direction: SyncDirection,
     ) -> Result<(), StoreError> {
         sqlx::query(
@@ -113,23 +114,32 @@ mod tests {
             .unwrap();
         let alice = Principal::LocalUser(id);
         assert_eq!(
-            store.plex_sync_direction(alice, "plex").await.unwrap(),
+            store
+                .plex_sync_direction(alice, &"plex".into())
+                .await
+                .unwrap(),
             SyncDirection::Both
         );
         store
-            .set_plex_sync_direction(alice, "cabin", SyncDirection::ToPlex)
+            .set_plex_sync_direction(alice, &"cabin".into(), SyncDirection::ToPlex)
             .await
             .unwrap();
         store
-            .set_plex_sync_direction(alice, "cabin", SyncDirection::FromPlex)
+            .set_plex_sync_direction(alice, &"cabin".into(), SyncDirection::FromPlex)
             .await
             .unwrap();
         assert_eq!(
-            store.plex_sync_direction(alice, "cabin").await.unwrap(),
+            store
+                .plex_sync_direction(alice, &"cabin".into())
+                .await
+                .unwrap(),
             SyncDirection::FromPlex
         );
         assert_eq!(
-            store.plex_sync_direction(alice, "plex").await.unwrap(),
+            store
+                .plex_sync_direction(alice, &"plex".into())
+                .await
+                .unwrap(),
             SyncDirection::Both
         );
         store.delete_user("alice").await.unwrap();

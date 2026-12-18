@@ -334,8 +334,12 @@ pub trait PlaybackBackend: Send + Sync + 'static {
     /// The server's subtitle timing changes, and the server's key they
     /// name: a managed playback follows its own track's; `None` with no
     /// server.
-    fn subtitle_timings(&self)
-    -> Option<(String, broadcast::Receiver<crate::SubtitleTimingEvent>)>;
+    fn subtitle_timings(
+        &self,
+    ) -> Option<(
+        spoolframe_protocol::EndpointKey,
+        broadcast::Receiver<crate::SubtitleTimingEvent>,
+    )>;
     /// How a paired server's item plays now
     /// ([`ManagedPlayback::route`]); `None` for any other backend.
     fn route(&self) -> Option<crate::RemoteMode>;
@@ -503,9 +507,12 @@ impl PlaybackBackend for Session {
     }
     fn subtitle_timings(
         &self,
-    ) -> Option<(String, broadcast::Receiver<crate::SubtitleTimingEvent>)> {
+    ) -> Option<(
+        spoolframe_protocol::EndpointKey,
+        broadcast::Receiver<crate::SubtitleTimingEvent>,
+    )> {
         Some((
-            self.server.to_string(),
+            crate::client::endpoint_key(&self.server),
             self.client.subtitle_timing_events(),
         ))
     }
@@ -1500,7 +1507,7 @@ impl ManagedPlayback {
         if &state.playback.handle != handle || state.ended.is_some() {
             return;
         }
-        tracing::info!(handle = %handle.0, "an admin stopped the playback");
+        tracing::info!(handle = %handle.as_str(), "an admin stopped the playback");
         state.ended = Some(SdkError::PlaybackStopped);
         drop(state);
         self.0.settled.send_replace(true);
@@ -2159,7 +2166,7 @@ impl ManagedPlayback {
             }
             if counted && state.resumes.len() >= Self::MAX_RESUMES {
                 tracing::warn!(
-                    handle = %old.0,
+                    handle = %old.as_str(),
                     "the playback expired again; not resuming it more than {} times in {} s",
                     Self::MAX_RESUMES,
                     Self::RESUME_WINDOW.as_secs()
@@ -2196,7 +2203,7 @@ impl ManagedPlayback {
             Ok(admission) => admission,
             Err(error) => {
                 if revival(restart) && ends_for_good(&error) {
-                    tracing::info!(handle = %old.0, %error, "the playback cannot be resumed");
+                    tracing::info!(handle = %old.as_str(), %error, "the playback cannot be resumed");
                     self.0.state.lock().ended = Some(error.clone());
                     self.0.settled.send_replace(true);
                 }
@@ -2206,7 +2213,7 @@ impl ManagedPlayback {
         let next = admission.playback.as_ref().expect("admitted playback");
         if matches!(restart, Restart::Resume { .. }) && !continues(&before, next) {
             // Dropping the admission stops the new playback.
-            tracing::info!(handle = %old.0, "the resumed playback plays differently; not swapped in");
+            tracing::info!(handle = %old.as_str(), "the resumed playback plays differently; not swapped in");
             self.0.state.lock().ended = Some(SdkError::PlaybackChanged);
             self.0.settled.send_replace(true);
             return Err(SdkError::PlaybackChanged);
@@ -2237,8 +2244,8 @@ impl ManagedPlayback {
             }
         }
         tracing::info!(
-            old = %old.0,
-            new = %next.handle.0,
+            old = %old.as_str(),
+            new = %next.handle.as_str(),
             start_ms = options.start.map(|s| s.as_millis() as u64),
             "the server had ended the playback; started it again"
         );
@@ -2478,7 +2485,7 @@ impl ManagedPlayback {
         let next = state.playback.clone();
         drop(state);
         tracing::info!(
-            handle = %p.handle.0,
+            handle = %p.handle.as_str(),
             link_bitrate,
             epoch = next.epoch,
             "the playback was planned again for its link"
@@ -3099,7 +3106,7 @@ mod tests {
     }
     fn playback(n: usize) -> Playback {
         Playback {
-            handle: PlaybackHandle(n.to_string()),
+            handle: PlaybackHandle::from(n.to_string()),
             plan: PlaybackPlan::Direct {
                 container: Container::Matroska,
                 video: None,
@@ -3191,7 +3198,7 @@ mod tests {
             self.reads.fetch_add(1, SeqCst);
             if self.stopped.load(SeqCst) {
                 Err(SdkError::PlaybackStopped)
-            } else if h.0 == "1" && self.expired.load(SeqCst) {
+            } else if h.as_str() == "1" && self.expired.load(SeqCst) {
                 Err(SdkError::PlaybackExpired)
             } else {
                 Ok(vec![42])
@@ -3252,17 +3259,17 @@ mod tests {
             if self.stopped.load(SeqCst) && !self.routed.load(SeqCst) {
                 return Err(SdkError::PlaybackStopped);
             }
-            if h.0 == "1" && self.expired.load(SeqCst) {
+            if h.as_str() == "1" && self.expired.load(SeqCst) {
                 return Err(SdkError::PlaybackExpired);
             }
             self.events
                 .lock()
-                .push(format!("progress:{}:{}", h.0, p.as_secs()));
+                .push(format!("progress:{}:{}", h.as_str(), p.as_secs()));
             Ok(())
         }
         async fn stop(&self, h: &PlaybackHandle) -> Result<(), SdkError> {
             self.sent("stop");
-            self.events.lock().push(format!("stop:{}", h.0));
+            self.events.lock().push(format!("stop:{}", h.as_str()));
             self.entered.notify_one();
             Ok(())
         }
@@ -3274,7 +3281,7 @@ mod tests {
         ) -> Result<PlaybackChange, SdkError> {
             self.events.lock().push(format!(
                 "quality:{}:{quality:?}:{}",
-                h.0,
+                h.as_str(),
                 replan.position.as_secs()
             ));
             if self.hold_quality.swap(false, SeqCst) {
@@ -3296,9 +3303,15 @@ mod tests {
         }
         fn subtitle_timings(
             &self,
-        ) -> Option<(String, broadcast::Receiver<crate::SubtitleTimingEvent>)> {
+        ) -> Option<(
+            spoolframe_protocol::EndpointKey,
+            broadcast::Receiver<crate::SubtitleTimingEvent>,
+        )> {
             let timings = self.timings.lock();
-            Some(("srv".into(), timings.as_ref()?.subscribe()))
+            Some((
+                spoolframe_protocol::EndpointKey::from_bytes([1; 32]),
+                timings.as_ref()?.subscribe(),
+            ))
         }
         async fn read_subtitle(&self, _: &PlaybackHandle) -> Result<Subtitle, SdkError> {
             self.events.lock().push("subtitle".into());
@@ -3376,7 +3389,7 @@ mod tests {
     }
     fn share(handle: &str, max_bitrate: Option<u64>) -> PlaybackShare {
         PlaybackShare {
-            handle: PlaybackHandle(handle.into()),
+            handle: PlaybackHandle::from(handle),
             max_bitrate,
         }
     }
@@ -3393,8 +3406,8 @@ mod tests {
                 p.is_planned(&now.plan),
                 p.is_planned(&playback(1).plan),
                 p.is_converted(),
-                p.is_handle(&PlaybackHandle("1".into())),
-                p.is_handle(&PlaybackHandle("2".into())),
+                p.is_handle(&PlaybackHandle::from("1")),
+                p.is_handle(&PlaybackHandle::from("2")),
             ),
             (true, false, true, true, false)
         );
@@ -3654,7 +3667,7 @@ mod tests {
         b.expired.store(true, SeqCst);
         p.report_position(Duration::from_secs(42)).unwrap();
         let limited = p.limit(1_000_000).await.map(|p| p.handle);
-        assert_eq!(limited, Ok(PlaybackHandle("2".into())));
+        assert_eq!(limited, Ok(PlaybackHandle::from("2")));
         assert!(
             b.events.lock().contains(&"progress:2:42".into()),
             "{:?}",
@@ -3698,7 +3711,7 @@ mod tests {
         assert!(tokio::runtime::Handle::try_current().is_err());
         let read = block_on_plain_thread(p.read(0, 1));
         assert_eq!(read, Ok(vec![42]));
-        assert_eq!(p.snapshot().handle, PlaybackHandle("2".into()));
+        assert_eq!(p.snapshot().handle, PlaybackHandle::from("2"));
         drop(p);
         drop(runtime);
     }
@@ -3748,7 +3761,7 @@ mod tests {
         assert_eq!(c.unwrap(), vec![42]);
         assert_eq!(b.starts.load(SeqCst), 2);
         changes.changed().await.unwrap();
-        assert_eq!(changes.borrow().handle.0, "2");
+        assert_eq!(changes.borrow().handle.as_str(), "2");
         // A replacement handle can reuse epoch zero. Its bytes do not belong
         // in a reader of the previous handle, even though the epochs match:
         // that reader is told where the playback was resumed.
@@ -3782,7 +3795,7 @@ mod tests {
         b.stopped.store(true, SeqCst);
         assert_eq!(p.read(0, 1).await, Err(SdkError::PlaybackStopped));
         assert_eq!(b.starts.load(SeqCst), 1);
-        assert_eq!(p.snapshot().handle.0, "1");
+        assert_eq!(p.snapshot().handle.as_str(), "1");
     }
     #[tokio::test]
     async fn final_position_supersedes_pending_and_precedes_stop() {
@@ -3834,7 +3847,7 @@ mod tests {
         p.report_position(Duration::from_secs(10)).unwrap();
         b.expired.store(true, SeqCst);
         let next = p.seek(Duration::from_secs(60)).await.unwrap();
-        assert_eq!(next.handle.0, "2");
+        assert_eq!(next.handle.as_str(), "2");
         assert_eq!(*b.events.lock(), vec!["progress:2:10"]);
         p.close().await.unwrap();
     }
@@ -4120,7 +4133,10 @@ mod tests {
         until(|| b.events.lock().contains(&"progress:2:42".into())).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(
-            (b.starts.load(SeqCst), p.snapshot().handle.0),
+            (
+                b.starts.load(SeqCst),
+                p.snapshot().handle.as_str().to_owned()
+            ),
             (2, "2".into())
         );
         // The server let the old one go itself.
@@ -4256,7 +4272,7 @@ mod tests {
         let p = open(b.clone()).await;
         p.set_state(playing(42)).unwrap();
         let next = p.restart(RestartCause::TransportLost).await.unwrap();
-        assert_eq!(next.handle.0, "2");
+        assert_eq!(next.handle.as_str(), "2");
         until(|| b.events.lock().contains(&"stop:1".into())).await;
         assert!(b.events.lock().contains(&"progress:2:42".into()));
     }
@@ -4351,7 +4367,7 @@ mod tests {
 
     fn timing(offset_ms: i64, sync: spoolframe_types::SubtitleSync) -> crate::SubtitleTimingEvent {
         crate::SubtitleTimingEvent {
-            server: "srv".into(),
+            server: spoolframe_protocol::EndpointKey::from_bytes([1; 32]),
             id: item(),
             track: 0,
             timing: spoolframe_types::SubtitleTiming {
@@ -4418,7 +4434,7 @@ mod tests {
         let (p, timings) = showing_subtitle(&b).await;
         let mut events = p.events();
         let mut elsewhere = timing(100, spoolframe_types::SubtitleSync::Original);
-        elsewhere.server = "other".into();
+        elsewhere.server = spoolframe_protocol::EndpointKey::from_bytes([2; 32]);
         timings.send(elsewhere).unwrap();
         timings
             .send(timing(0, spoolframe_types::SubtitleSync::Original))
@@ -4459,7 +4475,7 @@ mod tests {
         assert_eq!(
             events.recv().await,
             Ok(PlaybackEvent::HandleChanged {
-                handle: PlaybackHandle("2".into())
+                handle: PlaybackHandle::from("2")
             })
         );
         // A seek keeps the handle.
@@ -4549,9 +4565,11 @@ mod tests {
         b.release.notify_one();
         assert_eq!(first.await.unwrap().err(), Some(SdkError::PlaybackClosed));
         let second = second.await.unwrap().unwrap();
-        assert_eq!(second.snapshot().handle.0, "2");
+        assert_eq!(second.snapshot().handle.as_str(), "2");
         assert_eq!(
-            session.current().map(|p| p.snapshot().handle.0),
+            session
+                .current()
+                .map(|p| p.snapshot().handle.as_str().to_owned()),
             Some("2".into())
         );
         assert!(b.events.lock().contains(&"stop:1".into()));
@@ -4575,9 +4593,11 @@ mod tests {
         let second = start_of(&session);
         let (second, first) = futures_util::future::join(second, first).await;
         assert_eq!(first.err(), Some(SdkError::PlaybackClosed));
-        let second = second.unwrap().snapshot().handle.0;
+        let second = second.unwrap().snapshot().handle.as_str().to_owned();
         assert_eq!(
-            session.current().map(|p| p.snapshot().handle.0),
+            session
+                .current()
+                .map(|p| p.snapshot().handle.as_str().to_owned()),
             Some(second.clone())
         );
         assert!(!b.events.lock().contains(&format!("stop:{second}")));
@@ -4605,9 +4625,11 @@ mod tests {
         let end = session.end();
         let start = start_of(&session);
         let (start, ()) = futures_util::future::join(start, end).await;
-        let handle = start.unwrap().snapshot().handle.0;
+        let handle = start.unwrap().snapshot().handle.as_str().to_owned();
         assert_eq!(
-            session.current().map(|p| p.snapshot().handle.0),
+            session
+                .current()
+                .map(|p| p.snapshot().handle.as_str().to_owned()),
             Some(handle)
         );
     }
@@ -4623,9 +4645,17 @@ mod tests {
         drop(start_of(&session));
         assert_eq!(first.await.err(), Some(SdkError::PlaybackClosed));
         assert!(session.current().is_none());
-        let third = start_of(&session).await.unwrap().snapshot().handle.0;
+        let third = start_of(&session)
+            .await
+            .unwrap()
+            .snapshot()
+            .handle
+            .as_str()
+            .to_owned();
         assert_eq!(
-            session.current().map(|p| p.snapshot().handle.0),
+            session
+                .current()
+                .map(|p| p.snapshot().handle.as_str().to_owned()),
             Some(third)
         );
     }
@@ -4775,7 +4805,7 @@ mod tests {
             }
             fn alive(&self, h: &PlaybackHandle) -> Result<(), SdkError> {
                 self.reached()?;
-                if self.live.lock().contains(&h.0) {
+                if self.live.lock().contains(h.as_str()) {
                     Ok(())
                 } else {
                     Err(SdkError::PlaybackExpired)
@@ -4811,7 +4841,7 @@ mod tests {
                 let handle = starts.len().to_string();
                 self.live.lock().insert(handle.clone());
                 let mut p = playback(0);
-                p.handle = PlaybackHandle(handle);
+                p.handle = PlaybackHandle::from(handle);
                 if let Some(delivery) = *self.delivery.lock() {
                     p.size = 0;
                     p.plan = PlaybackPlan::Converted {
@@ -4869,7 +4899,9 @@ mod tests {
                 if let Some(e) = self.fail_progress.lock().take() {
                     return Err(e);
                 }
-                self.reports.lock().push((h.0.clone(), p.as_secs()));
+                self.reports
+                    .lock()
+                    .push((h.as_str().to_owned(), p.as_secs()));
                 Ok(())
             }
             async fn stop(&self, h: &PlaybackHandle) -> Result<(), SdkError> {
@@ -4881,13 +4913,13 @@ mod tests {
                 if let Some(e) = self.fail_stop.lock().take() {
                     return Err(e);
                 }
-                self.live.lock().remove(&h.0);
+                self.live.lock().remove(h.as_str());
                 Ok(())
             }
             async fn end(&self, h: &PlaybackHandle, last: Option<Place>) -> Ended {
                 self.ends
                     .lock()
-                    .push((h.0.clone(), last.map(|l| l.position().as_secs())));
+                    .push((h.as_str().to_owned(), last.map(|l| l.position().as_secs())));
                 self.ages.lock().extend(last.map(|l| l.ago()));
                 Ended {
                     stopped: self.stop(h).await,
@@ -5007,7 +5039,7 @@ mod tests {
             fn subtitle_timings(
                 &self,
             ) -> Option<(
-                String,
+                spoolframe_protocol::EndpointKey,
                 tokio::sync::broadcast::Receiver<crate::SubtitleTimingEvent>,
             )> {
                 None
@@ -5093,7 +5125,7 @@ mod tests {
             p.set_state(playing(70)).unwrap();
             p.report_position(Duration::from_secs(70)).unwrap();
             p.flush().await.unwrap();
-            assert_eq!(p.snapshot().handle.0, "2");
+            assert_eq!(p.snapshot().handle.as_str(), "2");
             assert_eq!(s.last_start(), Some(Duration::from_secs(70)));
             assert_eq!(*s.reports.lock(), vec![("2".to_owned(), 70)]);
         }
@@ -5108,7 +5140,10 @@ mod tests {
             p.report_position(Duration::from_secs(70)).unwrap();
             p.flush().await.unwrap();
             assert_eq!(
-                (s.asked.load(SeqCst), p.snapshot().handle.0),
+                (
+                    s.asked.load(SeqCst),
+                    p.snapshot().handle.as_str().to_owned()
+                ),
                 (1, "1".into())
             );
         }
@@ -5462,7 +5497,7 @@ mod tests {
             p.read_segment(0, 1, 0, 1).await.unwrap();
             s.expire();
             assert_eq!(p.read_segment(0, 4, 0, 1).await.unwrap().bytes, vec![4]);
-            assert_eq!(p.snapshot().handle.0, "2");
+            assert_eq!(p.snapshot().handle.as_str(), "2");
             // Segment 4 starts at 18 s.
             assert_eq!(s.last_start(), Some(Duration::from_secs(18)));
             s.expire();
@@ -5540,7 +5575,7 @@ mod tests {
             s.entered.notified().await;
             s.expire();
             p.read_segment(0, 3, 0, 1).await.unwrap();
-            assert_eq!(p.snapshot().handle.0, "2");
+            assert_eq!(p.snapshot().handle.as_str(), "2");
             s.release.notify_one();
             let mut stream = open.await.unwrap().unwrap();
             let resumed = SdkError::PlaybackResumed {
@@ -5696,7 +5731,7 @@ mod tests {
                 let audio = Some(n as u32 % 2);
                 let pick = Selection { audio, ..picked };
                 let next = p.change_tracks(pick, true).await.unwrap();
-                assert_eq!(next.handle, PlaybackHandle(s.started().to_string()));
+                assert_eq!(next.handle, PlaybackHandle::from(s.started().to_string()));
             }
             let (selection, options) = s.starts.lock()[1].clone();
             assert_eq!(selection, Some(picked));

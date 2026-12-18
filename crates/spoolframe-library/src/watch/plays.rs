@@ -27,6 +27,7 @@ use spoolframe_types::{Item, MediaId, MediaKind};
 
 use super::{Watch, WatchError, ms, playback_mut};
 use crate::principal::Principal;
+use crate::store::ids::PlaybackId;
 use crate::store::plays::{NewPlay, PlayUpdate, PlayedKind};
 
 /// What a playback plays, for whom, and from where: what its observers
@@ -40,7 +41,7 @@ pub struct Played {
     pub item: Item,
     /// Its title's key ([`Watch::title_key`]): what its play
     /// is kept with.
-    pub title_key: Vec<String>,
+    pub title_key: Vec<spoolframe_types::ExternalId>,
     /// Its length ([`crate::watch::length`]).
     pub duration: Option<Duration>,
     /// Where its credits that run to the end start, when known.
@@ -57,7 +58,7 @@ pub struct Played {
 pub struct Started<'a> {
     pub played: &'a Played,
     /// The endpoint it plays on.
-    pub endpoint: &'a str,
+    pub endpoint: &'a spoolframe_protocol::EndpointKey,
     /// What the device calls itself (its `Hello`).
     pub device_name: Option<&'a str>,
     /// Its id, as its trace has it.
@@ -212,9 +213,9 @@ impl Observer for Plays {
             handle,
             started.played,
             Where {
-                endpoint_id: started.endpoint.to_owned(),
+                endpoint_id: *started.endpoint,
                 device_name: started.device_name.map(str::to_owned),
-                playback_id: Some(started.playback_id.to_owned()),
+                playback_id: Some(PlaybackId::from(started.playback_id)),
             },
         );
     }
@@ -253,9 +254,9 @@ impl Observer for Plays {
 /// Where a play is played from: its device, and its playback's trace,
 /// when it has a playback here.
 struct Where {
-    endpoint_id: String,
+    endpoint_id: spoolframe_protocol::EndpointKey,
     device_name: Option<String>,
-    playback_id: Option<String>,
+    playback_id: Option<PlaybackId>,
 }
 
 /// What the handles of a paired server's items' plays start with: they
@@ -275,7 +276,7 @@ impl Plays {
         &self,
         played: &Played,
         position: Duration,
-        endpoint_id: String,
+        endpoint_id: spoolframe_protocol::EndpointKey,
         device_name: Option<String>,
     ) {
         let handle = format!("{REMOTE}{}:{}", played.principal, played.item.id());
@@ -357,33 +358,28 @@ impl Plays {
                 if let Err(e) = watch.relink(principal, id, &title).await {
                     tracing::warn!(%id, error = %e, "its state could not be re-linked");
                 }
-                let media_id = id.to_string();
                 let (show_id, album_id, artist_id) = match &item {
-                    Item::Episode(e) => (Some(e.show_id.to_string()), None, None),
-                    Item::Track(t) => (
-                        None,
-                        Some(t.album_id.to_string()),
-                        Some(t.artist_id.to_string()),
-                    ),
+                    Item::Episode(e) => (Some(&e.show_id), None, None),
+                    Item::Track(t) => (None, Some(&t.album_id), Some(&t.artist_id)),
                     _ => (None, None, None),
                 };
                 let season_id = match &item {
-                    Item::Episode(e) => Some(e.season_id.to_string()),
+                    Item::Episode(e) => Some(&e.season_id),
                     _ => None,
                 };
                 let new = NewPlay {
-                    media_id: &media_id,
+                    media_id: id,
                     kind,
-                    show_id: show_id.as_deref(),
-                    album_id: album_id.as_deref(),
-                    artist_id: artist_id.as_deref(),
+                    show_id,
+                    album_id,
+                    artist_id,
                     external_ids: &title,
                     duration_ms,
                     endpoint_id: Some(&endpoint_id),
                     device_name: device_name.as_deref(),
-                    playback_id: playback_id.as_deref(),
+                    playback_id: playback_id.as_ref(),
                     source: source.as_ref(),
-                    season_id: season_id.as_deref(),
+                    season_id,
                 };
                 match watch.store.open_play(principal, new).await {
                     Ok(row) => *opening = Some(row),
@@ -453,7 +449,7 @@ pub struct OfflinePlay<'a> {
     pub device_now: i64,
     pub played: Duration,
     /// The device: its endpoint id, and the name it gave.
-    pub endpoint_id: Option<&'a str>,
+    pub endpoint_id: Option<&'a spoolframe_protocol::EndpointKey>,
     pub device_name: Option<&'a str>,
     /// Where it was started.
     pub source: Option<&'a spoolframe_protocol::recently_played::PlaySource>,
@@ -497,22 +493,19 @@ impl Watch {
                 credits: None,
             },
         );
-        let media_id = id.to_string();
-        let album_id = track.album_id.to_string();
-        let artist_id = track.artist_id.to_string();
         let title = self.title_key(&found).await;
         // What makes it one play: the device's own time of it, which a
         // second send has unchanged (the clock fix may move).
-        let key = format!("offline:{}", play.at);
+        let key = PlaybackId::from(format!("offline:{}", play.at));
         self.store
             .record_offline_play(
                 principal,
                 NewPlay {
-                    media_id: &media_id,
+                    media_id: id,
                     kind: PlayedKind::Track,
                     show_id: None,
-                    album_id: Some(&album_id),
-                    artist_id: Some(&artist_id),
+                    album_id: Some(&track.album_id),
+                    artist_id: Some(&track.artist_id),
                     external_ids: &title,
                     duration_ms: duration.map(ms),
                     endpoint_id: play.endpoint_id,
@@ -543,14 +536,14 @@ impl Watch {
         principal: Principal,
         items: &mut [&mut Item],
     ) -> Result<(), WatchError> {
-        let ids: Vec<String> = items
+        let ids: Vec<MediaId> = items
             .iter()
             .filter(|i| PlayedKind::of(i.id().kind()).is_some())
-            .map(|i| i.id().to_string())
+            .map(|i| i.id().clone())
             .collect();
         let plays = self.store.play_summaries(principal, &ids).await?;
         for item in items.iter_mut() {
-            let summary = plays.get(&item.id().to_string());
+            let summary = plays.get(item.id());
             let count = summary.map_or(0, |s| s.count);
             let last = summary.map(|s| s.last);
             let Some(state) = playback_mut(item) else {

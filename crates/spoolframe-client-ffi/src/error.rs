@@ -468,20 +468,20 @@ impl From<SdkError> for SpoolError {
                 now,
                 server_id,
             } => Self::IdentityChanged {
-                saved_fingerprint: fingerprint_of(&saved),
-                now_fingerprint: fingerprint_of(&now),
-                saved,
-                now,
-                server_id,
+                saved_fingerprint: saved.fingerprint(),
+                now_fingerprint: now.fingerprint(),
+                saved: saved.to_string(),
+                now: now.to_string(),
+                server_id: server_id.map(|id| id.to_string()),
             },
             SdkError::ServerIdChanged {
                 endpoint_id,
                 saved,
                 now,
             } => Self::ServerIdChanged {
-                endpoint_id,
-                saved,
-                now,
+                endpoint_id: endpoint_id.to_string(),
+                saved: saved.to_string(),
+                now: now.to_string(),
             },
             SdkError::UpdateRequired { server_protocol } => {
                 Self::UpdateRequired { server_protocol }
@@ -655,8 +655,3 @@ pub(crate) fn invalid(what: &str, e: impl std::fmt::Display) -> SpoolError {
 #[cfg(test)]
 #[path = "error_tests.rs"]
 mod tests;
-
-/// Key `id`'s fingerprint, as `ServerEntry::fingerprint` shows it.
-fn fingerprint_of(id: &str) -> String {
-    spoolframe_protocol::fingerprint::of_hex(id).unwrap_or_default()
-}

@@ -37,7 +37,7 @@ fn downloaded(test: &str, credits: bool) -> (Arc<Shared>, String) {
     let mut m = Store::manifest(
         EntryKind::Film,
         "f11e".into(),
-        "server".into(),
+        crate::test_fixtures::key_of("server"),
         USER.into(),
         "alice".into(),
         item,
@@ -55,10 +55,10 @@ fn downloaded(test: &str, credits: bool) -> (Arc<Shared>, String) {
 
 async fn record(shared: &Shared, key: &str, change: WatchChange) -> LocalWatch {
     shared
-        .record_watch(key, USER, change)
+        .record_watch(key, &spoolframe_protocol::UserId::from(USER), change)
         .await
         .unwrap()
-        .watch_of(USER)
+        .watch_of(&spoolframe_protocol::UserId::from(USER))
 }
 
 const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
@@ -158,7 +158,12 @@ async fn a_recorded_watch_equals_the_one_read_back() {
     let (shared, key) = downloaded("read-back", false);
     let position = Duration::from_micros(61_234_567);
     let told = record(&shared, &key, WatchChange::Position(position)).await;
-    let kept = shared.store().unwrap().find(&key).unwrap().watch_of(USER);
+    let kept = shared
+        .store()
+        .unwrap()
+        .find(&key)
+        .unwrap()
+        .watch_of(&spoolframe_protocol::UserId::from(USER));
     assert_eq!(told, kept);
     assert_eq!(told.position, Some(Duration::from_millis(61_234)));
 }

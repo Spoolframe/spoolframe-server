@@ -28,8 +28,8 @@ fn device() -> Device {
     }
 }
 
-fn id(server: &TestServer) -> String {
-    server.server.id().to_string()
+fn id(server: &TestServer) -> spoolframe_protocol::EndpointKey {
+    crate::support::key(server.server.id())
 }
 
 /// A client on `storage` that knows where each of `servers` is.
@@ -39,7 +39,12 @@ async fn client_of(storage: &Arc<MemoryStorage>, servers: &[&TestServer]) -> Cli
         .unwrap();
     for server in servers {
         let addrs = server.server.addr().ip_addrs().copied().collect();
-        client.add_address(&id(server), addrs).unwrap();
+        client
+            .add_address(
+                &spoolframe_client_sdk::parse_server_key(&id(server).to_string()).unwrap(),
+                addrs,
+            )
+            .unwrap();
     }
     client
 }
@@ -47,8 +52,17 @@ async fn client_of(storage: &Arc<MemoryStorage>, servers: &[&TestServer]) -> Cli
 /// Connect to `server` and pin it, as an app does once the user checked
 /// the fingerprint.
 async fn pin(client: &Client, server: &TestServer) -> ServerEntry {
-    client.connect(&id(server)).await.unwrap();
-    client.pin(&id(server), true).await.unwrap()
+    client
+        .connect(&spoolframe_client_sdk::parse_server_key(&id(server).to_string()).unwrap())
+        .await
+        .unwrap();
+    client
+        .pin(
+            &spoolframe_client_sdk::parse_server_key(&id(server).to_string()).unwrap(),
+            true,
+        )
+        .await
+        .unwrap()
 }
 
 /// A fresh state directory holding `server`'s server id, so a server
@@ -75,7 +89,7 @@ async fn the_first_connect_pins_the_key_and_the_server_id() {
     let client = client_of(&storage, &[&server]).await;
     let connected = client.connect(&id(&server)).await.unwrap();
     assert_eq!(
-        connected.server_id.as_deref(),
+        connected.server_id.as_ref().map(|id| id.as_str()),
         Some(server.server_id.as_str())
     );
     pin(&client, &server).await;
@@ -83,8 +97,11 @@ async fn the_first_connect_pins_the_key_and_the_server_id() {
         panic!("not one server");
     };
     assert_eq!(
-        (saved.endpoint_id.as_str(), saved.server_id.as_deref()),
-        (id(&server).as_str(), Some(server.server_id.as_str()))
+        (
+            saved.endpoint_id,
+            saved.server_id.as_ref().map(|id| id.as_str())
+        ),
+        (id(&server), Some(server.server_id.as_str()))
     );
     client.close().await;
     server.stop().await;
@@ -130,7 +147,7 @@ async fn a_new_key_with_the_same_server_id_is_an_identity_change() {
     let changed = SdkError::IdentityChanged {
         saved: id(&old),
         now: id(&new),
-        server_id: Some(old.server_id.to_string()),
+        server_id: Some(old.server_id.clone()),
     };
     assert_eq!(client.connect(&id(&new)).await, Err(changed.clone()));
     // A pin is not taken over by pinning.
@@ -146,8 +163,11 @@ async fn a_new_key_with_the_same_server_id_is_an_identity_change() {
         panic!("not one server");
     };
     assert_eq!(
-        (saved.endpoint_id.as_str(), saved.server_id.as_deref()),
-        (id(&new).as_str(), Some(old.server_id.as_str()))
+        (
+            saved.endpoint_id,
+            saved.server_id.as_ref().map(|id| id.as_str())
+        ),
+        (id(&new), Some(old.server_id.as_str()))
     );
     client.close().await;
     old.stop().await;
@@ -185,7 +205,7 @@ async fn a_new_server_id_under_the_same_key_is_refused() {
         Err(SdkError::ServerIdChanged {
             endpoint_id: id(&server),
             saved: pinned_id.to_string(),
-            now: "aaaaaaaaaaaaaaaa".into(),
+            now: "aaaaaaaaaaaaaaaa".parse().unwrap(),
         })
     );
     assert!(matches!(
@@ -196,9 +216,51 @@ async fn a_new_server_id_under_the_same_key_is_refused() {
         panic!("not one server");
     };
     assert_eq!(
-        (saved.server_id.as_deref(), saved.name.as_str()),
+        (
+            saved.server_id.as_ref().map(|id| id.as_str()),
+            saved.name.as_str()
+        ),
         (Some(pinned_id.as_str()), "Home Media")
     );
+    client.close().await;
+    server.stop().await;
+}
+
+/// A pinned server id saved as text that is not a server id (an SDK before
+/// the id was typed kept what a pairing gave it) is still a pin: the
+/// server under the key is refused, as before, and does not pin its own
+/// id in its place.
+#[tokio::test]
+async fn a_pinned_server_id_that_is_not_one_still_refuses_the_server() {
+    use spoolframe_client_sdk::{Storage, storage::keys};
+    let server = TestServer::start("pin-unreadable-id").await;
+    let storage = Arc::new(MemoryStorage::default());
+    let client = client_of(&storage, &[&server]).await;
+    pin(&client, &server).await;
+    client.close().await;
+
+    let bytes = storage.data(keys::SERVERS).await.unwrap().unwrap();
+    let mut saved: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+    saved[0]["server_id"] = "not an id".into();
+    storage
+        .set_data(keys::SERVERS, Some(serde_json::to_vec(&saved).unwrap()))
+        .await
+        .unwrap();
+
+    let client = client_of(&storage, &[&server]).await;
+    for _ in 0..2 {
+        assert_eq!(
+            client.connect(&id(&server)).await,
+            Err(SdkError::ServerIdChanged {
+                endpoint_id: id(&server),
+                saved: "not an id".into(),
+                now: server.server_id.clone(),
+            })
+        );
+    }
+    let bytes = storage.data(keys::SERVERS).await.unwrap().unwrap();
+    let saved: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(saved[0]["server_id"], "not an id");
     client.close().await;
     server.stop().await;
 }

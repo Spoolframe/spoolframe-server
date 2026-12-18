@@ -37,7 +37,7 @@ pub struct PlexWatch {
     /// When it was last viewed, Unix seconds.
     pub last_viewed_at: Option<i64>,
     /// Plex's guid and the agents' ids, as the catalog reports them.
-    pub external_ids: Vec<String>,
+    pub external_ids: Vec<spoolframe_types::ExternalId>,
     /// For people: `Banshee S3E8 All the Wisdom I Got Left`, `Mutiny`.
     pub title: String,
     /// The key of the library section it is in: what says which way it

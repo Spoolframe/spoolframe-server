@@ -39,7 +39,7 @@ pub struct KeySaved {
 /// own connection.
 pub(crate) async fn mark_key_saved(
     db: impl sqlx::SqliteExecutor<'_>,
-    endpoint_id: &str,
+    endpoint_id: &spoolframe_protocol_types::EndpointKey,
     by: SavedBy,
     now: i64,
 ) -> Result<(), sqlx::Error> {
@@ -71,7 +71,7 @@ async fn has_table(conn: &mut sqlx::SqliteConnection) -> Result<bool, sqlx::Erro
 /// table says not.
 pub(crate) async fn key_saved_conn(
     conn: &mut sqlx::SqliteConnection,
-    endpoint_id: &str,
+    endpoint_id: &spoolframe_protocol_types::EndpointKey,
 ) -> Result<bool, sqlx::Error> {
     if !has_table(conn).await? {
         return Ok(false);
@@ -86,7 +86,7 @@ pub(crate) async fn key_saved_conn(
 /// a database an older server left, without the table, is left as it is.
 pub async fn mark_key_saved_if_table(
     conn: &mut sqlx::SqliteConnection,
-    endpoint_id: &str,
+    endpoint_id: &spoolframe_protocol_types::EndpointKey,
     by: SavedBy,
     now: i64,
 ) -> Result<(), sqlx::Error> {
@@ -102,13 +102,20 @@ pub const LATER_SECS: i64 = 7 * 24 * 60 * 60;
 impl Store {
     /// Record that the key `endpoint_id` was saved now, `by` a backup or
     /// its phrase.
-    pub async fn mark_key_saved(&self, endpoint_id: &str, by: SavedBy) -> Result<(), StoreError> {
+    pub async fn mark_key_saved(
+        &self,
+        endpoint_id: &spoolframe_protocol_types::EndpointKey,
+        by: SavedBy,
+    ) -> Result<(), StoreError> {
         mark_key_saved(&self.pool, endpoint_id, by, self.now()).await?;
         Ok(())
     }
 
     /// When the key `endpoint_id` was last saved, if ever.
-    pub async fn key_saved(&self, endpoint_id: &str) -> Result<Option<KeySaved>, StoreError> {
+    pub async fn key_saved(
+        &self,
+        endpoint_id: &spoolframe_protocol_types::EndpointKey,
+    ) -> Result<Option<KeySaved>, StoreError> {
         let row: Option<(i64, String)> =
             sqlx::query_as("SELECT saved_at, how FROM identity_key_saved WHERE endpoint_id = ?1")
                 .bind(endpoint_id)
@@ -121,7 +128,7 @@ impl Store {
     }
 
     /// Hide the banner from `user_id` for [`LATER_SECS`].
-    pub async fn nudge_later(&self, user_id: &str) -> Result<(), StoreError> {
+    pub async fn nudge_later(&self, user_id: super::users::LocalUserId) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO backup_nudge_later (user_id, until) VALUES (?1, ?2) \
              ON CONFLICT (user_id) DO UPDATE SET until = excluded.until",
@@ -134,7 +141,10 @@ impl Store {
     }
 
     /// Whether `user_id` put the banner off until a time still to come.
-    pub async fn nudge_put_off(&self, user_id: &str) -> Result<bool, StoreError> {
+    pub async fn nudge_put_off(
+        &self,
+        user_id: super::users::LocalUserId,
+    ) -> Result<bool, StoreError> {
         let until: Option<i64> =
             sqlx::query_scalar("SELECT until FROM backup_nudge_later WHERE user_id = ?1")
                 .bind(user_id)
@@ -152,16 +162,43 @@ mod tests {
     #[tokio::test]
     async fn a_key_is_unsaved_until_marked_and_another_key_is_not() {
         let store = test_store("key-saved").await;
-        assert_eq!(store.key_saved("one").await.unwrap(), None);
-        store.mark_key_saved("one", SavedBy::Phrase).await.unwrap();
-        let saved = store.key_saved("one").await.unwrap().unwrap();
-        assert_eq!(saved.by, SavedBy::Phrase);
-        store.mark_key_saved("one", SavedBy::Backup).await.unwrap();
         assert_eq!(
-            store.key_saved("one").await.unwrap().unwrap().by,
+            store
+                .key_saved(&crate::store::test_helpers::key("one"))
+                .await
+                .unwrap(),
+            None
+        );
+        store
+            .mark_key_saved(&crate::store::test_helpers::key("one"), SavedBy::Phrase)
+            .await
+            .unwrap();
+        let saved = store
+            .key_saved(&crate::store::test_helpers::key("one"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.by, SavedBy::Phrase);
+        store
+            .mark_key_saved(&crate::store::test_helpers::key("one"), SavedBy::Backup)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .key_saved(&crate::store::test_helpers::key("one"))
+                .await
+                .unwrap()
+                .unwrap()
+                .by,
             SavedBy::Backup
         );
-        assert_eq!(store.key_saved("two").await.unwrap(), None);
+        assert_eq!(
+            store
+                .key_saved(&crate::store::test_helpers::key("two"))
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
@@ -170,14 +207,13 @@ mod tests {
         let id = store
             .add_user("root", None, "phc", spoolframe_types::Role::Admin)
             .await
-            .unwrap()
-            .to_string();
-        assert!(!store.nudge_put_off(&id).await.unwrap());
-        store.nudge_later(&id).await.unwrap();
-        assert!(store.nudge_put_off(&id).await.unwrap());
+            .unwrap();
+        assert!(!store.nudge_put_off(id).await.unwrap());
+        store.nudge_later(id).await.unwrap();
+        assert!(store.nudge_put_off(id).await.unwrap());
         store
             .clock()
             .advance(std::time::Duration::from_secs(LATER_SECS as u64 + 1));
-        assert!(!store.nudge_put_off(&id).await.unwrap());
+        assert!(!store.nudge_put_off(id).await.unwrap());
     }
 }

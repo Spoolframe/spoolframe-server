@@ -503,7 +503,7 @@ impl Holder {
     /// A proxied session's: each of a paired server's users counts as a
     /// device of their own, so one's start never ends another's play.
     pub fn session_holder(session: &SessionId) -> Self {
-        Self::ProxiedSession(crate::auth::SessionToken(session.0.clone()).hash())
+        Self::ProxiedSession(crate::auth::SessionToken::from(session.expose().to_owned()).hash())
     }
 }
 
@@ -529,8 +529,7 @@ pub struct Playback {
     pub progress_sequence: u64,
     progress_superseded: bool,
     pub session: SessionId,
-    /// Hex `EndpointId`.
-    pub endpoint: String,
+    pub endpoint: spoolframe_protocol::EndpointKey,
     /// What is played, and with which tracks: a subtitle change re-plans
     /// it (P2-07).
     pub item: MediaId,
@@ -682,7 +681,7 @@ impl Source {
     }
 
     /// The copy's id, if a copy is lent.
-    pub fn copy_id(&self) -> Option<&str> {
+    pub fn copy_id(&self) -> Option<&crate::store::ids::OptimizedCopyId> {
         self.copy().map(|copy| copy.lease.id())
     }
 
@@ -700,7 +699,7 @@ impl Source {
     /// shows it.
     pub fn used(&self) -> Option<CopyUsed> {
         Some(CopyUsed {
-            id: self.copy_id()?.to_owned(),
+            id: self.copy_id()?.to_string(),
             target: self.copy()?.target.clone(),
             tracks: self.tracks()?,
         })
@@ -766,7 +765,7 @@ pub struct Opened {
     pub shown: Shown,
     pub planned: PlaybackPlan,
     pub session: SessionId,
-    pub endpoint: String,
+    pub endpoint: spoolframe_protocol::EndpointKey,
     pub item: MediaId,
     pub selection: Selection,
     pub path: PathBuf,
@@ -814,7 +813,7 @@ pub struct Opened {
 #[async_trait::async_trait]
 pub trait RemoteOrigin: Send + Sync + std::fmt::Debug {
     /// The pair's row here.
-    fn peer(&self) -> &str;
+    fn peer(&self) -> &spoolframe_kernel::store::federation::PeerId;
     /// The origin playback's revision, as its last answer said.
     fn revision(&self) -> u64;
     /// `command` on the origin's playback, and what it answered.
@@ -1539,26 +1538,26 @@ impl Playbacks {
         &self,
         handle: &PlaybackHandle,
         session: &SessionId,
-        endpoint: &str,
+        endpoint: &spoolframe_protocol::EndpointKey,
     ) -> Result<crate::keyed_locks::Guard, Refusal> {
         {
             let handles = self.lock();
-            let Some(playback) = handles.get(&handle.0) else {
+            let Some(playback) = handles.get(handle.as_str()) else {
                 drop(handles);
-                return Err(self.gone(&handle.0));
+                return Err(self.gone(handle.as_str()));
             };
-            if &playback.session != session || playback.endpoint != endpoint {
+            if &playback.session != session || playback.endpoint != *endpoint {
                 return Err(Refusal::NotYours);
             }
         }
-        Ok(self.controls.lock(&handle.0).await)
+        Ok(self.controls.lock(handle.as_str()).await)
     }
 
     /// A new, unguessable handle, before its playback is opened: a
     /// conversion names its files after it. An error, and no handle, if
     /// the OS gives no random bytes.
     pub fn new_handle() -> Result<PlaybackHandle, crate::files::NoRandomness> {
-        crate::files::random_hex(16).map(PlaybackHandle)
+        crate::files::random_hex(16).map(PlaybackHandle::from)
     }
 
     /// Open `opened` as `handle`; the session was checked by the caller
@@ -1572,7 +1571,7 @@ impl Playbacks {
             playback_id: &opened.trace.id,
         };
         for observer in self.observers.read().iter() {
-            observer.started(&handle.0, &started);
+            observer.started(handle.as_str(), &started);
         }
         let now = self.clock.now();
         let mut handles = self.lock();
@@ -1610,7 +1609,7 @@ impl Playbacks {
             .filter_map(|h| handles.remove_entry(&h))
             .collect();
         handles.insert(
-            handle.0.clone(),
+            handle.as_str().to_owned(),
             Playback {
                 id: opened.trace.id.clone(),
                 traced: opened.trace,
@@ -1674,7 +1673,7 @@ impl Playbacks {
 
     fn swap(&self, handle: &PlaybackHandle, changed: Changed) -> Option<Arc<Conversion>> {
         let mut handles = self.lock();
-        let playback = handles.get_mut(&handle.0)?;
+        let playback = handles.get_mut(handle.as_str())?;
         playback.revision += 1;
         playback.planned = changed.planned;
         playback.selection = changed.selection;
@@ -1696,7 +1695,7 @@ impl Playbacks {
         &self,
         handle: &PlaybackHandle,
         session: &SessionId,
-        endpoint: &str,
+        endpoint: &spoolframe_protocol::EndpointKey,
         using: Using,
     ) -> Result<Use, Refusal> {
         self.use_handle_with(handle, session, endpoint, using, Playback::clone)
@@ -1710,21 +1709,21 @@ impl Playbacks {
         &self,
         handle: &PlaybackHandle,
         session: &SessionId,
-        endpoint: &str,
+        endpoint: &spoolframe_protocol::EndpointKey,
         using: Using,
         read: impl FnOnce(&Playback) -> T,
     ) -> Result<Use<T>, Refusal> {
         let now = self.clock.now();
         let mut handles = self.lock();
-        let Some(playback) = handles.get_mut(&handle.0) else {
+        let Some(playback) = handles.get_mut(handle.as_str()) else {
             drop(handles);
-            return Err(self.gone(&handle.0));
+            return Err(self.gone(handle.as_str()));
         };
-        if &playback.session != session || playback.endpoint != endpoint {
+        if &playback.session != session || playback.endpoint != *endpoint {
             return Err(Refusal::NotYours);
         }
         if now.duration_since(playback.last_used) >= self.idle {
-            let ended = handles.remove_entry(&handle.0);
+            let ended = handles.remove_entry(handle.as_str());
             drop(handles);
             self.ended_all(ended, EndReason::Idle);
             return Err(Refusal::Expired);
@@ -1746,26 +1745,26 @@ impl Playbacks {
 
     /// What `handle`'s spans link to, if it is open. Not a use of it.
     pub fn traced(&self, handle: &PlaybackHandle) -> Option<PlaybackTrace> {
-        self.lock().get(&handle.0).map(|p| p.traced.clone())
+        self.lock().get(handle.as_str()).map(|p| p.traced.clone())
     }
 
     /// What `handle` plays, if it is open: for the log, which never names
     /// the handle itself. Not a use of it.
     pub fn item(&self, handle: &PlaybackHandle) -> Option<MediaId> {
-        self.lock().get(&handle.0).map(|p| p.item.clone())
+        self.lock().get(handle.as_str()).map(|p| p.item.clone())
     }
 
     /// What binge-ahead (PX-37) looks at of `handle`, if it is open. Not a
     /// use of it.
     pub fn binge_view(&self, handle: &PlaybackHandle) -> Option<crate::optimized::ahead::Seen> {
         self.lock()
-            .get(&handle.0)
+            .get(handle.as_str())
             .map(|p| crate::optimized::ahead::Seen {
                 plan: p.planned.clone(),
                 caught_up: p.conversion.as_ref().is_some_and(|c| c.caught_up()),
                 signal: p.conversion.as_ref().map(|c| c.caught_up_signal()),
                 copy: match &p.source {
-                    Source::WholeCopy(copy) => Some(copy.lease.id().to_owned()),
+                    Source::WholeCopy(copy) => Some(copy.lease.id().clone()),
                     Source::Film | Source::AudioFrom(_) => None,
                 },
             })
@@ -1776,7 +1775,7 @@ impl Playbacks {
     /// Not a use by the client ([`READING`]): the server waits on, even
     /// for a killed app whose connection it has not yet seen go.
     pub fn touch(&self, handle: &PlaybackHandle) {
-        if let Some(p) = self.lock().get_mut(&handle.0) {
+        if let Some(p) = self.lock().get_mut(handle.as_str()) {
             p.last_used = self.clock.now();
         }
     }
@@ -1789,7 +1788,7 @@ impl Playbacks {
     pub fn read(&self, handle: &PlaybackHandle, offset: u64, sent: u64, segment: Option<u32>) {
         // What the chart needs, not the whole playback (M10).
         let Some((trace, conversion, duration_ms, size, first)) =
-            self.lock().get_mut(&handle.0).map(|p| {
+            self.lock().get_mut(handle.as_str()).map(|p| {
                 let first = (!p.served && sent > 0 && segment != Some(0)).then(|| {
                     p.served = true;
                     (p.plan(), p.requested.elapsed())
@@ -1856,7 +1855,7 @@ impl Playbacks {
         quality: Quality,
         display: Option<DisplayCapabilities>,
     ) {
-        if let Some(playback) = self.lock().get_mut(&handle.0) {
+        if let Some(playback) = self.lock().get_mut(handle.as_str()) {
             playback.quality = quality;
             playback.display = display;
         }
@@ -1865,27 +1864,29 @@ impl Playbacks {
     /// A player fetched `handle`'s playback from the HTTP playback port
     /// (PX-49): its activity row says so from now.
     pub fn served_over_http(&self, handle: &PlaybackHandle) {
-        if let Some(playback) = self.lock().get_mut(&handle.0) {
+        if let Some(playback) = self.lock().get_mut(handle.as_str()) {
             playback.over_http = true;
         }
     }
 
     /// `handle`'s revision now, if it is open.
     pub fn revision_of(&self, handle: &PlaybackHandle) -> Option<u64> {
-        self.lock().get(&handle.0).map(|playback| playback.revision)
+        self.lock()
+            .get(handle.as_str())
+            .map(|playback| playback.revision)
     }
 
     /// A playback played from a paired server through this one (P8-04),
     /// changed as that server answered a re-plan: `change` sets what it
     /// told.
     pub fn relayed(&self, handle: &PlaybackHandle, change: impl FnOnce(&mut Playback)) {
-        if let Some(playback) = self.lock().get_mut(&handle.0) {
+        if let Some(playback) = self.lock().get_mut(handle.as_str()) {
             change(playback);
         }
     }
 
     pub fn revised(&self, handle: &PlaybackHandle) {
-        if let Some(playback) = self.lock().get_mut(&handle.0) {
+        if let Some(playback) = self.lock().get_mut(handle.as_str()) {
             playback.revision += 1;
         }
     }
@@ -1896,7 +1897,7 @@ impl Playbacks {
         item: &MediaId,
     ) -> crate::keyed_locks::Guard {
         self.progress_controls
-            .lock(&format!("{}:{item}", session.0))
+            .lock(&format!("{}:{item}", session.expose()))
             .await
     }
 
@@ -1906,9 +1907,9 @@ impl Playbacks {
         sequence: u64,
     ) -> Result<(), PlaybackError> {
         let handles = self.lock();
-        let Some(playback) = handles.get(&handle.0) else {
+        let Some(playback) = handles.get(handle.as_str()) else {
             drop(handles);
-            return Err(self.gone(&handle.0).into());
+            return Err(self.gone(handle.as_str()).into());
         };
         if playback.progress_superseded || sequence <= playback.progress_sequence {
             return Err(PlaybackError::StaleProgress);
@@ -1920,17 +1921,17 @@ impl Playbacks {
     /// watch state, which a catalog that is down can fail
     /// ([`Self::record_progress`] after it).
     pub fn progressed(&self, handle: &PlaybackHandle, position: Duration) {
-        let Some(over_http) = self.lock().get(&handle.0).map(|p| p.over_http) else {
+        let Some(over_http) = self.lock().get(handle.as_str()).map(|p| p.over_http) else {
             return;
         };
         for observer in self.observers.read().iter() {
-            observer.progressed(&handle.0, position, over_http);
+            observer.progressed(handle.as_str(), position, over_http);
         }
     }
 
     /// The client reported `position_ms` as `sequence`.
     pub fn record_progress(&self, handle: &PlaybackHandle, sequence: u64, position_ms: u64) {
-        if let Some(playback) = self.lock().get_mut(&handle.0) {
+        if let Some(playback) = self.lock().get_mut(handle.as_str()) {
             playback.progress_sequence = sequence;
             playback.trace.lock().position = Some((position_ms, unix_ms()));
         }
@@ -1939,7 +1940,7 @@ impl Playbacks {
     /// End a playback, `why`: its client stopped it, or its session failed
     /// its re-check.
     pub fn end(&self, handle: &PlaybackHandle, why: EndReason) {
-        let ended = self.lock().remove_entry(&handle.0);
+        let ended = self.lock().remove_entry(handle.as_str());
         // Dropped outside the lock: ending a conversion removes files.
         self.ended_all(ended, why);
     }
@@ -1949,11 +1950,12 @@ impl Playbacks {
     /// again. A paired server's playback that one stopped (P8-04).
     pub fn end_stopped(&self, handle: &PlaybackHandle, why: EndReason) {
         let mut handles = self.lock();
-        let ended = handles.remove_entry(&handle.0);
+        let ended = handles.remove_entry(handle.as_str());
         if ended.is_some() {
-            self.let_go
-                .lock()
-                .insert(handle.0.clone(), (self.clock.now(), Refusal::Stopped));
+            self.let_go.lock().insert(
+                handle.as_str().to_owned(),
+                (self.clock.now(), Refusal::Stopped),
+            );
         }
         drop(handles);
         self.ended_all(ended, why);
@@ -2080,7 +2082,7 @@ impl Playbacks {
 
     /// End every playback of `endpoint`: it has been gone longer than the
     /// grace. Returns how many.
-    pub fn end_device(&self, endpoint: &str) -> usize {
+    pub fn end_device(&self, endpoint: &spoolframe_protocol::EndpointKey) -> usize {
         self.end_device_but(endpoint, |_| false)
     }
 
@@ -2089,11 +2091,15 @@ impl Playbacks {
     /// AirPlay receiver over the HTTP playback port, PX-49). Those end
     /// as any playback does: stopped, signed out, or idle. `kept` is asked
     /// with no lock held.
-    pub fn end_device_but(&self, endpoint: &str, kept: impl Fn(&str) -> bool) -> usize {
+    pub fn end_device_but(
+        &self,
+        endpoint: &spoolframe_protocol::EndpointKey,
+        kept: impl Fn(&str) -> bool,
+    ) -> usize {
         let of_device: Vec<String> = self
             .lock()
             .iter()
-            .filter(|(_, p)| p.endpoint == endpoint)
+            .filter(|(_, p)| p.endpoint == *endpoint)
             .map(|(h, _)| h.clone())
             .collect();
         let ending: Vec<String> = of_device.into_iter().filter(|h| !kept(h)).collect();
@@ -2154,7 +2160,7 @@ impl Playbacks {
     pub fn sessions(&self) -> Vec<SessionId> {
         let mut sessions: Vec<SessionId> =
             self.lock().values().map(|p| p.session.clone()).collect();
-        sessions.sort_by(|a, b| a.0.cmp(&b.0));
+        sessions.sort_by(|a, b| a.expose().cmp(b.expose()));
         sessions.dedup();
         sessions
     }
@@ -2271,22 +2277,22 @@ impl Playbacks {
 
     /// Whether `endpoint` (hex) has a playback open: its connection's link
     /// is then looked at every [`crate::link_stats::EVERY`].
-    pub fn live_on(&self, endpoint: &str) -> bool {
-        self.lock().values().any(|p| p.endpoint == endpoint)
+    pub fn live_on(&self, endpoint: &spoolframe_protocol::EndpointKey) -> bool {
+        self.lock().values().any(|p| p.endpoint == *endpoint)
     }
 
     /// Add one interval of `endpoint`'s connection to each of its open
     /// playbacks' link totals.
     pub fn record_link(
         &self,
-        endpoint: &str,
+        endpoint: &spoolframe_protocol::EndpointKey,
         interval: &crate::link_stats::Interval,
         path: &crate::link_stats::PathNow,
     ) {
         let links: Vec<_> = self
             .lock()
             .values()
-            .filter(|p| p.endpoint == endpoint)
+            .filter(|p| p.endpoint == *endpoint)
             .map(|p| p.link.clone())
             .collect();
         for link in links {
@@ -2428,6 +2434,12 @@ fn take_where(
 }
 #[cfg(test)]
 pub(crate) mod tests {
+    /// A device's key named `name` in a test.
+    pub(crate) fn key(name: &str) -> spoolframe_protocol::EndpointKey {
+        use sha2::Digest as _;
+        spoolframe_protocol::EndpointKey::from_bytes(sha2::Sha256::digest(name.as_bytes()).into())
+    }
+
     use super::*;
     use crate::clock::Clock;
 
@@ -2450,12 +2462,15 @@ pub(crate) mod tests {
         let p = Playbacks::default();
         let other = start_on(&p, "f");
         let handles: Vec<PlaybackHandle> = (0..DIRECT_MOST + 10).map(|_| start(&p)).collect();
-        let open = |endpoint: &str| p.lock().values().filter(|x| x.endpoint == endpoint).count();
+        let open = |endpoint: &str| {
+            let endpoint = key(endpoint);
+            p.lock().values().filter(|x| x.endpoint == endpoint).count()
+        };
         assert_eq!(open("e"), DIRECT_MOST);
         assert_eq!(open("f"), 1);
-        assert!(p.lock().contains_key(&handles.last().unwrap().0));
-        assert!(!p.lock().contains_key(&handles[0].0));
-        assert!(p.lock().contains_key(&other.0));
+        assert!(p.lock().contains_key(handles.last().unwrap().as_str()));
+        assert!(!p.lock().contains_key(handles[0].as_str()));
+        assert!(p.lock().contains_key(other.as_str()));
     }
 
     fn viewer() -> Viewer {
@@ -2500,8 +2515,8 @@ pub(crate) mod tests {
                 duration_ms: Some(10_000),
             },
             planned: PlaybackPlan::Unknown,
-            session: SessionId("s".into()),
-            endpoint: endpoint.into(),
+            session: SessionId::from("s"),
+            endpoint: key(endpoint),
             item: "plex:movie:1".parse().unwrap(),
             selection: Selection::default(),
             path: "/media/a.mkv".into(),
@@ -2596,16 +2611,25 @@ pub(crate) mod tests {
         let p = Playbacks::default();
         let h = start(&p);
         let used = p
-            .use_handle_with(&h, &SessionId("s".into()), "e", Using::Plays, |p| {
-                (p.revision, p.size)
-            })
+            .use_handle_with(
+                &h,
+                &SessionId::from("s"),
+                &crate::playback::tests::key("e"),
+                Using::Plays,
+                |p| (p.revision, p.size),
+            )
             .unwrap();
         assert_eq!(used.playback, (0, 10));
         assert_eq!(used.item.to_string(), "plex:movie:1");
         assert!(
-            p.use_handle_with(&h, &SessionId("other".into()), "e", Using::Plays, |p| p
-                .revision)
-                .is_err()
+            p.use_handle_with(
+                &h,
+                &SessionId::from("other"),
+                &crate::playback::tests::key("e"),
+                Using::Plays,
+                |p| p.revision
+            )
+            .is_err()
         );
     }
 
@@ -2614,17 +2638,32 @@ pub(crate) mod tests {
         let p = Playbacks::default();
         let h = start(&p);
         assert!(
-            p.use_handle(&h, &SessionId("s".into()), "e", Using::Plays)
-                .is_ok()
+            p.use_handle(
+                &h,
+                &SessionId::from("s"),
+                &crate::playback::tests::key("e"),
+                Using::Plays
+            )
+            .is_ok()
         );
         assert_eq!(
-            p.use_handle(&h, &SessionId("other".into()), "e", Using::Plays)
-                .unwrap_err(),
+            p.use_handle(
+                &h,
+                &SessionId::from("other"),
+                &crate::playback::tests::key("e"),
+                Using::Plays
+            )
+            .unwrap_err(),
             Refusal::NotYours
         );
         assert_eq!(
-            p.use_handle(&h, &SessionId("s".into()), "x", Using::Plays)
-                .unwrap_err(),
+            p.use_handle(
+                &h,
+                &SessionId::from("s"),
+                &crate::playback::tests::key("x"),
+                Using::Plays
+            )
+            .unwrap_err(),
             Refusal::NotYours
         );
     }
@@ -2657,9 +2696,14 @@ pub(crate) mod tests {
             },
         );
         let using = |p: &Playbacks| {
-            p.use_handle(&h, &SessionId("s".into()), "e", Using::Plays)
-                .unwrap()
-                .playback
+            p.use_handle(
+                &h,
+                &SessionId::from("s"),
+                &crate::playback::tests::key("e"),
+                Using::Plays,
+            )
+            .unwrap()
+            .playback
         };
         assert_eq!(using(&p).display_for(None), Some(sdr.clone()));
         assert_eq!(using(&p).display_for(Some(hdr.clone())), Some(hdr.clone()));
@@ -2694,12 +2738,17 @@ pub(crate) mod tests {
         assert_eq!((counts.direct, counts.started, counts.ended), (3, 3, 0));
         p.end(&stopped, EndReason::Finished);
         p.end(&stopped, EndReason::Finished);
-        assert_eq!(p.end_device("tv"), 1);
+        assert_eq!(p.end_device(&crate::playback::tests::key("tv")), 1);
         clock.advance(IDLE);
         // Found idle when used, then forgotten.
         assert!(
-            p.use_handle(&idle, &SessionId("s".into()), "e", Using::Plays)
-                .is_err()
+            p.use_handle(
+                &idle,
+                &SessionId::from("s"),
+                &crate::playback::tests::key("e"),
+                Using::Plays
+            )
+            .is_err()
         );
         p.sweep();
         let counts = p.counts();
@@ -2714,9 +2763,9 @@ pub(crate) mod tests {
         let p = Playbacks::default();
         assert_eq!(
             p.use_handle(
-                &PlaybackHandle("nope".into()),
-                &SessionId("s".into()),
-                "e",
+                &PlaybackHandle::from("nope"),
+                &SessionId::from("s"),
+                &crate::playback::tests::key("e"),
                 Using::Plays
             )
             .unwrap_err(),
@@ -2729,13 +2778,17 @@ pub(crate) mod tests {
         let clock = Clock::frozen();
         let p = Playbacks::default().with_clock(clock.clone());
         let h = start(&p);
-        let s = SessionId("s".into());
+        let s = SessionId::from("s");
         clock.advance(IDLE - Duration::from_secs(1));
-        assert!(p.use_handle(&h, &s, "e", Using::Plays).is_ok());
+        assert!(
+            p.use_handle(&h, &s, &crate::playback::tests::key("e"), Using::Plays)
+                .is_ok()
+        );
         // Used a moment ago: idle from then.
         clock.advance(IDLE);
         assert_eq!(
-            p.use_handle(&h, &s, "e", Using::Plays).unwrap_err(),
+            p.use_handle(&h, &s, &crate::playback::tests::key("e"), Using::Plays)
+                .unwrap_err(),
             Refusal::Expired
         );
     }
@@ -2745,13 +2798,29 @@ pub(crate) mod tests {
         let clock = Clock::frozen();
         let p = Playbacks::default().with_clock(clock.clone());
         let h = start(&p);
-        let s = SessionId("s".into());
-        assert!(!p.use_handle(&h, &s, "e", Using::Plays).unwrap().recheck);
+        let s = SessionId::from("s");
+        assert!(
+            !p.use_handle(&h, &s, &crate::playback::tests::key("e"), Using::Plays)
+                .unwrap()
+                .recheck
+        );
         clock.advance(RECHECK - Duration::from_secs(1));
-        assert!(!p.use_handle(&h, &s, "e", Using::Plays).unwrap().recheck);
+        assert!(
+            !p.use_handle(&h, &s, &crate::playback::tests::key("e"), Using::Plays)
+                .unwrap()
+                .recheck
+        );
         clock.advance(Duration::from_secs(1));
-        assert!(p.use_handle(&h, &s, "e", Using::Plays).unwrap().recheck);
-        assert!(!p.use_handle(&h, &s, "e", Using::Plays).unwrap().recheck);
+        assert!(
+            p.use_handle(&h, &s, &crate::playback::tests::key("e"), Using::Plays)
+                .unwrap()
+                .recheck
+        );
+        assert!(
+            !p.use_handle(&h, &s, &crate::playback::tests::key("e"), Using::Plays)
+                .unwrap()
+                .recheck
+        );
     }
 
     #[test]
@@ -2759,13 +2828,22 @@ pub(crate) mod tests {
         let p = Playbacks::default();
         let tv = start_on(&p, "tv");
         let phone = start_on(&p, "phone");
-        assert_eq!(p.end_device("tv"), 1);
-        let s = SessionId("s".into());
+        assert_eq!(p.end_device(&crate::playback::tests::key("tv")), 1);
+        let s = SessionId::from("s");
         assert_eq!(
-            p.use_handle(&tv, &s, "tv", Using::Plays).unwrap_err(),
+            p.use_handle(&tv, &s, &crate::playback::tests::key("tv"), Using::Plays)
+                .unwrap_err(),
             Refusal::Expired
         );
-        assert!(p.use_handle(&phone, &s, "phone", Using::Plays).is_ok());
+        assert!(
+            p.use_handle(
+                &phone,
+                &s,
+                &crate::playback::tests::key("phone"),
+                Using::Plays
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -2779,8 +2857,13 @@ pub(crate) mod tests {
             Ok(0)
         );
         assert!(
-            p.use_handle(&direct, &SessionId("s".into()), "tv", Using::Plays)
-                .is_ok()
+            p.use_handle(
+                &direct,
+                &SessionId::from("s"),
+                &crate::playback::tests::key("tv"),
+                Using::Plays
+            )
+            .is_ok()
         );
     }
 
@@ -2802,11 +2885,27 @@ pub(crate) mod tests {
     #[test]
     fn a_device_s_next_playback_leaves_the_one_playing() {
         let p = Playbacks::default();
-        let s = SessionId("s".into());
+        let s = SessionId::from("s");
         let now = start_next(&p, "phone");
         let next = start_next(&p, "phone");
-        assert!(p.use_handle(&now, &s, "phone", Using::Plays).is_ok());
-        assert!(p.use_handle(&next, &s, "phone", Using::Plays).is_ok());
+        assert!(
+            p.use_handle(
+                &now,
+                &s,
+                &crate::playback::tests::key("phone"),
+                Using::Plays
+            )
+            .is_ok()
+        );
+        assert!(
+            p.use_handle(
+                &next,
+                &s,
+                &crate::playback::tests::key("phone"),
+                Using::Plays
+            )
+            .is_ok()
+        );
     }
 
     /// A third start ends the oldest: its encode was abandoned, and its
@@ -2814,17 +2913,38 @@ pub(crate) mod tests {
     #[test]
     fn a_device_s_third_playback_ends_the_oldest_and_keeps_the_next() {
         let p = Playbacks::default();
-        let s = SessionId("s".into());
+        let s = SessionId::from("s");
         let oldest = start_next(&p, "phone");
         let next = start_next(&p, "phone");
         let third = start_next(&p, "phone");
         assert_eq!(
-            p.use_handle(&oldest, &s, "phone", Using::Plays)
-                .unwrap_err(),
+            p.use_handle(
+                &oldest,
+                &s,
+                &crate::playback::tests::key("phone"),
+                Using::Plays
+            )
+            .unwrap_err(),
             Refusal::Expired
         );
-        assert!(p.use_handle(&next, &s, "phone", Using::Plays).is_ok());
-        assert!(p.use_handle(&third, &s, "phone", Using::Plays).is_ok());
+        assert!(
+            p.use_handle(
+                &next,
+                &s,
+                &crate::playback::tests::key("phone"),
+                Using::Plays
+            )
+            .is_ok()
+        );
+        assert!(
+            p.use_handle(
+                &third,
+                &s,
+                &crate::playback::tests::key("phone"),
+                Using::Plays
+            )
+            .is_ok()
+        );
         let why: Vec<EndReason> = p.ended().into_iter().map(|e| e.why).collect();
         assert_eq!(why, [EndReason::Replaced]);
     }
@@ -2838,11 +2958,17 @@ pub(crate) mod tests {
     fn a_leftover_conversion_ends_and_the_track_being_read_plays_on() {
         let clock = Clock::frozen();
         let p = Playbacks::default().with_clock(clock.clone());
-        let s = SessionId("s".into());
+        let s = SessionId::from("s");
         let leftover = start_next(&p, "phone");
         clock.advance(Duration::from_secs(60));
         let now = start_next(&p, "phone");
-        p.use_handle(&now, &s, "phone", Using::Plays).unwrap();
+        p.use_handle(
+            &now,
+            &s,
+            &crate::playback::tests::key("phone"),
+            Using::Plays,
+        )
+        .unwrap();
         clock.advance(Duration::from_secs(1));
         // The next, as StartPlayback starts it with no slot free.
         p.make_room_for_next_where(&device("phone"), ConnectionId::next(), |_| true)
@@ -2850,15 +2976,34 @@ pub(crate) mod tests {
         p.end_conversions_on_where(&device("phone"), ConnectionId::next(), |_| true);
         let next = start_on(&p, "phone");
         assert!(
-            p.use_handle(&now, &s, "phone", Using::Plays).is_ok(),
+            p.use_handle(
+                &now,
+                &s,
+                &crate::playback::tests::key("phone"),
+                Using::Plays
+            )
+            .is_ok(),
             "the track played"
         );
         assert_eq!(
-            p.use_handle(&leftover, &s, "phone", Using::Plays)
-                .unwrap_err(),
+            p.use_handle(
+                &leftover,
+                &s,
+                &crate::playback::tests::key("phone"),
+                Using::Plays
+            )
+            .unwrap_err(),
             Refusal::Expired
         );
-        assert!(p.use_handle(&next, &s, "phone", Using::Plays).is_ok());
+        assert!(
+            p.use_handle(
+                &next,
+                &s,
+                &crate::playback::tests::key("phone"),
+                Using::Plays
+            )
+            .is_ok()
+        );
     }
 
     /// A paired server plays its users' items through its one endpoint
@@ -2869,9 +3014,9 @@ pub(crate) mod tests {
     #[test]
     fn a_paired_server_s_users_do_not_end_each_other_s_plays() {
         let p = Playbacks::default();
-        let s = SessionId("s".into());
+        let s = SessionId::from("s");
         let start = |session: &str| {
-            let holder = Holder::session_holder(&SessionId(session.into()));
+            let holder = Holder::session_holder(&SessionId::from(session));
             let connection = opened(&p);
             p.make_room_for_next_where(&holder, connection, |_| true)
                 .expect("room on the session");
@@ -2889,7 +3034,10 @@ pub(crate) mod tests {
         let carol = start("carol");
         let dave = start("dave");
         for handle in [&bob, &carol, &dave] {
-            assert!(p.use_handle(handle, &s, "sb", Using::Plays).is_ok());
+            assert!(
+                p.use_handle(handle, &s, &crate::playback::tests::key("sb"), Using::Plays)
+                    .is_ok()
+            );
         }
         assert!(p.ended().is_empty());
     }
@@ -2901,24 +3049,45 @@ pub(crate) mod tests {
     fn starts_past_the_next_end_the_ones_far_ahead_not_the_one_being_read() {
         let clock = Clock::frozen();
         let p = Playbacks::default().with_clock(clock.clone());
-        let s = SessionId("s".into());
+        let s = SessionId::from("s");
         let now = start_next(&p, "phone");
-        p.use_handle(&now, &s, "phone", Using::Plays).unwrap();
+        p.use_handle(
+            &now,
+            &s,
+            &crate::playback::tests::key("phone"),
+            Using::Plays,
+        )
+        .unwrap();
         clock.advance(Duration::from_secs(1));
         let second = start_next(&p, "phone");
         let third = start_next(&p, "phone");
         let fourth = start_next(&p, "phone");
         assert!(
-            p.use_handle(&now, &s, "phone", Using::Plays).is_ok(),
+            p.use_handle(
+                &now,
+                &s,
+                &crate::playback::tests::key("phone"),
+                Using::Plays
+            )
+            .is_ok(),
             "the track played"
         );
         for far in [&second, &third] {
             assert_eq!(
-                p.use_handle(far, &s, "phone", Using::Plays).unwrap_err(),
+                p.use_handle(far, &s, &crate::playback::tests::key("phone"), Using::Plays)
+                    .unwrap_err(),
                 Refusal::Expired
             );
         }
-        assert!(p.use_handle(&fourth, &s, "phone", Using::Plays).is_ok());
+        assert!(
+            p.use_handle(
+                &fourth,
+                &s,
+                &crate::playback::tests::key("phone"),
+                Using::Plays
+            )
+            .is_ok()
+        );
     }
 
     /// An app killed mid-track and opened again at once, its connection
@@ -2927,12 +3096,24 @@ pub(crate) mod tests {
     #[test]
     fn a_closed_connection_s_playbacks_end_though_read_just_now() {
         let p = Playbacks::default();
-        let s = SessionId("s".into());
+        let s = SessionId::from("s");
         let killed = opened(&p);
         let now = start_next_from(&p, "phone", killed);
         let next = start_next_from(&p, "phone", killed);
-        p.use_handle(&now, &s, "phone", Using::Plays).unwrap();
-        p.use_handle(&next, &s, "phone", Using::Plays).unwrap();
+        p.use_handle(
+            &now,
+            &s,
+            &crate::playback::tests::key("phone"),
+            Using::Plays,
+        )
+        .unwrap();
+        p.use_handle(
+            &next,
+            &s,
+            &crate::playback::tests::key("phone"),
+            Using::Plays,
+        )
+        .unwrap();
         p.connection_closed(killed);
         let relaunched = opened(&p);
         assert_eq!(
@@ -2949,10 +3130,16 @@ pub(crate) mod tests {
     fn an_older_connection_s_playbacks_end_at_a_newer_one_s_start() {
         let clock = Clock::frozen();
         let p = Playbacks::default().with_clock(clock.clone());
-        let s = SessionId("s".into());
+        let s = SessionId::from("s");
         let killed = opened(&p);
         let now = start_next_from(&p, "phone", killed);
-        p.use_handle(&now, &s, "phone", Using::Plays).unwrap();
+        p.use_handle(
+            &now,
+            &s,
+            &crate::playback::tests::key("phone"),
+            Using::Plays,
+        )
+        .unwrap();
         clock.advance(Duration::from_millis(1));
         let relaunched = opened(&p);
         assert_eq!(
@@ -2961,7 +3148,13 @@ pub(crate) mod tests {
         );
         // The older connection's own start leaves its playbacks alone.
         let mine = start_next_from(&p, "phone", killed);
-        p.use_handle(&mine, &s, "phone", Using::Plays).unwrap();
+        p.use_handle(
+            &mine,
+            &s,
+            &crate::playback::tests::key("phone"),
+            Using::Plays,
+        )
+        .unwrap();
         assert_eq!(
             p.end_conversions_on_where(&device("phone"), killed, |_| true),
             0
@@ -2975,26 +3168,62 @@ pub(crate) mod tests {
     fn a_playback_read_after_a_reconnect_is_not_a_killed_app_s() {
         let clock = Clock::frozen();
         let p = Playbacks::default().with_clock(clock.clone());
-        let s = SessionId("s".into());
+        let s = SessionId::from("s");
         let before = opened(&p);
         let resumed = start_next_from(&p, "phone", before);
         p.connection_closed(before);
         clock.advance(Duration::from_secs(1));
         let back = opened(&p);
         clock.advance(Duration::from_secs(1));
-        p.use_handle(&resumed, &s, "phone", Using::Plays).unwrap();
+        p.use_handle(
+            &resumed,
+            &s,
+            &crate::playback::tests::key("phone"),
+            Using::Plays,
+        )
+        .unwrap();
         let next = start_next_from(&p, "phone", back);
-        assert!(p.use_handle(&resumed, &s, "phone", Using::Plays).is_ok());
+        assert!(
+            p.use_handle(
+                &resumed,
+                &s,
+                &crate::playback::tests::key("phone"),
+                Using::Plays
+            )
+            .is_ok()
+        );
         // Not read for a while (paused), it is still not a killed app's:
         // the next start ends the one never read instead.
         clock.advance(READING);
         let unread = start_next_from(&p, "phone", back);
-        assert!(p.use_handle(&resumed, &s, "phone", Using::Plays).is_ok());
+        assert!(
+            p.use_handle(
+                &resumed,
+                &s,
+                &crate::playback::tests::key("phone"),
+                Using::Plays
+            )
+            .is_ok()
+        );
         assert_eq!(
-            p.use_handle(&next, &s, "phone", Using::Plays).unwrap_err(),
+            p.use_handle(
+                &next,
+                &s,
+                &crate::playback::tests::key("phone"),
+                Using::Plays
+            )
+            .unwrap_err(),
             Refusal::Expired
         );
-        assert!(p.use_handle(&unread, &s, "phone", Using::Plays).is_ok());
+        assert!(
+            p.use_handle(
+                &unread,
+                &s,
+                &crate::playback::tests::key("phone"),
+                Using::Plays
+            )
+            .is_ok()
+        );
     }
 
     /// While the track before is still read as the next is prepared, a
@@ -3004,11 +3233,12 @@ pub(crate) mod tests {
     fn a_device_reading_all_it_holds_gets_a_third_and_no_fourth() {
         let clock = Clock::frozen();
         let p = Playbacks::default().with_clock(clock.clone());
-        let s = SessionId("s".into());
+        let s = SessionId::from("s");
         let mut held = Vec::new();
         for _ in 0..DEVICE_MOST {
             let h = start_next(&p, "phone");
-            p.use_handle(&h, &s, "phone", Using::Plays).unwrap();
+            p.use_handle(&h, &s, &crate::playback::tests::key("phone"), Using::Plays)
+                .unwrap();
             held.push(h);
         }
         assert_eq!(
@@ -3016,12 +3246,27 @@ pub(crate) mod tests {
             Err(DeviceFull)
         );
         for h in &held {
-            assert!(p.use_handle(h, &s, "phone", Using::Plays).is_ok());
+            assert!(
+                p.use_handle(h, &s, &crate::playback::tests::key("phone"), Using::Plays)
+                    .is_ok()
+            );
         }
         // Once one is no longer read, it makes the room.
         clock.advance(READING);
-        p.use_handle(&held[1], &s, "phone", Using::Plays).unwrap();
-        p.use_handle(&held[2], &s, "phone", Using::Plays).unwrap();
+        p.use_handle(
+            &held[1],
+            &s,
+            &crate::playback::tests::key("phone"),
+            Using::Plays,
+        )
+        .unwrap();
+        p.use_handle(
+            &held[2],
+            &s,
+            &crate::playback::tests::key("phone"),
+            Using::Plays,
+        )
+        .unwrap();
         assert_eq!(
             p.make_room_for_next_where(&device("phone"), ConnectionId::next(), |_| true),
             Ok(1)
@@ -3035,9 +3280,15 @@ pub(crate) mod tests {
     fn a_long_paused_playback_lives_and_gives_way_to_its_device_s_next_start() {
         let clock = Clock::frozen();
         let p = Playbacks::default().with_clock(clock.clone());
-        let s = SessionId("s".into());
+        let s = SessionId::from("s");
         let paused = start_next(&p, "tv");
-        p.use_handle(&paused, &s, "tv", Using::Plays).unwrap();
+        p.use_handle(
+            &paused,
+            &s,
+            &crate::playback::tests::key("tv"),
+            Using::Plays,
+        )
+        .unwrap();
         clock.advance(Duration::from_secs(29 * 60));
         p.sweep();
         assert_eq!(p.counts().ended, 0, "ended while paused");
@@ -3058,15 +3309,20 @@ pub(crate) mod tests {
         start_next(&p, "phone");
         start_next(&p, "phone");
         assert!(
-            p.use_handle(&tv, &SessionId("s".into()), "tv", Using::Plays)
-                .is_ok()
+            p.use_handle(
+                &tv,
+                &SessionId::from("s"),
+                &crate::playback::tests::key("tv"),
+                Using::Plays
+            )
+            .is_ok()
         );
     }
 
     fn id_of(p: &Playbacks, endpoint: &str) -> String {
         p.lock()
             .values()
-            .find(|pb| pb.endpoint == endpoint)
+            .find(|pb| pb.endpoint == key(endpoint))
             .unwrap()
             .id
             .clone()
@@ -3078,17 +3334,18 @@ pub(crate) mod tests {
     fn an_ended_session_s_playbacks_end_and_are_refused_as_signed_out() {
         let p = Playbacks::default();
         let h = start_on(&p, "tv");
-        let s = SessionId("s".into());
+        let s = SessionId::from("s");
         let other = p.start(
             Playbacks::new_handle().unwrap(),
             Opened {
-                session: SessionId("other".into()),
+                session: SessionId::from("other"),
                 ..opened_on("laptop")
             },
         );
         assert_eq!(p.end_session(&s), 1);
         assert_eq!(
-            p.use_handle(&h, &s, "tv", Using::Plays).unwrap_err(),
+            p.use_handle(&h, &s, &crate::playback::tests::key("tv"), Using::Plays)
+                .unwrap_err(),
             Refusal::SignedOut
         );
         assert_eq!(
@@ -3096,8 +3353,13 @@ pub(crate) mod tests {
             PlaybackError::Refused(Refusal::SignedOut)
         );
         assert!(
-            p.use_handle(&other, &SessionId("other".into()), "laptop", Using::Plays)
-                .is_ok()
+            p.use_handle(
+                &other,
+                &SessionId::from("other"),
+                &crate::playback::tests::key("laptop"),
+                Using::Plays
+            )
+            .is_ok()
         );
         assert_eq!(p.ended()[0].why, EndReason::SignedOut);
     }
@@ -3111,9 +3373,10 @@ pub(crate) mod tests {
         let id = id_of(&p, "tv");
         assert!(p.stop(&id));
         assert!(!p.stop(&id), "stopped twice");
-        let s = SessionId("s".into());
+        let s = SessionId::from("s");
         assert_eq!(
-            p.use_handle(&h, &s, "tv", Using::Plays).unwrap_err(),
+            p.use_handle(&h, &s, &crate::playback::tests::key("tv"), Using::Plays)
+                .unwrap_err(),
             Refusal::Stopped
         );
         assert_eq!(
@@ -3122,8 +3385,13 @@ pub(crate) mod tests {
         );
         // Any other gone handle is still merely expired.
         assert_eq!(
-            p.use_handle(&PlaybackHandle("nope".into()), &s, "tv", Using::Plays)
-                .unwrap_err(),
+            p.use_handle(
+                &PlaybackHandle::from("nope"),
+                &s,
+                &crate::playback::tests::key("tv"),
+                Using::Plays
+            )
+            .unwrap_err(),
             Refusal::Expired
         );
         let ended = p.ended();
@@ -3141,7 +3409,7 @@ pub(crate) mod tests {
         let finished = start_on(&p, "a");
         start_on(&p, "b");
         p.end(&finished, EndReason::Finished);
-        assert_eq!(p.end_device("b"), 1);
+        assert_eq!(p.end_device(&crate::playback::tests::key("b")), 1);
         start_on(&p, "c");
         clock.advance(IDLE);
         p.sweep();
@@ -3265,7 +3533,7 @@ pub(crate) mod tests {
         let a = start(&p);
         let b = start(&p);
         assert_ne!(a, b);
-        assert_eq!(a.0.len(), 32);
+        assert_eq!(a.as_str().len(), 32);
     }
 
     /// A paired server's item's play, which has no playback here, is closed
@@ -3284,7 +3552,7 @@ pub(crate) mod tests {
             item: fed_copy(),
             ..played()
         };
-        plays.remote_progressed(&theirs, Duration::from_secs(60), "tv".into(), None);
+        plays.remote_progressed(&theirs, Duration::from_secs(60), key("tv"), None);
         let closed = || async {
             let rows = h.store.all_plays(h.alice).await.unwrap();
             rows.first().map(|r| r.closed)
@@ -3336,7 +3604,7 @@ pub(crate) mod tests {
             },
         );
         assert_eq!(
-            playbacks.end_session(&spoolframe_protocol::SessionId("s".into())),
+            playbacks.end_session(&spoolframe_protocol::SessionId::from("s")),
             1
         );
         let mut rows = h.store.all_plays(h.alice).await.unwrap();
@@ -3349,6 +3617,6 @@ pub(crate) mod tests {
         }
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert!(rows[0].closed, "{rows:?}");
-        assert_eq!(rows[0].media_id, movie().id().to_string());
+        assert_eq!(rows[0].media_id, movie().id().clone());
     }
 }

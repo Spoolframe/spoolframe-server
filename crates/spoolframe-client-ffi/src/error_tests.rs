@@ -11,6 +11,10 @@ use spoolframe_client_sdk::{
 
 use super::*;
 
+fn server_id(text: &str) -> spoolframe_protocol::ServerId {
+    spoolframe_protocol::ServerId::parse(text).unwrap()
+}
+
 /// One of every `SdkError` variant. The `From` match has no wildcard, so
 /// a new variant does not compile until it is mapped; add it here too.
 fn every_variant() -> Vec<SdkError> {
@@ -30,14 +34,14 @@ fn every_variant() -> Vec<SdkError> {
         SdkError::UnknownServer("server".into()),
         SdkError::NotPinned("server".into()),
         SdkError::IdentityChanged {
-            saved: "a".into(),
-            now: "b".into(),
-            server_id: Some("abcd".into()),
+            saved: spoolframe_protocol::EndpointKey::from_bytes([1; 32]),
+            now: spoolframe_protocol::EndpointKey::from_bytes([2; 32]),
+            server_id: Some(server_id("mzxw6ytbojtg633c")),
         },
         SdkError::ServerIdChanged {
-            endpoint_id: "a".into(),
-            saved: "x".into(),
-            now: "y".into(),
+            endpoint_id: spoolframe_protocol::EndpointKey::from_bytes([1; 32]),
+            saved: "mzxw6ytbojtg633c".into(),
+            now: server_id("nbswy3dpnbswy3dp"),
         },
         SdkError::UpdateRequired {
             server_protocol: Some(0),
@@ -231,16 +235,26 @@ fn every_variant_reads_as_the_sdk_reads_it() {
 fn fields_cross_as_values() {
     assert_eq!(
         SpoolError::from(SdkError::IdentityChanged {
-            saved: "ab".repeat(32),
-            now: "cd".repeat(32),
-            server_id: Some("abcd".into())
+            saved: "ab".repeat(32).parse().unwrap(),
+            now: "cd".repeat(32).parse().unwrap(),
+            server_id: Some(server_id("mzxw6ytbojtg633c")),
         }),
         SpoolError::IdentityChanged {
             saved: "ab".repeat(32),
             now: "cd".repeat(32),
-            server_id: Some("abcd".into()),
-            saved_fingerprint: spoolframe_protocol::fingerprint::of_hex(&"ab".repeat(32)).unwrap(),
-            now_fingerprint: spoolframe_protocol::fingerprint::of_hex(&"cd".repeat(32)).unwrap(),
+            server_id: Some("mzxw6ytbojtg633c".into()),
+            saved_fingerprint: "ab"
+                .repeat(32)
+                .parse::<spoolframe_protocol::EndpointKey>()
+                .ok()
+                .map(|key| key.fingerprint())
+                .unwrap(),
+            now_fingerprint: "cd"
+                .repeat(32)
+                .parse::<spoolframe_protocol::EndpointKey>()
+                .ok()
+                .map(|key| key.fingerprint())
+                .unwrap(),
         }
     );
     assert_eq!(

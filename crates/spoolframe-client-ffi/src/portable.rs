@@ -149,7 +149,11 @@ impl From<sdk::PortableIdentityState> for IdentityState {
 
 /// A device key's fingerprint, in the identity's format.
 fn key_fingerprint(key: &sdk::DevicePublicKey) -> String {
-    sdk::fingerprint::of_hex(&key.to_string()).unwrap_or_default()
+    key.to_string()
+        .parse::<spoolframe_protocol::EndpointKey>()
+        .ok()
+        .map(|key| key.fingerprint())
+        .unwrap_or_default()
 }
 
 pub(crate) fn identity(id: &str) -> Result<sdk::PortableUserId, SpoolError> {
@@ -264,7 +268,7 @@ impl SpoolPortable {
                 id: g.id.to_string(),
                 fingerprint: g.id.fingerprint(),
                 server_name: g.server.as_ref().map(|s| s.name.clone()),
-                server_endpoint_id: g.server.map(|s| s.endpoint_id),
+                server_endpoint_id: g.server.map(|s| s.endpoint_id.to_string()),
                 paired_at: g.paired_at,
             })
             .collect())

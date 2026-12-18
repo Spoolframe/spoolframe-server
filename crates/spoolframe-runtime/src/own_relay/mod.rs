@@ -771,7 +771,7 @@ async fn hear_revoked(
         let Ok(Ok(AccessRevoked { endpoint })) = heard else {
             continue;
         };
-        let Ok(endpoint) = endpoint.parse::<EndpointId>() else {
+        let Ok(endpoint) = crate::identity::endpoint_id(&endpoint) else {
             continue;
         };
         tracing::info!(
@@ -1241,7 +1241,7 @@ mod tests {
         let relay = relay.await.unwrap();
         let mut send = relay.open_uni().await.unwrap();
         let revoked = AccessRevoked {
-            endpoint: old_key.to_string(),
+            endpoint: crate::identity::endpoint_key(&old_key),
         };
         write_frame(&mut send, &revoked).await.unwrap();
         send.finish().unwrap();
@@ -1350,7 +1350,7 @@ mod tests {
         let relay = relay.await.unwrap();
         let mut send = relay.open_uni().await.unwrap();
         let revoked = AccessRevoked {
-            endpoint: old_key.0.to_string(),
+            endpoint: crate::identity::endpoint_key(&old_key.0),
         };
         write_frame(&mut send, &revoked).await.unwrap();
         send.finish().unwrap();
@@ -1520,7 +1520,7 @@ mod tests {
     async fn revoke(relay: &Connection, asker: &Asker, endpoint: EndpointId) {
         let mut send = relay.open_uni().await.unwrap();
         let revoked = AccessRevoked {
-            endpoint: endpoint.to_string(),
+            endpoint: crate::identity::endpoint_key(&endpoint),
         };
         write_frame(&mut send, &revoked).await.unwrap();
         send.finish().unwrap();

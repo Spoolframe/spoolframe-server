@@ -214,7 +214,7 @@ async fn a_sheet_is_refused_to_a_session_that_may_only_change_its_password() {
     server
         .store
         .restrict_to_password_change(
-            &spoolframe_server::auth::SessionToken(session.0.clone()).hash(),
+            &spoolframe_server::auth::SessionToken::from(session.expose().to_owned()).hash(),
         )
         .await
         .unwrap();

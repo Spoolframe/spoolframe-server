@@ -413,9 +413,9 @@ impl SubtitleTimings {
         let mut row = self
             .current(sidecar)
             .await?
-            .unwrap_or_else(|| TimingRow::new(&path_text(sidecar), &track.id.to_string(), &stamp));
+            .unwrap_or_else(|| TimingRow::new(&path_text(sidecar), &track.id, &stamp));
         edit(&mut row)?;
-        row.media_id = track.id.to_string();
+        row.media_id = track.id.clone();
         let (store, dir, sidecar) = (self.store.clone(), self.dir.clone(), sidecar.to_owned());
         tokio::spawn(async move {
             let _writing = writing;

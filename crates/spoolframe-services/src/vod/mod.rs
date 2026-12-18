@@ -145,7 +145,7 @@ where
 pub(crate) enum NextUpOf {
     /// This item, whose details are open, with what a track override
     /// for it applies to, from the item the details show.
-    Item { id: MediaId, scope: String },
+    Item { id: MediaId, scope: MediaId },
     /// The show's next episode after this one, whose playback started.
     NextAfter(crate::optimized::ahead::Played),
     /// The show's next episode after this one, playing, whose series
@@ -263,7 +263,7 @@ impl Vod<'_> {
         how: Using,
         read: impl FnOnce(&Playback) -> T,
     ) -> Result<T, VodError> {
-        let endpoint = caller.device.to_string();
+        let endpoint = spoolframe_protocol::EndpointKey::from_bytes(*caller.device.as_bytes());
         Ok(self
             .checked(handle, &caller.session, &endpoint, how, read)
             .await?)
@@ -278,7 +278,7 @@ impl Vod<'_> {
         &self,
         handle: &PlaybackHandle,
         session: &spoolframe_protocol::SessionId,
-        endpoint: &str,
+        endpoint: &spoolframe_protocol::EndpointKey,
         how: Using,
         read: impl FnOnce(&Playback) -> T,
     ) -> Result<T, PlaybackError> {
@@ -314,7 +314,7 @@ impl Vod<'_> {
         caller: &Caller,
         link: &LinkReading,
         id: MediaId,
-        scope: String,
+        scope: MediaId,
     ) {
         let caps = PlayCaps::resolve(
             caller,
@@ -399,7 +399,7 @@ impl Vod<'_> {
                 // An episode's pick is the show's, which is known.
                 Ok(Some(next)) => crate::next_up::Target {
                     id: next,
-                    scope: played.show_id.to_string(),
+                    scope: played.show_id.clone(),
                     for_: crate::subtitles::AheadFor::NextEpisode,
                 },
                 Ok(None) => return,
@@ -510,7 +510,7 @@ impl Vod<'_> {
             Ok(Some(lease)) => lease,
             Ok(None) => return film(plan),
             Err(e) => {
-                tracing::warn!(copy = row.id, error = %e, "cannot lend an optimized copy");
+                tracing::warn!(copy = %row.id, error = %e, "cannot lend an optimized copy");
                 return film(plan);
             }
         };
@@ -529,7 +529,7 @@ impl Vod<'_> {
             Source::AudioFrom(used)
         };
         tracing::info!(
-            copy = row.id,
+            copy = %row.id,
             media = %path.display(),
             whole = matches!(source, Source::WholeCopy(_)),
             plan = planner::Kind::of(&chosen_plan).as_str(),
@@ -585,7 +585,7 @@ impl Vod<'_> {
                     match self.services.prober.describe(&file).await {
                         Ok(described) => Some(described),
                         Err(e) => {
-                            tracing::warn!(copy = id, error = %e, "cannot describe an optimized copy's track");
+                            tracing::warn!(copy = %id, error = %e, "cannot describe an optimized copy's track");
                             None
                         }
                     }
@@ -768,7 +768,7 @@ impl Vod<'_> {
                 let conversion = Conversion::start(
                     self.services.jobs.clone(),
                     ConversionSource {
-                        handle: &handle.0,
+                        handle: handle.as_str(),
                         path,
                         video_from,
                         audio_from,
@@ -848,7 +848,7 @@ impl Vod<'_> {
     ) -> Result<T, VodError> {
         answered.map_err(|e| {
             if e.ended.is_some() {
-                tracing::info!(handle = %handle.0, error = %e, "the paired server ended a playback; it ends");
+                tracing::info!(handle = %handle.as_str(), error = %e, "the paired server ended a playback; it ends");
                 self.services.playbacks.end(
                     handle,
                     crate::playback::EndReason::Failed(ORIGIN_GONE.into()),
@@ -935,7 +935,7 @@ impl Vod<'_> {
     }
 
     /// What a track override for `id` applies to ([`crate::media`]).
-    async fn override_scope(&self, id: &MediaId) -> Result<String, VodError> {
+    async fn override_scope(&self, id: &MediaId) -> Result<MediaId, VodError> {
         Ok(self.services.media().override_scope(id).await?)
     }
 }

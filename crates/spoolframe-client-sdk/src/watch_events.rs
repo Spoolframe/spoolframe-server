@@ -9,6 +9,6 @@ use spoolframe_types::MediaId;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchEvent {
     /// The server's key.
-    pub server: String,
+    pub server: spoolframe_protocol::EndpointKey,
     pub items: Vec<MediaId>,
 }

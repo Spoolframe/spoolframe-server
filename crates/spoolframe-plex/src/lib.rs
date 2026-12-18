@@ -1181,7 +1181,10 @@ impl Catalog for PlexCatalog {
 
     /// From the item's own record, as [`Catalog::external_ids`]: one
     /// request, which also has every genre and its streams.
-    async fn details(&self, id: &MediaId) -> Result<(Vec<String>, Facts), CatalogError> {
+    async fn details(
+        &self,
+        id: &MediaId,
+    ) -> Result<(Vec<spoolframe_types::ExternalId>, Facts), CatalogError> {
         let key = plex_key(id.namespace(), id.key(), id)?;
         let call = Call::get(format!("/library/metadata/{key}"))
             .about(id)
@@ -1334,7 +1337,10 @@ impl Catalog for PlexCatalog {
             .collect())
     }
 
-    async fn external_ids(&self, id: &MediaId) -> Result<Vec<String>, CatalogError> {
+    async fn external_ids(
+        &self,
+        id: &MediaId,
+    ) -> Result<Vec<spoolframe_types::ExternalId>, CatalogError> {
         let key = plex_key(id.namespace(), id.key(), id)?;
         let call = Call::get(format!("/library/metadata/{key}"))
             .about(id)
@@ -1362,7 +1368,7 @@ impl Catalog for PlexCatalog {
     async fn find_external(
         &self,
         kind: MediaKind,
-        external_ids: &[String],
+        external_ids: &[spoolframe_types::ExternalId],
     ) -> Result<Option<MediaId>, CatalogError> {
         self.find_guid(kind, external_ids).await
     }

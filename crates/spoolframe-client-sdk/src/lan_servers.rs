@@ -4,9 +4,10 @@
 //! The mDNS record carries the name alone, so the rest of a row comes from the server's `Hello` answer: one connect per row, with
 //! only `Hello` sent, as [`Client::connect`] does. Nothing is saved.
 
+use spoolframe_protocol::EndpointKey;
 use spoolframe_protocol::fingerprint;
 
-use crate::client::{Client, parse_id};
+use crate::client::{Client, dial_id};
 use crate::{SdkError, ServerEntry};
 
 /// A server as a "servers on my network" row shows it, from its `Hello`
@@ -16,7 +17,7 @@ use crate::{SdkError, ServerEntry};
 pub struct LanServerInfo {
     /// The server's key, hex: what [`Client::connect`] and
     /// [`Client::pin`] take.
-    pub endpoint_id: String,
+    pub endpoint_id: EndpointKey,
     /// The name it answers with, which may be newer than the one heard.
     pub name: String,
     /// The key's fingerprint, `K7QX-3MPA-9TRD-WF2H`: the code the
@@ -47,12 +48,15 @@ impl Client {
     /// [`Client::lan_servers`]. Like [`Client::connect`], a server not
     /// saved must have been heard on the LAN or given an address, only
     /// `Hello` is sent to it, and nothing is saved.
-    pub async fn lan_server_info(&self, endpoint_id: &str) -> Result<LanServerInfo, SdkError> {
-        let id = parse_id(endpoint_id)?;
+    pub async fn lan_server_info(
+        &self,
+        endpoint_id: &EndpointKey,
+    ) -> Result<LanServerInfo, SdkError> {
+        let id = dial_id(endpoint_id)?;
         let conn = self.link(id).connection(self).await?;
         let info = &conn.info;
         Ok(LanServerInfo {
-            endpoint_id: id.to_string(),
+            endpoint_id: crate::client::endpoint_key(&id),
             name: info.name.clone(),
             fingerprint: fingerprint::fingerprint(id.as_bytes()),
             server_version: info.server_version.clone(),
