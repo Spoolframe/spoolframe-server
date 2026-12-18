@@ -448,12 +448,26 @@ impl ClientProtocol {
             }
         };
         let caller = self.caller(connection, state, hello, (&session, &who), true);
-        let read = self
-            .services
-            .download()
-            .open(&caller, id, offset, length, slot)
-            .await
-            .map_err(download_service_error)?;
+        // The source file found, opened, checked unchanged and placed at
+        // the offset (or a paired server's read begun): how long a
+        // download read waits on the server before its first byte goes.
+        // The body's own reads are not in it: the file is read a piece at
+        // a time as each piece is written to the stream, in one copy loop
+        // (`copy_unless_stalled`), so they are in `resource.write`.
+        let read_span = tracing::info_span!(
+            target: crate::metrics::stage::PERF,
+            "resource.read",
+            bytes = tracing::field::Empty,
+        );
+        let read = tracing::Instrument::instrument(
+            self.services
+                .download()
+                .open(&caller, id, offset, length, slot),
+            read_span.clone(),
+        )
+        .await
+        .map_err(download_service_error)?;
+        read_span.record("bytes", read.length);
         Ok((
             ResourceMetadata::Download { size: read.size },
             read.length,

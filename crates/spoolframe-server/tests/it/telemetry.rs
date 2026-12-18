@@ -1681,6 +1681,78 @@ async fn the_ffi_sends_the_player_s_read_trace_with_its_fetches() {
     client.close().await;
 }
 
+/// FD-100: a download read is a `resource` span, with the server's read
+/// of its file (`resource.read`) apart from the write of its bytes
+/// (`resource.write`) under it: which of the two a stalled transfer
+/// waited on.
+#[tokio::test]
+async fn a_download_read_has_its_file_read_apart_from_its_write() {
+    if !support::alone("telemetry::a_download_read_has_its_file_read_apart_from_its_write") {
+        return;
+    }
+    let traced = Traced::start_with(
+        "trace-download-read",
+        ServerOptions {
+            real_media: true,
+            ..ServerOptions::default()
+        },
+    )
+    .await;
+    crate::downloads::write_film(&traced.server);
+    traced
+        .server
+        .add_user("alice", crate::downloads_wire::PASSWORD, None)
+        .await;
+    let client = traced.server.client().await;
+    crate::downloads_wire::hello(&client, spoolframe_types::Platform::Linux).await;
+    let session = client.login("alice", crate::downloads_wire::PASSWORD).await;
+    let prepared = client
+        .call(
+            Some(&session),
+            Request::PrepareDownload {
+                id: support::movie().id().clone(),
+                source: spoolframe_protocol::downloads::DownloadSource::Original,
+                tracks: spoolframe_protocol::downloads::DownloadTracks::All,
+                device: None,
+            },
+        )
+        .await;
+    let Response::Ok(Reply::Download(info)) = prepared else {
+        panic!("not prepared: {prepared:?}");
+    };
+    crate::downloads_wire::ready(&client, &session, info.id.as_str()).await;
+    let (read, bytes) =
+        crate::downloads_wire::read(&client, &session, info.id.as_str(), 0, 4096).await;
+    assert!(matches!(read, ResourceResponse::Ready { .. }), "{read:?}");
+    let download = |spans: &[Span]| {
+        named(spans, "resource")
+            .into_iter()
+            .find(|s| attribute(&s.attributes, "kind").as_deref() == Some("download"))
+            .cloned()
+    };
+    traced
+        .until_spans("the download read's spans", |spans| {
+            download(spans).is_some_and(|resource| {
+                ["resource.read", "resource.write"].iter().all(|name| {
+                    named(spans, name)
+                        .iter()
+                        .any(|s| s.parent_span_id == resource.span_id)
+                })
+            })
+        })
+        .await;
+    let spans = traced.spans().await;
+    let resource = download(&spans).unwrap();
+    let file_read = named(&spans, "resource.read")
+        .into_iter()
+        .find(|s| s.parent_span_id == resource.span_id)
+        .unwrap();
+    assert_eq!(
+        attribute(&file_read.attributes, "bytes"),
+        Some(bytes.len().to_string())
+    );
+}
+
 /// Proposal 4, R0: an image read is a `resource` span with what the
 /// connection allowed when it was taken, and under it the wait for the
 /// catalog's original, the resize and the write, each with its size. A
