@@ -340,6 +340,9 @@ uclicious = "0.10.2"
 
 # Reads the workspace graph for the license-boundary test.
 cargo_metadata = "0.23"
+# Reads the source for the typed-ids guard test (0.22).
+syn = { version = "3.0.10", default-features = false, features = ["full", "parsing", "printing"] }
+quote = "1.0.47"
 
 # The server's release build. Thin LTO lets inlining cross crate lines
 # without fat LTO's link time and memory. Line tables only: panic

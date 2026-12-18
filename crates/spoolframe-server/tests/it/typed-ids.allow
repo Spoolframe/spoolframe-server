@@ -1,0 +1,87 @@
+# The stringly-typed ids left after the 0.22 typed-ids work: one
+# `crate:file:Owner.name` per line, read by tests/it/typed_ids.rs, under
+# the one-line reason it is still text. This list only shrinks: a change
+# that types an id deletes its line, and a new line needs a reason here.
+
+# (a) Wire text an app or a pair sends, and a pair's item ids kept as it sent them: read into its type where the server acts, so a malformed or newer value keeps its existing reply, close reason and order of checks (NotFound, Invalid, BAD_REQUEST, or left out).
+spoolframe-kernel:src/store/federation_browse.rs:SeenCached.item
+spoolframe-kernel:src/store/federation_cache.rs:Store::cached_item.item
+spoolframe-peering:src/federation/items.rs:artwork_id.id
+spoolframe-peering:src/federation/items.rs:media_id.id
+spoolframe-peering:src/federation/redeem.rs:Federation::holds_play_token.token
+spoolframe-peering:src/relay_access.rs:RelayAccess::tier.endpoint
+spoolframe-protocol:src/federation.rs:Paired.server_id
+spoolframe-protocol:src/federation.rs:PeerHello.server_id
+spoolframe-protocol:src/federation.rs:PeerInfo.server_id
+spoolframe-protocol:src/federation.rs:ShareLibraries.server_id
+spoolframe-protocol:src/federation/assertion.rs:AssertUser.client_endpoint
+spoolframe-protocol:src/federation/assertion.rs:AssertUser.item
+spoolframe-protocol:src/federation/replication.rs:ArtworkFetch.id
+spoolframe-protocol:src/federation/replication.rs:RemoteArtwork.id
+spoolframe-protocol:src/federation/replication.rs:RemoteItem.external_ids
+spoolframe-protocol:src/federation/replication.rs:RemoteItem.id
+spoolframe-protocol:src/federation/replication.rs:SharedLibrary.id
+spoolframe-protocol:src/federation/replication.rs:SyncLibrary.library
+spoolframe-protocol:src/federation/subtitles.rs:SubtitleDownloadAsk.item
+spoolframe-protocol:src/federation/subtitles.rs:SubtitleRemovalAsk.item
+spoolframe-protocol:src/federation/subtitles.rs:SubtitleSearchAsk.item
+spoolframe-protocol:src/messages.rs:Request::ForgetDevice.device
+spoolframe-protocol:src/messages.rs:Request::OfferDeviceSignIn.device
+spoolframe-protocol:src/messages.rs:Request::SetDeviceTrust.device
+spoolframe-protocol:src/messages.rs:Request::SetPinRequired.device
+spoolframe-protocol:src/messages.rs:Request::SetPlayFrom.from
+spoolframe-protocol:src/messages.rs:Request::SetServerRow.server_id
+spoolframe-protocol:src/pairing.rs:PairedServer.endpoint_id
+spoolframe-protocol:src/pairing.rs:PairedServer.server_id
+spoolframe-protocol:src/phone_sign_in.rs:OfferResult.server
+spoolframe-protocol:src/relay_access.rs:AccessQuery.endpoint
+
+# (c) This server's own item ids as it sent them to a pair (`RemoteItem.id` on the wire): what the pair names back is matched against them as text.
+spoolframe-kernel:src/store/federation_sync.rs:KeptIds.item
+spoolframe-kernel:src/store/federation_sync.rs:SentItem.item
+
+# (b) The SDK's on-disk names: storage keys, download directory and database names (the downloads code carries each server as its directory's text), the profile hash of a key as an app spells it, and a hold kept as plain text so an older build writes back what it does not know.
+spoolframe-client-sdk:src/downloads/local_db.rs:Local::db.server
+spoolframe-client-sdk:src/downloads/local_db.rs:Local::forget.server
+spoolframe-client-sdk:src/downloads/local_db.rs:Local::named.server
+spoolframe-client-sdk:src/downloads/local_db.rs:Local::reindex.server
+spoolframe-client-sdk:src/downloads/store.rs:Hold.id
+spoolframe-client-sdk:src/downloads/store.rs:Store::carried.server
+spoolframe-client-sdk:src/downloads/store.rs:Store::find_track.server
+spoolframe-client-sdk:src/downloads/store.rs:Store::music_path.server
+spoolframe-client-sdk:src/downloads/store.rs:Store::offline_plays_path.server
+spoolframe-client-sdk:src/downloads/store.rs:Store::set_carried.server
+spoolframe-client-sdk:src/downloads/store.rs:Store::user_dir.server
+spoolframe-client-sdk:src/storage.rs:portable_device.id
+spoolframe-client-sdk:src/storage.rs:portable_genesis.id
+spoolframe-client-sdk:src/storage.rs:portable_issued.id
+spoolframe-client-sdk:src/storage.rs:portable_paired.id
+spoolframe-client-sdk:src/storage.rs:portable_revoked.id
+spoolframe-client-sdk:src/storage.rs:portable_root.id
+spoolframe-client-sdk:src/storage.rs:portable_root_synced.id
+spoolframe-client-sdk:src/storage.rs:portable_serial.id
+spoolframe-client-sdk:src/storage.rs:portable_state.id
+spoolframe-client-sdk:src/storage.rs:portable_synced.id
+spoolframe-client-sdk:src/profile_store.rs:Client::profile_store_as_spelled.server
+spoolframe-client-sdk:src/profile_store.rs:profile_hash_as_spelled.server
+spoolframe-client-sdk:src/storage.rs:sessions.server
+
+# WebAuthn RP ID, origin and user handle: spec values (strings, and the handle's bytes) compared byte-for-byte.
+spoolframe-kernel:src/store/invites.rs:InvitePasskey.handle
+spoolframe-kernel:src/store/invites.rs:InvitePasskey.rp_id
+spoolframe-kernel:src/store/passkeys.rs:NewPasskey.handle
+spoolframe-kernel:src/store/passkeys.rs:NewPasskey.rp_id
+spoolframe-kernel:src/store/passkeys.rs:OwnedPasskey.rp_id
+spoolframe-kernel:src/store/passkeys.rs:PasskeyRecord.rp_id
+spoolframe-kernel:src/store/passkeys.rs:Store::add_passkey.rp_id
+spoolframe-kernel:src/store/passkeys.rs:Store::passkey_handle_user.handle
+spoolframe-kernel:src/store/passkeys.rs:Store::passkey_ids_of.rp_id
+spoolframe-kernel:src/store/passkeys.rs:Store::passkeys_of_other_hosts.app_rp_id
+spoolframe-kernel:src/store/passkeys.rs:Store::passkeys_of_other_hosts.rp_id
+spoolframe-protocol-types:src/passkeys.rs:PasskeyCreation.origin
+spoolframe-protocol-types:src/passkeys.rs:PasskeyCreation.rp_id
+spoolframe-protocol-types:src/passkeys.rs:PasskeyInfo.rp_id
+spoolframe-protocol-types:src/passkeys.rs:PasskeyRequest.origin
+spoolframe-protocol-types:src/passkeys.rs:PasskeyRequest.rp_id
+spoolframe-protocol-types:src/passkeys.rs:is_app_rp_id.rp_id
+spoolframe-protocol-types:src/portable/soft_key.rs:SoftKey::with_handle.handle

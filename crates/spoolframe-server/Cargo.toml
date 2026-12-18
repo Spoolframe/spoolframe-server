@@ -109,6 +109,9 @@ opentelemetry-proto = { workspace = true }
 wiremock = { workspace = true }
 spoolframe-test-dir = { workspace = true }
 cargo_metadata = { workspace = true }
+# The typed-ids guard reads the source (tests/it/typed_ids.rs).
+syn = { workspace = true }
+quote = { workspace = true }
 m3u8-rs = { workspace = true }
 # `test-http-lookup`: a test server is looked up over plain HTTP.
 spoolframe-client-sdk = { workspace = true, features = ["test-http-lookup"] }

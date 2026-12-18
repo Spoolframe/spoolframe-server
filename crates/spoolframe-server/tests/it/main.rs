@@ -118,6 +118,7 @@ mod ties;
 mod tone_map;
 mod tracks;
 mod trust;
+mod typed_ids;
 mod uplink;
 mod vod_control;
 mod wan;

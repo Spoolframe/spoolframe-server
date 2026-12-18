@@ -67,6 +67,12 @@ jobs:
         shell: devenv --no-tui shell --profile ci -- bash -eo pipefail {0}
         run: devenv --no-tui tasks run --profile ci ci:static
 
+      # The compile_fail doctests (devenv.nix: ci:doctest), which the
+      # nextest shards never run.
+      - name: ci:doctest
+        shell: devenv --no-tui shell --profile ci -- bash -eo pipefail {0}
+        run: devenv --no-tui tasks run --profile ci ci:doctest
+
       # scripts/publish-changed.sh and publish-pr.sh, which only the publish
       # jobs run, tested on every change: fixture workspaces against a fake
       # index.

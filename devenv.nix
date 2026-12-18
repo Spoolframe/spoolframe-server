@@ -529,6 +529,25 @@ in {
           exit "$status"
         '';
       };
+      # nextest runs no doctests, so a `compile_fail` doctest (a type that
+      # must not be built from outside its crate) would never run in CI.
+      # This runs the doctests of every crate that has one; a crate's
+      # directory under crates/ is its package name. Only those crates: the
+      # other doctests are examples that `cargo doc` already compiles.
+      "ci:doctest" = {
+        description = "Doctests of the crates with compile_fail doctests";
+        exec = ''
+          packages=()
+          for dir in $(grep -rl --include='*.rs' '```compile_fail' crates | cut -d/ -f2 | sort -u); do
+            packages+=(-p "$dir")
+          done
+          if [ ''${#packages[@]} -eq 0 ]; then
+            echo "no compile_fail doctests"
+            exit 0
+          fi
+          cargo test --locked --doc "''${packages[@]}"
+        '';
+      };
       "ci:audit" = {
         description = "Audit dependencies for known vulnerabilities";
         # Both lockfiles: the fuzz targets are a workspace of their own.
