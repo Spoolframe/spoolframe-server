@@ -14,6 +14,23 @@ use crate::context::Caller;
 use crate::playback::Played;
 use crate::principal::Who;
 
+/// A paired server's item's position saved by item
+/// ([`CatalogService::save_position`]), for its play here.
+#[derive(Debug, Clone)]
+pub struct SavedPlay {
+    /// The play to report it to.
+    pub played: Played,
+    /// Where: the position written, or, not written, the one asked for.
+    pub position: Duration,
+    /// Written: the play's word, as a report's is, opening one if none is
+    /// open. Not written (a newer state is kept): only a play open already
+    /// is kept open, where it is (`Plays::remote_kept`), as the paused
+    /// playback that keeps it open saves its place again each minute
+    /// (FD-110): the rows' whole seconds can refuse that save, and a
+    /// refused one would else leave the play to the idle sweep.
+    pub written: bool,
+}
+
 impl CatalogService<'_> {
     /// Where who asks plays `title` from: a paired server's copy, or
     /// this server's when `from` is none (P8-05).
@@ -142,15 +159,16 @@ impl CatalogService<'_> {
     /// play's end sends no last report to a server that saves by item):
     /// the play to report it to, and where, as
     /// [`Self::update_watch_progress`] gives it. A film that reaches
-    /// watched only at its end is counted so. Nothing for a save not
-    /// written, or of this server's own item, which counts no play.
+    /// watched only at its end is counted so. Not written, it is the play's
+    /// too, to go on only if it is open ([`SavedPlay::written`]). Nothing
+    /// for this server's own item, which counts no play.
     pub async fn save_position(
         &self,
         caller: &Caller,
         id: MediaId,
         position_ms: u64,
         ago_ms: u64,
-    ) -> Result<Option<(Played, Duration)>, CatalogServiceError> {
+    ) -> Result<Option<SavedPlay>, CatalogServiceError> {
         scoped(caller, "save_position", async {
             // A paired server's user keeps their state at home (P8-03),
             // as their playback's reports and stop do. Its sessions'
@@ -172,24 +190,18 @@ impl CatalogService<'_> {
                 .playbacks
                 .progress_control(&caller.session, &id)
                 .await;
+            let asked = Duration::from_millis(position_ms);
             let written = self
                 .services
                 .watch
-                .save_position(
-                    caller.principal(),
-                    &id,
-                    Duration::from_millis(position_ms),
-                    as_of,
-                    Some(caller.origin),
-                )
+                .save_position(caller.principal(), &id, asked, as_of, Some(caller.origin))
                 .await?;
-            let Some(position) =
-                written.filter(|_| id.namespace() == spoolframe_types::Namespace::Federated)
-            else {
+            if id.namespace() != spoolframe_types::Namespace::Federated {
                 return Ok(None);
-            };
-            // The save is made: a play that cannot be placed now does
-            // not fail it.
+            }
+            let position = written.unwrap_or(asked);
+            // The save is made (or kept older): a play that cannot be
+            // placed now does not fail it.
             let played = match self.remote_play(caller, &id, position).await {
                 Ok(played) => played,
                 Err(error) => {
@@ -197,7 +209,11 @@ impl CatalogService<'_> {
                     None
                 }
             };
-            Ok(played.map(|played| (played, position)))
+            Ok(played.map(|played| SavedPlay {
+                played,
+                position,
+                written: written.is_some(),
+            }))
         })
         .await
     }

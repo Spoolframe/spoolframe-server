@@ -37,6 +37,7 @@ mod watch;
 pub use browse::{ItemDetails, ItemsPage, Searched};
 #[doc(hidden)]
 pub use flush::{told_not_found, told_unavailable};
+pub use watch::SavedPlay;
 
 /// The most items one page or search returns, whatever the client asks.
 pub const MAX_PAGE: u32 = 500;

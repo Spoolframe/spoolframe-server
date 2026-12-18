@@ -314,21 +314,25 @@ impl ClientProtocol {
                 position_ms,
                 ago_ms,
             } => {
-                let played = catalog_service
+                let saved = catalog_service
                     .save_position(&caller, id, position_ms, ago_ms.unwrap_or(0))
                     .await
                     .map_err(catalog_service_error)?;
-                // A paired server's item's end, written: its play's last
-                // word, as its last report was.
-                if let Some((played, position)) = played {
-                    self.plays.remote_progressed(
-                        &played,
-                        position,
+                match saved {
+                    // A paired server's item's save, written: its play's
+                    // word, as its report was.
+                    Some(saved) if saved.written => self.plays.remote_progressed(
+                        &saved.played,
+                        saved.position,
                         spoolframe_protocol::EndpointKey::from_bytes(
                             *connection.remote_id().as_bytes(),
                         ),
                         hello.device_name.clone(),
-                    );
+                    ),
+                    // Kept older: an open play goes on (a paused playback's
+                    // minute save, FD-110); none opens.
+                    Some(saved) => self.plays.remote_kept(&saved.played),
+                    None => {}
                 }
                 Ok(Reply::Done)
             }

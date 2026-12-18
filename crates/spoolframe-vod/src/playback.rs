@@ -3580,6 +3580,118 @@ pub(crate) mod tests {
         );
     }
 
+    /// FD-110: a save of a paired server's item that is not written (an
+    /// older place) keeps its play open, as a paused playback's minute
+    /// save does past the idle limit, and opens none.
+    #[tokio::test]
+    async fn a_remote_save_not_written_keeps_an_open_play_and_opens_none() {
+        use crate::test_support::fed_copy;
+        use crate::watch::test_helpers::harness;
+        use crate::watch::{Observer, Plays};
+
+        let h = harness("remote-play-kept").await;
+        let plays = Plays::new(h.watch.clone());
+        let theirs = Played {
+            principal: h.alice,
+            item: fed_copy(),
+            ..played()
+        };
+        plays.remote_progressed(&theirs, Duration::from_secs(60), key("tv"), None);
+        let rows = || async { h.store.all_plays(h.alice).await.unwrap() };
+        for _ in 0..100 {
+            if !rows().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for _ in 0..2 {
+            h.clock.advance(IDLE * 3 / 4);
+            plays.remote_kept(&theirs);
+            plays.swept(IDLE);
+        }
+        // Played on 20 s: the same play's, kept open, credits it; one the
+        // sweep had closed would be a new play from here, with none.
+        h.clock.advance(Duration::from_secs(20));
+        plays.remote_progressed(&theirs, Duration::from_secs(80), key("tv"), None);
+        h.clock.advance(IDLE);
+        plays.swept(IDLE);
+        let mut closed = Vec::new();
+        for _ in 0..100 {
+            closed = rows().await;
+            if closed.iter().any(|r| r.closed && r.played_ms == 20_000) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            closed.iter().map(|r| r.played_ms).collect::<Vec<_>>(),
+            [20_000],
+            "one play"
+        );
+        // A save not written after its play closed opens none: a report
+        // 20 s on opens one from there, with nothing played.
+        plays.remote_kept(&theirs);
+        h.clock.advance(Duration::from_secs(20));
+        plays.remote_progressed(&theirs, Duration::from_secs(100), key("tv"), None);
+        h.clock.advance(IDLE);
+        plays.swept(IDLE);
+        for _ in 0..100 {
+            let rows = rows().await;
+            if rows.len() == 2 && rows.iter().all(|r| r.closed) {
+                let played: Vec<_> = rows.iter().map(|r| r.played_ms).collect();
+                assert!(played.contains(&0), "{rows:?}");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the late play not closed: {:?}", rows().await);
+    }
+
+    /// FD-110: the person's two devices paused on one paired item at two
+    /// places, each saving its place each minute: the one written (the
+    /// newer place) and the one kept older both keep the one play open,
+    /// and neither swings it between the two places, crediting play that
+    /// never happened.
+    #[tokio::test]
+    async fn two_devices_paused_at_two_places_credit_nothing() {
+        use crate::test_support::fed_copy;
+        use crate::watch::test_helpers::harness;
+        use crate::watch::{Observer, Plays};
+
+        let h = harness("remote-play-two-paused").await;
+        let plays = Plays::new(h.watch.clone());
+        let theirs = Played {
+            principal: h.alice,
+            item: fed_copy(),
+            ..played()
+        };
+        // The newer device's pause, at 500 s, is the item's place.
+        plays.remote_progressed(&theirs, Duration::from_secs(500), key("tv"), None);
+        for _ in 0..31 {
+            h.clock.advance(Duration::from_secs(30));
+            // The other device's, at 100 s, kept older.
+            plays.remote_kept(&theirs);
+            h.clock.advance(Duration::from_secs(30));
+            plays.remote_progressed(&theirs, Duration::from_secs(500), key("phone"), None);
+            plays.swept(IDLE);
+        }
+        h.clock.advance(IDLE);
+        plays.swept(IDLE);
+        for _ in 0..100 {
+            let rows = h.store.all_plays(h.alice).await.unwrap();
+            if !rows.is_empty() && rows.iter().all(|r| r.closed) {
+                let played: Vec<_> = rows.iter().map(|r| r.played_ms).collect();
+                assert_eq!(played, [0], "one play, nothing credited");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!(
+            "not closed: {:?}",
+            h.store.all_plays(h.alice).await.unwrap()
+        );
+    }
+
     /// Plays are kept by observing the playbacks, not by the requests: a
     /// playback ended a way no request handler knows of (its session ended),
     /// at once after it started, closes its play, opened first.

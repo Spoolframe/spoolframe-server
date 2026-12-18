@@ -296,6 +296,21 @@ impl Plays {
         self.open(&handle, &from, at);
     }
 
+    /// A paired server's item's position saved and not written (a newer
+    /// state of it is kept): the play of it open here is kept open, as a
+    /// paused playback's minute save keeps it (FD-110), and none is opened.
+    /// Its position and its time played stay as they are: the play is the
+    /// person's, not the device's, and another of their devices paused
+    /// elsewhere in the item would else swing it between the two places
+    /// and credit play that never happened. A save that comes late, after
+    /// its play closed, starts none.
+    pub fn remote_kept(&self, played: &Played) {
+        let handle = format!("{REMOTE}{}:{}", played.principal, played.item.id());
+        if let Some(play) = self.open.lock().get(&handle) {
+            play.progress.lock().at = self.watch.now();
+        }
+    }
+
     /// Open the play of `played`'s item under `handle`: anything but a
     /// film, an episode or a track has none. In memory now, so whatever
     /// ends it finds it; its row in the background, after the item's
