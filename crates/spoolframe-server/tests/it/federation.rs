@@ -4959,6 +4959,65 @@ mod replica {
         pair.stop().await;
     }
 
+    /// FD-118: SA's film in Bob's playlist plays though SB dropped its
+    /// link to SA, as a failed sync does: playing the playlist dials SA
+    /// again, where listing it would not.
+    #[tokio::test]
+    async fn a_playlist_plays_sa_s_film_after_sb_dropped_its_link() {
+        use spoolframe_protocol::playlists::{Kinds, PlaylistEdit, Repeat, Visibility};
+        let pair = Pair::start("fed-playlist-redial").await;
+        pair.share("plex:1").await;
+        pair.refresh().await;
+        let alien = pair.fed(movie().id());
+        let (app, bob) = bob_on(&pair, true).await;
+        let made = match app
+            .call(
+                Some(&bob),
+                Request::CreatePlaylist {
+                    name: "Space".into(),
+                    kinds: Kinds {
+                        movies: true,
+                        episodes: false,
+                        tracks: false,
+                    },
+                    visibility: Visibility::Personal,
+                },
+            )
+            .await
+        {
+            Response::Ok(Reply::PlaylistInfo(made)) => made,
+            other => panic!("{other:?}"),
+        };
+        let edit = Request::EditPlaylist {
+            id: made.id.clone(),
+            revision: 0,
+            edits: vec![PlaylistEdit::Add {
+                id: alien.clone(),
+                before: None,
+            }],
+        };
+        let edited = app.call(Some(&bob), edit).await;
+        assert!(
+            matches!(edited, Response::Ok(Reply::PlaylistEdited { .. })),
+            "{edited:?}"
+        );
+        federation(&pair.sb).drop_link(pair.origin());
+        assert!(!federation(&pair.sb).online(pair.origin()));
+        let play = Request::PlayPlaylist {
+            id: made.id.clone(),
+            from: None,
+            shuffle: false,
+            repeat: Repeat::Off,
+            skip_watched: false,
+        };
+        match app.call(Some(&bob), play).await {
+            Response::Ok(Reply::PlaylistItem(first)) => assert_eq!(first.item.id(), &alien),
+            other => panic!("SA's film does not play: {other:?}"),
+        }
+        assert!(federation(&pair.sb).online(pair.origin()));
+        pair.stop().await;
+    }
+
     /// P8-03: Bob's play of SA's film stays in his Recently played on SB
     /// once SA is unpaired, listed as no longer available, to an app that
     /// names the feature.
@@ -7638,11 +7697,20 @@ mod replica {
             pair.stop().await;
         }
 
-        /// With SA offline to SB, a grant is refused at once.
+        /// With SA offline to SB, the hints say so once SB's dial of SA
+        /// for the play is not through within its wait (FD-118), and the
+        /// grant after them is refused at once.
         #[tokio::test]
         async fn with_sa_offline_a_grant_is_refused_at_once() {
             use spoolframe_client_sdk::SdkError;
-            let pair = Pair::start("fed-media-offline").await;
+            let pair = Pair::start_with(
+                "fed-media-offline",
+                ServerOptions {
+                    federation_play_dial_wait: std::time::Duration::from_millis(200),
+                    ..ServerOptions::default()
+                },
+            )
+            .await;
             shared(&pair).await;
             let (client, bob) =
                 super::super::app::signed_in(&pair.sb, "bob", super::super::app::FEDERATION).await;

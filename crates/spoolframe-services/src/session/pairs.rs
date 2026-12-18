@@ -29,7 +29,7 @@ impl SessionService<'_> {
                 .remote_peer(id)
                 .await
                 .map_err(SessionError::Assert)?;
-            Ok(federation.remote_hints(routed.peer()))
+            Ok(federation.remote_hints(routed.peer()).await)
         });
         crate::catalog::scope::within_shared(caller.hidden.clone(), hints).await
     }

@@ -493,6 +493,15 @@ pub trait Catalog: Send + Sync {
         Ok((self.item(id).await?, Reach::Here))
     }
 
+    /// Item `id` as [`Catalog::item_kept`] gives it, to be played now: a
+    /// paired server's whose server is offline to this one is dialled
+    /// first, within a few seconds, so a server that is back plays
+    /// (FD-118). Only a play asks so: listing and browsing go by
+    /// [`Catalog::item_kept`], which dials nothing.
+    async fn item_to_play(&self, id: &MediaId) -> Result<(ItemWithChildren, Reach), CatalogError> {
+        self.item_kept(id).await
+    }
+
     /// Each of `ids` as [`Catalog::item_kept`] gives its item, in that
     /// order, one answer per id: for a list of items read at once, such
     /// as Continue watching. By default, [`Catalog::item_kept`] for each,

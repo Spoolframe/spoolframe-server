@@ -1214,6 +1214,17 @@ impl Catalog for Composite {
         Ok((self.item(id).await?, Reach::Here))
     }
 
+    /// A paired server's item as its cache gives it to a play; any other
+    /// as [`Catalog::item_kept`] gives it.
+    async fn item_to_play(&self, id: &MediaId) -> Result<(ItemWithChildren, Reach), CatalogError> {
+        if let Some(peers) = self.federated(id.namespace(), id) {
+            let (mut found, reach) = peers?.item_to_play(id).await?;
+            super::in_album_order(&mut found);
+            return Ok((found, reach));
+        }
+        self.item_kept(id).await
+    }
+
     /// The section Plex says the item is in, as the library it is here:
     /// none for a section that is not one.
     async fn library_of(&self, id: &MediaId) -> Result<Option<LibraryId>, CatalogError> {

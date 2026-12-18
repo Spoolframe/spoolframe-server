@@ -10,6 +10,7 @@
 )]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use iroh::endpoint::{Connection, presets};
 use iroh::{Endpoint, EndpointId, SecretKey};
@@ -35,7 +36,7 @@ use crate::store::users::LocalUserId;
 use crate::test_support::{FakeCatalog, movie};
 
 /// Alice's server's id: the pair's.
-const SA: &str = "aaaaaaaaaaaaaaaa";
+pub(super) const SA: &str = "aaaaaaaaaaaaaaaa";
 
 /// What a server answering heard, in turn.
 type Heard = Arc<parking_lot::Mutex<Vec<&'static str>>>;
@@ -43,19 +44,21 @@ type Heard = Arc<parking_lot::Mutex<Vec<&'static str>>>;
 /// A key Alice's server answers at, as far as this server's dials meet
 /// it: on both ALPNs it says hello as `server_id`, paired, and it keeps
 /// what it is asked.
-struct Answering {
+pub(super) struct Answering {
     endpoint: Endpoint,
     heard: Heard,
+    /// Whether its `libraries` answers: a sync of it fails while not.
+    lists: Arc<AtomicBool>,
 }
 
 impl Answering {
-    async fn start(key: u8, server_id: &'static str) -> Self {
+    pub(super) async fn start(key: u8, server_id: &'static str) -> Self {
         Self::start_with(key, server_id, true).await
     }
 
     /// As [`Answering::start`], its `libraries` answered `unavailable`
     /// unless `lists`: a sync of it fails.
-    async fn start_with(key: u8, server_id: &'static str, lists: bool) -> Self {
+    pub(super) async fn start_with(key: u8, server_id: &'static str, lists: bool) -> Self {
         let endpoint = Endpoint::builder(presets::Minimal)
             .secret_key(SecretKey::from_bytes(&[key; 32]))
             .relay_mode(iroh::RelayMode::Disabled)
@@ -64,23 +67,33 @@ impl Answering {
             .await
             .unwrap();
         let heard = Heard::default();
-        let (accepting, kept) = (endpoint.clone(), heard.clone());
+        let lists = Arc::new(AtomicBool::new(lists));
+        let (accepting, kept, listing) = (endpoint.clone(), heard.clone(), lists.clone());
         tokio::spawn(async move {
             while let Some(incoming) = accepting.accept().await {
                 if let Ok(connection) = incoming.await {
-                    tokio::spawn(answer(connection, server_id, lists, kept.clone()));
+                    tokio::spawn(answer(connection, server_id, listing.clone(), kept.clone()));
                 }
             }
         });
-        Self { endpoint, heard }
+        Self {
+            endpoint,
+            heard,
+            lists,
+        }
+    }
+
+    /// Its `libraries` answers from now if `lists`, and fails if not.
+    pub(super) fn lists(&self, lists: bool) {
+        self.lists.store(lists, Ordering::Relaxed);
     }
 
     /// Its key, hex, as a pair keeps it.
-    fn key(&self) -> spoolframe_protocol::EndpointKey {
+    pub(super) fn key(&self) -> spoolframe_protocol::EndpointKey {
         crate::identity::endpoint_key(&self.endpoint.id())
     }
 
-    fn heard(&self) -> Vec<&'static str> {
+    pub(super) fn heard(&self) -> Vec<&'static str> {
         self.heard.lock().clone()
     }
 
@@ -95,13 +108,18 @@ impl Answering {
     }
 
     /// Pair `peer` is reached here from now.
-    async fn reached_for(&self, store: &Store, peer: &PeerRecord) {
+    pub(super) async fn reached_for(&self, store: &Store, peer: &PeerRecord) {
         store.set_peer_addrs(&peer.id, &self.addrs()).await.unwrap();
     }
 }
 
 /// What `connection` asks, answered as `server_id` would, and kept.
-async fn answer(connection: Connection, server_id: &'static str, lists: bool, heard: Heard) {
+async fn answer(
+    connection: Connection,
+    server_id: &'static str,
+    lists: Arc<AtomicBool>,
+    heard: Heard,
+) {
     let client = connection.alpn() == CLIENT_ALPN;
     let key = connection.remote_id();
     while let Ok((mut send, mut recv)) = connection.accept_bi().await {
@@ -155,7 +173,7 @@ async fn answer(connection: Connection, server_id: &'static str, lists: bool, he
                         standing: Standing::Paired,
                     }),
                 ),
-                PeerRequest::Libraries if lists => (
+                PeerRequest::Libraries if lists.load(Ordering::Relaxed) => (
                     "libraries",
                     PeerReply::Libraries {
                         libraries: Vec::new(),
@@ -215,15 +233,30 @@ fn a_download() -> SubtitleDownloaded {
 
 /// Bob's server, paired with Alice's pinned to `at`'s key and reached
 /// there, attached to an endpoint of its own; and Bob, a user of its.
-async fn bob_s(test: &str, at: &Answering) -> (TestStore, Federation, PeerRecord, LocalUserId) {
+pub(super) async fn bob_s(
+    test: &str,
+    at: &Answering,
+) -> (TestStore, Arc<Federation>, PeerRecord, LocalUserId) {
+    bob_s_with(test, at, super::PLAY_DIAL_WAIT).await
+}
+
+/// [`bob_s`], its plays waiting `play_dial_wait` for a pair not linked.
+pub(super) async fn bob_s_with(
+    test: &str,
+    at: &Answering,
+    play_dial_wait: std::time::Duration,
+) -> (TestStore, Arc<Federation>, PeerRecord, LocalUserId) {
     let store = test_store(test).await;
-    let federation = Federation::new(
+    let federation = Arc::new(Federation::new(
         Auth::new(store.store.clone()),
         Arc::new(FakeCatalog::new("/nowhere/movie.mkv".into())),
         "mzxw6ytbojtg633c".parse().unwrap(),
         ServerName::new("Bob's server"),
-        ReplicaSettings::in_dir("/nowhere/federation".into()),
-    );
+        ReplicaSettings {
+            play_dial_wait,
+            ..ReplicaSettings::in_dir("/nowhere/federation".into())
+        },
+    ));
     let peer = store
         .add_peer(
             NewPeer {
@@ -256,7 +289,7 @@ async fn bob_s(test: &str, at: &Answering) -> (TestStore, Federation, PeerRecord
 }
 
 /// Bob, signed in.
-fn who(bob: LocalUserId) -> Who {
+pub(super) fn who(bob: LocalUserId) -> Who {
     Who::Local(SessionUser {
         user: bob,
         username: "bob".into(),
@@ -270,12 +303,12 @@ fn who(bob: LocalUserId) -> Who {
 }
 
 /// Alice's film, as Bob's server names it.
-fn alien() -> MediaId {
+pub(super) fn alien() -> MediaId {
     MediaId::federated(&SA.parse().unwrap(), movie().id())
 }
 
 /// A device of Bob's.
-fn device() -> EndpointId {
+pub(super) fn device() -> EndpointId {
     SecretKey::from_bytes(&[9; 32]).public()
 }
 
@@ -306,6 +339,9 @@ async fn a_confirmed_key_closes_the_old_one_s_link_and_the_new_one_is_dialled() 
         !federation.online(&SA.parse().unwrap()),
         "the old key's link is closed"
     );
+    // The new key is not reached yet: the play's dial of it (FD-118) has
+    // nowhere to go, and the old key's addresses are not tried for it.
+    store.set_peer_addrs(&peer.id, &[]).await.unwrap();
     let asserted = federation.assert_play(bob, &alien(), device()).await;
     assert!(
         matches!(asserted, Err(AssertError::Offline)),
@@ -636,6 +672,11 @@ async fn a_refused_server_id_forges_no_log_line() {
             .with_writer(move || written.clone()),
     );
     let _logged = tracing::subscriber::set_default(subscriber);
+    // With this the only dispatcher, a callsite another test's thread
+    // registers first is given that thread's interest, none, for good, and
+    // the refusal here is never logged. A second one alive makes each
+    // callsite ask every dispatcher, this one too.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
     let forged = Answering::start(30, "bad\nWARN forged: an admin paired a stranger").await;
     // Kept to the end: dropping the store removes its directory, and a
     // connection opened after that finds no database file.
@@ -1099,13 +1140,13 @@ async fn a_pair_whose_store_cannot_say_keeps_the_other_s_cache() {
     let router = answering(&alice).await;
     let sa = router.endpoint();
     let store = test_store("fed-pin-cache-kept-sb").await;
-    let bob = Federation::new(
+    let bob = Arc::new(Federation::new(
         Auth::new(store.store.clone()),
         Arc::new(FakeCatalog::new("/nowhere/movie.mkv".into())),
         "mzxw6ytbojtg633c".parse().unwrap(),
         ServerName::new("Bob's server"),
         ReplicaSettings::in_dir("/nowhere/federation".into()),
-    );
+    ));
     let peer = store
         .add_peer(
             NewPeer {

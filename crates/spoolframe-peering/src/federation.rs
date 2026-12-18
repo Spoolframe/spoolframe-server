@@ -33,6 +33,9 @@ mod pairing_keys;
 mod pinning;
 mod proxy;
 mod redeem;
+mod redial;
+#[cfg(test)]
+mod redialing;
 mod replica;
 pub mod stats;
 mod subtitles;
@@ -54,6 +57,7 @@ pub use proxy::{
     error_kind,
 };
 pub use redeem::PlayTokenError;
+pub use redial::{PLAY_DIAL_WAIT, UNREACHED_FOR};
 pub use replica::{DEFAULT_SYNC_EVERY, ReplicaError, SyncLimits};
 pub use tokens::{AssertError, PLAY_TOKEN_LIFETIME};
 
@@ -115,6 +119,12 @@ pub struct Federation {
     /// One dial at a time to each origin, the replica's or a refresh's
     /// (C8-05): apart from `syncing`, which an unpairing waits on.
     dialing: KeyedLocks,
+    /// The dials a play makes of a pair it holds no link to, shared by
+    /// the plays that come meanwhile (FD-118).
+    redials: redial::Redials,
+    /// This federation, for what runs on its own: a play's dial (FD-118).
+    /// Set as the endpoint is attached; nothing dials before that.
+    me: OnceLock<std::sync::Weak<Federation>>,
     /// Pairing with a server, by key (hex), by link here or by its
     /// redeeming an invite of this server's, and telling it this server
     /// unpaired: a notice is not sent while, or once, a pairing with it
@@ -136,6 +146,10 @@ pub struct Federation {
     /// The pairs that said what they share with this server changed, and
     /// when each last set off a sync ([`replica::Notices`]).
     notices: replica::Notices,
+    /// The pairs whose last sync failed: synced at the replica's next
+    /// look once their wait is out, however they were dialled again
+    /// meanwhile (FD-118).
+    owed: parking_lot::Mutex<std::collections::HashSet<PeerId>>,
     /// The connections this server plays its pairs' items through
     /// (proxy mode, P8-04).
     plays: Arc<proxy::PlayClients>,
@@ -183,6 +197,9 @@ pub struct ReplicaSettings {
     pub cache_total_bytes: u64,
     /// What a pair may send and ask (P8-04).
     pub limits: Limits,
+    /// How long a play waits for a pair this server holds no link to
+    /// (FD-118): [`PLAY_DIAL_WAIT`] unless a test shortens it.
+    pub play_dial_wait: Duration,
 }
 
 impl ReplicaSettings {
@@ -194,6 +211,7 @@ impl ReplicaSettings {
             cache_max_bytes: cache::DEFAULT_MAX_BYTES,
             cache_total_bytes: cache::DEFAULT_TOTAL_BYTES,
             limits: Limits::default(),
+            play_dial_wait: PLAY_DIAL_WAIT,
         }
     }
 }
@@ -347,6 +365,8 @@ impl Federation {
             links,
             syncing: KeyedLocks::default(),
             dialing: KeyedLocks::default(),
+            redials: redial::Redials::new(replica.play_dial_wait),
+            me: OnceLock::new(),
             pairing: Arc::default(),
             answering: answer::Answering::default(),
             sync_every: parking_lot::Mutex::new(replica.sync_every),
@@ -354,6 +374,7 @@ impl Federation {
             max_streams: Arc::new(AtomicUsize::new(replica.limits.max_streams)),
             wake: Arc::default(),
             notices: replica::Notices::default(),
+            owed: parking_lot::Mutex::default(),
             plays: Arc::default(),
             device_grants: parking_lot::Mutex::default(),
             download_sessions: Arc::default(),
@@ -416,6 +437,13 @@ impl Federation {
         self
     }
 
+    /// Close and forget the link to `origin`, as a failed sync does: for
+    /// tests of what dials it again.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn drop_link(&self, origin: &ServerId) {
+        self.links.drop_origin(origin);
+    }
+
     /// This server's downloads (P8-07): what it cancels for a pair's users
     /// when a grant or the pair ends, and where its users hear of their
     /// downloads of the pairs' items. Once, at start.
@@ -426,6 +454,7 @@ impl Federation {
     /// The endpoint is up: what dials from it, holds its connections and
     /// tells where it is. The replica starts (P8-02).
     pub fn attach(self: &Arc<Self>, endpoint: Endpoint, connections: Connections, told: Told) {
+        self.knows_itself();
         if self
             .attached
             .set(Attached {
@@ -442,7 +471,8 @@ impl Federation {
     /// As [`Federation::attach`], without starting the replica: a test
     /// dials and syncs when it says.
     #[cfg(test)]
-    pub(crate) fn attach_quietly(&self, endpoint: Endpoint) {
+    pub(crate) fn attach_quietly(self: &Arc<Self>, endpoint: Endpoint) {
+        self.knows_itself();
         let told = Told::new(
             endpoint.clone(),
             Default::default(),
@@ -455,6 +485,13 @@ impl Federation {
             connections: Connections::new(Default::default()),
             told,
         });
+    }
+
+    /// This federation is `self`, for what it runs on its own, and its
+    /// cache dials a pair for a play through it.
+    fn knows_itself(self: &Arc<Self>) {
+        let _ = self.me.set(Arc::downgrade(self));
+        self.cache.plays_through(Arc::downgrade(self));
     }
 
     /// What the pairs share with this server, cached: the backend of
@@ -1233,15 +1270,18 @@ fn dialable(addr: SocketAddr) -> bool {
 
 /// Forget `key`'s connection in `open` if it is still `closing` (by
 /// pointer): a newer one kept since stays. The caller closes `closing`.
+/// True if it was forgotten.
 fn forget_kept<K: std::hash::Hash + Eq, V, C>(
     open: &mut std::collections::HashMap<K, V>,
     key: &K,
     closing: &Arc<C>,
     kept: impl FnOnce(&V) -> &Arc<C>,
-) {
-    if open.get(key).is_some_and(|v| Arc::ptr_eq(kept(v), closing)) {
+) -> bool {
+    let kept = open.get(key).is_some_and(|v| Arc::ptr_eq(kept(v), closing));
+    if kept {
         open.remove(key);
     }
+    kept
 }
 
 /// The `ip:port` hints among `addrs` that read as one.

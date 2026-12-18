@@ -162,6 +162,8 @@ impl Federation {
         let (_, remote) = item
             .remote()
             .ok_or_else(|| AssertError::NotFederated(item.clone()))?;
+        // Over the link held: a play or a download dialled the pair
+        // already if it had to (FD-118), so none pays the wait twice.
         let dialed = self.links.pinned(peer).ok_or(AssertError::Offline)?;
         // SA chooses the tracks by them, as this server would: it has none
         // of the user's own.
@@ -675,9 +677,9 @@ mod tests {
             name: "Bob's server".into(),
         };
         let (dialed, _) = Dialed::connect(&sb, sa.addr(), hello).await.unwrap();
-        federation
-            .links
-            .set(&"aaaaaaaaaaaaaaaa".parse().unwrap(), Arc::new(dialed));
+        let (origin, dialed) = ("aaaaaaaaaaaaaaaa".parse().unwrap(), Arc::new(dialed));
+        federation.links.check(&origin, dialed.clone());
+        assert!(federation.links.keep(&origin, &dialed));
         let bob = store
             .add_user(
                 "bob",

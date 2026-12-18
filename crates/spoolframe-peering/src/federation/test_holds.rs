@@ -45,7 +45,8 @@ pub(super) struct Holds {
     /// A redemption once its token is used up, before its session opens:
     /// the moment a revocation races.
     pub(super) redeeming: Hold,
-    /// A dial once the pair answered, before its connection is kept; a
+    /// A dial once the pair answered, before its connection is kept (the
+    /// replica's held unseen while its pin is checked); a
     /// sync once its pages are read, before they are written; and a mint
     /// once its assertion is checked, before its token is kept: the
     /// moments a key confirmed races (C8-01).

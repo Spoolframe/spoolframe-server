@@ -1068,7 +1068,7 @@ impl Playlists {
                         markers: Vec::new(),
                         unavailable: !file.readable,
                     },
-                    _ => self.resolve(&entry).await?,
+                    _ => self.resolve(&entry, Looking::Listed).await?,
                 };
                 Ok::<_, PlaylistsError>((entry, resolved))
             })
@@ -1132,10 +1132,20 @@ impl Playlists {
         Ok(shown)
     }
 
-    /// What the catalog has for `entry` now.
-    async fn resolve(&self, entry: &EntryRow) -> Result<Resolved, PlaylistsError> {
+    /// What the catalog has for `entry` now: to play it when `looking`
+    /// says so, which dials a paired server offline to this one
+    /// (FD-118).
+    async fn resolve(
+        &self,
+        entry: &EntryRow,
+        looking: Looking,
+    ) -> Result<Resolved, PlaylistsError> {
         let id = &entry.media_id;
-        match self.catalog.item_kept(id).await {
+        let kept = match looking {
+            Looking::ToPlay => self.catalog.item_to_play(id).await,
+            Looking::Listed => self.catalog.item_kept(id).await,
+        };
+        match kept {
             // A paired server's item whose pair or library went stays,
             // as no longer available (P8-03); one whose server is offline
             // does not play now.
@@ -1771,7 +1781,7 @@ impl Playlists {
         }
         let order = order_of_place(&place, &entries);
         let settings = place.settings;
-        let mut lookup = Lookup::new(&row, &entries, settings);
+        let mut lookup = Lookup::new(&row, &entries, settings, Looking::Listed);
         let mut upcoming = Vec::new();
         let mut after = place.entry;
         let limit = limit.min(MAX_UPCOMING) as usize;
@@ -1841,7 +1851,7 @@ impl Playlists {
     ) -> Result<Option<PlaylistNext>, PlaylistsError> {
         let order = order_of_place(&place, entries);
         let repeat = place.settings.repeat;
-        let mut lookup = Lookup::new(row, entries, place.settings);
+        let mut lookup = Lookup::new(row, entries, place.settings, Looking::ToPlay);
         // The entries to try in turn, and the one among them that plays
         // even when watched: chosen, resumed, or repeated.
         let tries = match start {
@@ -1939,7 +1949,7 @@ impl Playlists {
         let Some(entry) = lookup.entries.get(&entry_id).copied() else {
             return Ok(None);
         };
-        let (mut item, markers) = match self.resolve(entry).await? {
+        let (mut item, markers) = match self.resolve(entry, lookup.looking).await? {
             Resolved::Here {
                 item,
                 markers,
@@ -2898,18 +2908,36 @@ struct Lookup<'a> {
     liked: Option<HashSet<MediaId>>,
     /// Each entry looked at, as it plays (watched or not) if it can.
     plays: HashMap<EntryId, Option<PlaylistNext>>,
+    /// Whether what is found plays now, or is only listed as what will.
+    looking: Looking,
 }
 
 impl<'a> Lookup<'a> {
-    fn new(row: &'a PlaylistRow, entries: &'a [EntryRow], settings: PlaySettings) -> Self {
+    fn new(
+        row: &'a PlaylistRow,
+        entries: &'a [EntryRow],
+        settings: PlaySettings,
+        looking: Looking,
+    ) -> Self {
         Self {
             row,
             entries: entries.iter().map(|e| (e.entry_id, e)).collect(),
             settings,
             liked: None,
             plays: HashMap::new(),
+            looking,
         }
     }
+}
+
+/// Why an entry is looked up: to play it now, or to list it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Looking {
+    /// It plays now if it can: a paired server offline to this one is
+    /// dialled for it (FD-118).
+    ToPlay,
+    /// It is listed: nothing is dialled.
+    Listed,
 }
 
 /// The order `place` plays `entries` in: its round when shuffling, else

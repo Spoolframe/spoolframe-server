@@ -602,6 +602,13 @@ impl Catalog for LiveCatalog {
         Ok((self.item(id).await?, Reach::Here))
     }
 
+    async fn item_to_play(&self, id: &MediaId) -> Result<(ItemWithChildren, Reach), CatalogError> {
+        if id.namespace() == Namespace::Federated {
+            return self.current()?.item_to_play(id).await;
+        }
+        self.item_kept(id).await
+    }
+
     /// A Plex server's films and episodes at one go, a request per 100
     /// and those read lately not at all (the Plex catalog keeps them):
     /// Continue watching asked for each one alone, 8 at a time. Without

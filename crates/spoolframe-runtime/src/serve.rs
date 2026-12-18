@@ -1711,6 +1711,7 @@ async fn run(
                     cache_max_bytes: config.federation.cache_max_bytes(),
                     cache_total_bytes: config.federation.cache_total_bytes(),
                     limits: config.federation.limits(),
+                    play_dial_wait: crate::federation::PLAY_DIAL_WAIT,
                 },
             )
             .following_plex(live.plex_changes().clone()),

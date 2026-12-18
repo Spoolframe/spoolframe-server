@@ -177,7 +177,11 @@ pub(super) fn pair_error(e: crate::federation::PairError) -> Error {
 }
 
 /// Why a paired server's item got no hints or token, for the client
-/// (P8-04).
+/// (P8-04). Every play or download of it (a grant, a proxied start, a
+/// download prepared or read through this server) is told so here. A
+/// paired server that is up, but cannot serve its items now (its own
+/// source is down), is offline to the device, as one not reached is
+/// (FD-118): no raw refusal text.
 pub(super) fn assert_error(e: crate::federation::AssertError) -> Error {
     use crate::federation::AssertError;
     use spoolframe_federation::DialError;
@@ -191,7 +195,10 @@ pub(super) fn assert_error(e: crate::federation::AssertError) -> Error {
                 what: "a paired server's item".into(),
             }
         }
-        AssertError::Offline => Error::OriginOffline,
+        AssertError::Offline
+        | AssertError::Dial(DialError::NotGranted(AssertionRefused::Unavailable)) => {
+            Error::OriginOffline
+        }
         AssertError::NotALocalUser => Error::NotForPortableUsers,
         AssertError::Dial(_) => Error::Unavailable { message },
         AssertError::Store(e) => internal(e),
@@ -594,6 +601,39 @@ mod tests {
             }
         }
         every
+    }
+
+    /// FD-118: a paired server that is up but refuses an assertion as
+    /// unable to serve its items now is `OriginOffline` to the device,
+    /// however its play or download reached that refusal: a grant (by the
+    /// session), a proxied start, a download prepared or read through
+    /// this server.
+    #[test]
+    fn a_pair_that_cannot_serve_its_items_now_is_offline_on_every_path() {
+        use crate::federation::{AssertError, ProxyError};
+        use spoolframe_federation::DialError;
+        use spoolframe_protocol::federation::AssertionRefused;
+        let refused = || AssertError::Dial(DialError::NotGranted(AssertionRefused::Unavailable));
+        let told = [
+            ("session", session_error(SessionError::Assert(refused()))),
+            (
+                "grant",
+                session_error(SessionError::Proxy(ProxyError::Assert(refused()))),
+            ),
+            (
+                "proxied start",
+                vod_error(VodError::Proxy(ProxyError::Assert(refused()))),
+            ),
+            (
+                "download",
+                download_service_error(spoolframe_services::download::DownloadError::Proxy(
+                    ProxyError::Assert(refused()),
+                )),
+            ),
+        ];
+        for (path, told) in told {
+            assert_eq!(told, Error::OriginOffline, "{path}");
+        }
     }
 
     /// A flush counts the outcome the client is told (RFC-007): for every

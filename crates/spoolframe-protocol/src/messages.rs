@@ -925,7 +925,9 @@ pub enum Request {
 
     /// Experimental (`federation`): where the paired server that
     /// `id`, a `fed:` item, is from may be dialled (`RemoteHints`), and
-    /// whether this server holds a connection to it now. The device dials
+    /// whether this server holds a connection to it now. With none, it
+    /// dials that server first and waits for it at most about 5 s; one
+    /// not reached lately is offline at once. The device dials
     /// it with a short budget and asks `RemoteGrant` once it reached it; it
     /// plays `id` from this server otherwise. An id that is not a paired
     /// server's is `InvalidInput`; one not available here is `NotFound`.
@@ -938,7 +940,8 @@ pub enum Request {
     /// the paired server `id` is from, for a play token bound to this
     /// device (`RemoteGranted`), which it redeems there
     /// (`RedeemPlayToken`). Each play asks its own. With that server
-    /// offline, `OriginOffline` at once: play `id` from this server. A
+    /// offline to this one, and not reached by a dial for the play,
+    /// `OriginOffline`: play `id` from this server. A
     /// portable guest is `NotForPortableUsers`; an item not shared, or not
     /// a paired server's, `NotFound`; that server unable to answer now,
     /// `Unavailable`. A proxied play asks for no grant: it is a

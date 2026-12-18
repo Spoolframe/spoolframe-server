@@ -50,7 +50,18 @@
   - one oversized catalog entry no longer stops a library syncing: it
     is shortened, or left out with a warning;
   - operation ids are random, and the artwork cache's cleanup touches
-    only its own directories.
+    only its own directories;
+  - a paired server whose sync failed plays again at the next play,
+    not at the next sync, up to 30 minutes later. A play or download
+    of its item, from a playlist too, has the server dialled and waits
+    for it up to 5 seconds; a dial that takes longer goes on, and the
+    play after it uses the connection. Plays at the same moment share
+    one dial. A server not reached answers `OriginOffline`, and, for 30
+    seconds after, answers it at once. `OriginOffline` is the answer
+    also when the paired server is up but cannot serve its items now,
+    instead of `Unavailable` with the server's own text. A failed sync is made again at
+    its usual time, also when a play reconnected the server
+    meanwhile.
 - Changed, SDK: a device takes 16 MiB on one stream before reading it
   (was 2 MiB) and 64 MiB on one connection (was unbounded), so a whole
   download read arrives without waiting on flow control (`STREAM_WINDOW`,

@@ -100,8 +100,8 @@ pub struct RemoteHints {
     #[serde(default)]
     pub relays: Vec<String>,
     /// Whether the home server holds a connection to the item's server
-    /// now. Offline, a grant is
-    /// refused at once (`OriginOffline`).
+    /// now. With none, it dials that server first, and waits for it at
+    /// most about 5 s. Offline, a grant is refused (`OriginOffline`).
     pub online: bool,
 }
 

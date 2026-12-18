@@ -541,6 +541,9 @@ pub struct ServerOptions {
     /// (P8-02): an hour and 2 GiB, unless a test is about them.
     pub federation_sync_every: Duration,
     pub federation_cache_max_bytes: u64,
+    /// How long a play waits for a paired server SB holds no link to
+    /// (FD-118): a test of one that is offline sets it short.
+    pub federation_play_dial_wait: Duration,
 }
 
 /// Speech found by a stand-in: always `0`.
@@ -620,6 +623,7 @@ impl Default for ServerOptions {
             inner_relays: false,
             federation_sync_every: spoolframe_server::federation::DEFAULT_SYNC_EVERY,
             federation_cache_max_bytes: 2 << 30,
+            federation_play_dial_wait: spoolframe_server::federation::PLAY_DIAL_WAIT,
         }
     }
 }
@@ -1229,6 +1233,7 @@ impl TestServer {
                     spoolframe_server::federation::ReplicaSettings {
                         sync_every: options.federation_sync_every,
                         cache_max_bytes: options.federation_cache_max_bytes,
+                        play_dial_wait: options.federation_play_dial_wait,
                         ..spoolframe_server::federation::ReplicaSettings::in_dir(
                             dir.join("cache").join("federation"),
                         )

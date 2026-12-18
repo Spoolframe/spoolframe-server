@@ -15,8 +15,9 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use spoolframe_catalog::{
@@ -24,8 +25,8 @@ use spoolframe_catalog::{
     ItemWithChildren, Page, Reach, SearchQuery, Viewer, episode_ids,
 };
 use spoolframe_federation::{DialError, Dialed};
-use spoolframe_protocol::ServerId;
 use spoolframe_protocol::federation::{RemoteItem, RemoteKind};
+use spoolframe_protocol::{EndpointKey, ServerId};
 use spoolframe_types::{
     ArtworkId, ExternalId, FilterPart, Item, ItemFilterValues, Library, LibraryId, LibraryKind,
     MediaId, MediaKind, PersonId, SearchKind,
@@ -50,6 +51,13 @@ pub const DEFAULT_TOTAL_BYTES: u64 = 8 << 30;
 #[derive(Debug)]
 pub struct Links {
     open: parking_lot::Mutex<HashMap<ServerId, Arc<Dialed>>>,
+    /// Connections dialled whose pin is being checked: not online, and
+    /// not used, until [`Links::keep`]; closed by a cleanup meanwhile, as
+    /// an open one is (C8-01).
+    checking: parking_lot::Mutex<HashMap<ServerId, Arc<Dialed>>>,
+    /// The pairs a play's dial did not reach lately, by origin: the key
+    /// dialled, and when (FD-118). Forgotten once a link is kept.
+    unreached: parking_lot::Mutex<HashMap<ServerId, (EndpointKey, Instant)>>,
     /// Told when an origin comes online or goes offline (P8-02's
     /// `LibrariesChanged`).
     changed: tokio::sync::broadcast::Sender<()>,
@@ -59,6 +67,8 @@ impl Default for Links {
     fn default() -> Self {
         Self {
             open: parking_lot::Mutex::default(),
+            checking: parking_lot::Mutex::default(),
+            unreached: parking_lot::Mutex::default(),
             changed: tokio::sync::broadcast::Sender::new(16),
         }
     }
@@ -97,9 +107,34 @@ impl Links {
         Some(dialed.clone())
     }
 
+    /// `dialed`, to `origin`, is held while its pin is checked: neither
+    /// online nor used until [`Links::keep`], and closed by a cleanup
+    /// meanwhile.
+    pub(crate) fn check(&self, origin: &ServerId, dialed: Arc<Dialed>) {
+        if let Some(old) = self.checking.lock().insert(origin.to_owned(), dialed) {
+            close(&old);
+        }
+    }
+
+    /// `dialed`, held by [`Links::check`], passed its pin check: `origin`
+    /// is online over it. False if a cleanup closed it meanwhile.
+    pub(crate) fn keep(&self, origin: &ServerId, dialed: &Arc<Dialed>) -> bool {
+        let held = super::forget_kept(
+            &mut self.checking.lock(),
+            &origin.to_owned(),
+            dialed,
+            |held| held,
+        );
+        if held {
+            self.set(origin, dialed.clone());
+        }
+        held
+    }
+
     /// `origin` is online over `dialed`, until that connection closes.
-    pub(crate) fn set(&self, origin: &ServerId, dialed: Arc<Dialed>) {
+    fn set(&self, origin: &ServerId, dialed: Arc<Dialed>) {
         let connection = dialed.connection().clone();
+        self.unreached.lock().remove(origin);
         if let Some(old) = self.open.lock().insert(origin.to_owned(), dialed) {
             close(&old);
         }
@@ -116,6 +151,9 @@ impl Links {
         if let Some(old) = self.open.lock().remove(origin) {
             close(&old);
         }
+        if let Some(held) = self.checking.lock().remove(origin) {
+            close(&held);
+        }
     }
 
     /// Close `dialed`, and forget it as `origin`'s if it still is.
@@ -123,6 +161,12 @@ impl Links {
         super::forget_kept(&mut self.open.lock(), &origin.to_owned(), dialed, |kept| {
             kept
         });
+        super::forget_kept(
+            &mut self.checking.lock(),
+            &origin.to_owned(),
+            dialed,
+            |held| held,
+        );
         close(dialed);
     }
 
@@ -130,6 +174,29 @@ impl Links {
     /// the pages say: anything sent goes over [`Links::pinned`].
     pub fn online(&self, origin: &ServerId) -> bool {
         self.open(origin).is_some()
+    }
+
+    /// A play's dial of `peer` did not reach it, as of `now`.
+    pub(crate) fn unreached(&self, peer: &PeerRecord, now: Instant) {
+        self.unreached
+            .lock()
+            .insert(peer.server_id.clone(), (peer.endpoint_id, now));
+    }
+
+    /// Whether a play's dial of `peer`, at the key it is pinned to now,
+    /// failed within `within` of `now`, and no link was kept since.
+    pub(crate) fn unreached_within(
+        &self,
+        peer: &PeerRecord,
+        now: Instant,
+        within: Duration,
+    ) -> bool {
+        self.unreached
+            .lock()
+            .get(&peer.server_id)
+            .is_some_and(|(key, at)| {
+                *key == peer.endpoint_id && now.saturating_duration_since(*at) < within
+            })
     }
 }
 
@@ -163,6 +230,9 @@ pub struct PeerCache {
     keeping: Arc<tokio::sync::Semaphore>,
     /// When the files no row names were last swept.
     swept: parking_lot::Mutex<Option<std::time::Instant>>,
+    /// The federation, which dials an offline origin for a play
+    /// (FD-118), once its endpoint is attached.
+    plays: OnceLock<Weak<super::Federation>>,
 }
 
 /// The most images written at once, not yet accounted for: four of 16 MiB
@@ -346,7 +416,13 @@ impl PeerCache {
             browse: BrowseLimits::default(),
             keeping: Arc::new(tokio::sync::Semaphore::new(MAX_KEEPING)),
             swept: parking_lot::Mutex::default(),
+            plays: OnceLock::new(),
         }
+    }
+
+    /// A play of an offline origin's item dials it through `federation`.
+    pub(super) fn plays_through(&self, federation: Weak<super::Federation>) {
+        let _ = self.plays.set(federation);
     }
 
     /// With `limits` on a hierarchy browsed at once instead of
@@ -1017,6 +1093,21 @@ impl Catalog for PeerCache {
             markers: Vec::new(),
         };
         Ok((kept, Reach::Gone))
+    }
+
+    /// Offline, its origin is dialled first, within a play's wait.
+    async fn item_to_play(&self, id: &MediaId) -> Result<(ItemWithChildren, Reach), CatalogError> {
+        let kept = self.item_kept(id).await?;
+        if kept.1 != Reach::Offline {
+            return Ok(kept);
+        }
+        let Some(federation) = self.plays.get().and_then(Weak::upgrade) else {
+            return Ok(kept);
+        };
+        if !federation.reach_for_play(id).await {
+            return Ok(kept);
+        }
+        self.item_kept(id).await
     }
 
     async fn library_of(&self, id: &MediaId) -> Result<Option<LibraryId>, CatalogError> {

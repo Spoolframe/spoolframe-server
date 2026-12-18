@@ -242,6 +242,15 @@ fn retry_after(failures: u32) -> Duration {
         .min(MAX_RETRY)
 }
 
+/// How [`Federation::connect`] found a pair connected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Connected {
+    /// A link to it was open already.
+    Already,
+    /// This call dialled it.
+    Dialled,
+}
+
 /// A library a pair lists, as this build reads it.
 struct Listed {
     id: LibraryId,
@@ -403,6 +412,9 @@ impl Federation {
         };
         tended.retain(|id, _| peers.iter().any(|p| &p.id == id));
         self.notices.retain(|id| peers.iter().any(|p| &p.id == id));
+        self.owed
+            .lock()
+            .retain(|id| peers.iter().any(|p| &p.id == id));
         let now = self.store().clock().now();
         for peer in peers {
             let state = tended
@@ -522,7 +534,7 @@ impl Federation {
             // Not under the sync lock: an unpairing waits for a sync in
             // flight, never for a dial (C8-05).
             match self.connect(peer).await {
-                Ok(()) => {}
+                Ok(_) => {}
                 // Its key moved meanwhile: the new one is dialled at the
                 // next tick, not as one that failed.
                 Err(ReplicaError::Moved) => return,
@@ -548,7 +560,11 @@ impl Federation {
         // The pair said what it shares changed: sooner than its interval,
         // but at most once per SHARES_CHANGED_EVERY.
         let noticed = self.notices.take(&peer.id, now);
-        if !connected || due || noticed {
+        // A sync owed since one failed is made once the wait is out, on
+        // the link a play made meanwhile if there is one (FD-118): never
+        // sooner.
+        let owed = self.owed.lock().contains(&peer.id);
+        if !connected || due || noticed || owed {
             if !noticed {
                 self.notices.answered(&peer.id);
             }
@@ -579,13 +595,14 @@ impl Federation {
     /// so the replica's and a refresh's never replace each other's. The
     /// pair is read again under the lock, as the play pool's is: a key
     /// confirmed while another dial held it is the one dialled.
-    pub(super) async fn connect(&self, peer: &PeerRecord) -> Result<(), ReplicaError> {
+    pub(super) async fn connect(&self, peer: &PeerRecord) -> Result<Connected, ReplicaError> {
         let _dialing = self.dialing.lock(peer.server_id.as_str()).await;
         let peer = &self.pair_now(peer).await?.ok_or(ReplicaError::Moved)?;
         if self.links.pinned(peer).is_some() {
-            return Ok(());
+            return Ok(Connected::Already);
         }
-        self.dial(peer).await
+        self.dial(peer).await?;
+        Ok(Connected::Dialled)
     }
 
     /// Dial `peer` and keep the connection: it is online. One that does
@@ -636,17 +653,21 @@ impl Federation {
             }
             return Err(ReplicaError::NotPaired(info.standing));
         }
+        // Held, then checked against the pin, then kept (C8-01): a key
+        // confirmed, or an unpairing, while this dial was on its way is
+        // either seen here or commits after the connection is held, and
+        // its cleanup closes it, so it is not kept. Checked before
+        // holding, a cleanup between the two would find nothing to close.
+        // Held, it is neither online nor used: nothing goes over a link
+        // whose pin is not checked yet.
+        let dialed = Arc::new(dialed);
+        self.links.check(&peer.server_id, dialed.clone());
         #[cfg(test)]
         self.holds.dialing.here().await;
-        // Kept, then checked against the pin (C8-01): a key confirmed, or
-        // an unpairing, while this dial was on its way is either seen here
-        // or commits after the connection is kept, and its cleanup closes
-        // it. Checked before keeping, a cleanup between the two would find
-        // nothing to close.
-        let dialed = Arc::new(dialed);
-        self.links.set(&peer.server_id, dialed.clone());
-        if !self.still_pinned(peer).await? {
+        let pinned = self.still_pinned(peer).await;
+        if !matches!(pinned, Ok(true)) || !self.links.keep(&peer.server_id, &dialed) {
             self.links.forget(&peer.server_id, &dialed);
+            pinned?;
             return Err(ReplicaError::Moved);
         }
         self.renamed_itself(peer, info.name).await?;
@@ -713,7 +734,18 @@ impl Federation {
             Err(ReplicaError::Moved | ReplicaError::NoSuchPeer(_)) => None,
             Err(_) => Some(false),
         };
+        // Owed until one goes through, whoever's sync failed (the
+        // replica's or a Refresh's) and whoever dials the pair again
+        // meanwhile (FD-118): the replica makes it at its next look, once
+        // its wait is out.
         if let Some(ok) = outcome {
+            let mut owed = self.owed.lock();
+            if ok {
+                owed.remove(&peer.id);
+            } else {
+                owed.insert(peer.id.clone());
+            }
+            drop(owed);
             self.stats
                 .synced(ok, began.elapsed(), crate::meter::unix_ms());
         }

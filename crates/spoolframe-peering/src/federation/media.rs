@@ -4,10 +4,10 @@
 //!
 //! The device decides direct or proxy, not this server: what SB's route to
 //! SA says nothing of the device's. So SB tells where SA is, from its own
-//! record of the pair, and whether SB holds a connection to it now; the
-//! device dials SA with a short budget, and asks for a token only once it
-//! reached SA. With SA offline to SB, no assertion can reach SA either:
-//! the grant is refused at once.
+//! record of the pair, and whether SB holds a connection to it now, or
+//! made one now (FD-118); the device dials SA with a short budget, and
+//! asks for a token only once it reached SA. With SA offline to SB, no
+//! assertion can reach SA either: the grant is refused.
 
 use spoolframe_protocol::federation::RemoteHints;
 use spoolframe_types::MediaId;
@@ -82,8 +82,13 @@ impl Federation {
         })
     }
 
-    /// Where `peer`, a live pair, may be dialled.
-    pub fn remote_hints(&self, peer: &PeerRecord) -> RemoteHints {
+    /// Where `peer`, a live pair, may be dialled, for a play or a
+    /// download of its item: online if this server holds a link to it.
+    /// With none, the pair is dialled first, and waited for at most
+    /// [`PLAY_DIAL_WAIT`](super::PLAY_DIAL_WAIT) (FD-118); one not reached
+    /// lately is offline at once.
+    pub async fn remote_hints(&self, peer: &PeerRecord) -> RemoteHints {
+        let online = self.link_for_play(peer).await.is_some();
         RemoteHints {
             server_id: peer.server_id.clone(),
             endpoint_id: peer.endpoint_id,
@@ -96,7 +101,7 @@ impl Federation {
                 .filter(|r| self.relay_hosts.allow(r))
                 .cloned()
                 .collect(),
-            online: self.online(&peer.server_id),
+            online,
         }
     }
 }

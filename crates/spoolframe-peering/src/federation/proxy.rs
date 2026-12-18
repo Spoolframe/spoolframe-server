@@ -799,6 +799,11 @@ impl Federation {
             .get()
             .map(|a| a.endpoint.clone())
             .ok_or(AssertError::Offline)?;
+        // A pair this server holds no link to is dialled for the play, as
+        // the device's own is (FD-118).
+        if self.link_for_play(peer).await.is_none() {
+            return Err(AssertError::Offline.into());
+        }
         // The token is for this server's own endpoint: SA counts the play
         // as proxied, and only this server may redeem it. A device that was
         // granted its own token for this play, and could not reach SA with

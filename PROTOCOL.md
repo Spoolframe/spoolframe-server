@@ -5276,15 +5276,20 @@ of the device's.
 1. It asks SB `RemoteHints { id }` (the `fed:` id; safe to retry):
    `RemoteHints { server_id, endpoint_id, addrs, relays, online }`, SB's
    own record of SA from the pairing, and whether SB holds a connection
-   to SA now.
+   to SA now. With none, SB dials SA first, and waits for it at most
+   about 5 s; a dial that failed, or was not through in that time, is
+   remembered for 30 s, during which SA is offline at once.
 2. It dials SA at those, once, for about 5 s. It checks that the server
    answering at `endpoint_id` says `server_id`.
 3. Reached, it asks SB `RemoteGrant { id }` (not safe to retry): SB
    vouches for its user to SA for this device
    ([delegated authentication](#delegated-authentication)), and answers
    `RemoteGranted { token, item, endpoint_id, expires_at }`. `item` is
-   SA's own id. With SA offline to SB, it is refused `OriginOffline` (a
-   new error) at once. A proxied play needs no grant: it is a
+   SA's own id. With SA offline to SB, and not reached by the dial step 1
+   made, it is refused `OriginOffline` (a new error); also when SA is up
+   but cannot serve its items now. A proxied play, and a download
+   prepared or read through SB, are refused the same. A proxied play
+   needs no grant: it is a
    `StartPlayback` on SB (below).
 4. On SA, before signing in, it sends `RedeemPlayToken { token }` (not
    safe to retry): `PlayTokenRedeemed { session, item, scope }`.

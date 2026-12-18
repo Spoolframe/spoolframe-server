@@ -46,6 +46,7 @@ use spoolframe_protocol::{Error, Event, Reply, Request, Response, SessionId};
 use spoolframe_types::{LibraryId, MediaId, ServerId};
 
 use super::proxy::{Held, answered_with, redeem};
+use super::redial::Dial;
 use super::{AssertError, Federation, ProxyError, RemoteItem};
 use crate::principal::Who;
 use crate::store::federation::PeerRecord;
@@ -195,7 +196,7 @@ impl Federation {
         device: DownloadDevice,
     ) -> Result<DownloadOptionsInfo, ProxyError> {
         let reply = self
-            .ask_origin(who, item, |id| Request::DownloadOptions {
+            .ask_origin(who, item, Dial::ForPlay, |id| Request::DownloadOptions {
                 id: id.clone(),
                 device: Some(device.clone()),
             })
@@ -255,7 +256,7 @@ impl Federation {
             .await
             .ok_or_else(|| ProxyError::Origin(not_found("a paired server's item")))?;
         let reply = self
-            .ask_origin(who, item, |id| Request::PrepareDownload {
+            .ask_origin(who, item, Dial::ForPlay, |id| Request::PrepareDownload {
                 id: id.clone(),
                 source: source.clone(),
                 tracks: tracks.clone(),
@@ -355,7 +356,7 @@ impl Federation {
             return Some(info);
         }
         let asked = self
-            .ask_origin(who, &row.item, |_| Request::DownloadStatus {
+            .ask_origin(who, &row.item, Dial::Never, |_| Request::DownloadStatus {
                 ids: vec![row.remote_id.clone()],
             })
             .await;
@@ -414,7 +415,7 @@ impl Federation {
         };
         if row.unavailable_at.is_none() {
             let told = self
-                .ask_origin(who, &row.item, |_| Request::CancelDownload {
+                .ask_origin(who, &row.item, Dial::Never, |_| Request::CancelDownload {
                     id: row.remote_id.clone(),
                 })
                 .await;
@@ -491,7 +492,9 @@ impl Federation {
         let (peer, remote) = (routed.peer(), routed.remote());
         tracing::Span::current().record("peer.server_id", peer.server_id.as_str());
         for again in [true, false] {
-            let (held, session) = self.download_session(who, &routed, true).await?;
+            let (held, session) = self
+                .download_session(who, &routed, true, Dial::ForPlay)
+                .await?;
             let (response, stream) = held
                 .client
                 .resource(&ResourceRequest::Download {
@@ -538,7 +541,7 @@ impl Federation {
     /// which it plays from SA itself (`RemoteGrant` with no `download`,
     /// P8-04): counted as a play, and remembered as the device's, so the
     /// play is not counted again should it fall back to proxy mode.
-    /// `OriginOffline` with SA offline.
+    /// `OriginOffline` with SA offline, and not reached now (FD-118).
     pub async fn grant_play(
         &self,
         who: &Who,
@@ -546,7 +549,7 @@ impl Federation {
         device: iroh::EndpointId,
     ) -> Result<RemoteGranted, ProxyError> {
         let routed = self.remote_peer(item).await?;
-        if !self.online(&routed.peer().server_id) {
+        if self.link_for_play(routed.peer()).await.is_none() {
             return Err(ProxyError::Origin(Error::OriginOffline));
         }
         let granted = self.assert_play_for(who, &routed, device, true).await?;
@@ -562,7 +565,7 @@ impl Federation {
 
     /// A download token for the device `device`, of `who`'s download `id`
     /// of `item` alone, which it reads on SA itself (`RemoteGrant` with a
-    /// `download`). `OriginOffline` with SA offline.
+    /// `download`). `OriginOffline` with SA offline, and not reached now.
     #[tracing::instrument(
         name = "federation download",
         skip_all,
@@ -602,7 +605,7 @@ impl Federation {
             .filter(|row| row.unavailable_at.is_none() && row.item == *item)
             .ok_or_else(|| ProxyError::Origin(not_found("download")))?;
         let routed = self.remote_peer(item).await?;
-        if !self.online(&routed.peer().server_id) {
+        if self.link_for_play(routed.peer()).await.is_none() {
             return Err(ProxyError::Origin(Error::OriginOffline));
         }
         let granted = self
@@ -624,12 +627,13 @@ impl Federation {
         &self,
         who: &Who,
         item: &MediaId,
+        dial: Dial,
         request: impl Fn(&MediaId) -> Request,
     ) -> Result<Reply, ProxyError> {
         let routed = self.remote_peer(item).await?;
         let (peer, remote) = (routed.peer(), routed.remote());
         for again in [true, false] {
-            let (held, session) = self.download_session(who, &routed, false).await?;
+            let (held, session) = self.download_session(who, &routed, false, dial).await?;
             let answered = held
                 .client
                 .call(Some(&session), request(remote), None)
@@ -652,12 +656,16 @@ impl Federation {
     /// `routed` on it: the one kept, or one opened now with a download
     /// token bound to this server's endpoint, for reads relayed through
     /// this server when `reading`. Reading sessions left idle are ended
-    /// first.
+    /// first. A session kept on a connection held is used as it is;
+    /// otherwise, for [`Dial::ForPlay`], a pair this server holds no link
+    /// to is dialled first, within a play's wait (FD-118), before its
+    /// client protocol is.
     async fn download_session(
         &self,
         who: &Who,
         routed: &RemoteItem,
         reading: bool,
+        dial: Dial,
     ) -> Result<(Held, SessionId), ProxyError> {
         let (peer, remote) = (routed.peer(), routed.remote());
         let endpoint = self
@@ -668,6 +676,12 @@ impl Federation {
         self.end_idle_sessions().await;
         let key = key(&peer.server_id, &who.principal().to_string(), remote);
         let kept = self.download_sessions.get(&key);
+        if let (Some(session), Some(held)) = (&kept, self.plays.held(peer)) {
+            return Ok((held, session.clone()));
+        }
+        if dial == Dial::ForPlay && self.link_for_play(peer).await.is_none() {
+            return Err(AssertError::Offline.into());
+        }
         let held = self.play_client(&endpoint, peer).await?;
         if let Some(session) = kept {
             return Ok((held, session));
