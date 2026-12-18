@@ -12,6 +12,7 @@ pub mod capabilities;
 pub mod codec;
 pub mod codec_string;
 pub mod date;
+pub mod external_id;
 pub mod id;
 pub mod language;
 pub mod media;
@@ -23,7 +24,10 @@ pub mod required;
 pub mod role;
 pub mod search;
 pub mod serde_time;
+pub mod server_id;
 pub mod shows;
+#[cfg(feature = "sqlx")]
+mod sqlx_types;
 #[cfg(test)]
 mod test_support;
 #[cfg(feature = "uniffi")]
@@ -46,6 +50,7 @@ pub use codec::{
 };
 pub use codec_string::{CodecString, CodecStringError, Tier};
 pub use date::{CalendarDate, DateError};
+pub use external_id::{ExternalId, Provider};
 pub use id::{ArtworkId, IdError, LibraryId, MediaId, MediaKind, Namespace, PersonId};
 pub use media::{
     AudioRole, AudioTrack, MediaTracks, QuotaOf, SubtitleDownload, SubtitleDownloaded,
@@ -67,6 +72,7 @@ pub use preferences::{
 pub use rating::{RATING_SOURCE_FIELDS, RatingProvider, RatingScale, RatingSource, RatingState};
 pub use role::Role;
 pub use search::{Person, PersonRole, SearchKind, SearchScope};
+pub use server_id::{InvalidServerId, SERVER_ID_LEN, ServerId};
 pub use shows::{AbsoluteNumber, EpisodeOrder, Numbering, ShowEpisodes, ShowType};
 
 pub mod pin;

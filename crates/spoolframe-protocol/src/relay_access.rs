@@ -21,6 +21,9 @@
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
+
+use crate::EndpointKey;
+use crate::federation::FederationToken;
 pub use spoolframe_protocol_types::relay_access::Tier;
 
 /// The ALPN a relay asks the main server on.
@@ -59,8 +62,7 @@ pub const MAX_FRAME: u32 = 1024;
 /// holds: a paired server unpaired, or moved to a new key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccessRevoked {
-    /// The endpoint's key, hex.
-    pub endpoint: String,
+    pub endpoint: EndpointKey,
 }
 
 /// The token whoever holds invite `code` connects to the server's relay
@@ -69,7 +71,7 @@ pub struct AccessRevoked {
 /// without carrying it, and admits no other endpoint: the relay's
 /// handshake proved the key it was made for. `None` for a code that
 /// cannot be one.
-pub fn invite_token(code: &str, endpoint: &[u8; 32]) -> Option<String> {
+pub fn invite_token(code: &str, endpoint: &crate::EndpointKey) -> Option<String> {
     let code = crate::invite::normalize_code(code)?;
     let mac = invite_mac(blake3::hash(code.as_bytes()).as_bytes(), endpoint);
     Some(format!(
@@ -80,15 +82,15 @@ pub fn invite_token(code: &str, endpoint: &[u8; 32]) -> Option<String> {
 
 /// What a token for the invite whose code hashes to `code_hash` carries,
 /// as `endpoint`: the server keeps only the hash, and checks with this.
-pub fn invite_mac(code_hash: &[u8; 32], endpoint: &[u8; 32]) -> [u8; 32] {
-    *blake3::keyed_hash(code_hash, endpoint).as_bytes()
+pub fn invite_mac(code_hash: &[u8; 32], endpoint: &crate::EndpointKey) -> [u8; 32] {
+    *blake3::keyed_hash(code_hash, endpoint.as_bytes()).as_bytes()
 }
 
-/// The MAC `token` carries, if it is an invite holder's token at all.
-/// The relay passes on only these, and play token holders' ([`is_relay_token`]):
-/// anything else is no token.
-pub fn parse_invite_token(token: &str) -> Option<[u8; 32]> {
-    mac_after(token, INVITE_TOKEN_PREFIX)
+/// The MAC relay token `text` carries, if it is an invite holder's token
+/// at all. The relay passes on only these, and play token holders'
+/// ([`is_relay_token`]): anything else is no token.
+pub fn parse_invite_token(text: &str) -> Option<[u8; 32]> {
+    mac_after(text, INVITE_TOKEN_PREFIX)
 }
 
 /// The token whoever holds paired-server play token `token` connects to
@@ -96,20 +98,20 @@ pub fn parse_invite_token(token: &str) -> Option<[u8; 32]> {
 /// base64url of BLAKE3 keyed with the play token's hash, over the key, as
 /// an invite holder's is made with the code's. The server keeps only the
 /// play token's hash, and checks with it.
-pub fn play_relay_token(token: &str, endpoint: &[u8; 32]) -> String {
-    let mac = invite_mac(blake3::hash(token.as_bytes()).as_bytes(), endpoint);
+pub fn play_relay_token(token: &FederationToken, endpoint: &crate::EndpointKey) -> String {
+    let mac = invite_mac(blake3::hash(token.expose().as_bytes()).as_bytes(), endpoint);
     format!("{PLAY_TOKEN_PREFIX}{}", URL_SAFE_NO_PAD.encode(mac))
 }
 
-/// The MAC `token` carries, if it is a play token holder's relay token.
-pub fn parse_play_token(token: &str) -> Option<[u8; 32]> {
-    mac_after(token, PLAY_TOKEN_PREFIX)
+/// The MAC relay token `text` carries, if it is a play token holder's.
+pub fn parse_play_token(text: &str) -> Option<[u8; 32]> {
+    mac_after(text, PLAY_TOKEN_PREFIX)
 }
 
-/// Whether `token` is one a relay passes on: an invite holder's or a play
-/// token holder's.
-pub fn is_relay_token(token: &str) -> bool {
-    parse_invite_token(token).is_some() || parse_play_token(token).is_some()
+/// Whether relay token `text` is one a relay passes on: an invite
+/// holder's or a play token holder's.
+pub fn is_relay_token(text: &str) -> bool {
+    parse_invite_token(text).is_some() || parse_play_token(text).is_some()
 }
 
 fn mac_after(token: &str, prefix: &str) -> Option<[u8; 32]> {
@@ -125,6 +127,24 @@ fn mac_after(token: &str, prefix: &str) -> Option<[u8; 32]> {
 mod tests {
     use super::*;
     use crate::codec;
+
+    /// `AccessRevoked` with its key typed is on the wire what it was
+    /// with the key as text.
+    #[test]
+    fn a_revocation_s_typed_key_encodes_as_the_string_did() {
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct Old {
+            endpoint: String,
+        }
+        codec::same_wire(
+            &Old {
+                endpoint: "3f9a".repeat(16),
+            },
+            &AccessRevoked {
+                endpoint: "3f9a".repeat(16).parse().unwrap(),
+            },
+        );
+    }
 
     #[test]
     fn a_query_and_its_answer_go_both_ways() {
@@ -142,10 +162,25 @@ mod tests {
             assert_eq!(back, answer);
         }
         let revoked = AccessRevoked {
-            endpoint: "3f9a".into(),
+            endpoint: "3f9a".repeat(16).parse().unwrap(),
         };
         let back: AccessRevoked = codec::decode(&codec::encode(&revoked).unwrap()).unwrap();
         assert_eq!(back, revoked);
+    }
+
+    /// A revocation whose key is in base32, which the relay's iroh parse
+    /// read before the key was typed, still decodes, as the same key.
+    #[test]
+    fn a_revocation_in_base32_still_reads() {
+        #[derive(Serialize)]
+        struct Old {
+            endpoint: String,
+        }
+        let base32 = Old {
+            endpoint: "VOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOVQ".into(),
+        };
+        let read: AccessRevoked = codec::decode(&codec::encode(&base32).unwrap()).unwrap();
+        assert_eq!(read.endpoint, crate::EndpointKey::from_bytes([0xab; 32]));
     }
 
     #[test]
@@ -185,23 +220,35 @@ mod tests {
     #[test]
     fn a_token_is_the_code_s_mac_over_the_endpoint_and_reads_back() {
         let me = [7u8; 32];
-        let token = invite_token("qw7k-2mfp-xr4t", &me).unwrap();
+        let token = invite_token("qw7k-2mfp-xr4t", &crate::EndpointKey::from_bytes(me)).unwrap();
         assert!(token.starts_with(INVITE_TOKEN_PREFIX), "{token}");
         assert!(!token.contains("QW7K"), "{token}");
         // However the code is typed.
-        assert_eq!(invite_token("QW7K2MFPXR4T", &me), Some(token.clone()));
+        assert_eq!(
+            invite_token("QW7K2MFPXR4T", &crate::EndpointKey::from_bytes(me)),
+            Some(token.clone())
+        );
         let hash = blake3::hash(b"QW7K2MFPXR4T");
         assert_eq!(
             parse_invite_token(&token),
-            Some(invite_mac(hash.as_bytes(), &me))
+            Some(invite_mac(
+                hash.as_bytes(),
+                &crate::EndpointKey::from_bytes(me)
+            ))
         );
         // Another endpoint, another code: another token.
         assert_ne!(
-            invite_token("QW7K2MFPXR4T", &[8u8; 32]),
+            invite_token("QW7K2MFPXR4T", &crate::EndpointKey::from_bytes([8u8; 32])),
             Some(token.clone())
         );
-        assert_ne!(invite_token("QW7K2MFPXR4A", &me), Some(token));
-        assert_eq!(invite_token("not a code", &me), None);
+        assert_ne!(
+            invite_token("QW7K2MFPXR4A", &crate::EndpointKey::from_bytes(me)),
+            Some(token)
+        );
+        assert_eq!(
+            invite_token("not a code", &crate::EndpointKey::from_bytes(me)),
+            None
+        );
     }
 
     /// P8-04: a play token holder's relay token is the token hash's MAC
@@ -209,23 +256,31 @@ mod tests {
     #[test]
     fn a_play_relay_token_is_its_token_s_mac_over_the_endpoint() {
         let me = [7u8; 32];
-        let token = play_relay_token("bearer", &me);
+        let bearer = FederationToken::from(String::from("bearer"));
+        let token = play_relay_token(&bearer, &crate::EndpointKey::from_bytes(me));
         assert!(token.starts_with(PLAY_TOKEN_PREFIX), "{token}");
         assert!(!token.contains("bearer"), "{token}");
         let hash = blake3::hash(b"bearer");
         assert_eq!(
             parse_play_token(&token),
-            Some(invite_mac(hash.as_bytes(), &me))
+            Some(invite_mac(
+                hash.as_bytes(),
+                &crate::EndpointKey::from_bytes(me)
+            ))
         );
         assert_eq!(parse_invite_token(&token), None);
         assert!(is_relay_token(&token));
-        assert_ne!(play_relay_token("bearer", &[8u8; 32]), token);
+        assert_ne!(
+            play_relay_token(&bearer, &crate::EndpointKey::from_bytes([8u8; 32])),
+            token
+        );
         assert!(!is_relay_token("sf-play.1.x"));
     }
 
     #[test]
     fn only_a_well_formed_token_is_one() {
-        let token = invite_token("QW7K2MFPXR4T", &[7u8; 32]).unwrap();
+        let token =
+            invite_token("QW7K2MFPXR4T", &crate::EndpointKey::from_bytes([7u8; 32])).unwrap();
         for not in [
             "".to_owned(),
             "Bearer x".to_owned(),

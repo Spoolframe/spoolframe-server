@@ -48,6 +48,8 @@ use std::net::SocketAddr;
 
 use spoolframe_types::Role;
 
+use crate::EndpointKey;
+
 /// The characters an invite code is made of: no 0/O, 1/I/L or U.
 pub const CODE_ALPHABET: &[u8; 30] = b"ABCDEFGHJKMNPQRSTVWXYZ23456789";
 
@@ -90,10 +92,10 @@ pub fn display_code(code: &str) -> String {
 }
 
 /// What an invite link holds.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Invite {
-    /// The server's `EndpointId`, hex, lowercase.
-    pub server: String,
+    /// The server's `EndpointId`.
+    pub server: EndpointKey,
     /// What the server calls itself, for the join form until it answers.
     pub name: Option<String>,
     /// Addresses it may be reached at.
@@ -147,6 +149,21 @@ impl fmt::Debug for Invite {
 }
 
 impl Invite {
+    /// A link that only finds `server`: no hints, no code.
+    pub fn new(server: EndpointKey) -> Self {
+        Self {
+            server,
+            name: None,
+            addrs: Vec::new(),
+            relays: Vec::new(),
+            lookup: None,
+            code: None,
+            expires_at: None,
+            role: None,
+            kind: InviteLinkKind::default(),
+        }
+    }
+
     /// The `spoolframe://` link: what the QR code carries.
     pub fn link(&self) -> String {
         format!("{LINK_PREFIX}{}", self.query())
@@ -211,7 +228,8 @@ pub fn parse_link(text: &str) -> Option<Invite> {
         .strip_prefix(LINK_PREFIX)
         .or_else(|| share_query(text))?;
     let mut server = None;
-    let mut invite = Invite::default();
+    // The key is set once the query is read; it must be there.
+    let mut invite = Invite::new(EndpointKey::from_bytes([0; 32]));
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (key, raw) = pair.split_once('=').unwrap_or((pair, ""));
         // A value that does not decode is a hint that cannot be read.
@@ -256,11 +274,7 @@ pub fn parse_link(text: &str) -> Option<Invite> {
             _ => {}
         }
     }
-    let server = server?;
-    if !crate::fingerprint::is_endpoint_hex(&server) {
-        return None;
-    }
-    invite.server = server.to_ascii_lowercase();
+    invite.server = crate::EndpointKey::from_hex(&server?).ok()?;
     Some(invite)
 }
 
@@ -365,7 +379,7 @@ mod tests {
     /// The design's invite (WebInviteResult).
     fn invite() -> Invite {
         Invite {
-            server: SERVER.into(),
+            server: SERVER.parse().unwrap(),
             name: Some("Home Media".into()),
             addrs: vec!["203.0.113.24:41641".parse().unwrap()],
             relays: vec!["https://relay.home-media.example".into()],
@@ -409,10 +423,7 @@ mod tests {
     #[test]
     fn a_share_link_reads_back_as_the_same_invite() {
         assert_eq!(parse_link(&invite().share_link()), Some(invite()));
-        let only = Invite {
-            server: SERVER.into(),
-            ..Invite::default()
-        };
+        let only = Invite::new(SERVER.parse().unwrap());
         assert_eq!(parse_link(&only.share_link()), Some(only));
     }
 
@@ -531,7 +542,7 @@ mod tests {
     #[test]
     fn every_hint_reads_back_however_many_and_whatever_they_hold() {
         let invite = Invite {
-            server: SERVER.into(),
+            server: SERVER.parse().unwrap(),
             name: Some("Anna & Bob's = 100% \"home\" #1 + café ✓".into()),
             addrs: vec![
                 "192.168.1.10:7420".parse().unwrap(),
@@ -553,10 +564,7 @@ mod tests {
 
     #[test]
     fn a_link_with_only_the_server_finds_it() {
-        let only = Invite {
-            server: SERVER.into(),
-            ..Invite::default()
-        };
+        let only = Invite::new(SERVER.parse().unwrap());
         assert_eq!(only.link(), format!("spoolframe://invite?server={SERVER}"));
         assert_eq!(parse_link(&only.link()), Some(only));
     }
@@ -581,9 +589,8 @@ mod tests {
         assert_eq!(
             parse_link(&text),
             Some(Invite {
-                server: SERVER.into(),
                 addrs: vec!["10.0.0.2:7420".parse().unwrap()],
-                ..Invite::default()
+                ..Invite::new(SERVER.parse().unwrap())
             })
         );
     }

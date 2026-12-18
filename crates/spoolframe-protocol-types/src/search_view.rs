@@ -96,9 +96,20 @@ impl SearchResults<SearchResult> {
     /// left when it had no more to show, else not known. Episodes hidden
     /// under their show stay hidden only while a show is left to hold
     /// them.
-    pub fn only_from(self, origin: Option<&str>) -> Self {
-        let keep = |hit: &SearchResult| hit.origin() == origin;
-        let people = origin.is_none();
+    pub fn only_from(self, origin: Option<&crate::ServerId>) -> Self {
+        self.only_where(|hit| hit.origin() == origin, origin.is_none())
+    }
+
+    /// [`Self::only_from`] a paired server named by text that is not a
+    /// server id (as Kotlin and Swift pass it): no hit is from it, and it
+    /// keeps no people, as such text filtered before the id was typed.
+    pub fn only_from_none(self) -> Self {
+        self.only_where(|_| false, false)
+    }
+
+    /// The hits `keep` keeps, and the people with `people`.
+    fn only_where(self, keep: impl Fn(&SearchResult) -> bool, people: bool) -> Self {
+        let keep = &keep;
         let top = match self.top {
             Some(TopResult::Item(hit)) if keep(&hit) => Some(TopResult::Item(hit)),
             Some(TopResult::Person(person)) if people => Some(TopResult::Person(person)),
@@ -194,14 +205,27 @@ fn kind_of(item: &Item) -> Option<SearchKind> {
 
 #[cfg(test)]
 mod tests {
+    /// A paired server's id, as a hit from it names it.
+    const SA: &str = "saaaaaaaaaaaaaaa";
+
+    fn sa() -> crate::ServerId {
+        crate::ServerId::parse(SA).unwrap()
+    }
+
     use super::*;
     use crate::search::TitleCopy;
     use spoolframe_types::{MediaKind, Movie, Namespace, PlaybackState, Show};
 
-    fn server(id: &str, online: bool) -> LibraryServer {
+    /// The server id a short name stands for: padded to a server id's
+    /// length.
+    fn sid(name: &str) -> crate::ServerId {
+        crate::ServerId::parse(&format!("{name:a<16}")).unwrap()
+    }
+
+    fn server(name: &str, online: bool) -> LibraryServer {
         LibraryServer {
-            server_id: id.into(),
-            name: id.to_uppercase(),
+            server_id: sid(name),
+            name: name.to_uppercase(),
             online,
         }
     }
@@ -211,7 +235,7 @@ mod tests {
     }
 
     fn fed(origin: &str, key: &str) -> MediaId {
-        MediaId::federated(origin, &own(key)).unwrap()
+        MediaId::federated(&sid(origin), &own(key))
     }
 
     fn copy(origin: &str, online: bool) -> TitleCopy {
@@ -236,7 +260,7 @@ mod tests {
             .iter()
             .map(|c| (c.server.as_ref().map(|s| s.server_id.clone()), c.playing))
             .collect();
-        assert_eq!(listed, [(None, false), (Some("bob".into()), true)]);
+        assert_eq!(listed, [(None, false), (Some(sid("bob")), true)]);
     }
 
     #[test]
@@ -342,15 +366,12 @@ mod tests {
     #[test]
     fn one_servers_hits_are_counted_as_shown() {
         let results = SearchResults {
-            top: Some(TopResult::Item(hit(
-                movie(fed("sa", "1"), "Alien"),
-                Some("sa"),
-            ))),
+            top: Some(TopResult::Item(hit(movie(fed(SA, "1"), "Alien"), Some(SA)))),
             groups: vec![group(
                 SearchKind::Movies,
                 vec![
                     hit(movie(own("2"), "Aliens"), None),
-                    hit(movie(fed("sa", "3"), "Alien 3"), Some("sa")),
+                    hit(movie(fed(SA, "3"), "Alien 3"), Some(SA)),
                 ],
             )],
             counts: SearchCounts {
@@ -360,7 +381,7 @@ mod tests {
             },
             ..SearchResults::default()
         };
-        let sa = results.clone().only_from(Some("sa"));
+        let sa = results.clone().only_from(Some(&sa()));
         assert!(sa.top.is_some());
         assert_eq!(sa.groups[0].items.len(), 1);
         assert_eq!((sa.counts.movies, sa.counts.all), (Some(2), Some(2)));
@@ -389,7 +410,7 @@ mod tests {
             ..SearchResults::default()
         };
         assert_eq!(results.clone().only_from(None).counts.all, Some(1));
-        let sa = results.clone().only_from(Some("sa"));
+        let sa = results.clone().only_from(Some(&sa()));
         assert_eq!((sa.counts.all, sa.groups[0].people.len()), (Some(0), 0));
     }
 
@@ -431,14 +452,14 @@ mod tests {
         episodes.hidden = 3;
         let results = SearchResults {
             groups: vec![
-                group(SearchKind::Shows, vec![hit(show("Severance"), Some("sa"))]),
+                group(SearchKind::Shows, vec![hit(show("Severance"), Some(SA))]),
                 episodes,
             ],
             ..SearchResults::default()
         };
-        assert_eq!(results.clone().only_from(Some("sa")).groups[1].hidden, 3);
+        assert_eq!(results.clone().only_from(Some(&sa())).groups[1].hidden, 3);
         assert_eq!(
-            results.clone().only_from(Some("sa")).counts.episodes,
+            results.clone().only_from(Some(&sa())).counts.episodes,
             Some(3)
         );
         assert_eq!(results.clone().only_from(None).groups[1].hidden, 0);

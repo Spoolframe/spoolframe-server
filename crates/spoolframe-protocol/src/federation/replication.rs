@@ -387,12 +387,14 @@ impl SyncPage {
     }
 }
 
-/// The libraries listed cut to [`MAX_SHARED_LIBRARIES`], their texts to
-/// [`MAX_ITEM_TEXT`]: what a server keeps of a listing.
+/// The libraries listed cut to [`MAX_SHARED_LIBRARIES`], their titles to
+/// [`MAX_ITEM_TEXT`]: what a server keeps of a listing. A library whose
+/// id is longer than that is left out: an id cut short would name
+/// another library, or none.
 pub fn libraries_within_bounds(mut libraries: Vec<SharedLibrary>) -> Vec<SharedLibrary> {
     libraries.truncate(MAX_SHARED_LIBRARIES);
+    libraries.retain(|library| library.id.chars().count() <= MAX_ITEM_TEXT);
     for library in &mut libraries {
-        cut(&mut library.id, MAX_ITEM_TEXT);
         cut(&mut library.title, MAX_ITEM_TEXT);
     }
     libraries

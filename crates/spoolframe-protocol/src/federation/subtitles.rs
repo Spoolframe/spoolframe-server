@@ -17,6 +17,7 @@
 //! as an assertion does: the user is the home server's local account, by
 //! its stable id.
 
+use crate::UserId;
 use serde::{Deserialize, Serialize};
 use spoolframe_types::SubtitlePreferences;
 
@@ -26,7 +27,7 @@ use spoolframe_types::SubtitlePreferences;
 pub struct SubtitleSearchAsk {
     /// The user's stable id on the home server, as an assertion names
     /// them.
-    pub user: String,
+    pub user: UserId,
     /// Their subtitle choices on the home server: what the results are
     /// ordered by.
     #[serde(default)]
@@ -42,7 +43,7 @@ pub struct SubtitleSearchAsk {
 /// `SubtitleDownloaded`, or `Failed`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubtitleDownloadAsk {
-    pub user: String,
+    pub user: UserId,
     pub item: String,
     pub result: String,
 }
@@ -52,7 +53,7 @@ pub struct SubtitleDownloadAsk {
 /// `Failed`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubtitleRemovalAsk {
-    pub user: String,
+    pub user: UserId,
     pub item: String,
-    pub download: String,
+    pub download: crate::SubtitleDownloadId,
 }

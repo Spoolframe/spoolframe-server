@@ -2,7 +2,9 @@
 //! the calendar date as the strings they are on the wire, so a foreign
 //! language holds the same text the protocol sends and parses nothing.
 
-use crate::{ArtworkId, CalendarDate, LibraryId, Marker, Markers, MediaId, PersonId};
+use crate::{
+    ArtworkId, CalendarDate, ExternalId, LibraryId, Marker, Markers, MediaId, PersonId, ServerId,
+};
 
 uniffi::custom_type!(MediaId, String, {
     lower: |id| id.to_string(),
@@ -17,6 +19,18 @@ uniffi::custom_type!(LibraryId, String, {
 uniffi::custom_type!(ArtworkId, String, {
     lower: |id| id.to_string(),
     try_lift: |text| Ok(text.parse()?),
+});
+
+// Its 16 base32 characters; text that is not one fails the lift.
+uniffi::custom_type!(ServerId, String, {
+    lower: |id| String::from(id),
+    try_lift: |text| Ok(ServerId::try_from(text)?),
+});
+
+// Any text: no scheme is refused.
+uniffi::custom_type!(ExternalId, String, {
+    lower: |id| id.into_string(),
+    try_lift: |text| Ok(ExternalId::from(text)),
 });
 
 uniffi::custom_type!(PersonId, String, {

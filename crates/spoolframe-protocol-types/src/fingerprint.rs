@@ -37,26 +37,6 @@ pub fn fingerprint(key: &[u8; 32]) -> String {
     out
 }
 
-/// Whether `s` is an `EndpointId` written as iroh prints it: 64 hex
-/// digits, either case. The one shape check every link, record and
-/// request that carries a server key makes.
-pub fn is_endpoint_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// The fingerprint of an `EndpointId` written as iroh prints it (64 hex
-/// digits); `None` if it is not one.
-pub fn of_hex(endpoint_id: &str) -> Option<String> {
-    if endpoint_id.len() != 64 {
-        return None;
-    }
-    let mut key = [0u8; 32];
-    for (i, byte) in key.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(endpoint_id.get(2 * i..2 * i + 2)?, 16).ok()?;
-    }
-    Some(fingerprint(&key))
-}
-
 /// A fingerprint as a person typed it, read back from another screen or
 /// aloud: in the form [`fingerprint`] writes it, or `None` if it is not
 /// one. Case, spaces and dashes do not matter, and the letters Crockford
@@ -112,21 +92,17 @@ mod tests {
     #[test]
     fn the_test_vectors_hold() {
         for (key, expected) in TEST_VECTORS {
-            assert_eq!(of_hex(key).as_deref(), Some(expected), "{key}");
+            let key: crate::EndpointKey = key.parse().unwrap();
+            assert_eq!(fingerprint(key.as_bytes()), expected, "{key}");
         }
     }
 
     #[test]
     fn only_crockford_letters_are_used() {
-        let code = of_hex(TEST_VECTORS[1].0).unwrap();
+        let key: crate::EndpointKey = TEST_VECTORS[1].0.parse().unwrap();
+        let code = key.fingerprint();
         assert_eq!(code.len(), 19);
         assert!(!code.contains(['I', 'L', 'O', 'U']));
-    }
-
-    #[test]
-    fn a_string_that_is_not_a_key_has_no_fingerprint() {
-        assert_eq!(of_hex("abc"), None);
-        assert_eq!(of_hex(&"zz".repeat(32)), None);
     }
 
     #[test]

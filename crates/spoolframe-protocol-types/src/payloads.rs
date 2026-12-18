@@ -9,7 +9,33 @@ use spoolframe_types::{Item, MediaId};
 /// the endpoint that logged in.
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct SessionId(pub String);
+pub struct SessionId(String);
+
+impl SessionId {
+    /// The token's text, to send or to keep. Named so that a read is
+    /// deliberate: no `Display` or `AsRef<str>` puts it in a log line.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// What a server keys the session by: blake3 of the token, hex. Only
+    /// the hash is stored.
+    pub fn hash(&self) -> String {
+        blake3::hash(self.0.as_bytes()).to_hex().to_string()
+    }
+}
+
+impl From<String> for SessionId {
+    fn from(token: String) -> Self {
+        Self(token)
+    }
+}
+
+impl From<&str> for SessionId {
+    fn from(token: &str) -> Self {
+        Self(token.to_owned())
+    }
+}
 
 impl fmt::Debug for SessionId {
     // A session is a credential (bound to one endpoint, but still): keep it

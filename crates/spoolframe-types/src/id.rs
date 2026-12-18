@@ -17,6 +17,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::ServerId;
 use crate::model::LibraryKind;
 
 /// Why a string is not a valid identifier.
@@ -28,9 +29,6 @@ pub enum IdError {
     UnknownKind(String),
     #[error("{0:?} has no key")]
     MissingKey(String),
-    /// A federated id's origin is empty or has a `:` in it.
-    #[error("{0:?} is not a server id to name an origin by")]
-    InvalidOrigin(String),
 }
 
 /// Which catalog an ID belongs to. Ordered only so ids go in sorted
@@ -70,18 +68,11 @@ impl Namespace {
     }
 }
 
-/// `origin` checked as a federated id's: not empty, and no `:` in it.
-fn origin(origin: &str) -> Result<&str, IdError> {
-    if origin.is_empty() || origin.contains(':') {
-        return Err(IdError::InvalidOrigin(origin.to_owned()));
-    }
-    Ok(origin)
-}
-
-/// A federated key's origin and the rest, if it is one.
-fn split_origin(key: &str) -> Option<(&str, &str)> {
-    key.split_once(':')
-        .filter(|(origin, rest)| !origin.is_empty() && !rest.is_empty())
+/// A federated key's origin and the rest, if it is one: an origin that
+/// is no server id names no paired server.
+fn split_origin(key: &str) -> Option<(ServerId, &str)> {
+    let (origin, rest) = key.split_once(':').filter(|(_, rest)| !rest.is_empty())?;
+    Some((ServerId::parse(origin).ok()?, rest))
 }
 
 impl FromStr for Namespace {
@@ -215,20 +206,18 @@ impl MediaId {
 
     /// `remote`, an item of the server whose server id is `origin`, as
     /// this server names it: `fed:<kind>:<origin>:<namespace>:<key>`.
-    pub fn federated(origin_id: &str, remote: &MediaId) -> Result<Self, IdError> {
-        let key = format!(
-            "{}:{}:{}",
-            origin(origin_id)?,
-            remote.namespace.as_str(),
-            remote.key
-        );
-        Self::new(Namespace::Federated, remote.kind, key)
+    pub fn federated(origin: &ServerId, remote: &MediaId) -> Self {
+        Self {
+            namespace: Namespace::Federated,
+            kind: remote.kind,
+            key: format!("{origin}:{}:{}", remote.namespace.as_str(), remote.key),
+        }
     }
 
     /// For a federated id: the origin's server id, and the id the origin
     /// knows the item by. `None` for any other id, or one that does not
     /// read as one.
-    pub fn remote(&self) -> Option<(&str, MediaId)> {
+    pub fn remote(&self) -> Option<(ServerId, MediaId)> {
         if self.namespace != Namespace::Federated {
             return None;
         }
@@ -242,7 +231,7 @@ impl MediaId {
 
     /// The server id of the paired server a federated id's item is on;
     /// `None` for this server's own, as [`MediaId::remote`] reads it.
-    pub fn origin(&self) -> Option<&str> {
+    pub fn origin(&self) -> Option<ServerId> {
         self.remote().map(|(origin, _)| origin)
     }
 }
@@ -256,6 +245,30 @@ impl fmt::Display for MediaId {
             self.kind.as_str(),
             self.key
         )
+    }
+}
+
+/// Ordered as its text is: no namespace or kind name is a prefix of
+/// another, so comparing the parts in turn orders the ids as their
+/// strings did, which sorted lists of them kept.
+impl Ord for MediaId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (
+            self.namespace.as_str(),
+            self.kind.as_str(),
+            self.key.as_str(),
+        )
+            .cmp(&(
+                other.namespace.as_str(),
+                other.kind.as_str(),
+                other.key.as_str(),
+            ))
+    }
+}
+
+impl PartialOrd for MediaId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -276,6 +289,9 @@ impl FromStr for MediaId {
 }
 
 /// Defines an ID made of a namespace and a key: `<namespace>:<key>`.
+/// Ordered by namespace, in [`Namespace`]'s
+/// order, then key, as it always was; [`MediaId`] alone is ordered as its
+/// text is, because it took the place of text in lists kept sorted.
 macro_rules! namespaced_id {
     ($(#[$doc:meta])* $name:ident) => {
         $(#[$doc])*
@@ -308,17 +324,17 @@ macro_rules! namespaced_id {
 
             /// `remote`, of the server whose server id is `origin`, as
             /// this server names it: `fed:<origin>:<remote>`.
-            pub fn federated(origin_id: &str, remote: &$name) -> Result<Self, IdError> {
-                Self::new(
-                    Namespace::Federated,
-                    format!("{}:{remote}", origin(origin_id)?),
-                )
+            pub fn federated(origin: &ServerId, remote: &$name) -> Self {
+                Self {
+                    namespace: Namespace::Federated,
+                    key: format!("{origin}:{remote}"),
+                }
             }
 
             /// For a federated id: the origin's server id, and the id the
             /// origin knows it by. `None` for any other id, or one that
             /// does not read as one.
-            pub fn remote(&self) -> Option<(&str, $name)> {
+            pub fn remote(&self) -> Option<(ServerId, $name)> {
                 if self.namespace != Namespace::Federated {
                     return None;
                 }
@@ -328,7 +344,7 @@ macro_rules! namespaced_id {
 
             /// The server id of the paired server a federated id is
             /// on; `None` for this server's own, as `remote` reads it.
-            pub fn origin(&self) -> Option<&str> {
+            pub fn origin(&self) -> Option<ServerId> {
                 self.remote().map(|(origin, _)| origin)
             }
         }
@@ -431,20 +447,27 @@ impl From<MediaId> for String {
 mod tests {
     use super::*;
 
+    fn origin() -> ServerId {
+        ServerId::parse(ORIGIN).unwrap()
+    }
+
     #[test]
     fn a_paired_servers_library_names_its_origin() {
         let own: LibraryId = "plex:1".parse().unwrap();
-        let fed = LibraryId::federated("sa", &own).unwrap();
-        assert_eq!(fed.to_string(), "fed:sa:plex:1");
-        assert_eq!(fed.origin(), Some("sa"));
+        let fed = LibraryId::federated(&origin(), &own);
+        assert_eq!(fed.to_string(), "fed:mzxw6ytbojtg633c:plex:1");
+        assert_eq!(fed.origin(), Some(origin()));
         assert_eq!(own.origin(), None);
     }
 
     #[test]
     fn a_paired_servers_item_names_its_origin_and_kind() {
         let own: MediaId = "plex:episode:7".parse().unwrap();
-        let fed = MediaId::federated("sa", &own).unwrap();
-        assert_eq!((fed.origin(), fed.kind()), (Some("sa"), MediaKind::Episode));
+        let fed = MediaId::federated(&origin(), &own);
+        assert_eq!(
+            (fed.origin(), fed.kind()),
+            (Some(origin()), MediaKind::Episode)
+        );
         assert_eq!(own.origin(), None);
     }
 
@@ -458,6 +481,31 @@ mod tests {
     fn a_media_id_survives_a_round_trip_through_its_string() {
         let id: MediaId = "plex:episode:98321".parse().unwrap();
         assert_eq!(id.to_string().parse::<MediaId>().unwrap(), id);
+    }
+
+    /// Ids sort as their text does, which the lists of them kept as
+    /// strings sorted by.
+    #[test]
+    fn media_ids_sort_as_their_text() {
+        let texts = [
+            "plex:movie:12",
+            "plex:movie:1",
+            "fed:movie:mzxw6ytbojtg633c:plex:1",
+            "plex:episode:9",
+            "plex:movie:1:2",
+            "plex:movie:1-2",
+            "plex:show:3",
+            "plex:season:3",
+            "fed:album:mzxw6ytbojtg633c:plex:1",
+        ];
+        let mut ids: Vec<MediaId> = texts.iter().map(|t| t.parse().unwrap()).collect();
+        ids.sort();
+        let mut sorted = texts.to_vec();
+        sorted.sort_unstable();
+        assert_eq!(
+            ids.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            sorted
+        );
     }
 
     #[test]
@@ -544,31 +592,74 @@ mod tests {
     #[test]
     fn a_federated_id_round_trips_and_names_its_origin() {
         let remote: MediaId = "plex:episode:cabin:12".parse().unwrap();
-        let id = MediaId::federated(ORIGIN, &remote).unwrap();
+        let id = MediaId::federated(&origin(), &remote);
         assert_eq!(id.to_string(), "fed:episode:mzxw6ytbojtg633c:plex:cabin:12");
         assert_eq!(id.namespace(), Namespace::Federated);
         assert_eq!(id.kind(), MediaKind::Episode);
         let read: MediaId = id.to_string().parse().unwrap();
         assert_eq!(read, id);
-        assert_eq!(read.remote(), Some((ORIGIN, remote)));
+        assert_eq!(read.remote(), Some((origin(), remote)));
         assert_eq!(
             serde_json::from_str::<MediaId>(&serde_json::to_string(&id).unwrap()).unwrap(),
             id
         );
 
-        let library = LibraryId::federated(ORIGIN, &"plex:2".parse().unwrap()).unwrap();
+        let library = LibraryId::federated(&origin(), &"plex:2".parse().unwrap());
         assert_eq!(library.to_string(), "fed:mzxw6ytbojtg633c:plex:2");
         assert_eq!(
             library.to_string().parse::<LibraryId>().unwrap().remote(),
-            Some((ORIGIN, "plex:2".parse().unwrap()))
+            Some((origin(), "plex:2".parse().unwrap()))
         );
         let art: ArtworkId = "plex:/library/metadata/1/thumb/2".parse().unwrap();
-        let ours = ArtworkId::federated(ORIGIN, &art).unwrap();
+        let ours = ArtworkId::federated(&origin(), &art);
         assert_eq!(
             ours.to_string(),
             "fed:mzxw6ytbojtg633c:plex:/library/metadata/1/thumb/2"
         );
-        assert_eq!(ours.remote(), Some((ORIGIN, art)));
+        assert_eq!(ours.remote(), Some((origin(), art)));
+    }
+
+    /// The origin is a [`ServerId`] now, and the text is what it was: each
+    /// federated id written as the text the `&str` origin wrote, and that
+    /// text read back to the same origin and remote id.
+    #[test]
+    fn a_federated_id_s_text_is_what_it_was() {
+        for (remote, text) in [
+            ("plex:movie:12345", "fed:movie:mzxw6ytbojtg633c:plex:12345"),
+            ("plex:show:7", "fed:show:mzxw6ytbojtg633c:plex:7"),
+            ("plex:season:8", "fed:season:mzxw6ytbojtg633c:plex:8"),
+            ("plex:episode:a:b", "fed:episode:mzxw6ytbojtg633c:plex:a:b"),
+            ("plex:artist:1", "fed:artist:mzxw6ytbojtg633c:plex:1"),
+            ("plex:album:2", "fed:album:mzxw6ytbojtg633c:plex:2"),
+            ("plex:track:3", "fed:track:mzxw6ytbojtg633c:plex:3"),
+        ] {
+            let remote: MediaId = remote.parse().unwrap();
+            let id = MediaId::federated(&origin(), &remote);
+            assert_eq!(id.to_string(), text);
+            assert_eq!(serde_json::to_string(&id).unwrap(), format!("{text:?}"));
+            let read: MediaId = text.parse().unwrap();
+            assert_eq!(read, id);
+            assert_eq!(read.remote(), Some((origin(), remote)));
+        }
+        for (remote, text) in [
+            ("plex:2", "fed:mzxw6ytbojtg633c:plex:2"),
+            ("meta:movies", "fed:mzxw6ytbojtg633c:meta:movies"),
+        ] {
+            let remote: LibraryId = remote.parse().unwrap();
+            let id = LibraryId::federated(&origin(), &remote);
+            assert_eq!(id.to_string(), text);
+            assert_eq!(
+                text.parse::<LibraryId>().unwrap().remote(),
+                Some((origin(), remote))
+            );
+        }
+        let art: ArtworkId = "image:playlist/0f3a".parse().unwrap();
+        let text = "fed:mzxw6ytbojtg633c:image:playlist/0f3a";
+        assert_eq!(ArtworkId::federated(&origin(), &art).to_string(), text);
+        assert_eq!(
+            text.parse::<ArtworkId>().unwrap().remote(),
+            Some((origin(), art))
+        );
     }
 
     /// The namespaces there were read and print as they did, and are not
@@ -591,19 +682,18 @@ mod tests {
         }
     }
 
+    /// A federated id reads as one only with a server id for its origin
+    /// and an id the origin reads: anything else is read, as text, but
+    /// names no paired server's item.
     #[test]
-    fn a_federated_id_needs_an_origin_and_an_id_the_origin_reads() {
-        let remote: MediaId = "plex:movie:1".parse().unwrap();
-        assert_eq!(
-            MediaId::federated("", &remote),
-            Err(IdError::InvalidOrigin(String::new()))
-        );
-        assert!(MediaId::federated("a:b", &remote).is_err());
-        // Read, but not as anything an origin has.
+    fn a_federated_id_needs_a_server_id_and_an_id_the_origin_reads() {
         for text in [
             "fed:movie:mzxw",
             "fed:movie:mzxw:nope:1",
             "fed:movie::plex:1",
+            "fed:movie:mzxw6ytbojtg633c:nope:1",
+            "fed:movie:sa:plex:1",
+            "fed:movie:MZXW6YTBOJTG633C:plex:1",
         ] {
             let id: MediaId = text.parse().unwrap();
             assert_eq!(id.remote(), None, "{text}");
@@ -632,7 +722,12 @@ mod tests {
     /// no meta library.
     #[test]
     fn only_the_three_meta_ids_name_a_kind() {
-        for text in ["plex:2", "plex:cabin:3", "meta:anime", "fed:mzxw:plex:2"] {
+        for text in [
+            "plex:2",
+            "plex:cabin:3",
+            "meta:anime",
+            "fed:mzxw6ytbojtg633c:plex:2",
+        ] {
             let id: LibraryId = text.parse().unwrap();
             assert_eq!(id.meta_kind(), None, "{text}");
         }

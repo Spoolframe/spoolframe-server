@@ -10,6 +10,8 @@
 use serde::{Deserialize, Serialize};
 use spoolframe_types::{ArtworkId, MediaId, MediaKind};
 
+use crate::{PlaylistId, UserId};
+
 /// One place in a playlist. Never reused, in any playlist.
 pub type EntryId = u64;
 
@@ -157,7 +159,7 @@ pub enum Visibility {
 pub struct PlaylistShare {
     /// As `WhoAmI` gives it: `local:<uuid>`, or `portable:` and 64 hex
     /// digits.
-    pub user_id: String,
+    pub user_id: UserId,
     /// They may add, remove and move its entries; never rename it, change
     /// its kinds or sharing, or delete it.
     pub can_edit: bool,
@@ -173,7 +175,7 @@ pub struct PlaylistShare {
 
 impl PlaylistShare {
     /// A share with `user_id`, as a request names it: no name, no kind.
-    pub fn new(user_id: impl Into<String>, can_edit: bool) -> Self {
+    pub fn new(user_id: impl Into<UserId>, can_edit: bool) -> Self {
         Self {
             user_id: user_id.into(),
             can_edit,
@@ -204,7 +206,7 @@ pub enum UserKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShareCandidate {
     /// As [`PlaylistShare::user_id`] takes it.
-    pub user_id: String,
+    pub user_id: UserId,
     /// What they are shown as: an account's display name, else its
     /// username; a portable user's name, else their fingerprint.
     pub display_name: String,
@@ -282,7 +284,7 @@ pub enum Liked {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct PlaylistSummary {
-    pub id: String,
+    pub id: PlaylistId,
     pub name: String,
     pub kinds: Kinds,
     pub owner_kind: PlaylistOwnerKind,
@@ -380,7 +382,7 @@ impl PlaylistSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct PlaylistRef {
-    pub id: String,
+    pub id: PlaylistId,
     pub name: String,
     pub owner_kind: PlaylistOwnerKind,
     /// As [`PlaylistSummary::builtin`]. All is never listed here: it
@@ -520,7 +522,7 @@ pub struct PlexImported {
     pub name: String,
     /// The playlist made; `None` on a dry run.
     #[serde(deserialize_with = "spoolframe_types::required::option")]
-    pub playlist_id: Option<String>,
+    pub playlist_id: Option<PlaylistId>,
     /// How many entries it has.
     pub entries: u32,
 }
@@ -541,7 +543,7 @@ pub struct PlexUnmapped {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct PinNote {
-    pub playlist_id: String,
+    pub playlist_id: PlaylistId,
     /// Its name when it left.
     pub name: String,
     pub reason: PinNoteReason,

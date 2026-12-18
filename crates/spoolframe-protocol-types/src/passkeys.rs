@@ -36,6 +36,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::CredentialId;
 use crate::server_id::{APP_RP_DOMAIN, ServerId};
 
 /// The relying party shared by all servers, with no server id. A passkey
@@ -63,10 +64,10 @@ const CHALLENGE_TAG: &[u8] = b"spoolframe/app-passkey-challenge/1";
 /// whose endpoint id is `server`, from the `nonce` it sent: SHA-256 of
 /// `CHALLENGE_TAG`, the 32 bytes of the id, then the nonce. The tag and
 /// the id are of fixed length, so nothing else hashes the same.
-pub fn app_passkey_challenge(server: &[u8; 32], nonce: &[u8]) -> Vec<u8> {
+pub fn app_passkey_challenge(server: &crate::EndpointKey, nonce: &[u8]) -> Vec<u8> {
     Sha256::new()
         .chain_update(CHALLENGE_TAG)
-        .chain_update(server)
+        .chain_update(server.as_bytes())
         .chain_update(nonce)
         .finalize()
         .to_vec()
@@ -96,7 +97,7 @@ impl PasskeyRegistrationBegun {
     /// What the platform makes the passkey with, for the server whose
     /// endpoint id is `server`, the one the client dialled, and whose
     /// server id is `server_id`, the one it pinned with it.
-    pub fn for_server(self, server: &[u8; 32], server_id: &ServerId) -> PasskeyCreation {
+    pub fn for_server(self, server: &crate::EndpointKey, server_id: &ServerId) -> PasskeyCreation {
         PasskeyCreation {
             rp_id: server_id.rp_id(),
             origin: server_id.origin(),
@@ -128,7 +129,7 @@ impl PasskeySignInBegun {
     /// What the platform signs, for the server whose endpoint id is
     /// `server`, the one the client dialled, and whose server id is
     /// `server_id`, the one it pinned with it.
-    pub fn for_server(self, server: &[u8; 32], server_id: &ServerId) -> PasskeyRequest {
+    pub fn for_server(self, server: &crate::EndpointKey, server_id: &ServerId) -> PasskeyRequest {
         PasskeyRequest {
             rp_id: server_id.rp_id(),
             origin: server_id.origin(),
@@ -247,7 +248,7 @@ pub struct PasskeyInfo {
     /// Its credential id, base64url with no padding, as the web UI names
     /// it: what `RenamePasskey` and `RemovePasskey` take. For an app
     /// passkey, that of the `credential_id` bytes the platform gave.
-    pub id: String,
+    pub id: CredentialId,
     /// What its user called it; an app passkey's is the device's (the web
     /// UI shows it as "Spoolframe app · \<name\>").
     pub name: String,
@@ -391,8 +392,8 @@ mod tests {
     #[test]
     fn the_challenge_differs_for_another_server_with_the_same_nonce() {
         assert_ne!(
-            app_passkey_challenge(&[1; 32], &NONCE),
-            app_passkey_challenge(&[2; 32], &NONCE)
+            app_passkey_challenge(&crate::EndpointKey::from_bytes([1; 32]), &NONCE),
+            app_passkey_challenge(&crate::EndpointKey::from_bytes([2; 32]), &NONCE)
         );
     }
 
@@ -402,7 +403,7 @@ mod tests {
         bytes.extend([1; 32]);
         bytes.extend(NONCE);
         assert_eq!(
-            app_passkey_challenge(&[1; 32], &NONCE),
+            app_passkey_challenge(&crate::EndpointKey::from_bytes([1; 32]), &NONCE),
             Sha256::digest(&bytes).to_vec()
         );
     }
@@ -418,11 +419,11 @@ mod tests {
             allow_credential_ids: vec![vec![4]],
         };
         assert_eq!(
-            begun.for_server(&[1; 32], &server_id()),
+            begun.for_server(&crate::EndpointKey::from_bytes([1; 32]), &server_id()),
             PasskeyRequest {
                 rp_id: "mzxw6ytbojtg633c.spoolframe.app".into(),
                 origin: "https://mzxw6ytbojtg633c.spoolframe.app".into(),
-                challenge: app_passkey_challenge(&[1; 32], &NONCE),
+                challenge: app_passkey_challenge(&crate::EndpointKey::from_bytes([1; 32]), &NONCE),
                 allow_credential_ids: vec![vec![4]],
             }
         );
@@ -437,7 +438,7 @@ mod tests {
             display_name: "Alice".into(),
             exclude_credential_ids: Vec::new(),
         };
-        let creation = begun.for_server(&[1; 32], &server_id());
+        let creation = begun.for_server(&crate::EndpointKey::from_bytes([1; 32]), &server_id());
         assert_eq!(
             (creation.rp_id.as_str(), creation.origin.as_str()),
             (
@@ -445,7 +446,10 @@ mod tests {
                 "https://mzxw6ytbojtg633c.spoolframe.app"
             )
         );
-        assert_eq!(creation.challenge, app_passkey_challenge(&[1; 32], &NONCE));
+        assert_eq!(
+            creation.challenge,
+            app_passkey_challenge(&crate::EndpointKey::from_bytes([1; 32]), &NONCE)
+        );
     }
 
     #[test]

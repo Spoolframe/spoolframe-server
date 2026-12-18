@@ -27,19 +27,47 @@ use serde::{Deserialize, Serialize};
 use spoolframe_types::MediaId;
 
 use super::TokenScope;
-use crate::SessionId;
+use crate::{DownloadId, EndpointKey, ServerId, SessionId};
 
-/// `RedeemPlayToken`: a play token, redeemed on the server that minted it.
+/// A play or download token a paired server minted (`TokenGranted`), as
+/// it is redeemed (`RedeemPlayToken`, `RedeemDownloadToken`). A credential
+/// until it is used: no `Display`, and its `Debug` keeps it out of logs.
+/// On the wire, the text it is.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RedeemPlayToken {
-    pub token: String,
+#[serde(transparent)]
+pub struct FederationToken(String);
+
+impl FederationToken {
+    /// The token's text, to send or to hash. Named so that a read is
+    /// deliberate.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
 }
 
-impl fmt::Debug for RedeemPlayToken {
-    // The token opens an item until it is used: keep it out of logs.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("RedeemPlayToken { token: <redacted> }")
+impl From<String> for FederationToken {
+    fn from(token: String) -> Self {
+        Self(token)
     }
+}
+
+impl From<&str> for FederationToken {
+    fn from(token: &str) -> Self {
+        Self(token.to_owned())
+    }
+}
+
+impl fmt::Debug for FederationToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FederationToken(<redacted>)")
+    }
+}
+
+/// `RedeemPlayToken`: a play token, redeemed on the server that minted it.
+/// The token's `Debug` keeps it out of logs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedeemPlayToken {
+    pub token: FederationToken,
 }
 
 /// What a redeemed play token opened (`Reply::PlayTokenRedeemed`). The
@@ -60,11 +88,11 @@ pub struct PlayTokenRedeemed {
 /// from the pairing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteHints {
-    /// The item's server's [`crate::ServerId`].
-    pub server_id: String,
-    /// The item's server's endpoint id, hex: the key the device pins for
-    /// the dial.
-    pub endpoint_id: String,
+    /// The item's server's id.
+    pub server_id: ServerId,
+    /// The item's server's endpoint id: the key the device pins for the
+    /// dial.
+    pub endpoint_id: EndpointKey,
     /// `ip:port` addresses the item's server was paired at.
     #[serde(default)]
     pub addrs: Vec<String>,
@@ -80,32 +108,119 @@ pub struct RemoteHints {
 /// The item's server's token for the device (`RemoteGrant`): redeem it on
 /// that server's `client/1` (`RedeemPlayToken`) from the device that
 /// asked.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The token's `Debug` keeps it out of logs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteGranted {
-    pub token: String,
+    pub token: FederationToken,
     /// The item, by the item's server's own id: what to name in
     /// `StartPlayback` on that server.
     pub item: MediaId,
-    /// The item's server's endpoint id, hex.
-    pub endpoint_id: String,
+    /// The item's server's endpoint id.
+    pub endpoint_id: EndpointKey,
     /// When the token stops working, Unix seconds: minutes from now.
     pub expires_at: i64,
     /// For a download token (`RemoteGrant` with a `download`): the
     /// download's id on the item's server, what the device reads there
     /// (`ResourceRequest::Download`) with the session the token opens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub download: Option<String>,
+    pub download: Option<DownloadId>,
 }
 
-impl fmt::Debug for RemoteGranted {
-    // The token opens an item until it is used: keep it out of logs.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RemoteGranted")
-            .field("token", &"<redacted>")
-            .field("item", &self.item)
-            .field("endpoint_id", &self.endpoint_id)
-            .field("expires_at", &self.expires_at)
-            .field("download", &self.download)
-            .finish()
+#[cfg(test)]
+mod tests {
+    use serde::{Deserialize, Serialize};
+
+    use super::FederationToken;
+    use crate::codec::{decode, encode};
+
+    /// The wire is unchanged: a field typed `FederationToken` encodes as
+    /// the `String` it replaces, and each decodes the other's bytes.
+    #[test]
+    fn a_token_encodes_as_the_string_did() {
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct Old {
+            token: String,
+        }
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct New {
+            token: FederationToken,
+        }
+        let old = Old {
+            token: "s3cr3t".into(),
+        };
+        let new = New {
+            token: FederationToken::from("s3cr3t".to_owned()),
+        };
+        assert_eq!(encode(&new).unwrap(), encode(&old).unwrap());
+        assert_eq!(decode::<New>(&encode(&old).unwrap()).unwrap(), new);
+        assert_eq!(decode::<Old>(&encode(&new).unwrap()).unwrap(), old);
+    }
+
+    /// `RemoteHints` and `RemoteGranted` with their ids typed are on the
+    /// wire what they were with the ids as text.
+    #[test]
+    fn hints_and_grants_encode_as_the_strings_did() {
+        use super::{RemoteGranted, RemoteHints};
+        use crate::codec::same_wire;
+
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct OldHints {
+            server_id: String,
+            endpoint_id: String,
+            #[serde(default)]
+            addrs: Vec<String>,
+            #[serde(default)]
+            relays: Vec<String>,
+            online: bool,
+        }
+        same_wire(
+            &OldHints {
+                server_id: "mzxw6ytbojtg633c".into(),
+                endpoint_id: "ab".repeat(32),
+                addrs: vec!["203.0.113.7:7420".into()],
+                relays: vec!["https://relay.example.org/".into()],
+                online: true,
+            },
+            &RemoteHints {
+                server_id: "mzxw6ytbojtg633c".parse().unwrap(),
+                endpoint_id: "ab".repeat(32).parse().unwrap(),
+                addrs: vec!["203.0.113.7:7420".into()],
+                relays: vec!["https://relay.example.org/".into()],
+                online: true,
+            },
+        );
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct OldGranted {
+            token: String,
+            item: spoolframe_types::MediaId,
+            endpoint_id: String,
+            expires_at: i64,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            download: Option<String>,
+        }
+        for download in [None, Some("cd".repeat(16))] {
+            same_wire(
+                &OldGranted {
+                    token: "f00d".repeat(16),
+                    item: "plex:movie:1".parse().unwrap(),
+                    endpoint_id: "ab".repeat(32),
+                    expires_at: 1_791_000_300,
+                    download: download.clone(),
+                },
+                &RemoteGranted {
+                    token: "f00d".repeat(16).into(),
+                    item: "plex:movie:1".parse().unwrap(),
+                    endpoint_id: "ab".repeat(32).parse().unwrap(),
+                    expires_at: 1_791_000_300,
+                    download: download.map(Into::into),
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn its_debug_does_not_show_it() {
+        let token = FederationToken::from("s3cr3t".to_owned());
+        assert!(!format!("{token:?}").contains("s3cr3t"));
     }
 }

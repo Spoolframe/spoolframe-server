@@ -39,6 +39,8 @@ use crate::portable::{
 };
 use crate::previews::Previews;
 use crate::search::{SearchRequest, SearchResults};
+use crate::{CredentialId, DiagnosticsId, DownloadId, InviteId, PlaylistId, UserId};
+use crate::{EndpointKey, ServerId};
 
 /// The protocol revision inside the `spoolframe/client/1` ALPN. Raised
 /// for coordinated development releases, including breaking wire changes.
@@ -125,7 +127,7 @@ pub enum Request {
     /// The server never resumes a profile by itself: auto-login is the
     /// client resuming the profile marked `auto_login` at start.
     ResumeProfile {
-        user_id: String,
+        user_id: UserId,
     },
     /// Make an account with an invite's code and sign in to it:
     /// `LoggedIn`, a session bound to this device as `LoginPassword`
@@ -458,7 +460,7 @@ pub enum Request {
     /// not 1 to 64 characters (trimmed) is `InvalidInput`; an `id` that is
     /// not one of the session user's passkeys `NotFound`.
     RenamePasskey {
-        id: String,
+        id: CredentialId,
         name: String,
     },
     /// Remove one of them: `Done`. Needs a session signed in within the
@@ -466,7 +468,7 @@ pub enum Request {
     /// sign in is `LastSignInMethod`; an `id` that is not one of their
     /// passkeys `NotFound`.
     RemovePasskey {
-        id: String,
+        id: CredentialId,
     },
     /// Confirm it is the session user, with their account password, so
     /// that a session signed in long ago may make a change that needs a
@@ -848,7 +850,7 @@ pub enum Request {
     /// `CreateInvite`. One that is not live (revoked, expired, used up, or
     /// none) is `NotFound`.
     RevokeInvite {
-        id: String,
+        id: InviteId,
     },
 
     /// Experimental (`http-playback`; see [`crate::experimental`]):
@@ -951,7 +953,7 @@ pub enum Request {
     RemoteGrant {
         id: MediaId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        download: Option<String>,
+        download: Option<crate::DownloadId>,
     },
 
     /// Experimental (`federation`): play the title `title` (any
@@ -997,7 +999,7 @@ pub enum Request {
     /// listed nor counted; an item whose file cannot be read now is
     /// listed as unavailable. One they do not see is `NotFound`.
     GetPlaylist {
-        id: String,
+        id: PlaylistId,
         offset: u32,
         limit: u32,
     },
@@ -1017,7 +1019,7 @@ pub enum Request {
     /// Whoever no longer sees it is sent `PlaylistGone`, and loses its pin
     /// with a note.
     UpdatePlaylist {
-        id: String,
+        id: PlaylistId,
         #[serde(deserialize_with = "spoolframe_types::required::option")]
         name: Option<String>,
         #[serde(deserialize_with = "spoolframe_types::required::option")]
@@ -1033,26 +1035,26 @@ pub enum Request {
     /// item of a kind the playlist does not take is `KindNotAllowed`. A
     /// read-only share gets `PlaylistReadOnly`.
     EditPlaylist {
-        id: String,
+        id: PlaylistId,
         revision: u64,
         edits: Vec<PlaylistEdit>,
     },
     /// Delete a playlist: `Done`. Its owner's, or any admin's for a
     /// server-wide one. Whoever had it pinned gets a note.
     DeletePlaylist {
-        id: String,
+        id: PlaylistId,
     },
     /// Pin a playlist the session user sees to their Pinned at `position`
     /// (0 first; past the end, last), or move it there: `Done`. Every
     /// device of theirs is sent `PinsChanged`.
     PinPlaylist {
-        id: String,
+        id: PlaylistId,
         position: u32,
     },
     /// Take a playlist out of their Pinned: `Done`, also when it was not
     /// there.
     UnpinPlaylist {
-        id: String,
+        id: PlaylistId,
     },
     /// Start or go on playing a playlist: `PlaylistItem`, the entry to
     /// play, or `PlaylistFinished` when nothing is left to play. With
@@ -1064,7 +1066,7 @@ pub enum Request {
     /// are passed. The client plays the item itself (`StartPlayback`),
     /// skipping its credits, and records progress as any playback does.
     PlayPlaylist {
-        id: String,
+        id: PlaylistId,
         #[serde(deserialize_with = "spoolframe_types::required::option")]
         from: Option<crate::playlists::EntryId>,
         shuffle: bool,
@@ -1076,7 +1078,7 @@ pub enum Request {
     /// which clears the place so the next `PlayPlaylist` starts at the
     /// top. The server keeps the place.
     NextInPlaylist {
-        id: String,
+        id: PlaylistId,
         after: crate::playlists::EntryId,
     },
     /// What plays next, without playing it (`spoolframe:playlist-upcoming`):
@@ -1089,7 +1091,7 @@ pub enum Request {
     /// playlist. Only from a client that listed the feature; from any
     /// other, `Unsupported`.
     UpcomingInPlaylist {
-        id: String,
+        id: PlaylistId,
         limit: u32,
     },
     /// Keep how the session user plays a playlist, playing nothing
@@ -1099,7 +1101,7 @@ pub enum Request {
     /// place. Whoever sees the playlist. Only from a client that listed
     /// the feature; from any other, `Unsupported`.
     SetPlaylistSettings {
-        id: String,
+        id: PlaylistId,
         shuffle: bool,
         repeat: crate::playlists::Repeat,
         skip_watched: bool,
@@ -1144,7 +1146,7 @@ pub enum Request {
     /// that listed `spoolframe:playlist-sharing`; from any other,
     /// `Unsupported`.
     ListShareCandidates {
-        id: String,
+        id: PlaylistId,
         query: String,
         offset: u32,
         limit: u32,
@@ -1170,7 +1172,7 @@ pub enum Request {
     /// that listed `spoolframe:playlist-art`; from any other,
     /// `Unsupported`.
     RemovePlaylistArt {
-        id: String,
+        id: PlaylistId,
     },
     /// Sync item `id`'s subtitle `track` (its place in `Tracks`'
     /// `subtitles`) to the file, in the background: an external
@@ -1245,7 +1247,7 @@ pub enum Request {
     /// anyone else. `Done`; a download already removed is `Done` too.
     RemoveSubtitleDownload {
         id: MediaId,
-        download: String,
+        download: crate::SubtitleDownloadId,
     },
 
     /// What the device may download of film or episode `id`
@@ -1289,14 +1291,14 @@ pub enum Request {
     /// theirs, cancelled, or no longer kept), so one such id never fails
     /// the rest; at most [`crate::downloads::MAX_ASKED`] ids.
     DownloadStatus {
-        ids: Vec<String>,
+        ids: Vec<DownloadId>,
     },
     /// Cancel download `id`, as the device also does once it has
     /// the file whole and its SHA-256 checked: `Done`. Its file goes once
     /// no download names it and no one reads it; one being made stops. An
     /// id that is not the session user's, or was cancelled, is `NotFound`.
     CancelDownload {
-        id: String,
+        id: DownloadId,
     },
     /// Where the device got to in films and episodes while it had no
     /// server (`spoolframe:downloads`): `OfflineWatchSynced`, an
@@ -1494,7 +1496,7 @@ pub enum NextMode {
 /// Outside semver: behind `unstable-request-kind`, it gains a variant in
 /// any release that adds a request, a patch release included. Never sent:
 /// it has no serde form.
-#[cfg(feature = "unstable-request-kind")]
+#[cfg(any(test, feature = "unstable-request-kind"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RequestKind {
     Hello,
@@ -1645,7 +1647,7 @@ pub enum RequestKind {
     Unknown,
 }
 
-#[cfg(feature = "unstable-request-kind")]
+#[cfg(any(test, feature = "unstable-request-kind"))]
 impl Request {
     /// Which request it is ([`RequestKind`]).
     pub const fn kind(&self) -> RequestKind {
@@ -2733,8 +2735,8 @@ pub enum Reply {
         /// This server's endpoint id, as the tie message names it. A
         /// client signs with the id it dialled, never this one: the field
         /// says which server meant to ask.
-        #[serde(with = "serde_bytes")]
-        server: [u8; 32],
+        #[serde(with = "crate::endpoint_key::bytes")]
+        server: EndpointKey,
         expires_in_secs: u64,
     },
     /// What a portable user's device signs to sign in
@@ -2837,7 +2839,7 @@ pub enum Reply {
     /// A report kept (`SendDiagnostics`): its id, which the admin's pages
     /// show beside it.
     DiagnosticsSent {
-        id: String,
+        id: DiagnosticsId,
     },
     /// Downloads, in the order asked (`DownloadStatus`): each the user
     /// has, and the ids asked for that they have not. A device treats a
@@ -2846,7 +2848,7 @@ pub enum Reply {
         downloads: Vec<crate::downloads::DownloadInfo>,
         /// Left out when empty.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        gone: Vec<String>,
+        gone: Vec<DownloadId>,
     },
     /// What became of each offline entry, in order (`SyncOfflineWatch`).
     OfflineWatchSynced {
@@ -2961,7 +2963,7 @@ pub struct UserSummary {
     /// Opaque; stable for the user on this server (today `local:<uuid>`).
     /// A server that served `local:<number>` ids changes them once: a
     /// client that kept an id reads it again from `WhoAmI`.
-    pub user_id: String,
+    pub user_id: UserId,
     pub username: String,
     /// What to show; the username when the user has no display name.
     pub display_name: String,
@@ -2984,7 +2986,11 @@ impl UserSummary {
     /// The portable identity a guest's session is (`portable:<hex>`);
     /// `None` for an account of this server's own.
     pub fn portable_id(&self) -> Option<crate::portable::PortableUserId> {
-        self.user_id.strip_prefix("portable:")?.parse().ok()
+        self.user_id
+            .as_str()
+            .strip_prefix("portable:")?
+            .parse()
+            .ok()
     }
 
     /// The session is a portable identity's, a guest's, rather than an
@@ -3036,7 +3042,7 @@ pub struct PinState {
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct TrustedProfile {
     /// What `ResumeProfile` takes: `UserSummary::user_id`.
-    pub user_id: String,
+    pub user_id: UserId,
     /// To match the profile with one the device keeps by username.
     pub username: String,
     /// What to show; the username when the user has no display name.
@@ -3059,8 +3065,8 @@ pub struct TrustedProfile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct DeviceInfo {
-    /// Hex `EndpointId`: what `SetPinRequired { device }` takes.
-    pub endpoint_id: String,
+    /// The device's key: what `SetPinRequired { device }` takes, as text.
+    pub endpoint_id: crate::EndpointKey,
     /// What the device calls itself.
     #[serde(deserialize_with = "spoolframe_types::required::option")]
     pub name: Option<String>,
@@ -3143,12 +3149,11 @@ pub struct SessionInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerInfo {
     pub name: String,
-    /// Hex, as `spoolframe-server id` prints it.
-    pub endpoint_id: String,
-    /// The server's id ([`crate::ServerId`]): made once, kept when its key
-    /// is replaced. A client pins it beside `endpoint_id`, the first time
-    /// it sees it.
-    pub server_id: String,
+    /// As `spoolframe-server id` prints it.
+    pub endpoint_id: EndpointKey,
+    /// The server's id: made once, kept when its key is replaced. A
+    /// client pins it beside `endpoint_id`, the first time it sees it.
+    pub server_id: ServerId,
     pub protocol_version: u32,
     pub server_version: String,
     pub auth_methods: Vec<AuthMethod>,
@@ -3475,10 +3480,10 @@ pub enum Event {
     /// A playlist the user sees was made or changed: its entries,
     /// name, kinds or sharing. Read it again if it is shown. Only to a
     /// client that listed `spoolframe:playlists`.
-    PlaylistChanged { id: String, revision: u64 },
+    PlaylistChanged { id: PlaylistId, revision: u64 },
     /// A playlist the user saw is gone to them: deleted, or no longer
     /// shared with them. Close it if it is shown.
-    PlaylistGone { id: String },
+    PlaylistGone { id: PlaylistId },
     /// The user's Pinned, or its notes, changed on another device or by
     /// another user's change: `ListPlaylists` again.
     PinsChanged,
@@ -3503,7 +3508,7 @@ pub enum Event {
     /// `failed`. Only to the connections of the user whose it is, that
     /// listed `spoolframe:downloads`.
     DownloadChanged {
-        id: String,
+        id: DownloadId,
         state: crate::downloads::DownloadState,
     },
     /// Experimental (`federation`): the libraries changed: a paired
@@ -3530,7 +3535,7 @@ pub enum Event {
     /// and offer to sign in again only if the user is not deleted. Only to
     /// that user's connections, and sent only to a connection where the
     /// `spoolframe:october-2026` feature is on (both sides named it).
-    ProfileRemoved { user: String },
+    ProfileRemoved { user: UserId },
     /// Local user `user`'s PIN changed: set, changed or removed, by them on
     /// another device or by an admin. `required` is whether they have a PIN
     /// now. A device that has their profile unlocked locks it again where
@@ -3538,7 +3543,7 @@ pub enum Event {
     /// forgets it. Only to that user's connections, not the one that made
     /// the change, and sent only to a connection where the
     /// `spoolframe:october-2026` feature is on (both sides named it).
-    PinChanged { user: String, required: bool },
+    PinChanged { user: UserId, required: bool },
     /// The user's watch state of `items` changed on another connection:
     /// marked watched or unwatched (a season's or a show's id marks its
     /// episodes), hidden from or put back in Continue watching, synced

@@ -250,6 +250,21 @@ pub(crate) fn round_trip<T: Serialize + DeserializeOwned + PartialEq + std::fmt:
     assert_eq!(decode::<T>(&bytes).unwrap(), value);
 }
 
+/// `new`, a message with typed ids, is on the wire what `old`, a copy of
+/// it from before with `String` ids, was: the same bytes, and each
+/// decodes the other's.
+#[cfg(test)]
+pub(crate) fn same_wire<Old, New>(old: &Old, new: &New)
+where
+    Old: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
+    New: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
+{
+    let (old_bytes, new_bytes) = (encode(old).unwrap(), encode(new).unwrap());
+    assert_eq!(new_bytes, old_bytes);
+    assert_eq!(&decode::<New>(&old_bytes).unwrap(), new);
+    assert_eq!(&decode::<Old>(&new_bytes).unwrap(), old);
+}
+
 /// A decode error keeps ciborium's as its source, and says what it was.
 #[test]
 fn a_decode_error_keeps_its_cause() {

@@ -9,7 +9,25 @@ use serde::{Deserialize, Serialize};
 /// session and endpoint that started it. Opaque to the client.
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct PlaybackHandle(pub String);
+pub struct PlaybackHandle(String);
+
+impl PlaybackHandle {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for PlaybackHandle {
+    fn from(handle: String) -> Self {
+        Self(handle)
+    }
+}
+
+impl From<&str> for PlaybackHandle {
+    fn from(handle: &str) -> Self {
+        Self(handle.to_owned())
+    }
+}
 
 impl fmt::Debug for PlaybackHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

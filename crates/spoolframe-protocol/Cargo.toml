@@ -41,7 +41,5 @@ uniffi = { workspace = true, optional = true }
 url = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
-# Its own tests check `RequestKind` too.
-spoolframe-protocol = { path = ".", features = ["unstable-request-kind"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }

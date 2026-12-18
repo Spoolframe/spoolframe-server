@@ -9,9 +9,11 @@ pub mod device_sign_in;
 pub mod diagnostics;
 pub mod dns_record;
 pub mod downloads;
+pub mod endpoint_key;
 pub mod federation;
 pub mod fingerprint;
 mod home_view;
+mod ids;
 pub mod invite;
 pub mod invite_admin;
 pub mod media;
@@ -28,7 +30,11 @@ pub mod relay_access;
 pub mod search;
 mod search_view;
 pub mod server_id;
+#[cfg(feature = "sqlx")]
+mod sqlx_types;
 pub mod trace;
+#[cfg(feature = "uniffi")]
+mod uniffi_types;
 pub mod well_known;
 
 #[cfg(feature = "uniffi")]
@@ -36,7 +42,12 @@ uniffi::setup_scaffolding!();
 
 pub use artwork::{ArtworkFace, ArtworkSize};
 pub use catalog_changes::FlushTarget;
+pub use endpoint_key::{ENDPOINT_KEY_LEN, EndpointKey, InvalidEndpointKey};
 pub use home_view::{Featured, FeaturedLimits, FeaturedRow};
+pub use ids::{
+    CredentialId, DiagnosticsId, DownloadId, InstanceId, InviteId, OperationId, PlaylistId,
+    SubtitleDownloadId, UserId,
+};
 pub use media::PlaybackHandle;
 pub use passkeys::{
     FinishPasskeyRegistration, FinishPasskeySignIn, LEGACY_APP_RP_ID, MAX_NAME_CHARS, NONCE_LEN,

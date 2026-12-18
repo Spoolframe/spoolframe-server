@@ -41,6 +41,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::{EndpointKey, ServerId};
+
 /// The version of `spoolframe/federation/1`'s messages this build speaks:
 /// the ALPN versions itself, apart from the client protocol's
 /// [`crate::PROTOCOL_VERSION`].
@@ -82,7 +84,10 @@ pub mod reset {
 pub struct PeerHello {
     /// [`PROTOCOL_VERSION`] of the dialling server.
     pub protocol_version: u32,
-    /// Its [`crate::ServerId`], as written.
+    /// Its [`ServerId`], as text: read where the server takes the hello,
+    /// so that a hello whose id is not one is refused there, as a hello
+    /// (it counts as the connection's one hello), and decoding never
+    /// refuses it first.
     pub server_id: String,
     /// What it calls itself (`name`): shown to the other's admins. Cut to
     /// [`crate::MAX_HELLO_TEXT`] characters.
@@ -361,9 +366,9 @@ impl ShareLibraries {
 pub struct PeerServer {
     /// What it calls itself.
     pub name: String,
-    pub server_id: String,
-    /// Its `EndpointId`, hex: the key pinned.
-    pub endpoint_id: String,
+    pub server_id: ServerId,
+    /// Its `EndpointId`: the key pinned.
+    pub endpoint_id: EndpointKey,
     /// The key's fingerprint, as the other server's admin sees it.
     pub fingerprint: String,
 }
@@ -516,6 +521,47 @@ mod tests {
             server_id: "mzxw6ytbojtg633c".into(),
             name: "Bob's server".into(),
         }
+    }
+
+    /// `PeerHello` and `PeerServer` with their ids typed are on the wire
+    /// what they were with the ids as text.
+    #[test]
+    fn typed_ids_encode_as_the_strings_did() {
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct OldHello {
+            protocol_version: u32,
+            server_id: String,
+            name: String,
+        }
+        codec::same_wire(
+            &OldHello {
+                protocol_version: PROTOCOL_VERSION,
+                server_id: "mzxw6ytbojtg633c".into(),
+                name: "Bob's server".into(),
+            },
+            &hello(),
+        );
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct OldPeerServer {
+            name: String,
+            server_id: String,
+            endpoint_id: String,
+            fingerprint: String,
+        }
+        codec::same_wire(
+            &OldPeerServer {
+                name: "Alice's server".into(),
+                server_id: "mzxw6ytbojtg633c".into(),
+                endpoint_id: "ab".repeat(32),
+                fingerprint: "PGJA-BHZ1-F68M-DFSE".into(),
+            },
+            &PeerServer {
+                name: "Alice's server".into(),
+                server_id: "mzxw6ytbojtg633c".parse().unwrap(),
+                endpoint_id: "ab".repeat(32).parse().unwrap(),
+                fingerprint: "PGJA-BHZ1-F68M-DFSE".into(),
+            },
+        );
     }
 
     #[test]
@@ -727,6 +773,21 @@ mod tests {
         assert_eq!(listed.len(), MAX_SHARED_LIBRARIES);
     }
 
+    /// A library whose id is past [`MAX_ITEM_TEXT`] is left out of a
+    /// listing, not kept under an id cut short, which would name another.
+    #[test]
+    fn a_library_whose_id_is_too_long_is_left_out() {
+        let library = |key: &str| SharedLibrary {
+            id: format!("plex:{key}"),
+            title: "Movies".into(),
+            kind: RemoteLibraryKind::Movies,
+        };
+        let listed =
+            libraries_within_bounds(vec![library("1"), library(&"9".repeat(MAX_ITEM_TEXT))]);
+        let ids: Vec<String> = listed.iter().map(|l| l.id.clone()).collect();
+        assert_eq!(ids, ["plex:1"]);
+    }
+
     /// What a newer sharing server adds reads as `Unknown`, item by item,
     /// never failing the page: an item kind, an artwork role, a library
     /// kind, a sync mode.
@@ -895,8 +956,8 @@ mod tests {
         round_trip(Response::Ok(Reply::ServerPaired {
             server: PeerServer {
                 name: "Alice's server".into(),
-                server_id: "mzxw6ytbojtg633c".into(),
-                endpoint_id: "ab".repeat(32),
+                server_id: "mzxw6ytbojtg633c".parse().unwrap(),
+                endpoint_id: "ab".repeat(32).parse().unwrap(),
                 fingerprint: "PGJA-BHZ1-F68M-DFSE".into(),
             },
         }));
@@ -931,7 +992,7 @@ mod tests {
         use crate::{Event, HomeScreen, Reply, Request, Response, ServerRow};
         use spoolframe_types::{Library, LibraryKind, LibraryServer};
         let server = LibraryServer {
-            server_id: "mzxw6ytbojtg633c".into(),
+            server_id: "mzxw6ytbojtg633c".parse().unwrap(),
             name: "Alice's server".into(),
             online: false,
         };
@@ -1027,7 +1088,7 @@ mod tests {
             ..assertion.clone()
         }));
         let granted = TokenGranted {
-            token: "f00d".repeat(16),
+            token: "f00d".repeat(16).into(),
             scope: TokenScope::Play,
             expires_at: 1_791_000_300,
         };
@@ -1076,6 +1137,147 @@ mod tests {
         );
     }
 
+    /// The assertion, its token, a redemption and the subtitle asks with
+    /// their user, download and token typed are on the wire what they
+    /// were with them as text: each old shape and its new one encode to
+    /// the same bytes and read each other's.
+    #[test]
+    fn assertions_tokens_and_asks_encode_as_the_strings_did() {
+        use crate::codec::same_wire;
+
+        const USER: &str = "0192f1c4-5b6e-7a3d-9c41-2e8f7b6a5d4c";
+
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct OldAssertUser {
+            user: String,
+            display_name: String,
+            client_endpoint: String,
+            item: String,
+            #[serde(default)]
+            scope: TokenScope,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            preferences: Option<spoolframe_types::TrackPreferences>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            download: Option<String>,
+        }
+        for download in [None, Some("ab".repeat(16))] {
+            same_wire(
+                &OldAssertUser {
+                    user: USER.into(),
+                    display_name: String::new(),
+                    client_endpoint: "ab".repeat(32),
+                    item: "plex:movie:1".into(),
+                    scope: TokenScope::Download,
+                    preferences: None,
+                    download: download.clone(),
+                },
+                &AssertUser {
+                    user: USER.into(),
+                    display_name: String::new(),
+                    client_endpoint: "ab".repeat(32),
+                    item: "plex:movie:1".into(),
+                    scope: TokenScope::Download,
+                    preferences: None,
+                    download: download.map(Into::into),
+                },
+            );
+        }
+
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct OldTokenGranted {
+            token: String,
+            scope: TokenScope,
+            expires_at: i64,
+        }
+        same_wire(
+            &OldTokenGranted {
+                token: "f00d".repeat(16),
+                scope: TokenScope::Play,
+                expires_at: 1_791_000_300,
+            },
+            &TokenGranted {
+                token: "f00d".repeat(16).into(),
+                scope: TokenScope::Play,
+                expires_at: 1_791_000_300,
+            },
+        );
+
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct OldRedeem {
+            token: String,
+        }
+        same_wire(
+            &OldRedeem {
+                token: "f00d".repeat(16),
+            },
+            &RedeemPlayToken {
+                token: "f00d".repeat(16).into(),
+            },
+        );
+
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct OldSearchAsk {
+            user: String,
+            #[serde(default)]
+            subtitles: spoolframe_types::SubtitlePreferences,
+            item: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            language: Option<String>,
+        }
+        same_wire(
+            &OldSearchAsk {
+                user: USER.into(),
+                subtitles: Default::default(),
+                item: "plex:movie:1".into(),
+                language: Some("fra".into()),
+            },
+            &SubtitleSearchAsk {
+                user: USER.into(),
+                subtitles: Default::default(),
+                item: "plex:movie:1".into(),
+                language: Some("fra".into()),
+            },
+        );
+
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct OldDownloadAsk {
+            user: String,
+            item: String,
+            result: String,
+        }
+        same_wire(
+            &OldDownloadAsk {
+                user: USER.into(),
+                item: "plex:movie:1".into(),
+                result: "r1".into(),
+            },
+            &SubtitleDownloadAsk {
+                user: USER.into(),
+                item: "plex:movie:1".into(),
+                result: "r1".into(),
+            },
+        );
+
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct OldRemovalAsk {
+            user: String,
+            item: String,
+            download: String,
+        }
+        same_wire(
+            &OldRemovalAsk {
+                user: USER.into(),
+                item: "plex:movie:1".into(),
+                download: "d1".into(),
+            },
+            &SubtitleRemovalAsk {
+                user: USER.into(),
+                item: "plex:movie:1".into(),
+                download: "d1".into(),
+            },
+        );
+    }
+
     /// P8-07: a download token's assertion, its grant, and the device a
     /// download is planned for, through CBOR and back; what an older
     /// server sends reads as before.
@@ -1089,19 +1291,19 @@ mod tests {
             item: "plex:movie:1".into(),
             scope: TokenScope::Download,
             preferences: None,
-            download: Some("ab".repeat(16)),
+            download: Some("ab".repeat(16).into()),
         }));
         let alien: spoolframe_types::MediaId = "fed:movie:mzxw6ytbojtg633c:plex:1".parse().unwrap();
         round_trip(Request::RemoteGrant {
             id: alien.clone(),
-            download: Some("cd".repeat(16)),
+            download: Some("cd".repeat(16).into()),
         });
         round_trip(Response::Ok(Reply::RemoteGranted(RemoteGranted {
-            token: "f00d".repeat(16),
+            token: "f00d".repeat(16).into(),
             item: "plex:movie:1".parse().unwrap(),
-            endpoint_id: "ab".repeat(32),
+            endpoint_id: "ab".repeat(32).parse().unwrap(),
             expires_at: 1_791_000_300,
-            download: Some("ab".repeat(16)),
+            download: Some("ab".repeat(16).into()),
         })));
         round_trip(Request::PrepareDownload {
             id: alien.clone(),

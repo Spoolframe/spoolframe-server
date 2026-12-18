@@ -76,8 +76,8 @@ impl Item {
 /// The server id of the paired server a federated item is on; `None`
 /// for the server's own ([`MediaId::origin`]).
 #[uniffi::export]
-pub fn media_origin(id: MediaId) -> Option<String> {
-    id.origin().map(str::to_owned)
+pub fn media_origin(id: MediaId) -> Option<crate::ServerId> {
+    id.origin()
 }
 
 #[uniffi::export]

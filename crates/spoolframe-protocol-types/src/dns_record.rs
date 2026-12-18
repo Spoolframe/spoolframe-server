@@ -23,7 +23,7 @@
 
 use std::fmt;
 
-use crate::fingerprint::is_endpoint_hex;
+use crate::EndpointKey;
 use crate::invite::is_relay_url;
 
 /// What the record's name starts with: `_spoolframe.<domain>`.
@@ -41,8 +41,8 @@ pub const MAX_STRING: usize = 255;
 /// carries too.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionDescriptor {
-    /// The server's `EndpointId`, 64 hex digits, lowercase.
-    pub endpoint: String,
+    /// The server's `EndpointId`.
+    pub endpoint: EndpointKey,
     /// A pkarr server's `http(s)` URL: a lookup service, never a
     /// transport relay, which only the signed record names.
     pub pkarr: Option<String>,
@@ -262,18 +262,14 @@ pub fn parse(text: &str) -> Result<ConnectionDescriptor, RecordError> {
         Some(other) => return Err(RecordError::UnsupportedVersion(other.to_owned())),
     }
     let endpoint = endpoint.ok_or(RecordError::NoEndpoint)?;
-    if !is_endpoint_hex(endpoint) {
-        return Err(RecordError::BadEndpoint(endpoint.to_owned()));
-    }
+    let endpoint = crate::EndpointKey::from_hex(endpoint)
+        .map_err(|_| RecordError::BadEndpoint(endpoint.to_owned()))?;
     let pkarr = match pkarr {
         Some(url) if is_record_pkarr(url) => Some(url.to_owned()),
         Some(url) => return Err(RecordError::BadPkarr(url.to_owned())),
         None => None,
     };
-    Ok(ConnectionDescriptor {
-        endpoint: endpoint.to_ascii_lowercase(),
-        pkarr,
-    })
+    Ok(ConnectionDescriptor { endpoint, pkarr })
 }
 
 impl ConnectionDescriptor {
@@ -336,7 +332,7 @@ mod tests {
         assert_eq!(
             parse(&record("")),
             Ok(ConnectionDescriptor {
-                endpoint: KEY.into(),
+                endpoint: KEY.parse().unwrap(),
                 pkarr: None
             })
         );
@@ -362,7 +358,7 @@ mod tests {
     #[test]
     fn unknown_keys_are_passed_over() {
         let read = parse(&format!(" v=1 ; endpoint={KEY} ; name=Den ; ")).unwrap();
-        assert_eq!(read.endpoint, KEY);
+        assert_eq!(read.endpoint.to_string(), KEY);
     }
 
     #[test]
@@ -425,7 +421,7 @@ mod tests {
     #[test]
     fn the_key_is_kept_lowercase() {
         let read = parse(&format!("v=1;endpoint={}", KEY.to_ascii_uppercase())).unwrap();
-        assert_eq!(read.endpoint, KEY);
+        assert_eq!(read.endpoint.to_string(), KEY);
     }
 
     /// A wildcard answers with the apex's SPF record beside ours: only
@@ -433,7 +429,7 @@ mod tests {
     #[test]
     fn other_txt_records_beside_ours_are_passed_over() {
         let read = select(&["v=spf1 include:_spf.example ~all".to_owned(), record("")]).unwrap();
-        assert_eq!(read.endpoint, KEY);
+        assert_eq!(read.endpoint.to_string(), KEY);
     }
 
     /// Only an SPF record (a wildcard's) is no Spoolframe record, not a
@@ -466,7 +462,7 @@ mod tests {
     #[test]
     fn the_record_written_reads_back() {
         let descriptor = ConnectionDescriptor {
-            endpoint: KEY.into(),
+            endpoint: KEY.parse().unwrap(),
             pkarr: Some("https://dns.iroh.link/pkarr".into()),
         };
         assert_eq!(
@@ -482,7 +478,7 @@ mod tests {
     fn spaces_around_the_version_s_equals_are_nothing() {
         let text = format!("v = 1; endpoint = {KEY}");
         assert!(is_spoolframe(&text));
-        assert_eq!(select(&[text]).unwrap().endpoint, KEY);
+        assert_eq!(select(&[text]).unwrap().endpoint.to_string(), KEY);
     }
 
     /// A DNS provider that keeps a TXT value as pasted keeps the zone
@@ -490,7 +486,7 @@ mod tests {
     #[test]
     fn a_record_kept_with_its_quotes_is_read() {
         let descriptor = ConnectionDescriptor {
-            endpoint: KEY.into(),
+            endpoint: KEY.parse().unwrap(),
             pkarr: Some(format!("https://pkarr.example.org/{}", "a".repeat(300))),
         };
         let pasted = descriptor.zone_value();
@@ -562,7 +558,7 @@ mod tests {
     #[test]
     fn the_name_and_value_generated_read_back() {
         let descriptor = ConnectionDescriptor {
-            endpoint: KEY.into(),
+            endpoint: KEY.parse().unwrap(),
             pkarr: Some("https://dns.iroh.link/pkarr".into()),
         };
         let domain = domain("SF.example.com.").unwrap();
@@ -602,7 +598,7 @@ mod tests {
     #[test]
     fn a_long_record_is_never_cut_inside_a_character() {
         let descriptor = ConnectionDescriptor {
-            endpoint: KEY.into(),
+            endpoint: KEY.parse().unwrap(),
             pkarr: Some(format!("https://pkarr.example.org/{}", "é".repeat(200))),
         };
         let value = descriptor.zone_value();
@@ -616,7 +612,7 @@ mod tests {
     #[test]
     fn a_long_record_is_written_in_strings_of_255() {
         let descriptor = ConnectionDescriptor {
-            endpoint: KEY.into(),
+            endpoint: KEY.parse().unwrap(),
             pkarr: Some(format!("https://pkarr.example.org/{}", "a".repeat(300))),
         };
         let value = descriptor.zone_value();

@@ -28,6 +28,8 @@
 use serde::{Deserialize, Serialize};
 use spoolframe_types::{ClientCapabilities, Container, MediaId, MediaTracks, Platform};
 
+use crate::{DownloadId, PlaylistId};
+
 /// The most ids one `DownloadStatus` asks about, and the most entries one
 /// `SyncOfflineWatch` carries.
 pub const MAX_ASKED: usize = 500;
@@ -367,7 +369,7 @@ pub struct DownloadFile {
 pub struct DownloadInfo {
     /// The download's id: the session user's, for this item, source and
     /// tracks; the same id each time they prepare the same.
-    pub id: String,
+    pub id: DownloadId,
     pub state: DownloadState,
     /// What the file is; `None` where the server does not know it.
     #[serde(deserialize_with = "spoolframe_types::required::option")]
@@ -446,7 +448,7 @@ pub enum Followed {
     /// included.
     Artist { id: MediaId },
     /// The tracks of a playlist, by its id; not All.
-    Playlist { id: String },
+    Playlist { id: PlaylistId },
     /// The tracks of the user's Liked.
     Liked,
     /// One this build does not know.

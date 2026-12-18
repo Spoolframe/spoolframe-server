@@ -108,10 +108,10 @@ fn search_results() -> SearchResults {
 
 /// `item` as a paired server's hit, its title also on this server.
 fn hit(item: Item) -> SearchHit {
-    let fed = MediaId::federated("aaaaaaaaaaaaaaaa", item.id()).unwrap();
+    let fed = MediaId::federated(&"aaaaaaaaaaaaaaaa".parse().unwrap(), item.id());
     SearchHit {
         origin: Some(spoolframe_types::LibraryServer {
-            server_id: "aaaaaaaaaaaaaaaa".into(),
+            server_id: "aaaaaaaaaaaaaaaa".parse().unwrap(),
             name: "Alice's server".into(),
             online: true,
         }),
@@ -322,7 +322,7 @@ fn requests() -> Vec<Request> {
             source: None,
         },
         Request::StopPlayback {
-            handle: crate::PlaybackHandle("h".into()),
+            handle: crate::PlaybackHandle::from("h"),
         },
         Request::SetPin {
             pin: "4321".into(),
@@ -345,7 +345,7 @@ fn requests() -> Vec<Request> {
             required: false,
         },
         Request::ChangeSubtitle {
-            handle: crate::PlaybackHandle("h".into()),
+            handle: crate::PlaybackHandle::from("h"),
             subtitle: Some(2),
             bitmap: BitmapSubtitles::BurnIn,
             position_ms: 61_000,
@@ -353,7 +353,7 @@ fn requests() -> Vec<Request> {
             onward_share: None,
         },
         Request::ChangeAudio {
-            handle: crate::PlaybackHandle("h".into()),
+            handle: crate::PlaybackHandle::from("h"),
             audio: 1,
             bitmap: BitmapSubtitles::Auto,
             position_ms: 61_000,
@@ -361,20 +361,20 @@ fn requests() -> Vec<Request> {
             onward_share: None,
         },
         Request::ReadSubtitleSegment {
-            handle: crate::PlaybackHandle("h".into()),
+            handle: crate::PlaybackHandle::from("h"),
             n: 7,
         },
         Request::GetManifest {
-            handle: crate::PlaybackHandle("h".into()),
+            handle: crate::PlaybackHandle::from("h"),
             kind: crate::ManifestKind::Subtitles,
             variant: 0,
         },
         Request::SeekPlayback {
-            handle: crate::PlaybackHandle("h".into()),
+            handle: crate::PlaybackHandle::from("h"),
             position_ms: 600_000,
         },
         Request::GetManifest {
-            handle: crate::PlaybackHandle("h".into()),
+            handle: crate::PlaybackHandle::from("h"),
             kind: crate::ManifestKind::Media,
             variant: 0,
         },
@@ -393,7 +393,7 @@ fn requests() -> Vec<Request> {
             id: MediaId::new(Namespace::Plex, MediaKind::Episode, "12").unwrap(),
         },
         Request::UpdatePlaybackProgress {
-            handle: crate::PlaybackHandle("handle".into()),
+            handle: crate::PlaybackHandle::from("handle"),
             sequence: 1,
             position_ms: 61_000,
         },
@@ -421,12 +421,12 @@ fn requests() -> Vec<Request> {
         },
         Request::Home,
         Request::ReadSubtitle {
-            handle: crate::PlaybackHandle("h".into()),
+            handle: crate::PlaybackHandle::from("h"),
             offset: 0,
             version: None,
         },
         Request::ReadSubtitle {
-            handle: crate::PlaybackHandle("h".into()),
+            handle: crate::PlaybackHandle::from("h"),
             offset: crate::SUBTITLE_CHUNK,
             version: Some(0x1234_5678_9abc_def0),
         },
@@ -476,7 +476,7 @@ fn every_request_has_its_own_kind() {
 fn every_request_round_trips() {
     for request in requests() {
         round_trip(RequestEnvelope {
-            session: Some(SessionId("s".into())),
+            session: Some(SessionId::from("s")),
             request,
         });
     }
@@ -487,8 +487,8 @@ fn every_reply_round_trips() {
     for reply in [
         Reply::ServerInfo(ServerInfo {
             name: "Home Media".into(),
-            endpoint_id: "e9c1".into(),
-            server_id: "mzxw6ytbojtg633c".into(),
+            endpoint_id: "e9c1".repeat(16).parse().unwrap(),
+            server_id: "mzxw6ytbojtg633c".parse().unwrap(),
             protocol_version: PROTOCOL_VERSION,
             server_version: "0.1.0".into(),
             auth_methods: vec![AuthMethod::Password],
@@ -579,13 +579,13 @@ fn every_reply_round_trips() {
             requested_from: None,
         }),
         Reply::LoggedIn {
-            session: SessionId("s".into()),
+            session: SessionId::from("s"),
             remembered: false,
             password_change_required: true,
             already_granted: false,
         },
         Reply::LoggedIn {
-            session: SessionId("s".into()),
+            session: SessionId::from("s"),
             remembered: true,
             password_change_required: false,
             already_granted: true,
@@ -660,7 +660,7 @@ fn every_reply_round_trips() {
         }),
         Reply::Devices {
             devices: vec![crate::DeviceInfo {
-                endpoint_id: "ab".repeat(32),
+                endpoint_id: "ab".repeat(32).parse().unwrap(),
                 name: Some("Living room TV".into()),
                 platform: Some(spoolframe_types::Platform::Tvos),
                 last_seen_at: spoolframe_types::serde_time::unix_seconds::from_wire(1_790_000_000),
@@ -718,7 +718,7 @@ fn every_reply_round_trips() {
             servers: Vec::new(),
         }),
         Reply::PlaybackStarted {
-            handle: crate::PlaybackHandle("h".into()),
+            handle: crate::PlaybackHandle::from("h"),
             plan: PlaybackPlan::Unsupported { reasons: vec![] },
             size: 12_345,
             epoch: 0,
@@ -971,7 +971,7 @@ fn a_rung_says_its_video_or_null() {
 #[test]
 fn artwork_messages_round_trip() {
     round_trip(crate::ArtworkRequest {
-        session: SessionId("s".into()),
+        session: SessionId::from("s"),
         id: spoolframe_types::ArtworkId::new(Namespace::Plex, "/library/metadata/1/thumb/2")
             .unwrap(),
         size: crate::ArtworkSize::Medium,
@@ -1070,8 +1070,8 @@ fn an_artwork_size_from_a_newer_client_is_unknown() {
 #[test]
 fn media_reads_round_trip() {
     round_trip(crate::MediaRead {
-        session: SessionId("s".into()),
-        handle: crate::PlaybackHandle("h".into()),
+        session: SessionId::from("s"),
+        handle: crate::PlaybackHandle::from("h"),
         offset: 1 << 30,
         length: crate::MAX_READ,
         epoch: 2,
@@ -1257,14 +1257,106 @@ fn a_sign_in_that_leaves_the_user_handle_out_does_not_decode() {
     assert!(codec::decode::<FinishPasskeySignIn>(&bytes).is_err());
 }
 
+/// `ServerInfo` with its key and server id typed is on the wire what it
+/// was with both as text.
+#[test]
+fn server_info_s_typed_ids_encode_as_the_strings_did() {
+    #[derive(serde::Deserialize, Serialize, Debug, Clone, PartialEq)]
+    struct Old {
+        name: String,
+        endpoint_id: String,
+        server_id: String,
+        protocol_version: u32,
+        server_version: String,
+        auth_methods: Vec<AuthMethod>,
+        web_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        experimental: Vec<String>,
+        #[serde(
+            default,
+            with = "crate::features::names",
+            skip_serializing_if = "crate::Features::is_empty"
+        )]
+        features: crate::Features,
+        invite_only: bool,
+    }
+    let new = ServerInfo {
+        name: "Home Media".into(),
+        endpoint_id: "e9c1".repeat(16).parse().unwrap(),
+        server_id: "mzxw6ytbojtg633c".parse().unwrap(),
+        protocol_version: PROTOCOL_VERSION,
+        server_version: "0.22.0".into(),
+        auth_methods: vec![AuthMethod::Password],
+        web_url: Some("https://media.example.org".into()),
+        experimental: vec!["federation".into()],
+        features: crate::Features::empty(),
+        invite_only: true,
+    };
+    let old = Old {
+        name: new.name.clone(),
+        endpoint_id: "e9c1".repeat(16),
+        server_id: "mzxw6ytbojtg633c".into(),
+        protocol_version: PROTOCOL_VERSION,
+        server_version: new.server_version.clone(),
+        auth_methods: new.auth_methods.clone(),
+        web_url: new.web_url.clone(),
+        experimental: new.experimental.clone(),
+        features: crate::Features::empty(),
+        invite_only: true,
+    };
+    codec::same_wire(&old, &new);
+    // A server id that is not one, or a key that is not 64 hex digits,
+    // fails the whole answer: the client refuses it (`connection.rs`).
+    for bad in [
+        Old {
+            server_id: "MZXW6YTBOJTG633C".into(),
+            ..old.clone()
+        },
+        Old {
+            endpoint_id: "e9c1".into(),
+            ..old
+        },
+    ] {
+        assert!(codec::decode::<ServerInfo>(&codec::encode(&bad).unwrap()).is_err());
+    }
+}
+
+/// `Reply::TieChallenge`'s key is the byte string `serde_bytes` wrote.
+#[test]
+fn a_tie_challenge_s_typed_key_encodes_as_the_bytes_did() {
+    #[derive(serde::Deserialize, Serialize, Debug, PartialEq)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum Old {
+        TieChallenge {
+            #[serde(with = "serde_bytes")]
+            nonce: [u8; 32],
+            #[serde(with = "serde_bytes")]
+            server: [u8; 32],
+            expires_in_secs: u64,
+        },
+    }
+    codec::same_wire(
+        &Old::TieChallenge {
+            nonce: [0xa5; 32],
+            server: [0x5a; 32],
+            expires_in_secs: 300,
+        },
+        &Reply::TieChallenge {
+            nonce: [0xa5; 32],
+            server: crate::EndpointKey::from_bytes([0x5a; 32]),
+            expires_in_secs: 300,
+        },
+    );
+}
+
 /// A revision-4 server's `ServerInfo` has no `server_id`; it does not
 /// decode, so no client takes another relying party for a missing one.
 #[test]
 fn server_info_without_a_server_id_does_not_decode() {
     let mut value = ciborium::Value::serialized(&ServerInfo {
         name: "Home Media".into(),
-        endpoint_id: "e9c1".into(),
-        server_id: "mzxw6ytbojtg633c".into(),
+        endpoint_id: "e9c1".repeat(16).parse().unwrap(),
+        server_id: "mzxw6ytbojtg633c".parse().unwrap(),
         protocol_version: 4,
         server_version: "0.1.0".into(),
         auth_methods: vec![AuthMethod::Password],
@@ -1285,8 +1377,8 @@ fn server_info_without_a_server_id_does_not_decode() {
 fn invite_only_info(invite_only: bool) -> ServerInfo {
     ServerInfo {
         name: "Home Media".into(),
-        endpoint_id: "e9c1".into(),
-        server_id: "mzxw6ytbojtg633c".into(),
+        endpoint_id: "e9c1".repeat(16).parse().unwrap(),
+        server_id: "mzxw6ytbojtg633c".parse().unwrap(),
         protocol_version: PROTOCOL_VERSION,
         server_version: "0.14.3".into(),
         auth_methods: vec![AuthMethod::Password],
@@ -1662,7 +1754,7 @@ fn credentials_stay_out_of_debug_output() {
         remember: true,
     };
     assert!(!format!("{login:?}").contains("hunter2"));
-    assert!(!format!("{:?}", SessionId("tok3n".into())).contains("tok3n"));
+    assert!(!format!("{:?}", SessionId::from("tok3n")).contains("tok3n"));
     let clear = Request::ClearPin {
         proof: PinProof::Password {
             password: "hunter2".into(),
@@ -1935,7 +2027,7 @@ mod before_markers {
 
 fn playback_started(markers: Vec<Marker>) -> Reply {
     Reply::PlaybackStarted {
-        handle: crate::PlaybackHandle("h".into()),
+        handle: crate::PlaybackHandle::from("h"),
         plan: PlaybackPlan::Unsupported { reasons: vec![] },
         size: 12_345,
         chosen: None,
@@ -1970,7 +2062,7 @@ fn an_older_server_s_replies_without_markers_do_not_decode() {
     })
     .unwrap();
     let started = codec::encode(&before_markers::Reply::PlaybackStarted {
-        handle: crate::PlaybackHandle("h".into()),
+        handle: crate::PlaybackHandle::from("h"),
         plan: PlaybackPlan::Unsupported { reasons: vec![] },
         size: 12_345,
         epoch: 0,
@@ -2039,7 +2131,7 @@ mod before_duration {
 #[test]
 fn an_older_server_s_started_playback_has_no_running_time() {
     let bytes = codec::encode(&before_duration::Reply::PlaybackStarted {
-        handle: crate::PlaybackHandle("h".into()),
+        handle: crate::PlaybackHandle::from("h"),
         plan: PlaybackPlan::Unsupported { reasons: vec![] },
         size: 12_345,
         chosen: None,
@@ -2083,7 +2175,7 @@ mod before_wan {
 fn an_older_server_s_playback_replies_have_no_wan_verdict() {
     let plan = || PlaybackPlan::Unsupported { reasons: vec![] };
     let started = codec::encode(&before_wan::Reply::PlaybackStarted {
-        handle: crate::PlaybackHandle("h".into()),
+        handle: crate::PlaybackHandle::from("h"),
         plan: plan(),
         size: 1,
         chosen: None,
@@ -2230,7 +2322,7 @@ fn an_older_client_reads_a_started_playback_that_has_markers() {
     else {
         panic!("not a started playback")
     };
-    assert_eq!((handle.0.as_str(), size), ("h", 12_345));
+    assert_eq!((handle.as_str(), size), ("h", 12_345));
 }
 
 /// A reply is one frame: a whole chunk has to fit one, with its framing.
@@ -2408,7 +2500,7 @@ fn a_request_missing_a_field_is_refused() {
     );
     assert_each_required(
         &Request::ChangeSubtitle {
-            handle: crate::PlaybackHandle("h".into()),
+            handle: crate::PlaybackHandle::from("h"),
             subtitle: None,
             bitmap: BitmapSubtitles::Auto,
             position_ms: 0,
@@ -2419,7 +2511,7 @@ fn a_request_missing_a_field_is_refused() {
     );
     assert_each_required(
         &Request::ChangeAudio {
-            handle: crate::PlaybackHandle("h".into()),
+            handle: crate::PlaybackHandle::from("h"),
             audio: 0,
             bitmap: BitmapSubtitles::Auto,
             position_ms: 0,
@@ -2478,7 +2570,7 @@ fn a_reply_missing_a_field_is_refused() {
     );
     assert_each_required(
         &crate::DeviceInfo {
-            endpoint_id: "ab".into(),
+            endpoint_id: crate::EndpointKey::from_bytes([0xab; 32]),
             name: None,
             platform: None,
             last_seen_at: spoolframe_types::serde_time::unix_seconds::from_wire(0),
@@ -2514,8 +2606,8 @@ fn a_reply_missing_a_field_is_refused() {
 fn a_media_read_or_its_reply_missing_a_field_is_refused() {
     assert_each_required(
         &crate::MediaRead {
-            session: SessionId("s".into()),
-            handle: crate::PlaybackHandle("h".into()),
+            session: SessionId::from("s"),
+            handle: crate::PlaybackHandle::from("h"),
             offset: 0,
             length: 1,
             epoch: 0,
@@ -2819,7 +2911,13 @@ fn tie_user() -> crate::PortableUserId {
 
 fn tie_proofs() -> Vec<crate::TieProof> {
     use ed25519_dalek::Signer;
-    let message = crate::tie_message(&[0x5a; 32], &[0xa5; 32], &tie_user(), "alice").unwrap();
+    let message = crate::tie_message(
+        &crate::EndpointKey::from_bytes([0x5a; 32]),
+        &[0xa5; 32],
+        &tie_user(),
+        "alice",
+    )
+    .unwrap();
     let device = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
     let credential = crate::UserDeviceCredential::new(
         tie_user(),
@@ -2857,7 +2955,7 @@ fn the_tie_messages_round_trip() {
     }
     round_trip(Response::Ok(Reply::TieChallenge {
         nonce: [0xa5; 32],
-        server: [0x5a; 32],
+        server: crate::EndpointKey::from_bytes([0x5a; 32]),
         expires_in_secs: 300,
     }));
     for error in [Error::TieChallengeExpired, Error::PortableIdTaken] {
@@ -2900,7 +2998,7 @@ fn an_account_s_ties_are_a_list_of_whole_ties() {
 fn a_tie_challenge_is_bytes_and_whole() {
     let challenge = Reply::TieChallenge {
         nonce: [0xa5; 32],
-        server: [0x5a; 32],
+        server: crate::EndpointKey::from_bytes([0x5a; 32]),
         expires_in_secs: 300,
     };
     let value: ciborium::Value =
@@ -3027,7 +3125,7 @@ fn a_logged_in_without_password_change_required_is_refused() {
     }
     let bytes = codec::encode(&Response::Ok(LoggedIn {
         kind: "logged_in",
-        session: SessionId("s".into()),
+        session: SessionId::from("s"),
         remembered: true,
     }))
     .unwrap();
@@ -3206,8 +3304,8 @@ mod experimental_features {
     fn info(experimental: Vec<String>) -> ServerInfo {
         ServerInfo {
             name: "Home Media".into(),
-            endpoint_id: "e9c1".into(),
-            server_id: "mzxw6ytbojtg633c".into(),
+            endpoint_id: "e9c1".repeat(16).parse().unwrap(),
+            server_id: "mzxw6ytbojtg633c".parse().unwrap(),
             protocol_version: PROTOCOL_VERSION,
             server_version: "0.8.0".into(),
             auth_methods: vec![AuthMethod::Password],
@@ -3305,9 +3403,9 @@ mod experimental_features {
 
     #[test]
     fn the_http_playback_request_and_its_answers_round_trip() {
-        let handle = crate::PlaybackHandle("h".into());
+        let handle = crate::PlaybackHandle::from("h");
         round_trip(RequestEnvelope {
-            session: Some(SessionId("s".into())),
+            session: Some(SessionId::from("s")),
             request: Request::HttpPlaybackUrl {
                 handle: handle.clone(),
             },
@@ -3354,7 +3452,7 @@ mod experimental_features {
     #[test]
     fn asking_for_a_url_needs_a_session_and_may_be_asked_again() {
         let request = Request::HttpPlaybackUrl {
-            handle: crate::PlaybackHandle("h".into()),
+            handle: crate::PlaybackHandle::from("h"),
         };
         assert!(!request.is_pre_auth());
         assert!(crate::policy::retry_safe(&request));
@@ -3424,12 +3522,12 @@ mod playlists {
         );
         let remove = Request::RemovePlaylistArt { id: "x".into() };
         round_trip(RequestEnvelope {
-            session: Some(SessionId("s".into())),
+            session: Some(SessionId::from("s")),
             request: remove.clone(),
         });
         assert!(crate::policy::retry_safe(&remove));
         round_trip(crate::resource::ResourceRequest::SetPlaylistArt {
-            session: SessionId("s".into()),
+            session: SessionId::from("s"),
             id: "x".into(),
             length: 1234,
         });
@@ -3455,7 +3553,7 @@ mod playlists {
         for request in [
             Request::ListPlaylists,
             Request::GetPlaylist {
-                id: id.clone(),
+                id: id.clone().into(),
                 offset: 0,
                 limit: 50,
             },
@@ -3465,13 +3563,13 @@ mod playlists {
                 visibility: Visibility::ServerWide,
             },
             Request::UpdatePlaylist {
-                id: id.clone(),
+                id: id.clone().into(),
                 name: None,
                 kinds: Some(EPISODES),
                 visibility: Some(Visibility::Personal),
             },
             Request::EditPlaylist {
-                id: id.clone(),
+                id: id.clone().into(),
                 revision: 7,
                 edits: vec![
                     PlaylistEdit::Add {
@@ -3485,24 +3583,26 @@ mod playlists {
                     },
                 ],
             },
-            Request::DeletePlaylist { id: id.clone() },
+            Request::DeletePlaylist {
+                id: id.clone().into(),
+            },
             Request::PinPlaylist {
-                id: id.clone(),
+                id: id.clone().into(),
                 position: 2,
             },
             Request::PlayPlaylist {
-                id: id.clone(),
+                id: id.clone().into(),
                 from: Some(3),
                 shuffle: false,
                 repeat: crate::playlists::Repeat::One,
                 skip_watched: true,
             },
             Request::NextInPlaylist {
-                id: id.clone(),
+                id: id.clone().into(),
                 after: 3,
             },
             Request::ImportPlexPlaylists { dry_run: true },
-            Request::UnpinPlaylist { id },
+            Request::UnpinPlaylist { id: id.into() },
             Request::DismissPinNotes,
             Request::Like {
                 items: vec![movie().id().clone()],
@@ -3513,7 +3613,7 @@ mod playlists {
         ] {
             assert!(!request.is_pre_auth(), "{request:?}");
             round_trip(RequestEnvelope {
-                session: Some(SessionId("s".into())),
+                session: Some(SessionId::from("s")),
                 request,
             });
         }
@@ -3681,7 +3781,7 @@ mod playlists {
         assert_eq!(json["liked_children"][0], "plex:track:32");
         round_trip(Response::Ok(item));
         round_trip(RequestEnvelope {
-            session: Some(SessionId("s".into())),
+            session: Some(SessionId::from("s")),
             request: Request::Like {
                 items: vec![album, track],
             },
@@ -3694,7 +3794,7 @@ mod playlists {
     #[test]
     fn share_candidates_and_names_round_trip() {
         round_trip(RequestEnvelope {
-            session: Some(SessionId("s".into())),
+            session: Some(SessionId::from("s")),
             request: Request::ListShareCandidates {
                 id: "x".into(),
                 query: "ali".into(),
@@ -3717,7 +3817,7 @@ mod playlists {
                     kind: UserKind::Local,
                 },
                 ShareCandidate {
-                    user_id: format!("portable:{}", "ab".repeat(32)),
+                    user_id: format!("portable:{}", "ab".repeat(32)).into(),
                     display_name: "Bob".into(),
                     username: None,
                     kind: UserKind::Portable,
@@ -3830,11 +3930,11 @@ mod play_history {
         assert_eq!(json["type"], "recently_played");
         assert_eq!(json["kinds"]["tracks"], true);
         round_trip(RequestEnvelope {
-            session: Some(SessionId("s".into())),
+            session: Some(SessionId::from("s")),
             request: music.clone(),
         });
         round_trip(RequestEnvelope {
-            session: Some(SessionId("s".into())),
+            session: Some(SessionId::from("s")),
             request: Request::RecentlyPlayed {
                 kinds: None,
                 offset: 0,
@@ -3908,7 +4008,7 @@ fn subtitle_timing_round_trips() {
             crate::policy::wait::PROBE
         );
         round_trip(RequestEnvelope {
-            session: Some(SessionId("s".into())),
+            session: Some(SessionId::from("s")),
             request,
         });
     }
@@ -3970,7 +4070,7 @@ fn subtitle_search_round_trips() {
         );
         assert_eq!(crate::policy::server_wait(&request), wait);
         round_trip(RequestEnvelope {
-            session: Some(SessionId("s".into())),
+            session: Some(SessionId::from("s")),
             request,
         });
     }
@@ -4091,7 +4191,7 @@ mod playlist_upcoming {
         for request in [upcoming, settings] {
             assert!(crate::policy::retry_safe(&request), "{request:?}");
             round_trip(RequestEnvelope {
-                session: Some(SessionId("s".into())),
+                session: Some(SessionId::from("s")),
                 request,
             });
         }
@@ -4233,10 +4333,10 @@ mod downloads {
                 device: None,
             },
             Request::DownloadStatus {
-                ids: vec!["ab".repeat(16)],
+                ids: vec!["ab".repeat(16).into()],
             },
             Request::CancelDownload {
-                id: "ab".repeat(16),
+                id: "ab".repeat(16).into(),
             },
         ]
     }
@@ -4246,7 +4346,7 @@ mod downloads {
         for request in requests() {
             assert!(crate::policy::retry_safe(&request), "{request:?}");
             round_trip(RequestEnvelope {
-                session: Some(SessionId("s".into())),
+                session: Some(SessionId::from("s")),
                 request,
             });
         }
@@ -4295,7 +4395,7 @@ mod downloads {
 
     fn ready() -> DownloadInfo {
         DownloadInfo {
-            id: "ab".repeat(16),
+            id: "ab".repeat(16).into(),
             state: DownloadState::Ready {
                 size: 5_731_000_000,
                 sha256: "cd".repeat(32),
@@ -4398,7 +4498,7 @@ mod downloads {
                 downloads: vec![
                     ready(),
                     DownloadInfo {
-                        id: "ef".repeat(16),
+                        id: "ef".repeat(16).into(),
                         state: DownloadState::Converting {
                             done_percent: Some(42),
                             eta_secs: Some(90),
@@ -4408,7 +4508,7 @@ mod downloads {
                         no_longer_available: false,
                     },
                 ],
-                gone: vec!["01".repeat(16)],
+                gone: vec!["01".repeat(16).into()],
             },
             Reply::Downloads {
                 downloads: Vec::new(),
@@ -4451,7 +4551,7 @@ mod downloads {
             },
         ] {
             round_trip(Event::DownloadChanged {
-                id: "ab".repeat(16),
+                id: "ab".repeat(16).into(),
                 state,
             });
         }
@@ -4500,7 +4600,7 @@ mod downloads {
             "sync_offline_watch"
         );
         round_trip(RequestEnvelope {
-            session: Some(SessionId("s".into())),
+            session: Some(SessionId::from("s")),
             request: sync,
         });
         round_trip(Response::Ok(Reply::OfflineWatchSynced {
@@ -4519,8 +4619,8 @@ mod downloads {
     #[test]
     fn a_read_of_a_download_round_trips() {
         round_trip(ResourceRequest::Download {
-            session: SessionId("s".into()),
-            id: "ab".repeat(16),
+            session: SessionId::from("s"),
+            id: "ab".repeat(16).into(),
             offset: 8 << 20,
             length: 8 << 20,
         });
@@ -4581,7 +4681,7 @@ mod music_downloads {
             "music_download_changes"
         );
         round_trip(RequestEnvelope {
-            session: Some(SessionId("s".into())),
+            session: Some(SessionId::from("s")),
             request: changes,
         });
     }
@@ -4677,7 +4777,7 @@ mod music_downloads {
 #[test]
 fn a_re_plan_with_no_onward_share_has_none_on_the_wire() {
     let change = Request::ChangeQuality {
-        handle: crate::PlaybackHandle("h".into()),
+        handle: crate::PlaybackHandle::from("h"),
         quality: Quality::default(),
         bitmap: BitmapSubtitles::default(),
         position_ms: 0,
@@ -4697,7 +4797,7 @@ fn a_re_plan_with_no_onward_share_has_none_on_the_wire() {
     );
     assert_eq!(codec::decode::<Request>(&bytes).unwrap(), change);
     round_trip(Request::ChangeQuality {
-        handle: crate::PlaybackHandle("h".into()),
+        handle: crate::PlaybackHandle::from("h"),
         quality: Quality::default(),
         bitmap: BitmapSubtitles::default(),
         position_ms: 0,
@@ -4712,7 +4812,7 @@ fn a_re_plan_with_no_onward_share_has_none_on_the_wire() {
 #[test]
 fn a_playback_ended_event_goes_both_ways() {
     round_trip(Event::PlaybackEnded {
-        handle: crate::PlaybackHandle("h".into()),
+        handle: crate::PlaybackHandle::from("h"),
         error: Error::PlaybackStopped,
     });
 }
@@ -4786,7 +4886,7 @@ mod item_sort_filter {
         );
         assert_eq!(json["filter"]["resolutions"], serde_json::json!(["4k"]));
         round_trip(RequestEnvelope {
-            session: Some(SessionId("s".into())),
+            session: Some(SessionId::from("s")),
             request: sorted.clone(),
         });
         assert!(crate::policy::retry_safe(&sorted));
@@ -4803,7 +4903,7 @@ mod item_sort_filter {
             serde_json::json!({"type": "item_filter_values", "library": "plex:1"})
         );
         round_trip(RequestEnvelope {
-            session: Some(SessionId("s".into())),
+            session: Some(SessionId::from("s")),
             request: ask.clone(),
         });
         assert!(crate::policy::retry_safe(&ask));
@@ -4870,7 +4970,7 @@ mod item_sort_filter {
 
     fn user(user_id: String) -> UserSummary {
         UserSummary {
-            user_id,
+            user_id: user_id.into(),
             username: "bob".into(),
             display_name: "Bob".into(),
             role: spoolframe_types::Role::Consumer,
@@ -5289,7 +5389,7 @@ fn the_phone_sign_in_wire_names_are_fixed() {
 #[test]
 fn logged_in_says_already_granted_only_when_it_is() {
     let reply = |already_granted| Reply::LoggedIn {
-        session: SessionId("s".into()),
+        session: SessionId::from("s"),
         remembered: false,
         password_change_required: false,
         already_granted,
@@ -5456,4 +5556,152 @@ fn a_request_with_an_op_id_since_0_22_is_sent_again_only_to_a_0_22_server() {
         assert!(crate::policy::server_replays(request, "1.0.0"));
     }
     assert!(crate::policy::server_replays(&Request::Libraries, "0.20.0"));
+}
+
+/// S4's ids (playlist, download, invite, passkey, diagnostics, user) are
+/// on the wire what they were as text: a copy of each changed request,
+/// event and reply variant with `String` fields, tagged as the real
+/// enums are, encodes to the same bytes as the real one, and each decodes
+/// the other's. `UserSummary` stands for the structs: a field whose type
+/// encodes as `String` leaves the struct's bytes as they were.
+#[test]
+fn s4_ids_encode_as_the_strings_did() {
+    use crate::codec::same_wire;
+    use crate::{PinState, PortableTie};
+    use spoolframe_types::Role;
+
+    #[derive(Serialize, serde::Deserialize, Debug, PartialEq)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum OldRequest {
+        DeletePlaylist { id: String },
+        PinPlaylist { id: String, position: u32 },
+        DownloadStatus { ids: Vec<String> },
+        CancelDownload { id: String },
+        RevokeInvite { id: String },
+        RemovePasskey { id: String },
+        ResumeProfile { user_id: String },
+    }
+    let pairs: Vec<(OldRequest, Request)> = vec![
+        (
+            OldRequest::DeletePlaylist { id: "p1".into() },
+            Request::DeletePlaylist { id: "p1".into() },
+        ),
+        (
+            OldRequest::PinPlaylist {
+                id: "p1".into(),
+                position: 2,
+            },
+            Request::PinPlaylist {
+                id: "p1".into(),
+                position: 2,
+            },
+        ),
+        (
+            OldRequest::DownloadStatus {
+                ids: vec!["d1".into(), "d2".into()],
+            },
+            Request::DownloadStatus {
+                ids: vec!["d1".into(), "d2".into()],
+            },
+        ),
+        (
+            OldRequest::CancelDownload { id: "d1".into() },
+            Request::CancelDownload { id: "d1".into() },
+        ),
+        // The empty id still decodes, to be answered NotFound.
+        (
+            OldRequest::RevokeInvite { id: String::new() },
+            Request::RevokeInvite { id: "".into() },
+        ),
+        (
+            OldRequest::RemovePasskey {
+                id: "d2ViLTE".into(),
+            },
+            Request::RemovePasskey {
+                id: "d2ViLTE".into(),
+            },
+        ),
+        (
+            OldRequest::ResumeProfile {
+                user_id: "local:7".into(),
+            },
+            Request::ResumeProfile {
+                user_id: "local:7".into(),
+            },
+        ),
+    ];
+    for (old, new) in &pairs {
+        same_wire(old, new);
+    }
+
+    #[derive(Serialize, serde::Deserialize, Debug, PartialEq)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum OldEvent {
+        PlaylistGone { id: String },
+        ProfileRemoved { user: String },
+        PinChanged { user: String, required: bool },
+    }
+    same_wire(
+        &OldEvent::PlaylistGone { id: "p1".into() },
+        &Event::PlaylistGone { id: "p1".into() },
+    );
+    same_wire(
+        &OldEvent::ProfileRemoved {
+            user: "local:7".into(),
+        },
+        &Event::ProfileRemoved {
+            user: "local:7".into(),
+        },
+    );
+    same_wire(
+        &OldEvent::PinChanged {
+            user: "local:7".into(),
+            required: true,
+        },
+        &Event::PinChanged {
+            user: "local:7".into(),
+            required: true,
+        },
+    );
+
+    #[derive(Serialize, serde::Deserialize, Debug, PartialEq)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum OldReply {
+        DiagnosticsSent { id: String },
+    }
+    same_wire(
+        &OldReply::DiagnosticsSent { id: "r1".into() },
+        &Reply::DiagnosticsSent { id: "r1".into() },
+    );
+
+    #[derive(Serialize, serde::Deserialize, Debug, PartialEq)]
+    struct OldUserSummary {
+        user_id: String,
+        username: String,
+        display_name: String,
+        role: Role,
+        locked: bool,
+        pin: Option<PinState>,
+        portable: Vec<PortableTie>,
+    }
+    same_wire(
+        &OldUserSummary {
+            user_id: "local:7".into(),
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            role: Role::Consumer,
+            locked: false,
+            pin: None,
+            portable: Vec::new(),
+        },
+        &UserSummary {
+            user_id: "local:7".into(),
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            role: Role::Consumer,
+            locked: false,
+            pin: None,
+            portable: Vec::new(),
+        },
+    );
 }

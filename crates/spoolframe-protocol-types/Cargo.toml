@@ -15,21 +15,28 @@ soft-key = []
 # UniFFI's traits on the public types an app sees, for
 # spoolframe-client-ffi. Off by default: the server never builds UniFFI.
 uniffi = ["dep:uniffi", "spoolframe-types/uniffi"]
+# SQLite columns of the ids, for the server's stores. Off by default: the
+# clients never build sqlx.
+sqlx = ["dep:sqlx", "spoolframe-types/sqlx"]
 
 [dependencies]
 base64 = { workspace = true }
 blake3 = { workspace = true }
 # WebAuthn's CBOR (COSE keys, attestation) in portable.
 ciborium = { workspace = true }
+data-encoding = { workspace = true }
 ed25519-dalek = { workspace = true }
 p256 = { workspace = true }
 serde = { workspace = true }
 serde_bytes = { workspace = true }
 sha2 = { workspace = true }
 spoolframe-types = { workspace = true }
+sqlx = { workspace = true, optional = true }
 thiserror = { workspace = true }
 uniffi = { workspace = true, optional = true }
 url = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+# The `sqlx` feature's tests, on an in-memory database.
+tokio = { workspace = true }

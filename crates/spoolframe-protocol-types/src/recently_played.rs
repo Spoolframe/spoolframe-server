@@ -18,6 +18,7 @@ pub use spoolframe_types::{
     RecentMoviesMode, RecentMusicMode, RecentShowsMode, RecentlyPlayedPreferences,
 };
 
+use crate::PlaylistId;
 use crate::playlists::PlaylistSummary;
 
 /// The most cards a `RecentlyPlayedRow` answers.
@@ -32,7 +33,7 @@ pub enum PlaySource {
     /// Playing album `id`, in order or shuffled.
     Album { id: MediaId },
     /// Playing playlist `id` (Liked and All included).
-    Playlist { id: String },
+    Playlist { id: PlaylistId },
     /// Added to the queue by hand ("Play next", "Add to queue").
     Queued,
     /// A source this build does not know: kept as no source.

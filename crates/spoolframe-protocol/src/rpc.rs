@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 /// expiry uses this clock, not the client's wall clock.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerInstance {
-    pub id: String,
+    pub id: crate::InstanceId,
     pub time_ms: u64,
 }
 
@@ -17,8 +17,8 @@ pub struct ServerInstance {
 /// or one from another server incarnation must never execute again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Operation {
-    pub id: String,
-    pub instance: String,
+    pub id: crate::OperationId,
+    pub instance: crate::InstanceId,
     pub expires_at_ms: u64,
 }
 

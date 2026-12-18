@@ -472,10 +472,10 @@ impl UserDeviceCredential {
 /// server's nonce (32). Naming the server keeps a proof made for one from
 /// being replayed to another; the nonce, one the server just chose, keeps
 /// it from being replayed to the same one.
-pub fn device_proof_message(server: &[u8; 32], nonce: &[u8; 32]) -> Vec<u8> {
+pub fn device_proof_message(server: &crate::EndpointKey, nonce: &[u8; 32]) -> Vec<u8> {
     let mut message = Vec::with_capacity(DEVICE_PROOF_DOMAIN.len() + 64);
     message.extend_from_slice(DEVICE_PROOF_DOMAIN);
-    message.extend_from_slice(server);
+    message.extend_from_slice(server.as_bytes());
     message.extend_from_slice(nonce);
     message
 }
@@ -485,7 +485,7 @@ pub fn device_proof_message(server: &[u8; 32], nonce: &[u8; 32]) -> Vec<u8> {
 /// credential itself is [`UserDeviceCredential::verify`]'s.
 pub fn verify_device_proof(
     credential: &UserDeviceCredential,
-    server: &[u8; 32],
+    server: &crate::EndpointKey,
     nonce: &[u8; 32],
     signature: &Signature,
 ) -> Result<(), CredentialError> {
@@ -906,7 +906,7 @@ pub const TIE_DOMAIN: &[u8] = b"spoolframe tie v1\0";
 /// `None` for a username of more than 65,535 bytes, which no server has
 /// (a username is at most 64 characters).
 pub fn tie_message(
-    server: &[u8; 32],
+    server: &crate::EndpointKey,
     nonce: &[u8; 32],
     user: &PortableUserId,
     username: &str,
@@ -914,7 +914,7 @@ pub fn tie_message(
     let length = u16::try_from(username.len()).ok()?;
     let mut message = Vec::with_capacity(TIE_DOMAIN.len() + 96 + 2 + username.len());
     message.extend_from_slice(TIE_DOMAIN);
-    message.extend_from_slice(server);
+    message.extend_from_slice(server.as_bytes());
     message.extend_from_slice(nonce);
     message.extend_from_slice(user.as_bytes());
     message.extend_from_slice(&length.to_be_bytes());
@@ -1305,10 +1305,15 @@ mod tests {
 
     #[test]
     fn the_proof_message_is_the_fixed_layout() {
-        let message = device_proof_message(&SERVER, &NONCE);
+        let message = device_proof_message(&crate::EndpointKey::from_bytes(SERVER), &NONCE);
         assert_eq!(hex(&message), PROOF_MESSAGE);
         assert_eq!(
-            verify_device_proof(&credential(), &SERVER, &NONCE, &signature(PROOF_SIGNATURE)),
+            verify_device_proof(
+                &credential(),
+                &crate::EndpointKey::from_bytes(SERVER),
+                &NONCE,
+                &signature(PROOF_SIGNATURE)
+            ),
             Ok(())
         );
     }
@@ -1438,22 +1443,48 @@ mod tests {
     #[test]
     fn a_proof_by_another_key_or_for_another_server_is_refused() {
         let credential = credential();
-        let by_other = device_secret(11).sign(&device_proof_message(&SERVER, &NONCE));
+        let by_other = device_secret(11).sign(&device_proof_message(
+            &crate::EndpointKey::from_bytes(SERVER),
+            &NONCE,
+        ));
         assert_eq!(
-            verify_device_proof(&credential, &SERVER, &NONCE, &by_other),
+            verify_device_proof(
+                &credential,
+                &crate::EndpointKey::from_bytes(SERVER),
+                &NONCE,
+                &by_other
+            ),
             Err(CredentialError::BadDeviceProof)
         );
-        let good = device_secret(9).sign(&device_proof_message(&SERVER, &NONCE));
+        let good = device_secret(9).sign(&device_proof_message(
+            &crate::EndpointKey::from_bytes(SERVER),
+            &NONCE,
+        ));
         assert_eq!(
-            verify_device_proof(&credential, &[0; 32], &NONCE, &good),
+            verify_device_proof(
+                &credential,
+                &crate::EndpointKey::from_bytes([0; 32]),
+                &NONCE,
+                &good
+            ),
             Err(CredentialError::BadDeviceProof)
         );
         assert_eq!(
-            verify_device_proof(&credential, &SERVER, &[0; 32], &good),
+            verify_device_proof(
+                &credential,
+                &crate::EndpointKey::from_bytes(SERVER),
+                &[0; 32],
+                &good
+            ),
             Err(CredentialError::BadDeviceProof)
         );
         assert_eq!(
-            verify_device_proof(&credential, &SERVER, &NONCE, &good),
+            verify_device_proof(
+                &credential,
+                &crate::EndpointKey::from_bytes(SERVER),
+                &NONCE,
+                &good
+            ),
             Ok(())
         );
     }
@@ -1560,7 +1591,13 @@ mod tests {
         0564e5d631d13b20d2212134e7f4a66da90d432c28a043b2819be45029e8f003";
 
     fn tie(username: &str) -> Vec<u8> {
-        tie_message(&SERVER, &NONCE, &id(), username).unwrap()
+        tie_message(
+            &crate::EndpointKey::from_bytes(SERVER),
+            &NONCE,
+            &id(),
+            username,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -1598,9 +1635,27 @@ mod tests {
             PortableUserId::from_bytes(SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes())
                 .unwrap();
         let elsewhere = [
-            tie_message(&[0; 32], &NONCE, &id(), "alice").unwrap(),
-            tie_message(&SERVER, &[0; 32], &id(), "alice").unwrap(),
-            tie_message(&SERVER, &NONCE, &other_user, "alice").unwrap(),
+            tie_message(
+                &crate::EndpointKey::from_bytes([0; 32]),
+                &NONCE,
+                &id(),
+                "alice",
+            )
+            .unwrap(),
+            tie_message(
+                &crate::EndpointKey::from_bytes(SERVER),
+                &[0; 32],
+                &id(),
+                "alice",
+            )
+            .unwrap(),
+            tie_message(
+                &crate::EndpointKey::from_bytes(SERVER),
+                &NONCE,
+                &other_user,
+                "alice",
+            )
+            .unwrap(),
             tie("bob"),
             // A name that starts the same is another account.
             tie("alicea"),
@@ -1674,7 +1729,23 @@ mod tests {
 
     #[test]
     fn a_username_too_long_to_count_has_no_tie_message() {
-        assert!(tie_message(&SERVER, &NONCE, &id(), &"a".repeat(65_536)).is_none());
-        assert!(tie_message(&SERVER, &NONCE, &id(), &"a".repeat(65_535)).is_some());
+        assert!(
+            tie_message(
+                &crate::EndpointKey::from_bytes(SERVER),
+                &NONCE,
+                &id(),
+                &"a".repeat(65_536)
+            )
+            .is_none()
+        );
+        assert!(
+            tie_message(
+                &crate::EndpointKey::from_bytes(SERVER),
+                &NONCE,
+                &id(),
+                &"a".repeat(65_535)
+            )
+            .is_some()
+        );
     }
 }

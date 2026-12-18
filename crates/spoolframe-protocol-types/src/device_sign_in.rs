@@ -13,6 +13,8 @@ pub const ALPHABET: &[u8; 20] = b"BCDFGHJKLMNPQRSTVWXZ";
 /// Letters in a code.
 pub const CODE_LEN: usize = 8;
 
+use crate::EndpointKey;
+
 const LINK_PREFIX: &str = "spoolframe://approve?";
 
 /// `input` as a code (`BCDFGHJK`), whatever case, dashes or spaces it was
@@ -37,22 +39,21 @@ pub fn display(code: &str) -> String {
 /// What the device's QR code carries: the server to approve on (its hex
 /// `EndpointId`, so a phone that has not seen it can connect and pin it)
 /// and the code.
-pub fn link(server: &str, code: &str) -> String {
+pub fn link(server: &EndpointKey, code: &str) -> String {
     format!("{LINK_PREFIX}server={server}&code={code}")
 }
 
 /// The page of the web UI at `origin` (`https://media.example.org`) that
 /// approves `code`: what the QR code carries for a phone with a browser
 /// and no Spoolframe app.
-pub fn web_link(origin: &str, code: &str) -> String {
-    format!("{origin}/auth/device?code={code}")
+pub fn web_link(site: &str, code: &str) -> String {
+    format!("{site}/auth/device?code={code}")
 }
 
 /// A link a phone scanned or was opened with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Link {
-    /// Hex `EndpointId`.
-    pub server: String,
+    pub server: EndpointKey,
     /// Normalized.
     pub code: String,
 }
@@ -69,12 +70,8 @@ pub fn parse_link(text: &str) -> Option<Link> {
             _ => {}
         }
     }
-    let server = server?;
-    if !crate::fingerprint::is_endpoint_hex(server) {
-        return None;
-    }
     Some(Link {
-        server: server.to_ascii_lowercase(),
+        server: crate::EndpointKey::from_hex(server?).ok()?,
         code: normalize(code?)?,
     })
 }
@@ -106,7 +103,7 @@ mod tests {
 
     #[test]
     fn a_link_reads_back() {
-        let text = link(SERVER, "BCDFGHJK");
+        let text = link(&SERVER.parse().unwrap(), "BCDFGHJK");
         assert_eq!(
             text,
             format!("spoolframe://approve?server={SERVER}&code=BCDFGHJK")
@@ -114,9 +111,31 @@ mod tests {
         assert_eq!(
             parse_link(&text),
             Some(Link {
-                server: SERVER.into(),
+                server: SERVER.parse().unwrap(),
                 code: "BCDFGHJK".into()
             })
+        );
+    }
+
+    /// A link's key reads in either case, as it did before the key was
+    /// typed, and never in base32.
+    #[test]
+    fn a_link_s_key_reads_in_either_case() {
+        let upper = format!(
+            "spoolframe://approve?server={}&code=BCDFGHJK",
+            SERVER.to_ascii_uppercase()
+        );
+        assert_eq!(
+            parse_link(&upper).map(|l| l.server),
+            Some(SERVER.parse().unwrap())
+        );
+        let key: crate::EndpointKey = SERVER.parse().unwrap();
+        let base32 = data_encoding::BASE32_NOPAD.encode(key.as_bytes());
+        assert_eq!(
+            parse_link(&format!(
+                "spoolframe://approve?server={base32}&code=BCDFGHJK"
+            )),
+            None
         );
     }
 

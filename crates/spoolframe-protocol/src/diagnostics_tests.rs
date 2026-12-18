@@ -23,12 +23,12 @@ fn a_report_at_every_limit_fits_one_frame() {
     assert_eq!(full.refusal(), None);
     let wire = RpcRequest {
         envelope: RequestEnvelope {
-            session: Some(SessionId("0".repeat(64))),
+            session: Some(SessionId::from("0".repeat(64))),
             request: Request::SendDiagnostics { report: full },
         },
         operation: Some(Operation {
-            id: "0".repeat(64),
-            instance: "0".repeat(64),
+            id: crate::OperationId::from("0".repeat(64)),
+            instance: crate::InstanceId::from("0".repeat(64)),
             expires_at_ms: u64::MAX,
         }),
         expected_revision: Some(u64::MAX),

@@ -155,9 +155,9 @@ pub struct SearchResult {
 impl SearchResult {
     /// The paired server it is from, by its server id; `None` for this
     /// server's own.
-    pub fn origin(&self) -> Option<&str> {
+    pub fn origin(&self) -> Option<&crate::ServerId> {
         let origin = self.copies.as_ref()?.origin.as_ref()?;
-        Some(origin.server_id.as_str())
+        Some(&origin.server_id)
     }
 }
 

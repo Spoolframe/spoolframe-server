@@ -32,9 +32,9 @@ pub mod streams;
 // The payloads, which spoolframe-protocol-types defines (no envelope, so a
 // crate can hold them without the wire), at the paths they had here.
 pub use spoolframe_protocol_types::{
-    catalog_changes, device_sign_in, diagnostics, dns_record, downloads, fingerprint, invite,
-    invite_admin, next_up, passkeys, playback, playlists, portable, previews, recently_played,
-    search, server_id, trace, well_known,
+    catalog_changes, device_sign_in, diagnostics, dns_record, downloads, endpoint_key, fingerprint,
+    invite, invite_admin, next_up, passkeys, playback, playlists, portable, previews,
+    recently_played, search, server_id, trace, well_known,
 };
 
 #[cfg(feature = "uniffi")]
@@ -44,7 +44,7 @@ pub use artwork::{ArtworkFace, ArtworkReply, ArtworkRequest, ArtworkResponse, Ar
 pub use catalog_changes::FlushTarget;
 pub use features::{Feature, Features};
 pub use media::{MAX_READ, MediaRead, MediaReadReply, MediaReadResponse, PlaybackHandle};
-#[cfg(feature = "unstable-request-kind")]
+#[cfg(any(test, feature = "unstable-request-kind"))]
 pub use messages::RequestKind;
 pub use messages::{
     AddressNetwork, AuthMethod, BeginInvitePasskey, ChangePassword, ConfirmPassword, DeviceAddress,
@@ -80,6 +80,10 @@ pub use server_id::{APP_RP_DOMAIN, InvalidServerId, SERVER_ID_LEN, ServerId};
 pub use spoolframe_protocol_types::{
     AudioSummary, Featured, FeaturedLimits, FeaturedRow, HiddenUnder, PlanKind, PlanSummary,
     PlayFromChoice, SubtitleHow, SubtitleSummary, VideoSummary,
+};
+pub use spoolframe_protocol_types::{
+    CredentialId, DiagnosticsId, DownloadId, ENDPOINT_KEY_LEN, EndpointKey, InstanceId,
+    InvalidEndpointKey, InviteId, OperationId, PlaylistId, SubtitleDownloadId, UserId,
 };
 
 /// Development ALPN. Breaking revisions currently retain `/1` and require

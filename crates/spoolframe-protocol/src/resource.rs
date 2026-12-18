@@ -1,6 +1,7 @@
 //! One metadata frame followed by exactly `length` raw bytes for every
 //! binary resource. Playback revisions are independent of encoder epochs.
-use crate::{ArtworkFace, ArtworkRequest, Error, MediaRead, PlaybackHandle, SessionId};
+use crate::DownloadId;
+use crate::{ArtworkFace, ArtworkRequest, Error, MediaRead, PlaybackHandle, PlaylistId, SessionId};
 use serde::{Deserialize, Serialize};
 use spoolframe_types::{ArtworkId, SubtitleFormat};
 
@@ -52,7 +53,7 @@ pub enum ResourceRequest {
     /// [`crate::playlists::MAX_ART_BYTES`] (`ImageTooLarge`).
     SetPlaylistArt {
         session: SessionId,
-        id: String,
+        id: PlaylistId,
         length: u64,
     },
     /// Read download `id`'s file (`spoolframe:downloads`): at most
@@ -64,7 +65,7 @@ pub enum ResourceRequest {
     /// state is `ready`. Not a playback: it takes no playback slot.
     Download {
         session: SessionId,
-        id: String,
+        id: DownloadId,
         offset: u64,
         length: u64,
     },
@@ -167,8 +168,8 @@ mod tests {
 
     fn read() -> MediaRead {
         MediaRead {
-            session: SessionId("session".into()),
-            handle: PlaybackHandle("handle".into()),
+            session: SessionId::from("session"),
+            handle: PlaybackHandle::from("handle"),
             offset: 4096,
             length: 1024,
             epoch: 0,
@@ -237,8 +238,8 @@ mod tests {
         use crate::{ArtworkRequest, ArtworkSize};
         use spoolframe_types::{ArtworkId, Namespace};
 
-        let session = || SessionId("session".into());
-        let handle = || PlaybackHandle("handle".into());
+        let session = || SessionId::from("session");
+        let handle = || PlaybackHandle::from("handle");
         let requests = [
             ResourceRequest::Artwork {
                 request: ArtworkRequest {

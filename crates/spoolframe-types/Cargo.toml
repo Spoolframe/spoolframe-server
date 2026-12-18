@@ -14,11 +14,19 @@ default = []
 # UniFFI's traits on the public types, for spoolframe-client-ffi. Off by
 # default: the server never builds UniFFI.
 uniffi = ["dep:uniffi"]
+# SQLite columns of the ids, for the server's stores. Off by default: the
+# clients never build sqlx.
+sqlx = ["dep:sqlx"]
 
 [dependencies]
 serde = { workspace = true }
 # The simple enums' wire names, and a sort's or filter's settings string
 # (wire.rs).
 serde_json = { workspace = true }
+sqlx = { workspace = true, optional = true }
 thiserror = { workspace = true }
 uniffi = { workspace = true, optional = true }
+
+[dev-dependencies]
+# The `sqlx` feature's tests, on an in-memory database.
+tokio = { workspace = true }

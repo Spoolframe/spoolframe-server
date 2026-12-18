@@ -77,7 +77,7 @@ impl LibrarySource {
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct LibraryServer {
     /// Its server id: the origin a `fed:` id names.
-    pub server_id: String,
+    pub server_id: crate::ServerId,
     /// What it calls itself.
     pub name: String,
     /// Whether this server is connected to it now. Offline, what it shared
@@ -220,7 +220,7 @@ pub struct MergeFacts {
     /// title share some, where both catalogs matched it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "uniffi", uniffi(default = []))]
-    pub external_ids: Vec<String>,
+    pub external_ids: Vec<crate::ExternalId>,
 }
 
 impl MergeFacts {

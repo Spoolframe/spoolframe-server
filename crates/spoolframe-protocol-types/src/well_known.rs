@@ -20,6 +20,7 @@ use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::EndpointKey;
 use crate::invite::{Invite, MAX_HINTS, is_relay_url};
 
 /// Where the document is, at the root of the server's web origin.
@@ -36,8 +37,9 @@ pub const MAX_AGE_SECS: u32 = 300;
 /// What a server says of itself at [`PATH`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerDocument {
-    /// The server's `EndpointId`, hex: the key a device dials.
-    pub endpoint_id: String,
+    /// The server's `EndpointId`: the key a device dials. A document
+    /// whose key is not 64 hex digits does not read.
+    pub endpoint_id: EndpointKey,
     /// What the server calls itself.
     pub name: String,
     /// Addresses it may be reached at, `ip:port`.
@@ -56,7 +58,7 @@ impl ServerDocument {
     /// `invite`: the same key, name, addresses, relays and lookup.
     pub fn of(invite: &Invite) -> Self {
         Self {
-            endpoint_id: invite.server.clone(),
+            endpoint_id: invite.server,
             name: invite.name.clone().unwrap_or_default(),
             addrs: invite
                 .addrs
@@ -112,13 +114,12 @@ mod tests {
     #[test]
     fn the_document_says_what_the_invite_link_says() {
         let invite = Invite {
-            server: "ab".repeat(32),
             name: Some("Home Media".into()),
             addrs: vec!["203.0.113.7:7420".parse().unwrap()],
             relays: vec!["https://relay.example.org/".into()],
             lookup: Some("https://dns.example.org/pkarr".into()),
             code: Some("QW7K2MFPXR4T".into()),
-            ..Invite::default()
+            ..Invite::new("ab".repeat(32).parse().unwrap())
         };
         let json = serde_json::to_value(ServerDocument::of(&invite)).unwrap();
         assert_eq!(
@@ -136,7 +137,7 @@ mod tests {
     #[test]
     fn hints_are_read_as_an_invite_links_are() {
         let doc = ServerDocument {
-            endpoint_id: String::new(),
+            endpoint_id: "ab".repeat(32).parse().unwrap(),
             name: String::new(),
             addrs: (0..MAX_HINTS + 3)
                 .map(|i| format!("10.0.0.{}:7420", i % 250))
@@ -158,10 +159,33 @@ mod tests {
         assert_eq!(doc.lookup_url(), None);
     }
 
+    /// A key in either spelling iroh reads (lowercase hex, or base32 in
+    /// either case) reads, as the device's iroh check took it before.
     #[test]
     fn a_document_with_only_a_key_and_name_reads() {
-        let doc: ServerDocument =
-            serde_json::from_str(r#"{"endpoint_id":"ab","name":"x"}"#).unwrap();
-        assert!(doc.addrs.is_empty() && doc.relays.is_empty() && doc.lookup.is_none());
+        for key in [
+            "ab".repeat(32),
+            "VOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOVQ".to_owned(),
+            "vov2xk5lvov2xk5lvov2xk5lvov2xk5lvov2xk5lvov2xk5lvovq".to_owned(),
+        ] {
+            let json = format!(r#"{{"endpoint_id":"{key}","name":"x"}}"#);
+            let doc: ServerDocument = serde_json::from_str(&json).unwrap();
+            assert_eq!(doc.endpoint_id.to_string(), "ab".repeat(32));
+            assert!(doc.addrs.is_empty() && doc.relays.is_empty() && doc.lookup.is_none());
+        }
+    }
+
+    /// The JSON is the one a `String` key gave, and a key iroh would not
+    /// read (too short, or uppercase hex) fails the document, where a
+    /// device refused it at the dial before.
+    #[test]
+    fn a_document_with_a_bad_key_does_not_read() {
+        for key in ["ab".to_owned(), "AB".repeat(32)] {
+            let json = format!(r#"{{"endpoint_id":"{key}","name":"x"}}"#);
+            assert!(
+                serde_json::from_str::<ServerDocument>(&json).is_err(),
+                "{key}"
+            );
+        }
     }
 }

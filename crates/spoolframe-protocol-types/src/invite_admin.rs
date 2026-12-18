@@ -15,6 +15,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use spoolframe_types::{Platform, Role};
 
+use crate::InviteId;
+
 /// What redeeming an invite does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -80,9 +82,9 @@ pub enum InviteOrigin {
     Cli,
     /// An app, on the device it ran on, as its `Hello` named it.
     Device {
-        /// The device's `EndpointId`, hex: an app compares it with its own
-        /// to say "on this device".
-        endpoint_id: String,
+        /// The device's key: an app compares it with its own to say "on
+        /// this device".
+        endpoint_id: crate::EndpointKey,
         #[serde(deserialize_with = "spoolframe_types::required::option")]
         name: Option<String>,
         platform: Platform,
@@ -97,7 +99,7 @@ pub enum InviteOrigin {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InviteSummary {
     /// What `RevokeInvite` takes.
-    pub id: String,
+    pub id: InviteId,
     pub kind: InviteKind,
     #[serde(deserialize_with = "spoolframe_types::required::option")]
     pub note: Option<String>,
@@ -162,7 +164,7 @@ mod tests {
     #[test]
     fn a_device_origin_round_trips() {
         let origin = InviteOrigin::Device {
-            endpoint_id: "ab".repeat(32),
+            endpoint_id: "ab".repeat(32).parse().unwrap(),
             name: Some("Andrey's iPhone".into()),
             platform: Platform::Ios,
         };

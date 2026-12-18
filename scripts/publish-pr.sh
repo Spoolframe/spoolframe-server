@@ -106,10 +106,6 @@ wrong=$(cargo metadata --no-deps --format-version 1 | jq -r --arg v "$version" '
     | (select(.version != $v) | "\($name) is at \(.version)"),
       (.dependencies[]
        | select(.name as $dep | $names | index($dep) != null)
-       # A dev-dependency of a crate on itself (spoolframe-protocol turns on
-       # `unstable-request-kind` for its own tests) is path-only, and cargo
-       # drops it when packaging: nothing to rewrite.
-       | select(.name != $name)
        | select(.req != "=\($v)" or .registry == null)
        | "\($name) -> \(.name) \(.req), registry \(.registry)")
 ')

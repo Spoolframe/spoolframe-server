@@ -20,6 +20,9 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+
+use super::FederationToken;
+use crate::{DownloadId, UserId};
 pub use spoolframe_protocol_types::federation::TokenScope;
 
 /// The home server vouches for its local `user`, who wants `item` of the
@@ -28,8 +31,9 @@ pub use spoolframe_protocol_types::federation::TokenScope;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssertUser {
     /// The user's stable id on the home server: a UUID, never a portable
-    /// user's id.
-    pub user: String,
+    /// user's id. Opaque here: the item's server parses it, and refuses
+    /// one that is not a UUID as `InvalidUser`.
+    pub user: UserId,
     /// Always empty: a server never sends its users' names to another,
     /// which knows them by `user` alone. Kept for the wire; what a server
     /// reads of it is cut to [`crate::MAX_HELLO_TEXT`] characters.
@@ -53,7 +57,7 @@ pub struct AssertUser {
     /// prepares the item's download itself (the home server's own
     /// download, which keeps the record).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub download: Option<String>,
+    pub download: Option<DownloadId>,
 }
 
 impl AssertUser {
@@ -66,25 +70,15 @@ impl AssertUser {
 }
 
 /// The item's server's token for an [`AssertUser`].
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenGranted {
     /// The bearer token: whoever holds it, from the device it is bound to,
-    /// may do what its scope says with the item, once.
-    pub token: String,
+    /// may do what its scope says with the item, once. Its `Debug` keeps
+    /// it out of logs.
+    pub token: FederationToken,
     pub scope: TokenScope,
     /// When it stops working, Unix seconds: minutes from now.
     pub expires_at: i64,
-}
-
-impl fmt::Debug for TokenGranted {
-    // The token opens an item until it expires: keep it out of logs.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TokenGranted")
-            .field("token", &"<redacted>")
-            .field("scope", &self.scope)
-            .field("expires_at", &self.expires_at)
-            .finish()
-    }
 }
 
 /// Why the item's server minted no token. Each is counted against the

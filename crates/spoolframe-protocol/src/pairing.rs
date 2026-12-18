@@ -131,8 +131,8 @@ impl fmt::Debug for PairingCode {
 /// What a pairing link holds.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PairingLink {
-    /// The device's `EndpointId`.
-    pub endpoint: [u8; 32],
+    /// The device's key.
+    pub endpoint: crate::EndpointKey,
     pub code: PairingCode,
     /// What the device calls itself.
     pub name: String,
@@ -146,7 +146,7 @@ impl fmt::Debug for PairingLink {
     // The code pairs: keep it out of logs.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PairingLink")
-            .field("endpoint", &hex(&self.endpoint))
+            .field("endpoint", &self.endpoint.to_string())
             .field("name", &self.name)
             .field("addrs", &self.addrs)
             .field("relays", &self.relays)
@@ -159,11 +159,7 @@ impl PairingLink {
     /// [`MAX_NAME`] characters, the hints to their limits, so what is
     /// written reads back the same.
     pub fn link(&self) -> String {
-        let mut link = format!(
-            "{LINK_PREFIX}e={}&c={}",
-            hex(&self.endpoint),
-            self.code.to_text()
-        );
+        let mut link = format!("{LINK_PREFIX}e={}&c={}", self.endpoint, self.code.to_text());
         let mut add = |key: &str, value: &str| {
             link.push('&');
             link.push_str(key);
@@ -235,7 +231,9 @@ pub fn parse_link(text: &str) -> Result<PairingLink, LinkError> {
         }
     }
     Ok(PairingLink {
-        endpoint: endpoint.ok_or(LinkError::Damaged("no endpoint id"))?,
+        endpoint: crate::EndpointKey::from_bytes(
+            endpoint.ok_or(LinkError::Damaged("no endpoint id"))?,
+        ),
         code: code.ok_or(LinkError::Damaged("no code"))?,
         name,
         addrs,
@@ -306,11 +304,8 @@ impl PairedServer {
     /// is not one; its name cut, and its hints to their limits, a relay
     /// that is not a relay's URL left out.
     pub fn within_bounds(mut self) -> Option<Self> {
-        let key = &self.endpoint_id;
-        if !crate::fingerprint::is_endpoint_hex(key) {
-            return None;
-        }
-        self.endpoint_id = key.to_ascii_lowercase();
+        let key = crate::EndpointKey::from_hex(&self.endpoint_id).ok()?;
+        self.endpoint_id = key.to_string();
         if self.server_id.is_empty() || self.server_id.len() > 128 {
             return None;
         }
@@ -378,10 +373,6 @@ fn cut(name: &str) -> String {
 /// `name` as a pairing carries a name: cut to [`MAX_NAME`] characters.
 pub fn cut_name(name: &str) -> String {
     cut(name)
-}
-
-fn hex(bytes: &[u8; 32]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn unhex(text: &str) -> Option<[u8; 32]> {
@@ -501,7 +492,7 @@ mod tests {
 
     fn sample() -> PairingLink {
         PairingLink {
-            endpoint: [0xab; 32],
+            endpoint: crate::EndpointKey::from_bytes([0xab; 32]),
             code: PairingCode::from_bytes([7; 32]),
             name: "Living room TV & co".into(),
             addrs: vec![
