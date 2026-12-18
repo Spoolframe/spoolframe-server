@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Changed, server and SDK: dependencies updated to their latest
+  compatible versions, among them iroh 1.7.0, tokio 1.54.2, rustls
+  0.23.49, aws-lc-rs 1.20.0, rmcp 3.16.0, tonic 0.14.11, tracing 0.1.45
+  and zip 9.10.0. Passkey checks now use rsa 0.10, which is not affected
+  by the Marvin timing advisory. The SDK still builds with rustc 1.98.
 - Fixed, server: the HTTP playback port (`http-playback`, off by
   default) limits its connections and keeps serving.
 - Fixed, server: a sign-in by password or passkey that overlaps an

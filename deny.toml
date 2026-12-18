@@ -49,11 +49,11 @@ crate = "alass-core"
 expression = "GPL-3.0-only"
 license-files = []
 
-# uclicious-libucl-sys 0.9.2 names only its license file, which is MIT.
+# uclicious-libucl-sys 0.9.4 names only its license file, which is MIT.
 # It links the system's libucl and vendors none of its C. Pinned to the
 # version read, so a new one is looked at again.
 [[licenses.clarify]]
-crate = "uclicious-libucl-sys@0.9.2"
+crate = "uclicious-libucl-sys@0.9.4"
 expression = "MIT"
 license-files = []
 
@@ -61,32 +61,13 @@ license-files = []
 # `cargo deny --locked check advisories` passes and a new one stands out.
 [advisories]
 ignore = [
-  # chrono: unmaintained, not vulnerable, with no fixed version. Our own
-  # code has none left (easy-ffprobe reads its dates with jiff; the server
-  # takes chrono only as a dev-dependency, for openidconnect's test claims).
-  # It still comes in, required and with no feature to turn it off, through
-  # openidconnect and oauth2 (OIDC sign-in), rmcp (MCP; it also turns on
-  # schemars' chrono04) and iroh-relay's tokio-rustls-acme, latest releases
-  # included. Drop this once they move to a maintained date crate.
-  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, not vulnerable; openidconnect, oauth2, rmcp and tokio-rustls-acme require it with no way to turn it off" },
-  # basic-toml: unmaintained, not vulnerable. Read at build time by
-  # askama's derive macro, in uniffi_bindgen: only spoolframe-client-ffi's
-  # `bindgen` feature (its uniffi-bindgen bin) builds it, never the
-  # library an app links or the server.
-  { id = "RUSTSEC-2026-0374", reason = "basic-toml is read only by askama's derive macro, at build time, in the optional bindings generator" },
   # rsa: the Marvin timing attack recovers a private key from many timed
-  # decryptions or signatures. Here rsa comes in twice: 0.9 through
-  # openidconnect, to verify a provider's RS256 ID token signatures, and
-  # 0.10.0-rc.19 through crypto-glue, webauthn-rs 0.6's crypto, to verify
-  # RS256 passkey assertions, both with public keys. webauthn-rs 0.6 takes
-  # no released 0.10; crypto-glue 0.2.2 needs ^0.10.0-rc.18. The server
-  # holds no RSA private key and does no RSA private-key operation. No
-  # fixed rsa release exists.
-  { id = "RUSTSEC-2023-0071", reason = "rsa is used only to verify OIDC ID token and passkey signatures (public keys); no private-key operations" },
-  # paste: unmaintained, not vulnerable. A proc-macro run at build time
-  # (through foyer-memory 0.22.6; iroh 1.5 no longer brings it);
-  # none of it is in the binary.
-  { id = "RUSTSEC-2024-0436", reason = "paste is an unmaintained build-time proc-macro; no code of it runs in the server" },
+  # decryptions or signatures. Fixed in rsa 0.10, which webauthn-rs's
+  # crypto-glue now uses. 0.9 still comes in through openidconnect 4.1
+  # (its latest), only to verify a provider's RS256 ID token signatures
+  # with public keys. The server holds no RSA private key and does no RSA
+  # private-key operation. Drop this once openidconnect moves to 0.10.
+  { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 comes only through openidconnect, to verify OIDC ID token signatures (public keys); no private-key operations" },
 ]
 
 # Several versions of one crate come from upstream (iroh, the HTTP and
