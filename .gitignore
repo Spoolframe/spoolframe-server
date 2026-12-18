@@ -25,5 +25,6 @@ result-*
 # nested repo that `git add -A` would otherwise pick up.
 .claude/
 
-# Fuzz campaign logs
-fuzz/campaign-*.log
+# Left in older checkouts after the fuzz targets moved to spoolframe-fuzz:
+# its corpus can be tens of GB, and the Nix source filter reads this file.
+/fuzz/

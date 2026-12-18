@@ -33,7 +33,7 @@ tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
 libc = { workspace = true }
 
 [features]
-# `fuzzing`: the PMS response parsers, for the fuzz targets in fuzz/.
+# `fuzzing`: the PMS response parsers, for the fuzz targets in the spoolframe-fuzz repository.
 fuzzing = []
 # `test-support`: `PlexCatalog::reaching_inner_hosts`, for tests whose
 # image proxy is on loopback.

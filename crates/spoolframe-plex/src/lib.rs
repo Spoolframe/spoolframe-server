@@ -58,9 +58,9 @@ pub use crate::watch::PlexWatch;
 use crate::convert::ConvertError;
 use crate::wire::{Envelope, MediaContainer, Metadata, SectionKey};
 
-/// The parsers of what a PMS sends, for the fuzz targets (`fuzz/`,
-/// PX-10): they are private otherwise. Not an API; only the `fuzzing`
-/// feature builds it.
+/// The parsers of what a PMS sends, for the fuzz targets (the
+/// spoolframe-fuzz repository, PX-10): they are private otherwise. Not an
+/// API; only the `fuzzing` feature builds it.
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing {

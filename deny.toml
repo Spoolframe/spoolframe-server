@@ -39,8 +39,6 @@ exceptions = [
   # takes obligations away from Apache-2.0.
   { crate = "target-lexicon", allow = ["Apache-2.0 WITH LLVM-exception"] },
 ]
-# The fuzz targets (fuzz/) are checked with fuzz/deny.toml: an exception
-# for a crate a graph lacks is a warning, so each graph names only its own.
 
 # alass-core says "GPL-3.0", SPDX's deprecated name for GPL-3.0-only, and
 # ships no license file.

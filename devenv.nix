@@ -550,8 +550,7 @@ in {
       };
       "ci:audit" = {
         description = "Audit dependencies for known vulnerabilities";
-        # Both lockfiles: the fuzz targets are a workspace of their own.
-        exec = "cargo audit && cargo audit --file fuzz/Cargo.lock";
+        exec = "cargo audit";
       };
       "ci:doc" = {
         description = "Build documentation";

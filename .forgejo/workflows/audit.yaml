@@ -1,11 +1,11 @@
 name: Audit
 
 # New RustSec advisories land against crates already in Cargo.lock, with
-# no change here to run CI: this audits master's two lockfiles (the
-# workspace's and fuzz/'s) every day, and on demand. The accepted
-# advisories are in .cargo/audit.toml, the same as deny.toml's. A failed
-# run is the alert: fix it with `cargo update -p <crate>`, or accept the
-# advisory in both files with its reason.
+# no change here to run CI: this audits master's Cargo.lock every day, and
+# on demand. The accepted advisories are in .cargo/audit.toml, the same as
+# deny.toml's. A failed run is the alert: fix it with `cargo update -p
+# <crate>`, or accept the advisory in both files with its reason.
+# spoolframe-fuzz audits its own lockfile.
 on:
   schedule:
     # 06:17 UTC daily: off the hour, when scheduled runs pile up.

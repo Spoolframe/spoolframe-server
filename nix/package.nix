@@ -33,10 +33,10 @@
   };
 
   # lib.cleanSource (not a .rs/.toml filter): the web UI's assets, CSS and
-  # migrations are build inputs too. Less what .gitignore leaves out: in a checkout with no .git (a jj
-  # workspace) cleanSource kept every build's target/ and fuzz/'s corpus,
-  # some 27 GB copied per build, and a server rebuilt whenever they changed.
-  # fuzz/ is its own workspace, not a member.
+  # migrations are build inputs too. Less what .gitignore leaves out: in a
+  # checkout with no .git (a jj workspace) cleanSource kept every build's
+  # target/, some 27 GB copied per build, and a server rebuilt whenever they
+  # changed.
   src = let
     root = toString ./..;
   in
@@ -50,7 +50,7 @@
           (type == "directory" && base == "target")
           || lib.hasPrefix ".devenv" base
           || base == ".direnv"
-          || lib.elem rel ["fuzz" ".dev-state" "dev.ucl" "dev-server.log" "crates/spoolframe-web/dist"]
+          || lib.elem rel [".dev-state" "dev.ucl" "dev-server.log" "crates/spoolframe-web/dist"]
         );
     };
 

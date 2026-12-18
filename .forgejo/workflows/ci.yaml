@@ -60,7 +60,7 @@ jobs:
         run: devenv --no-tui tasks run --profile ci ci:style
 
       # ci:static runs spoolframe:licenses first (scripts/check-licenses.sh:
-      # cargo deny over the server, the SDK and the fuzz workspace) and
+      # cargo deny over the server and the SDK) and
       # spoolframe:licenses-list (the admin pages' open source license list
       # is current with Cargo.lock), then clippy for the host and for wasm32.
       - name: ci:static
