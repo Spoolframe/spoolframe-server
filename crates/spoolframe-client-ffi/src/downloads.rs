@@ -43,6 +43,11 @@ pub enum DownloadNotice {
     /// `missed` changes were dropped while the app was behind: read the
     /// lists again.
     Lagged { missed: u64 },
+    /// Download `key`'s file was found damaged on this device after it
+    /// was done, read back from the disk: it is gone, and the download
+    /// is being downloaded again (the `Changed` before this shows it so).
+    /// It needs nothing of the user.
+    Damaged { key: String },
 }
 
 #[uniffi::export]
@@ -331,6 +336,20 @@ impl SpoolClient {
         self.client.downloads().set_network(kind);
     }
 
+    /// The app went to the background or came back to the foreground.
+    /// Call it from the app's lifecycle notifications: iOS, iPadOS and
+    /// tvOS, the app-level `UIApplication.didEnterBackgroundNotification`
+    /// and `willEnterForegroundNotification` (on an iPad with several
+    /// scenes, a scene's `sceneDidEnterBackground` fires while another
+    /// scene is on screen: use the scene hooks only in a single-scene
+    /// app); Android, `ProcessLifecycleOwner`'s `onStop` and `onStart`.
+    /// While in the background, the read back of done downloads, which
+    /// checks each file once on the disk, does not start another step;
+    /// downloads go on. `Foreground` until it is called.
+    pub fn set_app_state(&self, state: sdk::AppState) {
+        self.client.downloads().set_app_state(state);
+    }
+
     /// The app shows `server`'s `user_id`: the downloads, their watch
     /// state and events are theirs from now on. Another profile than
     /// before starts locked if its PIN is asked for on this device.
@@ -614,6 +633,7 @@ impl DownloadWatch {
                     user: user.into_string(),
                     items,
                 },
+                Ok(sdk::DownloadEvent::Damaged { key }) => DownloadNotice::Damaged { key },
                 Err(RecvError::Lagged(missed)) => DownloadNotice::Lagged { missed },
                 Err(RecvError::Closed) => return None,
             })

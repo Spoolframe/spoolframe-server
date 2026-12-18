@@ -755,6 +755,12 @@ struct Inner {
     /// True once its player read a byte, or it ended or was closed: what
     /// opening the next one waits for ([`ManagedPlayback::open_after`]).
     settled: watch::Sender<bool>,
+    /// Held from its start until it is closed or dropped, when its backend
+    /// is a session's (each way the SDK opens one: [`Session::open_playback`],
+    /// [`Session::open_any_playback`]'s paired route, the next item, a
+    /// player session): the read back of done downloads waits meanwhile,
+    /// so it takes no disk from the playback.
+    playing: Mutex<Option<crate::downloads::Busy>>,
 }
 
 /// A live playback with shared recovery, bounded progress reporting and cleanup.
@@ -1112,6 +1118,11 @@ impl ManagedPlayback {
         playback: Playback,
     ) -> Self {
         let selection = playback.chosen.map(|c| c.selection).or(selection);
+        // A session's playback (a paired server's route answers with its
+        // home session): its client's downloads give way to it.
+        let playing = backend
+            .next_session()
+            .map(|session| session.client.inner.downloads.playing());
         let (changed, _) = watch::channel(playback.clone());
         let (errors, _) = broadcast::channel(16);
         let notify = Arc::new(Notify::new());
@@ -1163,6 +1174,7 @@ impl ManagedPlayback {
             segment_feed: std::sync::OnceLock::new(),
             reading_ahead: std::sync::atomic::AtomicBool::new(false),
             settled: watch::Sender::new(false),
+            playing: Mutex::new(playing),
         });
         // A share of the server's uplink that moved: a playback in
         // Auto plans itself again where the viewer is, as the viewer's own
@@ -1510,7 +1522,15 @@ impl ManagedPlayback {
         tracing::info!(handle = %handle.as_str(), "an admin stopped the playback");
         state.ended = Some(SdkError::PlaybackStopped);
         drop(state);
+        self.over_for_good();
+    }
+
+    /// Ended for good, or closed: what opening the next one waits for is
+    /// settled, and the read back of done downloads waits on it no more,
+    /// though the app may hold it on to show how it ended.
+    fn over_for_good(&self) {
         self.0.settled.send_replace(true);
+        self.0.playing.lock().take();
     }
     /// The live playback, and what a read of it now is opened under, taken
     /// together.
@@ -2205,7 +2225,7 @@ impl ManagedPlayback {
                 if revival(restart) && ends_for_good(&error) {
                     tracing::info!(handle = %old.as_str(), %error, "the playback cannot be resumed");
                     self.0.state.lock().ended = Some(error.clone());
-                    self.0.settled.send_replace(true);
+                    self.over_for_good();
                 }
                 return Err(error);
             }
@@ -2215,7 +2235,7 @@ impl ManagedPlayback {
             // Dropping the admission stops the new playback.
             tracing::info!(handle = %old.as_str(), "the resumed playback plays differently; not swapped in");
             self.0.state.lock().ended = Some(SdkError::PlaybackChanged);
-            self.0.settled.send_replace(true);
+            self.over_for_good();
             return Err(SdkError::PlaybackChanged);
         }
         let next = admission.playback.take().expect("admitted playback");
@@ -2742,7 +2762,7 @@ impl ManagedPlayback {
         }
         drop(state);
         if !retry {
-            self.0.settled.send_replace(true);
+            self.over_for_good();
         }
         if let Err(error) = &stop
             && owed::owed_after(error)
@@ -2833,7 +2853,7 @@ impl ManagedPlayback {
                     state.ended.get_or_insert(error.clone());
                     state.pending = None;
                     drop(state);
-                    self.0.settled.send_replace(true);
+                    self.over_for_good();
                 }
                 Err(error)
             }
@@ -4156,6 +4176,23 @@ mod tests {
         assert_eq!(p.stopped(), Some(PlaybackStopped::ByAdmin));
         assert_eq!(p.read(0, 1).await, Err(SdkError::PlaybackStopped));
         assert_eq!(b.starts.load(SeqCst), 1);
+    }
+
+    /// Codex #4: an admin's stop ends a playback for good: the read back of
+    /// done downloads no longer waits on it while the app holds it.
+    #[tokio::test]
+    async fn an_admin_stopped_playback_held_by_the_app_lets_downloads_be_read_back() {
+        let downloads = crate::downloads::Shared::new(None);
+        let (b, _link) = on_a_link();
+        let p = open(b.clone()).await;
+        // As adopt takes it for a session's playback.
+        *p.0.playing.lock() = Some(downloads.playing());
+        let while_playing = downloads.is_quiet();
+        b.stopped.store(true, SeqCst);
+        assert_eq!(p.read(0, 1).await, Err(SdkError::PlaybackStopped));
+        // Still held, to show how it ended.
+        assert_eq!(p.stopped(), Some(PlaybackStopped::ByAdmin));
+        assert_eq!((while_playing, downloads.is_quiet()), (false, true));
     }
 
     /// A read the admin's stop refused ends the playback for good: a

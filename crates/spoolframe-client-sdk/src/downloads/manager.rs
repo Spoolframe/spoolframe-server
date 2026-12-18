@@ -663,6 +663,9 @@ async fn transferring(
     let (Some(id), Some(size), Some(sha256)) = (m.id.clone(), m.size, m.sha256.clone()) else {
         return to_prepare(shared, &m.key, false).await;
     };
+    // What reread waits on, until this returns: the whole-file reads
+    // below too, not only the transfer.
+    let _moving = shared.moving();
     // Kept before its manifest said so (a crash between the two).
     let kept_already = match store.media(&m) {
         Some(media) => {
@@ -680,10 +683,11 @@ async fn transferring(
         }
         None => None,
     };
+    // Read whole to tell: checked on the disk, so not read again.
     if let Some(media) = kept_already
         && sha256_file(&media).await.map_err(disk)? == sha256
     {
-        return finish(shared, session, &m, id.as_str(), size).await;
+        return finish(shared, session, &m, id.as_str(), size, Checked::OnDisk).await;
     }
     // A track kept from listening that is this very file: moved here,
     // with nothing fetched.
@@ -699,6 +703,7 @@ async fn transferring(
         && let (Some(from), Some(to)) = (store.media(&kept), store.media(&m))
         && music::kept_is(&kept, &from, &sha256).await
     {
+        let checked = promoted(&kept);
         let moved = {
             let (store, dir, kept) = (store.clone(), store.dir(&m), kept.clone());
             shared
@@ -733,21 +738,35 @@ async fn transferring(
                         Ok(())
                     })
                     .await?;
-                return finish(shared, session, &m, id.as_str(), size).await;
+                return finish(shared, session, &m, id.as_str(), size, checked).await;
             }
             Err(e) => tracing::info!(error = %e, "a kept track not moved to its download; fetched"),
         }
     }
     let part = store.part(&m);
-    let mut writer = BlockWriter::open(&part, size, m.offset)
+    let kept_hash = shared.take_kept_hash(&m.key, &sha256);
+    // A restart's hash of the bytes kept stops as the transfer would.
+    let go_on = {
+        let (shared, key) = (shared.clone(), m.key.clone());
+        move || !shared.should_stop(&key)
+    };
+    let Some(mut writer) = BlockWriter::open_hashed(&part, size, m.offset, kept_hash, go_on)
         .await
-        .map_err(disk)?;
+        .map_err(disk)?
+    else {
+        return Ok(Step::Stop);
+    };
     let needed = (size - writer.contiguous()).saturating_add(HEADROOM);
     if let Some(failed) = no_room(needed, shared.available_now(store).await?) {
         return fail(shared, &m.key, failed).await;
     }
-    let save = |offset: u64| {
+    // The bytes synced are saved as kept, and their hash kept in memory
+    // with them: going on in this process reads none of them again.
+    let save = |offset: u64, hash: Option<super::writer::KeptHash>| {
         let sha256 = sha256.clone();
+        if let Some(hash) = hash {
+            shared.keep_hash(&m.key, &sha256, hash);
+        }
         shared.update(&m.key, move |m| {
             if m.sha256.as_deref() == Some(sha256.as_str()) {
                 m.offset = offset;
@@ -762,7 +781,7 @@ async fn transferring(
         let offset = writer.contiguous();
         if shared.should_stop(&m.key) {
             writer.sync().await.map_err(disk)?;
-            save(offset).await?;
+            save(offset, writer.hash_so_far()).await?;
             return Ok(Step::Stop);
         }
         let read = match &direct {
@@ -780,7 +799,7 @@ async fn transferring(
             }
             Err(e) => {
                 writer.sync().await.map_err(disk)?;
-                save(offset).await?;
+                save(offset, writer.hash_so_far()).await?;
                 return match e {
                     // Gone from the server (cancelled, or its rows
                     // dropped), or no longer ready there (its file removed
@@ -806,31 +825,42 @@ async fn transferring(
                 "an empty read at {offset} of {size} bytes"
             )));
         }
-        writer.write_at(offset, &bytes).await.map_err(disk)?;
+        writer.append(bytes).await.map_err(disk)?;
+        #[cfg(any(test, feature = "test-holds"))]
+        shared.holds.transfer_piece.wait().await;
         shared
             .received
             .lock()
             .insert((m.key.clone(), None), writer.contiguous());
         if writer.unsynced() >= SYNC_EVERY {
             writer.sync().await.map_err(disk)?;
-            save(writer.contiguous()).await?;
+            save(writer.contiguous(), writer.hash_so_far()).await?;
         } else {
             shared.emit(&m).await;
         }
     }
-    // Whole: the paired server's session for this download is ended, and
-    // its place under that server's token caps let go.
-    if let Some(remote) = direct.take()
-        && let Err(e) = remote.session.call(Request::Logout).await
-    {
-        tracing::debug!(key = m.key, error = %e, "a paired server's download session was not ended");
-    }
     let media = store
         .media(&m)
         .ok_or_else(|| SdkError::Protocol("a ready download with no container".into()))?;
-    match writer.finish(&media, Some(&sha256)).await {
-        Ok(()) => finish(shared, session, &m, id.as_str(), size).await,
+    let finished = writer.finish(&media, Some(&sha256)).await;
+    // Whole: the paired server's session for this download is ended, and
+    // its place under that server's token caps let go. After the file is
+    // kept, and after Done, which waits on no server.
+    let logout = async {
+        if let Some(remote) = direct.take()
+            && let Err(e) = remote.session.call(Request::Logout).await
+        {
+            tracing::debug!(key = m.key, error = %e, "a paired server's download session was not ended");
+        }
+    };
+    match finished {
+        Ok(()) => {
+            let step = finish(shared, session, &m, id.as_str(), size, Checked::AsWritten).await;
+            logout.await;
+            step
+        }
         Err(Unfinished::Damaged) => {
+            logout.await;
             shared
                 .update(&m.key, |m| {
                     m.offset = 0;
@@ -847,7 +877,10 @@ async fn transferring(
             )
             .await
         }
-        Err(Unfinished::Io(e)) => Err(disk(e)),
+        Err(Unfinished::Io(e)) => {
+            logout.await;
+            Err(disk(e))
+        }
         Err(Unfinished::Incomplete) => unreachable!("the loop ends once it is whole"),
     }
 }
@@ -968,27 +1001,56 @@ async fn fail(shared: &Shared, key: &str, failed: DownloadPhase) -> Result<Step,
     Ok(Step::Stop)
 }
 
-/// `m`'s file is here, whole and checked: the server is told it may let
-/// it go (once; one not told keeps it until a day after the last read),
-/// and it is done.
+/// How a track kept from listening, moved to its download, was checked:
+/// one kept with no SHA-256 was hashed from the disk whole to tell it is
+/// the file ([`music::kept_is`]), and is not read back again.
+fn promoted(kept: &Manifest) -> Checked {
+    match kept.sha256 {
+        Some(_) => Checked::AsWritten,
+        None => Checked::OnDisk,
+    }
+}
+
+/// How a finished file's SHA-256 was checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Checked {
+    /// As its bytes were written, or as kept with it: it is still to be
+    /// read back from the disk (`reread`).
+    AsWritten,
+    /// Read back from the disk whole.
+    OnDisk,
+}
+
+/// `m`'s file is here, whole and `checked`: it is done, at once; then
+/// the server is told it may let it go (once; one not told keeps it
+/// until a day after the last read), which Done does not wait for. One
+/// checked only as written is read back later, in the background.
 async fn finish(
     shared: &Shared,
     session: &Session,
     m: &Manifest,
     id: &str,
     size: u64,
+    checked: Checked,
 ) -> Result<Step, SdkError> {
-    if let Err(e) = cancel(session, id).await {
-        tracing::info!(id, error = %e, "the server was not told a download finished");
-    }
+    shared.forget_hash(&m.key);
     shared
         .update(&m.key, |m| {
             m.phase = DownloadPhase::Done;
             m.offset = size;
             m.note = None;
+            m.unverified = checked == Checked::AsWritten;
             Ok(())
         })
         .await?;
+    if checked == Checked::AsWritten {
+        shared.reread_later(&m.key);
+    }
+    #[cfg(any(test, feature = "test-holds"))]
+    shared.holds.done.wait().await;
+    if let Err(e) = cancel(session, id).await {
+        tracing::info!(id, error = %e, "the server was not told a download finished");
+    }
     // The same track kept from listening in another quality: the download
     // stands for it now.
     if m.kind == EntryKind::Track
@@ -1491,6 +1553,21 @@ mod tests {
             LocalWatch::default(),
             1,
         )
+    }
+
+    /// Codex P2: a track kept from listening with no SHA-256 was hashed
+    /// from the disk whole to tell it is the download's file: moved to
+    /// its download, it is not read back again. One kept with its SHA-256
+    /// was not read, and is.
+    #[test]
+    fn a_kept_track_read_whole_to_promote_it_is_not_read_back_again() {
+        let mut kept = film_manifest();
+        let hashed_from_disk = promoted(&kept);
+        kept.sha256 = Some("ab".repeat(32));
+        assert_eq!(
+            (hashed_from_disk, promoted(&kept)),
+            (Checked::OnDisk, Checked::AsWritten)
+        );
     }
 
     /// The server's cause is the download's.

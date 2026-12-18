@@ -55,6 +55,26 @@
   (was 2 MiB) and 64 MiB on one connection (was unbounded), so a whole
   download read arrives without waiting on flow control (`STREAM_WINDOW`,
   new `CONNECTION_WINDOW`). Tested to hold up to 20% packet loss.
+- Changed, SDK: a download is Done as soon as its last byte arrives.
+  The SDK hashes each piece as it writes it, so it no longer reads the
+  whole file back before Done (18 s for a 1.5 GB film), and Done no
+  longer waits for the server to hear the download finished. After
+  Done, the SDK reads the file back from storage once, in the
+  background, one file at a time. It pauses while anything is
+  downloading, while a playback the SDK runs is open, and while the app
+  is in the background. A Done file plays meanwhile. A file found
+  damaged is deleted and downloaded again: the app gets a `Changed` that
+  shows it preparing, then the new `DownloadEvent::Damaged { key }`
+  (`DownloadNotice.Damaged` in Kotlin and Swift, a new last case). It
+  needs nothing of the user. Damaged a second time in a row, the
+  download fails instead, saying the device's storage damaged it.
+- Added, SDK: `Downloads::set_app_state(AppState)` with `AppState`
+  `Foreground` or `Background` (`setAppState` in Kotlin and Swift).
+  Call it from the app's lifecycle notifications: on iOS, iPadOS and
+  tvOS the app-level `didEnterBackgroundNotification` and
+  `willEnterForegroundNotification` (an iPad's scenes go to the
+  background one by one); on Android, `ProcessLifecycleOwner`. Until it
+  is called, the SDK takes the app to be in the foreground.
 - Fixed, SDK: a server's other address that iroh found just before the
   app closed its connection is kept, and dialled next time. It could be
   lost, so a later dial tried only an address that no longer answered.

@@ -63,20 +63,47 @@ pub fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
 /// written, if another writer (another process on the same directory)
 /// changed it since it was read. Compared just before the rename: a write
 /// in the instant between is written over.
+pub fn replace_if(path: &Path, expected: &[u8], bytes: &[u8]) -> std::io::Result<bool> {
+    let temporary = temporary(path, bytes)?;
+    swap_if(path, &temporary, expected)
+}
+
+/// [`replace_if`] that never makes `path`'s directory again: `false` when
+/// it is gone (another process removed what it held), or goes before the
+/// rename.
 #[expect(
     clippy::disallowed_methods,
     reason = "called only inside spawn_blocking (the downloads' writing)"
 )]
-pub fn replace_if(path: &Path, expected: &[u8], bytes: &[u8]) -> std::io::Result<bool> {
-    let temporary = temporary(path, bytes)?;
+pub fn replace_existing_if(path: &Path, expected: &[u8], bytes: &[u8]) -> std::io::Result<bool> {
+    if !parent(path).is_dir() {
+        return Ok(false);
+    }
+    let temporary = match temporary_in(path, bytes, false) {
+        Ok(temporary) => temporary,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    match swap_if(path, &temporary, expected) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        swapped => swapped,
+    }
+}
+
+/// `temporary` renamed to `path` if `path` holds `expected`, else removed.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only by replace_if and replace_existing_if, on a blocking thread"
+)]
+fn swap_if(path: &Path, temporary: &Path, expected: &[u8]) -> std::io::Result<bool> {
     let replaced = match fs::read(path) {
-        Ok(now) if now == expected => fs::rename(&temporary, path).map(|()| true),
+        Ok(now) if now == expected => fs::rename(temporary, path).map(|()| true),
         Ok(_) => Ok(false),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     };
     if !matches!(replaced, Ok(true)) {
-        let _ = fs::remove_file(&temporary);
+        let _ = fs::remove_file(temporary);
     }
     let replaced = replaced?;
     if replaced {
@@ -87,13 +114,20 @@ pub fn replace_if(path: &Path, expected: &[u8], bytes: &[u8]) -> std::io::Result
 
 /// `bytes` written and synced to a temporary file of this process's
 /// beside `path`, its directory made if it is not there.
+fn temporary(path: &Path, bytes: &[u8]) -> std::io::Result<std::path::PathBuf> {
+    temporary_in(path, bytes, true)
+}
+
+/// [`temporary`], its directory made only if `make_dir`.
 #[expect(
     clippy::disallowed_methods,
-    reason = "called only by write, write_new and replace_if, on a blocking thread"
+    reason = "called only by temporary and replace_existing_if, on a blocking thread"
 )]
-fn temporary(path: &Path, bytes: &[u8]) -> std::io::Result<std::path::PathBuf> {
+fn temporary_in(path: &Path, bytes: &[u8], make_dir: bool) -> std::io::Result<std::path::PathBuf> {
     let dir = parent(path);
-    fs::create_dir_all(dir)?;
+    if make_dir {
+        fs::create_dir_all(dir)?;
+    }
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let n = WRITES.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();

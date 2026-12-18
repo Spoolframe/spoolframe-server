@@ -6,10 +6,14 @@
 //! artwork beside it. A manager task the [`Client`] owns then follows the
 //! server's preparation (`DownloadChanged` events, and `DownloadStatus`
 //! every few seconds), and once the file is ready reads it in 8 MiB
-//! pieces into `media.part`, from where it stopped. The whole file's
-//! SHA-256 is checked against the server's before it becomes
-//! `media.mp4` or `media.mkv`; then the server is told it is finished
+//! pieces into `media.part`, from where it stopped, hashing each piece
+//! as it is written. The whole file's SHA-256 is checked against the
+//! server's at its last byte, before it becomes `media.mp4` or
+//! `media.mkv`; then the server is told it is finished
 //! (`CancelDownload`). One download moves at a time, the oldest first.
+//! Once done, the file is read back from the disk and checked again, in
+//! the background, one at a time, while nothing is being transferred:
+//! one found damaged is downloaded again ([`DownloadEvent::Damaged`]).
 //!
 //! The manager runs while the client is open, and stops at
 //! [`Client::close`]: a transfer cut off, by that or by a crash, goes on
@@ -53,6 +57,7 @@ pub(crate) use manager::READ;
 mod music;
 mod offline_search;
 pub mod playlist_cache;
+mod reread;
 mod space;
 mod store;
 mod view;
@@ -347,6 +352,12 @@ pub enum DownloadEvent {
         user: UserId,
         items: Vec<MediaId>,
     },
+    /// Download `key`'s file was found damaged on this device after it
+    /// was done: read back from the disk, it was not the server's file.
+    /// The file is gone and the download is being downloaded again; the
+    /// [`DownloadEvent::Changed`] before this shows it so. Say so to the
+    /// user, if anything: it needs nothing of them.
+    Damaged { key: String },
 }
 
 /// The room downloads have ([`Downloads::space`]).
@@ -926,6 +937,33 @@ impl Downloads {
         *self.shared().free_space.lock() = available;
     }
 
+    /// The app went to the background or came back to the foreground.
+    /// Call it from the app's lifecycle notifications:
+    /// - iOS, iPadOS and tvOS: the app-level
+    ///   `UIApplication.didEnterBackgroundNotification` and
+    ///   `willEnterForegroundNotification`. On an iPad with several
+    ///   scenes, a scene's own `sceneDidEnterBackground` fires while
+    ///   another scene is still on screen; use the scene hooks only in a
+    ///   single-scene app.
+    /// - Android: `ProcessLifecycleOwner`'s `onStop` and `onStart`.
+    /// - Linux: when the main window is hidden or minimised to the tray,
+    ///   if the app keeps running.
+    ///
+    /// While in the background, the read back of done downloads, which
+    /// checks each file once on the disk, does not start another step;
+    /// downloads go on as before. [`AppState::Foreground`] until it is
+    /// called.
+    pub fn set_app_state(&self, state: AppState) {
+        self.shared().set_app_state(state);
+    }
+
+    /// Where a test holds the downloads' work mid-way. Never in an app.
+    #[cfg(any(test, feature = "test-holds"))]
+    #[doc(hidden)]
+    pub fn holds(&self) -> &crate::test_holds::DownloadHolds {
+        &self.shared().holds
+    }
+
     /// The user got to `position` in download `key`, playing it here.
     /// What they marked stays; inside the credits (by its markers) or in
     /// the last [`WATCHED_NEAR_END`] it is marked watched. Sent to the
@@ -1146,6 +1184,22 @@ pub(crate) struct Shared {
     /// Bytes on disk of the download being transferred, ahead of its
     /// manifest: by its key, and an audio add-on's by its place too.
     received: Mutex<HashMap<(String, Option<u32>), u64>>,
+    /// What a read back of a done download gives way to: files being
+    /// transferred ([`Shared::moving`]), playbacks ([`Shared::playing`]),
+    /// and the app in the background ([`Downloads::set_app_state`]).
+    activity: Arc<watch::Sender<Activity>>,
+    /// Where a test holds the reread mid-way.
+    #[cfg(any(test, feature = "test-holds"))]
+    holds: crate::test_holds::DownloadHolds,
+    /// The hash of each part's bytes synced so far, by download key, with
+    /// the SHA-256 the part is of: a transfer that goes on in this
+    /// process reads none of them back ([`writer::BlockWriter::open_hashed`]).
+    kept_hashes: Mutex<HashMap<String, (String, writer::KeptHash)>>,
+    /// Downloads done, checked only as they were written, to read back
+    /// ([`Shared::reread_later`]), in order.
+    reread_queue: Mutex<std::collections::VecDeque<String>>,
+    /// Something queued for the reread.
+    reread_wake: Notify,
     /// Servers and users whose offline watch is to be sent.
     sync_wanted: Mutex<HashSet<(EndpointId, UserId)>>,
     /// [`Downloads::set_free_space`].
@@ -1171,6 +1225,8 @@ pub(crate) struct Shared {
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// The follower ([`music::follow_while_connected`]).
     follower: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// The reread ([`reread::run`]).
+    rereader: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// The add-ons being fetched now ([`Downloads::add_tracks`]).
     addons_running: Mutex<addons::Running>,
     /// What is queued for the playlists kept for offline.
@@ -1244,6 +1300,12 @@ impl Shared {
             retry_at: Mutex::default(),
             check_at: Mutex::default(),
             received: Mutex::default(),
+            activity: Arc::new(watch::Sender::new(Activity::default())),
+            #[cfg(any(test, feature = "test-holds"))]
+            holds: crate::test_holds::DownloadHolds::default(),
+            kept_hashes: Mutex::default(),
+            reread_queue: Mutex::default(),
+            reread_wake: Notify::new(),
             sync_wanted: Mutex::default(),
             free_space: Mutex::default(),
             settings: Mutex::new(settings),
@@ -1256,6 +1318,7 @@ impl Shared {
             closed: watch::Sender::new(false),
             task: Mutex::default(),
             follower: Mutex::default(),
+            rereader: Mutex::default(),
             addons_running: Mutex::default(),
             playlists: Arc::default(),
             playlist_reader: Mutex::default(),
@@ -1278,6 +1341,7 @@ impl Shared {
                 client.clone(),
                 self.clone(),
             )));
+            *self.rereader.lock() = Some(tokio::spawn(reread::run(self.clone())));
             *self.playlist_reader.lock() = Some(tokio::spawn(
                 playlist_cache::read_while_connected(client, self.clone()),
             ));
@@ -1310,6 +1374,7 @@ impl Shared {
             self.task.lock().take(),
             self.follower.lock().take(),
             self.playlist_reader.lock().take(),
+            self.rereader.lock().take(),
         ];
         for mut task in tasks.into_iter().flatten() {
             if tokio::time::timeout(Duration::from_secs(5), &mut task)
@@ -1319,6 +1384,17 @@ impl Shared {
                 task.abort();
             }
         }
+    }
+
+    /// The client was dropped without [`Shared::close`]: its tasks end
+    /// as they would at a close (a read back in its step stops at its
+    /// next MiB), and none is waited for.
+    pub(crate) fn client_gone(&self) {
+        self.closed.send_replace(true);
+        self.interrupt.send_modify(|n| *n += 1);
+        self.wake.notify_one();
+        self.follow_wake.notify_one();
+        self.reread_wake.notify_one();
     }
 
     fn store(&self) -> Result<&Store, SdkError> {
@@ -1414,6 +1490,60 @@ impl Shared {
     fn stop(&self, key: &str) {
         self.stopping.lock().insert(key.to_owned());
         self.interrupt.send_modify(|n| *n += 1);
+    }
+
+    /// Download `key` is done, checked only as it was written: its file
+    /// is read back in the background ([`reread`]).
+    pub(super) fn reread_later(&self, key: &str) {
+        self.reread_queue.lock().push_back(key.to_owned());
+        self.reread_wake.notify_one();
+    }
+
+    /// A file is being transferred until the guard is dropped: the
+    /// reread waits meanwhile.
+    pub(super) fn moving(&self) -> Busy {
+        Busy::new(&self.activity, BusyWith::Transfer)
+    }
+
+    /// [`Downloads::set_app_state`].
+    fn set_app_state(&self, state: AppState) {
+        let in_background = state == AppState::Background;
+        self.activity.send_if_modified(|a| {
+            std::mem::replace(&mut a.in_background, in_background) != in_background
+        });
+    }
+
+    /// Keep `hash`, of download `key`'s part of the file of SHA-256
+    /// `sha256` as synced.
+    pub(super) fn keep_hash(&self, key: &str, sha256: &str, hash: writer::KeptHash) {
+        self.kept_hashes
+            .lock()
+            .insert(key.to_owned(), (sha256.to_owned(), hash));
+    }
+
+    /// The hash kept of download `key`'s part, taken, if it is of the
+    /// file of SHA-256 `sha256`. The transfer keeps it again at its next
+    /// sync.
+    pub(super) fn take_kept_hash(&self, key: &str, sha256: &str) -> Option<writer::KeptHash> {
+        let (of, hash) = self.kept_hashes.lock().remove(key)?;
+        (of == sha256).then_some(hash)
+    }
+
+    /// Download `key`'s part is whole, or gone: its hash goes.
+    pub(super) fn forget_hash(&self, key: &str) {
+        self.kept_hashes.lock().remove(key);
+    }
+
+    /// Nothing a reread gives way to is under way.
+    #[cfg(test)]
+    pub(crate) fn is_quiet(&self) -> bool {
+        self.activity.borrow().quiet()
+    }
+
+    /// A playback runs until the guard is dropped: the reread, which
+    /// reads a whole file from the disk, waits meanwhile.
+    pub(crate) fn playing(&self) -> Busy {
+        Busy::new(&self.activity, BusyWith::Playback)
     }
 
     fn should_stop(&self, key: &str) -> bool {
@@ -1711,6 +1841,75 @@ fn free_at(root: &std::path::Path) -> Result<u64, SdkError> {
     space::available(root).map_err(disk)
 }
 
+/// Where the app is, as its lifecycle says ([`Downloads::set_app_state`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+pub enum AppState {
+    /// On screen. What the SDK takes until told otherwise.
+    #[default]
+    Foreground,
+    /// Not on screen: work that is not urgent waits.
+    Background,
+}
+
+/// What the device is doing that a read back of a done download gives
+/// way to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Activity {
+    /// Files being transferred.
+    transferring: usize,
+    /// Playbacks running.
+    playing: usize,
+    /// [`Downloads::set_app_state`].
+    in_background: bool,
+}
+
+impl Activity {
+    /// Nothing that a reread gives way to.
+    pub(super) fn quiet(&self) -> bool {
+        self.transferring == 0 && self.playing == 0 && !self.in_background
+    }
+
+    fn count(&mut self, with: BusyWith) -> &mut usize {
+        match with {
+            BusyWith::Transfer => &mut self.transferring,
+            BusyWith::Playback => &mut self.playing,
+        }
+    }
+}
+
+/// What a [`Busy`] counts.
+#[derive(Debug, Clone, Copy)]
+enum BusyWith {
+    Transfer,
+    Playback,
+}
+
+/// A transfer ([`Shared::moving`]) or a playback ([`Shared::playing`])
+/// under way, until dropped.
+#[derive(Debug)]
+pub(crate) struct Busy {
+    activity: Arc<watch::Sender<Activity>>,
+    with: BusyWith,
+}
+
+impl Busy {
+    fn new(activity: &Arc<watch::Sender<Activity>>, with: BusyWith) -> Self {
+        activity.send_modify(|a| *a.count(with) += 1);
+        Self {
+            activity: activity.clone(),
+            with,
+        }
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        let with = self.with;
+        self.activity.send_modify(|a| *a.count(with) -= 1);
+    }
+}
+
 /// The note of a download under way while the device is on a mobile
 /// network that downloads may not use.
 const WAITING_FOR_NETWORK: &str = "Waiting for Wi-Fi or a wired network";
@@ -1762,9 +1961,9 @@ fn still_shown(locks: &lock::Locks, generation: u64, event: &DownloadEvent) -> b
     }
     match event {
         DownloadEvent::Removed { .. } => true,
-        DownloadEvent::Changed(_) | DownloadEvent::MusicChanged(_) => {
-            !active.as_ref().is_some_and(|(_, _, locked)| *locked)
-        }
+        DownloadEvent::Changed(_)
+        | DownloadEvent::MusicChanged(_)
+        | DownloadEvent::Damaged { .. } => !active.as_ref().is_some_and(|(_, _, locked)| *locked),
         DownloadEvent::WatchSynced { server, user, .. } => shown_to(&active, server, user),
     }
 }

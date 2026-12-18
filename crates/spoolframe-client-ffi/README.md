@@ -107,7 +107,7 @@ Task {
 | `watch_playlists` | `SpoolClient` | `PlaylistNotice` |
 | `watch_libraries` | `SpoolClient` | `LibrariesNotice` |
 | `watch_subtitle_timing` | `SpoolClient` | `SubtitleTimingNotice` |
-| `watch_downloads` | `SpoolClient` | `DownloadNotice` (`Changed`, `Removed`, `Lagged`) |
+| `watch_downloads` | `SpoolClient` | `DownloadNotice` (`Changed`, `Removed`, `MusicChanged`, `WatchSynced`, `Lagged`, `Damaged`: a done file found damaged on the device, after the `Changed` that shows it downloading again) |
 | `watch_running_downloads` | `SpoolClient` | the count of downloads under way, every profile's (`running_downloads()`), after each change; `current()` is it now |
 | `watch_servers` | `SpoolClient` | the server list (`servers()`), after each change to it |
 | `watch_server(endpoint_id)` | `SpoolClient` | `ServerEvent`: what a connection banner shows |

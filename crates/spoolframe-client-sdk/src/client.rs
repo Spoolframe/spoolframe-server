@@ -298,6 +298,9 @@ impl Drop for Inner {
         for (_, link) in self.links.get_mut().drain() {
             link.close();
         }
+        // Its downloads' tasks hold their own share of them, not the
+        // client: told it is gone, they end, as at Client::close.
+        self.downloads.client_gone();
     }
 }
 

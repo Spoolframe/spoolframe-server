@@ -692,6 +692,9 @@ const APP_CALLS: &[&str] = &[
     "savePosition",
     // The player's play and pause, reported at once on pause.
     "setState",
+    // The app's lifecycle: the read back of done downloads waits in the
+    // background (FD-113).
+    "setAppState",
 ];
 
 #[test]

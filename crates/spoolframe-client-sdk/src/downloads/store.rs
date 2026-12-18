@@ -198,6 +198,17 @@ pub(crate) struct Manifest {
     /// How much of `media.part` is known to be on disk (synced).
     pub offset: u64,
     pub phase: DownloadPhase,
+    /// Done, its bytes checked against `sha256` only as they were
+    /// written: its file is still to be read back from the disk and
+    /// checked again (`reread`), once. False when that passed, and for
+    /// one done before (its file was read back whole then).
+    #[serde(default)]
+    pub unverified: bool,
+    /// How many times in a row its file, read back, was damaged: the
+    /// second time it fails instead of being downloaded again
+    /// (`reread`). Cleared when a read back passes.
+    #[serde(default)]
+    pub rereads_failed: u8,
     /// Each user's watch state of it, by user id.
     #[serde(default)]
     pub watches: BTreeMap<UserId, LocalWatch>,
@@ -800,6 +811,46 @@ impl Store {
         ))
     }
 
+    /// `m`'s manifest as it is on the disk now, with its bytes: for a
+    /// change written only if no one changed it since
+    /// ([`Store::replace_if`]). `None` when it is gone.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "called only inside spawn_blocking (reread)"
+    )]
+    pub fn read_with_bytes(&self, m: &Manifest) -> std::io::Result<Option<(Vec<u8>, Manifest)>> {
+        let path = self.dir(m).join(MANIFEST);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Ok(decode_manifest(&path, &bytes)?.map(|m| (bytes, m)))
+    }
+
+    /// Write `m` only if its manifest is still `before` on the disk:
+    /// `false`, and nothing written, when another writer (another client
+    /// on the same directory) changed or removed it since. Its directory
+    /// is never made again. The observer is told whenever something it is
+    /// found by changed, a download that is no longer done too (one read
+    /// back damaged): the offline search drops it.
+    pub fn replace_if(
+        &self,
+        before: &[u8],
+        m: &Manifest,
+        searchable: bool,
+    ) -> std::io::Result<bool> {
+        let json = serde_json::to_vec_pretty(m).map_err(std::io::Error::other)?;
+        let replaced = files::replace_existing_if(&self.dir(m).join(MANIFEST), before, &json)?;
+        if replaced {
+            self.wrote(m, false);
+            if searchable {
+                self.told(m);
+            }
+        }
+        Ok(replaced)
+    }
+
     /// [`Store::write`], telling the observer of a finished entry only
     /// when `searchable`: something it is found by may have changed
     /// ([`searchable_changed`]).
@@ -1003,6 +1054,8 @@ impl Store {
             phase: DownloadPhase::Preparing {
                 server: spoolframe_protocol::downloads::DownloadState::Waiting,
             },
+            unverified: false,
+            rereads_failed: 0,
             note: None,
             asked: false,
             created_at,
@@ -1671,26 +1724,60 @@ pub(crate) async fn sha256_file(path: &Path) -> std::io::Result<String> {
 /// `path`'s SHA-256, as 64 hex digits.
 #[expect(
     clippy::disallowed_methods,
-    reason = "called only inside spawn_blocking (download_sha256)"
+    reason = "called only inside spawn_blocking (sha256_file)"
 )]
 fn sha256_of(path: &Path) -> std::io::Result<String> {
-    use sha2::Digest;
-    use std::io::Read;
+    use sha2::Digest as _;
     let mut file = std::fs::File::open(path)?;
     let mut hasher = sha2::Sha256::new();
+    hash_read(&mut file, &mut hasher, u64::MAX, || true)?;
+    Ok(hex(&hasher.finalize()))
+}
+
+/// How far a [`hash_read`] went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HashRead {
+    /// The bytes hashed.
+    pub read: u64,
+    /// The reader ran out: it was hashed to its end.
+    pub at_end: bool,
+}
+
+/// What `reader` gives, hashed into `hasher`: at most `limit` bytes, a
+/// MiB at a time, each only while `go_on` says so. The one SHA-256 file
+/// reader of the downloads: a whole file, the part a transfer kept, a
+/// step of a done file read back. Blocking: on the blocking pool only.
+pub(super) fn hash_read(
+    reader: &mut impl std::io::Read,
+    hasher: &mut sha2::Sha256,
+    limit: u64,
+    mut go_on: impl FnMut() -> bool,
+) -> std::io::Result<HashRead> {
+    use sha2::Digest as _;
     let mut buf = vec![0u8; 1 << 20];
-    loop {
-        let n = file.read(&mut buf)?;
+    let mut read = 0u64;
+    while read < limit && go_on() {
+        let want = usize::try_from(limit - read).map_or(buf.len(), |left| left.min(buf.len()));
+        let n = match reader.read(&mut buf[..want]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         if n == 0 {
-            break;
+            return Ok(HashRead { read, at_end: true });
         }
         hasher.update(&buf[..n]);
+        read += n as u64;
     }
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+    Ok(HashRead {
+        read,
+        at_end: false,
+    })
+}
+
+/// A digest as lowercase hex digits, as the server gives a SHA-256.
+pub(super) fn hex(digest: &[u8]) -> String {
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]

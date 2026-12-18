@@ -166,10 +166,88 @@ async fn a_download_arrives_whole_checked_and_the_server_lets_it_go() {
         done.file_url.as_deref(),
         Some(url::Url::from_file_path(&path).unwrap().as_str())
     );
-    let rows = server.store.downloads().await.unwrap();
-    assert!(
-        rows.is_empty(),
-        "the server still has the download: {rows:?}"
+    // Told after Done, which does not wait for it.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let rows = server.store.downloads().await.unwrap();
+        if rows.is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the server still has the download: {rows:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    client.close().await;
+    server.stop().await;
+}
+
+/// Codex P2: Done does not wait for the server to hear the download
+/// finished. Held between the two, the download is Done here while the
+/// server still has it.
+#[tokio::test]
+async fn done_comes_before_the_server_is_told_the_download_finished() {
+    let server = server("sdk-downloads-done-first", ServerOptions::default()).await;
+    let dir = TestDir::new("spoolframe-sdk-downloads-done-first").await;
+    let storage = Arc::new(MemoryStorage::default());
+    let client = device(&server, &storage, &dir).await;
+    let downloads = client.downloads();
+    downloads.holds().done.hold();
+    let session = alice(&server, &client).await;
+    let started = start(&client, &session).await;
+    downloads.holds().done.until_at_it(1).await;
+    let phase = downloads.get(&started.key).unwrap().phase;
+    let rows = server.store.downloads().await.unwrap().len();
+    downloads.holds().done.let_go();
+    assert_eq!((phase, rows), (DownloadPhase::Done, 1));
+    client.close().await;
+    server.stop().await;
+}
+
+/// FD-113: a done download's read back waits while another download is
+/// transferring (the manager's transfer holds it back), and goes on once
+/// it is over.
+#[tokio::test]
+async fn a_transfer_holds_back_the_read_back_of_a_done_download() {
+    let server = server("sdk-downloads-reread-waits", ServerOptions::default()).await;
+    let dir = TestDir::new("spoolframe-sdk-downloads-reread-waits").await;
+    let storage = Arc::new(MemoryStorage::default());
+    let client = device(&server, &storage, &dir).await;
+    let downloads = client.downloads();
+    let holds = downloads.holds();
+    holds.reread_starting.hold();
+    let session = alice(&server, &client).await;
+    let first = start(&client, &session).await;
+    assert_eq!(
+        settled(&client, &first.key).await.phase,
+        DownloadPhase::Done
+    );
+    holds.reread_starting.until_at_it(1).await;
+    // Another download of the same film, its own file: held part way.
+    holds.transfer_piece.hold();
+    let second = downloads
+        .start(
+            &session,
+            movie().id(),
+            DownloadSource::Original,
+            DownloadTracks::Chosen {
+                audio: vec![0],
+                subtitles: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(second.key, first.key);
+    holds.transfer_piece.until_at_it(1).await;
+    holds.reread_waiting.hold();
+    holds.reread_starting.let_go();
+    holds.reread_waiting.until_at_it(1).await;
+    holds.reread_waiting.let_go();
+    holds.transfer_piece.let_go();
+    assert_eq!(
+        settled(&client, &second.key).await.phase,
+        DownloadPhase::Done
     );
     client.close().await;
     server.stop().await;
@@ -225,6 +303,89 @@ async fn a_transfer_cut_off_part_way_goes_on_from_where_it_stopped() {
     assert_eq!(server.downloads.sent() - sent_before, size - cut.received);
     again.close().await;
     server.stop().await;
+}
+
+/// FD-113: a done download whose file changes on the disk is caught when
+/// the file is read back: the app is told it was damaged, it is
+/// downloaded again, Done, and its new file reads back whole. The read
+/// back is held before it starts, so the byte is changed first.
+#[tokio::test]
+async fn a_download_damaged_on_disk_after_done_is_downloaded_again() {
+    let server = server("sdk-downloads-damaged", ServerOptions::default()).await;
+    let dir = TestDir::new("spoolframe-sdk-downloads-damaged").await;
+    let storage = Arc::new(MemoryStorage::default());
+    let client = device(&server, &storage, &dir).await;
+    let downloads = client.downloads();
+    let holds = downloads.holds();
+    holds.reread_starting.hold();
+    let session = alice(&server, &client).await;
+    let started = start(&client, &session).await;
+    let done = settled(&client, &started.key).await;
+    assert_eq!(done.phase, DownloadPhase::Done);
+    let path = done.file_path.expect("a done download has its file");
+    holds.reread_starting.until_at_it(1).await;
+
+    let mut damaged = std::fs::read(&path).unwrap();
+    let middle = damaged.len() / 2;
+    damaged[middle] ^= 0xff;
+    std::fs::write(&path, &damaged).unwrap();
+    let mut events = client.download_events();
+    holds.reread_starting.release();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let event = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("the damage was not told")
+            .unwrap();
+        if event
+            == (DownloadEvent::Damaged {
+                key: started.key.clone(),
+            })
+        {
+            break;
+        }
+    }
+
+    let again = settled(&client, &started.key).await;
+    // The new file's read back, held at its start, then let through to
+    // its end.
+    holds.reread_starting.until_at_it(1).await;
+    holds.reread_decided.hold();
+    holds.reread_starting.let_go();
+    holds.reread_decided.until_at_it(1).await;
+    let film = std::fs::read(&server.media).unwrap();
+    let kept = std::fs::read(again.file_path.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        (again.phase, sha256(&kept), unverified(&dir, &started.key)),
+        (DownloadPhase::Done, sha256(&film), Some(false))
+    );
+    holds.reread_decided.let_go();
+    client.close().await;
+    server.stop().await;
+}
+
+/// Whether download `key`'s manifest under `dir` still has its file to
+/// read back; `None` with no manifest of it.
+fn unverified(dir: &Path, key: &str) -> Option<bool> {
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(at) = dirs.pop() {
+        for entry in std::fs::read_dir(&at).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.file_name().is_some_and(|n| n == "manifest.json")
+                && path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|n| n == key)
+            {
+                let manifest: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                return Some(manifest["unverified"].as_bool().unwrap_or(false));
+            }
+        }
+    }
+    None
 }
 
 /// With the server gone, a new start of the app lists the download with

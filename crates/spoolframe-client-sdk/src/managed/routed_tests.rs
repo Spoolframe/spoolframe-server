@@ -194,6 +194,35 @@ impl Paired {
     }
 }
 
+/// FD-113: a paired server's film, opened as the apps open every item
+/// (`open_any_playback`), holds the read back of done downloads off the
+/// disk until it is closed.
+#[tokio::test]
+async fn a_paired_playback_holds_the_read_back_of_downloads_until_closed() {
+    within(async {
+        let p = Paired::start(Features::all()).await;
+        let film = MediaId::federated(
+            &p.paired.server_id().parse().unwrap(),
+            &"plex:movie:1".parse().unwrap(),
+        );
+        let downloads = p.client.inner.downloads.clone();
+        let before = downloads.is_quiet();
+        let playback = p
+            .alice
+            .open_any_playback(&film, None, PlaybackOptions::default())
+            .await
+            .unwrap();
+        let while_open = downloads.is_quiet();
+        playback.close().await.unwrap();
+        assert_eq!(
+            (before, while_open, downloads.is_quiet()),
+            (true, false, true)
+        );
+        p.stop().await;
+    })
+    .await;
+}
+
 /// The SDK saves the paused position at home with no playback,
 /// unthrottled, as a stop would. Its end then (`flush_and_close`, as
 /// `PlayerSession::end`, the next item and `finish` end it) saves it

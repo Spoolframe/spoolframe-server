@@ -23,6 +23,9 @@ uniffi = ["dep:uniffi", "spoolframe-protocol/uniffi", "spoolframe-types/uniffi"]
 # (`Client::allow_http_lookups`), as a test server has no certificate.
 # Never on in an app: the key in the document is what the device dials.
 test-http-lookup = []
+# Holds a test arms to stop the SDK's background work mid-way
+# (`Downloads::holds`). Never on in an app.
+test-holds = []
 
 [dependencies]
 # The PIN checked offline, hashed as the server hashes it.

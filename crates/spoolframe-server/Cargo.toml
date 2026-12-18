@@ -114,7 +114,8 @@ syn = { workspace = true }
 quote = { workspace = true }
 m3u8-rs = { workspace = true }
 # `test-http-lookup`: a test server is looked up over plain HTTP.
-spoolframe-client-sdk = { workspace = true, features = ["test-http-lookup"] }
+# `test-holds`: a download's read back held mid-way.
+spoolframe-client-sdk = { workspace = true, features = ["test-http-lookup", "test-holds"] }
 # The feature-gated calls as the apps make them, through the FFI's objects.
 spoolframe-client-ffi = { path = "../spoolframe-client-ffi" }
 # The bridge as the Apple app serves a playback: `SdkSource` over the

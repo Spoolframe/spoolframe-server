@@ -74,6 +74,9 @@ mod subtitle_search;
 mod subtitle_sync;
 #[cfg(test)]
 mod test_fixtures;
+#[cfg(any(test, feature = "test-holds"))]
+#[doc(hidden)]
+pub mod test_holds;
 mod watch_events;
 pub mod webauthn;
 mod whos_watching;
@@ -102,13 +105,13 @@ pub use downloads::{
     AddonFormat, AddonKind, AddonState, DownloadAddon, DownloadTrack, DownloadTrackSource,
 };
 pub use downloads::{
+    AppState, DownloadEvent, DownloadPhase, DownloadSpace, Downloads, LocalArtwork, LocalDownload,
+    LocalWatch, RunCancel, RunEnd, ShownDownloadEvents, SyncedWatch, WATCHED_NEAR_END,
+};
+pub use downloads::{
     Applied, BatchStart, ChildPlan, DownloadAction, DownloadLibrary, DownloadList, DownloadedShow,
     DownloadsHere, FailedChild, ProfileHere, REFRESH_EVERY, RefreshMissed, RefreshReport,
     RunProgress, RunTally, SkipReason, SkippedChild, UNITS_PER_DOWNLOAD,
-};
-pub use downloads::{
-    DownloadEvent, DownloadPhase, DownloadSpace, Downloads, LocalArtwork, LocalDownload,
-    LocalWatch, RunCancel, RunEnd, ShownDownloadEvents, SyncedWatch, WATCHED_NEAR_END,
 };
 // Music offline, and its wire types.
 pub use dns_discovery::{DomainLookup, TxtError, TxtLookup};

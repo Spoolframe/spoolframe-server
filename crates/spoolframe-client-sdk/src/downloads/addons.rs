@@ -679,6 +679,8 @@ async fn transferring(
     tokio::fs::create_dir_all(to.parent().expect("under the download's directory"))
         .await
         .map_err(disk)?;
+    // What reread waits on, until this returns.
+    let _moving = shared.moving();
     let mut writer = BlockWriter::open(&part, size, addon.addon.received)
         .await
         .map_err(disk)?;
