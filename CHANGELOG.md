@@ -62,6 +62,36 @@
     instead of `Unavailable` with the server's own text. A failed sync is made again at
     its usual time, also when a play reconnected the server
     meanwhile.
+- Fixed, SDK: a film or episode stopped while paused resumes where it
+  stopped.
+  - Played directly from a paired server (experimental `federation`),
+    on a home server with `spoolframe:save-position`: the pause, and a
+    seek while paused, are saved on the home server as they happen,
+    with how long ago the player got there. Before, until the stop's
+    own save reached it, the home server showed an older place, often
+    from several seconds (up to about 20) before the pause: it writes
+    progress at most every 10 seconds. An app that read it straight
+    after the stop resumed early. A paused playback no longer reports
+    its place home every minute, which could overwrite where the person
+    got to on another device meanwhile. A pause that could not be saved
+    is tried again, with its age, and is never sent as a plain report.
+    A home server that refuses the save no longer ends the playback.
+    A pause of any length is one play in the home server's history: the
+    paused playback saves its place there with its age once a minute
+    (and the home server tells the person's other devices each time),
+    which keeps the play open past the server's 30-minute idle limit;
+    before, a pause over 30 minutes split one viewing into two plays.
+    Server: such a save keeps the item's open play going also when a
+    newer place of it is kept; it never opens a play. Local and proxied
+    plays were not split: their paused keep-alive keeps the playback,
+    and its play, open.
+  - Every playback, the home server's own items too: a seek while
+    paused is reported at once. A paused player that says where it is a
+    few frames off, each tick or at `finish`, has been there since it
+    paused, so a playback the server ended under the pause is not saved
+    over a newer place from another device. A player back at a place it
+    was saved at before, after playing on, has it saved again at the
+    end.
 - Changed, SDK: a device takes 16 MiB on one stream before reading it
   (was 2 MiB) and 64 MiB on one connection (was unbounded), so a whole
   download read arrives without waiting on flow control (`STREAM_WINDOW`,
@@ -260,12 +290,11 @@
   that save only, never as a last progress report, and nothing of the
   save fails the end or leaves a `finish` open: the stop's answer is
   the end's. A stop sent again later goes to the server its own handle
-  played on. Limits: a home server without the feature is still sent a
-  plain report at the end; a paused direct play's keep-alive still
-  reports its place home once a minute; when the play's own last
-  report reaches the home server over a second later than the time its
-  end is saved as of, the end is not written and the place stays at
-  that report.
+  played on. Limits: a home server without the feature is still sent
+  plain reports, at a pause and at the end; a report still on its way
+  when the player pauses or stops can reach the home server after the
+  pause's or the end's save and be kept instead, at most 10 seconds of
+  play earlier.
 - Added, SDK: `PlaybackBackend::end(handle, last)`, the app's own end of
   a playback (a close, a finish, a drop), with the player's last
   `Place`, answering `Ended { stopped, saved }`. Its default is `stop`,
