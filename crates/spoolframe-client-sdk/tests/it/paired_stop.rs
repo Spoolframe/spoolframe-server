@@ -353,6 +353,50 @@ async fn a_save_that_waited_for_home_s_connection_is_as_old_as_the_wait() {
     .await;
 }
 
+/// Codex P2-2 (0.22 final): a save whose first send died with its
+/// connection is sent again as old as it is then, not with the first
+/// send's age: the new connection took at least the request's timeout to
+/// come, and a save from another device meanwhile must stay newer. The
+/// changed request goes under a new operation, as the server refuses an
+/// id it saw with another body.
+#[tokio::test]
+async fn a_save_sent_again_on_a_new_connection_is_as_old_as_it_is_then() {
+    within(async {
+        let timeouts = Timeouts {
+            request: Duration::from_secs(1),
+            ..Timeouts::default()
+        };
+        let (p, playback) = playing_directly(Features::all(), timeouts).await;
+        playback.report_position(LAST).unwrap();
+        // Home's connection stops answering: the save sent on it is
+        // never answered, and is sent again on a new one.
+        p.home.kill_open_connections();
+        playback.close().await.unwrap();
+        let sent: Vec<(Option<u64>, Option<String>)> = p
+            .home
+            .invocations("save_position")
+            .into_iter()
+            .filter_map(|wire| match wire.envelope.request {
+                Request::SavePosition { ago_ms, .. } => {
+                    Some((ago_ms, wire.operation.map(|o| o.id.to_string())))
+                }
+                _ => None,
+            })
+            .collect();
+        let [(first_ago, first_id), (again_ago, again_id)] = sent.as_slice() else {
+            panic!("sent once on each connection: {sent:?}");
+        };
+        let first_ago = first_ago.unwrap_or(0);
+        assert!(
+            again_ago.is_some_and(|again| again >= first_ago + 1000),
+            "{sent:?}"
+        );
+        assert_ne!(first_id, again_id);
+        p.stop().await;
+    })
+    .await;
+}
+
 /// A stop the link could not carry is sent again later, to the server
 /// its handle plays on: the handle keeps its route until then. Played
 /// through home first, then from the paired server (home's playback had

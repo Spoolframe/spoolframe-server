@@ -727,9 +727,44 @@ pub(crate) fn fill_random(buf: &mut [u8]) -> Result<(), SdkError> {
     getrandom::fill(buf).map_err(SdkError::NoRandomness)
 }
 
+/// A new time-ordered UUID (v7), as `Uuid::now_v7` makes one, but
+/// [`SdkError::NoRandomness`] where the OS gives no random bytes:
+/// `now_v7` panics then, mid-call in the app.
+pub(crate) fn new_v7() -> Result<uuid::Uuid, SdkError> {
+    v7_from(fill_random)
+}
+
+/// [`new_v7`], its random bytes from `fill`.
+fn v7_from(fill: impl FnOnce(&mut [u8]) -> Result<(), SdkError>) -> Result<uuid::Uuid, SdkError> {
+    let mut random = [0u8; 10];
+    fill(&mut random)?;
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        });
+    Ok(uuid::Builder::from_unix_timestamp_millis(ms, &random).into_uuid())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Codex P3-3 (0.22 final): no random bytes is an error the app is
+    /// given, not a panic in its call.
+    #[test]
+    fn a_uuid_without_random_bytes_is_no_randomness() {
+        let made = v7_from(|_| Err(SdkError::NoRandomness(getrandom::Error::UNSUPPORTED)));
+        assert!(matches!(made, Err(SdkError::NoRandomness(_))), "{made:?}");
+    }
+
+    #[test]
+    fn a_new_uuid_is_a_v7() {
+        assert_eq!(
+            new_v7().unwrap().get_version(),
+            Some(uuid::Version::SortRand)
+        );
+    }
 
     #[test]
     fn a_dead_connection_is_transport() {

@@ -2473,8 +2473,7 @@ impl Client {
         let conn = link.connection(self).await?;
         // The place's age now that there is a connection to send it on.
         if let (Some(place), Request::SavePosition { ago_ms, .. }) = (aged, &mut request) {
-            let ago = u64::try_from(place.ago().as_millis()).unwrap_or(u64::MAX);
-            *ago_ms = Some(ago).filter(|ago| *ago > 0);
+            *ago_ms = age_ms(place);
         }
         let feature = request.feature();
         // Sent again on a new connection only where the server answers it
@@ -2482,15 +2481,9 @@ impl Client {
         // older server, which would do it again.
         let replayed =
             spoolframe_protocol::policy::server_replays(&request, &conn.info.server_version);
-        let operation = (!retry_safe(&request)).then(|| Operation {
-            id: spoolframe_protocol::OperationId::from(uuid::Uuid::now_v7().to_string()),
-            instance: conn.instance.id.clone(),
-            expires_at_ms: conn
-                .instance
-                .time_ms
-                .saturating_add(conn.greeted_at.elapsed().as_millis() as u64)
-                .saturating_add(OPERATION_WINDOW_MS - 1000),
-        });
+        let operation = (!retry_safe(&request))
+            .then(|| operation_on(&conn))
+            .transpose()?;
         let wire = RpcRequest {
             envelope: spoolframe_protocol::RequestEnvelope {
                 session: session.cloned(),
@@ -2501,14 +2494,17 @@ impl Client {
             trace,
         };
         // The exact invocation, including its server incarnation and expiry,
-        // is reused on a reconnect. A restarted server refuses it.
+        // is reused on a reconnect. A restarted server refuses it. An aged
+        // save is the exception: sent again, it is as old as it is then
+        // ([`aged_again`]).
+        let sent = std::sync::atomic::AtomicBool::new(false);
         let mut attempts = 0_u32;
         let reply = loop {
             attempts += 1;
             tracing::Span::current().record("attempts", attempts);
             let reply = self
                 .on_connection(server, session, replayed, |conn| {
-                    let wire = &wire;
+                    let (wire, sent) = (&wire, &sent);
                     async move {
                         // A feature's calls are reached only through `On` or
                         // `Invited`; this stops one on a connection where it
@@ -2519,7 +2515,15 @@ impl Client {
                         {
                             return Err(SdkError::FeatureOff { feature });
                         }
-                        conn.call(wire, limit).await
+                        let again = match aged {
+                            Some(place)
+                                if sent.swap(true, std::sync::atomic::Ordering::Relaxed) =>
+                            {
+                                aged_again(wire, place, &conn)?
+                            }
+                            _ => None,
+                        };
+                        conn.call(again.as_ref().unwrap_or(wire), limit).await
                     }
                 })
                 .await;
@@ -3690,6 +3694,60 @@ fn heard_entry(id: EndpointId, h: Heard) -> ServerEntry {
         relays_edited: false,
         user_addrs: Vec::new(),
     }
+}
+
+/// How long ago the player was at `place`, as a `SavePosition` says it:
+/// `None` for just now.
+fn age_ms(place: crate::Place) -> Option<u64> {
+    Some(u64::try_from(place.ago().as_millis()).unwrap_or(u64::MAX)).filter(|ago| *ago > 0)
+}
+
+/// `wire`, an aged `SavePosition` sent before, as it is sent again on
+/// `conn`: as old as `place` is now, not as it was at the first send. A
+/// reconnect can take seconds, and another device's save meanwhile must
+/// stay newer than this one. `None` when its age is unchanged.
+///
+/// A changed age is a changed request, so it goes under a new operation:
+/// the server fingerprints the whole request, and refuses an id it has
+/// seen with another body (`OperationConflict`) rather than replaying it.
+/// If the first send did reach the server and only its answer was lost,
+/// this one is a second save of the same place at the same moment, which
+/// the server takes as the first (equal, or older and kept out).
+fn aged_again(
+    wire: &RpcRequest,
+    place: crate::Place,
+    conn: &ServerConnection,
+) -> Result<Option<RpcRequest>, SdkError> {
+    let Request::SavePosition { ago_ms, .. } = &wire.envelope.request else {
+        return Ok(None);
+    };
+    let now = age_ms(place);
+    if *ago_ms == now {
+        return Ok(None);
+    }
+    let mut again = wire.clone();
+    if let Request::SavePosition { ago_ms, .. } = &mut again.envelope.request {
+        *ago_ms = now;
+    }
+    if again.operation.is_some() {
+        again.operation = Some(operation_on(conn)?);
+    }
+    Ok(Some(again))
+}
+
+/// A new operation for a request that changes something, sent on `conn`:
+/// its id, the server process it is begun with, and when it expires by
+/// that server's clock.
+fn operation_on(conn: &ServerConnection) -> Result<Operation, SdkError> {
+    Ok(Operation {
+        id: spoolframe_protocol::OperationId::from(crate::error::new_v7()?.to_string()),
+        instance: conn.instance.id.clone(),
+        expires_at_ms: conn
+            .instance
+            .time_ms
+            .saturating_add(conn.greeted_at.elapsed().as_millis() as u64)
+            .saturating_add(OPERATION_WINDOW_MS - 1000),
+    })
 }
 
 #[cfg(test)]

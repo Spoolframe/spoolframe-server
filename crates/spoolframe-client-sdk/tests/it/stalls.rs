@@ -165,6 +165,33 @@ async fn a_device_code_lookup_retries_the_same_invocation() {
     .await;
 }
 
+/// Codex P2-2 (0.22 final): only an aged save is sent again as a new
+/// operation. Any other change sent again on a new connection is the
+/// same invocation, byte for byte, so a server that did it before its
+/// answer was lost replays the answer instead of doing it twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mark_sent_again_on_a_new_connection_keeps_its_operation() {
+    within(async {
+        let stub = Stub::start().await;
+        let (client, alice) = signed_in(&stub).await;
+        stub.kill_open_connections();
+        // The stub has no marks: its answer is an error, sent once the
+        // mark got through on the new connection.
+        let marked = alice.mark_watched(&"plex:movie:1".parse().unwrap()).await;
+        assert!(
+            matches!(marked, Err(SdkError::NotOnServer { .. })),
+            "{marked:?}"
+        );
+        let sent = stub.invocations("mark_watched");
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent[0].operation.is_some());
+        assert_eq!(sent[0], sent[1]);
+        client.close().await;
+        stub.stop().await;
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn binary_replies_are_bounded_and_must_match_their_announced_length() {
     use spoolframe_client_sdk::types::{ArtworkId, Namespace};
