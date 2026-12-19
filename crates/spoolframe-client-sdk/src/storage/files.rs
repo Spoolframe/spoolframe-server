@@ -97,7 +97,11 @@ pub fn replace_existing_if(path: &Path, expected: &[u8], bytes: &[u8]) -> std::i
 )]
 fn swap_if(path: &Path, temporary: &Path, expected: &[u8]) -> std::io::Result<bool> {
     let replaced = match fs::read(path) {
-        Ok(now) if now == expected => fs::rename(temporary, path).map(|()| true),
+        Ok(now) if now == expected => {
+            #[cfg(test)]
+            before_rename::run(path);
+            fs::rename(temporary, path).map(|()| true)
+        }
         Ok(_) => Ok(false),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
@@ -110,6 +114,34 @@ fn swap_if(path: &Path, temporary: &Path, expected: &[u8]) -> std::io::Result<bo
         sync_dir(parent(path))?;
     }
     Ok(replaced)
+}
+
+/// What a test runs inside [`swap_if`]'s window, between the compare and
+/// the rename: where another writer's change would be lost.
+#[cfg(test)]
+pub(crate) mod before_rename {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    type Hook = Box<dyn FnOnce() + Send>;
+
+    static HOOKS: Mutex<Vec<(PathBuf, Hook)>> = Mutex::new(Vec::new());
+
+    /// Run `hook` once, at the next swap of the file at `path`.
+    pub(crate) fn set(path: PathBuf, hook: impl FnOnce() + Send + 'static) {
+        HOOKS.lock().unwrap().push((path, Box::new(hook)));
+    }
+
+    pub(super) fn run(path: &Path) {
+        let hook = {
+            let mut hooks = HOOKS.lock().unwrap();
+            let at = hooks.iter().position(|(p, _)| p == path);
+            at.map(|at| hooks.remove(at).1)
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
 }
 
 /// `bytes` written and synced to a temporary file of this process's

@@ -279,10 +279,10 @@ async fn a_download_removed_meanwhile_is_not_made_again() {
 
 /// Codex P1-2: what a read back found is written only over the manifest
 /// it read. Another client on the same directory that changes the
-/// download meanwhile keeps its change; the read back is left for the
-/// next start.
+/// download meanwhile keeps its change, and the pass is written over it
+/// (Codex P2-4, 0.22 final).
 #[tokio::test]
-async fn a_download_changed_meanwhile_is_not_written_over() {
+async fn a_download_changed_meanwhile_keeps_the_change_and_the_pass() {
     let dir = dir("changed");
     let shared = Shared::new(Some(dir.clone()));
     let store = shared.store().unwrap().clone();
@@ -300,8 +300,102 @@ async fn a_download_changed_meanwhile_is_not_written_over() {
     let now = store.find("cd90").unwrap();
     assert_eq!(
         (now.username.as_str(), now.unverified),
-        ("renamed elsewhere", true)
+        ("renamed elsewhere", false)
     );
+}
+
+/// Codex P2-4 (0.22 final): a file found damaged whose manifest another
+/// client changed meanwhile (a rename) is not left Done and playable: the
+/// manifest is read again, and it is downloaded again with the change
+/// kept.
+#[tokio::test]
+async fn a_damaged_download_changed_meanwhile_is_still_downloaded_again() {
+    let dir = dir("damaged-changed");
+    let shared = Shared::new(Some(dir.clone()));
+    let store = shared.store().unwrap().clone();
+    let mut bad = FILM.to_vec();
+    bad[5] ^= 1;
+    let m = done(&store, "cd91", &bad);
+    let media = store.media(&m).unwrap();
+    shared.holds.reread_deciding.hold();
+    shared.reread_later("cd91");
+    let task = reread_queued(&shared);
+    shared.holds.reread_deciding.until_at_it(1).await;
+    let other = Store::new(dir);
+    let mut theirs = m.clone();
+    theirs.username = "renamed elsewhere".into();
+    other.write(&theirs).unwrap();
+    shared.holds.reread_deciding.let_go();
+    task.await.unwrap();
+    let now = store.find("cd91").unwrap();
+    assert_eq!(
+        (now.username.as_str(), now.phase, media.exists()),
+        (
+            "renamed elsewhere",
+            DownloadPhase::Preparing {
+                server: DownloadState::Waiting
+            },
+            false
+        )
+    );
+}
+
+/// Codex P2-1 (0.22 final): another client on the same directory (a share
+/// extension) that adds a hold while a read back's pass is swapped in,
+/// between the compare and the rename, keeps its hold: it waits for the
+/// directory's lock, then changes the manifest as the pass left it.
+#[tokio::test]
+async fn a_hold_added_by_another_client_inside_the_swap_is_kept() {
+    use std::sync::mpsc;
+    let dir = dir("hold-in-swap");
+    let shared = Shared::new(Some(dir.clone()));
+    let store = shared.store().unwrap().clone();
+    let m = done(&store, "cd92", FILM);
+    let manifest = store.dir(&m).join("manifest.json");
+    let bob = spoolframe_protocol::UserId::from("bob");
+    // The other client: its own lock file descriptor, as another process
+    // has; it finds the lock held, or takes it and adds its hold at once.
+    let (said, heard) = mpsc::channel();
+    let other: Arc<parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
+    let lock_path = dir.join(".manifests.lock");
+    let (other_dir, other_bob, slot) = (dir.clone(), bob.clone(), other.clone());
+    crate::storage::files::before_rename::set(manifest, move || {
+        let writer = std::thread::spawn(move || {
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+                .unwrap();
+            let raced = lock.try_lock().is_ok();
+            said.send(raced).unwrap();
+            if !raced {
+                lock.lock().unwrap();
+            }
+            let other = Store::new(other_dir);
+            let mut theirs = other.find("cd92").unwrap();
+            theirs.add_hold(&crate::downloads::store::Hold::download(&other_bob));
+            other.write(&theirs).unwrap();
+        });
+        // Back to the swap once the other client wrote (it raced in), or
+        // once it waits for the lock.
+        if heard.recv().unwrap() {
+            writer.join().unwrap();
+        } else {
+            *slot.lock() = Some(writer);
+        }
+    });
+    shared.reread_later("cd92");
+    reread_queued(&shared).await.unwrap();
+    let waiting = other.lock().take();
+    if let Some(writer) = waiting {
+        tokio::task::spawn_blocking(move || writer.join().unwrap())
+            .await
+            .unwrap();
+    }
+    let now = shared.store().unwrap().find("cd92").unwrap();
+    assert_eq!((now.held_by(&bob), now.unverified), (true, false));
 }
 
 /// The app in the background holds the read back before its next step,

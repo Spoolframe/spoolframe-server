@@ -51,6 +51,10 @@ const VERSION: u32 = 2;
 /// never makes a name with a `%` not followed by two hex digits.
 const FILES: &str = "%files";
 const MANIFEST: &str = "manifest.json";
+/// The file every client on the directory locks across a change of
+/// manifests ([`Store::lock_manifests`]). A name of no server's
+/// directory: a file, never listed as one.
+const MANIFESTS_LOCK: &str = ".manifests.lock";
 const PART: &str = "media.part";
 const ART: &str = "art";
 /// Offline watch entries of downloads deleted before they were sent,
@@ -446,7 +450,9 @@ pub(crate) struct Store {
     /// The downloads under way, as `(created_at, place, key)`: read from the
     /// disk at first use, then kept by each write and removal here, so
     /// the manager need not read every manifest to find the next.
-    active: Arc<Mutex<Option<Active>>>,
+    active: Arc<Mutex<Running>>,
+    /// Held across a [`Store::rescan`]: one at a time.
+    rescanning: Arc<Mutex<()>>,
     /// How many of every profile's downloads are under way, as `active`
     /// last held: sent on each change of it.
     running: Arc<tokio::sync::watch::Sender<usize>>,
@@ -463,6 +469,13 @@ pub(crate) struct Store {
     /// named at first use ([`Store::listening_parts`]).
     listening: Arc<tokio::sync::OnceCell<PathBuf>>,
 }
+
+/// [`Store::lock_manifests`]'s lock, held until dropped.
+#[derive(Debug)]
+#[must_use = "the lock is let go of when this is dropped"]
+pub(crate) struct ManifestsLock(
+    #[expect(dead_code, reason = "held for its lock")] Option<std::fs::File>,
+);
 
 /// What is told of an entry written finished, or removed.
 #[derive(Default)]
@@ -495,8 +508,21 @@ struct Index {
 /// Each listing directory and its modification time, in path order.
 type Stamp = Vec<(PathBuf, Option<std::time::SystemTime>)>;
 
+/// A download under way, as `(created_at, place, key)`.
+type Entry = (i64, u32, String);
+
 /// Downloads by `(created_at, place, key)`: oldest first.
-type Active = BTreeSet<(i64, u32, String)>;
+type Active = BTreeSet<Entry>;
+
+/// [`Store::active`]'s state.
+#[derive(Debug, Default)]
+struct Running {
+    /// The downloads under way; `None` until first read.
+    set: Option<Active>,
+    /// While a [`Store::rescan`] reads the disk with the lock let go: each
+    /// download noted under way or not meanwhile, laid over what it read.
+    noted: Option<Vec<(bool, Entry)>>,
+}
 
 /// The directories of the downloads of each item, and of each show's
 /// episodes. Tracks are not listed.
@@ -507,6 +533,7 @@ impl Store {
         Self {
             root,
             active: Arc::default(),
+            rescanning: Arc::default(),
             running: Arc::new(tokio::sync::watch::Sender::new(0)),
             items: Arc::default(),
             observer: Arc::default(),
@@ -591,13 +618,44 @@ impl Store {
     /// under way, which it does not.
     pub fn rescan(&self) {
         *self.items.lock() = None;
-        // Read again now, as the store opens (`migrate` rescans first),
-        // under one lock: the downloads under way are never read from the
-        // disk by another caller (the manager's task, the running count an
-        // app's UI thread reads), as they are never found unread.
-        let mut active = self.active.lock();
-        *active = None;
-        self.change_held(&mut active, |_| ());
+        let _one = self.rescanning.lock();
+        {
+            let mut running = self.active.lock();
+            if running.set.is_none() {
+                // The first read, as the store opens (`migrate` rescans
+                // first), under the lock: the downloads under way are
+                // never read from the disk by another caller (the
+                // manager's task, the running count an app's UI thread
+                // reads), as they are never found unread.
+                self.change_held(&mut running, |_| ());
+                return;
+            }
+            running.noted = Some(Vec::new());
+        }
+        // Read again with the lock let go: a whole directory's read never
+        // holds up the manager's pick of its next download or the app's
+        // running count. A write meanwhile still notes itself in the set
+        // as it was, and in `noted`, which is laid over what was read: it
+        // may have come before or after its manifest was read, and is the
+        // newer either way.
+        let mut read: Active = self
+            .scan()
+            .into_iter()
+            .filter(Manifest::under_way)
+            .map(|m| (m.created_at, m.place, m.key))
+            .collect();
+        #[cfg(test)]
+        tests::rescan_read::run(&self.root);
+        let mut running = self.active.lock();
+        for (under_way, entry) in running.noted.take().unwrap_or_default() {
+            if under_way {
+                read.insert(entry);
+            } else {
+                read.remove(&entry);
+            }
+        }
+        running.set = Some(read);
+        self.change_held(&mut running, |_| ());
     }
 
     /// The listing directories as they are now ([`Index::stamp`]).
@@ -708,6 +766,39 @@ impl Store {
                     std::fs::remove_dir_all(old)
                 }
             }
+        }
+    }
+
+    /// Hold off every other client on this directory (another process:
+    /// an iOS share extension or background session, Android's
+    /// WorkManager) from changing a manifest until it is dropped. Each
+    /// client's read, change and write of manifests takes it
+    /// ([`super::Shared::writing`]), so a compare before a rename
+    /// ([`Store::replace_if`]) has no window another client's write lands
+    /// in. An advisory lock on a file of its own: a manifest is replaced
+    /// by renames, which a lock on it would not outlive. Blocking until
+    /// the other client is done; released by the OS if that client dies.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "called only inside spawn_blocking (Shared::writing and Shared::update)"
+    )]
+    pub fn lock_manifests(&self) -> std::io::Result<ManifestsLock> {
+        std::fs::create_dir_all(&self.root)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.root.join(MANIFESTS_LOCK))?;
+        match file.lock() {
+            Ok(()) => Ok(ManifestsLock(Some(file))),
+            // A file system with no locks (some FUSE mounts): as before
+            // there was one, each write still compared or written whole.
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                tracing::debug!(error = %e, "the downloads directory cannot be locked; manifests are changed unlocked");
+                Ok(ManifestsLock(None))
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -892,12 +983,8 @@ impl Store {
     }
 
     /// [`Store::change_active`], its lock held already.
-    fn change_held<T>(
-        &self,
-        active: &mut Option<Active>,
-        change: impl FnOnce(&mut Active) -> T,
-    ) -> T {
-        let active = active.get_or_insert_with(|| {
+    fn change_held<T>(&self, running: &mut Running, change: impl FnOnce(&mut Active) -> T) -> T {
+        let active = running.set.get_or_insert_with(|| {
             self.scan()
                 .into_iter()
                 .filter(Manifest::under_way)
@@ -1003,7 +1090,11 @@ impl Store {
     /// held, so the count sent ([`Store::running`]) is every change.
     fn note(&self, m: &Manifest, under_way: bool) {
         let entry = (m.created_at, m.place, m.key.clone());
-        self.change_active(|active| {
+        let mut running = self.active.lock();
+        if let Some(noted) = &mut running.noted {
+            noted.push((under_way, entry.clone()));
+        }
+        self.change_held(&mut running, |active| {
             if under_way {
                 active.insert(entry);
             } else {
@@ -2145,6 +2236,70 @@ pub(crate) mod tests {
         other.write(&bb).unwrap();
         store.recheck("bb");
         assert!(store.active().is_empty());
+    }
+
+    /// What a test runs in [`Store::rescan`] after its read of the disk,
+    /// before it takes the lock again.
+    pub(crate) mod rescan_read {
+        use std::path::{Path, PathBuf};
+        use std::sync::Mutex;
+
+        type Hook = Box<dyn FnOnce() + Send>;
+
+        static HOOKS: Mutex<Vec<(PathBuf, Hook)>> = Mutex::new(Vec::new());
+
+        /// Run `hook` once, at the next rescan of the store at `root`.
+        pub(crate) fn set(root: PathBuf, hook: impl FnOnce() + Send + 'static) {
+            HOOKS.lock().unwrap().push((root, Box::new(hook)));
+        }
+
+        pub(in super::super) fn run(root: &Path) {
+            let hook = {
+                let mut hooks = HOOKS.lock().unwrap();
+                let at = hooks.iter().position(|(r, _)| r == root);
+                at.map(|at| hooks.remove(at).1)
+            };
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+    }
+
+    /// Codex P3-4 (0.22 final): a rescan reads the directory without
+    /// holding the downloads under way, so the manager's pick of the next
+    /// one (and the app's running count) is answered while it reads; a
+    /// download written meanwhile is kept, though the read missed it.
+    #[test]
+    fn a_rescan_holds_no_one_up_while_it_reads_and_keeps_a_write_made_then() {
+        use std::sync::mpsc;
+        let store = store("rescan");
+        store.write(&manifest("aa", 10)).unwrap();
+        assert_eq!(store.active(), ["aa"]);
+        let (said, heard) = mpsc::channel();
+        let writer: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
+        let answered: Arc<Mutex<Option<Vec<String>>>> = Arc::default();
+        let (other, slot, told) = (store.clone(), writer.clone(), answered.clone());
+        rescan_read::set(store.root().to_path_buf(), move || {
+            *slot.lock() = Some(std::thread::spawn(move || {
+                let keys = other.active();
+                other.write(&manifest("bb", 20)).unwrap();
+                let _ = said.send(keys);
+            }));
+            // Answered while the rescan is between its read and its
+            // write-back, or not within the bound.
+            *told.lock() = heard.recv_timeout(std::time::Duration::from_secs(10)).ok();
+        });
+        store.rescan();
+        let waiting = writer.lock().take();
+        waiting.unwrap().join().unwrap();
+        let answered = answered.lock().take();
+        assert_eq!(
+            (answered, store.active()),
+            (
+                Some(vec!["aa".to_owned()]),
+                vec!["aa".to_owned(), "bb".to_owned()]
+            )
+        );
     }
 
     #[test]

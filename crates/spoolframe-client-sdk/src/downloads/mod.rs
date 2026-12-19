@@ -1158,7 +1158,9 @@ pub(crate) struct Shared {
     store: Option<Store>,
     /// The active profile and the profiles' locks.
     pub(crate) locks: Arc<lock::Locks>,
-    /// Held across each read, change and write of a manifest.
+    /// Held across each read, change and write of a manifest by this
+    /// client; other clients on the directory are held off by
+    /// [`Store::lock_manifests`], taken with it.
     manifests: Arc<tokio::sync::Mutex<()>>,
     /// Something for the manager to do.
     wake: Notify,
@@ -1571,13 +1573,22 @@ impl Shared {
         // lock. The write takes the lock with it: a caller that stops
         // waiting does not let another writer in before it is done.
         let writing = self.manifests.clone().lock_owned().await;
-        let mut m = find_blocking(&store, key)
+        // Other clients on the directory too, from the read to the write.
+        let (locked, found) = {
+            let (store, key) = (store.clone(), key.to_owned());
+            on_disk(move || -> std::io::Result<_> {
+                let locked = store.lock_manifests()?;
+                Ok((locked, store.find(&key)))
+            })
             .await?
-            .ok_or_else(|| SdkError::NotFound(format!("download {key}")))?;
+            .map_err(disk)?
+        };
+        let mut m = found.ok_or_else(|| SdkError::NotFound(format!("download {key}")))?;
         let before = m.clone();
         change(&mut m)?;
         let m = on_disk(move || {
             let _writing = writing;
+            let _locked = locked;
             // Indexed again only when something it is found by changed.
             store
                 .write_with(&m, store::searchable_changed(&before, &m))
@@ -1624,17 +1635,25 @@ impl Shared {
 
     /// `work` on the blocking pool under the manifests' lock, which goes
     /// with it: a caller that stops waiting does not let another writer
-    /// in before it is done.
+    /// in before it is done. Other clients on the same directory are held
+    /// off too ([`Store::lock_manifests`]), so what `work` read of a
+    /// manifest is what it writes over.
     async fn writing<T: Send + 'static>(
         &self,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, SdkError> {
         let writing = self.manifests.clone().lock_owned().await;
+        let store = self.store.clone();
         on_disk(move || {
             let _writing = writing;
-            work()
+            let _locked = store
+                .as_ref()
+                .map(Store::lock_manifests)
+                .transpose()
+                .map_err(disk)?;
+            Ok(work())
         })
-        .await
+        .await?
     }
 
     /// Let go of `hold` on download `key` alone, if something else still

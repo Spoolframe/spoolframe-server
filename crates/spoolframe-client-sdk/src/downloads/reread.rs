@@ -18,8 +18,9 @@
 //! A file that does not pass is downloaded again; damaged a second time
 //! in a row, its download fails ([`Manifest::rereads_failed`]). What is
 //! found is written only over the manifest as it was read, so a download
-//! removed or changed meanwhile (by another client on the same
-//! directory too) is never made again or written over.
+//! removed meanwhile (by another client on the same directory too) is
+//! never made again, and one changed meanwhile keeps the change: its
+//! manifest is read again and what was found written over that.
 //!
 //! The page cache: a file read back seconds after it was written is
 //! mostly still in the OS's cache, which would only hash again what the
@@ -383,10 +384,12 @@ async fn still_due(store: &Store, m: &Manifest) -> Result<bool, Closed> {
     .map_err(|_| Closed)
 }
 
-/// What [`decide`] wrote.
+/// What one try of [`decide`]'s came to.
 enum Decided {
-    /// Nothing: the download changed, or went, meanwhile.
+    /// Nothing: the download went, or is no longer the one due.
     Left,
+    /// Nothing: another client changed its manifest since it was read.
+    Changed,
     /// Its file is another copy than the one read: read back again.
     Replaced,
     /// The download as it is now.
@@ -398,10 +401,17 @@ enum Decided {
 const DAMAGED_AGAIN: &str =
     "The file was damaged on this device's storage twice; check the storage, then try again";
 
+/// How many times [`decide`] writes what was found over a manifest that
+/// another client changed under it, before it reads the file back again.
+const DECIDE_TRIES: usize = 8;
+
 /// Keep what reading `m`'s file back found: `passed`, or not. Written only
 /// over the manifest as it is read here, with the file at `path` still
 /// the `copy` read; a damaged file goes, and its download is prepared
-/// again, or fails the second time in a row.
+/// again, or fails the second time in a row. A manifest another client
+/// changed between the read and the write (a rename, a hold) is read
+/// again and the verdict written over it: dropped, a damaged file would
+/// stay Done and playable until the next start's scan.
 async fn decide(
     shared: &Shared,
     store: &Store,
@@ -416,9 +426,38 @@ async fn decide(
         true => None,
         false => Some(claim.lock().await),
     };
+    for _ in 0..DECIDE_TRIES {
+        match decide_once(shared, store, m, path.clone(), copy, passed).await? {
+            Decided::Changed => {}
+            Decided::Left => return Ok(()),
+            Decided::Replaced => {
+                shared.reread_queue.lock().push_back(m.key.clone());
+                return Ok(());
+            }
+            Decided::Written(now) => return told(shared, *now, passed).await,
+        }
+    }
+    tracing::info!(
+        key = m.key,
+        "a download kept changing while what reading it back found was written; it is read back again"
+    );
+    shared.reread_queue.lock().push_back(m.key.clone());
+    Ok(())
+}
+
+/// One try of [`decide`]'s: the manifest read, and the verdict written
+/// over it if no one changed it since.
+async fn decide_once(
+    shared: &Shared,
+    store: &Store,
+    m: &Manifest,
+    path: PathBuf,
+    copy: Option<FileId>,
+    passed: bool,
+) -> Result<Decided, crate::SdkError> {
     // Read first, as it is now; written below only over these bytes:
     // another client on the same directory may change or remove it
-    // between, which no lock of this one's holds off.
+    // between.
     let read = {
         let (store, m) = (store.clone(), m.clone());
         on_disk(move || store.read_with_bytes(&m))
@@ -426,15 +465,15 @@ async fn decide(
             .map_err(super::disk)?
     };
     let Some((bytes, before)) = read else {
-        return Ok(());
+        return Ok(Decided::Left);
     };
     if !is_due(&before) || before.sha256 != m.sha256 {
-        return Ok(());
+        return Ok(Decided::Left);
     }
     #[cfg(any(test, feature = "test-holds"))]
     shared.holds.reread_deciding.wait().await;
     let store = store.clone();
-    let decided = shared
+    shared
         .writing(move || -> std::io::Result<Decided> {
             if FileId::at(&path)? != copy {
                 return Ok(Decided::Replaced);
@@ -460,7 +499,7 @@ async fn decide(
                 };
             }
             if !store.replace_if(&bytes, &now, searchable_changed(&before, &now))? {
-                return Ok(Decided::Left);
+                return Ok(Decided::Changed);
             }
             if !passed {
                 #[expect(
@@ -477,15 +516,11 @@ async fn decide(
             Ok(Decided::Written(Box::new(now)))
         })
         .await?
-        .map_err(super::disk)?;
-    let now = match decided {
-        Decided::Left => return Ok(()),
-        Decided::Replaced => {
-            shared.reread_queue.lock().push_back(m.key.clone());
-            return Ok(());
-        }
-        Decided::Written(now) => *now,
-    };
+        .map_err(super::disk)
+}
+
+/// Tell what [`decide`] wrote: `now`, the download as it is.
+async fn told(shared: &Shared, now: Manifest, passed: bool) -> Result<(), crate::SdkError> {
     if passed {
         // Nothing an app shows changed.
         return Ok(());
