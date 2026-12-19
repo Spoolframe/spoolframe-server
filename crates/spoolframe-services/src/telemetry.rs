@@ -31,6 +31,8 @@ pub use spoolframe_telemetry::{
 use crate::announce::ServerName;
 use crate::metrics::{Family, Kind, Metrics, Value};
 
+mod endpoint;
+
 /// What a span's `outcome` says of `result`: `ok`, or the error's kind as
 /// the wire names it (`playback_expired`, `busy`), never its words, which
 /// may quote what was asked.
@@ -107,7 +109,8 @@ fn resource(name: &ServerName, endpoint_id: &str) -> Vec<(String, String)> {
 }
 
 /// The registry's side of the export: its counters of the export's own
-/// troubles, and its families and histograms on the export's meter.
+/// troubles, and its families and histograms, and iroh's metrics, on the
+/// export's meter.
 fn hooks(metrics: &Arc<Metrics>) -> Hooks {
     let dropped = metrics.clone();
     let failed = metrics.clone();
@@ -118,6 +121,7 @@ fn hooks(metrics: &Arc<Metrics>) -> Hooks {
         meter: Some(Arc::new(move |provider: Option<&SdkMeterProvider>| {
             if let Some(provider) = provider {
                 observe(provider, &meter);
+                endpoint::observe(provider, &meter);
             }
             // Histogram values go to the export's meter, or nowhere.
             let histograms = provider.map(|p| p.meter(SERVICE_NAME));

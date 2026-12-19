@@ -86,12 +86,21 @@ futures-util = { version = "0.3", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "time", "fs", "signal", "io-util"] }
 
 # Transport and endpoint identity (ARCHITECTURE §11). No default features:
-# aws-lc-rs for TLS, and no portmapper (UPnP/NAT-PMP) or metrics while
-# Phase 1 is LAN only. aws-lc-rs, not ring: it is rustls's own default
-# provider, and the one the other TLS users here can share (below). Its C
-# library builds with cmake (devenv.nix, nix/package.nix). Iroh picks its
-# provider from its own features, so it never falls back to ring while
-# nothing turns on `tls-ring`.
+# aws-lc-rs for TLS, and no portmapper (UPnP/NAT-PMP) while Phase 1 is
+# LAN only. No `metrics` here either: the server's crates turn it on for
+# themselves (FD-121). It only adds `Endpoint::metrics()`; the counting
+# itself comes from iroh-metrics' `metrics`, which the server already had
+# through iroh-relay's `server`, so it costs the server nothing new. The
+# apps never get it: they build the SDK and FFI crates published from
+# here, alone, in their own workspaces, and nothing here builds an app's
+# library together with the server (`cargo tree -e features -p
+# spoolframe-client-sdk` shows no `metrics`). Only this workspace's
+# all-crates checks and tests unify it into the SDK's test builds.
+# aws-lc-rs, not ring: it is rustls's own default provider, and the one
+# the other TLS users here can share (below). Its C library builds with
+# cmake (devenv.nix, nix/package.nix). Iroh picks its provider from its
+# own features, so it never falls back to ring while nothing turns on
+# `tls-ring`.
 # 1.5 at least: it requires noq-proto 1.5, whose merged stream buffers
 # (noq#866) the SDK's 16 MiB STREAM_WINDOW rests on; noq-proto 1.4 closed
 # a connection holding more than 2,048 packets unread.
@@ -103,6 +112,11 @@ iroh = { version = "1.5", default-features = false, features = ["tls-aws-lc-rs"]
 # endpoints (which take that provider), the admin API and Plex. Without it
 # the hybrid is listed last and two peers agree on X25519 alone.
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "prefer-post-quantum"] }
+# The traits that read iroh's metrics groups (FD-121): the server's OTLP
+# export walks the endpoint's counters with them. Its `metrics` feature,
+# which makes the counters count, comes from iroh's `metrics` and
+# iroh-relay's `server`, both in the server's crates only.
+iroh-metrics = { version = "1.0.3", default-features = false }
 # LAN discovery (P1-13). Iroh keeps mDNS out of its own crate since 1.0.
 iroh-mdns-address-lookup = "0.6"
 # Asks the router to forward the server's port over UPnP, NAT-PMP or PCP
@@ -110,7 +124,8 @@ iroh-mdns-address-lookup = "0.6"
 # own port mapper, the crate its `portmapper` feature turns on. Taken
 # directly, by the server only: that feature would make every iroh
 # endpoint in a workspace build map its port, the SDK's and the tests'
-# included. No metrics, as iroh's are off.
+# included. No metrics of its own: the server exports the endpoint's
+# groups (FD-121), which do not include the port mapper's.
 portmapper = { version = "0.20", default-features = false }
 
 # The server database: SQLite through sqlx, with its migrator. Runtime

@@ -505,6 +505,10 @@ impl Server {
             .bind()
             .await
             .map_err(|e| bind_failed(e.to_string()))?;
+        // iroh's own counters, for the OTLP export (FD-121).
+        services
+            .metrics
+            .set_endpoint_metrics(endpoint.metrics().clone());
         if !options.relays.is_empty() {
             tokio::spawn(log_home_relay(endpoint.clone(), services.metrics.clone()));
         }

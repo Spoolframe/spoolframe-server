@@ -15,8 +15,8 @@ pub mod stage;
 
 use parking_lot::RwLock;
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 pub use crate::meter::histogram;
@@ -211,6 +211,9 @@ pub struct Metrics {
     library_items: RwLock<Vec<LibraryItems>>,
     /// How the media tools are confined, as found at start.
     media_sandbox: RwLock<Option<Arc<crate::media_sandbox::SandboxState>>>,
+    /// The endpoint's own counters, once it is bound: what the OTLP
+    /// export reads iroh's metrics from (FD-121). Set once.
+    endpoint: OnceLock<iroh::metrics::EndpointMetrics>,
 }
 
 /// How often the libraries' items are counted: each count asks Plex.
@@ -276,6 +279,7 @@ impl Default for Metrics {
             hole_punches: Default::default(),
             library_items: RwLock::default(),
             media_sandbox: RwLock::default(),
+            endpoint: OnceLock::new(),
         }
     }
 }
@@ -586,6 +590,28 @@ impl Metrics {
                 metrics.sample().await;
             }
         });
+    }
+
+    /// The counters of the endpoint this server is reached at, for the
+    /// OTLP export of iroh's metrics (FD-121). One endpoint per server,
+    /// bound once per process (an in-place restart runs a new process),
+    /// so only the first is kept: a second endpoint's counters start at
+    /// 0, and reading them instead would take a monotonic counter from,
+    /// say, 100 back to 1.
+    pub fn set_endpoint_metrics(&self, metrics: iroh::metrics::EndpointMetrics) {
+        let first = self.endpoint.set(metrics).is_ok();
+        debug_assert!(first, "a server's endpoint metrics are set once");
+        if !first {
+            tracing::warn!(
+                "a second endpoint's iroh metrics are ignored: the first one's are sent"
+            );
+        }
+    }
+
+    /// The endpoint's counters, once [`Metrics::set_endpoint_metrics`]
+    /// gave them.
+    pub(crate) fn endpoint_metrics(&self) -> Option<&iroh::metrics::EndpointMetrics> {
+        self.endpoint.get()
     }
 
     /// What iroh's net report says of the NAT: whether the public address

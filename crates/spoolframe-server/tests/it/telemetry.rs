@@ -1818,3 +1818,71 @@ async fn an_image_read_is_a_resource_span_with_its_fetch_resize_and_write() {
     );
     assert!(attribute(&login.attributes, "peer.streams").is_some());
 }
+
+/// iroh's own counters (FD-121): once a device has connected, the
+/// server's endpoint's are exported as `iroh_<group>_<metric>`, with
+/// iroh's help text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_endpoint_s_iroh_counters_are_exported_once_a_device_connects() {
+    use opentelemetry_proto::tonic::metrics::v1::Metric;
+    use opentelemetry_proto::tonic::metrics::v1::metric::Data;
+    use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value;
+
+    let server = TestServer::start("telemetry-iroh").await;
+    let collector = Collector::http().await;
+    let (telemetry, _subscriber) = telemetry(server.metrics.clone(), timings());
+    telemetry.apply(Some(Config {
+        traces: false,
+        logs: false,
+        ..settings(collector.endpoint(), Protocol::Http)
+    }));
+    let client = server.client().await;
+    client.hello().await;
+
+    // Every export of `name`, oldest first.
+    let all = |name: &str| -> Vec<Metric> {
+        collector
+            .metrics()
+            .iter()
+            .flat_map(|request| &request.resource_metrics)
+            .flat_map(|r| &r.scope_metrics)
+            .flat_map(|s| &s.metrics)
+            .filter(|m| m.name == name)
+            .cloned()
+            .collect()
+    };
+    // The most any one export of `name` counted: an export that came
+    // before the connection, or one sent as a delta of 0, misses nothing.
+    let counted = |name: &str| -> u64 {
+        all(name)
+            .iter()
+            .filter_map(|m| match &m.data {
+                Some(Data::Sum(sum)) => Some(
+                    sum.data_points
+                        .iter()
+                        .filter_map(|p| match p.value {
+                            Some(Value::AsInt(v)) => u64::try_from(v).ok(),
+                            _ => None,
+                        })
+                        .sum::<u64>(),
+                ),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    until("the connection and its datagrams are counted", || {
+        counted("iroh_socket_num_conns_opened") >= 1 && counted("iroh_socket_recv_datagrams") > 0
+    })
+    .await;
+    let opened = all("iroh_socket_num_conns_opened").pop().unwrap();
+    assert!(
+        opened.description.contains("connections opened"),
+        "{opened:?}"
+    );
+    let Some(Data::Sum(sum)) = &opened.data else {
+        panic!("{opened:?}");
+    };
+    assert!(sum.is_monotonic, "{opened:?}");
+    telemetry.shutdown().await;
+}

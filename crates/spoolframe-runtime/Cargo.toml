@@ -81,7 +81,8 @@ spoolframe-protocol = { workspace = true }
 # `unstable-net-report`: the net report, for whether the NAT maps ports
 # per destination (`spoolframe_nat_mapping_varies`). Only exports types;
 # outside iroh's semver, so an iroh bump may need a change there.
-iroh = { workspace = true, features = ["unstable-net-report"] }
+# `metrics`: the endpoint's counters, handed to the OTLP export (FD-121).
+iroh = { workspace = true, features = ["unstable-net-report", "metrics"] }
 # A relay of the operator's own (P6-04), and the relay the relayed
 # connection tests run on loopback (P6-03).
 iroh-relay = { version = "1.5", default-features = false, features = ["server"] }

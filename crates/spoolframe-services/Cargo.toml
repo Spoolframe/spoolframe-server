@@ -22,8 +22,10 @@ blake3 = { workspace = true }
 bytes = { workspace = true }
 # The statuses of several downloads asked at once.
 futures-util = { workspace = true }
-# The device a context names: its endpoint.
-iroh = { workspace = true }
+# The device a context names: its endpoint. `metrics`: the endpoint's
+# counters, sent over OTLP (FD-121); the server's only, never the SDK's.
+iroh = { workspace = true, features = ["metrics"] }
+iroh-metrics = { workspace = true }
 libc = { workspace = true }
 opentelemetry = { workspace = true }
 parking_lot = { workspace = true }
@@ -56,6 +58,8 @@ tracing-opentelemetry = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+# An in-memory metric exporter, for the iroh metrics' temporality tests.
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 # Itself, with the stand-ins its unit tests share with the crates above.
 spoolframe-services = { path = ".", features = ["test-support"] }
 # A stand-in Plex, whose libraries the metrics count.
