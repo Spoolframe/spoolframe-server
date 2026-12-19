@@ -2559,8 +2559,15 @@ not be sent it (`spoolframe:rating-sources`, and `show_type` under
 an older server decodes. Where its absence means something other than
 its default, it is an `Option`, and `None` means "this server does not
 send it": a server that has the field always sends it. Nothing is
-decided from a version number: no server or SDK code reads the other
-side's version to choose what it sends.
+decided from a version number, but for one choice of the SDK's:
+whether to send a request again on a new connection after its answer
+was lost. `UnhideShowFromNextUp`, `BlockShowFromNextUp`,
+`UnblockShowFromNextUp` and `DownloadSubtitle` take an operation id
+since 0.22, and a server before 0.22 does them again whatever their
+id, so the SDK sends them again only to a server whose version, as its
+answer to `Hello` gives it, is 0.22 or later
+(`policy::server_replays`). No other server or SDK
+code reads the other side's version.
 
 The other kind of feature is experimental (PX-49): `http-playback`, `federation`
 and `smart-crop`. A client names those it wants in

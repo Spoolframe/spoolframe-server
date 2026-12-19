@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.22.0 (2026-12-19)
 
 - Added, server: iroh's own counters for the server's endpoint
   (connections, direct and relayed paths, relay connections, bytes by
@@ -58,7 +58,7 @@
   - two servers redeeming each other's invites at the same moment no
     longer wait out a timeout;
   - a pairing whose reply was lost completes when the same invite is
-    redeemed again, from the web UI too;
+    redeemed again, from the web UI too, when both servers run 0.22;
   - one oversized catalog entry no longer stops a library syncing: it
     is shortened, or left out with a warning;
   - operation ids are random, and the artwork cache's cleanup touches
@@ -262,7 +262,15 @@
   `end` and the start of its next item, and a pause's report save the
   position with `SavePosition`. On a server without it, `finish` still
   resumes the playback to save it, while a close drops the position and
-  starts nothing.
+  starts nothing. A `finish` whose position could not be saved (a
+  timeout, the link down), on a playback not over for good, leaves it
+  open with the position still to save: `finish` again saves it, and
+  `close` gives it up. Before, the playback was closed and the position
+  lost. The FFI's `SpoolPlayback.finish` keeps it for the retry too,
+  also when the app stops waiting for the first `finish`; `stop`, or
+  dropping the playback, gives it up. Meanwhile no flush (the
+  background reporter's, or `flush`) sends the position or starts the
+  playback again.
 - Fixed, SDK: a paused playback the server ended is no longer started
   again by its keep-alive, which started a conversion while the screen
   was paused: its position is saved once, the keep-alive stops, and the
@@ -271,7 +279,7 @@
   the server ended: call `set_state` too. A position refused for good
   (`NotFound`) ends the playback, and `finish` closes it.
 - Fixed, SDK: `ManagedPlayback::close` closes the playback when the
-  server cannot be reached: `is_closed()` is true, and a new connection
+  server cannot be reached: `is_closed()` (new) is true, and a new connection
   does not ask after it or resume it. A stop it could not send is sent
   later on the same handle, with the position the link could not carry
   as that playback's report (never by item, so it never lands over
@@ -401,9 +409,7 @@
   show, blocked_at }` in the new module `next_up`. The list is
   retry-safe; each change goes with an operation id, and a retry is
   answered as the first was, so a retry cannot undo a later choice made
-  on another device. The SDK sends a change again after a lost answer
-  only to a 0.22 server or later (`policy::server_replays`): an older
-  one would do it again.
+  on another device.
 - Added, server: a person can take a show off their Next up. "Remove
   from Next up" removes the show's current run: it is back with the
   next episode once they finish another episode of it. "Never in Next
@@ -416,6 +422,9 @@
   their tables, and `show_external_ids`, each show's ids as its episodes
   are saved, which Home matches the show's copies by without asking
   Plex.
+- Upgrade, server: 0.21.3 and older do not start on a database with
+  migration 0073. To go back after the upgrade, restore a backup made
+  before it.
 - Added, web UI: My profile has a "Next up" card listing the shows kept
   out of Next up, each with "Unhide" (`me.nextUpBlocks`,
   `me.unblockNextUp`).
@@ -685,17 +694,6 @@
   open made after it: the key is read, made and stored in a task of its
   own, which holds the lock to its end. Two processes opening at once
   still race: the app's `Storage` has no create-if-absent.
-- Fixed, SDK (playback): a `finish` whose final position could not be
-  saved (a timeout, the link down) while the stop went through can be
-  retried: the playback stays open with the position to save, and
-  `finish` again resumes it on the server to take the position, then
-  stops it. Before, the playback was closed and the position lost. The
-  FFI's `SpoolPlayback.finish` keeps it for the retry too, also when the
-  app stops waiting for the first `finish`; `stop`, or dropping the
-  playback, gives it up. Meanwhile no flush (the background reporter's,
-  or `flush`) sends the position or starts the playback again. New:
-  `ManagedPlayback::is_closed`. `close` gives up a position it cannot
-  save, as before.
 - Fixed, SDK (playback): an HLS segment kept by the FFI from before a
   replan is not served after it: the read says `Replanned` at once, as
   a read from the server does. A playlist whose segment lengths add up
@@ -731,13 +729,11 @@
   a retry is answered as the first was, so a retry after a lost answer
   no longer counts a paired server's download twice. The SDK sends the
   id itself. A server still takes the request without one, from an
-  older SDK.
-- Changed, protocol and SDK: `UnhideShowFromNextUp`,
-  `BlockShowFromNextUp`, `UnblockShowFromNextUp` and `DownloadSubtitle`
-  sent with an operation id across a server restart now fail with
+  older SDK. The SDK sends it again after a lost answer only to a 0.22
+  server or later (`policy::server_replays`): an older one would
+  download it again. Across a server restart it now fails with
   `ServerRestarted`, as every request with an operation id does, rather
-  than being sent again. An app shows the error and lets the person ask
-  again; the request may have been done before the restart.
+  than being sent again; it may have been done before the restart.
 - Changed, server: `opensubtitles.api_url`, `subdl.api_url` and
   `subdl.download_url` take `http://` only on localhost: the account's
   password and the API key go to them. Another `http://` URL is refused
@@ -845,13 +841,52 @@
   test speech it is about seven times faster (0.024 s, from 0.178 s, in
   a release build), and a subtitle shifted by 3.2 s or by 1.75 s was
   put back to within 0.1 s, as with 1.2.
-- Changed, server: the client protocol's pictures, downloads, catalog
-  requests, sign-ins and account requests, playback starts and controls,
-  and retried requests log under `spoolframe_services::assets`,
-  `::download`, `::catalog_service`, `::session`, `::vod` and
-  `::operations`. A filter for the
-  handler's module, such as `spoolframe_server::client=debug`, no longer
-  reaches these lines; `spoolframe_server=debug` still does.
+- Changed, server: the server's code is now in crates of their own, and
+  each part logs under its new crate's name, where it logged under
+  `spoolframe_server::<module>`: for example,
+  `spoolframe_server::playback` is now `spoolframe_vod::playback`. A
+  `SPOOLFRAME_LOG` filter that names an old target still reaches its
+  lines: `spoolframe_server=debug` reaches all of them, and
+  `spoolframe_server::playback=debug` reaches `spoolframe_vod::playback`.
+  A journal grep, a Loki query, an alert or a search of the web UI's
+  Logs page sees only the new target: change them. Each old
+  `spoolframe_server::<module>` is now under:
+  - `spoolframe_kernel`: `admission`, `announce`, `clock`, `connected`,
+    `files`, `identity`, `ifaddrs`, `keyed_locks`, `link_stats`,
+    `principal`, `recent`, `redact`, `refusals`, `sealing`, `store`,
+    `subtitle_site`, `tls`, `wan`;
+  - `spoolframe_session`: `app_passkeys`, `auth`, `connection_users`,
+    `device_sign_in`, `invites`, `oauth`, `oidc`, `pairing_relay`,
+    `passkeys`, `plex_accounts`, `portable`, `remote_sessions`, `ties`;
+  - `spoolframe_library`: `catalog`, `content_changes`, `covers`,
+    `next_up`, `opensubtitles`, `playlists`, `plex_sync`, `search`,
+    `sharing`, `shows`, `subdl`, `subtitle_downloads`, `subtitle_sync`,
+    `tracks`, `watch`;
+  - `spoolframe_vod`: `ahead`, `encode`, `index_ahead`, `ocr_ahead`,
+    `optimized`, `planner`, `playback`, `subtitle_ahead`, `subtitles`,
+    `transcode`, `warm_up`;
+  - `spoolframe_bulk`: `artwork`, `downloads`, `faces`, `hybrid`,
+    `previews`;
+  - `spoolframe_peering`: `federation`, `relay_access`;
+  - `spoolframe_services`: `gpu_status`, `metrics`, `operations`,
+    `playback_debug`, `telemetry`, `uplink`;
+  - `spoolframe_alpn_client1`: `client`, `events`, `protocol_info`;
+  - `spoolframe_http_playback`: `http_playback`;
+  - `spoolframe_runtime`: `admin`, `admin_http`, `backup`, `config`,
+    `libraries`, `logs`, `mcp`, `network`, `own_relay`,
+    `plex_sync_seed`, `relay_nat`, `runtime`, `web`.
+
+  The client protocol's pictures, downloads, catalog requests, sign-ins
+  and account requests, and playback starts and controls, which logged
+  under `spoolframe_server::client`, log under
+  `spoolframe_services::assets`, `::download`, `::catalog_service`,
+  `::session` and `::vod`. A filter such as
+  `spoolframe_server::client=debug` no longer reaches these lines;
+  `spoolframe_server=debug` still does. Some lines keep their old
+  target: `spoolframe_server::client` (a read's and a refusal's),
+  `::link`, `::uplink`, `::content_changes`, `::audit`, `::playback`
+  (an encode's), `::previews::ahead`, `::config::secrets` and
+  `::backup::restore`.
 
 ## 0.21.3 (2026-12-13)
 

@@ -16,7 +16,7 @@ nix build .#docker && ./result | docker load
 docker run -d --name spoolframe \
   -v spoolframe:/var/lib/spoolframe -v /srv/media:/srv/media:ro \
   -p 7420:7420/udp -p 7421:7421 \
-  ghcr.io/spoolframe/spoolframe-server:0.21.3
+  ghcr.io/spoolframe/spoolframe-server:0.22.0
 docker logs spoolframe   # the web UI's address and the setup code
 ```
 
@@ -36,19 +36,19 @@ wizard.
 
 ### Pick a tag for your GPU
 
-The tags share every layer except the GPU drivers. `:0.21.3` and
-`:0.21.3-slim` are for x86-64 and arm64 (Docker picks the host's);
+The tags share every layer except the GPU drivers. `:0.22.0` and
+`:0.22.0-slim` are for x86-64 and arm64 (Docker picks the host's);
 `-nvidia` and `-cpu` are x86-64 only.
-`:0.21` follows the newest 0.21 release and `:latest` the newest
-release (each also with `-slim`, `-nvidia` and `-cpu`); pin `:0.21.3`
+`:0.22` follows the newest 0.22 release and `:latest` the newest
+release (each also with `-slim`, `-nvidia` and `-cpu`); pin `:0.22.0`
 to stay on one.
 
 | Tag | For | Size |
 |---|---|---|
-| `:0.21.3` (`.#docker`) | Any GPU, or if you are not sure: AMD, Intel, NVIDIA, VMs (virgl), Docker Desktop on Windows (WSL2) | ~1.5 GiB |
-| `:0.21.3-slim` (`.#docker-slim`) | A recent AMD or Intel GPU (radeonsi, RADV, ANV, iHD) | ~640 MiB |
-| `:0.21.3-nvidia` (`.#docker-nvidia`) | NVIDIA | ~500 MiB |
-| `:0.21.3-cpu` | No GPU. The same image as `-nvidia`. | ~500 MiB |
+| `:0.22.0` (`.#docker`) | Any GPU, or if you are not sure: AMD, Intel, NVIDIA, VMs (virgl), Docker Desktop on Windows (WSL2) | ~1.5 GiB |
+| `:0.22.0-slim` (`.#docker-slim`) | A recent AMD or Intel GPU (radeonsi, RADV, ANV, iHD) | ~640 MiB |
+| `:0.22.0-nvidia` (`.#docker-nvidia`) | NVIDIA | ~500 MiB |
+| `:0.22.0-cpu` | No GPU. The same image as `-nvidia`. | ~500 MiB |
 
 **AMD or Intel:** pass the render node with `--device /dev/dri/renderD128`
 and add its group by number, as the image's `/etc/group` has no render
@@ -128,7 +128,7 @@ iroh-metrics can list them as numbers.
 The server reads one UCL file. To print every key with its default:
 
 ```bash
-docker run --rm ghcr.io/spoolframe/spoolframe-server:0.21.3 config defaults
+docker run --rm ghcr.io/spoolframe/spoolframe-server:0.22.0 config defaults
 ```
 
 Without a config, or without a `plex` section, the server starts "not set
