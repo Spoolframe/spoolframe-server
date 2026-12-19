@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use spoolframe_media::Prober;
 use spoolframe_media::sandbox::Tool;
@@ -42,6 +43,11 @@ struct Harness {
 }
 
 async fn harness(test: &str) -> Harness {
+    harness_with(test, |playlists| playlists).await
+}
+
+/// [`harness`], its playlists made so by `made`.
+async fn harness_with(test: &str, made: impl FnOnce(Playlists) -> Playlists) -> Harness {
     let dir = crate::store::test_helpers::state_dir(&format!("playlists-{test}")).await;
     let store = Store::open(dir.as_ref())
         .await
@@ -77,8 +83,10 @@ async fn harness(test: &str) -> Harness {
     // Named seeds, one after another: each test's rounds are the same at
     // every run.
     let next_seed = std::sync::atomic::AtomicU64::new(1);
-    let playlists = Playlists::new(store, catalog.clone(), watch)
-        .with_seeds(move || next_seed.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let playlists = made(
+        Playlists::new(store, catalog.clone(), watch)
+            .with_seeds(move || next_seed.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
+    );
     Harness {
         playlists,
         catalog,
@@ -922,6 +930,105 @@ fn settings() -> PlaySettings {
 
 fn key(next: &Option<PlaylistNext>) -> &str {
     next.as_ref().expect("something to play").item.id().key()
+}
+
+/// A playlist of four entries on paired servers offline to this one, then
+/// one of this server's own: the paired servers' items, and the one who
+/// plays it, who sees them.
+async fn past_offline_pairs(h: &Harness) -> (Actor, String, Vec<MediaId>) {
+    let alice = Actor {
+        federated: true,
+        ..h.alice
+    };
+    h.files(&["12", "13", "15", "21"]);
+    let list = h.make(&alice, EPISODES, Visibility::Personal).await;
+    let origin = crate::test_support::FED_ORIGIN.parse().unwrap();
+    let theirs: Vec<MediaId> = ["15", "12", "13", "21"]
+        .into_iter()
+        .map(|key| MediaId::federated(&origin, &episode(key)))
+        .collect();
+    let mut edits: Vec<_> = theirs.iter().cloned().map(add).collect();
+    edits.push(add(episode("21")));
+    h.edit(&alice, &list, edits).await;
+    for id in &theirs {
+        h.catalog.offline(id);
+    }
+    h.catalog.take_every_call();
+    (alice, list, theirs)
+}
+
+/// The paired servers' entries a play dialled for.
+fn dialled(h: &Harness, theirs: &[MediaId]) -> Vec<MediaId> {
+    h.catalog
+        .take_every_call()
+        .into_iter()
+        .filter(|(method, id)| *method == "item_to_play" && theirs.contains(id))
+        .map(|(_, id)| id)
+        .collect()
+}
+
+/// Entries on paired servers offline to this one are dialled for a play
+/// (FD-118) while the play's wait for dials lasts.
+#[tokio::test]
+async fn a_playlist_dials_its_offline_pairs_within_its_wait() {
+    crate::catalog::scope::as_person(async move {
+        // A wait no slow machine runs past.
+        let h = harness_with("play-dials-offline-pairs", |playlists| {
+            playlists.with_dials_wait(Duration::from_secs(3600))
+        })
+        .await;
+        let (alice, list, theirs) = past_offline_pairs(&h).await;
+        let first = h.playlists.play(&alice, &list, None, settings()).await;
+        assert_eq!(key(&first.unwrap()), "21");
+        assert_eq!(dialled(&h, &theirs), theirs);
+    })
+    .await
+}
+
+/// Past the play's wait for dials, the rest of its entries on offline
+/// pairs are skipped as they are kept, not each dialled for its own 5 s:
+/// four on four offline pairs took 20 s, past the SDK's 15 s wait for
+/// the answer, before this server's own entry that plays was reached.
+#[tokio::test]
+async fn a_playlist_past_its_wait_for_dials_dials_no_more_offline_pairs() {
+    crate::catalog::scope::as_person(async move {
+        let h = harness_with("play-past-offline-pairs", |playlists| {
+            playlists.with_dials_wait(Duration::ZERO)
+        })
+        .await;
+        let (alice, list, theirs) = past_offline_pairs(&h).await;
+        let first = h.playlists.play(&alice, &list, None, settings()).await;
+        assert_eq!(key(&first.unwrap()), "21");
+        assert_eq!(dialled(&h, &theirs), Vec::<MediaId>::new());
+    })
+    .await
+}
+
+/// A dial that does not end is given up at the play's wait for dials,
+/// and the entries after it are not dialled: the play reaches this
+/// server's own entry rather than wait on the pair.
+#[tokio::test]
+async fn a_playlist_gives_up_a_stalled_dial_at_its_wait() {
+    crate::catalog::scope::as_person(async move {
+        let h = harness_with("play-gives-up-a-stalled-dial", |playlists| {
+            playlists.with_dials_wait(Duration::from_millis(100))
+        })
+        .await;
+        let (alice, list, theirs) = past_offline_pairs(&h).await;
+        h.catalog.stall_dials();
+        // Only so the stall fails the test rather than hang it: the
+        // play's own wait ends it well before.
+        let first = tokio::time::timeout(
+            Duration::from_secs(60),
+            h.playlists.play(&alice, &list, None, settings()),
+        )
+        .await
+        .expect("the play waited on a stalled dial");
+        assert_eq!(key(&first.unwrap()), "21");
+        // The first, unless the play's wait ran out before it.
+        assert!(dialled(&h, &theirs).len() <= 1);
+    })
+    .await
 }
 
 /// The ticket's B99 heists: in the playlist's order across seasons, each

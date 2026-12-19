@@ -12,7 +12,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use spoolframe_catalog::{
-    Catalog, CatalogError, Found, FoundGroup, Image, ItemPage, ItemWithChildren, Page, SearchQuery,
+    Catalog, CatalogError, Found, FoundGroup, Image, ItemPage, ItemWithChildren, Page, Reach,
+    SearchQuery,
 };
 use spoolframe_protocol::codec::MAX_FRAME;
 use spoolframe_types::{
@@ -95,6 +96,12 @@ pub struct FakeCatalog {
     /// What `recently_added` answers, when a test sets it; the movie
     /// otherwise.
     newest: Mutex<Option<Vec<Item>>>,
+    /// Paired servers' items whose server is offline to this one
+    /// ([`FakeCatalog::offline`]).
+    offline: Mutex<Vec<MediaId>>,
+    /// Whether a dial of an offline item's server never ends
+    /// ([`FakeCatalog::stall_dials`]).
+    stalled_dials: std::sync::atomic::AtomicBool,
 }
 
 /// Holds the catalog calls that pass it until `opens_at` are in flight
@@ -187,6 +194,8 @@ impl FakeCatalog {
             many: Mutex::default(),
             gate: Mutex::default(),
             newest: Mutex::default(),
+            offline: Mutex::default(),
+            stalled_dials: Default::default(),
         }
     }
 
@@ -338,6 +347,21 @@ impl FakeCatalog {
         let new = MediaId::new(id.namespace(), id.kind(), key).unwrap();
         self.rekeyed.lock().push((id.clone(), new.clone()));
         new
+    }
+
+    /// Make `id`, a paired server's copy, one whose server is offline to
+    /// this one: [`Catalog::item_kept`] and [`Catalog::item_to_play`] say
+    /// so, and the latter, a dial of that server for the play, is a call
+    /// counted as `item_to_play` ([`FakeCatalog::take_calls`]).
+    pub fn offline(&self, id: &MediaId) {
+        self.offline.lock().push(id.clone());
+    }
+
+    /// Make each dial of an offline item's server never end: only its
+    /// caller's wait ends it.
+    pub fn stall_dials(&self) {
+        self.stalled_dials
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Make `id`'s file unreadable: a drive offline, a file moved. The item
@@ -806,6 +830,24 @@ impl Catalog for FakeCatalog {
             dynamic_ranges: Vec::new(),
             watch: spoolframe_catalog::WatchParts::ByServer,
         })
+    }
+
+    async fn item_kept(&self, id: &MediaId) -> Result<(ItemWithChildren, Reach), CatalogError> {
+        let found = self.item(id).await?;
+        if self.offline.lock().contains(id) {
+            return Ok((found, Reach::Offline));
+        }
+        Ok((found, Reach::Here))
+    }
+
+    async fn item_to_play(&self, id: &MediaId) -> Result<(ItemWithChildren, Reach), CatalogError> {
+        if self.offline.lock().contains(id) {
+            self.called("item_to_play", id);
+            if self.stalled_dials.load(std::sync::atomic::Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+        }
+        self.item_kept(id).await
     }
 
     async fn item(&self, id: &MediaId) -> Result<ItemWithChildren, CatalogError> {

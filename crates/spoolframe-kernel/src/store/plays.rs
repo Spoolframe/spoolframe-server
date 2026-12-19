@@ -70,6 +70,15 @@ pub struct PlayRow {
     pub season_id: Option<MediaId>,
 }
 
+/// A play [`Store::close_open_plays`] closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosedPlay {
+    pub principal: Principal,
+    pub media_id: MediaId,
+    /// It had no playback here: a paired server's item, played from there.
+    pub remote: bool,
+}
+
 impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for PlayRow {
     fn from_row(row: &'r sqlx::sqlite::SqliteRow) -> Result<Self, sqlx::Error> {
         use sqlx::Row;
@@ -462,12 +471,25 @@ impl Store {
     }
 
     /// Close every play still open: at start, those a server that stopped
-    /// left open, as far as they had got. How many.
-    pub async fn close_open_plays(&self) -> Result<u64, StoreError> {
-        Ok(sqlx::query("UPDATE plays SET closed = 1 WHERE closed = 0")
-            .execute(&self.pool)
-            .await?
-            .rows_affected())
+    /// left open, as far as they had got. Each one closed, with whether it
+    /// had no playback here (a paired server's item played from there).
+    pub async fn close_open_plays(&self) -> Result<Vec<ClosedPlay>, StoreError> {
+        let rows: Vec<(String, String, bool)> = sqlx::query_as(
+            "UPDATE plays SET closed = 1 WHERE closed = 0 \
+             RETURNING principal, media_id, playback_id IS NULL",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(principal, media_id, remote)| {
+                Some(ClosedPlay {
+                    principal: principal.parse().ok()?,
+                    media_id: media_id.parse().ok()?,
+                    remote,
+                })
+            })
+            .collect())
     }
 
     /// Every play of `principal`'s, the first first.

@@ -62,7 +62,10 @@
     of its item, from a playlist too, has the server dialled and waits
     for it up to 5 seconds; a dial that takes longer goes on, and the
     play after it uses the connection. Plays at the same moment share
-    one dial. A server not reached answers `OriginOffline`, and, for 30
+    one dial. A playlist's play or next waits 5 seconds in all for the
+    dials of its entries: past that, an entry on a paired server not
+    connected is skipped at once, so entries on several offline servers
+    no longer make the request time out. A server not reached answers `OriginOffline`, and, for 30
     seconds after, answers it at once. `OriginOffline` is the answer
     also when the paired server is up but cannot serve its items now,
     instead of `Unavailable` with the server's own text. A failed sync is made again at
@@ -88,7 +91,11 @@
     which keeps the play open past the server's 30-minute idle limit;
     before, a pause over 30 minutes split one viewing into two plays.
     Server: such a save keeps the item's open play going also when a
-    newer place of it is kept; it never opens a play. Local and proxied
+    newer place of it is kept. After the home server restarts, which
+    closes the plays open then, a save of such an item opens no second
+    play: not a paused playback's minute save, nor the stop's. The next
+    progress report opens one, as any play's. A direct play's end with
+    no report before it still opens its play. Local and proxied
     plays were not split: their paused keep-alive keeps the playback,
     and its play, open.
   - Every playback, the home server's own items too: a seek while

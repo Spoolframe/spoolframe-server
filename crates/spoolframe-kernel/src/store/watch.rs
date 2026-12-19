@@ -305,7 +305,16 @@ impl Store {
         .await?;
         let refused = match (at, newest) {
             (AsOf::Newer(at), Some((updated_at, _))) => updated_at >= at,
-            (AsOf::NotOlder(at), Some((updated_at, _))) => updated_at > at,
+            // Times are whole seconds, so a tie cannot be ordered. The
+            // play's own report of the same second does not refuse its
+            // end (FD-107), but a watched state does refuse a write that
+            // is not: a pause early in a second never undoes a watched
+            // mark another device made later in it. Of the two orders a
+            // tie may hide, that one loses a mark the user made or
+            // reached; the other only keeps a position a second longer.
+            (AsOf::NotOlder(at), Some((updated_at, watched))) => {
+                updated_at > at || (updated_at == at && watched && !update.watched)
+            }
             _ => false,
         };
         if refused {
@@ -1075,6 +1084,55 @@ mod tests {
                 rows[crate::store::test_helpers::parsed(own)].position_ms
             ),
             (TitleSaved::Moved, 1, Some(600_000))
+        );
+    }
+
+    /// A write as of a second refuses no state of that same second (the
+    /// play's own report), but a watched one: a pause floored to the
+    /// second it was made in does not undo a watched mark another device
+    /// made later in that second.
+    #[tokio::test]
+    async fn a_write_as_of_a_second_keeps_a_watched_state_of_that_second() {
+        let store = store("as-of-same-second-watched").await;
+        let id = "plex:movie:1";
+        let watched = WatchUpdate {
+            watched: true,
+            ..at(id, 7_000_000, &[])
+        };
+        store.save_watch_at(ALICE, watched, 300).await.unwrap();
+        let written = store
+            .save_title_watch(ALICE, at(id, 1_000, &[]), &[], None, AsOf::NotOlder(300))
+            .await
+            .unwrap();
+        let row = store
+            .watch_states(ALICE, &[id.parse().unwrap()])
+            .await
+            .unwrap();
+        let row = &row[crate::store::test_helpers::parsed(id)];
+        assert_eq!((written, row.watched), (TitleSaved::Older, true));
+    }
+
+    /// The play's own report of the same second, not watched, does not
+    /// refuse the write as of that second: where the playback ended.
+    #[tokio::test]
+    async fn a_write_as_of_a_second_replaces_a_position_of_that_second() {
+        let store = store("as-of-same-second-position").await;
+        let id = "plex:movie:1";
+        store
+            .save_watch_at(ALICE, at(id, 1_000, &[]), 300)
+            .await
+            .unwrap();
+        store
+            .save_title_watch(ALICE, at(id, 2_000, &[]), &[], None, AsOf::NotOlder(300))
+            .await
+            .unwrap();
+        let row = store
+            .watch_states(ALICE, &[id.parse().unwrap()])
+            .await
+            .unwrap();
+        assert_eq!(
+            row[crate::store::test_helpers::parsed(id)].position_ms,
+            Some(2_000)
         );
     }
 

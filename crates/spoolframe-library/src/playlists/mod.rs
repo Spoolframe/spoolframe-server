@@ -505,6 +505,9 @@ pub struct Playlists {
     /// Where shuffling draws from: the system's randomness, or a test's
     /// named seeds.
     seeds: Seeds,
+    /// How long one play or next waits, in all, for its entries' pairs'
+    /// dials ([`PLAYLIST_DIALS_WAIT`]).
+    dials_wait: std::time::Duration,
 }
 
 /// A source of shuffle seeds.
@@ -538,7 +541,16 @@ impl Playlists {
             covers: None,
             mosaics: Mosaics::default(),
             seeds: Arc::new(|| getrandom::u64().expect("the OS gives random bytes")),
+            dials_wait: PLAYLIST_DIALS_WAIT,
         }
+    }
+
+    /// Wait `wait` in all for the dials of one play or next, so a test
+    /// needs no clock to have it past.
+    #[cfg(test)]
+    pub(crate) fn with_dials_wait(mut self, wait: std::time::Duration) -> Self {
+        self.dials_wait = wait;
+        self
     }
 
     /// Draw shuffle seeds from `seeds`, so a test knows its rounds.
@@ -1142,8 +1154,15 @@ impl Playlists {
     ) -> Result<Resolved, PlaylistsError> {
         let id = &entry.media_id;
         let kept = match looking {
-            Looking::ToPlay => self.catalog.item_to_play(id).await,
-            Looking::Listed => self.catalog.item_kept(id).await,
+            Looking::ToPlay { dials_until } if tokio::time::Instant::now() < dials_until => {
+                match tokio::time::timeout_at(dials_until, self.catalog.item_to_play(id)).await {
+                    Ok(kept) => kept,
+                    // The dial goes on to its end on its own; this entry
+                    // is as it is kept, offline if its pair is.
+                    Err(_) => self.catalog.item_kept(id).await,
+                }
+            }
+            Looking::ToPlay { .. } | Looking::Listed => self.catalog.item_kept(id).await,
         };
         match kept {
             // A paired server's item whose pair or library went stays,
@@ -1851,7 +1870,12 @@ impl Playlists {
     ) -> Result<Option<PlaylistNext>, PlaylistsError> {
         let order = order_of_place(&place, entries);
         let repeat = place.settings.repeat;
-        let mut lookup = Lookup::new(row, entries, place.settings, Looking::ToPlay);
+        let mut lookup = Lookup::new(
+            row,
+            entries,
+            place.settings,
+            Looking::to_play(self.dials_wait),
+        );
         // The entries to try in turn, and the one among them that plays
         // even when watched: chosen, resumed, or repeated.
         let tries = match start {
@@ -2934,10 +2958,28 @@ impl<'a> Lookup<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Looking {
     /// It plays now if it can: a paired server offline to this one is
-    /// dialled for it (FD-118).
-    ToPlay,
+    /// dialled for it (FD-118), until `dials_until`; after, as listed.
+    ToPlay { dials_until: tokio::time::Instant },
     /// It is listed: nothing is dialled.
     Listed,
+}
+
+/// How long one play or next of a playlist waits, in all, for the dials
+/// of the paired servers its entries are on. Entries are tried one by
+/// one, and each offline pair's dial waits up to 5 s (FD-118's
+/// `PLAY_DIAL_WAIT`): four entries on four offline pairs took 20 s, past
+/// the SDK's 15 s wait for the answer, before an entry of this server's
+/// own, which plays, was reached. Past it, the rest are taken as kept,
+/// so an offline pair's entry is skipped at once.
+const PLAYLIST_DIALS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+impl Looking {
+    /// [`Looking::ToPlay`], its dials' `wait` from now.
+    fn to_play(wait: std::time::Duration) -> Self {
+        Self::ToPlay {
+            dials_until: tokio::time::Instant::now() + wait,
+        }
+    }
 }
 
 /// The order `place` plays `entries` in: its round when shuffling, else

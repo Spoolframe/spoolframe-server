@@ -132,6 +132,11 @@ pub struct Watch {
     /// playback ([`Watch::save_position`]). Without it, a stop that took
     /// its held report before the save could write it after.
     ends: crate::keyed_locks::KeyedLocks,
+    /// The paired server's items whose plays this server's start closed
+    /// ([`Watch::close_open_plays`]), by whose: a save of one opens no
+    /// other play ([`crate::watch::Plays::remote_saved`]). Its first
+    /// report forgets it, and so does [`CLOSED_AT_START_FOR`].
+    closed_at_start: Mutex<HashMap<(Principal, MediaId), Instant>>,
     /// How many of the next title writes find their rows moved, whatever
     /// the store says: what no test can time.
     #[cfg(test)]
@@ -305,6 +310,7 @@ impl Watch {
             changed: tokio::sync::broadcast::Sender::new(CHANGES),
             walks: Arc::default(),
             ends: crate::keyed_locks::KeyedLocks::default(),
+            closed_at_start: Mutex::default(),
             #[cfg(test)]
             moves: Mutex::new(0),
         }

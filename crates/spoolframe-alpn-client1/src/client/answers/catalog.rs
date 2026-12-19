@@ -320,8 +320,9 @@ impl ClientProtocol {
                     .map_err(catalog_service_error)?;
                 match saved {
                     // A paired server's item's save, written: its play's
-                    // word, as its report was.
-                    Some(saved) if saved.written => self.plays.remote_progressed(
+                    // word, as its report was; but none opens for a play
+                    // this server's start closed (`Plays::remote_saved`).
+                    Some(saved) if saved.written => self.plays.remote_saved(
                         &saved.played,
                         saved.position,
                         spoolframe_protocol::EndpointKey::from_bytes(

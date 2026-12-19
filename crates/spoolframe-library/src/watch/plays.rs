@@ -263,6 +263,16 @@ struct Where {
 /// have no playback here.
 const REMOTE: &str = "remote:";
 
+/// How long a play this server's start closed keeps a save of its item
+/// from opening another ([`Watch::close_open_plays`]): longer than any
+/// pause a viewer comes back from, short enough that the memory does not
+/// outlive its use.
+const CLOSED_AT_START_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The most plays a start remembers so: those open when the server
+/// stopped, which are few.
+const MOST_CLOSED_AT_START: usize = 4096;
+
 impl Plays {
     /// A paired server's item, `played` from that server (P8-03), as its
     /// user reported being at `position` (`UpdateWatchProgress`) from the
@@ -273,6 +283,20 @@ impl Plays {
     /// next start closes one still open. Nothing of it is the paired
     /// server's: this server is the user's home.
     pub fn remote_progressed(
+        &self,
+        played: &Played,
+        position: Duration,
+        endpoint_id: spoolframe_protocol::EndpointKey,
+        device_name: Option<String>,
+    ) {
+        self.watch
+            .reported_since_start(played.principal, played.item.id());
+        self.remote_opened(played, position, endpoint_id, device_name);
+    }
+
+    /// [`Plays::remote_progressed`] but for the play the start closed: the
+    /// open play moved on, or one opened from `position`.
+    fn remote_opened(
         &self,
         played: &Played,
         position: Duration,
@@ -294,6 +318,36 @@ impl Plays {
             playback_id: None,
         };
         self.open(&handle, &from, at);
+    }
+
+    /// A paired server's item's position saved and written
+    /// (`SavePosition`), from the device `endpoint_id`: the play of it open
+    /// here moves on to `position`, as a report moves it. With none open,
+    /// one opens, as a report's would: a direct play's end may be the only
+    /// word of it this server gets (FD-107). But not for an item whose
+    /// play this server's start closed, with no report since: the save is
+    /// a paused viewer's minute save, or the stop's, of that play, and
+    /// opening one would put a second row of it in their history while
+    /// they are not playing (FD-110). Their next report opens it.
+    pub fn remote_saved(
+        &self,
+        played: &Played,
+        position: Duration,
+        endpoint_id: spoolframe_protocol::EndpointKey,
+        device_name: Option<String>,
+    ) {
+        let handle = format!("{REMOTE}{}:{}", played.principal, played.item.id());
+        if self.open.lock().contains_key(&handle) {
+            self.moved_on(&handle, position, false);
+            return;
+        }
+        if self
+            .watch
+            .closed_at_start(played.principal, played.item.id())
+        {
+            return;
+        }
+        self.remote_opened(played, position, endpoint_id, device_name);
     }
 
     /// A paired server's item's position saved and not written (a newer
@@ -538,9 +592,46 @@ impl Watch {
     }
 
     /// Close the plays a server that stopped left open, as far as they
-    /// had got: at start, before any playback.
+    /// had got: at start, before any playback. How many. The paired
+    /// server's items among them are remembered: a viewer paused in one
+    /// across the restart still saves it each minute, and the stop's save
+    /// comes too; neither is a new play ([`Plays::remote_saved`]).
     pub async fn close_open_plays(&self) -> Result<u64, WatchError> {
-        Ok(self.store.close_open_plays().await?)
+        let closed = self.store.close_open_plays().await?;
+        let now = self.now();
+        let mut remembered = self.closed_at_start.lock();
+        for play in closed.iter().filter(|play| play.remote) {
+            if remembered.len() >= MOST_CLOSED_AT_START {
+                break;
+            }
+            remembered.insert((play.principal, play.media_id.clone()), now);
+        }
+        Ok(closed.len() as u64)
+    }
+
+    /// Whether `principal`'s play of `id`, a paired server's item, was
+    /// closed by this server's start, within [`CLOSED_AT_START_FOR`], with
+    /// no report of it since.
+    fn closed_at_start(&self, principal: Principal, id: &MediaId) -> bool {
+        let mut remembered = self.closed_at_start.lock();
+        let key = (principal, id.clone());
+        match remembered.get(&key) {
+            Some(at) if self.since(*at) < CLOSED_AT_START_FOR => true,
+            Some(_) => {
+                remembered.remove(&key);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// A report of `principal`'s play of `id` came: a play is opened by
+    /// it, and the one the start closed is no longer what a save is of.
+    fn reported_since_start(&self, principal: Principal, id: &MediaId) {
+        let mut remembered = self.closed_at_start.lock();
+        if !remembered.is_empty() {
+            remembered.remove(&(principal, id.clone()));
+        }
     }
 
     /// Set `play_count` and `last_played_at` on the films, episodes and

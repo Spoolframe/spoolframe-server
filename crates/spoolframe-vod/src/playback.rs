@@ -3647,6 +3647,123 @@ pub(crate) mod tests {
         panic!("the late play not closed: {:?}", rows().await);
     }
 
+    /// `theirs`' play open at 60 s, its row written, then closed by the
+    /// server's next start (PX-52) on `h`'s store, as a restart would: the
+    /// plays after it are a new server's.
+    async fn restarted_with_a_remote_play_open(
+        h: &crate::watch::test_helpers::Harness,
+        theirs: &Played,
+    ) -> crate::watch::Plays {
+        let before = crate::watch::Plays::new(h.watch.clone());
+        before.remote_progressed(theirs, Duration::from_secs(60), key("tv"), None);
+        for _ in 0..100 {
+            if !h.store.all_plays(h.alice).await.unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(h.watch.close_open_plays().await.unwrap(), 1);
+        crate::watch::Plays::new(h.watch.clone())
+    }
+
+    /// The plays of `h`'s Alice, once `count` are there and all closed:
+    /// what each credited.
+    async fn closed_remote_plays(
+        h: &crate::watch::test_helpers::Harness,
+        count: usize,
+    ) -> Vec<u64> {
+        for _ in 0..100 {
+            let rows = h.store.all_plays(h.alice).await.unwrap();
+            if rows.len() == count && rows.iter().all(|r| r.closed) {
+                return rows.iter().map(|r| r.played_ms as u64).collect();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!(
+            "not {count} closed: {:?}",
+            h.store.all_plays(h.alice).await.unwrap()
+        );
+    }
+
+    /// FD-110: home restarted while the viewer was paused at 60 s in a
+    /// paired item; their minute saves are written (nothing newer is
+    /// kept) but open no play: the start closed theirs. When they play on,
+    /// their report opens one from there. One the saves had opened at
+    /// 60 s would credit the 30 s to the report at 90 s.
+    #[tokio::test]
+    async fn a_paused_viewer_s_saves_after_a_restart_open_no_play() {
+        use crate::test_support::fed_copy;
+        use crate::watch::Observer;
+        use crate::watch::test_helpers::harness;
+
+        let h = harness("remote-play-restart-paused").await;
+        let theirs = Played {
+            principal: h.alice,
+            item: fed_copy(),
+            ..played()
+        };
+        let plays = restarted_with_a_remote_play_open(&h, &theirs).await;
+        for _ in 0..2 {
+            plays.remote_saved(&theirs, Duration::from_secs(60), key("tv"), None);
+            h.clock.advance(Duration::from_secs(60));
+        }
+        plays.remote_progressed(&theirs, Duration::from_secs(90), key("tv"), None);
+        h.clock.advance(IDLE);
+        plays.swept(IDLE);
+        let played = closed_remote_plays(&h, 2).await;
+        assert_eq!(played[1], 0, "the new play is the report's: {played:?}");
+    }
+
+    /// FD-110: home restarted while the viewer was paused, and their stop's
+    /// save comes: no second row of that play. A report after it (they
+    /// came back to it) opens one from where it says, as after any end.
+    #[tokio::test]
+    async fn a_stop_s_save_after_a_restart_opens_no_second_play() {
+        use crate::test_support::fed_copy;
+        use crate::watch::Observer;
+        use crate::watch::test_helpers::harness;
+
+        let h = harness("remote-play-restart-stop").await;
+        let theirs = Played {
+            principal: h.alice,
+            item: fed_copy(),
+            ..played()
+        };
+        let plays = restarted_with_a_remote_play_open(&h, &theirs).await;
+        plays.remote_saved(&theirs, Duration::from_secs(60), key("tv"), None);
+        h.clock.advance(Duration::from_secs(60));
+        plays.remote_progressed(&theirs, Duration::from_secs(90), key("tv"), None);
+        h.clock.advance(IDLE);
+        plays.swept(IDLE);
+        let played = closed_remote_plays(&h, 2).await;
+        assert_eq!(
+            played[1], 0,
+            "no play opened by the stop's save: {played:?}"
+        );
+    }
+
+    /// FD-107: a paired item's first word here is its end's save (a direct
+    /// play that sent no report): it opens the play, as before, with no
+    /// restart in between.
+    #[tokio::test]
+    async fn an_end_alone_saved_still_opens_a_play() {
+        use crate::test_support::fed_copy;
+        use crate::watch::Observer;
+        use crate::watch::test_helpers::harness;
+
+        let h = harness("remote-play-end-alone").await;
+        let plays = crate::watch::Plays::new(h.watch.clone());
+        let theirs = Played {
+            principal: h.alice,
+            item: fed_copy(),
+            ..played()
+        };
+        plays.remote_saved(&theirs, Duration::from_secs(600), key("tv"), None);
+        h.clock.advance(IDLE);
+        plays.swept(IDLE);
+        assert_eq!(closed_remote_plays(&h, 1).await.len(), 1);
+    }
+
     /// FD-110: the person's two devices paused on one paired item at two
     /// places, each saving its place each minute: the one written (the
     /// newer place) and the one kept older both keep the one play open,
