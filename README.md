@@ -87,6 +87,42 @@ process at an address in `admin.metrics_from` (loopback by default) reads
 every family, among them how the media tools are confined. An OTLP
 collector gets the same with `telemetry.otlp.metrics`.
 
+The OTLP collector also gets iroh's own counters for the server's
+endpoint. `/metrics` does not show them. Each is called
+`iroh_<group>_<metric>`, and its description is iroh's help text. Each
+counts events since the export started (at the server's start, or when
+its settings last changed). None of them is a count of what is open now.
+The main ones:
+
+- `iroh_socket_num_conns_opened`, `iroh_socket_num_conns_closed`: the
+  connections opened and closed.
+- `iroh_socket_num_conns_direct`: the connections that became direct at
+  some time. Compare its rate with the rate of `num_conns_opened`.
+- `iroh_socket_paths_direct`, `iroh_socket_paths_relay`: the direct and
+  relayed paths opened to peers. One connection can open several.
+- `iroh_socket_relay_conns_success`, `iroh_socket_relay_conns_closed`,
+  `iroh_socket_relay_conns_failed`, `iroh_socket_relay_home_change`: the
+  connections to relays, and the changes of the home relay. The relay
+  connections open now are `relay_conns_success` minus
+  `relay_conns_closed`.
+- `iroh_socket_send_ipv4`, `iroh_socket_send_ipv6`,
+  `iroh_socket_send_relay`, `iroh_socket_recv_data_ipv4`,
+  `iroh_socket_recv_data_ipv6`, `iroh_socket_recv_data_relay`: the bytes
+  sent and received, by transport. They have no unit, so their names do
+  not end in `_bytes`.
+- `iroh_net_report_reports`, `iroh_address_lookup_lookups`: the network
+  reports and the address lookups.
+
+`iroh_socket_holepunch_attempts` is counted only by the side that dials,
+so on a server it stays at about 0. For the server's hole punches, use
+`spoolframe_hole_punch_attempts_total` on `/metrics`.
+
+A Prometheus-compatible store can add `_total` to a counter's name,
+as its OTLP translation settings say. iroh's per-service
+address lookup counts (`service_results`, `service_errors`) are not
+sent: iroh-metrics gives them only as text. They can be added once
+iroh-metrics can list them as numbers.
+
 ## Configuration
 
 The server reads one UCL file. To print every key with its default:

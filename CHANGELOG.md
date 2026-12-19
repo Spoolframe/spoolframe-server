@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Added, server: iroh's own counters for the server's endpoint
+  (connections, direct and relayed paths, relay connections, bytes by
+  transport) go to the OTLP collector with the
+  server's metrics, as `iroh_<group>_<metric>`, when
+  `telemetry.otlp.metrics` is on. `/metrics` does not show them. The
+  client SDK does not count them.
 - Changed, server and SDK: dependencies updated to their latest
   compatible versions, among them iroh 1.7.0, tokio 1.54.2, rustls
   0.23.49, aws-lc-rs 1.20.0, rmcp 3.16.0, tonic 0.14.11, tracing 0.1.45
