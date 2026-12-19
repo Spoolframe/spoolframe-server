@@ -119,6 +119,91 @@ pub struct Layers {
     retired: Vec<String>,
 }
 
+/// The provided file, read and parsed, its retired settings taken out:
+/// the first half of [`Layers`], made apart from the runtime layer so a
+/// reload parses it, and follows its `.include`s, before it takes the
+/// settings' writing lock ([`Layers::reread_provided`]).
+#[derive(Debug)]
+pub struct Provided {
+    file: Option<(PathBuf, Table)>,
+    locked: bool,
+    retired: Vec<String>,
+}
+
+impl Provided {
+    /// `file`, the provided file's path and text, parsed; none without it.
+    fn parse(file: Option<(&Path, &str)>) -> Result<Self, ConfigError> {
+        let mut retired = Vec::new();
+        let (file, locked) = match file {
+            None => (None, false),
+            Some((path, text)) => {
+                let (mut table, locked) = layer(text, path, true)?;
+                strip_retired(&mut table, "config file", &mut retired);
+                upgrade_values(&mut table, "config file", &mut retired);
+                (Some((path.to_owned(), table)), locked.unwrap_or(false))
+            }
+        };
+        Ok(Self {
+            file,
+            locked,
+            retired,
+        })
+    }
+
+    /// The layers of this file and of the runtime layer read again from
+    /// `runtime_path`, read and parsed on the blocking pool. A reload
+    /// calls it under the settings' writing lock, so the runtime layer is
+    /// the one the last change wrote.
+    pub async fn with_runtime_reread(self, runtime_path: PathBuf) -> Result<Layers, ConfigError> {
+        crate::files::run_blocking(move || {
+            let runtime = read_runtime_at(&runtime_path)?;
+            self.with_runtime(runtime.as_deref(), runtime_path)
+        })
+        .await
+    }
+
+    /// The layers of this file and of `runtime`, the runtime layer's
+    /// text, kept at `runtime_path`.
+    fn with_runtime(
+        self,
+        runtime: Option<&str>,
+        runtime_path: PathBuf,
+    ) -> Result<Layers, ConfigError> {
+        let Self {
+            file,
+            locked,
+            mut retired,
+        } = self;
+        let defaults = tree::parse(DEFAULTS).expect("the built-in defaults parse");
+        let mut runtime = match runtime {
+            None => Table::new(),
+            Some(text) => {
+                let (table, locked) = layer(text, &runtime_path, false)?;
+                if locked.is_some() {
+                    return Err(ConfigError::File {
+                        path: runtime_path,
+                        source: Box::new(ConfigError::Invalid {
+                            key: "locked",
+                            message: "only the provided config file can lock settings".into(),
+                        }),
+                    });
+                }
+                table
+            }
+        };
+        strip_retired(&mut runtime, "runtime settings", &mut retired);
+        upgrade_values(&mut runtime, "runtime settings", &mut retired);
+        Ok(Layers {
+            defaults,
+            file,
+            locked,
+            runtime_path,
+            runtime,
+            retired,
+        })
+    }
+}
+
 /// What became of a setting the server no longer reads under its name.
 #[derive(Debug, Clone, Copy)]
 pub enum Retired {
@@ -369,7 +454,7 @@ fn layer(
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "called only on blocking threads: inside spawn_blocking (reread), or by read_provided and provided_sealing, which block by design"
+    reason = "called only on blocking threads: inside spawn_blocking (reread_provided), or by read_provided and provided_sealing, which block by design"
 )]
 fn read_file(path: &Path) -> Result<String, ConfigError> {
     std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
@@ -383,7 +468,7 @@ fn read_file(path: &Path) -> Result<String, ConfigError> {
 /// in its place does not hang a command for ever.
 #[expect(
     clippy::disallowed_methods,
-    reason = "called only on blocking threads: inside spawn_blocking (reread), or by read_runtime, which blocks by design"
+    reason = "called only on blocking threads: inside spawn_blocking (with_runtime_reread), or by read_runtime, which blocks by design"
 )]
 fn read_runtime_at(path: &Path) -> Result<Option<String>, ConfigError> {
     let read = crate::files::read_private(path, None).and_then(|bytes| {
@@ -487,29 +572,19 @@ impl Layers {
         )
     }
 
-    /// The same layers read again from their files (PX-33): the provided
-    /// file where it was, and the runtime layer. In a running server, as
-    /// itself: its ids never change.
-    pub async fn reread(&self) -> Result<Self, ConfigError> {
-        let (file, runtime) = {
-            let (file, runtime_path) = (
-                self.file_path().map(Path::to_owned),
-                self.runtime_path.clone(),
-            );
-            crate::files::run_blocking(move || -> Result<_, ConfigError> {
-                let file = file
-                    .map(|path| read_file(&path).map(|text| (path, text)))
-                    .transpose()?;
-                let runtime = read_runtime_at(&runtime_path)?;
-                Ok((file, runtime))
-            })
-            .await?
-        };
-        Self::from_texts(
-            file.as_ref().map(|(p, t)| (p.as_path(), t.as_str())),
-            runtime.as_deref(),
-            self.runtime_path.clone(),
-        )
+    /// The provided file read again where it was (PX-33), and parsed, on
+    /// the blocking pool: what a reload reads before it takes the
+    /// settings' writing lock, as its `.include`s may be on a slow mount.
+    /// [`Provided::with_runtime_reread`] makes the layers of it.
+    pub async fn reread_provided(&self) -> Result<Provided, ConfigError> {
+        let file = self.file_path().map(Path::to_owned);
+        crate::files::run_blocking(move || {
+            let text = file
+                .map(|path| read_file(&path).map(|text| (path, text)))
+                .transpose()?;
+            Provided::parse(text.as_ref().map(|(p, t)| (p.as_path(), t.as_str())))
+        })
+        .await
     }
 
     /// The layers from their texts: the provided file and where it is,
@@ -519,44 +594,7 @@ impl Layers {
         runtime: Option<&str>,
         runtime_path: PathBuf,
     ) -> Result<Self, ConfigError> {
-        let defaults = tree::parse(DEFAULTS).expect("the built-in defaults parse");
-        let mut retired = Vec::new();
-        let (file, locked) = match file {
-            None => (None, false),
-            Some((path, text)) => {
-                let (mut table, locked) = layer(text, path, true)?;
-                strip_retired(&mut table, "config file", &mut retired);
-                upgrade_values(&mut table, "config file", &mut retired);
-                (Some((path.to_owned(), table)), locked.unwrap_or(false))
-            }
-        };
-        let runtime = match runtime {
-            None => Table::new(),
-            Some(text) => {
-                let (table, locked) = layer(text, &runtime_path, false)?;
-                if locked.is_some() {
-                    return Err(ConfigError::File {
-                        path: runtime_path,
-                        source: Box::new(ConfigError::Invalid {
-                            key: "locked",
-                            message: "only the provided config file can lock settings".into(),
-                        }),
-                    });
-                }
-                table
-            }
-        };
-        let mut runtime = runtime;
-        strip_retired(&mut runtime, "runtime settings", &mut retired);
-        upgrade_values(&mut runtime, "runtime settings", &mut retired);
-        Ok(Self {
-            defaults,
-            file,
-            locked,
-            runtime_path,
-            runtime,
-            retired,
-        })
+        Provided::parse(file)?.with_runtime(runtime, runtime_path)
     }
 
     /// The provided file, if there is one.

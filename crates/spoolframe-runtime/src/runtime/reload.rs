@@ -132,11 +132,19 @@ impl RuntimeSettings {
         &self,
         by: &str,
     ) -> Result<(Reloaded, Layers, ServerConfig), ConfigError> {
-        // The files read with the settings lock let go (M26), on the
-        // blocking pool; one reload or change at a time.
+        // The provided file read and parsed before the writing lock, on
+        // the blocking pool: its `.include`s may be on a slow mount, and
+        // no change waits for them. Its path never changes, and the
+        // server never writes it.
+        let provided = self.layers().reread_provided().await?;
+        // One reload or change at a time, with the settings lock let go
+        // (M26): the runtime layer, which a change writes, read again
+        // under it, on the blocking pool, so it is the last one written.
         let _writing = self.writing.lock().await;
         let layers = self.layers();
-        let fresh = layers.reread().await?;
+        let fresh = provided
+            .with_runtime_reread(layers.runtime_path().to_owned())
+            .await?;
         let config = fresh.config()?;
         let (before, after) = (layers.merged(), fresh.merged());
         let reloaded = Reloaded::between(&before, &after, &self.started);
@@ -394,6 +402,24 @@ mod tests {
         std::fs::write(&file, r#"locked = true; name = "Attic";"#).unwrap();
         assert_eq!(settings.reload("test").await.unwrap().applied, ["name"]);
         assert_eq!(settings.live.name.as_ref().unwrap().get(), "Attic");
+    }
+
+    /// The provided file is read and parsed, its `.include`s followed,
+    /// before the writing lock, which a change holds while it writes: a
+    /// file on a slow mount keeps no change waiting. One that does not
+    /// parse is refused without the lock.
+    #[tokio::test]
+    async fn a_reload_parses_the_file_without_the_writing_lock() {
+        let (settings, _dir, file) =
+            started("spoolframe-reload-unlocked-parse", r#"name = "Nimble";"#).await;
+        std::fs::write(&file, r#"name = "Den"; network {"#).unwrap();
+        let _writing = settings.writing.lock().await;
+        // Only so a reload that waits for the lock fails rather than hangs.
+        let reloaded =
+            tokio::time::timeout(std::time::Duration::from_secs(30), settings.reload("test"))
+                .await
+                .expect("the reload waited for the writing lock to parse the file");
+        assert!(reloaded.is_err());
     }
 
     /// A reload and a settings change take the same lock: neither sees the
