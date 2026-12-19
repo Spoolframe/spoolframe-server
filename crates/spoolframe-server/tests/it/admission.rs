@@ -472,12 +472,36 @@ async fn a_device_that_reconnects_has_its_older_connection_replaced() {
     let server = TestServer::start("reconnect-replaces").await;
     server.add_user("alice", "correct horse", None).await;
     let device = server.client().await;
-    device.hello().await;
+    device.hello_stopping_when_replaced().await;
     device.login("alice", "correct horse").await;
     let back = device.reconnect(&server).await;
     assert_eq!(closed_with(&device.conn).await, Some(close::REPLACED));
     assert_eq!(
         back.call(None, Request::Ping).await,
+        Response::Ok(Reply::Pong)
+    );
+    server.stop().await;
+}
+
+/// A 0.21 client, whose `Hello` names no feature of 0.22, takes a
+/// `REPLACED` close for a lost connection and dials again at once: two of
+/// them on one device key (an app and its extension) would close each
+/// other in a loop. Its older connection stays open, as on a 0.21 server.
+#[tokio::test]
+async fn a_0_21_client_s_older_connection_is_not_replaced() {
+    let server = TestServer::start("reconnect-keeps-0-21").await;
+    server.add_user("alice", "correct horse", None).await;
+    let app = server.client().await;
+    app.hello().await;
+    app.login("alice", "correct horse").await;
+    let extension = app.reconnect(&server).await;
+    assert_eq!(
+        app.call(None, Request::Ping).await,
+        Response::Ok(Reply::Pong),
+        "the older 0.21 connection was closed"
+    );
+    assert_eq!(
+        extension.call(None, Request::Ping).await,
         Response::Ok(Reply::Pong)
     );
     server.stop().await;
@@ -492,10 +516,10 @@ async fn a_reconnect_replaces_no_other_device_s_connection_and_no_stranger_s() {
     let server = TestServer::start("reconnect-replaces-only-its-own").await;
     server.add_user("alice", "correct horse", None).await;
     let device = server.client().await;
-    device.hello().await;
+    device.hello_stopping_when_replaced().await;
     device.login("alice", "correct horse").await;
     let other = server.client().await;
-    other.hello().await;
+    other.hello_stopping_when_replaced().await;
     other.login("alice", "correct horse").await;
     let stranger = server.client().await;
     stranger.hello().await;

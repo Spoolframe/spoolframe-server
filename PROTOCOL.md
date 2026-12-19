@@ -257,7 +257,13 @@ timeout: iroh selects one path per device, and selects none on the newer
 connection while an older lingers. Only a device's own connections, both
 signed in here, are replaced: not a stranger's, and not a paired
 server's play connections (several at once by design). A playback on
-the older connection goes on on the newer, as after a drop.
+the older connection goes on on the newer, as after a drop. An older
+connection is replaced only when its `Hello` named
+`spoolframe:save-position`: no feature says that a client stops on
+`REPLACED`, and that one came in the same SDK release (0.22) as the
+stop. A client before it takes the close for a lost connection and
+dials again, so two on one device key would close each other in a loop;
+its older connections are kept to their idle timeout.
 
 The SDK, on `SIGNED_OUT`, ends every session it keeps for the server,
 answers a call in one with `SignInRequired`, and dials again only when a

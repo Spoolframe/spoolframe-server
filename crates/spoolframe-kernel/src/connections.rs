@@ -351,21 +351,32 @@ impl Connections {
         self.lock().remove(&id);
     }
 
+    /// Connection `id`'s client stops when a newer connection of its device
+    /// replaces it, rather than dial again: it said so in its `Hello`.
+    pub fn stops_when_replaced(&self, id: usize) {
+        if let Some(peer) = self.lock().get(&id) {
+            peer.note_stops_when_replaced();
+        }
+    }
+
     /// Connection `id` said `Hello`: close every other client connection
     /// of its device ([`Peer::replace`]), when both are a device's own,
     /// signed in here ([`Peer::replaceable`]). A device runs one connection
     /// at a time, and one that dials again has given the older up; that
     /// one would linger until its idle timeout, and iroh would select no
-    /// path for the newer while it did (#4). How many were closed.
+    /// path for the newer while it did (#4). Only an older connection whose
+    /// client stops when replaced is closed ([`Connections::stops_when_replaced`]):
+    /// a 0.21 client dials again at once, and two on one device key would
+    /// close each other in a loop. How many were closed.
     pub fn replace_older(&self, id: usize) -> usize {
         let peers = self.lock();
         let Some(newer) = peers.get(&id).filter(|p| p.replaceable()) else {
             return 0;
         };
         let mut replaced = 0;
-        for (_, peer) in devices(&peers)
-            .filter(|(other, p)| **other != id && p.endpoint == newer.endpoint && p.replaceable())
-        {
+        for (_, peer) in devices(&peers).filter(|(other, p)| {
+            **other != id && p.endpoint == newer.endpoint && p.replaceable_by_newer()
+        }) {
             peer.replace();
             replaced += 1;
         }

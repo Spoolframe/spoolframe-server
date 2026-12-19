@@ -2287,6 +2287,19 @@ impl TestClient {
         .await
     }
 
+    /// `Hello` from a Linux app on a 0.22 SDK or later, which stops when
+    /// its connection is replaced by its device's newer one, rather than
+    /// dial again: it names `spoolframe:save-position`.
+    pub async fn hello_stopping_when_replaced(&self) {
+        self.hello_with_features(
+            spoolframe_types::Platform::Linux,
+            spoolframe_protocol::Features::only(
+                spoolframe_protocol::features::Feature::SavePosition,
+            ),
+        )
+        .await;
+    }
+
     pub async fn hello(&self) {
         assert!(matches!(
             self.hello_as(None).await,

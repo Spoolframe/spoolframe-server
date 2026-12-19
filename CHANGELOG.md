@@ -360,7 +360,12 @@
   `#[non_exhaustive]`, made with `SeenPath::new(kind, addr, relay)`.
 - Added, protocol: `close::REPLACED` (6). The server closes a signed-in
   device's older connections with it when the device's newer one says
-  `Hello`.
+  `Hello`, but only an older connection whose `Hello` named
+  `spoolframe:save-position`, which every 0.22 SDK names. A 0.21 SDK
+  takes the close for a lost connection and dials again, so two 0.21
+  clients on one device key (an app and its extension) would close each
+  other in a loop: their older connections are kept, as a 0.21 server
+  kept them.
 - Added, SDK (client-visible types): `SdkError::ConnectionReplaced`, and
   `SpoolError.ConnectionReplaced` over UniFFI (Kotlin and Swift): the
   link stopped, with no redial, as the server replaced its connection by

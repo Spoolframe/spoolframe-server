@@ -90,6 +90,18 @@ pub(crate) fn features() -> Features {
         | Feature::SavePosition
 }
 
+/// Whether a client that named `features` in its `Hello` stops when its
+/// connection is closed `REPLACED` (`close::REPLACED`), rather than take
+/// it for a lost one and dial again. No feature or field says so, and the
+/// protocol must not grow one in a fix: `spoolframe:save-position` stands
+/// for it. The SDK learnt both in the same release (0.22), the close
+/// before the feature, so every SDK that names the feature stops on it,
+/// and a 0.21 SDK, which dials again, names neither. An app that leaves
+/// the feature out is only never replaced, as with a 0.21 server.
+pub(crate) fn stops_when_replaced(features: Features) -> bool {
+    features.contains(Feature::SavePosition)
+}
+
 /// How long shutdown waits to deliver `ShuttingDown` to one client.
 const SHUTDOWN_NOTICE: Duration = Duration::from_millis(500);
 

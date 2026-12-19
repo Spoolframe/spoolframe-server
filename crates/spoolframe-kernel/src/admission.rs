@@ -199,6 +199,12 @@ pub struct Peer {
     /// [`Admission::max_remote_connections`] and each of its pairs' shares
     /// until its device signs in here.
     remote: parking_lot::Mutex<Vec<PeerId>>,
+    /// Its client stops when closed [`spoolframe_protocol::close::REPLACED`]
+    /// rather than dial again: only such a connection is replaced
+    /// ([`Peer::replace`]). An older client takes the close for a lost
+    /// connection and dials at once, so two of them on one device key
+    /// would close each other in a loop.
+    stops_when_replaced: AtomicBool,
 }
 
 /// Whose connection a [`Peer`] is.
@@ -236,6 +242,7 @@ impl Peer {
             events: std::sync::OnceLock::new(),
             kind: PeerKind::Device,
             remote: parking_lot::Mutex::default(),
+            stops_when_replaced: AtomicBool::new(false),
         }
     }
 
@@ -462,6 +469,19 @@ impl Peer {
             VarInt::from_u32(spoolframe_protocol::close::REPLACED),
             b"replaced by a newer connection from this device",
         );
+    }
+
+    /// Its client said, in its Hello, that it stops when replaced
+    /// ([`Peer::replaceable_by_newer`]).
+    pub(crate) fn note_stops_when_replaced(&self) {
+        self.stops_when_replaced.store(true, Ordering::Release);
+    }
+
+    /// Whether a newer connection of its device closes it
+    /// ([`Peer::replace`]): it is [`Peer::replaceable`], and its client
+    /// stops on that close rather than dial again.
+    pub(crate) fn replaceable_by_newer(&self) -> bool {
+        self.replaceable() && self.stops_when_replaced.load(Ordering::Acquire)
     }
 
     /// Whether it may replace, or be replaced by, another connection of its

@@ -1158,7 +1158,18 @@ async fn a_read_nobody_takes_is_reset() {
 /// newer reads the playback it started.
 #[tokio::test]
 async fn a_playback_survives_its_connection_replaced_on_reconnect() {
-    let (server, client, session) = ready("replaced-keeps-playback").await;
+    let server = TestServer::start("replaced-keeps-playback").await;
+    server.add_user("alice", "correct horse", None).await;
+    let client = server.client().await;
+    client
+        .hello_able(
+            mkv_capabilities(),
+            spoolframe_protocol::Features::only(
+                spoolframe_protocol::features::Feature::SavePosition,
+            ),
+        )
+        .await;
+    let session = client.login("alice", "correct horse").await;
     server.write_media(1000);
     let (handle, _) = started(&client, &session).await;
     ok(client.read(&session, &handle, 0, 10).await.0);

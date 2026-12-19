@@ -62,6 +62,9 @@ impl ClientProtocol {
                         capabilities: hello.capabilities.clone(),
                     },
                 );
+                if stops_when_replaced(hello.features) {
+                    self.connections.stops_when_replaced(connection.stable_id());
+                }
                 let agreed = hello.features & features();
                 self.features.note(state.id, agreed);
                 profile_events = agreed.contains(Feature::October2026);
