@@ -27,6 +27,7 @@ base64 = { workspace = true }
 blake3 = { workspace = true }
 ciborium = { workspace = true }
 ciborium-ll = { workspace = true }
+derive_more = { workspace = true }
 # Checks what a portable user's root signed; never signs.
 ed25519-dalek = { workspace = true }
 enumset = { workspace = true }

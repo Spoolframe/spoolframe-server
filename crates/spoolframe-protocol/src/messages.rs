@@ -60,7 +60,9 @@ pub struct RequestEnvelope {
     pub request: Request,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Its `Debug` hides the device sign-in codes and request ids, as a
+/// password's: they sign a device in.
+#[derive(derive_more::Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Request {
@@ -93,6 +95,7 @@ pub enum Request {
     /// that began the request may ask, and one wait at a time: a newer
     /// one ends the one before it with `DeviceSignInPending`.
     AwaitDeviceSignIn {
+        #[debug("<hidden>")]
         request: String,
     },
     /// Begin signing in with an app passkey ([`crate::passkeys`]):
@@ -527,6 +530,7 @@ pub enum Request {
     /// before approving it. `DeviceSignInRequest`; `NotFound` for a code
     /// that is not pending (guesses are rate-limited).
     LookupDeviceSignIn {
+        #[debug("<hidden>")]
         code: String,
     },
     /// Sign the device showing `code` in as the session user. `Done`.
@@ -537,6 +541,7 @@ pub enum Request {
     /// trusted only if it asked and this is true; this cannot trust a
     /// device that did not ask.
     ApproveDeviceSignIn {
+        #[debug("<hidden>")]
         code: String,
         remember: bool,
     },
@@ -573,6 +578,7 @@ pub enum Request {
     },
     /// Refuse it: the device stops waiting. `Done`.
     DenyDeviceSignIn {
+        #[debug("<hidden>")]
         code: String,
     },
     /// Pick another subtitle (or none) for a playing playback: it
@@ -2461,7 +2467,9 @@ impl From<Response> for Result<Reply, Error> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Its `Debug` hides the device sign-in codes and request ids, as a
+/// password's: they sign a device in.
+#[derive(derive_more::Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Reply {
@@ -2500,12 +2508,16 @@ pub enum Reply {
     /// A device sign-in is pending. Show `code` (see
     /// [`crate::device_sign_in::display`]); keep `request` to await it.
     DeviceSignInStarted {
+        #[debug("<hidden>")]
         request: String,
+        #[debug("<hidden>")]
         code: String,
         expires_in_ms: u64,
         /// Where a browser approves it
         /// ([`crate::device_sign_in::web_link`]), for a QR code a phone's
         /// camera opens; `None` if the server's web UI has no public URL.
+        /// Its `Debug` hides it too: it holds the code.
+        #[debug("{:?}", web_url.as_ref().map(|_| "<hidden>"))]
         web_url: Option<String>,
     },
     /// Not approved yet: `AwaitDeviceSignIn` again.
@@ -2514,6 +2526,7 @@ pub enum Reply {
     /// the TV, which redeems it with `AwaitDeviceSignIn` within
     /// `expires_in_ms`.
     DeviceSignInOffered {
+        #[debug("<hidden>")]
         request: String,
         expires_in_ms: u64,
     },

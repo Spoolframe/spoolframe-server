@@ -7907,6 +7907,7 @@ dependencies = [
  "blake3",
  "ciborium",
  "ciborium-ll",
+ "derive_more",
  "ed25519-dalek",
  "enumset",
  "serde",

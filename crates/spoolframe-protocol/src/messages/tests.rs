@@ -1772,6 +1772,68 @@ fn credentials_stay_out_of_debug_output() {
     assert!(!format!("{confirm:?}").contains("hunter2"));
 }
 
+/// A device sign-in's code and request id sign a device in, as a password
+/// does: no `Debug` output of a request or a reply prints them, nor the
+/// approval link that holds the code. The rest still shows.
+#[test]
+fn device_sign_in_codes_stay_out_of_debug_output() {
+    let shown = [
+        format!(
+            "{:?}",
+            Reply::DeviceSignInStarted {
+                request: "req-s3cret".into(),
+                code: "BCDFGHJK".into(),
+                expires_in_ms: 300_000,
+                web_url: Some("https://media.example.org/auth/device?code=BCDFGHJK".into()),
+            }
+        ),
+        format!(
+            "{:?}",
+            Reply::DeviceSignInOffered {
+                request: "req-s3cret".into(),
+                expires_in_ms: 300_000,
+            }
+        ),
+        format!(
+            "{:?}",
+            Request::AwaitDeviceSignIn {
+                request: "req-s3cret".into()
+            }
+        ),
+        format!(
+            "{:?}",
+            Request::LookupDeviceSignIn {
+                code: "BCDFGHJK".into()
+            }
+        ),
+        format!(
+            "{:?}",
+            Request::ApproveDeviceSignIn {
+                code: "BCDFGHJK".into(),
+                remember: true,
+            }
+        ),
+        format!(
+            "{:?}",
+            Request::DenyDeviceSignIn {
+                code: "BCDFGHJK".into()
+            }
+        ),
+    ];
+    for shown in &shown {
+        assert!(
+            !shown.contains("BCDFGHJK") && !shown.contains("req-s3cret"),
+            "{shown}"
+        );
+    }
+    assert!(shown[0].contains("expires_in_ms: 300000"), "{}", shown[0]);
+    assert!(
+        shown[0].contains("web_url: Some(\"<hidden>\")"),
+        "{}",
+        shown[0]
+    );
+}
+
 /// What the Apple and Linux apps encode by hand must not drift: the tags
 /// and the password's field name.
 #[test]

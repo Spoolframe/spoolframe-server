@@ -104,7 +104,7 @@ impl Locations {
 }
 
 /// A server's layers, as read.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Layers {
     defaults: Table,
     /// The provided file and what it sets, `schema` and `locked` taken out.
@@ -123,7 +123,6 @@ pub struct Layers {
 /// the first half of [`Layers`], made apart from the runtime layer so a
 /// reload parses it, and follows its `.include`s, before it takes the
 /// settings' writing lock ([`Layers::reread_provided`]).
-#[derive(Debug)]
 pub struct Provided {
     file: Option<(PathBuf, Table)>,
     locked: bool,
@@ -201,6 +200,31 @@ impl Provided {
             runtime,
             retired,
         })
+    }
+}
+
+/// The values a layer sets are not shown: the provided file may hold a
+/// secret inline (an OIDC client secret). Where each layer is, and what
+/// the reading said, are.
+impl std::fmt::Debug for Provided {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Provided")
+            .field("file", &self.file.as_ref().map(|(path, _)| path))
+            .field("locked", &self.locked)
+            .field("retired", &self.retired)
+            .finish_non_exhaustive()
+    }
+}
+
+/// As [`Provided`]'s: no layer's values, which may hold a secret.
+impl std::fmt::Debug for Layers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Layers")
+            .field("file", &self.file_path())
+            .field("locked", &self.locked)
+            .field("runtime_path", &self.runtime_path)
+            .field("retired", &self.retired)
+            .finish_non_exhaustive()
     }
 }
 
@@ -1773,6 +1797,21 @@ mod tests {
         assert!(!written.contains("opensubtitles"), "{written}");
         assert!(written.contains("daily_limit_per_user = 3"), "{written}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `Debug` of the layers, in a trace or a panic, never prints what
+    /// they set: a file's literal client secret stays out of it.
+    #[test]
+    fn the_layers_debug_output_has_no_value() {
+        let file = r#"auth { oidc [ { name = "Pocket ID"; issuer = "https://id.example.org";
+                   client_id = "spoolframe"; client_secret = "hunter2"; } ] }"#;
+        let layers = layers(Some(file), None).unwrap();
+        let shown = format!("{layers:?}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+        let provided = Provided::parse(Some((Path::new("/etc/spoolframe.ucl"), file))).unwrap();
+        let shown = format!("{provided:?}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(shown.contains("/etc/spoolframe.ucl"), "{shown}");
     }
 
     #[test]

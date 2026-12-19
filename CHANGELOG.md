@@ -28,8 +28,14 @@
   with an error instead of panicking. SDK: `SdkError::NoRandomness`, and
   `SpoolError.NoRandomness` in Kotlin and Swift (a new last case).
 - Fixed, server: no `Debug` output prints OAuth tokens, an inline OIDC
-  client secret (`SecretString` now), session tokens, sign-in codes or
+  client secret (`SecretString` now, and the config's layers, which
+  hold the file's text, print no value), session tokens, sign-in codes or
   request ids.
+- Changed, protocol: the `Debug` output of `Request` and `Reply` hides a
+  device sign-in's code and request id (`AwaitDeviceSignIn`,
+  `LookupDeviceSignIn`, `ApproveDeviceSignIn`, `DenyDeviceSignIn`,
+  `DeviceSignInStarted` with its `web_url`, `DeviceSignInOffered`) as
+  `<hidden>`. Their serde form is unchanged.
 - Fixed, server: a step the server runs as root over a state directory
   another user owns (backup, restore, sealing) always returns to the
   owner, and stops the process rather than continue with mixed
