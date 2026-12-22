@@ -4,7 +4,6 @@ use std::time::{Duration, Instant};
 
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry::{InstrumentationScope, KeyValue};
-use opentelemetry_otlp::RetryPolicy;
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::logs::{
@@ -22,7 +21,7 @@ use tokio::task::JoinHandle;
 
 use crate::failure::{self, Failed, Failure, LastFailure};
 use crate::layers::Quiet;
-use crate::otlp::Transport;
+use crate::otlp::{Sending, Transport};
 use crate::{Config, ConfigError, OtelLayer, Signal, Swap, Timings, Tracer};
 
 /// A hook given a signal.
@@ -211,7 +210,7 @@ impl Exporter {
         match started {
             Some((now, layer)) => {
                 tracing::info!(
-                    endpoint = now.config.endpoint,
+                    endpoint = %now.config.endpoint_redacted(),
                     protocol = ?now.config.protocol,
                     traces = now.config.traces,
                     metrics = now.config.metrics,
@@ -331,7 +330,7 @@ impl Exporter {
     /// Checks `config` and builds its exporters; starts nothing.
     fn build(&self, config: &Config, shared: &Arc<Shared>) -> Result<Built, ConfigError> {
         let wire = config.check()?;
-        let transport = Transport::new(wire, self.timings.export_timeout, RetryPolicy::default())?;
+        let transport = Transport::new(wire, self.timings.export_timeout, Sending::Retried)?;
         let resource = otel_resource(&self.resource);
         let mut built = Built {
             resource,
@@ -535,7 +534,15 @@ impl Watch {
     /// time.
     fn exported(&self, result: Option<&OTelSdkResult>) {
         match result {
-            Some(Ok(())) => self.ok(),
+            // Ok, but its client may have met a web page's 2xx, which it
+            // only recorded.
+            Some(Ok(())) => {
+                let page = self.last.lock().take();
+                match page {
+                    Some(failed) => self.failed(failed),
+                    None => self.ok(),
+                }
+            }
             Some(Err(e)) => self.failed(failure::of_export(e, &self.last)),
             None => self.failed(failure::of_timeout(&self.last, self.timings.export_timeout)),
         }

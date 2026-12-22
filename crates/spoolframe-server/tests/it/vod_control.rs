@@ -337,6 +337,154 @@ async fn a_stop_waits_for_a_control_under_way_and_is_held_to_its_revision() {
     server.stop().await;
 }
 
+/// `step` of a test, which must finish: a failure if it has not within
+/// [`MUST_FINISH`], never a test that hangs (nextest ends none).
+async fn bounded<T>(step: &str, f: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(MUST_FINISH, f)
+        .await
+        .unwrap_or_else(|_| panic!("{step} did not finish"))
+}
+
+/// How long a step that waits on nothing held may take. Under the
+/// catalog gate's own wait, which would otherwise let a held save go.
+const MUST_FINISH: Duration = Duration::from_secs(3);
+
+/// Polls `progress`, a progress report, until its watch-state save waits
+/// in the catalog `gate` holds: as a Plex that is slow to answer.
+async fn until_saving<F: std::future::Future + Unpin>(
+    progress: &mut F,
+    gate: &spoolframe_server::test_support::Gate,
+) {
+    bounded("the report reaching the catalog", async {
+        while gate.most() == 0 {
+            assert!(
+                poll!(&mut *progress).is_pending(),
+                "the report did not wait"
+            );
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+}
+
+/// A media read of a playback while its progress report's save waits on
+/// the catalog: the read takes the playback's lock at once, and the report
+/// is saved once the catalog answers. Fails if a report held the
+/// playback's lock across its save: the read would wait for the catalog.
+#[tokio::test]
+async fn a_read_does_not_wait_for_a_progress_report_s_save() {
+    let server = TestServer::start("vod-control-read-during-progress").await;
+    let (caller, handle) = playing(&server, Origin::holding()).await;
+    // Opens once a second call is in flight beside the report's.
+    let gate = spoolframe_server::test_support::Gate::new(2);
+    server.catalog.hold(gate.clone());
+    {
+        let seat = Seat {
+            connection: caller.origin,
+            link: &OnLan,
+        };
+        let vod = server.services.vod();
+        let mut progress = pin!(vod.control(
+            &caller,
+            &seat,
+            &handle,
+            None,
+            Control::Progress {
+                sequence: 1,
+                position_ms: 60_000,
+            },
+        ));
+        until_saving(&mut progress, &gate).await;
+        // What every media read takes before it answers. The report is not
+        // polled meanwhile: its save stays held, so a read that waits for
+        // it never finishes.
+        let read = vod.hold_revision(&caller.device, &handle, &caller.session, 0);
+        drop(
+            bounded("a read during the report's save", read)
+                .await
+                .unwrap(),
+        );
+        // The catalog answers: the report is saved.
+        let film = movie();
+        let (saved, _) = bounded("the report once the catalog answers", async {
+            tokio::join!(
+                progress,
+                spoolframe_server::catalog::scope::whole(
+                    "the test's own read, beside the report's",
+                    spoolframe_catalog::Catalog::item(&*server.catalog, film.id()),
+                ),
+            )
+        })
+        .await;
+        assert_eq!(saved.unwrap(), Controlled::Done);
+    }
+    server.stop().await;
+}
+
+/// A stop while a progress report's save waits on the catalog: the stop
+/// waits for that save, so the report is never written after the stop's
+/// own. Reports do not take the playback's lock, so this fails if a stop
+/// did not wait for a report under way by their own.
+#[tokio::test]
+async fn a_stop_waits_for_a_progress_report_under_way() {
+    let server = TestServer::start("vod-control-stop-during-progress").await;
+    let (caller, handle) = playing(&server, Origin::holding()).await;
+    let gate = spoolframe_server::test_support::Gate::new(2);
+    server.catalog.hold(gate.clone());
+    {
+        let seat = Seat {
+            connection: caller.origin,
+            link: &OnLan,
+        };
+        let vod = server.services.vod();
+        let mut progress = pin!(vod.control(
+            &caller,
+            &seat,
+            &handle,
+            None,
+            Control::Progress {
+                sequence: 1,
+                position_ms: 60_000,
+            },
+        ));
+        until_saving(&mut progress, &gate).await;
+        let mut stopping = pin!(vod.control(
+            &caller,
+            &seat,
+            &handle,
+            Some(0),
+            Control::Stop {
+                before_end: Box::new(|| ()),
+            },
+        ));
+        assert!(poll!(&mut stopping).is_pending());
+        assert!(
+            server.services.playbacks.item(&handle).is_some(),
+            "the stop ended the playback while a report's save was under way"
+        );
+        let film = movie();
+        let (saved, _) = bounded("the report once the catalog answers", async {
+            tokio::join!(
+                &mut progress,
+                spoolframe_server::catalog::scope::whole(
+                    "the test's own read, beside the report's",
+                    spoolframe_catalog::Catalog::item(&*server.catalog, film.id()),
+                ),
+            )
+        })
+        .await;
+        assert_eq!(saved.unwrap(), Controlled::Done);
+        assert_eq!(
+            bounded("the stop after the report", stopping)
+                .await
+                .unwrap(),
+            Controlled::Done
+        );
+        assert!(server.services.playbacks.item(&handle).is_none());
+    }
+    server.stop().await;
+}
+
 /// Ends every playback of `session` as `"playback started"` is logged:
 /// an end that lands in a start's bookkeeping, after its playback is
 /// open and before the start returns.

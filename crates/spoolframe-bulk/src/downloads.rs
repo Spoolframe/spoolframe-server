@@ -484,9 +484,20 @@ struct Making {
     /// Joined by a download after `cancel` was sent: made again, from
     /// the start, once the cancelled run has stopped.
     again: bool,
+    /// How many downloads joined it: a release that saw none left
+    /// cancels it only if none joined since it looked ([`Seen`]).
+    joins: u64,
     /// Which run of it this is: a progress of a run that stopped is not
     /// told.
     run: u32,
+}
+
+/// A [`Making`] as a release saw it ([`Making::seen`]): which one, by its
+/// cancel's channel, and how many had joined it.
+#[derive(Debug)]
+struct Seen {
+    cancel: watch::Sender<bool>,
+    joins: u64,
 }
 
 /// What a file is made of, once planned.
@@ -1378,18 +1389,21 @@ impl Downloads {
 
     /// `rows` are gone from the store: the making of a file no download
     /// is left of stops, and the files no download names go.
+    ///
+    /// A prepare of the same file can insert its row and join the making
+    /// while the store is asked what is left: the store said none, but
+    /// the join came too late to be told of a cancel. So the making is
+    /// seen before the store is asked, and cancelled only if it is the
+    /// same one and none joined it since (bulk review P2-3).
     async fn released(&self, rows: &[DownloadRow]) -> Result<(), DownloadError> {
         for row in rows {
-            let left = self
-                .inner
-                .store
-                .downloads_of_content(&row.content_key)
-                .await?;
-            if left.is_empty()
-                && let Some(making) = self.inner.state.lock().making.get(&row.content_key)
-            {
-                making.cancel.send_replace(true);
-            }
+            let key = &row.content_key;
+            release(
+                &self.inner.state,
+                key,
+                self.inner.store.downloads_of_content(key),
+            )
+            .await?;
         }
         self.inner.sweep().await?;
         Ok(())
@@ -1551,7 +1565,9 @@ impl Inner {
             Some(stored) => Some(self.finish(&job.key, stored).await),
             None => None,
         };
-        self.state.lock().making.remove(&job.key);
+        // Only this run's entry: a cancelled run removed its own above,
+        // and a prepare since may have begun a new one, which goes on.
+        self.state.lock().ended(&job.key, &cancelled);
         if let Some(stored) = &stored {
             // Again: a download asked for while the first was recorded
             // joined this file, and its row may have missed it.
@@ -2077,7 +2093,41 @@ impl Inner {
     }
 }
 
+/// File `key`'s making cancelled if `left`, the store's downloads of it,
+/// finds none, and no download joined the making while `left` was asked
+/// ([`Downloads::released`]): the making is seen before `left` runs.
+async fn release(
+    state: &Mutex<State>,
+    key: &str,
+    left: impl Future<Output = Result<Vec<DownloadRow>, StoreError>>,
+) -> Result<(), StoreError> {
+    let seen = state.lock().making.get(key).map(Making::seen);
+    let left = left.await?;
+    if left.is_empty()
+        && let Some(seen) = seen
+        && let Some(making) = state.lock().making.get(key)
+    {
+        making.cancel_unless_joined_since(&seen);
+    }
+    Ok(())
+}
+
 impl State {
+    /// File `key`'s making removed once its run, told by `cancelled`,
+    /// ended: only if it is still that run's. A cancelled run removed
+    /// its entry already, and a prepare in between begins a new making
+    /// under the key; removing that one too lost its state, and the next
+    /// prepare began a second writer of the same file.
+    fn ended(&mut self, key: &str, cancelled: &watch::Receiver<bool>) {
+        if self
+            .making
+            .get(key)
+            .is_some_and(|making| making.cancel.subscribe().same_channel(cancelled))
+        {
+            self.making.remove(key);
+        }
+    }
+
     /// Whether file `key`, one the sweep would remove, is made or read
     /// now: kept. One kept for a read is looked at again when the read
     /// ends ([`State::read_ended`]).
@@ -2121,14 +2171,36 @@ impl Making {
             cancel,
             told: None,
             again: false,
+            joins: 0,
             run,
         }
+    }
+
+    /// This making as a release saw it before it asked the store what
+    /// is left of it.
+    fn seen(&self) -> Seen {
+        Seen {
+            cancel: self.cancel.clone(),
+            joins: self.joins,
+        }
+    }
+
+    /// Cancelled, if it is the making `seen` was of and no download
+    /// joined it since: one that did wants it, and was not told of a
+    /// cancel to make it again. Whether it was cancelled.
+    fn cancel_unless_joined_since(&self, seen: &Seen) -> bool {
+        if !self.cancel.same_channel(&seen.cancel) || self.joins != seen.joins {
+            return false;
+        }
+        self.cancel.send_replace(true);
+        true
     }
 
     /// Joined by a download asked for now: its state. One cancelled
     /// already is stopping, and is made again for it once stopped
     /// ([`Inner::make`]): it waits.
     fn join(&mut self) -> DownloadState {
+        self.joins = self.joins.wrapping_add(1);
         if *self.cancel.borrow() {
             self.again = true;
             return DownloadState::Waiting;
@@ -2302,6 +2374,103 @@ mod tests {
             (making.join(), making.again),
             (DownloadState::Waiting, true)
         );
+    }
+
+    /// Bulk review P2-3: a release asks the store what is left of a
+    /// file, finds nothing, and a prepare of the same file inserts its
+    /// row and joins the making before the release cancels it. The join
+    /// saw no cancel, so nothing would make the file again and the new
+    /// download would wait forever: the making is not cancelled.
+    #[test]
+    fn a_release_does_not_cancel_a_making_joined_while_it_looked() {
+        let (cancel, cancelled) = watch::channel(false);
+        let mut making = Making::new(cancel, 0);
+        let seen = making.seen();
+        // The release's store query runs here, and the prepare joins.
+        assert_eq!(making.join(), DownloadState::Waiting);
+        assert!(!making.cancel_unless_joined_since(&seen));
+        assert!(!*cancelled.borrow(), "the joined making goes on");
+    }
+
+    /// The same through [`release`], as [`Downloads::released`] runs it:
+    /// the prepare joins while the store is asked, which finds none.
+    #[tokio::test]
+    async fn a_release_through_the_store_does_not_cancel_a_making_joined_meanwhile() {
+        let state = Mutex::new(State::default());
+        let (cancel, cancelled) = watch::channel(false);
+        state
+            .lock()
+            .making
+            .insert("k".into(), Making::new(cancel, 0));
+        let left = async {
+            state.lock().making.get_mut("k").unwrap().join();
+            Ok(Vec::new())
+        };
+        release(&state, "k", left).await.unwrap();
+        assert!(!*cancelled.borrow(), "the joined making goes on");
+    }
+
+    /// And with no join while the store is asked, it is cancelled.
+    #[tokio::test]
+    async fn a_release_through_the_store_cancels_a_making_no_one_joined() {
+        let state = Mutex::new(State::default());
+        let (cancel, cancelled) = watch::channel(false);
+        state
+            .lock()
+            .making
+            .insert("k".into(), Making::new(cancel, 0));
+        release(&state, "k", async { Ok(Vec::new()) })
+            .await
+            .unwrap();
+        assert!(*cancelled.borrow());
+    }
+
+    /// Codex P3 / bulk P3-1: a cancelled run removes its making, a
+    /// prepare begins a new one under the same key, and only then does
+    /// the old run end: the new making stays.
+    #[test]
+    fn a_run_that_ends_leaves_a_making_begun_after_it_was_cancelled() {
+        let mut state = State::default();
+        let (old, old_cancelled) = watch::channel(false);
+        state.making.insert("k".into(), Making::new(old, 0));
+        // The old run is cancelled and removes its own entry.
+        state.making.remove("k");
+        let (new, _) = watch::channel(false);
+        state.making.insert("k".into(), Making::new(new, 0));
+        state.ended("k", &old_cancelled);
+        assert!(state.making.contains_key("k"), "the new making goes on");
+    }
+
+    /// The run that ends removes its own making.
+    #[test]
+    fn a_run_that_ends_removes_its_own_making() {
+        let mut state = State::default();
+        let (cancel, cancelled) = watch::channel(false);
+        state.making.insert("k".into(), Making::new(cancel, 0));
+        state.ended("k", &cancelled);
+        assert!(!state.making.contains_key("k"));
+    }
+
+    /// With no join since it looked, the release cancels the making.
+    #[test]
+    fn a_release_cancels_a_making_no_one_joined() {
+        let (cancel, cancelled) = watch::channel(false);
+        let making = Making::new(cancel, 0);
+        let seen = making.seen();
+        assert!(making.cancel_unless_joined_since(&seen));
+        assert!(*cancelled.borrow());
+    }
+
+    /// A making begun again (a new run, a new cancel) after the release
+    /// looked is a new download's: not cancelled.
+    #[test]
+    fn a_release_does_not_cancel_a_making_begun_since() {
+        let (old, _) = watch::channel(false);
+        let seen = Making::new(old, 0).seen();
+        let (cancel, cancelled) = watch::channel(false);
+        let making = Making::new(cancel, 0);
+        assert!(!making.cancel_unless_joined_since(&seen));
+        assert!(!*cancelled.borrow());
     }
 
     #[test]

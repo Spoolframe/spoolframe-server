@@ -1045,7 +1045,7 @@ in {
         the server's `secrets.sealing`). `auto`: sealed with systemd-creds
         to the TPM2 if there is one, else to the host key
         (/var/lib/systemd/credential.secret), once the server's key has
-        been saved (a backup downloaded, or the recovery phrase confirmed
+        been saved (a backup confirmed saved, or the recovery phrase confirmed
         saved); a plain file until then. `host`: the host key, never the
         TPM. `off`: a plain file, mode 0600, in the state directory: the
         same protection as before. Never bound to PCRs, so kernel and

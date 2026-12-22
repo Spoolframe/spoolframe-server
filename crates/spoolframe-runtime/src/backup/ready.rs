@@ -39,6 +39,11 @@ pub struct Backups {
     /// The identity key's public half, once read: it never changes while
     /// the server runs, but may be made after the backups are.
     endpoint_id: OnceLock<spoolframe_protocol::EndpointKey>,
+    /// The key the backup each admin last downloaded whole holds, by
+    /// their user id: what their "I have the file" may count saved
+    /// ([`Self::downloaded_current`]). Kept until it is, or the server
+    /// stops.
+    downloaded: parking_lot::Mutex<HashMap<String, spoolframe_protocol::EndpointKey>>,
     /// Where the master key that wraps the secrets comes from: the
     /// running server's, known since its start ([`Self::with_sealing`]),
     /// else the plain one in the state directory.
@@ -52,6 +57,8 @@ pub struct Backups {
 struct Ready {
     path: PathBuf,
     file_name: String,
+    /// The identity key it holds; `None` for a server without one yet.
+    endpoint_id: Option<spoolframe_protocol::EndpointKey>,
     user_id: String,
     made: Instant,
     /// The timer that removes it when its time is up, stopped when it is
@@ -194,6 +201,8 @@ impl std::fmt::Debug for ForCall {
 pub struct Taken {
     pub path: PathBuf,
     pub file_name: String,
+    /// The identity key it holds; `None` for a server without one yet.
+    pub endpoint_id: Option<spoolframe_protocol::EndpointKey>,
 }
 
 impl Backups {
@@ -216,6 +225,7 @@ impl Backups {
             making: Arc::new(tokio::sync::Mutex::new(())),
             ready_for: READY_FOR,
             endpoint_id: OnceLock::new(),
+            downloaded: parking_lot::Mutex::default(),
             keys: crate::sealing::Keyring::default(),
             sealing: None,
         })
@@ -379,9 +389,10 @@ impl Backups {
             .map_err(|_| BackupError::Busy)?;
         // The key's public half, read from the key file on the blocking
         // pool the first time and kept: what each backup after names.
+        let endpoint_id = self.endpoint_id().await?;
         let secrets = archive::Secrets {
             keys: self.keys.clone(),
-            endpoint_id: self.endpoint_id().await?.map(|key| key.to_string()),
+            endpoint_id: endpoint_id.map(|key| key.to_string()),
         };
         let token = crate::files::random_hex(32)?;
         if let Some(generated) = remembered {
@@ -430,6 +441,7 @@ impl Backups {
                 Ready {
                     path,
                     file_name: file_name.clone(),
+                    endpoint_id,
                     user_id,
                     made: Instant::now(),
                     expiry,
@@ -465,6 +477,64 @@ impl Backups {
         Some(Taken {
             path: r.path,
             file_name: r.file_name,
+            endpoint_id: r.endpoint_id,
         })
+    }
+
+    /// `user_id` downloaded the whole of a backup holding `key`.
+    pub fn downloaded(&self, user_id: &str, key: spoolframe_protocol::EndpointKey) {
+        self.downloaded.lock().insert(user_id.to_owned(), key);
+    }
+
+    /// The key the backup `user_id` last downloaded whole holds, if it is
+    /// still the server's: never another key, nor a key no download of
+    /// theirs held.
+    pub async fn downloaded_current(
+        &self,
+        user_id: &str,
+    ) -> Result<Option<spoolframe_protocol::EndpointKey>, crate::identity::IdentityError> {
+        let Some(held) = self.downloaded.lock().get(user_id).copied() else {
+            return Ok(None);
+        };
+        Ok(self.endpoint_id().await?.filter(|current| *current == held))
+    }
+
+    /// `user_id`'s download counted: [`Self::downloaded_current`] has
+    /// nothing for them until they download another.
+    pub fn forget_downloaded(&self, user_id: &str) {
+        self.downloaded.lock().remove(user_id);
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: the backups are made with blocking calls"
+)]
+mod tests {
+    use super::*;
+
+    fn key(n: u8) -> spoolframe_protocol::EndpointKey {
+        spoolframe_protocol::EndpointKey::from_bytes([n; 32])
+    }
+
+    /// A download counts only for the key the server has: one of a key
+    /// since replaced, or none at all, counts nothing saved.
+    #[tokio::test]
+    async fn a_download_counts_only_for_the_server_s_own_key() {
+        let tmp = spoolframe_test_dir::TestDir::new("spoolframe-backup-downloaded").await;
+        let backups = Backups::new(tmp.as_ref(), KdfParams::TEST).unwrap();
+        backups.endpoint_id.set(key(2)).unwrap();
+        assert_eq!(backups.downloaded_current("alice").await.unwrap(), None);
+        backups.downloaded("alice", key(1));
+        assert_eq!(backups.downloaded_current("alice").await.unwrap(), None);
+        backups.downloaded("alice", key(2));
+        assert_eq!(backups.downloaded_current("bob").await.unwrap(), None);
+        assert_eq!(
+            backups.downloaded_current("alice").await.unwrap(),
+            Some(key(2))
+        );
+        backups.forget_downloaded("alice");
+        assert_eq!(backups.downloaded_current("alice").await.unwrap(), None);
     }
 }

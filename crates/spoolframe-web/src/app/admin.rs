@@ -948,10 +948,14 @@ fn Confirm(ask: Ask, username: String, on_done: EventHandler<Option<(bool, Strin
     };
     let confirming = use_signal(|| None::<String>);
     let about = match ask {
-        Ask::Role(_) => "making an admin",
-        Ask::RemovePassword => "removing a password",
+        Ask::Role(Role::Admin) => "making an admin",
+        Ask::Role(Role::Consumer) => "removing an admin",
+        // Never asked for: a role this version does not know.
+        Ask::Role(_) => "changing a role",
+        Ask::Disable => "disabling a user",
         Ask::Delete => "deleting a user",
-        _ => "clearing a PIN",
+        Ask::ClearPin => "clearing a PIN",
+        Ask::RemovePassword => "removing a password",
     };
     let name = username.clone();
     let go = use_callback(move |()| {

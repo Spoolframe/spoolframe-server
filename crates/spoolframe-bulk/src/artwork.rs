@@ -352,7 +352,7 @@ impl ArtworkCache {
     pub fn stats(&self) -> crate::meter::caches::CacheStats {
         crate::meter::caches::CacheStats {
             memory_bytes: self.memory_bytes(),
-            disk_bytes: Some(crate::meter::caches::disk_bytes(&self.dir)),
+            disk_bytes: Some(crate::hybrid::disk_bytes(&self.dir)),
             hits: self.hits.get(),
             misses: self.misses.get(),
             joined: None,
@@ -1142,8 +1142,11 @@ mod tests {
             let small = again.get(&id(1), ArtworkSize::Small).await.unwrap();
             assert_eq!(small.content_type, "image/jpeg");
             assert_eq!(fetches(&catalog), 1);
-            // Its blocks were written: they take room on disk.
-            assert!(again.stats().disk_bytes.unwrap() > 0);
+            // Its blocks were written: they take room on disk, more
+            // than the layout file at the top of its folder.
+            let top = crate::meter::caches::disk_bytes(&path);
+            let disk = again.stats().disk_bytes.unwrap();
+            assert!(disk > top, "{disk}, top {top}");
         })
         .await
     }

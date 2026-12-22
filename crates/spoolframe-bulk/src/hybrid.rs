@@ -467,6 +467,15 @@ pub fn get_bytes(reader: &mut impl std::io::Read) -> foyer::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// The space a cache in `dir` takes on disk: the files at its top (its
+/// layout) and foyer's in [`STORE`]. Nothing else in `dir` is the
+/// cache's: the previews' tiles being made in `work/`, or a folder an
+/// operator made, are not counted. Blocking: for the caches' stats,
+/// which are read on the blocking pool.
+pub(crate) fn disk_bytes(dir: &Path) -> u64 {
+    crate::meter::caches::disk_bytes(dir) + crate::meter::caches::disk_bytes_below(&dir.join(STORE))
+}
+
 #[cfg(test)]
 #[allow(
     clippy::disallowed_methods,
@@ -474,6 +483,29 @@ pub fn get_bytes(reader: &mut impl std::io::Read) -> foyer::Result<Vec<u8>> {
 )]
 mod tests {
     use super::*;
+
+    /// A cache's disk size is its top files and its `store`, not a
+    /// `work` folder beside them (review 2026-12 Codex P3).
+    #[test]
+    fn a_cache_s_disk_bytes_leave_out_folders_not_its_own() {
+        let tmp = spoolframe_test_dir::TestDir::new_blocking("spoolframe-hybrid-disk-bytes");
+        let dir = tmp.as_ref();
+        let write = |path: &Path| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let file = std::fs::File::create(path).unwrap();
+            std::io::Write::write_all(&mut &file, &[1u8; 64 << 10]).unwrap();
+            file.sync_all().unwrap();
+        };
+        write(&dir.join(LAYOUT));
+        write(&dir.join(STORE).join("0"));
+        let cache = disk_bytes(dir);
+        assert!(
+            cache > crate::meter::caches::disk_bytes(dir),
+            "the store counts"
+        );
+        write(&dir.join("work").join("key").join("tile"));
+        assert_eq!(disk_bytes(dir), cache, "work/ is not the cache's");
+    }
 
     #[test]
     fn bytes_read_back_as_written_and_a_short_entry_is_refused() {

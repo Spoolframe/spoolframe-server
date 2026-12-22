@@ -138,6 +138,63 @@ impl Collector {
         Self { addr, received }
     }
 
+    /// A web server that answers every request with a 307 to the same
+    /// path on `to`: a redirect to another host (another port, to
+    /// reqwest).
+    pub async fn redirecting(to: &Collector) -> Self {
+        let received = Received::default();
+        let target = to.endpoint();
+        let app = axum::Router::new()
+            .fallback(move |State(r): State<Received>, uri: axum::http::Uri| {
+                let to = format!("{target}{}", uri.path());
+                async move {
+                    r.requests.fetch_add(1, Ordering::Relaxed);
+                    axum::response::Redirect::temporary(&to)
+                }
+            })
+            .with_state(received.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port");
+        let addr = listener.local_addr().expect("its address");
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        Self { addr, received }
+    }
+
+    /// A web server whose page breaks off: each request gets a 200
+    /// `text/html` head promising more body than it sends, and the
+    /// connection closed. Each connection counts as a request.
+    pub async fn broken_page() -> Self {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let received = Received::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port");
+        let addr = listener.local_addr().expect("its address");
+        let requests = received.requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                requests.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    // The whole request first, so closing does not reset it.
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    while !whole_request(&request) {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 1000\r\n\r\n<html>";
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        Self { addr, received }
+    }
+
     /// One that takes connections and never answers. Each connection
     /// counts as a request.
     pub async fn silent() -> Self {
@@ -230,6 +287,21 @@ impl Collector {
     pub fn status(&self, code: u16) {
         self.received.status.store(code, Ordering::Relaxed);
     }
+}
+
+/// Whether `bytes` hold an HTTP request's head and the body its
+/// `content-length` says.
+fn whole_request(bytes: &[u8]) -> bool {
+    let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&bytes[..end]).to_ascii_lowercase();
+    let length = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    bytes.len() >= end + 4 + length
 }
 
 /// A resource's string attributes, sorted.

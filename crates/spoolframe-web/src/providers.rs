@@ -126,6 +126,12 @@ impl Provider {
         // name its issuer exactly, and one that ends in `/` (Authentik's)
         // fails every sign-in without it.
         let issuer = self.issuer.trim();
+        if issuer.contains(['?', '#']) {
+            return Err(
+                "The issuer is the provider's address alone, without ? or # and what follows."
+                    .into(),
+            );
+        }
         if !issuer_allowed(issuer) {
             return Err(
                 "The issuer is the provider's https:// address, such as https://id.example.org."
@@ -170,6 +176,15 @@ impl Provider {
             .filter(|s| !s.is_empty())
             .map(Value::from)
             .collect();
+        if let Some(two) = scopes
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|s| s.contains(char::is_whitespace))
+        {
+            return Err(format!(
+                "“{two}” is more than one scope: list each on its own."
+            ));
+        }
         if !scopes.is_empty() && scopes != DEFAULT_SCOPES.map(Value::from) {
             object.insert("scopes".into(), Value::Array(scopes));
         }
@@ -249,16 +264,62 @@ pub fn providers(value: Option<&Value>) -> Vec<Provider> {
     }
 }
 
-/// The providers as `auth.oidc`'s entries; `Err` from the first that
-/// cannot be saved.
-pub fn entries(list: &[Provider]) -> Result<Vec<Value>, String> {
-    list.iter().map(Provider::to_value).collect()
+/// The providers as `auth.oidc`'s entries, with `public_url` the web
+/// UI's public address; `Err` from the first that cannot be saved. What
+/// the server refuses (two with one [`key`] or one issuer, providers
+/// without a public address) is refused here first, so the form says
+/// what to change before anything is sent.
+pub fn entries(list: &[Provider], public_url: &str) -> Result<Vec<Value>, String> {
+    if !list.is_empty() && callback_url(public_url).is_none() {
+        return Err("Set the web UI's public address under Network › Sensitive first: a provider sends people back to it.".into());
+    }
+    let mut keys: Vec<String> = Vec::new();
+    let mut issuers: Vec<&str> = Vec::new();
+    list.iter()
+        .map(|p| {
+            let value = p.to_value()?;
+            let name = p.name.trim();
+            let key = key(name);
+            if key.is_empty() {
+                return Err(format!(
+                    "“{name}”: a provider's name needs at least one letter or digit."
+                ));
+            }
+            if keys.contains(&key) {
+                return Err(format!(
+                    "Another provider is already called {name}, or a name that differs only in capitals or punctuation."
+                ));
+            }
+            keys.push(key);
+            let issuer = p.issuer.trim();
+            if issuers.contains(&issuer) {
+                return Err(format!("Another provider already uses the issuer {issuer}."));
+            }
+            issuers.push(issuer);
+            Ok(value)
+        })
+        .collect()
 }
 
-/// What a change to a provider does to the pasted secrets, besides the
-/// setting: `forget`, the name whose pasted secret is deleted first (it
-/// is kept under the name, and a provider whose secret comes from
-/// elsewhere cannot have one); `paste`, the secret to keep after.
+/// The key the server keeps a provider under, for its pasted secret and
+/// its own callback: the name in lower case with each run of other
+/// characters one `-`, none at either end.
+pub fn key(name: &str) -> String {
+    let mut key = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            key.push(c.to_ascii_lowercase());
+        } else if !key.ends_with('-') {
+            key.push('-');
+        }
+    }
+    key.trim_matches('-').to_owned()
+}
+
+/// What a change to a provider does to the pasted secrets, after the
+/// setting is saved: `paste`, the secret to keep under the new name;
+/// `forget`, the old name whose pasted secret is deleted last (it is kept
+/// under the name's [`key`], and nothing reads it any more).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SecretSteps {
     pub forget: Option<String>,
@@ -275,15 +336,19 @@ pub fn secret_steps(
 ) -> Result<SecretSteps, String> {
     let typed = typed.trim();
     let kept = old.filter(|o| o.from == SecretFrom::Pasted);
-    let same_name = |a: &Provider, b: &Provider| a.name.trim() == b.name.trim();
+    // The server keeps a pasted secret under the name's key: a new name
+    // with the same key reads the same secret.
+    let same_key = |a: &Provider, b: &Provider| key(&a.name) == key(&b.name);
     let forget = match (kept, new) {
-        (Some(old), Some(new)) if new.from == SecretFrom::Pasted && same_name(old, new) => None,
+        // The same place: the new name reads it, or the new secret
+        // replaces it.
+        (Some(old), Some(new)) if new.from == SecretFrom::Pasted && same_key(old, new) => None,
         (Some(old), _) => Some(old.name.trim().to_owned()),
         (None, _) => None,
     };
     let paste = match new {
         Some(new) if new.from == SecretFrom::Pasted => match typed {
-            "" if kept.is_some_and(|old| same_name(old, new)) => None,
+            "" if kept.is_some_and(|old| same_key(old, new)) => None,
             "" if kept.is_some() => {
                 return Err("Paste the secret again: it is kept under the provider's name.".into());
             }
@@ -308,18 +373,9 @@ pub fn callback_url(public_url: &str) -> Option<String> {
 /// public address, while more than one provider is configured and its
 /// discovery document does not advertise
 /// `authorization_response_iss_parameter_supported`: the shared callback
-/// and its key, the name in lower case with each run of other characters
-/// one `-`, as the server makes it. `None` without a public address.
+/// and its [`key`]. `None` without a public address.
 pub fn own_callback_url(public_url: &str, name: &str) -> Option<String> {
-    let mut key = String::new();
-    for c in name.chars() {
-        if c.is_ascii_alphanumeric() {
-            key.push(c.to_ascii_lowercase());
-        } else if !key.ends_with('-') {
-            key.push('-');
-        }
-    }
-    let key = key.trim_matches('-');
+    let key = key(name);
     callback_url(public_url).map(|shared| format!("{shared}/{key}"))
 }
 
@@ -498,8 +554,68 @@ mod tests {
         }
     }
 
+    const PUBLIC: &str = "https://media.example.org";
+
     #[test]
-    fn leaving_a_pasted_secret_deletes_it_first() {
+    fn providers_need_the_public_address() {
+        assert!(entries(&[pocket()], "").is_err());
+        assert!(entries(&[pocket()], PUBLIC).is_ok());
+        assert!(entries(&[], "").is_ok());
+    }
+
+    #[test]
+    fn an_issuer_with_a_query_or_a_fragment_is_refused() {
+        for issuer in [
+            "https://id.example.org/?tenant=x",
+            "https://id.example.org/#x",
+        ] {
+            let p = Provider {
+                issuer: issuer.into(),
+                ..pocket()
+            };
+            assert!(p.to_value().is_err(), "{issuer}");
+        }
+    }
+
+    #[test]
+    fn a_scope_with_a_space_inside_is_refused() {
+        let p = Provider {
+            scopes: vec!["openid".into(), "profile email".into()],
+            ..pocket()
+        };
+        assert!(p.to_value().is_err());
+    }
+
+    #[test]
+    fn two_providers_whose_names_differ_only_in_case_and_punctuation_are_refused() {
+        let other = Provider {
+            name: "pocket-id".into(),
+            issuer: "https://other.example.org".into(),
+            ..pocket()
+        };
+        assert!(entries(&[pocket(), other], PUBLIC).is_err());
+    }
+
+    #[test]
+    fn two_providers_with_one_issuer_are_refused() {
+        let other = Provider {
+            name: "Kanidm".into(),
+            ..pocket()
+        };
+        assert!(entries(&[pocket(), other], PUBLIC).is_err());
+    }
+
+    #[test]
+    fn a_name_without_a_letter_or_digit_is_refused() {
+        let p = Provider {
+            name: "!!!".into(),
+            ..pocket()
+        };
+        assert!(entries(&[p], PUBLIC).is_err());
+    }
+
+    #[test]
+    fn leaving_a_pasted_secret_deletes_it() {
         let pasted = Provider {
             from: SecretFrom::Pasted,
             ..pocket()
@@ -551,6 +667,46 @@ mod tests {
                 forget: Some("Pocket ID".into()),
                 paste: Some("s3cret".into())
             }
+        );
+    }
+
+    /// The server keeps a pasted secret under the name's key: one renamed
+    /// within its key keeps the same place, and the secret pasted for it
+    /// is the one there, so nothing is deleted after.
+    #[test]
+    fn a_rename_within_the_key_deletes_nothing() {
+        let pasted = Provider {
+            from: SecretFrom::Pasted,
+            ..pocket()
+        };
+        let renamed = Provider {
+            name: "pocket-id".into(),
+            ..pasted.clone()
+        };
+        assert_eq!(
+            secret_steps(Some(&pasted), Some(&renamed), "s3cret").unwrap(),
+            SecretSteps {
+                forget: None,
+                paste: Some("s3cret".into())
+            }
+        );
+    }
+
+    /// The secret stays where the new name reads it: renamed within its
+    /// key, nothing needs pasting again.
+    #[test]
+    fn a_rename_within_the_key_keeps_the_secret_without_a_paste() {
+        let pasted = Provider {
+            from: SecretFrom::Pasted,
+            ..pocket()
+        };
+        let renamed = Provider {
+            name: "pocket-id".into(),
+            ..pasted.clone()
+        };
+        assert_eq!(
+            secret_steps(Some(&pasted), Some(&renamed), "").unwrap(),
+            SecretSteps::default()
         );
     }
 

@@ -2,12 +2,11 @@ use std::time::{Duration, SystemTime};
 
 use opentelemetry::InstrumentationScope;
 use opentelemetry::trace::{SpanContext, SpanId, SpanKind, Status, TraceFlags, TraceState};
-use opentelemetry_otlp::RetryPolicy;
 use opentelemetry_sdk::trace::{IdGenerator as _, RandomIdGenerator, SpanData, SpanExporter as _};
 
 use crate::exporter::otel_resource;
 use crate::failure::{self, LastFailure};
-use crate::otlp::Transport;
+use crate::otlp::{Sending, Transport};
 use crate::{Config, Failure};
 
 /// Send one synthetic span to `config`'s traces signal, and say whether
@@ -23,10 +22,7 @@ pub async fn test(
     let Ok(wire) = config.check() else {
         return Err(Failure::Other);
     };
-    // One try: a person waits for its answer, and a retry of a refused
-    // connection would only turn it into a timeout.
-    let transport =
-        Transport::new(wire, timeout, RetryPolicy::disabled()).map_err(|_| Failure::Other)?;
+    let transport = Transport::new(wire, timeout, Sending::Once).map_err(|_| Failure::Other)?;
     let last = LastFailure::default();
     let mut exporter = transport.spans(&last).map_err(|_| Failure::Other)?;
     exporter.set_resource(&otel_resource(resource));

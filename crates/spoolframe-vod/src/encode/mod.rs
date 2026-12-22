@@ -195,7 +195,26 @@ pub struct Conversion {
     /// other tests' (tracing caches a callsite's interest process-wide).
     #[cfg(test)]
     switches: Arc<Mutex<Vec<Switch>>>,
+    /// Run by each try of a seek with the lock let go, before its run
+    /// starts: for a test to move the encode under it.
+    #[cfg(test)]
+    seek_hold: Mutex<Option<SeekHold>>,
 }
+
+/// What [`Conversion::seek_hold`] runs.
+#[cfg(test)]
+struct SeekHold(Box<dyn FnMut(&Conversion) + Send>);
+
+#[cfg(test)]
+impl std::fmt::Debug for SeekHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SeekHold")
+    }
+}
+
+/// How many times a seek plans its run when the encode moves while it
+/// starts (`Conversion::restart_here`); then the run there is kept.
+const SEEK_TRIES: u32 = 3;
 
 /// One rung switch or restart of an HLS conversion, as it is logged.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -632,6 +651,8 @@ impl Conversion {
                 trace: source.trace,
                 #[cfg(test)]
                 switches: Arc::default(),
+                #[cfg(test)]
+                seek_hold: Mutex::default(),
             }))
         })();
         if built.is_err() {
@@ -1438,12 +1459,22 @@ impl Conversion {
     /// Seek using the same timeline and keyframe alignment as a new
     /// playback. HLS segment numbers always refer to the full film.
     pub async fn seek(self: &Arc<Self>, position: Duration) -> Result<u32, JobError> {
-        let rung = self.rung();
-        let video = rung_video(self.video, &self.ladder, rung);
-        let duration = self.descriptor.duration;
-        let (start, number) =
-            playback_seek(self.segments.as_ref(), Some(position), video, duration);
-        self.restart(start.unwrap_or(Duration::ZERO), number).await
+        let this = self.clone();
+        crate::files::run_blocking(move || {
+            // Worked out for the rung the run is planned on, under the
+            // lock: a copy rung and an encode rung cut the film apart.
+            this.restart_here(|rung| {
+                let video = rung_video(this.video, &this.ladder, rung);
+                let (start, number) = playback_seek(
+                    this.segments.as_ref(),
+                    Some(position),
+                    video,
+                    this.descriptor.duration,
+                );
+                (start.unwrap_or(Duration::ZERO), number)
+            })
+        })
+        .await
     }
 
     /// Start the next epoch at `start` and stop the job (progressive; HLS
@@ -1457,29 +1488,63 @@ impl Conversion {
         start_number: u32,
     ) -> Result<u32, JobError> {
         let this = self.clone();
-        crate::files::run_blocking(move || this.restart_here(start, start_number)).await
+        crate::files::run_blocking(move || this.restart_here(|_| (start, start_number))).await
     }
 
-    fn restart_here(&self, start: Duration, start_number: u32) -> Result<u32, JobError> {
-        let current = self.current.lock();
-        if self.ended() {
-            return Err(JobError::Prepare(ENDED.into()));
+    /// Restart the encode on its rung where `at` says for that rung: its
+    /// start and the segment number it starts at.
+    ///
+    /// The run starts with the lock let go (M4). A read of another rung
+    /// may switch the encode meanwhile (`switch`), or restart it; the run
+    /// planned for the encode as it was then goes, and the seek is planned
+    /// again on the rung now current: a seek is the client's last word,
+    /// and the rung the player last asked for is too. Installed as it was
+    /// planned, the run of one rung ran under another's number, served
+    /// that rung's segments and was kept as its init.
+    ///
+    /// If the encode moves under every try, the seek's last run goes too
+    /// and the run there is kept, its epoch answered: the newest, and
+    /// started by the player's own reads, which go on finding their
+    /// segments by number ([`Conversion::job_for_segment`]). Seeks of one
+    /// playback are one at a time (its control lock), so only reads move it.
+    fn restart_here(&self, at: impl Fn(u32) -> (Duration, u32)) -> Result<u32, JobError> {
+        let mut tries = 1;
+        loop {
+            let current = self.current.lock();
+            if self.ended() {
+                return Err(JobError::Prepare(ENDED.into()));
+            }
+            let (replaces, rung) = (current.job.epoch, current.rung);
+            let (start, start_number) = at(rung);
+            let run = self.next_run(&current, rung, Some(start), start_number, "seek");
+            let epoch = run.epoch;
+            drop(current);
+            #[cfg(test)]
+            if let Some(hold) = self.seek_hold.lock().as_mut() {
+                (hold.0)(self);
+            }
+            let job = self.start_run(run)?;
+            let mut current = self.current.lock();
+            if self.ended() {
+                return Err(JobError::Prepare(ENDED.into()));
+            }
+            if current.job.epoch != replaces || current.rung != rung {
+                let now = current.job.epoch;
+                drop(current);
+                drop(job);
+                if tries < SEEK_TRIES {
+                    tries += 1;
+                    continue;
+                }
+                tracing::debug!(epoch = now, "a seek kept the run reads moved the encode to");
+                return Ok(now);
+            }
+            current.job.replaced("seek", start.as_millis() as u64);
+            current.job = job;
+            // What the rung left wrote is from before the seek: let it go.
+            current.left = None;
+            return Ok(epoch);
         }
-        let run = self.next_run(&current, current.rung, Some(start), start_number, "seek");
-        let epoch = run.epoch;
-        drop(current);
-        // Started with the lock let go (M4). A seek is the client's last
-        // word: it replaces whatever runs by then, on its rung.
-        let job = self.start_run(run)?;
-        let mut current = self.current.lock();
-        if self.ended() {
-            return Err(JobError::Prepare(ENDED.into()));
-        }
-        current.job.replaced("seek", start.as_millis() as u64);
-        current.job = job;
-        // What the rung left wrote is from before the seek: let it go.
-        current.left = None;
-        Ok(epoch)
     }
 }
 
@@ -2055,6 +2120,64 @@ pub(crate) mod tests {
             back.epoch,
             moved.epoch
         );
+    }
+
+    /// A seek whose run starts while a read switches the encode to another
+    /// rung: the seek is planned again on that rung, so the rung and the
+    /// run agree, and that rung's init is its own. Installed as planned,
+    /// the lowest rung's run ran as rung 1, and its init was kept as
+    /// rung 1's.
+    #[tokio::test]
+    async fn a_seek_that_overlaps_a_rung_switch_runs_the_rung_switched_to() {
+        let (conversion, _tmp) = resumed_ladder("spoolframe-conversion-seek-switch").await;
+        written(&conversion.job()).await;
+        // Each try reads rung 1: only the first moves the encode.
+        *conversion.seek_hold.lock() = Some(SeekHold(Box::new(|conversion: &Conversion| {
+            conversion.init_for_here(1).unwrap();
+            assert_eq!(conversion.rung(), 1);
+        })));
+        let epoch = conversion.seek(Duration::from_secs(1800)).await.unwrap();
+        let job = conversion.job();
+        assert_eq!(job.epoch, epoch);
+        assert_eq!(conversion.rung(), 1);
+        written(&job).await;
+        assert!(
+            job.first_segment > 290,
+            "the seek's run: {}",
+            job.first_segment
+        );
+        let run = std::fs::read_to_string(job.dir().join("init.mp4")).unwrap();
+        assert!(run.contains("-b:v 4000000 "), "rung 1 runs: {run}");
+        let init = match conversion.init_for(1).await.unwrap() {
+            Init::Kept(file) => std::fs::read_to_string(file).unwrap(),
+            Init::Job(job) => std::fs::read_to_string(job.dir().join("init.mp4")).unwrap(),
+        };
+        assert!(init.contains("-b:v 4000000 "), "rung 1's init: {init}");
+        let kept = std::fs::read_to_string(conversion.kept_init(1)).unwrap();
+        assert!(kept.contains("-b:v 4000000 "), "rung 1's kept init: {kept}");
+    }
+
+    /// A seek whose every try a read moves to another rung: the run the
+    /// last read started is kept, on its rung, and its epoch answered.
+    /// Put in as planned, the last try's run brought back the rung before
+    /// the last switch, under an epoch older than the run it stopped.
+    #[tokio::test]
+    async fn a_seek_moved_under_every_try_keeps_the_run_reads_started() {
+        let (conversion, _tmp) = resumed_ladder("spoolframe-conversion-seek-switches").await;
+        written(&conversion.job()).await;
+        let mut rungs = [1, 0, 2].into_iter();
+        *conversion.seek_hold.lock() = Some(SeekHold(Box::new(move |conversion: &Conversion| {
+            let rung = rungs.next().expect("three tries");
+            conversion.init_for_here(rung).unwrap();
+            assert_eq!(conversion.rung(), rung);
+        })));
+        let epoch = conversion.seek(Duration::from_secs(1800)).await.unwrap();
+        let job = conversion.job();
+        assert_eq!(conversion.rung(), 2);
+        assert_eq!(job.epoch, epoch);
+        written(&job).await;
+        let run = std::fs::read_to_string(job.dir().join("init.mp4")).unwrap();
+        assert!(run.contains("-b:v 2000000 "), "rung 2 runs: {run}");
     }
 
     /// A rung's init is kept from the first run of it that wrote one: a

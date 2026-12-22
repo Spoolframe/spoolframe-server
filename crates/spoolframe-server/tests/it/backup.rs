@@ -412,12 +412,12 @@ async fn download(addr: SocketAddr, path: &str, token: &str) -> reqwest::Respons
         .unwrap()
 }
 
-/// The key counts as saved once a download's last byte is sent, a moment
-/// after the client has it: whether `root`'s banner is gone within a
-/// few seconds.
-async fn saved_soon(root: &WsClient) -> bool {
+/// Whether a whole download is recorded (its audit entry, written once
+/// the last byte is out) within a few seconds.
+async fn downloaded_soon(root: &WsClient) -> bool {
     for _ in 0..100 {
-        if !root.backup_nudge().await.unwrap().show {
+        let page = root.audit_list(0, 50).await.unwrap();
+        if page.events.iter().any(|e| e.action == "backup.download") {
             return true;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -447,7 +447,7 @@ async fn an_admin_makes_a_backup_and_downloads_it_once() {
     // Once: and nothing is left behind.
     assert_eq!(download(addr, &made.download, &token).await.status(), 404);
     assert!(files_under(&dir.as_ref().join("cache/backups")).is_empty());
-    assert!(saved_soon(&root).await);
+    assert!(downloaded_soon(&root).await);
     let (audit, _) = root
         .audit_list(0, 10)
         .await
@@ -571,22 +571,40 @@ async fn a_stale_sign_in_cannot_make_a_backup() {
 }
 
 #[tokio::test]
-async fn the_banner_shows_until_a_backup_is_downloaded() {
+async fn the_banner_shows_until_a_downloaded_backup_is_confirmed_saved() {
     let (addr, root, token, _dir) = served_backups("backup-banner").await;
     let nudge = root.backup_nudge().await.unwrap();
     assert!(nudge.show);
     assert_eq!(nudge.saved_at, None);
     let made = root.backup_create(Some(PASSWORD.into())).await.unwrap();
-    // Made is not saved: only the download takes the file away.
+    // Made is not saved: only the download takes the file away, and
+    // "I have the file" with no download counts nothing.
+    assert!(root.backup_nudge().await.unwrap().show);
+    assert_eq!(
+        code(root.backup_saved().await.unwrap_err()),
+        error_code::NO_SUCH_LINK
+    );
     assert!(root.backup_nudge().await.unwrap().show);
     download(addr, &made.download, &token)
         .await
         .bytes()
         .await
         .unwrap();
-    assert!(saved_soon(&root).await);
+    // Sent is not saved: the browser may not have kept the file (a Save
+    // dialog cancelled), and the link works once.
+    assert!(downloaded_soon(&root).await);
+    assert!(root.backup_nudge().await.unwrap().show);
+    root.backup_saved().await.unwrap();
     let nudge = root.backup_nudge().await.unwrap();
+    assert!(!nudge.show);
     assert_eq!(nudge.saved_by, Some(KeySavedBy::Backup));
+    let page = root.audit_list(0, 50).await.unwrap();
+    assert!(page.events.iter().any(|e| e.action == "backup.saved"));
+    // One download counts once.
+    assert_eq!(
+        code(root.backup_saved().await.unwrap_err()),
+        error_code::NO_SUCH_LINK
+    );
 }
 
 /// A HEAD would take the one download and send nothing: it is refused,
@@ -619,10 +637,11 @@ async fn a_stale_sign_in_cannot_download_a_backup() {
     assert_eq!(download(addr, &made.download, &token).await.status(), 200);
 }
 
-/// The key counts as saved once the whole file is sent, not when the
-/// download starts: a download that stops part way leaves the banner.
+/// A download is recorded once the whole file is sent, not when it
+/// starts, and never counts the key saved: only the admin, who sees the
+/// file, says that (`backupSaved`).
 #[tokio::test]
-async fn the_key_counts_as_saved_only_once_the_whole_file_is_sent() {
+async fn a_whole_download_is_recorded_and_does_not_count_the_key_saved() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let (addr, root, token, dir) = served_backups("backup-saved-at-end").await;
     // More than the connection's buffers hold, so the server waits on a
@@ -643,20 +662,17 @@ async fn the_key_counts_as_saved_only_once_the_whole_file_is_sent() {
         String::from_utf8(head).unwrap()
     }
 
-    // Stopped part way: not saved.
+    // Stopped part way: not recorded.
     let made = root.backup_create(Some(PASSWORD.into())).await.unwrap();
     let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
     conn.write_all(get(&made.download).as_bytes())
         .await
         .unwrap();
     assert!(headers(&mut conn).await.starts_with("HTTP/1.1 200"));
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert!(root.backup_nudge().await.unwrap().show);
     drop(conn);
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert!(root.backup_nudge().await.unwrap().show);
+    assert!(!downloaded_soon(&root).await);
 
-    // Read to its end: saved.
+    // Read to its end: recorded, and the banner stays.
     let made = root.backup_create(Some(PASSWORD.into())).await.unwrap();
     let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
     conn.write_all(get(&made.download).as_bytes())
@@ -665,7 +681,8 @@ async fn the_key_counts_as_saved_only_once_the_whole_file_is_sent() {
     headers(&mut conn).await;
     let mut body = vec![0u8; usize::try_from(made.size).unwrap()];
     conn.read_exact(&mut body).await.unwrap();
-    assert!(saved_soon(&root).await);
+    assert!(downloaded_soon(&root).await);
+    assert!(root.backup_nudge().await.unwrap().show);
 }
 
 #[tokio::test]
@@ -1084,9 +1101,17 @@ async fn the_admin_api_s_phrase_is_the_key_s_and_needs_a_recent_admin() {
         code(bob.recovery_phrase_saved().await.unwrap_err()),
         error_code::FORBIDDEN
     );
+    assert_eq!(
+        code(bob.backup_saved().await.unwrap_err()),
+        error_code::FORBIDDEN
+    );
     age(dir.as_ref(), "root").await;
     assert_eq!(
         code(root.recovery_phrase().await.unwrap_err()),
+        error_code::RECENT_SIGN_IN_REQUIRED
+    );
+    assert_eq!(
+        code(root.backup_saved().await.unwrap_err()),
         error_code::RECENT_SIGN_IN_REQUIRED
     );
 }

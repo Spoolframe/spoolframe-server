@@ -169,16 +169,27 @@ impl Vod<'_> {
     ) -> Result<Controlled, VodError> {
         let playbacks = &self.services.playbacks;
         // Held across preparation and publication; the handle is read again
-        // under it. QUIC requests may arrive concurrently.
-        let _control = playbacks
-            .control(
-                handle,
-                &caller.session,
-                &spoolframe_protocol::EndpointKey::from_bytes(*caller.device.as_bytes()),
+        // under it. QUIC requests may arrive concurrently. Not for a
+        // progress report: it changes no revision and no conversion, and
+        // its watch-state save may wait on the catalog or the store, while
+        // every media read of the playback takes this lock. Reports are
+        // ordered by their own lock and sequence, and a stop takes that
+        // lock too ([`Self::stop`]).
+        let control = if matches!(command, Control::Progress { .. }) {
+            None
+        } else {
+            Some(
+                playbacks
+                    .control(
+                        handle,
+                        &caller.session,
+                        &spoolframe_protocol::EndpointKey::from_bytes(*caller.device.as_bytes()),
+                    )
+                    .await
+                    .map_err(PlaybackError::from)?,
             )
-            .await
-            .map_err(PlaybackError::from)?;
-        if !matches!(command, Control::Progress { .. }) {
+        };
+        if control.is_some() {
             // Only the session and endpoint that started it may control or
             // end it; and only at the revision the client expects.
             let revision = self
@@ -377,6 +388,14 @@ impl Vod<'_> {
         let item = self
             .use_playback_with(caller, handle, Using::Plays, |p| p.item.clone())
             .await?;
+        // A report under way is saved before the stop's own: reports do
+        // not take the control lock, so this is what keeps them in order.
+        // One after it finds the playback ended.
+        let _progress = self
+            .services
+            .playbacks
+            .progress_control(&caller.session, &item)
+            .await;
         before_end();
         self.services
             .playbacks

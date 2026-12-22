@@ -146,6 +146,13 @@ async fn sensitive(root: &WsClient) -> Vec<(&'static str, Option<i32>)> {
             ),
         ),
         (
+            "ssoForgetUnusedClientSecret",
+            outcome(
+                root.sso_forget_unused_client_secret("Pocket ID".into())
+                    .await,
+            ),
+        ),
+        (
             "plexServerSetToken",
             outcome(
                 root.plex_server_set_token("nas".into(), "token".into())

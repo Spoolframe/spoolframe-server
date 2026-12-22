@@ -43,6 +43,33 @@ pub(super) fn listen(event: &'static str, f: impl FnMut(web_sys::Event) + 'stati
     Listener { event, closure }
 }
 
+/// How long a saved file's object URL stays after its link is clicked.
+/// The click only starts the download: Safari ("WebKitBlobResource error
+/// 1") and some Firefox versions fail it if the URL goes at once, so it
+/// is revoked a minute later, as FileSaver.js does.
+const SAVED_URL_MS: i32 = 60_000;
+
+/// Start the browser's download of `blob` as a file called `name`, as a
+/// link to it clicked would. This only hands the file to the browser:
+/// whether it was saved, the page cannot know.
+pub(super) fn save_blob(blob: &web_sys::Blob, name: &str) -> Result<(), wasm_bindgen::JsValue> {
+    let url = web_sys::Url::create_object_url_with_blob(blob)?;
+    let document = web_sys::window()
+        .and_then(|w| w.document())
+        .ok_or_else(|| wasm_bindgen::JsValue::from_str("no document"))?;
+    let link: web_sys::HtmlAnchorElement = document.create_element("a")?.unchecked_into();
+    link.set_href(&url);
+    link.set_download(name);
+    link.click();
+    // Not the component's task: leaving the page must not drop the
+    // revoke; a page closed before it frees the URL anyway.
+    wasm_bindgen_futures::spawn_local(async move {
+        super::admin::sleep(SAVED_URL_MS).await;
+        let _ = web_sys::Url::revoke_object_url(&url);
+    });
+    Ok(())
+}
+
 /// Whether `e` is Ctrl K, or ⌘K on a Mac.
 pub(super) fn is_palette_key(e: &web_sys::Event) -> bool {
     e.dyn_ref::<web_sys::KeyboardEvent>().is_some_and(|k| {

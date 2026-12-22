@@ -803,7 +803,7 @@ impl Previews {
             sheets: packed.sheets.len() as u32,
         };
         self.cache
-            .store(key, meta, &packed.sheets)
+            .store(key, meta, packed.sheets)
             .await
             .map_err(Failure::passing)?;
         Ok(meta)

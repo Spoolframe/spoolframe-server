@@ -1025,10 +1025,10 @@ impl Layers {
             } else {
                 let value = tree::get(&merged, setting.key).map_or_else(
                     || "(not set)".to_owned(),
-                    |v| shown(setting.key, v).to_ucl(),
+                    |v| printed(setting.key, v).to_ucl(),
                 );
                 let origin = Origin {
-                    overrides: origin.overrides.map(|v| shown(setting.key, &v)),
+                    overrides: origin.overrides.map(|v| printed(setting.key, &v)),
                     ..origin
                 };
                 (value, describe(&origin))
@@ -1088,6 +1088,19 @@ pub fn shown(key: &str, value: &Value) -> Value {
     let mut value = value.clone();
     hide_client_secrets(&mut value);
     value
+}
+
+/// `value` as printed for setting `key`, to a log or `config show`:
+/// [`shown`], and the OTLP endpoint without the credentials it may carry
+/// (`https://user:token@host`). The settings API hands an admin the
+/// endpoint whole, as they need it to edit it; nothing printed does.
+pub fn printed(key: &str, value: &Value) -> Value {
+    match value {
+        Value::String(endpoint) if key == "telemetry.otlp.endpoint" => {
+            Value::String(crate::telemetry::redacted_endpoint(endpoint).into_owned())
+        }
+        _ => shown(key, value),
+    }
 }
 
 fn hide_client_secrets(value: &mut Value) {
@@ -1862,6 +1875,28 @@ mod tests {
         for secret in ["hunter2", "correct-horse", "battery"] {
             assert!(!text.contains(secret), "{secret}: {text}");
         }
+    }
+
+    /// The OTLP endpoint's credentials, in the file or the runtime value
+    /// over it, are never in `config show`; the rest of it is.
+    #[test]
+    fn an_otlp_endpoint_s_credentials_are_never_shown() {
+        let layers = layers(
+            Some(
+                r#"telemetry { otlp { endpoint = "https://grafana:hunter2@otlp.example/otlp"; } }"#,
+            ),
+            Some(r#"telemetry { otlp { endpoint = "http://alloy:battery@alloy:4318"; } }"#),
+        )
+        .unwrap();
+        let text = layers.show(&Secrets::new(Path::new("/nonexistent")));
+        for secret in ["hunter2", "battery"] {
+            assert!(!text.contains(secret), "{secret}: {text}");
+        }
+        assert!(
+            text.contains(r#"telemetry.otlp.endpoint = "http://***@alloy:4318";"#),
+            "{text}"
+        );
+        assert!(text.contains("https://***@otlp.example/otlp"), "{text}");
     }
 
     /// A file may list its providers as an object keyed by name: their

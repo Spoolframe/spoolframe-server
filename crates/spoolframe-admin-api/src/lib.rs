@@ -5201,7 +5201,10 @@ pub trait AdminApi {
     /// Keep `secret` as the client secret of the sign-in provider called
     /// `provider` (P3-04), or forget it (`None`): a secret, in the state
     /// directory, never shown. A provider whose config names a
-    /// `client_secret_file` reads that instead (`SETTING_LOCKED`). Needs
+    /// `client_secret_file` or a `client_secret` reads that instead
+    /// (`SETTING_LOCKED`); a name no provider has is `NOT_CONFIGURED`.
+    /// To delete a secret left by a provider's change, see
+    /// `ssoForgetUnusedClientSecret`. Needs
     /// a recent sign-in (PX-10), as
     /// `me.*` changes do: `RECENT_SIGN_IN_REQUIRED` otherwise.
     #[method(name = "ssoSetClientSecret", with_extensions)]
@@ -5210,6 +5213,19 @@ pub trait AdminApi {
         provider: String,
         secret: Option<String>,
     ) -> jsonrpsee::core::RpcResult<()>;
+
+    /// Delete the pasted client secret kept under `provider`'s name, if
+    /// no sign-in provider reads it now: after a change to `auth.oidc`
+    /// renamed or removed the provider, or gave it a secret from
+    /// elsewhere. Whether it is read is checked when this is called, so a
+    /// provider made since under the same name (another admin's) keeps
+    /// its secret. `true` if one was deleted. Needs a recent sign-in, as
+    /// `ssoSetClientSecret` does.
+    #[method(name = "ssoForgetUnusedClientSecret", with_extensions)]
+    async fn sso_forget_unused_client_secret(
+        &self,
+        provider: String,
+    ) -> jsonrpsee::core::RpcResult<bool>;
 
     /// Plex now: reachable or not, its name, and the libraries with their
     /// item counts. Plex being down is an answer here, not an error.
@@ -5256,7 +5272,9 @@ pub trait AdminApi {
     /// `INVALID_INPUT` for a
     /// password under 12 characters or of a few characters repeated.
     /// Recorded in the audit list. The file is downloaded from
-    /// [`BackupMade::download`]; that download clears the backup banner.
+    /// [`BackupMade::download`]; the download alone does not clear the
+    /// backup banner (the browser may not have kept the file):
+    /// `backupSaved` does.
     /// `NOT_CONFIGURED` where the server has no state directory (tests).
     #[method(name = "backupCreate", with_extensions)]
     async fn backup_create(
@@ -5285,6 +5303,16 @@ pub trait AdminApi {
     /// with a recent sign-in. Recorded in the audit list.
     #[method(name = "recoveryPhraseSaved", with_extensions)]
     async fn recovery_phrase_saved(&self) -> jsonrpsee::core::RpcResult<()>;
+
+    /// "I have the file", once a backup is downloaded: the key that
+    /// backup holds counts as saved, which clears the backup banner for
+    /// every admin and lets `secrets.sealing = auto` seal. A download
+    /// alone does not: the server cannot see whether the browser kept
+    /// the file. `NO_SUCH_LINK` unless this admin downloaded the whole of
+    /// a backup of the server's current key since it started. Admins
+    /// only, with a recent sign-in. Recorded in the audit list.
+    #[method(name = "backupSaved", with_extensions)]
+    async fn backup_saved(&self) -> jsonrpsee::core::RpcResult<()>;
 
     /// Sync `username`'s watch state with their Plex account now, or
     /// every linked user's without one (P3-12), each in turn; with

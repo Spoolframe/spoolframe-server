@@ -45,6 +45,8 @@ A backup does not hold:
    time. Copy it and keep it in a safe place, apart from the file.
 5. Click **Download**. The link works one time, for 10 minutes. The
    download, too, needs a sign-in in the last 10 minutes.
+6. Make sure that the file is in your downloads. Then click **I have the
+   file**. If the file is not there, make another backup.
 
 The file is `spoolframe-<server>-<date>.zip`.
 
@@ -194,8 +196,10 @@ Without `--replace`, `identity new` changes nothing.
 ### The banner
 
 Until the server's key is saved, admins see a banner: **Back up your
-server's key.** The banner goes away when you download a backup, or when
-you confirm **I have saved this** on the recovery sheet. **Later** hides
+server's key.** The banner goes away when you download a backup and
+confirm **I have the file**, or when you confirm **I have saved this** on
+the recovery sheet. A download alone does not count: the server cannot
+see whether your browser kept the file. **Later** hides
 it for 7 days. A new identity brings the banner back.
 
 ### Plain HTTP

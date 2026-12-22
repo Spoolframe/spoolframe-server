@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::time::Duration;
 
 /// How OTLP reaches the collector.
@@ -36,7 +37,38 @@ pub struct Config {
     pub sampling: Sampling,
 }
 
-/// With each header's name and not its value, which may be a key.
+impl Config {
+    /// The endpoint as it may be printed: [`redacted_endpoint`].
+    pub fn endpoint_redacted(&self) -> Cow<'_, str> {
+        redacted_endpoint(&self.endpoint)
+    }
+}
+
+/// `endpoint` as it may be printed: any credentials in it
+/// (`https://user:token@host/`) as `***`, the rest as given. A log line,
+/// an error and the export's status show this, never the endpoint itself.
+///
+/// Everything between the scheme's `://` (or the start, without one) and
+/// the last `@` is taken for credentials, whatever a URL parser would
+/// make of it: a password with an unescaped `/`, `?` or `#`
+/// (`https://user:pa/ss@host`) parses, if at all, with the `@` in the
+/// path, and a token without a colon (`https://tok/en@host`) as the host
+/// `tok`. A path with an `@` of its own is cut short too, which shows
+/// less than it could but never a credential.
+pub fn redacted_endpoint(endpoint: &str) -> Cow<'_, str> {
+    let start = endpoint.find("://").map_or(0, |i| i + 3);
+    match endpoint[start..].rfind('@') {
+        Some(at) => Cow::Owned(format!(
+            "{}***{}",
+            &endpoint[..start],
+            &endpoint[start + at..]
+        )),
+        None => Cow::Borrowed(endpoint),
+    }
+}
+
+/// With each header's name and not its value, which may be a key, and the
+/// endpoint without its credentials.
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
@@ -49,7 +81,7 @@ impl std::fmt::Debug for Config {
             sampling,
         } = self;
         f.debug_struct("Config")
-            .field("endpoint", endpoint)
+            .field("endpoint", &redacted_endpoint(endpoint))
             .field("protocol", protocol)
             .field(
                 "headers",
@@ -103,12 +135,11 @@ impl std::error::Error for ConfigError {}
 
 /// The endpoint as a URL: http or https, with a host.
 fn endpoint_url(endpoint: &str) -> Result<url::Url, ConfigError> {
+    let shown = redacted_endpoint(endpoint);
     let url = url::Url::parse(endpoint.trim())
-        .map_err(|e| ConfigError::new(format!("{endpoint:?} is not a URL: {e}")))?;
+        .map_err(|e| ConfigError::new(format!("{shown:?} is not a URL: {e}")))?;
     if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
-        return Err(ConfigError::new(format!(
-            "{endpoint:?} is not an http(s) URL"
-        )));
+        return Err(ConfigError::new(format!("{shown:?} is not an http(s) URL")));
     }
     Ok(url)
 }
@@ -351,6 +382,49 @@ mod tests {
         .check()
         .unwrap_err();
         assert!(!error.to_string().contains("s3cret"), "{error}");
+    }
+
+    #[test]
+    fn credentials_in_the_endpoint_are_never_printed() {
+        for (endpoint, shown) in [
+            (
+                "https://grafana:s3cret@otlp.example/otlp",
+                "https://***@otlp.example/otlp",
+            ),
+            ("http://s3cret@alloy:4318/", "http://***@alloy:4318/"),
+            ("http://alloy:4318", "http://alloy:4318"),
+            // Not URLs, so as given but for what stands before the `@`.
+            ("http://user:s3cret@al loy/x", "http://***@al loy/x"),
+            ("user:s3cret@alloy", "***@alloy"),
+            // An unescaped `/` in the password: no URL, or one with the
+            // `@` in its path.
+            ("https://user:s3/cret@alloy/x", "https://***@alloy/x"),
+            ("https://user:s3?cret@alloy/x", "https://***@alloy/x"),
+            // A token without a colon, which a URL takes for the host.
+            ("https://s3cr/et@alloy/x", "https://***@alloy/x"),
+        ] {
+            let config = Config {
+                endpoint: endpoint.into(),
+                ..config()
+            };
+            assert_eq!(config.endpoint_redacted(), shown);
+            let debug = format!("{config:?}");
+            assert!(!debug.contains("s3cret"), "{debug}");
+        }
+        for endpoint in [
+            "ftp://user:s3cret@alloy/",
+            "http://user:s3cret@al loy/",
+            "http:user:s3cret@[",
+            "https://user:s3/cret@[",
+        ] {
+            let error = Config {
+                endpoint: endpoint.into(),
+                ..config()
+            }
+            .check()
+            .unwrap_err();
+            assert!(!error.to_string().contains("s3cret"), "{error}");
+        }
     }
 
     #[test]

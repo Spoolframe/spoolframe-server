@@ -39,7 +39,9 @@ mod probe;
 pub mod testing;
 mod tracer;
 
-pub use config::{Config, ConfigError, Protocol, Sampling, Signal, Timings, signal_url};
+pub use config::{
+    Config, ConfigError, Protocol, Sampling, Signal, Timings, redacted_endpoint, signal_url,
+};
 pub use exporter::{ExportStatus, Exporter, Hooks, MeterHook, SHUTDOWN_BUDGET, SignalHook};
 pub use failure::Failure;
 pub use layers::{LOCAL_ONLY, OtelLayer, Ours, Swap, spans_layer, spoolframe_targets};

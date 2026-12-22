@@ -26,6 +26,7 @@ use tracing_subscriber::registry::LookupSpan;
 
 pub use spoolframe_telemetry::{
     Config, ExportStatus, LOCAL_ONLY, OtelLayer, Protocol, Sampling, Signal, Swap, Timings, Tracer,
+    redacted_endpoint,
 };
 
 use crate::announce::ServerName;
@@ -169,7 +170,9 @@ impl Telemetry {
     /// leave the export as it was, and say why. Within the server's
     /// runtime: the export runs on it.
     pub fn apply(&self, settings: Option<Config>) {
-        let endpoint = settings.as_ref().map(|s| s.endpoint.clone());
+        let endpoint = settings
+            .as_ref()
+            .map(|s| s.endpoint_redacted().into_owned());
         if let Err(e) = self.exporter.apply(settings) {
             tracing::warn!(
                 endpoint,

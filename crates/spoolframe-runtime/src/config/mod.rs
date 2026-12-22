@@ -844,7 +844,7 @@ pub struct TelemetryConfig {
 /// `otlp { endpoint = "http://alloy:4317"; protocol = "grpc";
 /// headers { x-scope-orgid = "home"; } traces = true; metrics = true;
 /// logs = true; }`, all optional: without an endpoint nothing is exported.
-#[derive(Debug, Clone, Default, Uclicious)]
+#[derive(Clone, Default, Uclicious)]
 #[ucl(skip_builder, deny_unknown_fields)]
 pub struct OtlpConfig {
     /// The collector: `http://host:4317` for gRPC, `http://host:4318` for
@@ -867,6 +867,31 @@ pub struct OtlpConfig {
     pub logs: Option<bool>,
 }
 
+/// The endpoint without the credentials it may carry.
+impl std::fmt::Debug for OtlpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            endpoint,
+            protocol,
+            headers,
+            traces,
+            metrics,
+            logs,
+        } = self;
+        f.debug_struct("OtlpConfig")
+            .field(
+                "endpoint",
+                &endpoint.as_deref().map(crate::telemetry::redacted_endpoint),
+            )
+            .field("protocol", protocol)
+            .field("headers", headers)
+            .field("traces", traces)
+            .field("metrics", metrics)
+            .field("logs", logs)
+            .finish()
+    }
+}
+
 impl OtlpConfig {
     /// What to export to, checked; `None` without an endpoint.
     pub fn settings(&self) -> Result<Option<crate::telemetry::Config>, ConfigError> {
@@ -880,12 +905,14 @@ impl OtlpConfig {
             return Ok(None);
         };
         let invalid = |key: &'static str, message: String| ConfigError::Invalid { key, message };
+        // Never the credentials an endpoint may carry, in an error.
+        let shown = crate::telemetry::redacted_endpoint(endpoint);
         let url = Url::parse(endpoint)
-            .map_err(|e| invalid("telemetry.otlp.endpoint", format!("{endpoint:?}: {e}")))?;
+            .map_err(|e| invalid("telemetry.otlp.endpoint", format!("{shown:?}: {e}")))?;
         if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
             return Err(invalid(
                 "telemetry.otlp.endpoint",
-                format!("{endpoint:?} is not an http(s) URL"),
+                format!("{shown:?} is not an http(s) URL"),
             ));
         }
         let protocol = match self.protocol.as_deref().unwrap_or("grpc") {
@@ -3933,11 +3960,12 @@ mod tests {
     }
 
     /// The config printed whole, as a debug line would: the headers'
-    /// names, never their values; and so the settings made of it.
+    /// names, never their values, and the endpoint without its
+    /// credentials; and so the settings made of it.
     #[test]
     fn a_printed_config_holds_no_otlp_header_value() {
         let config = plex(
-            r#"telemetry { otlp { endpoint = "http://alloy:4317";
+            r#"telemetry { otlp { endpoint = "http://grafana:s3cr3t@alloy:4317";
                headers { authorization = "Bearer s3cr3t"; x-scope-orgid = "home"; } } }"#,
         )
         .unwrap();
@@ -3953,6 +3981,14 @@ mod tests {
     fn an_otlp_setting_that_cannot_work_is_refused_without_its_secret() {
         for (text, key) in [
             (r#"endpoint = "alloy:4317";"#, "telemetry.otlp.endpoint"),
+            (
+                r#"endpoint = "ftp://user:s3cr3t@alloy:4317";"#,
+                "telemetry.otlp.endpoint",
+            ),
+            (
+                r#"endpoint = "http://user:s3cr3t@al loy:4317";"#,
+                "telemetry.otlp.endpoint",
+            ),
             (
                 r#"endpoint = "http://a:4317"; protocol = "udp";"#,
                 "telemetry.otlp.protocol",

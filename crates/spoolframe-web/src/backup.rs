@@ -44,17 +44,21 @@ pub fn size_label(bytes: u64) -> String {
     }
 }
 
-/// A backup's download, from its click to the whole file saved: the
-/// page says "Downloaded", and counts the key saved, only once the file
-/// came in full. A click begins an attempt, it is not the download.
+/// A backup's download, from its click to the admin saying they have the
+/// file: the page says the download started only once the file came in
+/// full, and counts the key saved only once the admin says they have it
+/// (the browser may not have kept it). A click begins an attempt, it is
+/// not the download.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Download {
     /// Not begun, or begun again.
     Waiting,
     /// Asked for; the file has not come yet.
     Fetching,
-    /// The whole file came, and was saved.
-    Saved,
+    /// The whole file came, and the browser was given it to save.
+    Started,
+    /// The admin says they have the file: the key counts as saved.
+    Kept,
     /// It did not come: why, and whether the same link may be tried
     /// again (else a new backup has to be made).
     Failed { why: String, again: bool },

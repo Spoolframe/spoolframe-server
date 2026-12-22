@@ -13,32 +13,40 @@ use super::wizard::{ListField, Note, entry, load_settings, loading, locked, text
 use super::{Alert, Field, Route, icons, rpc};
 use crate::logic::{ApiError, list_setting};
 use crate::providers::{
-    ENV_PREFIX, Provider, SecretFrom, callback_url, entries, own_callback_url, providers,
+    ENV_PREFIX, Provider, SecretFrom, callback_url, entries, key, own_callback_url, providers,
     secret_steps,
 };
 
 /// What the confirm dialog is about, for every change here.
 const ABOUT: &str = "changing sign-in providers";
 
-/// Save `values` as `auth.oidc`, deleting `forget`'s pasted secret first
-/// and keeping `paste` (provider, secret) after. A pasted secret is kept
-/// under its provider's name, so it is deleted while the provider still
-/// has one, before the setting changes. `Err` says whether a secret was
-/// deleted before the failure.
+/// How far a change got before it failed, for what its error says.
+#[derive(Clone, Copy, PartialEq)]
+enum Got {
+    /// Nothing changed.
+    Nowhere,
+    /// The setting was saved, and the new secret not kept: `old_in_use`
+    /// when the secret pasted before is still in its place and read.
+    SavedWithoutNewSecret { old_in_use: bool },
+    /// The change was saved, and the old secret, no longer read, not
+    /// deleted.
+    OldSecretKept,
+}
+
+/// Save `values` as `auth.oidc`, then keep `paste` (provider, secret),
+/// then delete `forget`'s pasted secret. The setting goes first so a save
+/// the server refuses never costs the working secret; each step is safe
+/// to run again, so a change confirmed after "Confirm it's you" runs
+/// whole. `old_in_use`: the secret pasted before stays in the place
+/// `paste` writes to. `Err` says how far it got.
 async fn change(
     settings: &Settings,
     values: Vec<serde_json::Value>,
-    forget: Option<String>,
     paste: Option<(String, String)>,
-) -> Result<(), (ApiError, bool)> {
-    let client = rpc::client().await.map_err(|e| (e, false))?;
-    let forgot = forget.is_some();
-    if let Some(name) = forget {
-        client
-            .sso_set_client_secret(name, None)
-            .await
-            .map_err(|e| (rpc::error(e), false))?;
-    }
+    forget: Option<String>,
+    old_in_use: bool,
+) -> Result<(), (ApiError, Got)> {
+    let client = rpc::client().await.map_err(|e| (e, Got::Nowhere))?;
     super::wizard::save(
         settings,
         vec![(
@@ -47,26 +55,54 @@ async fn change(
         )],
     )
     .await
-    .map_err(|e| (e, forgot))?;
+    .map_err(|e| (e, Got::Nowhere))?;
     if let Some((name, secret)) = paste {
         client
             .sso_set_client_secret(name, Some(secret))
             .await
-            .map_err(|e| (rpc::error(e), false))?;
+            .map_err(|e| (rpc::error(e), Got::SavedWithoutNewSecret { old_in_use }))?;
+    }
+    // Deleted only if no provider reads it by now: another admin may
+    // have made one again under this name meanwhile.
+    if let Some(name) = forget {
+        client
+            .sso_forget_unused_client_secret(name)
+            .await
+            .map_err(|e| (rpc::error(e), Got::OldSecretKept))?;
     }
     Ok(())
 }
 
-/// What a failed change says: the server's words, and that a secret
-/// deleted on the way has to be pasted again.
-fn change_error(e: &ApiError, forgot: bool) -> String {
-    if forgot {
-        format!(
-            "{} The secret pasted earlier was deleted on the way: paste it again, or choose where it comes from.",
-            e.explain()
-        )
-    } else {
-        e.explain()
+/// What a failed change says: the server's words, and what of the change
+/// happened anyway.
+fn change_error(e: &ApiError, got: Got) -> String {
+    let why = e.explain();
+    match got {
+        Got::Nowhere => why,
+        Got::SavedWithoutNewSecret { old_in_use: true } => format!(
+            "{why} The provider was saved, but the new secret was not: the one pasted before is still used. Try again to replace it."
+        ),
+        Got::SavedWithoutNewSecret { old_in_use: false } => format!(
+            "{why} The provider was saved without its secret, so signing in with it fails until the secret is kept. Try again."
+        ),
+        Got::OldSecretKept => format!(
+            "{why} The change was saved. The secret pasted before was not deleted, though nothing uses it now. Try again to delete it."
+        ),
+    }
+}
+
+/// Show what a failed change left, and ask to confirm it's you where the
+/// server wants that: a change that got part way says so even then, in
+/// case the admin does not confirm.
+fn failed(
+    e: &ApiError,
+    got: Got,
+    confirming: Signal<Option<String>>,
+    mut error: Signal<Option<String>>,
+) {
+    let asked = asks_to_confirm(e, confirming, ABOUT);
+    if !asked || got != Got::Nowhere {
+        error.set(Some(change_error(e, got)));
     }
 }
 
@@ -279,7 +315,7 @@ fn ProviderForm(
             Some(i) if i < all.len() => all[i] = new.clone(),
             _ => all.push(new.clone()),
         }
-        let values = match entries(&all) {
+        let values = match entries(&all, &text(&s, "admin.public_url")) {
             Ok(values) => values,
             Err(why) => {
                 error.set(Some(why));
@@ -289,12 +325,14 @@ fn ProviderForm(
         let paste = steps
             .paste
             .map(|secret| (new.name.trim().to_owned(), secret));
+        let old_in_use = before
+            .as_ref()
+            .is_some_and(|o| o.from == SecretFrom::Pasted && key(&o.name) == key(&new.name));
         busy.set(true);
         spawn(async move {
-            match change(&s, values, steps.forget, paste).await {
+            match change(&s, values, paste, steps.forget, old_in_use).await {
                 Ok(()) => on_done.call(()),
-                Err((e, _)) if asks_to_confirm(&e, confirming, ABOUT) => {}
-                Err((e, forgot)) => error.set(Some(change_error(&e, forgot))),
+                Err((e, got)) => failed(&e, got, confirming, error),
             }
             busy.set(false);
         });
@@ -446,8 +484,8 @@ fn ProviderForm(
     }
 }
 
-/// "Remove <name>?", then the list saved without it, its pasted secret
-/// deleted first.
+/// "Remove <name>?", then the list saved without it, and its pasted
+/// secret deleted after.
 #[component]
 fn RemoveProvider(
     settings: Settings,
@@ -467,7 +505,7 @@ fn RemoveProvider(
         if index < rest.len() {
             rest.remove(index);
         }
-        let values = match entries(&rest) {
+        let values = match entries(&rest, &text(&s, "admin.public_url")) {
             Ok(values) => values,
             Err(why) => {
                 error.set(Some(why));
@@ -479,10 +517,9 @@ fn RemoveProvider(
             .and_then(|steps| steps.forget);
         busy.set(true);
         spawn(async move {
-            match change(&s, values, forget, None).await {
+            match change(&s, values, None, forget, false).await {
                 Ok(()) => on_done.call(()),
-                Err((e, _)) if asks_to_confirm(&e, confirming, ABOUT) => {}
-                Err((e, forgot)) => error.set(Some(change_error(&e, forgot))),
+                Err((e, got)) => failed(&e, got, confirming, error),
             }
             busy.set(false);
         });

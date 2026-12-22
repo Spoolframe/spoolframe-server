@@ -176,7 +176,7 @@ impl Cache {
     pub fn stats(&self) -> CacheStats {
         CacheStats {
             memory_bytes: self.memory_bytes(),
-            disk_bytes: Some(crate::meter::caches::disk_bytes(&self.dir)),
+            disk_bytes: Some(crate::hybrid::disk_bytes(&self.dir)),
             hits: self.hits.get(),
             misses: self.misses.get(),
             joined: None,
@@ -265,12 +265,15 @@ impl Cache {
     }
 
     /// Keep `sheets` as the set under `key`: in memory now, on disk as
-    /// soon as it is written there, whole.
-    pub async fn store(&self, key: &str, meta: SetMeta, sheets: &[Vec<u8>]) -> std::io::Result<()> {
-        let set = Set {
-            meta,
-            sheets: sheets.to_vec(),
-        };
+    /// soon as it is written there, whole. Taken, not copied: a set's
+    /// sheets can be tens of MB (review 2026-12 bulk P2-2).
+    pub async fn store(
+        &self,
+        key: &str,
+        meta: SetMeta,
+        sheets: Vec<Vec<u8>>,
+    ) -> std::io::Result<()> {
+        let set = Set { meta, sheets };
         let bytes = set.bytes() as u64;
         self.cache.insert(key.to_owned(), set);
         // A set larger than a disk block is kept in memory only: not
@@ -313,7 +316,7 @@ mod tests {
     /// A set of `sheets` sheets of 1000 bytes each, sheet `n` all `n`.
     async fn put(cache: &Cache, key: &str, sheets: u32) {
         let all: Vec<_> = (0..sheets).map(|n| vec![n as u8; 1000]).collect();
-        cache.store(key, meta(sheets), &all).await.unwrap();
+        cache.store(key, meta(sheets), all).await.unwrap();
     }
 
     async fn dir(test: &str) -> (spoolframe_test_dir::TestDir, PathBuf) {
@@ -363,7 +366,10 @@ mod tests {
         let stats = cache.stats();
         assert!(stats.evictions >= 1, "{stats:?}");
         assert_eq!((stats.hits, stats.misses), (3, 0));
-        assert!(stats.disk_bytes.unwrap() > 0);
+        // More than the layout file at the top: foyer's blocks in
+        // `store` are counted.
+        let top = crate::meter::caches::disk_bytes(&path);
+        assert!(stats.disk_bytes.unwrap() > top, "{stats:?}, top {top}");
     }
 
     /// A lower memory limit, a live setting, evicts from memory at once.

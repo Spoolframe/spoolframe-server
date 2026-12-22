@@ -1319,11 +1319,11 @@ async fn backup_download(
     response
 }
 
-/// A backup download's progress, which marks the key saved when it is
+/// A backup download's progress, which records the download when it is
 /// dropped with every byte of the file handed to the connection. hyper
 /// stops polling a body with a length once that many bytes are out, so
 /// its end is never read: the last byte counts as the end. A download
-/// cut short, or that failed to read, marks nothing.
+/// cut short, or that failed to read, records nothing.
 struct DownloadSent {
     downloaded: Option<crate::admin::BackupDownloaded>,
     len: u64,

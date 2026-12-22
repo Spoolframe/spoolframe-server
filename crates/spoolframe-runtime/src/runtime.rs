@@ -452,11 +452,13 @@ impl RuntimeSettings {
                 message,
             })
         })?;
-        // The OTLP headers may carry a collector's key: never logged.
+        // The OTLP headers may carry a collector's key: never logged. The
+        // endpoint is logged without its credentials, and anything else as
+        // `config show` prints it.
         let shown = if settings::setting(key).is_some_and(|s| s.write_only) {
             "(not shown)".to_owned()
         } else {
-            value.to_ucl()
+            layers::printed(key, &value).to_ucl()
         };
         self.change(key, by, |layers| Ok(layers.with_set(key, value)?))
             .await?;
@@ -1903,6 +1905,49 @@ pub(crate) mod tests {
         assert!(!metrics.access().allows("127.0.0.1".parse().unwrap()));
         settings.unset("admin.metrics", "root").await.unwrap();
         assert!(!metrics.access().enabled());
+    }
+
+    /// The OTLP endpoint's credentials are never logged nor in `config
+    /// show`; the settings API hands them to the admin, who edits them.
+    #[tokio::test]
+    async fn an_otlp_endpoint_s_credentials_are_never_logged_or_shown() {
+        if !alone(
+            module_path!(),
+            "an_otlp_endpoint_s_credentials_are_never_logged_or_shown",
+        ) {
+            return;
+        }
+        let (settings, _dir) = settings(None).await;
+        let (logged, _guard) = {
+            let ring = Arc::new(crate::logs::LogRing::default());
+            use tracing_subscriber::layer::SubscriberExt as _;
+            let subscriber =
+                tracing_subscriber::registry().with(crate::logs::RingLayer(ring.clone()));
+            (ring, tracing::subscriber::set_default(subscriber))
+        };
+        let endpoint = "https://grafana:s3cr3t@otlp.example/otlp";
+        let entry = settings
+            .set(
+                "telemetry.otlp.endpoint",
+                &serde_json::json!(endpoint),
+                "root",
+            )
+            .await
+            .unwrap();
+        assert_eq!(entry.value, Some(serde_json::json!(endpoint)));
+        let page = logged.page(&Default::default());
+        assert!(
+            page.lines
+                .iter()
+                .any(|l| l.text.contains("https://***@otlp.example/otlp")),
+            "{page:?}"
+        );
+        assert!(
+            page.lines.iter().all(|l| !l.text.contains("s3cr3t")),
+            "{page:?}"
+        );
+        let shown = settings.layers().show(settings.secrets());
+        assert!(!shown.contains("s3cr3t"), "{shown}");
     }
 
     #[tokio::test]

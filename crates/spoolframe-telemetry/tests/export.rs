@@ -81,12 +81,21 @@ fn names(collector: &Collector) -> Vec<String> {
     collector.spans().into_iter().map(|s| s.name).collect()
 }
 
-/// A port nothing listens on.
-async fn closed_port() -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-    format!("http://{addr}")
+/// A port nothing listens on, held: bound and never listening, so a
+/// connection to it is refused, and nothing else can take it while it is
+/// held (a port let go and dialled later could be).
+struct ClosedPort(tokio::net::TcpSocket);
+
+impl ClosedPort {
+    fn new() -> Self {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        Self(socket)
+    }
+
+    fn endpoint(&self) -> String {
+        format!("http://{}", self.0.local_addr().unwrap())
+    }
 }
 
 /// What an app names its span with travels as a remote parent; the
@@ -177,16 +186,52 @@ async fn a_bad_config_leaves_the_running_export_as_it_was() {
     exporter.shutdown().await;
 }
 
+/// One batch exported to `page`, a web server that answers 2xx with a
+/// page: sent once, and the export says the endpoint is not a collector.
+async fn sent_once_and_shown_as_not_otlp(page: Collector) {
+    let (exporter, _tracer, subscriber) = export(held());
+    exporter.apply(Some(config(&page))).unwrap();
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::info_span!(target: "spoolframe_test", "to a page").in_scope(|| {});
+    });
+    // Returns once the batch's export, retries included, is over.
+    exporter.flush().await;
+    let (_, status) = exporter.status().unwrap();
+    assert_eq!(
+        (page.requests(), status.last_error_kind),
+        (1, Some(Failure::NotOtlp)),
+        "{:?}",
+        status.last_error
+    );
+    exporter.disable_discarding();
+}
+
+/// A web page's 2xx took the batch: it is sent once, not retried as a
+/// network error, and the export says the endpoint is not a collector.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_web_page_gets_each_batch_once_and_shows_as_not_otlp() {
+    let page = Collector::http().await;
+    page.status(200);
+    sent_once_and_shown_as_not_otlp(page).await;
+}
+
+/// A web page that breaks off after its 2xx head is still a page that
+/// took the batch: not a network error to retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_web_page_that_breaks_off_gets_each_batch_once() {
+    sent_once_and_shown_as_not_otlp(Collector::broken_page().await).await;
+}
+
 /// A failed export says why and when, and never what a header carries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failure_never_says_a_header_s_value() {
     let secret = "s3cret-token-of-the-household";
     let refused = Collector::http().await;
     refused.status(401);
-    let closed = closed_port().await;
+    let closed = ClosedPort::new();
     for (endpoint, kind) in [
         (refused.endpoint(), Failure::Auth),
-        (closed, Failure::Refused),
+        (closed.endpoint(), Failure::Refused),
     ] {
         let (exporter, _tracer, subscriber) = export(timings());
         exporter
@@ -211,6 +256,55 @@ async fn a_failure_never_says_a_header_s_value() {
         assert!(status.last_error_at.is_some());
         exporter.disable_discarding();
     }
+}
+
+/// Credentials typed into the endpoint are never in what a failed
+/// export says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failure_never_says_the_endpoint_s_credentials() {
+    let secret = "s3cret-token-of-the-household";
+    let closed = ClosedPort::new();
+    let endpoint = closed
+        .endpoint()
+        .replacen("http://", &format!("http://grafana:{secret}@"), 1);
+    let (exporter, _tracer, subscriber) = export(timings());
+    exporter
+        .apply(Some(Config {
+            endpoint,
+            headers: Vec::new(),
+            ..config(&Collector::silent().await)
+        }))
+        .unwrap();
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::info_span!(target: "spoolframe_test", "refused").in_scope(|| {});
+    });
+    exporter.flush().await;
+    let (_, status) = exporter.status().unwrap();
+    let error = status.last_error.clone().unwrap();
+    assert!(!error.contains(secret), "{error}");
+    assert_eq!(status.last_error_kind, Some(Failure::Refused), "{error}");
+    exporter.disable_discarding();
+}
+
+/// An endpoint that redirects elsewhere is not followed: the other host
+/// never gets the export, nor the headers that carry an API key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_redirect_to_another_host_is_not_followed() {
+    let elsewhere = Collector::http().await;
+    let redirecting = Collector::redirecting(&elsewhere).await;
+    let tested = spoolframe_telemetry::test(
+        &Config {
+            headers: vec![("x-honeycomb-team".into(), "s3cret".into())],
+            ..probe_config(redirecting.endpoint())
+        },
+        &[],
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(
+        (tested, redirecting.requests(), elsewhere.requests()),
+        (Err(Failure::NotOtlp), 1, 0)
+    );
 }
 
 fn probe_config(endpoint: String) -> Config {
@@ -249,9 +343,10 @@ async fn a_test_says_why_an_endpoint_does_not_work() {
     let page = Collector::http().await;
     page.status(200);
     let silent = Collector::silent().await;
+    let closed = ClosedPort::new();
     for (endpoint, failure) in [
         (unauthorized.endpoint(), Failure::Auth),
-        (closed_port().await, Failure::Refused),
+        (closed.endpoint(), Failure::Refused),
         (silent.endpoint(), Failure::Timeout),
         (missing.endpoint(), Failure::NotOtlp),
         (page.endpoint(), Failure::NotOtlp),
@@ -279,8 +374,9 @@ async fn a_test_over_grpc_says_how_it_went() {
         spoolframe_telemetry::test(&grpc(collector.endpoint()), &resource(), within).await,
         Err(Failure::Auth)
     );
+    let closed = ClosedPort::new();
     assert_eq!(
-        spoolframe_telemetry::test(&grpc(closed_port().await), &resource(), within).await,
+        spoolframe_telemetry::test(&grpc(closed.endpoint()), &resource(), within).await,
         Err(Failure::Refused)
     );
 }

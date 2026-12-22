@@ -598,10 +598,14 @@ pub fn list_setting(items: Vec<Value>, current: Option<&SettingEntry>) -> Option
     }
 }
 
-/// A Plex URL as the Server page shows it: its host and port.
+/// A URL as a page shows it: its host and port, never the credentials
+/// before an `@`.
 pub fn host_port(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    rest.split(['/', '?']).next().unwrap_or(rest)
+    // The last `@`, not the authority's: a password may hold an unescaped
+    // `/`, and showing too little beats showing a credential.
+    let rest = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
+    rest.split(['/', '?', '#']).next().unwrap_or(rest)
 }
 
 /// Spoolframe's build as the Server page shows it (P3-18): `0.5.0 ·
@@ -1707,6 +1711,11 @@ mod tests {
             "plex.example.org"
         );
         assert_eq!(host_port("plex:32400"), "plex:32400");
+        assert_eq!(
+            host_port("https://grafana:s3cret@otlp.example/otlp"),
+            "otlp.example"
+        );
+        assert_eq!(host_port("https://user:s3/cret@alloy:4318/"), "alloy:4318");
     }
 
     #[test]

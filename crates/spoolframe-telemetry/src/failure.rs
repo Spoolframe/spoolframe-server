@@ -4,6 +4,9 @@ use std::time::Duration;
 use opentelemetry_sdk::error::OTelSdkError;
 use parking_lot::Mutex;
 
+#[cfg(feature = "http")]
+use crate::config::redacted_endpoint;
+
 /// Why an export, or a [`crate::test`], did not go through: what a person
 /// can act on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +99,12 @@ pub(crate) fn of_response(
             return Some(Failed::new(
                 Failure::NotOtlp,
                 format!("{detail}, not protobuf"),
+            ));
+        }
+        300..=399 => {
+            return Some(Failed::new(
+                Failure::NotOtlp,
+                format!("{detail}, a redirect, not followed"),
             ));
         }
         401 | 403 => Failure::Auth,
@@ -214,15 +223,28 @@ fn transport_words(source: &str) -> Failure {
     }
 }
 
-/// `error` and every error under it, as one line.
+/// `error` and every error under it, as one line. reqwest's say the URL,
+/// which carries any credentials the endpoint was given: those are
+/// `***`.
 #[cfg(feature = "http")]
 fn chain(error: &(dyn std::error::Error + 'static)) -> String {
-    let mut text = error.to_string();
-    let mut source = error.source();
-    while let Some(e) = source {
-        text.push_str(": ");
-        text.push_str(&e.to_string());
-        source = e.source();
+    let mut text = String::new();
+    let mut next = Some(error);
+    while let Some(e) = next {
+        if !text.is_empty() {
+            text.push_str(": ");
+        }
+        let said = e.to_string();
+        match e
+            .downcast_ref::<reqwest::Error>()
+            .and_then(reqwest::Error::url)
+        {
+            Some(url) => {
+                text.push_str(&said.replace(url.as_str(), &redacted_endpoint(url.as_str())))
+            }
+            None => text.push_str(&said),
+        }
+        next = e.source();
     }
     text
 }
@@ -238,6 +260,7 @@ mod tests {
             (401, Failure::Auth),
             (404, Failure::NotOtlp),
             (503, Failure::Other),
+            (307, Failure::NotOtlp),
         ] {
             let status = http::StatusCode::from_u16(code).unwrap();
             assert_eq!(

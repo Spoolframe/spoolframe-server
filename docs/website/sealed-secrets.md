@@ -27,8 +27,11 @@ secrets {
 | `host` | Sealed to the host key (`/var/lib/systemd/credential.secret`). Never the TPM. |
 | `off` | A plain file, `master.key`, mode 0600, in the state directory. The same protection as before 0.21. |
 
-"Saved" means that an admin downloaded a backup, or confirmed **I have
-saved this** on the recovery sheet. Nobody is sealed without a way back.
+"Saved" means that an admin downloaded a backup and then confirmed **I
+have the file**, made a backup with `spoolframe-server backup`, or
+confirmed **I have saved this** on the recovery sheet. A download alone
+is not enough: the server cannot see whether the browser kept the file.
+Nobody is sealed without a way back.
 
 `systemd-creds` does the sealing, as root, before the server starts:
 `spoolframe-server secrets seal`. The NixOS module runs it for you.

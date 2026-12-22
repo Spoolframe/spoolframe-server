@@ -56,9 +56,14 @@ impl<K: 'static, V: 'static> foyer::EventListener for Evictions<K, V> {
     }
 }
 
+/// How deep below its folder [`disk_bytes_below`] looks: a cache's
+/// store is a flat folder or near it, and a deeper tree is not a cache's.
+const DISK_DEPTH: usize = 4;
+
 /// The space the files directly in `dir` take on disk: the blocks they
 /// have, not their length, as foyer's are made at their full size and
-/// filled as they are written.
+/// filled as they are written. Folders in it are not counted: a cache
+/// names its own, and counts them with [`disk_bytes_below`].
 #[expect(
     clippy::disallowed_methods,
     reason = "called only by the caches' stats (artwork.rs, previews/cache.rs) from Metrics::families, which blocks by design (clippy.toml lists it), and in tests"
@@ -69,10 +74,36 @@ pub fn disk_bytes(dir: &Path) -> u64 {
         .into_iter()
         .flatten()
         .flatten()
+        // A DirEntry's metadata is the entry's own (lstat): a symlink is
+        // not a file here.
         .filter_map(|e| e.metadata().ok())
         .filter(|m| m.is_file())
         .map(|m| m.blocks() * 512)
         .sum()
+}
+
+/// As [`disk_bytes`], with the folders below `dir` too, no deeper than
+/// [`DISK_DEPTH`] down. Symlinks are not followed.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called only by the caches' stats (artwork.rs, previews/cache.rs) from Metrics::families, which blocks by design (clippy.toml lists it), and in tests"
+)]
+pub fn disk_bytes_below(dir: &Path) -> u64 {
+    fn walk(dir: &Path, depth: usize) -> u64 {
+        let folders: u64 = if depth == 0 {
+            0
+        } else {
+            std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.metadata().is_ok_and(|m| m.is_dir()))
+                .map(|e| walk(&e.path(), depth - 1))
+                .sum()
+        };
+        disk_bytes(dir) + folders
+    }
+    walk(dir, DISK_DEPTH)
 }
 
 /// The caches' families, from each cache's `cache` label and stats.
@@ -193,5 +224,26 @@ mod tests {
         written.sync_all().unwrap();
         let bytes = disk_bytes(tmp.as_ref());
         assert!((1..1 << 20).contains(&bytes), "{bytes}");
+    }
+
+    /// Below `dir`, the files in folders count, as foyer's are in
+    /// `store`; a symlink is not followed.
+    #[test]
+    fn disk_bytes_below_count_folders_but_not_symlinks() {
+        let tmp = spoolframe_test_dir::TestDir::new_blocking("spoolframe-disk-bytes-below");
+        let store = tmp.as_ref().join("store");
+        std::fs::create_dir(&store).unwrap();
+        let written = std::fs::File::create(store.join("written")).unwrap();
+        std::io::Write::write_all(&mut &written, &[1u8; 64 << 10]).unwrap();
+        written.sync_all().unwrap();
+        let below = disk_bytes_below(tmp.as_ref());
+        assert!(below > 0, "{below}");
+        assert_eq!(disk_bytes(tmp.as_ref()), 0, "only the files directly in it");
+        std::os::unix::fs::symlink(&store, tmp.as_ref().join("link")).unwrap();
+        assert_eq!(
+            disk_bytes_below(tmp.as_ref()),
+            below,
+            "the symlink is not followed"
+        );
     }
 }

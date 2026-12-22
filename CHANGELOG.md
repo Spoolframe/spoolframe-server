@@ -2,6 +2,19 @@
 
 ## 0.22.0 (2026-12-19)
 
+- Changed, server, web UI and admin API: downloading a backup no longer
+  counts the server's key as saved, because the server cannot see if the
+  browser kept the file. After the download, the backup page asks the
+  admin to check the file and click **I have the file**, which calls the
+  new `admin.backupSaved`: it counts the key that backup holds, and only
+  while it is still the server's key. Only then does the backup banner go away and
+  `secrets.sealing = auto` seal. A backup made with the CLI counts as
+  saved, as before.
+- Fixed, server and web UI: changing or removing a sign-in provider
+  whose client secret was pasted no longer deletes that secret before
+  the change is saved, so a refused change keeps the provider working.
+  The new `admin.ssoForgetUnusedClientSecret` deletes the secret left
+  after the change, only if no provider reads it by then.
 - Added, server: iroh's own counters for the server's endpoint
   (connections, direct and relayed paths, relay connections, bytes by
   transport) go to the OTLP collector with the

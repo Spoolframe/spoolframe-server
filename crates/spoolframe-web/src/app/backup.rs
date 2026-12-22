@@ -15,7 +15,7 @@ use crate::backup::{
 };
 use crate::logic::ApiError;
 
-/// Whether this page has saved the key (a backup downloaded, or the
+/// Whether this page has saved the key (a backup confirmed saved, or the
 /// phrase confirmed): the banner goes at once, without asking the server.
 #[derive(Clone, Copy)]
 pub(super) struct KeySavedHere(pub Signal<bool>);
@@ -67,6 +67,33 @@ pub(super) fn BackupBanner() -> Element {
     }
 }
 
+/// Where this tab keeps the name of a backup downloaded and not yet
+/// confirmed: "Confirm it's you" with a sign-in provider leaves the page,
+/// and the admin comes back to confirm it (the server still knows the
+/// download).
+const DOWNLOADED_KEY: &str = "spoolframe.backup.downloaded";
+
+fn storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.session_storage().ok().flatten()
+}
+
+/// The backup this tab downloaded and has not confirmed, if any.
+fn earlier_download() -> Option<String> {
+    storage()?.get_item(DOWNLOADED_KEY).ok().flatten()
+}
+
+/// Keep `file` as this tab's backup downloaded and not confirmed, or
+/// forget it (`None`).
+fn remember_download(file: Option<&str>) {
+    let Some(storage) = storage() else {
+        return;
+    };
+    let _ = match file {
+        Some(file) => storage.set_item(DOWNLOADED_KEY, file),
+        None => storage.remove_item(DOWNLOADED_KEY),
+    };
+}
+
 /// Server › Backup: a password generated or the admin's own, then one
 /// download.
 #[component]
@@ -81,6 +108,10 @@ pub fn BackupPage() -> Element {
     let mut download = use_signal(|| Download::Waiting);
     let confirming = use_signal(|| None::<String>);
     let confirming_download = use_signal(|| None::<String>);
+    let confirming_kept = use_signal(|| None::<String>);
+    let mut keeping = use_signal(|| false);
+    let mut kept_error = use_signal(|| None::<String>);
+    let mut earlier = use_signal(earlier_download);
     let plain = plain_http_page().then_some(PLAIN_HTTP_BACKUP);
     let problem = own()
         .then(|| own_password_problem(&first(), &again()))
@@ -109,6 +140,8 @@ pub fn BackupPage() -> Element {
             .await;
             match result {
                 Ok(done) => {
+                    remember_download(None);
+                    earlier.set(None);
                     first.set(String::new());
                     again.set(String::new());
                     download.set(Download::Waiting);
@@ -121,8 +154,10 @@ pub fn BackupPage() -> Element {
         });
     });
     // Fetched by the page rather than by a link the browser follows: the
-    // page then knows whether the whole file came, and says "Downloaded"
-    // (and counts the key saved) only then (review of PR #87).
+    // page then knows whether the whole file came, and hands it to the
+    // browser only then (review of PR #87). Whether the browser then kept
+    // it, neither the page nor the server can tell: the admin checks, and
+    // "I have the file" counts the key saved.
     let fetch = use_callback(move |()| {
         let Some(done) = made.peek().clone() else {
             return;
@@ -131,8 +166,8 @@ pub fn BackupPage() -> Element {
         spawn(async move {
             match save_backup(&done.download, &done.file_name).await {
                 Ok(()) => {
-                    download.set(Download::Saved);
-                    saved_here.set(true);
+                    remember_download(Some(&done.file_name));
+                    download.set(Download::Started);
                 }
                 Err(e) if asks_to_confirm(&e, confirming_download, "downloading the backup") => {
                     download.set(Download::Waiting);
@@ -141,6 +176,41 @@ pub fn BackupPage() -> Element {
             }
         });
     });
+    let keep = use_callback(move |()| {
+        keeping.set(true);
+        kept_error.set(None);
+        spawn(async move {
+            let result: Result<(), ApiError> = async {
+                let client = rpc::client().await?;
+                client.backup_saved().await.map_err(rpc::error)
+            }
+            .await;
+            match result {
+                Ok(()) => {
+                    remember_download(None);
+                    earlier.set(None);
+                    download.set(Download::Kept);
+                    saved_here.set(true);
+                }
+                Err(e)
+                    if asks_to_confirm(&e, confirming_kept, "confirming the backup is saved") => {}
+                Err(e) => kept_error.set(Some(e.explain())),
+            }
+            keeping.set(false);
+        });
+    });
+    let have_the_file = rsx! {
+        button {
+            class: "btn-primary self-start",
+            disabled: keeping(),
+            onclick: move |_| keep.call(()),
+            icons::Check {}
+            "I have the file"
+        }
+    };
+    let kept = rsx! {
+        p { class: "m-0", icons::Check {} " Saved. The banner is gone. Keep the file somewhere other than this server." }
+    };
     rsx! {
         div { class: "flex max-w-[720px] flex-col gap-[22px]",
             div { class: "page-head",
@@ -177,9 +247,24 @@ pub fn BackupPage() -> Element {
                             }
                         }
                         {match download() {
-                            Download::Saved => rsx! {
-                                p { class: "m-0", icons::Check {} " Downloaded. The link works once; make another backup for another copy." }
+                            Download::Started => rsx! {
+                                p { class: "m-0", "Download started. Check that {done.file_name} is in your downloads, then confirm. The link works once: if the file is not there, make another backup." }
+                                if let Some(text) = kept_error() {
+                                    Alert { text }
+                                }
+                                div { class: "flex gap-2",
+                                    {have_the_file}
+                                    button {
+                                        class: "btn self-start",
+                                        onclick: move |_| {
+                                            made.set(None);
+                                            download.set(Download::Waiting);
+                                        },
+                                        "Make another backup"
+                                    }
+                                }
                             },
+                            Download::Kept => kept,
                             Download::Fetching => rsx! {
                                 p { class: "m-0", "Downloading {done.file_name}…" }
                             },
@@ -214,6 +299,17 @@ pub fn BackupPage() -> Element {
                             },
                         }}
                     } else {
+                        if let Some(file) = earlier() {
+                            div { class: "flex flex-col gap-2",
+                                p { class: "m-0", "You downloaded {file} earlier. If it is in your downloads, confirm it here." }
+                                if let Some(text) = kept_error() {
+                                    Alert { text }
+                                }
+                                {have_the_file}
+                            }
+                        } else if download() == Download::Kept {
+                            {kept}
+                        }
                         fieldset { class: "flex flex-col gap-2 border-0 p-0",
                             label { class: "flex items-center gap-2",
                                 input { r#type: "radio", name: "password", checked: !own(), onchange: move |_| own.set(false) }
@@ -271,13 +367,14 @@ pub fn BackupPage() -> Element {
         }
         ConfirmItsYou { asking: confirming, on_confirmed: move |_| attempt.call(()) }
         ConfirmItsYou { asking: confirming_download, on_confirmed: move |_| fetch.call(()) }
+        ConfirmItsYou { asking: confirming_kept, on_confirmed: move |_| keep.call(()) }
     }
 }
 
-/// Fetch the backup at `path` with the page's session cookie, and save it
-/// as `name` once the whole file came: an error the server gave (a link
-/// used or past its time, a sign-in too old) or a download cut off is the
-/// error, and nothing is saved.
+/// Fetch the backup at `path` with the page's session cookie, and hand it
+/// to the browser to save as `name` once the whole file came: an error the
+/// server gave (a link used or past its time, a sign-in too old) or a
+/// download cut off is the error, and nothing is saved.
 async fn save_backup(path: &str, name: &str) -> Result<(), ApiError> {
     let response = gloo_net::http::Request::get(path)
         .send()
@@ -293,18 +390,7 @@ async fn save_backup(path: &str, name: &str) -> Result<(), ApiError> {
         .await
         .map_err(unread)?;
     let blob: web_sys::Blob = blob.unchecked_into();
-    let url = web_sys::Url::create_object_url_with_blob(&blob).map_err(unread)?;
-    let document = web_sys::window()
-        .and_then(|w| w.document())
-        .ok_or_else(|| ApiError::transport("no document"))?;
-    let link: web_sys::HtmlAnchorElement = document
-        .create_element("a")
-        .map_err(unread)?
-        .unchecked_into();
-    link.set_href(&url);
-    link.set_download(name);
-    link.click();
-    web_sys::Url::revoke_object_url(&url).map_err(unread)
+    super::dom::save_blob(&blob, name).map_err(unread)
 }
 
 /// The recovery sheet: one page to print, with the 24 words, the server

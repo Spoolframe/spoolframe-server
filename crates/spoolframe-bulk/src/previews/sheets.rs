@@ -40,6 +40,16 @@ const TILE_MOST_SIDE: u32 = 4096;
 /// The most one tile's decode may allocate.
 const TILE_MOST_ALLOC: u64 = 64 << 20;
 
+/// The most a set's sheets may take, encoded: past it the set is refused
+/// as its file's failure. A film's sheet is about half a MB (a three-hour
+/// film at 5 s is about 10 MB, [`super::cache::LARGEST`]), so this holds
+/// a three-hour film at 2 s twice over, or a 48-hour recording at 10 s of
+/// plain pictures. A crafted file (tall tiles of noise, a 48-hour length
+/// and two keyframes) made hundreds of 10 MB sheets, all held in memory
+/// (review 2026-12 bulk P2-2). A set this large is past what the disk
+/// tier keeps anyway, so the cap costs a real film little.
+pub const SET_MOST_BYTES: u64 = 4 * super::cache::LARGEST;
+
 /// One tile decoded, held to [`TILE_MOST_SIDE`] and [`TILE_MOST_ALLOC`]: a
 /// tile can be a PMS's JPEG, and the image crate's own limit is 512 MiB
 /// with no cap on the size (review 2026-10-11 L22).
@@ -77,7 +87,9 @@ pub fn pack(tiles: impl IntoIterator<Item = Arc<[u8]>>) -> Result<Packed, String
 /// and one that differs (a part in another aspect ratio) is scaled to
 /// fit. A tile that is the same bytes as the one before it (an index with
 /// fewer frames than tiles, a time with no frame) is decoded once.
-#[derive(Default)]
+///
+/// The sheets made are held to [`SET_MOST_BYTES`]: the sheet that passes
+/// it is refused, so no more than that and one sheet is ever held.
 pub struct Packer {
     /// The first tile's size, once it is decoded.
     size: Option<(u32, u32)>,
@@ -87,6 +99,9 @@ pub struct Packer {
     /// another tile's taken for them.
     last: Option<(Arc<[u8]>, RgbImage)>,
     sheets: Vec<Vec<u8>>,
+    /// What [`Self::sheets`] take, and the most they may.
+    bytes: u64,
+    most_bytes: u64,
     /// Tiles pushed, over every sheet.
     count: u32,
     /// The most tiles [`Self::pending`] held at once.
@@ -94,7 +109,33 @@ pub struct Packer {
     held_most: usize,
 }
 
+impl Default for Packer {
+    fn default() -> Self {
+        Self {
+            size: None,
+            pending: Vec::new(),
+            last: None,
+            sheets: Vec::new(),
+            bytes: 0,
+            most_bytes: SET_MOST_BYTES,
+            count: 0,
+            #[cfg(test)]
+            held_most: 0,
+        }
+    }
+}
+
 impl Packer {
+    /// A packer that holds its sheets to `most_bytes`, for a test that
+    /// passes the cap with a few small sheets.
+    #[cfg(test)]
+    pub(crate) fn with_most_bytes(most_bytes: u64) -> Self {
+        Self {
+            most_bytes,
+            ..Self::default()
+        }
+    }
+
     /// `tile` added; `true` when a sheet's tiles are held, for
     /// [`Self::pack_sheet`] before the next push.
     pub fn push(&mut self, tile: Arc<[u8]>) -> bool {
@@ -155,7 +196,17 @@ impl Packer {
         JpegEncoder::new_with_quality(&mut out, QUALITY)
             .encode_image(&sheet)
             .map_err(|e| format!("sheet {n}: {e}"))?;
-        self.sheets.push(out.into_inner());
+        let out = out.into_inner();
+        self.bytes += out.len() as u64;
+        if self.bytes > self.most_bytes {
+            // Nothing more of this set is wanted: what is held is let go.
+            self.sheets = Vec::new();
+            return Err(format!(
+                "sheet {n}: the sheets pass {} MB, more than a film's",
+                self.most_bytes >> 20
+            ));
+        }
+        self.sheets.push(out);
         Ok(())
     }
 
@@ -280,6 +331,45 @@ pub(crate) mod tests {
         let tiles = [tile(320, 180, 0), tile(TILE_MOST_SIDE + 1, 1, 0)];
         let err = pack(arcs(&tiles)).unwrap_err();
         assert!(err.starts_with("tile 1:"), "{err}");
+    }
+
+    /// Bulk P2-2: a set's sheets are held to a cap. Noise tiles keep
+    /// each sheet large, as a crafted file's are; the sheet that passes
+    /// the cap is refused and nothing past it is made.
+    #[test]
+    fn a_set_past_its_bytes_is_refused_at_the_sheet_that_passes_them() {
+        let noise = |seed: u32| {
+            let img = RgbImage::from_fn(64, 128, |x, y| {
+                let v = (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503) ^ seed)
+                    .wrapping_mul(2_246_822_519);
+                Rgb([(v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8])
+            });
+            let mut out = Cursor::new(Vec::new());
+            JpegEncoder::new_with_quality(&mut out, 95)
+                .encode_image(&img)
+                .unwrap();
+            out.into_inner()
+        };
+        let one_sheet = pack(arcs(&(0..PER_SHEET).map(noise).collect::<Vec<_>>()))
+            .unwrap()
+            .sheets[0]
+            .len() as u64;
+        // Room for two sheets, not three.
+        let mut packer = Packer::with_most_bytes(one_sheet * 5 / 2);
+        let mut made = 0;
+        let err = loop {
+            let tile: Arc<[u8]> = noise(made).into();
+            made += 1;
+            if packer.push(tile)
+                && let Err(e) = packer.pack_sheet()
+            {
+                break e;
+            }
+            assert!(made < 10 * PER_SHEET, "the cap never held");
+        };
+        assert!(err.starts_with("sheet 2:"), "{err}");
+        assert_eq!(made, 3 * PER_SHEET);
+        assert!(packer.sheets.is_empty(), "the sheets made are let go");
     }
 
     #[test]

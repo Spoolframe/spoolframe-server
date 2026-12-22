@@ -915,3 +915,104 @@ async fn a_sign_in_provider_s_client_secret_is_kept_as_a_secret() {
         .unwrap();
     assert!(!kept.exists());
 }
+
+/// A pasted client secret left by a provider's change (renamed, removed,
+/// or reading its secret from a file) is deleted after the change is
+/// saved: the web UI saves `auth.oidc` first, so a refused save never
+/// costs the working secret. A secret a provider reads when the cleanup
+/// comes, under any spelling of the name, is kept: another admin may
+/// have made the provider again meanwhile. Clearing a provider's own
+/// secret still works.
+#[tokio::test]
+async fn an_unused_pasted_secret_is_deleted_and_a_read_one_kept() {
+    let file = r#"admin { public_url = "https://media.example.org"; }"#;
+    let (_addr, root, dir) = served("sso-secret-after", file).await;
+    let provider = |name: &str, extra: serde_json::Value| {
+        let mut p =
+            json!({ "name": name, "issuer": "https://id.example.org", "client_id": "spoolframe" });
+        if let (Some(p), Some(extra)) = (p.as_object_mut(), extra.as_object()) {
+            p.extend(extra.clone());
+        }
+        p
+    };
+    let secrets = dir.as_ref().join("secrets");
+    let pocket = secrets.join("oidc-pocket-id");
+    let kanidm = secrets.join("oidc-kanidm");
+    let set = |list: serde_json::Value| root.setting_set("auth.oidc".into(), list);
+
+    // Renamed: the old name's secret goes once the rename is saved.
+    set(json!([provider("Pocket ID", json!({}))]))
+        .await
+        .unwrap();
+    root.sso_set_client_secret("Pocket ID".into(), Some("s3cret".into()))
+        .await
+        .unwrap();
+    set(json!([provider("Kanidm", json!({}))])).await.unwrap();
+    assert!(
+        root.sso_forget_unused_client_secret("Pocket ID".into())
+            .await
+            .unwrap()
+    );
+    assert!(!pocket.exists());
+    // Setting or clearing one still needs a provider that reads it.
+    let gone = root
+        .sso_set_client_secret("Pocket ID".into(), Some("x".into()))
+        .await;
+    assert_eq!(code(gone.unwrap_err()), error_code::NOT_CONFIGURED);
+    let gone = root.sso_set_client_secret("Pocket ID".into(), None).await;
+    assert_eq!(code(gone.unwrap_err()), error_code::NOT_CONFIGURED);
+
+    // Given a file: its pasted secret goes too.
+    root.sso_set_client_secret("Kanidm".into(), Some("s3cret".into()))
+        .await
+        .unwrap();
+    set(json!([provider(
+        "Kanidm",
+        json!({ "client_secret_file": "/run/secrets/kanidm" })
+    )]))
+    .await
+    .unwrap();
+    assert!(
+        root.sso_forget_unused_client_secret("Kanidm".into())
+            .await
+            .unwrap()
+    );
+    assert!(!kanidm.exists());
+
+    // Removed by one admin, made again with a new secret by another
+    // before the first one's cleanup comes: the new secret is kept.
+    set(json!([provider("Pocket ID", json!({}))]))
+        .await
+        .unwrap();
+    root.sso_set_client_secret("Pocket ID".into(), Some("old".into()))
+        .await
+        .unwrap();
+    set(json!([])).await.unwrap();
+    set(json!([provider("Pocket ID", json!({}))]))
+        .await
+        .unwrap();
+    root.sso_set_client_secret("Pocket ID".into(), Some("new".into()))
+        .await
+        .unwrap();
+    assert!(
+        !root
+            .sso_forget_unused_client_secret("Pocket ID".into())
+            .await
+            .unwrap()
+    );
+    assert_eq!(crate::support::read_secret(&pocket), "new");
+    // Nor under another spelling of the name.
+    assert!(
+        !root
+            .sso_forget_unused_client_secret("pocket-id".into())
+            .await
+            .unwrap()
+    );
+    assert!(pocket.exists());
+
+    // A provider's own secret is still cleared on purpose.
+    root.sso_set_client_secret("Pocket ID".into(), None)
+        .await
+        .unwrap();
+    assert!(!pocket.exists());
+}

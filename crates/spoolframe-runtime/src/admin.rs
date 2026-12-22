@@ -1043,29 +1043,21 @@ async fn audit_web_in(
 /// admin API than that.
 pub(crate) struct BackupDownloaded {
     store: crate::store::Store,
-    /// The key the backup holds, read when it was taken.
-    endpoint_id: Result<Option<spoolframe_protocol::EndpointKey>, crate::identity::IdentityError>,
+    backups: Arc<crate::backup::Backups>,
+    /// The identity key the backup holds.
+    endpoint_id: Option<spoolframe_protocol::EndpointKey>,
     user: crate::store::users::LocalUserId,
     file_name: String,
 }
 
 impl BackupDownloaded {
-    /// The download sent in full: the key counts as saved, and the
-    /// download is in the audit list. A failure to mark is logged: the
-    /// file is sent, and the banner stays.
+    /// The download sent in full: it is in the audit list. The key does
+    /// not count as saved yet: the browser may not have kept the file (a
+    /// Save dialog cancelled), and the link works once. The admin says
+    /// so, `backupSaved`, which counts the key this backup holds.
     pub(crate) async fn record(self) {
-        match self.endpoint_id {
-            Ok(Some(id)) => {
-                if let Err(e) = self
-                    .store
-                    .mark_key_saved(&id, crate::store::key_saved::SavedBy::Backup)
-                    .await
-                {
-                    tracing::error!(error = %e, "cannot mark the server's key saved");
-                }
-            }
-            Ok(None) => {}
-            Err(e) => tracing::error!(error = %e, "cannot read the server's key"),
+        if let Some(key) = self.endpoint_id {
+            self.backups.downloaded(&self.user.to_string(), key);
         }
         audit_web_in(
             &self.store,
@@ -1563,8 +1555,8 @@ impl AdminApi {
     /// who made it, signed in recently (RFC-012): the file holds every
     /// secret the server has, as `backupCreate` does. `NO_SUCH_LINK` for
     /// one that is not there, another admin's, used or over. Nothing is
-    /// marked yet: [`BackupDownloaded::record`] does, once the whole file
-    /// was sent.
+    /// recorded yet: [`BackupDownloaded::record`] does, once the whole
+    /// file was sent.
     pub(crate) async fn backup_take(
         &self,
         ext: &Extensions,
@@ -1580,7 +1572,8 @@ impl AdminApi {
         };
         let downloaded = BackupDownloaded {
             store: self.auth.store().clone(),
-            endpoint_id: backups.endpoint_id().await,
+            backups: backups.clone(),
+            endpoint_id: taken.endpoint_id,
             user: user.user,
             file_name: taken.file_name.clone(),
         };
@@ -3943,6 +3936,11 @@ impl AdminApiServer for AdminApi {
     ) -> RpcResult<()> {
         let (settings, by) = self.settings_as_recent_admin(ext, true).await?;
         let config = settings.layers().config().map_err(internal)?;
+        let value = secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let Some(p) = config.auth.oidc.iter().find(|p| p.name.trim() == provider) else {
             return Err(OidcError::NoSuchProvider(provider).into_rpc());
         };
@@ -3962,11 +3960,6 @@ impl AdminApiServer for AdminApi {
             ));
         }
         let name = p.secret_name();
-        let value = secret
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
         // Off the async threads, as sign-in reads it: sealing it may ask
         // the TPM for the master key.
         settings
@@ -3986,6 +3979,39 @@ impl AdminApiServer for AdminApi {
             "sign-in provider client secret changed"
         );
         Ok(())
+    }
+
+    async fn sso_forget_unused_client_secret(
+        &self,
+        ext: &Extensions,
+        provider: String,
+    ) -> RpcResult<bool> {
+        let (settings, by) = self.settings_as_recent_admin(ext, true).await?;
+        let config = settings.layers().config().map_err(internal)?;
+        let name = crate::oidc::oidc_secret_name(&provider);
+        if name == crate::oidc::oidc_secret_name("") {
+            return Err(OidcError::NoSuchProvider(provider).into_rpc());
+        }
+        // Read now, not when the caller's change was made: a provider
+        // made since under this key (another admin's) keeps its secret.
+        let read = config.auth.oidc.iter().any(|p| {
+            p.secret_name() == name && p.client_secret_file.is_none() && p.client_secret.is_none()
+        });
+        if read {
+            return Ok(false);
+        }
+        let removed = settings
+            .off_task(move |s| async move { s.secrets().remove(&name).await })
+            .await
+            .map_err(internal)?;
+        if removed {
+            tracing::info!(
+                by,
+                provider,
+                "unused sign-in provider client secret deleted"
+            );
+        }
+        Ok(removed)
     }
 
     async fn plex_status(&self, ext: &Extensions) -> RpcResult<PlexStatus> {
@@ -4240,6 +4266,36 @@ impl AdminApiServer for AdminApi {
             .map_err(internal)?;
         tracing::info!(by = %user.user, "an admin confirmed the recovery phrase is saved");
         self.audit_web(user.user, "recovery_phrase.saved", &id.to_string())
+            .await;
+        Ok(())
+    }
+
+    async fn backup_saved(&self, ext: &Extensions) -> RpcResult<()> {
+        let user = self.recent_admin(ext).await?;
+        let backups = self.backups()?;
+        let by = user.user.to_string();
+        // The key in the file this admin downloaded whole, and only while
+        // it is still the server's: never the key of the moment, which an
+        // `identity new` may have changed since.
+        let id = backups
+            .downloaded_current(&by)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| {
+                error(
+                    error_code::NO_SUCH_LINK,
+                    "no backup of the server's key was downloaded whole by this admin since it \
+                     started: download one first",
+                )
+            })?;
+        self.auth
+            .store()
+            .mark_key_saved(&id, crate::store::key_saved::SavedBy::Backup)
+            .await
+            .map_err(internal)?;
+        backups.forget_downloaded(&by);
+        tracing::info!(by = %user.user, "an admin confirmed a backup is saved");
+        self.audit_web(user.user, "backup.saved", &id.to_string())
             .await;
         Ok(())
     }
@@ -5339,7 +5395,9 @@ impl AdminApiServer for AdminApi {
             });
         };
         let otlp = telemetry.status().map(|(settings, status)| OtlpStatus {
-            endpoint: settings.endpoint,
+            // The monitoring page's view: never the credentials an
+            // endpoint may carry (`https://user:token@host`).
+            endpoint: settings.endpoint_redacted().into_owned(),
             protocol: match settings.protocol {
                 crate::telemetry::Protocol::Grpc => "grpc".into(),
                 crate::telemetry::Protocol::Http => "http".into(),
@@ -7038,8 +7096,7 @@ mod tests {
     /// the calls after it is in it.
     #[test]
     fn the_server_s_log_holds_no_secret() {
-        if !crate::test_support::alone(module_path!(), "the_server_s_log_holds_no_secret")
-        {
+        if !crate::test_support::alone(module_path!(), "the_server_s_log_holds_no_secret") {
             return;
         }
         let log = log_into(|log| {
@@ -7070,7 +7127,10 @@ mod tests {
     /// The CLI's client logs nothing of what it sends, under any filter.
     #[test]
     fn the_cli_s_client_keeps_its_calls_out_of_the_log() {
-        if !crate::test_support::alone(module_path!(), "the_cli_s_client_keeps_its_calls_out_of_the_log") {
+        if !crate::test_support::alone(
+            module_path!(),
+            "the_cli_s_client_keeps_its_calls_out_of_the_log",
+        ) {
             return;
         }
         let log = log_into(everything);
